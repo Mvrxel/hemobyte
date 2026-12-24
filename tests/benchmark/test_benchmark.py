@@ -143,6 +143,40 @@ class Statistics(unittest.TestCase):
         self.assertAlmostEqual(new['paired']['speedup'], 2 ** (1 / 3))  # The cube root of 8 * 0.5 * 0.5.
         self.assertAlmostEqual(new['common']['speedup'], 8)
 
+    def test_headline_takes_the_faster_reference_on_each_workload(self):
+        # Medians: ng wins "a" with 40 ms, qjs wins "b" with 30 ms, only ng answered "c", nobody timed new on "d".
+        times = {('qjs', 'a'): 80, ('ng', 'a'): 40, ('new', 'a'): 10, ('qjs', 'b'): 30, ('ng', 'b'): 90, ('new', 'b'): 60,
+                 ('ng', 'c'): 50, ('new', 'c'): 50, ('qjs', 'd'): 7, ('ng', 'd'): 7, ('qjs', 'h'): 20, ('ng', 'h'): 10, ('new', 'h'): 5}
+        peaks = {'qjs': 100, 'ng': 200, 'new': 400}
+        samples = [{'engine': engine, 'workload': work, 'phase': phase, 'wall_ns': ms * 1e6, 'user_s': 0, 'system_s': 0}
+                   | ({'peak_kib': peaks[engine]} if phase == 'memory' else {})
+                   for (engine, work), ms in times.items() for phase in ('timed', 'timed', 'timed', 'memory')]
+        workloads = [{'name': name, 'group': 'g', 'set': 'held-out' if name == 'h' else 'tuning', 'ops': 1, 'unit': 'u'}
+                     for name in 'abcdh']
+        rejected = {('qjs', 'c'): 'wrong output', ('new', 'd'): 'timed out'}
+        engines = {name: {'adapter': None} for name in ('qjs', 'ng', 'new')}
+        summary = benchmark.summarize(samples, rejected, engines, workloads, 'qjs', 1, ('qjs', 'ng'))
+        self.assertEqual(list(summary['headline']), ['new'])
+        tuning, held = summary['headline']['new']['tuning'], summary['headline']['new']['held-out']
+        self.assertEqual((tuning['workloads'], tuning['slower']), (3, ['b']))
+        self.assertAlmostEqual(tuning['speedup'], 2 ** (1 / 3))  # The cube root of 40/10 * 30/60 * 50/50.
+        self.assertAlmostEqual(tuning['peak_ratio'], 16 ** (1 / 3))  # The cube root of 400/200 * 400/100 * 400/200.
+        self.assertAlmostEqual(held['speedup'], 2)
+        self.assertEqual(summary['results']['new']['b']['reference']['engine'], 'qjs')
+
+
+class Sets(unittest.TestCase):
+    def test_held_out_workloads_run_only_when_asked(self):
+        both = benchmark.select_workloads(None, ('tuning', 'held-out'))
+        self.assertEqual({w['set'] for w in both}, {'tuning', 'held-out'})
+        self.assertEqual(len(both), len(benchmark.MANIFEST['workloads']))
+        for names in None, ['all'], [w['group'] for w in both if w['set'] == 'tuning']:
+            self.assertEqual({w['set'] for w in benchmark.select_workloads(names, ('tuning',))}, {'tuning'})
+        held = next(w['name'] for w in both if w['set'] == 'held-out')
+        with self.assertRaises(SystemExit):
+            benchmark.select_workloads([held], ('tuning',))
+        self.assertEqual([w['name'] for w in benchmark.select_workloads([held], ('held-out',))], [held])
+
 
 if __name__ == '__main__':
     unittest.main()

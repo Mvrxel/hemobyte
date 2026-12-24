@@ -75,4 +75,6 @@ python3 tools/agents.py compare qjs hemobyte
 python3 -m unittest discover -s tests/cli
 ```
 
+[Benchmark](benchmark.md) has the command that measures the headline.
+
 At `4a4e3c1` these give 710 passing engine tests; 2,073 pass, 3 fail and 2 unsupported in the smoke suite; 103,956 of 103,970 test262 modes; 410 matches and 26 known differences; five of five agent workflows; and 89 CLI tests. A nonzero exit can mean only the known differences, so compare the results by test name.

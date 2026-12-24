@@ -2,7 +2,7 @@
 
 ## Speed phase
 
-Started 2026-12-24 23:16 UTC from `4a4e3c1`. [Speed phase](docs/speed.md) has the target, the gate and the stop rule, and the [experiment log](results/experiments.md) has every idea tried. The coordinator is `T-01a2aa57-07c7-76a4-bcdc-f3497a1f94ff`. Everyone runs Claude Opus 5.6 at xhigh effort. Workers started at `b03fde4`. No engine change lands before 01 freezes the suite.
+Started 2026-12-24 23:16 UTC from `4a4e3c1`. [Speed phase](docs/speed.md) has the target, the gate and the stop rule, and the [experiment log](results/experiments.md) has every idea tried. The coordinator is `T-01a2aa57-07c7-76a4-bcdc-f3497a1f94ff`. Everyone runs Claude Opus 5.6 at xhigh effort. Workers started at `b03fde4`. The suite is frozen with 84 tuning and 28 held-out workloads, so engine changes can land through the gate.
 
 | # | Thread | Assignment |
 |---|---|---|

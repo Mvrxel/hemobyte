@@ -3,19 +3,39 @@
 `tools/benchmark.py` runs the same JavaScript files on several engines, checks every answer and reports speedups over a baseline. It needs Python 3.13 and the packages that `.agents/setup` installs.
 
 ```sh
+tools/references.sh quickjs quickjs-ng    # once: the reference engines
+python3 tools/benchmark.py fetch          # once: the Octane programs
 python3 tools/benchmark.py list
-python3 tools/benchmark.py fetch    # once, for the "octane" and "parse" workloads
 
-python3 tools/benchmark.py run --workload all \
+python3 tools/benchmark.py run \
     --engine 'qjs=build/qjs --script' \
     --engine 'qjs-ng=build/qjs-ng --script' \
-    --engine hemobyte=build/hemobyte \
-    --engine previous=build/hemobyte-1a2b3c4
+    --engine control=build/hemobyte-control \
+    --engine candidate=build/hemobyte-candidate \
+    --baseline control
 ```
 
-The first engine is the baseline unless `--baseline` names another. Without `--workload`, it runs `startup`, `micro` and `real`, which need no download. Pass workload or group names to choose others, as in `--workload loop --workload octane`.
+Without `--workload`, it runs the whole tuning set. Pass workload or group names to choose others, as in `--workload loop --workload octane`. The first engine is the baseline of the pairwise speedups unless `--baseline` names another.
 
-The command exits with 1 when it rejects any engine on any workload, and it still writes the raw JSON. Don't build or test anything while it runs: the orb's two logical CPUs share one core.
+## The suite has two sets
+
+[Speed phase](speed.md) freezes the suite: workloads may be added, but none may be edited or removed. Each entry in `workloads.json` has a `set`:
+
+- **`tuning`**, 84 workloads, is what everybody profiles, trains and tunes on. It gives the headline.
+- **`held-out`**, 28 workloads, shows whether the gains are general. It runs only at milestones, with `--set held-out`, or `--set all` for both sets. Naming a held-out workload without `--set` stops the command.
+
+The held-out workloads are a quarter of the suite and come only from the ones added for this phase, in `quickjs`, `everyday`, `code` and `load`. **The groups `micro`, `real`, `app`, `octane`, `memory`, `roots` and `control` have nothing held out**, because earlier rounds were tuned on them. A gain that shows only there has no held-out check. Within each group we drew at random and kept the draw in which the two sets were closest in average ratio and spread at the start of the phase, so a gap that opens later means that the gains did not carry over.
+
+## The headline compares with the faster reference
+
+Engines named `qjs` and `qjs-ng` are the references; `--reference NAME` picks others. On each workload the reference is the one with the lower median, and the ratio is its time divided by the engine's. The report ends with one row per engine and set:
+
+- the geometric mean of those ratios with its 95% interval. The `tuning` row is the headline;
+- how many workloads of the set count. **It is the headline only when that is all of them**;
+- the geometric mean of the engine's peak memory divided by the peak of the same reference;
+- the number of workloads on which the engine is slower than the reference. The raw JSON names them.
+
+The command exits with 1 when it rejects any engine on any workload, and it still writes the raw JSON. Don't build or test anything while it runs, because the orb's logical CPUs share cores and cache.
 
 ## Pass `--script` to both reference engines
 
@@ -29,22 +49,30 @@ An engine is any command that takes a JavaScript path as its last argument, runs
 
 | Group | Contents | Needs |
 |---|---|---|
-| `load` | `startup`; `parse`, which compiles 465 KB of source without running it | `print` |
+| `load` | `startup`; `context`, eight fresh contexts; `parse`, which compiles 465 KB of source without running it; `compile`, one large modern script; `compile-functions`, many small ones | `os.Worker` for `context` |
 | `micro` | loop, integer and double arithmetic, calls, closures, properties, arrays, typed arrays, strings | ES5, plus typed arrays for one workload |
+| `quickjs` | the tests of QuickJS's own `microbench.js`, in 24 programs by theme | ES2020 |
+| `everyday` | JSON, strings, regular expressions, objects, arrays, closures, recursion, exceptions, Map and Set, typed arrays, dates, numbers | ES2023 |
+| `code` | agent code mode, described below | ES2023, `AsyncFunction` |
 | `real` | JSON, sorting, collections, classes, generators, BigInt, promises, regular expressions, an interpreter | ES2022 |
 | `app` | `compiler`, `agent` and `cleanup`, described below | ES2023, without the features listed below |
-| `roots` | Throw during object spread or string addition, with a nonthrowing control | ES2018 |
 | `octane` | Richards, DeltaBlue, Crypto, RayTrace, EarleyBoyer, RegExp, Splay, NavierStokes | ES5, `Date.now` |
+| `memory` | many transient property names | ES2015 |
+| `roots`, `control` | Throw during object spread or string addition, with a nonthrowing control; short loops | ES2018 |
 
 `loop`, `int`, `float` and `call` use only functions, `var`, numbers and `print`, so an early engine can run them.
 
-`app` and `roots` aren't in the default selection, so default results stay comparable with older ones. `all` includes both and now has 34 workloads. To repeat an older 28-workload `all` run, pass `--workload load --workload micro --workload real --workload octane`.
+To repeat an older 28-workload `all` run, pass `--set all --workload load --workload micro --workload real --workload octane`; it now includes the three later `load` workloads.
 
-Octane contains the programs behind the bench-v8 figures in Bellard's changelog. `fetch` downloads them at a pinned revision and checks their hashes. They stay out of Git because `deltablue.js` is under the GPL. We run fixed iteration counts, not Octane's fixed time, so **these results are not Octane scores**.
+**`quickjs`** runs [microbench.js](../bench/quickjs/microbench.js) from the pinned QuickJS, unmodified and under its MIT license. Upstream repeats each test until its time settles. [run.js](../bench/quickjs/run.js) replaces that loop with fixed counts and prints what each test returned, so every engine does the same work.
+
+**`context`** starts eight workers one after another. Each has its own runtime and globals and loads the same file. Eight is the most that hemobyte's command line allows per process, so a run takes only about 5 ms. `startup` takes about 1 ms. Every other new workload takes about 40 to 140 ms on the faster reference.
+
+Octane contains the programs behind the bench-v8 figures in Bellard's changelog. `fetch` downloads them at a pinned revision and checks their hashes. They stay out of Git because `deltablue.js` is under the GPL. We run fixed iteration counts, not Octane's fixed time, so **these results are not Octane scores**. The same eight programs make up version 7 of the V8 benchmark suite. We compared them with its copy in V8 3.19.18: only the runner's interface, the pause statistics in Splay and the result checks differ.
 
 ## A run counts only if its answer is right
 
-A run must exit with 0 before the timeout and print exactly the expected text. V8 supplied the expected answers in [`workloads.json`](../bench/workloads.json), and both reference engines agree with them. One bad run rejects the engine on that workload, including its earlier correct runs. The JSON keeps the bad run with its output. If an engine's files change during the measurement, all its results are rejected.
+A run must exit with 0 before the timeout and print exactly the expected text. The expected answers in [`workloads.json`](../bench/workloads.json) are what both reference engines print. V8 prints the same for every workload except `context`, which it can't run. One bad run rejects the engine on that workload, including its earlier correct runs. The JSON keeps the bad run with its output. If an engine's files change during the measurement, all its results are rejected.
 
 ## The `app` programs resemble whole applications
 
@@ -59,7 +87,7 @@ No program needs `fetch`, a clock or the network. On the recorded orb, single ru
 ```sh
 tools/references.sh quickjs quickjs-ng
 blood build --release shell.main -o build/hemobyte
-python3 tools/benchmark.py run --workload app --rounds 1 --warmups 0 --memory-rounds 0 \
+python3 tools/benchmark.py run --set all --workload app --rounds 1 --warmups 0 --memory-rounds 0 \
     --engine 'qjs=build/qjs --script' \
     --engine 'qjs-ng=build/qjs-ng --script' \
     --engine hemobyte=build/hemobyte
@@ -82,6 +110,12 @@ process.on("exit", () => {
 **These programs avoid what hemobyte didn't support at `d03bd46`**: `async` functions, generators, `super`, private names, tagged templates, typed arrays and `Function`. `agent` chains promises instead of using `await`. A good result here says nothing about those features. `async`, `generators`, `classes`, `sort` and `typed-array` cover most of them.
 
 **PsychoScript isn't comparable on this group.** Besides its different host, it answers only `agent`. It refuses the cyclic objects in `compiler`, and its `normalize("NFC")` leaves some letters in `cleanup` decomposed.
+
+## The `code` programs are agent scripts
+
+Five of the nine workloads are the scripts in [`tasks/`](../tasks) with awaited tools. The others are longer: calls with a concurrency limit and retries, an async generator over pages, a search and rewrite of files, and promise chains without `await`. Every run compiles the text of its script, which differs from run to run, and gives it fresh tools. A tool call returns a promise that the [host](../bench/code/host.js) settles on a later turn, newest request first. All calls and answers go into a hash.
+
+**The tools are JavaScript, not native functions**, because the command lines of the engines share no native async function besides timers. Use [`tools/reuse.py --tasks`](#repeat-an-agent-task-in-new-vms) to measure hemobyte's own tool calls.
 
 ## What the numbers mean
 

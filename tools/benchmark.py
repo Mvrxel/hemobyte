@@ -118,13 +118,16 @@ def files(argv):
             for a in argv if os.path.isfile(a)}
 
 
-def select_workloads(names):
+def select_workloads(names, sets):
     chosen = []
-    for name in names or ['startup', 'micro', 'real']:
+    for name in names or ['all']:
         matches = [w for w in MANIFEST['workloads'] if name in ('all', w['group'], w['name'])]
         if not matches:
             sys.exit(f'{name}: no such workload or group')
-        chosen += [w for w in matches if w not in chosen]
+        allowed = [w for w in matches if w['set'] in sets]
+        if not allowed:
+            sys.exit(f'{name}: only in the {matches[0]["set"]} set; pass --set {matches[0]["set"]} if you mean to run it')
+        chosen += [w for w in allowed if w not in chosen]
     return chosen
 
 
@@ -243,10 +246,11 @@ def describe(values):
             'min': min(values), 'max': max(values), 'iqr_over_median': (quarter[2] - quarter[0]) / quarter[1]}
 
 
-def summarize(samples, rejected, engines, workloads, baseline, seed):
+def summarize(samples, rejected, engines, workloads, baseline, seed, references=()):
     """Reduce samples to results per pair and geometric mean speedups over the baseline.
 
-    A rejected pair contributes to no result, even when some of its runs were correct.
+    A rejected pair contributes to no result, even when some of its runs were correct. With references,
+    add the headline of docs/speed.md for every other engine that needs no adapter.
     """
     results, walls = {}, {}
     for name in engines:
@@ -298,10 +302,55 @@ def summarize(samples, rejected, engines, workloads, baseline, seed):
             common = [w for w in names if all((n, w) in speedups for n in native)]
             means[name][group] = {'selected': len(names), 'paired': mean(name, paired),
                                   'common': mean(name, common) if name in native else None}
-    return {'baseline': baseline, 'results': results, 'geometric_means': means}
+    summary = {'baseline': baseline, 'results': results, 'geometric_means': means}
+    if not references:
+        return summary
+
+    # The reference of a workload is the one with the lower median. Resampling can change which one that is.
+    fastest = {}
+    for workload in workloads:
+        answered = [r for r in references if (r, workload['name']) in medians]
+        if answered:
+            fastest[workload['name']] = min(answered, key=lambda r: medians[r, workload['name']][0]), answered
+    summary |= {'references': list(references), 'headline': {}}
+    for name in [n for n in native if n not in references]:
+        summary['headline'][name] = {}
+        for chosen in dict.fromkeys(w['set'] for w in workloads):
+            ratios, peaks, slower = [], [], []
+            for work in [w['name'] for w in workloads if w['set'] == chosen]:
+                if (name, work) not in medians or work not in fastest:
+                    continue
+                reference, answered = fastest[work]
+                best = map(min, zip(*(medians[r, work] for r in answered)))
+                ratios.append([b / e for b, e in zip(best, medians[name, work])])
+                results[name][work]['reference'] = {'engine': reference} | interval(ratios[-1])
+                if ratios[-1][0] < 1:
+                    slower.append(work)
+                peak, against = results[name][work]['peak_kib'], results[reference][work]['peak_kib']
+                if peak and against:
+                    results[name][work]['reference']['peak_ratio'] = peak / against
+                    peaks.append(peak / against)
+            summary['headline'][name][chosen] = {
+                'workloads': len(ratios), 'in_set': sum(w['set'] == chosen for w in MANIFEST['workloads']),
+                'peak_ratio': geometric_mean(peaks), 'slower': slower,
+            } | (interval([geometric_mean(v) for v in zip(*ratios)]) if ratios else {})
+    return summary
 
 
 # Report
+
+
+def headline(record):
+    summary = record['summary']
+    width = max(map(len, record['engines']))
+    print(f'\nThe faster of {" and ".join(summary["references"])} over each engine\'s time, geometric mean [95% interval]. '
+          'The tuning row is the headline.')
+    print(f'{"engine":{width}} {"set":8} {"speedup":>30} {"n":>7} {"peak memory":>12} {"slower than the reference":>26}')
+    for name, sets in summary['headline'].items():
+        for chosen, entry in sets.items():
+            peak = '-' if entry['peak_ratio'] is None else f'{entry["peak_ratio"]:.3f}x'
+            print(f'{name:{width}} {chosen:8} {ratio(entry):>30} {entry["workloads"]:3}/{entry["in_set"]:<3} {peak:>12} '
+                  f'{len(entry["slower"]):>26}' + ' (part of the set)' * (entry['workloads'] < entry['in_set']))
 
 
 def ratio(entry):
@@ -317,30 +366,34 @@ def report(record):
     summary, engines = record['summary'], record['engines']
     baseline = summary['baseline']
     width = max(map(len, engines))
-    print(f'{"workload":14} {"engine":{width}} {"median ms":>10} {"p95":>9} {"max":>9} {"IQR":>6} {"CPU ms":>9} '
-          f'{"peak MiB":>8} {"throughput":>21}  speedup over {baseline} [95% interval]')
+    print(f'{"workload":19} {"engine":{width}} {"median ms":>10} {"p95":>9} {"max":>9} {"IQR":>6} {"CPU ms":>9} '
+          f'{"peak MiB":>8} {"throughput":>21}  speedup over {baseline} [95% interval]' +
+          '   over the faster reference' * ('headline' in summary))
     for work in record['workloads']:
         for name in engines:
             entry = summary['results'][name][work]
             if not entry['ok']:
-                print(f'{work:14} {name:{width}} REJECTED: {entry["failure"]}')
+                print(f'{work:19} {name:{width}} REJECTED: {entry["failure"]}')
                 continue
             wall, peak = entry['wall_ms'], entry['peak_kib']
             rate = f'{quantity(entry["per_second"])} {entry["unit"]}/s'
-            print(f'{work:14} {name:{width}} {wall["median"]:10.2f} {wall["p95"]:9.2f} {wall["max"]:9.2f} '
+            print(f'{work:19} {name:{width}} {wall["median"]:10.2f} {wall["p95"]:9.2f} {wall["max"]:9.2f} '
                   f'{wall["iqr_over_median"]:6.1%} {entry["cpu_ms_median"]:9.2f} '
                   f'{"-" if peak is None else format(peak / 1024, ".1f"):>8} {rate:>21}  '
-                  f'{"baseline" if name == baseline else ratio(entry)}')
+                  f'{"baseline" if name == baseline else ratio(entry):33}' +
+                  (f'{ratio(entry["reference"])} {entry["reference"]["engine"]}' if 'reference' in entry else ''))
     print(f'\nGeometric mean speedup over {baseline}. "Own" uses each workload that this engine and the baseline '
           'both answered.\n"Shared" uses those that every engine without an adapter answered; compare engines only there.')
-    print(f'{"engine":{width}} {"group":7} {"own":>30} {"n":>7}   {"shared":>30} {"n":>7}')
+    print(f'{"engine":{width}} {"group":8} {"own":>30} {"n":>7}   {"shared":>30} {"n":>7}')
     for name, groups in summary['geometric_means'].items():
         if name == baseline:
             continue
         for group, entry in groups.items():
             own, shared = entry['paired'], entry['common']
-            print(f'{name:{width}} {group:7} {ratio(own):>30} {own["workloads"]:3}/{entry["selected"]:<3}   '
+            print(f'{name:{width}} {group:8} {ratio(own):>30} {own["workloads"]:3}/{entry["selected"]:<3}   '
                   f'{ratio(shared):>30} ' + (f'{shared["workloads"]:3}/{entry["selected"]:<3}' if shared else '      -'))
+    if 'headline' in summary:
+        headline(record)
     for warning in record['warnings']:
         print(f'warning: {warning}')
 
@@ -369,9 +422,12 @@ def run(options):
     baseline = options.baseline or next(iter(engines))
     if baseline not in engines:
         sys.exit(f'{baseline}: baseline is not one of the engines')
+    references = options.reference or [name for name in ('qjs', 'qjs-ng') if name in engines]
+    if unknown := [name for name in references if name not in engines or engines[name]['adapter']]:
+        sys.exit(f'{", ".join(unknown)}: a reference must be one of the engines and need no adapter')
     if options.memory_rounds and not os.access(GNU_TIME, os.X_OK):
         sys.exit(f'{GNU_TIME} is missing; run .agents/setup or pass --memory-rounds 0')
-    workloads = select_workloads(options.workload)
+    workloads = select_workloads(options.workload, ('tuning', 'held-out') if options.set == 'all' else (options.set,))
     cpus = os.sched_getaffinity(0)
     cpu = max(cpus) if options.cpu is None else options.cpu
     if cpu not in cpus:
@@ -404,7 +460,7 @@ def run(options):
                 (scratch / str(adapter) / f'{workload["name"]}.js').write_bytes(adapted)
                 hashes[adapter or 'unmodified'] = sha256(adapted)
             record['workloads'][workload['name']] = {
-                'group': workload['group'], 'source_sha256': hashes, 'expect': workload['expect'],
+                'group': workload['group'], 'set': workload['set'], 'source_sha256': hashes, 'expect': workload['expect'],
                 'ops': workload['ops'], 'unit': workload['unit']}
         for name, engine in engines.items():
             engine['mode'] = script_mode(engine, scratch, options.timeout)
@@ -429,7 +485,7 @@ def run(options):
         if not all(map(os.path.isfile, engine['files'])) or files(engine['argv']) != engine['files']:
             rejected |= {(name, w['name']): 'engine changed during the run' for w in workloads}
     record['samples'] = samples
-    record['summary'] = summarize(samples, rejected, engines, workloads, baseline, options.seed)
+    record['summary'] = summarize(samples, rejected, engines, workloads, baseline, options.seed, references)
     out.write_text(json.dumps(record, indent=1) + '\n')
     report(record)
     print(f'raw samples: {out}')
@@ -454,8 +510,12 @@ def main():
     runner.add_argument('--adapter', action='append', type=named_adapter, default=[], metavar='NAME=ADAPTER',
                         help='adapter for an engine with another host interface')
     runner.add_argument('--baseline', help='engine that speedups are relative to (default: the first)')
+    runner.add_argument('--reference', action='append', metavar='NAME',
+                        help='engine that the headline compares with; repeat for each (default: qjs and qjs-ng)')
     runner.add_argument('--workload', action='append', metavar='NAME',
-                        help='workload, group or "all"; repeat to add more (default: startup, micro and real)')
+                        help='workload, group or "all"; repeat to add more (default: the whole set)')
+    runner.add_argument('--set', choices=('tuning', 'held-out', 'all'), default='tuning',
+                        help='workloads to choose from; held-out ones run only at milestones (default: tuning)')
     runner.add_argument('--rounds', type=positive, default=15, help='counted runs of each pair (default: 15)')
     runner.add_argument('--warmups', type=int, default=2, help='verified but uncounted runs of each pair (default: 2)')
     runner.add_argument('--memory-rounds', type=int, default=3, help='separate peak memory runs (default: 3)')
@@ -468,7 +528,7 @@ def main():
         return fetch()
     if options.action == 'list':
         for w in MANIFEST['workloads']:
-            print(f'{w["group"]:7} {w["name"]:14} {w["about"]}')
+            print(f'{w["group"]:8} {w["set"]:8} {w["name"]:19} {w["about"]}')
         return 0
     return run(options)
 
