@@ -39,7 +39,7 @@ JSON, text and byte modules export only `default`. `import data from './data.jso
 
 `import source x from './dep.mjs'` and `import.source('./dep.mjs')` request a module source object. The shell has no source-object provider. A valid JavaScript module raises `SyntaxError` in this phase without running the module body.
 
-The shell provides a subset of QuickJS's `std` and `os` modules. Use `std.puts`, `std.loadFile`, `std.loadScript`, `std.gc` and `std.exit` for output, relative file reads, global script execution, collection and termination. File paths resolve relative to the calling script and can include `..`. The shell also exposes `setTimeout`, `clearTimeout` and `sleepAsync` as globals and through `os`. For example:
+The shell provides a subset of QuickJS's `std` and `os` modules. Use `std.puts` for plain output, `std.printf` for formatted output and `std.sprintf` to return the formatted string. `std.loadFile` reads a file and `std.loadScript` runs a global script. Paths resolve relative to the calling script and can include `..`. `std.gc` collects garbage and `std.exit` terminates the process. The shell also exposes `setTimeout`, `clearTimeout` and `sleepAsync` as globals and through `os`. For example:
 
 ```sh
 echo 'import { sleepAsync } from "os"; import { puts } from "std"; await sleepAsync(1); puts("ready\n")' | build/hemobyte -m -
@@ -60,6 +60,8 @@ Run `blood run async_host.main` to [chain two asynchronous tools](examples/async
 To interrupt active code, set `hb.Limits { interruptible: true }` and implement `fn cancelled() -> bool` on the host. The VM checks at safe points, including during long loops and before entering a prepared script. Cancellation discards jobs and invalidates tickets. It does not undo writes. `AgentRun` reports `Cancelled`; a direct VM reports `Halted(.Steps)` with `vm.cancelled` set for that turn. Polling cannot preempt compilation, garbage collection, a blocking host call or all native routines. Use a separate process for hard deadlines.
 
 Run `blood run supervised.main` for [a host with worker deadlines](examples/supervised/README.md). It runs requests in separate processes so a blocked tool does not prevent other work from finishing. The host can stop a worker, but does not isolate the filesystem or roll back writes.
+
+To [keep asynchronous tools in Python](examples/stream_host/README.md), build `blood build --release stream_host.main -o build/stream-host` and run `python3 examples/stream_host/invoices.py`. Python grants two tools to a single JavaScript module, checks each call and saves a report with a net total of 6025. The worker communicates over standard input and output and never sees the ledger directly.
 
 `blood run module_agent.main` calls an exported async function with a structured order as its argument. `hb.AgentRun.start_module` links the export and copies the input before executing module code. It waits for top-level `await`, then calls the function once. Initialization and the call share the same tool and execution limits.
 

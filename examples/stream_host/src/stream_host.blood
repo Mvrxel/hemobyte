@@ -1,0 +1,138 @@
+/// A single guest module per pipe. Only the parent runs tools.
+namespace stream_host
+
+priv const LINE: u64 = 65536
+priv const DATA: hb.DataLimits = hb.DataLimits { nodes: 1024, bytes: 8192, depth: 12 }
+priv enum Failure { Error(str) }
+
+// A read may include the next reply, or end in the middle of a UTF-8 character.
+priv fn receive(mut buf: std.bytes.Bytes) -> std.json.Value needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let at = 0u64
+    loop {
+        while at < buf.len() {
+            if buf.view_of()[at] == '\n' {
+                // Count the envelope and the root container in addition to the data edges.
+                let opts = std.json.ParseOptions { max_depth: DATA.depth.to_u64() + 2, surrogates: .Reject }
+                let doc = std.json.Doc.parse_bytes_with(buf.view_of()[0..at], opts) catch { _ => fail Failure.Error("invalid JSON") }
+                let frame = doc.to_value()
+                buf.consume(at + 1)
+                return move frame
+            }
+            at += 1
+        }
+        if at == LINE { fail Failure.Error("line too long") }
+        if std.sys.Stdio.read_in_max(mut buf, LINE - at)? == 0 { fail Failure.Error("unexpected EOF") }
+    }
+}
+
+priv fn send(line: str) needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    if line.len() >= LINE { fail Failure.Error("line too long") }
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn grants(value: std.json.Value) -> Vec<hb.AgentTool> fails { Failure } {
+    let .List { items } = value else { fail Failure.Error("expected grants") }
+    if items.len() > 8 { fail Failure.Error("too many grants") }
+    let tools: Vec<hb.AgentTool> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let name = items.get(i).as_str() ?? fail Failure.Error("expected tool name")
+        if name.is_empty() || name.len() > 48 || !std.text.is_ascii_alpha(name.byte(0)) {
+            fail Failure.Error("invalid tool name")
+        }
+        for j in 1..name.len() {
+            if !std.text.is_ascii_alnum(name.byte(j)) && name.byte(j) != '_' { fail Failure.Error("invalid tool name") }
+        }
+        if !seen.insert(name.clone()) { fail Failure.Error("duplicate grant") }
+        tools.push(hb.AgentTool { name: move name, id: i.to_u32() })
+    }
+    move tools
+}
+
+priv struct Request { tool: u32, ticket: hb.HostTicket, args: str }
+priv service Outbox { fn take() -> Vec<Request> }
+
+priv layer Remote: hb.Host, Outbox {
+    let queue: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new(Vec.new<Request>())
+    fn take() -> Vec<Request> { queue.with { mut q => std.mem.take(mut q) } }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}   // Guest print cannot forge a protocol line.
+
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let args = vm.snapshot_args(c, DATA)?
+        let (promise, ticket) = vm.host_pending()?
+        queue.with { mut q => q.push(Request { tool: id, ticket, args: std.json.encode(args) }) }
+        promise
+    }
+}
+
+priv fn serve() needs { std.sys.Stdio, hb.Host, Outbox } fails { Failure, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let .List { items } = receive(mut buf)? else { fail Failure.Error("expected run") }
+    if items.len() != 4 || items.get(0).as_str() != .Some("run") { fail Failure.Error("expected run") }
+    let tools = grants(items.get(1))?
+    let src = items.get(2).as_str() ?? fail Failure.Error("expected source")
+    let limits = hb.Limits { memory_bytes: 16777216, stack_slots: 8192, native_depth: 64, steps: 100000, pending_calls: 4 }
+    let run = hb.AgentRun.start_module(limits, 16, tools, std.bytes.of_str(src), "guest.mjs", "run", items.get(3), DATA)
+    let live: Map<u64, hb.HostTicket> = Map.new()
+    let issued = 0u64
+    let replies = 0u32
+    loop {
+        match run.state() {
+            .Ready => run.pump(16)
+            .Done(_) => break
+            .Failed(reason) => fail Failure.Error(match reason {
+                .Steps => "step limit"
+                .CallLimit => "call limit"
+                .Stalled => "stalled"
+                .Cancelled => "cancelled"
+                .Script(_) => "guest failed"
+            })
+            .Waiting(_) => {
+                // Publish all new requests before blocking. Never expose a VM ticket to the parent.
+                for req in Outbox.take() {
+                    issued += 1
+                    live.insert(issued, req.ticket)
+                    let name = tools[req.tool.to_u64()].name
+                    send("[\"call\",$issued,${std.json.encode(name)},${req.args}]")?
+                }
+                if replies == 32 { fail Failure.Error("reply limit") }
+                replies += 1
+                let .List { items: fields } = receive(mut buf)? else { fail Failure.Error("expected reply") }
+                if fields.len() == 1 && fields.get(0).as_str() == .Some("cancel") { run.abort(); continue }
+                if fields.len() != 3 { fail Failure.Error("expected reply") }
+                let reject = match fields.get(0).as_str() {
+                    .Some("resolve") => false
+                    .Some("reject") => true
+                    _ => fail Failure.Error("expected reply")
+                }
+                let id = fields.get(1).as_u64() ?? fail Failure.Error("invalid id")
+                if id == 0 || id > issued { fail Failure.Error("unknown id") }
+                // Ignore an already answered ID even if the VM has since reused its ticket slot.
+                let .Some(ticket) = live.remove(id) else { continue }
+                let result = try run.settle(ticket) { mut vm => try {
+                    let v = vm.import_data(fields.get(2), DATA)?
+                    if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
+                } }
+                if result.is_err() { fail Failure.Error("invalid ticket") }
+            }
+        }
+    }
+    let result = run.finish { mut vm, answer => try vm.snapshot_data(answer, DATA) }
+    let .Some(.Ok(data)) = result else { fail Failure.Error("invalid result") }
+    send("[\"done\",${data.encode()}]")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, Remote } {
+        try { serve()?; 0u8 } catch {
+            Failure.Error(reason) => {
+                std.sys.Stdio.write_out("[\"error\",${std.json.encode(reason)}]\n") catch { std.sys.IoError { .. } => return 1u8 }
+                1u8
+            }
+            std.sys.IoError { .. } => 1u8
+        }
+    }
+}
