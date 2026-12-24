@@ -1,0 +1,84 @@
+# Differential testing
+
+`tools/differential.py` runs the same JavaScript file in `build/qjs`, which decides what is correct, and in other engines, then reports every observable difference. It needs Python 3.13 and nothing outside the standard library.
+
+```sh
+python3 tools/differential.py                                   # committed cases, qjs against qjs-ng
+python3 tools/differential.py --engine build/hemobyte           # the same cases against hemobyte
+python3 tools/differential.py --engine build/hemobyte tests/differential/cases/core
+python3 tools/differential.py --engine build/hemobyte --generate 500 --profile core --seed 3
+python3 tools/differential.py --engine build/hemobyte a.js dir/ --json build/differential.json
+python3 tests/differential/test_differential.py                 # checks the runner itself
+```
+
+`--engine` can be repeated. `--reference` replaces `build/qjs`, `--timeout` defaults to 10 seconds, and `--json -` writes the report to stdout and the summary to stderr. The exit status is 0 only when every comparison matches, 1 for any other outcome, and 2 for a usage or setup error.
+
+## What an engine must do
+
+The runner calls `engine file.js`, or `engine -m file.mjs` for modules. A `.js` file that starts with `import` or `export` is also a module, which is the rule `build/qjs` applies. The engine needs `print` for strings, a nonzero exit status after an uncaught exception, and the exception on stderr as `Name: message`. It must also write a thrown string to stderr, because the phase check depends on it.
+
+An engine declines a program it cannot run yet by writing `UnsupportedError: reason` to stderr and exiting with status 2. Both are required. The outcome is then `unsupported` with that reason, and it still fails the run.
+
+## What is compared
+
+Each engine runs in its own empty working directory with the same path to the script, a fixed environment (`TZ=UTC`, `LC_ALL=C.UTF-8`) and no stdin. These differences fail a case:
+
+| Difference | Meaning |
+| --- | --- |
+| `stdout` | The bytes differ. The report gives the first differing line. |
+| `exit`, `signal`, `status` | The process ended differently. |
+| `error` | Only one engine reported an exception on stderr. |
+| `error_type` | The names differ, such as `TypeError` and `RangeError`. |
+| `error_phase` | `early` (before the first statement), `runtime`, or `rejection` (an unhandled promise). |
+| `files` | The scripts left different files in the working directory. |
+
+A different message on an uncaught error is only a note, and stack traces are ignored. Messages that a script prints are part of stdout and do count.
+
+To tell an early error from a silent runtime error, the runner repeats a failed run that printed nothing with a `throw` in front of the program. If the marker appears on stderr, the program parsed and linked. In a module, `early` means before the module's own body, so a dependency that throws without printing is also `early`.
+
+## Outcomes
+
+| Outcome | Meaning |
+| --- | --- |
+| `match` | No failing difference. |
+| `mismatch` | At least one difference from the table above. |
+| `unsupported` | The engine declined the program. |
+| `crash` | A signal ended the engine. |
+| `timeout`, `output_limit` | The runner stopped the engine at the time limit or after 8 MiB on one stream. |
+| `inconclusive` | The reference crashed, was stopped, or gave two different answers. Nothing was verified. |
+
+The JSON report holds the outcome, differences, notes and full observation of every comparison, the counts per engine, and SHA-256 values of the engines and scripts. Each process may allocate 1 GiB of data (`--memory`), so a runaway engine cannot exhaust the orb.
+
+## Cases
+
+`cases/core` needs only `print`, and `00` to `02` need no builtins at all. `cases/full` covers conversion order, number formatting, objects, regular expressions, generators, promise order, modules and a small interpreter.
+
+`--generate N` writes N programs to `build/differential/`, named by profile, seed and index. The same three values always give the same program, and the file can be passed back as an input. `core` programs use operators, control flow, functions and exceptions. `full` programs add builtins whose results the specification fixes exactly.
+
+## Real differences between the references
+
+`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree, and hemobyte should match `qjs` there too. Running that directory against `qjs-ng` is a permanent demonstration that mismatches exit nonzero.
+
+| Case | qjs | quickjs-ng |
+| --- | --- | --- |
+| `cyclic_labels.js` | Runs | Rejects the program: `InternalError: invalid opcode` |
+| `string_spread.js` | `{..."ab"}` copies the characters | Gives `{}` |
+| `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
+| `computed_key_order.js` | Converts the key, then evaluates the value | The reverse, against the specification |
+| `proxy_for_in.js` | Checks each key again before visiting it | Checks once, and also reads the prototype |
+| `stack_overflow.js` | `InternalError` | `RangeError` |
+| `print_values.js` | `print(-0)` gives `-0`, `print(1n)` gives `1n`, objects are inspected | Uses `ToString`, and stops at a NUL |
+| `error_messages.js` | `'missing' is not defined` | `missing is not defined` |
+| `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
+| `system_modules.mjs` | `std` | `qjs:std` |
+
+quickjs-ng also runs any plain file that parses as a module in module mode, which makes sloppy scripts strict. The runner detects this and passes `--script`; the report records it as `script_arguments`.
+
+`qjs` itself crashes with SIGSEGV on `tests/module-failed-resolution.js` from quickjs-ng: it imports a cycle that contains a missing module, then imports the other member of the cycle. The runner reports `inconclusive` there.
+
+## Limits
+
+- Error types are read from stderr and must end in `Error`. Other names and thrown values are compared only as notes.
+- Matching `qjs` does not prove conformance, because `qjs` has bugs too. Use test262 for that.
+- Generated programs avoid messages, sort callback counts, deep recursion and inexact math functions such as `Math.sin`.
+- Time and memory use are not compared.
