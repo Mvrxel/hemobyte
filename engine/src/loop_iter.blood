@@ -1,5 +1,7 @@
 /// IterOpen, IterNext, IterClose. A register holds the entire state, including through suspension.
-/// These records have no prototype and are never exposed to JS.
+/// For-in has an iterator without a prototype. For-of has a pair of iterator and next, or for most arrays just the array
+/// iterator, which values made for this loop alone. Then serial is 1 once the loop is over. JS can only see that iterator
+/// through a next getter or a return method on its prototype, and serial changes nothing for it.
 namespace hb
 
 pub fn Vm.loop_open(mut vm: Vm, source: Value, for_in: bool) -> Value needs { hb.Host } fails { Stop } {
@@ -10,6 +12,15 @@ pub fn Vm.loop_open(mut vm: Vm, source: Value, for_in: bool) -> Value needs { hb
     }
     let mark = vm.roots.len()
     defer vm.roots.truncate(mark)
+    let method = vm.iter_method(source)?
+    let it = vm.iter_open_with(source, method)?
+    if method == vm.protos.array_values && vm.direct_next(it) == ARRAY_NEXT { return it.iterator }
+    vm.heap.add_array(NULL, [it.iterator, it.next]) catch { _ => fail vm.full() }
+}
+/// The record that Delegate reads, always a pair.
+fn Vm.loop_open_pair(mut vm: Vm, source: Value) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
     let it = vm.iter_open(source)?
     vm.heap.add_array(NULL, [it.iterator, it.next]) catch { _ => fail vm.full() }
 }
@@ -18,6 +29,13 @@ pub fn Vm.loop_next(mut vm: Vm, record: Value) -> Option<Value> needs { hb.Host 
     if record == UNDEF { return .None }
     let d = vm.heap.objs[record.id().to_u64()].data.to_u64()
     if vm.class_of(record) == .Iterator {
+        if vm.heap.iters[d].kind == ITER_VALUES {
+            if vm.heap.iters[d].serial != 0u64 { return .None }
+            errdefer { vm.heap.iters[d].serial = 1u64 }
+            let value = vm.list_step(record, ARRAY_NEXT)?
+            if value is .None { vm.heap.iters[d].serial = 1u64 }
+            return value
+        }
         errdefer { vm.heap.iters[d].target = UNDEF }
         return vm.for_in_next(d)?
     }
@@ -38,14 +56,16 @@ priv fn Heap.finish_loop(mut h: Heap, d: u64) {
 /// The pending exception itself stays in a register. Clear both slots *before* looking up
 /// return: if that lookup throws, the surrounding handler may close the same record again.
 pub fn Vm.loop_close(mut vm: Vm, record: Value, pending_throw: bool) needs { hb.Host } fails { Stop } {
-    if record == UNDEF || vm.class_of(record) == .Iterator { return }
+    if record == UNDEF { return }
     let d = vm.heap.objs[record.id().to_u64()].data.to_u64()
-    let iterator = vm.heap.arrays[d][0]
+    let single = vm.class_of(record) == .Iterator
+    if single && (vm.heap.iters[d].kind != ITER_VALUES || vm.heap.iters[d].serial != 0u64) { return }
+    let iterator = if single { record } else { vm.heap.arrays[d][0] }
     if iterator == UNDEF { return }
     let mark = vm.roots.len()
     defer vm.roots.truncate(mark)
     vm.root(iterator)
-    vm.heap.finish_loop(d)
+    if single { vm.heap.iters[d].serial = 1u64 } else { vm.heap.finish_loop(d) }
     vm.iter_close(IterRecord { iterator, next: UNDEF }) catch { e => {
         if !pending_throw || e is .Halt(_) { fail e }
     } }
