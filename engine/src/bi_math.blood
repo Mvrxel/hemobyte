@@ -65,6 +65,37 @@ priv fn math_atanh(x: f64) -> f64 {
     (0.5 * (2.0 * a / (1.0 - a)).log1p()).copysign(x)
 }
 
+/// Is the midpoint between adjacent positive doubles y and y+1 above cbrt(x)?
+/// Cube its odd 54-bit significand exactly. The input has zeroes in the low
+/// 64 bits at this scale, so equality of the two high words favors the cube.
+priv fn math_midcube_above(x: u64, y: u64) -> bool {
+    let one = 1u64 << 52
+    let m = 2 * (one | (y & (one - 1))) + 1
+    let square = m.mul_wide(m)
+    let upper = square.hi.mul_wide(m)
+    let (mid, carry) = upper.lo.add_carry(square.lo.mul_hi(m), 0)
+    let hi = upper.hi + carry
+    // x = a * 2^(Ex-1075), midpoint = m * 2^(Ey-1076) for biased exponents.
+    // Drop the low word from both sides. Near the root the shift is 42..46.
+    let shift = (x >> 52) + (3 * 1076 - 1075 - 64) - 3 * (y >> 52)
+    let a = one | (x & (one - 1))
+    let top = a >> (64 - shift)
+    hi > top || (hi == top && mid >= (a << shift))
+}
+
+priv fn math_cbrt(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() { return x }
+    let a = x.abs()
+    // Normalize subnormals by 2^54, then undo 2^18 on the normal result.
+    let small = a < std.f64.MIN_POSITIVE
+    if small { a *= 18_014_398_509_481_984.0 }
+    let y = a.cbrt().to_bits()
+    while math_midcube_above(a.to_bits(), y - 1) { y -= 1 }
+    while !math_midcube_above(a.to_bits(), y) { y += 1 }
+    if small { y -= 18u64 << 52 }
+    std.f64.from_bits(y).copysign(x)
+}
+
 /// QuickJS xorshift64*: only the unmultiplied state feeds the next draw.
 priv fn math_random(mut vm: Vm) -> f64 needs { hb.Host } {
     let x = vm.random_state
@@ -228,7 +259,7 @@ pub fn math_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
         .Log1p => x.log1p()
         .Log2 => x.log2()
         .Log10 => x.log10()
-        .Cbrt => x.cbrt()
+        .Cbrt => math_cbrt(x)
         .F16round => x.to_f16().to_f64()
         .Fround => x.to_f32().to_f64()
         .Imul => {
