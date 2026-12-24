@@ -1,0 +1,146 @@
+/// One queue per shared backing. Only numeric identities cross agent boundaries.
+/// The backing mutex protects these entries and the expected-value comparison.
+namespace hb
+
+@derive(Copy)
+priv struct WaitRegistration { owner: u64, at: u64 }
+
+pub struct SharedWaiters {
+    priv next: u64 = 0
+    priv order: Vec<u64> = []
+    priv active: Map<u64, WaitRegistration> = Map.new()
+}
+
+fn SharedWaiters.enqueue(mut q: SharedWaiters, owner: u64, at: u64) -> u64 {
+    q.next += 1
+    q.active.insert(q.next, WaitRegistration { owner, at })
+    q.order.push(q.next)
+    q.next
+}
+
+// Keep cancelled tickets out of the hot path without shifting a whole vector on
+// each timeout. Never reuse a ticket: the owner may not have observed its wake yet.
+priv fn SharedWaiters.trim(mut q: SharedWaiters) {
+    if q.active.is_empty() {
+        q.order = []
+        q.active = Map.new()
+    } else if q.order.len() > 2 * q.active.len() {
+        q.order.retain { t => q.active.contains(t) }
+    }
+}
+
+pub fn SharedWaiters.cancel_owner(mut q: SharedWaiters, owner: u64) {
+    q.active.retain { _, w => w.owner != owner }
+    q.trim()
+}
+
+// Unlink exactly once. A missing ticket means notify already won the race.
+fn SharedWaiters.poll(mut q: SharedWaiters, ticket: u64, expired: bool) -> Option<bool> {
+    if !q.active.contains(ticket) { return .Some(true) }
+    if !expired { return .None }
+    let _ = q.active.remove(ticket)
+    q.trim()
+    .Some(false)
+}
+
+// All selected tickets at this address form a range in registration order.
+// A single permit per destination suffices: each owner checks all its tickets.
+priv struct Signals { count: u64 = 0, agents: u64 = 0, first: u64 = 0, last: u64 = 0 }
+
+priv fn SharedWaiters.notify(mut q: SharedWaiters, at: u64, limit: u64) -> Signals {
+    let sent = Signals {}
+    for t in q.order {
+        if sent.count == limit { break }
+        if q.active.lookup(t) is .Some(w) && w.at == at {
+            let _ = q.active.remove(t)
+            if sent.count == 0 { sent.first = t }
+            sent.last = t
+            sent.agents = sent.agents | (1u64 << w.owner)
+            sent.count += 1
+        }
+    }
+    q.trim()
+    sent
+}
+
+/// Publish prior local waits in registration order before the first message
+/// carrying this backing becomes visible. No JS values leave the owning heap.
+pub fn Vm.share_waiters(mut vm: Vm, buffer: Value, id: u64) needs { hb.Host } fails { Stop } {
+    if vm.heap.waiters.entries.is_empty() { return }
+    let owner = Host.worker_id()
+    let s = shared_ref(id)?
+    defer std.sync.Shared.release_mutex(move s)
+    s.with_mutex { mut block =>
+        for i in 0..vm.heap.waiters.entries.len() {
+            let w = vm.heap.waiters.entries[i]
+            if w.buffer == buffer && w.ticket is .Local {
+                vm.heap.waiters.entries[i].ticket = .Shared(block.waiters.enqueue(owner, w.at))
+                vm.heap.waiters.shared += 1
+            }
+        }
+    }
+}
+
+// A concurrent write may invalidate an earlier check made before allocating
+// the promise. Compare and register in one critical section or return zero.
+fn register_wait(id: u64, at: u64, kind: ViewKind, expected: u64) -> u64 needs { hb.Host } fails { Stop } {
+    let owner = Host.worker_id()
+    let s = shared_ref(id)?
+    defer std.sync.Shared.release_mutex(move s)
+    s.with_mutex { mut block =>
+        if load_bits(block.bytes, at, kind, true) != expected { return 0u64 }
+        block.waiters.enqueue(owner, at)
+    }
+}
+
+fn poll_wait(id: u64, ticket: u64, expired: bool) -> Option<bool> needs { hb.Host } {
+    let .Some(s) = Host.shared_block(id) else { return .Some(false) }
+    defer std.sync.Shared.release_mutex(move s)
+    s.with_mutex { mut block => block.waiters.poll(ticket, expired) }
+}
+
+fn Vm.notify_shared(mut vm: Vm, id: u64, at: u64, count: f64) -> u64 needs { hb.Host } fails { Stop } {
+    vm.poll()?
+    let s = shared_ref(id)?
+    let result: Option<Signals> = s.with_mutex { mut block =>
+        let cost = block.waiters.order.len()
+        if vm.fuel < cost { return .None }
+        vm.fuel -= cost
+        let limit = if count >= cost.to_f64() { cost } else { count.to_u64() }
+        .Some(block.waiters.notify(at, limit))
+    }
+    std.sync.Shared.release_mutex(move s)
+    let .Some(sent) = result else { fail Stop.Halt(.Steps) }
+    let owner = Host.worker_id()
+    let agents = sent.agents
+    let i = 0u64
+    while agents != 0 {
+        if agents & 1 != 0 {
+            if i == owner { let _ = vm.wake_waiters(.Shared(id, at, sent.first, sent.last)) }
+            else { Host.signal_worker(i) }
+        }
+        agents = agents >> 1
+        i += 1
+    }
+    sent.count
+}
+
+/// Only worker agents may park. Message signals and unrelated notifies are
+/// spurious wakeups for this ticket, so recheck against the original deadline.
+fn Vm.blocking_wait(mut vm: Vm, backing: Option<u64>, at: u64, kind: ViewKind, expected: u64, deadline: u64) -> Value needs { hb.Host } fails { Stop } {
+    let ticket = 0u64
+    if backing is .Some(id) {
+        ticket = register_wait(id, at, kind, expected)?
+        if ticket == 0 { return vm.new_text(.Latin1(b"not-equal"))? }
+    }
+    loop {
+        vm.poll()?
+        let now = Host.monotonic_ms()
+        let expired = deadline != 0 && now >= deadline
+        if backing is .Some(id) && poll_wait(id, ticket, expired) is .Some(ok) && ok {
+            return vm.new_text(.Latin1(b"ok"))?
+        }
+        if expired { return vm.new_text(.Latin1(b"timed-out"))? }
+        Host.park_worker(if deadline == 0 { std.u64.MAX } else { deadline - now })
+    }
+}

@@ -45,13 +45,63 @@ pub fn Heap.element_value(mut h: Heap, kind: ViewKind, bits: u64) -> Value fails
     }
 }
 
-/// The element at byte `at` of h.buffers[buffer], both from a ViewRange that is still current.
+// The host lends an owning reference so no arena lock spans the operation.
+// No coercion, callback, host I/O or collector runs under the backing lock.
+fn shared_ref(id: u64) -> std.sync.Shared<std.sync.Mutex<SharedBlock>> needs { hb.Host } fails { Stop } {
+    let .Some(b) = Host.shared_block(id) else { fail Stop.Halt(.Internal) }
+    move b
+}
+
+fn Buffer.read_bits(b: Buffer, at: u64, kind: ViewKind, little: bool) -> u64 needs { hb.Host } fails { Stop } {
+    let .Some(id) = b.backing else { return load_bits(b.bytes, at, kind, little) }
+    let ref = shared_ref(id)?
+    defer std.sync.Shared.release_mutex(move ref)
+    ref.with_mutex { mut block => load_bits(block.bytes, at, kind, little) }
+}
+
+fn Heap.write_bits(mut h: Heap, kind: ViewKind, buffer: u64, at: u64, little: bool, bits: u64) needs { hb.Host } fails { Stop } {
+    let .Some(id) = h.buffers[buffer].backing else { h.store_element(kind, buffer, at, little, bits); return }
+    let ref = shared_ref(id)?
+    defer std.sync.Shared.release_mutex(move ref)
+    ref.with_mutex { mut block => store_bits(mut block.bytes, at, kind, little, bits) }
+}
+
+fn Vm.read_element(mut vm: Vm, kind: ViewKind, buffer: u64, at: u64, little: bool) -> Value needs { hb.Host } fails { Stop } {
+    let bits = vm.heap.buffers[buffer].read_bits(at, kind, little)?
+    vm.heap.element_value(kind, bits) catch { _ => fail vm.full() }
+}
+
+pub fn Buffer.read_bytes(b: Buffer, start: u64, end: u64) -> Vec<u8> needs { hb.Host } fails { Stop } {
+    let .Some(id) = b.backing else { return b.bytes[start..end].to_vec() }
+    let ref = shared_ref(id)?
+    defer std.sync.Shared.release_mutex(move ref)
+    ref.with_mutex { mut block => block.bytes[start..end].to_vec() }
+}
+
+pub fn Buffer.write_bytes(mut b: Buffer, start: u64, bytes: [u8]) needs { hb.Host } fails { Stop } {
+    let end = start + bytes.len()
+    let .Some(id) = b.backing else {
+        let dest = b.bytes.slice_mut(start, end)
+        let _ = dest.copy_from(bytes)
+        return
+    }
+    let ref = shared_ref(id)?
+    defer std.sync.Shared.release_mutex(move ref)
+    ref.with_mutex { mut block =>
+        let dest = block.bytes.slice_mut(start, end)
+        let _ = dest.copy_from(bytes)
+    }
+}
+
+/// Local heap only. JS access to a published buffer must use Vm.read_element/Heap.write_bits.
 @inline
 pub fn Heap.load_element(mut h: Heap, kind: ViewKind, buffer: u64, at: u64, little: bool) -> Value fails { Full } {
+    if h.buffers[buffer].backing.is_some() { fail Full {} }
     h.element_value(kind, load_bits(h.buffers[buffer].bytes, at, kind, little))?
 }
 @inline
 pub fn Heap.store_element(mut h: Heap, kind: ViewKind, buffer: u64, at: u64, little: bool, bits: u64) {
+    assert h.buffers[buffer].backing.is_none()
     store_bits(mut h.buffers[buffer].bytes, at, kind, little, bits)
 }
 

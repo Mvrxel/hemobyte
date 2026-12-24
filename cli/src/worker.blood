@@ -14,7 +14,7 @@ priv const MAIL_BYTES: u64 = 32 * 1024 * 1024
 priv enum Part {
     Undefined, Null, Bool(bool), Number(f64), Big(std.bigint.BigInt), String(hb.Text)
     Object(Vec<(hb.Text, u64)>), Array(Vec<u64>), Box(bool, u64)
-    Buffer(Vec<u8>, u64), Typed(hb.ViewKind, u64, u64, u64)
+    Buffer(Vec<u8>, u64), Shared(u64, u64), Typed(hb.ViewKind, u64, u64, u64)
 }
 struct Message { parts: Vec<Part>, bytes: u64 }
 priv struct Writer {
@@ -86,7 +86,10 @@ priv fn Writer.part(mut w: Writer, mut vm: hb.Vm, v: hb.Value) -> Part fails { h
         }
         .Date | .Number | .Boolean | .String | .BigInt => .Box(vm.class_of(v) == .Date, w.add(mut vm, vm.heap.cells[d])?)
         .ArrayBuffer => {
-            if vm.heap.buffers[d].shared { fail vm.unsupported("Worker SharedArrayBuffer sharing") }
+            if vm.heap.buffers[d].shared {
+                if vm.heap.buffers[d].max != hb.NO_MAX { fail vm.unsupported("growable SharedArrayBuffer messaging") }
+                return .Shared(0, 0)
+            }
             if vm.heap.buffers[d].detached { fail vm.error(.Type, "ArrayBuffer is detached") }
             w.charge(mut vm, vm.heap.buffers[d].bytes.len())?
             .Buffer(vm.heap.buffers[d].bytes.clone(), vm.heap.buffers[d].max)
@@ -94,7 +97,6 @@ priv fn Writer.part(mut w: Writer, mut vm: hb.Vm, v: hb.Value) -> Part fails { h
         .TypedArray | .DataView => {
             let view = vm.heap.views[d]
             let .Some(range) = vm.heap.view_range(v) else { fail vm.error(.Type, "ArrayBuffer is detached or resized") }
-            if vm.heap.buffers[range.buffer].shared { fail vm.unsupported("Worker SharedArrayBuffer sharing") }
             if view.kind == .Bytes { fail vm.error(.Type, "unsupported object class") }
             .Typed(view.kind, view.offset, range.len, w.add(mut vm, view.buffer)?)
         }
@@ -102,13 +104,29 @@ priv fn Writer.part(mut w: Writer, mut vm: hb.Vm, v: hb.Value) -> Part fails { h
     }
 }
 
-priv fn snapshot(mut vm: hb.Vm, v: hb.Value) -> Message fails { hb.Stop } {
+priv fn snapshot(mut vm: hb.Vm, v: hb.Value) -> Message needs { hb.Host, SharedArena } fails { hb.Stop } {
     let w = Writer {}
     let _ = w.add(mut vm, v)?
     let parts: Vec<Part> = []
     while parts.len() < w.todo.len() {
         let item = w.todo[parts.len()]
         parts.push(w.part(mut vm, item)?)
+    }
+    // Validate the entire graph before moving any bytes. Repeated posts and
+    // replies use the same arena ID, even when the original VM has exited.
+    for i in 0..parts.len() {
+        if !(parts[i] is .Shared(_, _)) { continue }
+        let buffer = w.todo[i]
+        let d = vm.heap.objs[buffer.id().to_u64()].data.to_u64()
+        if vm.heap.buffers[d].backing.is_none() {
+            let len = vm.heap.buffers[d].bytes.len()
+            let .Some(id) = SharedArena.promote(mut vm.heap.buffers[d].bytes) else { fail vm.error(.Range, "shared buffer budget exhausted") }
+            vm.heap.buffers[d].backing = .Some(id)
+            vm.heap.buffers[d].shared_len = len
+            vm.share_waiters(buffer, id)?
+        }
+        let .Some(id) = vm.heap.buffers[d].backing else { fail hb.Stop.Halt(.Internal) }
+        parts[i] = .Shared(id, vm.heap.buffers[d].shared_len)
     }
     Message { parts: move parts, bytes: w.bytes }
 }
@@ -133,6 +151,7 @@ priv fn restore(mut vm: hb.Vm, move msg: Message) -> hb.Value fails { hb.Stop } 
             .Number(n) => hb.Value.num(n)
             .Big(x) => vm.new_big(move x)?
             .String(s) => vm.new_text(move s)?
+            .Shared(id, len) => vm.heap.attach_shared(vm.protos.shared_array_buffer, id, len) catch { _ => fail vm.error(.Internal, "out of memory") }
             .Buffer(bytes, max) => {
                 let b = vm.heap.attach_buffer(vm.protos.array_buffer, move bytes) catch { _ => fail vm.error(.Internal, "out of memory") }
                 let d = vm.heap.objs[b.id().to_u64()].data.to_u64()
@@ -234,7 +253,9 @@ shareable service Workers {
     fn pending() -> bool
     fn start() -> Option<Launch>
     fn post(move letter: Envelope) -> bool
-    fn poll(id: u64, active: u64) -> Receive
+    fn poll(id: u64, active: u64, shared_wait: bool) -> Receive
+    fn drain(id: u64)
+    fn signal(id: u64)
     fn wait(id: u64, ms: u64)
     fn done(id: u64, code: u8)
     fn stopping() -> bool
@@ -277,10 +298,11 @@ layer WorkerBus: Workers {
         if ok { wake[to].release(1) }
         ok
     }
-    fn poll(id: u64, active: u64) -> Receive {
-        // Drain old signals before checking the queue. A post racing either
-        // the check or the subsequent sleep always leaves a permit behind.
+    fn signal(id: u64) { wake[id].release(1) }
+    fn drain(id: u64) {
         let _ = wake[id].try_acquire(wake[id].available_permits())
+    }
+    fn poll(id: u64, active: u64, shared_wait: bool) -> Receive {
         hub.with { mut h =>
             if id == 0 && h.failed != 0 { return .Failed(h.failed) }
             for i in 0..h.mail.len() {
@@ -290,7 +312,13 @@ layer WorkerBus: Workers {
                     return .Ready(move e)
                 }
             }
-            if active & h.closed == active { .Idle } else { .Waiting }
+            if active & h.closed != active { return .Waiting }
+            // A shared waiter needs no onmessage handler. Check the bell as well:
+            // the last worker may have signalled and exited during this turn.
+            if shared_wait && (id != 0 || h.closed != (2u64 << h.count) - 2 || wake[id].available_permits() != 0) {
+                return .Waiting
+            }
+            .Idle
         }
     }
     fn wait(id: u64, ms: u64) {
@@ -341,7 +369,7 @@ fn install_worker(mut vm: hb.Vm, exports: hb.Value) needs { Ports } fails { hb.S
     vm.constant(exports, "Worker", ctor, hb.PF_DATA)?
 }
 
-fn worker_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Ports, Workers } fails { hb.Stop } {
+fn worker_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Ports, Workers, SharedArena } fails { hb.Stop } {
     let arg = vm.arg(c, 0)
     if id == WORKER {
         if c.new_target == hb.UNDEF { fail vm.error(.Type, "must be called with new") }
@@ -390,7 +418,7 @@ fn worker_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, 
 // after every message, including a handler that replaces or clears itself.
 fn worker_event(mut vm: hb.Vm, timer: Poll) -> bool needs { hb.Host, Ports, Workers, std.sys.Stdio, ExitStatus } fails { hb.EvalError } {
     let owner = Ports.id()
-    match Workers.poll(owner, Ports.active()) {
+    match Workers.poll(owner, Ports.active(), vm.has_shared_waits()) {
         .Idle => false
         .Waiting => {
             Workers.wait(owner, match timer { .Wait(ms) => ms, _ => 10_000u64 })
@@ -415,10 +443,11 @@ fn worker_event(mut vm: hb.Vm, timer: Poll) -> bool needs { hb.Host, Ports, Work
     }
 }
 
-priv fn child(work: Launch, pid: u32, steps: u64, directory: str) needs { Workers, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+priv fn child(work: Launch, pid: u32, steps: u64, directory: str) needs { Workers, SharedArena, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     provide { AgentPorts(work.id), TimerQueue, PipeTable, ShellExit, CurrentProcess(pid), ShellFiles(directory.clone()), shell.Output } {
         defer Files.close_all()
         let result = child_module(work.name, steps)
+        SharedArena.cancel_waits(work.id)
         Workers.done(work.id, result)
     }
 }
@@ -450,7 +479,7 @@ priv fn child_module(name: str, steps: u64) -> u8 needs { hb.Host, Ports, Worker
 
 /// Each new worker gets a scoped OS pool task when the parent yields. The
 /// parent stays on this thread; every exit wakes and joins all child tasks.
-fn run_parent(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, Pipes, std.sys.Clock, std.sys.Stdio, Ports, Workers, ExitStatus, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files } fails { hb.EvalError } {
+fn run_parent(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, Pipes, std.sys.Clock, std.sys.Stdio, Ports, Workers, SharedArena, ExitStatus, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files } fails { hb.EvalError } {
     run_events(mut vm, name, module)?
     let .Some(work) = Workers.start() else { return }
     let pid = ProcessId.get()

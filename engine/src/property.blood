@@ -21,7 +21,11 @@ fn Vm.own(mut vm: Vm, id: u32, k: Key) -> Option<Prop> needs { hb.Host } fails {
     if vm.heap.objs[id.to_u64()].class == .Proxy { fail vm.unsupported("raw property lookup on Proxy") }
     if vm.heap.objs[id.to_u64()].flags & OF_MODULE != 0 { vm.ensure_module(id, k)? }
     if vm.heap.objs[id.to_u64()].flags & OF_LAZY != 0u8 && (k == K_LENGTH || k == K_NAME || k == K_PROTOTYPE) { vm.settle(id)? }
-    let prop = vm.heap.get_own(id, k) catch { _ => fail vm.full() }
+    if vm.heap.element_place(id, k) is .Some(e) {
+        let value = vm.read_element(e.kind, e.buffer, e.at, true)?
+        return .Some(Prop { holder: id, slot: NO_ID, flags: e.flags, value })
+    }
+    let prop = vm.heap.non_element_own(id, k) catch { _ => fail vm.full() }
     if prop is .Some(p) && p.value == UNINIT {
         let name = vm.key_value(k)?
         fail vm.not_ready(name)
@@ -195,11 +199,17 @@ fn Vm.refuse(mut vm: Vm, r: Refusal, k: Key) fails { Stop } {
     }
 }
 
-/// Element i of a typed array as it is now. UNDEF when i is out of range or the view has lost its bytes.
+/// Element i of a local typed array. Published buffers require the owning host.
 pub fn Vm.element_get(mut vm: Vm, o: Value, i: u64) -> Value fails { Stop } {
     if i >= INDEX_BIT.to_u64() { return UNDEF }
     let .Some(e) = vm.heap.element_place(o.id(), Key { raw: INDEX_BIT | i.to_u32() }) else { return UNDEF }
+    if vm.heap.buffers[e.buffer].backing.is_some() { fail vm.error(.Type, "shared bytes require the owning host") }
     vm.heap.load_element(e.kind, e.buffer, e.at, true) catch { _ => fail vm.full() }
+}
+fn Vm.typed_get(mut vm: Vm, o: Value, i: u64) -> Value needs { hb.Host } fails { Stop } {
+    if i >= INDEX_BIT.to_u64() { return UNDEF }
+    let .Some(e) = vm.heap.element_place(o.id(), Key { raw: INDEX_BIT | i.to_u32() }) else { return UNDEF }
+    vm.read_element(e.kind, e.buffer, e.at, true)?
 }
 /// The place in Heap.buffers of the buffer a typed array or DataView looks at.
 @inline fn Vm.view_buffer(vm: Vm, o: Value) -> u64 {
@@ -212,7 +222,7 @@ pub fn Vm.element_set(mut vm: Vm, o: Value, i: u64, v: Value) needs { hb.Host } 
     if vm.heap.buffers[vm.view_buffer(o)].immutable { fail vm.error(.Type, "ArrayBuffer is immutable") }
     let bits = vm.element_bits(kind, v)?
     if i >= INDEX_BIT.to_u64() { return }
-    if vm.heap.element_place(o.id(), Key { raw: INDEX_BIT | i.to_u32() }) is .Some(e) { vm.heap.store_element(kind, e.buffer, e.at, true, bits) }
+    if vm.heap.element_place(o.id(), Key { raw: INDEX_BIT | i.to_u32() }) is .Some(e) { vm.heap.write_bits(kind, e.buffer, e.at, true, bits)? }
 }
 /// Assign to any numeric name of a typed array. v converts even when no element has that name.
 fn Vm.store_numeric(mut vm: Vm, o: Value, k: Key, v: Value) needs { hb.Host } fails { Stop } {
@@ -225,7 +235,7 @@ pub fn Vm.define_element(mut vm: Vm, o: Value, k: Key, d: Desc) -> bool needs { 
     if !e.allows(d) { return false }
     if d.has & DH_VALUE == 0u8 { return true }
     if e.flags & PF_WRITE == 0u8 {
-        let now = vm.heap.load_element(e.kind, e.buffer, e.at, true) catch { _ => fail vm.full() }
+        let now = vm.read_element(e.kind, e.buffer, e.at, true)?
         return vm.heap.same(d.value, now)
     }
     vm.store_numeric(o, k, d.value)?

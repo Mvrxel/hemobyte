@@ -2,11 +2,21 @@
 /// A view holds no address, only its buffer's id, so nothing needs updating when a buffer is resized or detached.
 namespace hb
 
-/// Obj.data of a Class.ArrayBuffer. Read and write elements of bytes freely, but only this file may change its length.
+/// One mutex covers every byte access, including atomic check-and-register.
+/// The shell owns the handles. No VM-local values belong in the shared block.
+pub struct SharedBlock { bytes: Vec<u8>, id: u64, waiters: SharedWaiters = SharedWaiters {} }
+
+/// Obj.data of a Class.ArrayBuffer. Only this file may change a local buffer's length.
 /// max is maxByteLength, or NO_MAX for a buffer that cannot be resized. Detaching keeps it.
 /// immutable: every built-in that would change the bytes or detach the buffer must throw a TypeError instead.
-/// shared: a single agent's SharedArrayBuffer. Its views share these bytes; it cannot detach or shrink.
-pub struct Buffer { bytes: Vec<u8>, max: u64, detached: bool, immutable: bool = false, shared: bool = false }
+/// shared: a SharedArrayBuffer, which cannot detach or shrink. A fixed SAB
+/// sent to a worker moves its bytes to backing; its length never changes.
+pub struct Buffer {
+    bytes: Vec<u8>, max: u64, detached: bool, immutable: bool = false, shared: bool = false
+    backing: Option<u64> = .None, shared_len: u64 = 0
+}
+
+@inline pub fn Buffer.byte_length(b: Buffer) -> u64 { if b.backing.is_some() { b.shared_len } else { b.bytes.len() } }
 pub const NO_MAX: u64 = std.u64.MAX
 /// QuickJS's limit. A built-in reports a longer one as a RangeError before calling.
 pub const MAX_BUFFER: u64 = 2147483647u64
@@ -30,11 +40,21 @@ pub fn ViewKind.width(k: ViewKind) -> u64 {
 pub struct View { buffer: Value, offset: u64, length: u64, kind: ViewKind }
 pub const TRACKS: u64 = std.u64.MAX
 
-/// Element i of a view starts at h.buffers[buffer].bytes[from + i * width], for i below len.
+/// Element i starts at byte from + i * width in the local or published buffer, for i below len.
 @derive(Copy, Eq, Show)
 pub struct ViewRange { buffer: u64, from: u64, len: u64 }
 
-fn Buffer.heap_bytes(b: Buffer) -> u64 { std.mem.size_of<Buffer>() + b.bytes.cap() }
+fn Buffer.heap_bytes(b: Buffer) -> u64 { std.mem.size_of<Buffer>() + b.bytes.cap() + b.shared_len }
+
+/// Attach a fresh wrapper around a worker's fixed shared backing. Charge
+/// the live length to this heap just like the sender's original allocation.
+pub fn Heap.attach_shared(mut h: Heap, proto: Value, id: u64, len: u64) -> Value fails { Full } {
+    if len > MAX_BUFFER { fail Full {} }
+    let b = Buffer { bytes: [], max: NO_MAX, detached: false, shared: true, backing: .Some(id), shared_len: len }
+    let v = h.place(.ArrayBuffer, proto, next_data(h.buffers, h.free_buffers), 0u8, b.heap_bytes())?
+    put_data(mut h.buffers, mut h.free_buffers, move b)
+    v
+}
 
 /// A new buffer of len zeros. It is charged before the memory is taken.
 pub fn Heap.add_buffer(mut h: Heap, proto: Value, len: u64, max: u64) -> Value fails { Full } {
@@ -131,7 +151,7 @@ pub fn Heap.add_view(mut h: Heap, class: Class, proto: Value, view: View) -> Val
 pub fn Heap.view_range(h: Heap, v: Value) -> Option<ViewRange> {
     let w = h.views[h.objs[v.id().to_u64()].data.to_u64()]
     let buffer = h.objs[w.buffer.id().to_u64()].data.to_u64()
-    let end = h.buffers[buffer].bytes.len()
+    let end = h.buffers[buffer].byte_length()
     if h.buffers[buffer].detached || w.offset > end { return .None }
     let room = (end - w.offset) / w.kind.width()
     if w.length != TRACKS && w.length > room { return .None }

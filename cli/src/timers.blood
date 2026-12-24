@@ -126,20 +126,23 @@ fn timer_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, T
 
 fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, Pipes, std.sys.Clock, std.sys.Stdio, Ports, Workers, ExitStatus } fails { hb.EvalError } {
     loop {
+        // Drain before both the waiter and message checks. A racing notify or post
+        // then either appears in this checkpoint or leaves a permit for sleep.
+        Workers.drain(Ports.id())
         if module { vm.run_module_jobs(name)? } else { vm.run_jobs()? }
         if Workers.stopping() || (Ports.id() == 0 && Workers.pending()) { return }
         let now = clock_ms()
         let next = Timers.poll(now)
         if !(next is .Ready(_)) && Pipes.ready() is .Some(h) { next = .Ready(.Handler(move h)) }
         if !(next is .Ready(_)) {
-            // A finite atomic wait can wake an active loop, but never keeps it alive by itself.
+            // Local waits need another event source. A shared wait can wake on a peer's signal.
             let wait = match next { .Wait(ms) => ms, _ => 10_000u64 }
             if vm.next_wait_deadline() is .Some(due) {
                 if due <= now { continue }
                 wait = std.num.min(wait, due - now)
             }
-            if Ports.active() != 0 && worker_event(mut vm, .Wait(wait))? { continue }
-            if next is .Empty { return }
+            if (Ports.active() != 0 || vm.has_shared_waits()) && worker_event(mut vm, .Wait(wait))? { continue }
+            if next is .Empty && !(vm.has_shared_waits() && vm.next_wait_deadline().is_some()) { return }
             Workers.wait(Ports.id(), wait)
             continue
         }
