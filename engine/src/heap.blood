@@ -1,0 +1,241 @@
+/// Storage for everything a script allocates. Runs no JS and needs no Host, so nothing here can re-enter the interpreter.
+namespace hb
+
+/// The memory limit was reached. The core turns this into a catchable `InternalError: out of memory`.
+@derive(Copy, Eq, Show)
+pub struct Full {}
+
+/// Field names and types of Obj and Shape are frozen: the interpreter reads them inline.
+pub struct Obj { shape: u32, data: u32, class: Class, flags: u8, slots: Vec<Value> }
+pub const OF_FIXED: u8 = 1u8      // not extensible
+pub const OF_PROTO: u8 = 2u8      // used as a prototype: a change must bump Heap.proto_epoch
+pub const OF_CALLABLE: u8 = 4u8
+
+/// keys[i] lives in slots[i] with attributes flags[i]. An accessor slot holds a cell pair id in Heap.pairs.
+pub struct Shape { proto: Value, keys: Vec<Key>, flags: Vec<u8>, dictionary: bool }
+
+/// Obj.data of a Class.Function. code NO_ID: native `native`, or a bound function when target is an object.
+pub struct Func { code: u32, native: u16, cells: Vec<u32>, this: Value, target: Value, bound: Vec<Value>, home: Value }
+
+/// What is known about string id i without its units. left NO_ID: texts[i] holds the units.
+/// Otherwise the string is left followed by right, two string ids, and texts[i] is empty.
+/// key is the cached Key.raw, 0 until Heap.key first computes it.
+@derive(Copy)
+struct Str { len: u32, left: u32, right: u32, key: u32 }
+
+pub struct Heap {
+    objs: Vec<Obj>, shapes: Vec<Shape>, cells: Vec<Value>, texts: Vec<Text>
+    arrays: Vec<Vec<Value>>    // Obj.data of a Class.Array; HOLE marks an absent element
+    funcs: Vec<Func>, pairs: Vec<(Value, Value)>
+    strs: Vec<Str>             // parallel to texts
+    atoms: Vec<Value>          // Key.raw below 2^31 indexes this. Entry 0 is unused, so Key 0 is never a real key.
+    atom_hash: Vec<u32>        // parallel to atoms
+    atom_index: Vec<u32>       // open addressing, power of two, 0 is empty
+    proto_shapes: Map<u64, u32>  // prototype Value.raw to the shape of an object with no properties
+    proto_epoch: u32, bytes: u64, limit: u64
+}
+
+/// QuickJS's longest string. The core reports a longer one as `string too long` before calling join.
+pub const MAX_TEXT: u64 = 1073741823u64
+/// Joins up to this many units copy; longer ones make a rope. A starting point, not a measured one.
+const FLAT_JOIN: u64 = 64u64
+const INDEX_BIT: u32 = 0x8000_0000u32
+const STR_BYTES: u64 = std.mem.size_of<Text>() + std.mem.size_of<Str>()
+
+/// memory_bytes 0 means unlimited.
+pub fn Heap.new(memory_bytes: u64) -> Heap {
+    Heap {
+        objs: [], shapes: [], cells: [], texts: [], arrays: [], funcs: [], pairs: []
+        strs: [], atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(256u64, 0u32), proto_shapes: Map.new()
+        proto_epoch: 0u32, bytes: 0u64, limit: if memory_bytes == 0u64 { std.u64.MAX } else { memory_bytes }
+    }
+}
+
+/// Account for n bytes. Fails past the limit and changes nothing.
+@inline
+pub fn Heap.charge(mut h: Heap, n: u64) fails { Full } {
+    if h.bytes > h.limit || n > h.limit - h.bytes { fail Full {} }
+    h.bytes += n
+}
+
+fn Text.heap_bytes(t: Text) -> u64 { match t { .Latin1(b) => b.cap(), .Utf16(u) => u.cap() * 2u64 } }
+
+/// t must be canonical, as every function in prim returns it.
+pub fn Heap.add_text(mut h: Heap, move t: Text) -> Value fails { Full } {
+    let len = t.len()
+    if len > MAX_TEXT { fail Full {} }
+    h.charge(STR_BYTES + t.heap_bytes())?
+    h.texts.push(move t)
+    h.strs.push(Str { len: len.to_u32(), left: NO_ID, right: NO_ID, key: 0u32 })
+    Value { raw: (TAG_STR << 48u64) | (h.strs.len() - 1u64) }
+}
+
+/// Length without flattening.
+@inline pub fn Heap.text_len(h: Heap, v: Value) -> u64 { h.strs[v.id().to_u64()].len.to_u64() }
+
+/// String concatenation. Precondition: both are strings. May store a rope.
+pub fn Heap.join(mut h: Heap, a: Value, b: Value) -> Value fails { Full } {
+    let n = h.text_len(a) + h.text_len(b)
+    if h.text_len(a) == 0u64 { return b }
+    if h.text_len(b) == 0u64 { return a }
+    if n > MAX_TEXT { fail Full {} }
+    if n <= FLAT_JOIN {
+        // Strings this short are never ropes.
+        let t = h.texts[a.id().to_u64()].concat(h.texts[b.id().to_u64()])
+        return h.add_text(move t)?
+    }
+    // Only the node is charged now, but a string that could never be flattened within the limit is refused.
+    if h.bytes > h.limit || n > h.limit - h.bytes { fail Full {} }
+    h.charge(STR_BYTES)?
+    h.texts.push(Text.Latin1([]))
+    h.strs.push(Str { len: n.to_u32(), left: a.id(), right: b.id(), key: 0u32 })
+    Value { raw: (TAG_STR << 48u64) | (h.strs.len() - 1u64) }
+}
+
+/// Precondition: is_str. Flattens a rope first. To read two strings at once, call this on each and then use Heap.flat.
+pub fn Heap.text(mut h: Heap, v: Value) -> view Text {
+    if h.strs[v.id().to_u64()].left != NO_ID { h.flatten(v.id()) }
+    h.texts[v.id().to_u64()]
+}
+
+/// Precondition: is_str and already flat, because Heap.text, Heap.key or Heap.add_text saw it.
+@inline
+pub fn Heap.flat(h: Heap, v: Value) -> view Text {
+    assert h.strs[v.id().to_u64()].left == NO_ID
+    h.texts[v.id().to_u64()]
+}
+
+/// Cannot fail: join already refused a string larger than the room left, so this overshoots by at most one string
+/// and the next charge fails.
+fn Heap.flatten(mut h: Heap, id: u32) {
+    let len = h.strs[id.to_u64()].len.to_u64()
+    let narrow: Vec<u8> = Vec.with_capacity(len)
+    let wide: Vec<u16> = []
+    let is_wide = false
+    let todo: Vec<u32> = [id]
+    while todo.len() > 0u64 {
+        let at = todo[todo.len() - 1u64].to_u64()
+        todo.truncate(todo.len() - 1u64)
+        let s = h.strs[at]
+        if s.left != NO_ID {
+            todo.push(s.right)
+            todo.push(s.left)
+            continue
+        }
+        match h.texts[at] {
+            .Latin1(b) => {
+                if is_wide { for x in b { wide.push(x.to_u16()) } } else { narrow.append_copy(b) }
+            }
+            .Utf16(u) => {
+                if !is_wide {
+                    is_wide = true
+                    wide.reserve(len)
+                    for x in narrow { wide.push(x.to_u16()) }
+                    narrow = []
+                }
+                wide.append_copy(u)
+            }
+        }
+    }
+    let t: Text = if is_wide { .Utf16(move wide) } else { .Latin1(move narrow) }
+    h.bytes += t.heap_bytes()
+    h.texts[id.to_u64()] = move t
+    h.strs[id.to_u64()].left = NO_ID
+    h.strs[id.to_u64()].right = NO_ID
+}
+
+/// The key for a string: an index key when it spells 0..2^31-1, else its atom. Precondition: is_str.
+pub fn Heap.key(mut h: Heap, v: Value) -> Key fails { Full } {
+    let i = v.id().to_u64()
+    if h.strs[i].key != 0u32 { return Key { raw: h.strs[i].key } }
+    if h.strs[i].left != NO_ID { h.flatten(v.id()) }
+    let raw = match h.texts[i].array_index() {
+        .Some(n) if n < INDEX_BIT => INDEX_BIT | n
+        _ => h.atom(v)?
+    }
+    h.strs[i].key = raw
+    Key { raw }
+}
+
+/// Find or add the atom for a flat string. The atom keeps this string as its spelling.
+fn Heap.atom(mut h: Heap, v: Value) -> u32 fails { Full } {
+    let hash = h.texts[v.id().to_u64()].hash()
+    let mask = h.atom_index.len() - 1u64
+    let at = hash.to_u64() & mask
+    while h.atom_index[at] != 0u32 {
+        let a = h.atom_index[at]
+        if h.atom_hash[a.to_u64()] == hash && h.texts[h.atoms[a.to_u64()].id().to_u64()].eq(h.texts[v.id().to_u64()]) { return a }
+        at = (at + 1u64) & mask
+    }
+    h.charge(20u64)?   // one atom, its hash and two index entries
+    let a = h.atoms.len().to_u32()
+    h.atoms.push(v)
+    h.atom_hash.push(hash)
+    h.atom_index[at] = a
+    if h.atoms.len() * 2u64 > h.atom_index.len() { h.grow_atoms() }
+    a
+}
+
+fn Heap.grow_atoms(mut h: Heap) {
+    let size = h.atom_index.len() * 2u64
+    let index: Vec<u32> = Vec.filled(size, 0u32)
+    for a in 1u64..h.atoms.len() {
+        let at = h.atom_hash[a].to_u64() & (size - 1u64)
+        while index[at] != 0u32 { at = (at + 1u64) & (size - 1u64) }
+        index[at] = a.to_u32()
+    }
+    h.atom_index = move index
+}
+
+/// The string (or symbol) a key stands for.
+pub fn Heap.key_value(mut h: Heap, k: Key) -> Value fails { Full } {
+    if k.raw < INDEX_BIT { return h.atoms[k.raw.to_u64()] }
+    let digits: Vec<u8> = []
+    std.Vec.push_u64(mut digits, (k.raw - INDEX_BIT).to_u64())
+    let v = h.add_text(move Text.Latin1(move digits))?
+    h.strs[v.id().to_u64()].key = k.raw
+    v
+}
+
+pub fn Heap.add_cell(mut h: Heap, v: Value) -> Value fails { Full } {
+    h.charge(8u64)?
+    h.cells.push(v)
+    Value { raw: (TAG_CELL << 48u64) | (h.cells.len() - 1u64) }
+}
+
+/// The shape of an object with this prototype and no properties. Marks the prototype OF_PROTO.
+pub fn Heap.proto_shape(mut h: Heap, proto: Value) -> u32 fails { Full } {
+    if h.proto_shapes.lookup(proto.raw) is .Some(s) { return s }
+    h.charge(std.mem.size_of<Shape>() + 32u64)?
+    if proto.is_obj() { h.objs[proto.id().to_u64()].flags = h.objs[proto.id().to_u64()].flags | OF_PROTO }
+    let s = h.shapes.len().to_u32()
+    h.shapes.push(Shape { proto, keys: [], flags: [], dictionary: false })
+    h.proto_shapes.insert(proto.raw, s)
+    s
+}
+
+/// A new object with no own properties. data indexes the arena its class uses, or is NO_ID.
+pub fn Heap.add_object(mut h: Heap, class: Class, proto: Value, data: u32) -> Value fails { Full } {
+    h.place(class, proto, data, 0u8, 0u64)?
+}
+
+/// Charges the object and its extra bytes together, so a refusal leaves no half-made object.
+fn Heap.place(mut h: Heap, class: Class, proto: Value, data: u32, flags: u8, extra: u64) -> Value fails { Full } {
+    let shape = h.proto_shape(proto)?
+    h.charge(std.mem.size_of<Obj>() + extra)?
+    h.objs.push(Obj { shape, data, class, flags, slots: [] })
+    Value { raw: (TAG_OBJ << 48u64) | (h.objs.len() - 1u64) }
+}
+
+pub fn Heap.add_array(mut h: Heap, proto: Value, move items: Vec<Value>) -> Value fails { Full } {
+    let v = h.place(.Array, proto, h.arrays.len().to_u32(), 0u8, 24u64 + (items.cap() * 8u64))?
+    h.arrays.push(move items)
+    v
+}
+
+pub fn Heap.add_func(mut h: Heap, proto: Value, move f: Func) -> Value fails { Full } {
+    let extra = std.mem.size_of<Func>() + (f.cells.cap() * 4u64) + (f.bound.cap() * 8u64)
+    let v = h.place(.Function, proto, h.funcs.len().to_u32(), OF_CALLABLE, extra)?
+    h.funcs.push(move f)
+    v
+}

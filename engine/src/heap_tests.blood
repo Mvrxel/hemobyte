@@ -1,0 +1,165 @@
+namespace hb
+
+priv fn latin(s: str) -> Text { .Latin1(std.bytes.of_str(s)) }
+priv fn text(mut h: Heap, s: str) -> Value fails { Full } { h.add_text(latin(s))? }
+/// Units as a list, so a width or order mistake shows up as a difference.
+priv fn units(mut h: Heap, v: Value) -> Vec<u16> {
+    let t = h.text(v)
+    [t.unit(i) for i in 0u64..t.len()]
+}
+priv fn plain(cells: Vec<u32>) -> Func { Func { code: 3u32, native: 0u16, cells: cells.clone(), this: UNDEF, target: UNDEF, bound: [], home: UNDEF } }
+
+test "charge accepts the last byte, refuses the next and changes nothing" {
+    let h = Heap.new(100u64)
+    h.charge(60u64)?
+    assert (try h.charge(41u64)).is_err() && h.bytes == 60u64
+    h.charge(40u64)?
+    assert (try h.charge(1u64)).is_err() && h.bytes == 100u64
+    assert (try h.charge(std.u64.MAX)).is_err()
+    let open = Heap.new(0u64)
+    open.charge(1u64 << 40u64)?
+}
+
+test "join keeps order and reuses an operand when the other is empty" {
+    let h = Heap.new(0u64)
+    let ab = text(mut h, "ab")?
+    let c = text(mut h, "c")?
+    let none = text(mut h, "")?
+    let abc = h.join(ab, c)?
+    assert units(mut h, abc) == [97u16, 98u16, 99u16]
+    assert h.join(ab, none)? == ab && h.join(none, c)? == c && h.text_len(h.join(none, none)?) == 0u64
+}
+
+test "ropes flatten to the right units for left, right and mixed-width shapes" {
+    let h = Heap.new(0u64)
+    let left = text(mut h, "")?
+    let right = text(mut h, "")?
+    let forward: Vec<u16> = []
+    for i in 0u32..500u32 {
+        // Every seventh piece is wide, so the flat copy must widen after narrow units and copy narrow ones after wide.
+        let u: u16 = if i % 7u32 == 6u32 { 0x4e00u16 + i.to_u16() } else { 'a' + (i % 26u32).to_u16() }
+        let piece: Text = if u < 256u16 { .Latin1([u.to_u8(), '.']) } else { .Utf16([u, '.']) }
+        let v = h.add_text(move piece)?
+        left = h.join(left, v)?
+        right = h.join(v, right)?
+        forward.push(u)
+        forward.push('.')
+    }
+    assert h.text_len(left) == 1000u64 && h.text_len(right) == 1000u64
+    assert units(mut h, left) == forward
+    let backward: Vec<u16> = []
+    let i: u64 = 500u64
+    while i > 0u64 { i -= 1u64; backward.push(forward[i * 2u64]); backward.push('.') }
+    assert units(mut h, right) == backward
+    let both = h.join(left, right)?                 // flattened halves under a new rope
+    forward.append_copy(backward)
+    assert units(mut h, both) == forward && units(mut h, both) == forward
+}
+
+test "a rope a million joins deep flattens without native recursion" {
+    let h = Heap.new(0u64)
+    let s = text(mut h, "")?
+    let x = text(mut h, "x")?
+    for _ in 0u32..1_000_000u32 { s = h.join(s, x)? }
+    let t = h.text(s)
+    assert t.len() == 1_000_000u64 && t.unit(999_999u64) == 'x'
+}
+
+test "doubling a string stops at the limit instead of allocating past it" {
+    let h = Heap.new(1_000_000u64)
+    let s = text(mut h, "0123456789")?
+    let last = s
+    let refused = false
+    for _ in 0u32..40u32 {
+        match try h.join(s, s) { .Ok(v) => { last = s; s = v }, .Err(_) => { refused = true; break } }
+    }
+    assert refused && h.text_len(s) < 1_000_000u64 && h.text_len(s) == h.text_len(last) * 2u64
+    let whole = h.text(s)
+    assert whole.unit(whole.len() - 1u64) == '9' && whole.len() % 10u64 == 0u64
+}
+
+test "keys: equal spelling gives one key, and only canonical indexes are index keys" {
+    let h = Heap.new(0u64)
+    for (s, index) in [("0", 0u32), ("7", 7u32), ("4096", 4096u32), ("2147483647", 0x7fff_ffffu32)] {
+        let v = text(mut h, s)?
+        let k = h.key(v)?
+        assert k.raw == (0x8000_0000u32 | index)
+        let back = h.key_value(k)?
+        assert units(mut h, back) == units(mut h, v) && h.key(back)? == k
+    }
+    let seen: Vec<u32> = []
+    for s in ["", "x", "01", "-0", "1.0", "2147483648", "4294967294", "4294967295", "00", " 1"] {
+        let v = text(mut h, s)?
+        let k = h.key(v)?
+        assert k.raw != 0u32 && k.raw < 0x8000_0000u32 && !seen.contains(k.raw)
+        assert h.key(text(mut h, s)?)? == k && h.key_value(k)? == v
+        seen.push(k.raw)
+    }
+}
+
+test "keys: a rope, its flat copy and a wide string agree with their spelling only" {
+    let h = Heap.new(0u64)
+    let part = text(mut h, "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz")?
+    let rope = h.join(part, part)?
+    let flat = text(mut h, "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz")?
+    assert h.key(rope)? == h.key(flat)? && h.key(part)? != h.key(flat)?
+    let wide = h.add_text(move Text.Utf16([0x3b1u16]))?
+    let narrow = h.add_text(move Text.Latin1([0xb1u8]))?
+    assert h.key(wide)? != h.key(narrow)?
+}
+
+test "keys: thousands of atoms stay distinct and stable while the index grows" {
+    let h = Heap.new(0u64)
+    let keys: Vec<Key> = []
+    for i in 0u32..5000u32 { keys.push(h.key(text(mut h, "name${i * 7u32}")?)?) }
+    for i in 0u32..5000u32 {
+        assert h.key(text(mut h, "name${i * 7u32}")?)? == keys[i.to_u64()]
+        assert i == 0u32 || keys[i.to_u64()] != keys[(i - 1u32).to_u64()]
+    }
+    assert h.atoms.len() == 5001u64
+}
+
+test "objects share the empty shape of their prototype, which is marked" {
+    let h = Heap.new(0u64)
+    let proto = h.add_object(.Object, NULL, NO_ID)?
+    assert h.objs[proto.id().to_u64()].flags & OF_PROTO == 0u8
+    let a = h.add_object(.Object, proto, NO_ID)?
+    let b = h.add_object(.Error, proto, NO_ID)?
+    let (ia, ib, ip) = (a.id().to_u64(), b.id().to_u64(), proto.id().to_u64())
+    assert a != b && h.objs[ia].shape == h.objs[ib].shape && h.objs[ia].shape != h.objs[ip].shape
+    assert h.shapes[h.objs[ia].shape.to_u64()].proto == proto && h.objs[ip].flags & OF_PROTO != 0u8
+    assert h.objs[ib].class == .Error && h.objs[ia].flags == 0u8
+}
+
+test "arrays, functions and cells point at their own storage" {
+    let h = Heap.new(0u64)
+    let _ = h.add_func(NULL, plain([9u32]))?
+    let _ = h.add_array(NULL, [Value.int(1i32)])?
+    let f = h.add_func(NULL, plain([4u32, 5u32]))?
+    let a = h.add_array(NULL, [Value.int(7i32), HOLE])?
+    let c = h.add_cell(Value.int(6i32))?
+    let of = h.objs[f.id().to_u64()].data.to_u64()
+    let oa = h.objs[a.id().to_u64()].data.to_u64()
+    assert h.funcs[of].cells == [4u32, 5u32] && h.objs[f.id().to_u64()].flags & OF_CALLABLE != 0u8
+    assert h.arrays[oa] == [Value.int(7i32), HOLE] && h.objs[a.id().to_u64()].class == .Array
+    assert h.cells[c.id().to_u64()] == Value.int(6i32) && !c.is_obj()
+}
+
+test "a refused allocation leaves every table paired up" {
+    // Walk the limit upward so each charge in each constructor is the one that fails at some point.
+    for limit in 1u64..1200u64 {
+        let h = Heap.new(limit)
+        let _ = try h.add_array(NULL, [UNDEF, UNDEF])
+        let _ = try h.add_func(NULL, plain([1u32]))
+        if (try text(mut h, "property")).ok() is .Some(v) { let _ = try h.key(v) }
+        assert h.bytes <= limit && h.texts.len() == h.strs.len() && h.atoms.len() == h.atom_hash.len()
+        for o in h.objs {
+            assert o.shape.to_u64() < h.shapes.len()
+            if o.class == .Array { assert o.data.to_u64() < h.arrays.len() }
+            if o.class == .Function { assert o.data.to_u64() < h.funcs.len() }
+        }
+        let owned: u64 = 0u64
+        for o in h.objs { if o.data != NO_ID { owned += 1u64 } }
+        assert owned == h.arrays.len() + h.funcs.len()
+    }
+}
