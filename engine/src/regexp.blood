@@ -1,0 +1,762 @@
+/// JavaScript regular expressions over Text: a backtracking matcher with ECMA-262 semantics.
+/// Compiling and matching need no capabilities. JS keeps lastIndex and builds match objects.
+namespace hb
+
+pub const RE_D: u32 = 1
+pub const RE_G: u32 = 2
+pub const RE_I: u32 = 4
+pub const RE_M: u32 = 8
+pub const RE_S: u32 = 16
+pub const RE_U: u32 = 32
+pub const RE_V: u32 = 64
+pub const RE_Y: u32 = 128
+
+/// The offset of a group that took no part in the match.
+pub const RE_NONE: u32 = 0xffff_ffff
+
+/// Backtrack entries, 8 bytes each.
+priv const RE_STACK_MAX: u64 = 16777216
+/// A match that needed more than this does not keep its stack for the next one.
+priv const RE_STACK_KEEP: u64 = 65536
+
+/// A failing instruction resumes the newest choice. Slots are offsets into RegexpWork.caps.
+@derive(Copy)
+priv enum ReOp {
+    Match
+    Unit(u32)              // one code unit, forward or before the current position
+    UnitBack(u32)
+    Set(u32)               // one code unit in a class
+    SetBack(u32)
+    Point(u32)             // one code point in a class: a surrogate pair counts as one
+    PointBack(u32)
+    Split(u32)             // go on, and on failure go there
+    SplitTo(u32)           // go there, and on failure go on
+    Jump(u32)
+    Save(u32)              // slot = position
+    Forget { from: u32, to: u32 }    // clear these slots
+    Run(u32)               // greedy repeat of one class, see ReRun
+    RunLazy(u32)
+    Begin(u32)             // start counting a ReLoop
+    Loop(u32)
+    Again(u32)
+    Moved(u32)             // fail if the position still equals the slot
+    At(ReAt)
+    Back { group: u32, icase: bool }
+    BackBack { group: u32, icase: bool }
+    Look { slot: u32, after: u32, negative: bool }
+    LookEnd { slot: u32, negative: bool }
+}
+
+/// `follow` is a class that must match right after the run, or RE_NONE when unknown.
+/// A possessive run never gives anything back, because what follows cannot match inside it.
+@derive(Copy)
+priv struct ReRun { set: u32, min: u32, max: u32, points: bool, possessive: bool = false, follow: u32 = 0xffff_ffff }
+
+/// `slot` counts iterations. `slot + 1` holds the start of one that may match nothing.
+@derive(Copy)
+priv struct ReLoop { slot: u32, min: u32, max: u32, lazy: bool, may_be_empty: bool, body: u32, after: u32 }
+
+/// Classes from 256 up are inclusive pairs in Regexp.spans; the rest is a bitmap.
+@derive(Copy)
+priv struct ReClass { from: u32, to: u32 }
+
+/// Immutable: compile a literal once and reuse it.
+pub struct Regexp {
+    flags: u32
+    groups: u32             // including group 0
+    names: Vec<RegexpName>  // in source order; groups that share a name each have an entry
+    ops: Vec<ReOp>
+    runs: Vec<ReRun>
+    loops: Vec<ReLoop>
+    classes: Vec<ReClass>
+    bits: Vec<u8>           // 32 bytes for each class
+    spans: Vec<u32>
+    slots: u32
+    start: u32              // class of the first unit of any match, or RE_NONE
+    start_at_end: bool      // whether a match can start at the end of the input
+    anchored: bool          // starts with ^
+}
+
+/// Reusable memory for matching. After .Match, caps[2 * g] and caps[2 * g + 1] are where group g
+/// starts and ends in UTF-16 code units, or RE_NONE.
+pub struct RegexpWork { caps: Vec<u32>, stack: Vec<u64> }
+
+/// Steps: the budget ran out. Stack: backtracking needed too much memory.
+@derive(Copy, Eq, Show)
+pub enum RegexpEnd { Match, Miss, Steps, Stack }
+
+pub fn RegexpWork.new() -> RegexpWork { RegexpWork { caps: [], stack: [] } }
+
+// Compiling
+
+priv struct ReBuild {
+    nodes: Vec<ReNode>
+    kids: Vec<u32>
+    sets: Vec<CharSet>
+    unicode: bool
+    slots: u32
+    ops: Vec<ReOp> = []
+    runs: Vec<ReRun> = []
+    loops: Vec<ReLoop> = []
+}
+
+/// Diag.at is a code unit offset into `pattern`, or into `flags` when they are the error.
+/// Unsupported and Limit are not JS SyntaxErrors.
+pub fn Regexp.compile(pattern: Text, flags: Text) -> Regexp fails { Diag } {
+    let bits = parse_flags(flags)?
+    if bits & RE_V != 0 { fail Diag { kind: .Unsupported, msg: "the RegExp v flag is not implemented", at: 0 } }
+    let unicode = bits & RE_U != 0
+    let src: Vec<u32> = Vec.with_capacity(pattern.len())
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.unit(i).to_u32()
+        i += 1
+        if unicode && c >> 10 == 0x36 && i < pattern.len() && pattern.unit(i).to_u32() >> 10 == 0x37 {
+            c = join_pair(c, pattern.unit(i).to_u32())
+            i += 1
+        }
+        src.push(c)
+    }
+    let p = ReParser {
+        src: move src, at: 0, unicode, icase: bits & RE_I != 0, multiline: bits & RE_M != 0, dotall: bits & RE_S != 0
+        has_names: false, total: 1
+    }
+    let root = p.pattern()?
+    let ReParser { nodes, kids, sets, named, groups, .. } = move p
+    let b = ReBuild { nodes: move nodes, kids: move kids, sets: move sets, unicode, slots: groups * 2 }
+    b.emit(root, false)
+    b.ops.push(.Match)
+    let names: Vec<RegexpName> = []
+    for x in named { names.push(RegexpName { name: x.name.clone(), group: x.group }) }
+    ReBuild.finish(move b, bits, groups, move names)
+}
+
+priv fn parse_flags(flags: Text) -> u32 fails { Diag } {
+    let out: u32 = 0
+    for i in 0..flags.len() {
+        let c = flags.unit(i).to_u32()
+        let bit: u32 = if c == 'd' { RE_D } else if c == 'g' { RE_G } else if c == 'i' { RE_I } else if c == 'm' { RE_M } else if c == 's' { RE_S } else if c == 'u' { RE_U } else if c == 'v' { RE_V } else if c == 'y' { RE_Y } else { 0 }
+        if bit == 0 || out & bit != 0 || (bit == RE_U && out & RE_V != 0) || (bit == RE_V && out & RE_U != 0) {
+            fail Diag { kind: .Syntax, msg: "invalid regular expression flags", at: i.to_u32() }
+        }
+        out |= bit
+    }
+    out
+}
+
+priv fn ReBuild.here(b: ReBuild) -> u32 { b.ops.len().to_u32() }
+
+/// Reserves an instruction whose target is not known yet.
+priv fn ReBuild.hole(mut b: ReBuild) -> u64 {
+    b.ops.push(.Match)
+    b.ops.len() - 1
+}
+
+priv fn ReBuild.may_be_empty(b: ReBuild, node: u32) -> bool {
+    match b.nodes[node.to_u64()] {
+        .Char(_) | .Set(_) => false
+        .Cat { first, n } => {
+            for i in first..first + n { if !b.may_be_empty(b.kids[i.to_u64()]) { return false } }
+            true
+        }
+        .Alt { first, n } => {
+            for i in first..first + n { if b.may_be_empty(b.kids[i.to_u64()]) { return true } }
+            false
+        }
+        .Group { body, .. } => b.may_be_empty(body)
+        .Repeat { body, min, .. } => min == 0 || b.may_be_empty(body)
+        .Look { .. } | .At(_) | .Back { .. } => true
+    }
+}
+
+/// Without u every element is one code unit. With u that still holds for a class of BMP
+/// characters without surrogates, since no part of a pair can be mistaken for a member.
+priv fn ReBuild.by_point(b: ReBuild, set: u32) -> bool {
+    b.unicode && (b.sets[set.to_u64()].overlaps(0xd800, 0xdfff) || b.sets[set.to_u64()].overlaps(0x1_0000, CHAR_MAX))
+}
+
+priv fn ReBuild.new_set(mut b: ReBuild, move s: CharSet) -> u32 {
+    b.sets.push(move s)
+    (b.sets.len() - 1).to_u32()
+}
+
+/// Lookbehind matches right to left, so `back` reverses sequences and swaps group ends.
+priv fn ReBuild.emit(mut b: ReBuild, node: u32, back: bool) {
+    match b.nodes[node.to_u64()] {
+        .Char(c) => {
+            if c > 0xffff {
+                let lead = 0xd800 + ((c - 0x1_0000) >> 10)
+                let trail = 0xdc00 + (c & 0x3ff)
+                if back { b.ops.push(.UnitBack(trail)); b.ops.push(.UnitBack(lead)) } else { b.ops.push(.Unit(lead)); b.ops.push(.Unit(trail)) }
+            } else if b.unicode && c >= 0xd800 && c <= 0xdfff {
+                let set = b.new_set(CharSet { spans: [Span { lo: c, hi: c }] })
+                b.ops.push(if back { .PointBack(set) } else { .Point(set) })
+            } else { b.ops.push(if back { .UnitBack(c) } else { .Unit(c) }) }
+        }
+        .Set(set) => {
+            b.ops.push(if b.by_point(set) {
+                if back { .PointBack(set) } else { .Point(set) }
+            } else {
+                if back { .SetBack(set) } else { .Set(set) }
+            })
+        }
+        .Cat { first, n } => {
+            for i in 0..n {
+                let kid = b.kids[(if back { first + n - 1 - i } else { first + i }).to_u64()]
+                b.emit(kid, back)
+            }
+        }
+        .Alt { first, n } => {
+            let jumps: Vec<u64> = []
+            for i in 0..n - 1 {
+                let split = b.hole()
+                let kid = b.kids[(first + i).to_u64()]
+                b.emit(kid, back)
+                jumps.push(b.hole())
+                b.ops[split] = .Split(b.here())
+            }
+            let kid = b.kids[(first + n - 1).to_u64()]
+            b.emit(kid, back)
+            for j in jumps { b.ops[j] = .Jump(b.here()) }
+        }
+        .Group { index, body } => {
+            b.ops.push(.Save(if back { index * 2 + 1 } else { index * 2 }))
+            b.emit(body, back)
+            b.ops.push(.Save(if back { index * 2 } else { index * 2 + 1 }))
+        }
+        .Look { ahead, negative, body } => {
+            let slot = b.slots
+            b.slots += 2
+            let look = b.hole()
+            b.emit(body, !ahead)
+            b.ops.push(.LookEnd { slot, negative })
+            b.ops[look] = .Look { slot, after: b.here(), negative }
+        }
+        .At(at) => b.ops.push(.At(at))
+        .Back { group, icase } => b.ops.push(if back { .BackBack { group, icase } } else { .Back { group, icase } })
+        .Repeat { body, min, max, lazy, from, to } => b.emit_repeat(body, min, max, lazy, from, to, back)
+    }
+}
+
+priv fn ReBuild.emit_repeat(mut b: ReBuild, body: u32, min: u32, max: u32, lazy: bool, from: u32, to: u32, back: bool) {
+    if max == 0 { return }
+    if min == 1 && max == 1 { b.emit(body, back); return }
+    if !back {
+        let set: Option<u32> = match b.nodes[body.to_u64()] {
+            .Set(set) => .Some(set)
+            .Char(c) => if c > 0xffff { .None } else { .Some(b.new_set(CharSet { spans: [Span { lo: c, hi: c }] })) }
+            _ => .None
+        }
+        if set is .Some(set) {
+            b.runs.push(ReRun { set, min, max, points: b.by_point(set) })
+            let run = (b.runs.len() - 1).to_u32()
+            b.ops.push(if lazy { .RunLazy(run) } else { .Run(run) })
+            return
+        }
+    }
+    let empty = b.may_be_empty(body)
+    if min == 0 && (max == 1 || max == RE_INFINITY) {
+        let split = b.hole()
+        let slot = b.slots
+        if from != to && max != 1 { b.ops.push(.Forget { from: from * 2, to: to * 2 }) }
+        if empty { b.slots += 1; b.ops.push(.Save(slot)) }
+        b.emit(body, back)
+        if empty { b.ops.push(.Moved(slot)) }
+        if max != 1 { b.ops.push(.Jump(split.to_u32())) }
+        // A lazy loop leaves first, so its choice is the body.
+        if lazy {
+            let exit = b.here()
+            b.ops[split] = .SplitTo(exit)
+        } else { b.ops[split] = .Split(b.here()) }
+        return
+    }
+    if min == 1 && max == RE_INFINITY && !empty {
+        let top = b.here()
+        if from != to { b.ops.push(.Forget { from: from * 2, to: to * 2 }) }
+        b.emit(body, back)
+        if lazy { b.ops.push(.Split(top)) } else { b.ops.push(.SplitTo(top)) }
+        return
+    }
+    let id = b.loops.len()
+    let slot = b.slots
+    b.slots += 2
+    b.loops.push(ReLoop { slot, min, max, lazy, may_be_empty: empty, body: b.here() + 2, after: 0 })
+    b.ops.push(.Begin(id.to_u32()))
+    b.ops.push(.Loop(id.to_u32()))
+    if empty { b.ops.push(.Save(slot + 1)) }
+    if from != to { b.ops.push(.Forget { from: from * 2, to: to * 2 }) }
+    b.emit(body, back)
+    b.ops.push(.Again(id.to_u32()))
+    b.loops[id].after = b.here()
+}
+
+/// What the units at some position must look like for the instructions there to match.
+priv struct ReFirst { set: CharSet, any: bool, at_end: bool, fuel: u32 }
+
+/// A superset: it looks through assertions and gives up on long searches.
+priv fn ReBuild.first(b: ReBuild, start: u32, mut out: ReFirst) {
+    let pc = start.to_u64()
+    while !out.any {
+        if out.fuel == 0 { out.any = true; return }
+        out.fuel -= 1
+        match b.ops[pc] {
+            .Unit(c) => { out.set.add(c, c); return }
+            .Set(set) => { out.set.add_set(b.sets[set.to_u64()]); return }
+            .Point(set) => { out.add_points(b.sets[set.to_u64()]); return }
+            .Split(to) | .SplitTo(to) => { b.first(to, mut out); pc += 1 }
+            .Jump(to) => { pc = to.to_u64() }
+            .Run(i) | .RunLazy(i) => {
+                let run = b.runs[i.to_u64()]
+                if run.points { out.add_points(b.sets[run.set.to_u64()]) } else { out.set.add_set(b.sets[run.set.to_u64()]) }
+                if run.min > 0 { return }
+                pc += 1
+            }
+            .Loop(i) => {
+                let l = b.loops[i.to_u64()]
+                if l.min == 0 { b.first(l.after, mut out) }
+                pc += 1
+            }
+            .Again(i) => {
+                let l = b.loops[i.to_u64()]
+                b.first(l.after, mut out)
+                pc = l.body.to_u64()
+            }
+            .Look { after, .. } => { pc = after.to_u64() }
+            .At(.End) => { out.at_end = true; return }
+            .At(.LineEnd) | .At(.LastLineEnd) => { out.at_end = true; out.set.add_set(CharSet.line_ends()); return }
+            .Save(_) | .Forget { .. } | .Begin(_) | .Moved(_) | .At(_) => { pc += 1 }
+            .Match | .UnitBack(_) | .SetBack(_) | .PointBack(_) | .Back { .. } | .BackBack { .. } | .LookEnd { .. } => { out.any = true }
+        }
+    }
+}
+
+/// Code points as their first units.
+priv fn ReFirst.add_points(mut f: ReFirst, s: CharSet) {
+    f.set.add_set(s)
+    if s.overlaps(0x1_0000, CHAR_MAX) { f.set.add(0xd800, 0xdbff) }
+}
+
+priv fn ReBuild.first_from(b: ReBuild, start: u32) -> ReFirst {
+    let out = ReFirst { set: CharSet.new(), any: false, at_end: false, fuel: 256 }
+    b.first(start, mut out)
+    out.set.normalize()
+    out
+}
+
+priv fn ReBuild.finish(move b: ReBuild, flags: u32, groups: u32, move names: Vec<RegexpName>) -> Regexp {
+    for pc in 0..b.ops.len() {
+        if b.ops[pc] is .Run(i) {
+            let run = b.runs[i.to_u64()]
+            let follow = b.first_from((pc + 1).to_u32())
+            if follow.any { continue }
+            let inside = ReFirst { set: CharSet.new(), any: false, at_end: false, fuel: 0 }
+            inside.add_points(b.sets[run.set.to_u64()])
+            let disjoint = true
+            for x in inside.set.spans { if follow.set.overlaps(x.lo, x.hi) { disjoint = false } }
+            b.runs[i.to_u64()].possessive = disjoint
+            if !disjoint { b.runs[i.to_u64()].follow = b.new_set(follow.set.clone()) }
+        }
+    }
+    let first = b.first_from(0)
+    let start = if first.any { RE_NONE } else { b.new_set(first.set.clone()) }
+    let anchor: u64 = 0
+    while b.ops[anchor] is .Save(_) { anchor += 1 }
+    let anchored = b.ops[anchor] is .At(.Start)
+    let classes: Vec<ReClass> = Vec.with_capacity(b.sets.len())
+    let bits: Vec<u8> = Vec.with_capacity(b.sets.len() * 32)
+    let spans: Vec<u32> = []
+    for s in b.sets {
+        for i in 0..32u32 {
+            let byte: u8 = 0
+            for j in 0..8u32 { if s.has(i * 8 + j) { byte |= 1u8 << j.to_u8() } }
+            bits.push(byte)
+        }
+        let from = spans.len().to_u32()
+        for x in s.spans {
+            if x.hi < 256 { continue }
+            spans.push(std.num.max(x.lo, 256))
+            spans.push(x.hi)
+        }
+        classes.push(ReClass { from, to: spans.len().to_u32() })
+    }
+    let ReBuild { ops, runs, loops, slots, .. } = move b
+    Regexp {
+        flags, groups, names: move names, ops: move ops, runs: move runs, loops: move loops
+        classes: move classes, bits: move bits, spans: move spans, slots
+        start, start_at_end: first.at_end, anchored
+    }
+}
+
+// Matching
+
+trait ReUnit { fn wide(x: Self) -> u32 }
+impl ReUnit for u8 { @inline fn wide(x: u8) -> u32 { x.to_u32() } }
+impl ReUnit for u16 { @inline fn wide(x: u16) -> u32 { x.to_u32() } }
+
+/// Searches from `start`, or only at `start` with the y flag. `steps` bounds the work and is
+/// reduced by what was used; 0 means unlimited. Counts backtracks and loop iterations.
+pub fn Regexp.exec(re: Regexp, input: Text, start: u64, mut work: RegexpWork, mut steps: u64) -> RegexpEnd {
+    if start > input.len() { return .Miss }
+    let left = if steps == 0 { 0xffff_ffff_ffff_ffffu64 } else { steps }
+    work.stack.clear()
+    work.caps.clear()
+    for _ in 0..re.slots { work.caps.push(RE_NONE) }
+    let end = match input {
+        .Latin1(s) => re_search(re, s, start, mut work, mut left)
+        .Utf16(s) => re_search(re, s, start, mut work, mut left)
+    }
+    if steps != 0 { steps = left }
+    if work.stack.len() > RE_STACK_KEEP { work.stack = [] }
+    end
+}
+
+priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, mut left: u64) -> RegexpEnd {
+    let unicode = re.flags & (RE_U | RE_V) != 0
+    let at = start
+    // The character at an offset inside a pair is the whole pair.
+    if unicode && re_splits_pair(s, at) { at -= 1 }
+    if re.anchored && at > 0 { return .Miss }
+    let first = at
+    let once = re.anchored || re.flags & RE_Y != 0
+    loop {
+        if re.start != RE_NONE {
+            while at < s.len && !once && !re.has_unit(re.start, s[at].wide()) { at += 1 }
+            if at == s.len && !re.start_at_end { return .Miss }
+            // Stepping by units can stop on the second half of a pair, where no match starts.
+            if unicode && at > first && re_splits_pair(s, at) {
+                at += 1
+                continue
+            }
+        }
+        let end = re_match(re, s, at, mut w, mut left)
+        if !(end is .Miss) || once || at >= s.len { return end }
+        at += if unicode { re_point(s, at).1 } else { 1 }
+    }
+}
+
+@inline priv fn Regexp.has_unit(re: Regexp, class: u32, c: u32) -> bool {
+    if c < 256 { return re.bits[(class * 32 + (c >> 3)).to_u64()] >> (c & 7).to_u8() & 1 != 0 }
+    re.has_wide(class, c)
+}
+
+priv fn Regexp.has_wide(re: Regexp, class: u32, c: u32) -> bool {
+    let x = re.classes[class.to_u64()]
+    in_ranges(re.spans[x.from.to_u64()..x.to.to_u64()], c)
+}
+
+/// The code point at `at` and how many units it has. Precondition: at < s.len.
+@inline priv fn re_point<T: ReUnit>(s: [T], at: u64) -> (u32, u64) {
+    let c = s[at].wide()
+    if c >> 10 == 0x36 && at + 1 < s.len {
+        let d = s[at + 1].wide()
+        if d >> 10 == 0x37 { return (join_pair(c, d), 2) }
+    }
+    (c, 1)
+}
+
+/// The code point that ends at `at`. Precondition: at > 0.
+@inline priv fn re_point_back<T: ReUnit>(s: [T], at: u64) -> (u32, u64) {
+    let d = s[at - 1].wide()
+    if d >> 10 == 0x37 && at > 1 {
+        let c = s[at - 2].wide()
+        if c >> 10 == 0x36 { return (join_pair(c, d), 2) }
+    }
+    (d, 1)
+}
+
+/// A stack entry is a kind, an instruction or slot, and a value.
+priv const RE_CHOICE: u64 = 0u64          // continue at the instruction from position `value`
+priv const RE_UNDO: u64 = 1u64 << 62      // give the slot its old value back
+priv const RE_RUN: u64 = 2u64 << 62       // the Run there may end earlier than `value`; the entry below holds its shortest end
+priv const RE_LAZY: u64 = 3u64 << 62      // the RunLazy there may continue from `value`; the entry below holds its length
+
+@inline priv fn re_entry(kind: u64, index: u32, value: u64) -> u64 { kind | (index.to_u64() << 32) | value }
+
+@inline priv fn RegexpWork.set(mut w: RegexpWork, slot: u32, value: u32) {
+    let i = slot.to_u64()
+    w.stack.push(re_entry(RE_UNDO, slot, w.caps[i].to_u64()))
+    w.caps[i] = value
+}
+
+priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, mut left: u64) -> RegexpEnd {
+    let ops: [ReOp] = re.ops
+    let at = start
+    let pc: u64 = 0
+    let failed = false
+    loop {
+        if failed {
+            // Undo writes until a choice remains.
+            if left == 1 { return .Steps }
+            left -= 1
+            if w.stack.len() > RE_STACK_MAX { return .Stack }
+            failed = false
+            while true {
+                let entry = w.stack.pop() ?? { return .Miss }
+                let index = (entry >> 32) & 0x3fff_ffff
+                let value = entry & 0xffff_ffff
+                let kind = entry >> 62 << 62
+                if kind == RE_UNDO { w.caps[index] = value.to_u32(); continue }
+                if kind == RE_CHOICE { pc = index; at = value; break }
+                let below = w.stack.pop() ?? 0
+                if ops[index] is .Run(i) {
+                    let run = re.runs[i.to_u64()]
+                    at = value
+                    let found = false
+                    while at > below && !found {
+                        at -= if run.points { re_point_back(s, at).1 } else { 1 }
+                        found = run.follow == RE_NONE || re.has_unit(run.follow, s[at].wide())
+                    }
+                    if !found { continue }
+                    if at > below {
+                        w.stack.push(below)
+                        w.stack.push(re_entry(RE_RUN, index.to_u32(), at))
+                    }
+                } else if ops[index] is .RunLazy(i) {
+                    let run = re.runs[i.to_u64()]
+                    if value == s.len { continue }
+                    let (c, n) = if run.points { re_point(s, value) } else { (s[value].wide(), 1u64) }
+                    if !re.has_unit(run.set, c) { continue }
+                    at = value + n
+                    if below + 1 < run.max.to_u64() || run.max == RE_INFINITY {
+                        w.stack.push(below + 1)
+                        w.stack.push(re_entry(RE_LAZY, index.to_u32(), at))
+                    }
+                }
+                pc = index + 1
+                break
+            }
+        }
+        match ops[pc] {
+            .Match => {
+                w.caps[0] = start.to_u32()
+                w.caps[1] = at.to_u32()
+                return .Match
+            }
+            .Unit(c) => {
+                if at < s.len && s[at].wide() == c { at += 1; pc += 1 } else { failed = true }
+            }
+            .UnitBack(c) => {
+                if at > 0 && s[at - 1].wide() == c { at -= 1; pc += 1 } else { failed = true }
+            }
+            .Set(set) => {
+                if at < s.len && re.has_unit(set, s[at].wide()) { at += 1; pc += 1 } else { failed = true }
+            }
+            .SetBack(set) => {
+                if at > 0 && re.has_unit(set, s[at - 1].wide()) { at -= 1; pc += 1 } else { failed = true }
+            }
+            .Point(set) => {
+                failed = true
+                if at < s.len {
+                    let (c, n) = re_point(s, at)
+                    if re.has_unit(set, c) { at += n; pc += 1; failed = false }
+                }
+            }
+            .PointBack(set) => {
+                failed = true
+                if at > 0 {
+                    let (c, n) = re_point_back(s, at)
+                    if re.has_unit(set, c) { at -= n; pc += 1; failed = false }
+                }
+            }
+            .Split(to) => {
+                w.stack.push(re_entry(RE_CHOICE, to, at))
+                pc += 1
+            }
+            .SplitTo(to) => {
+                if left == 1 { return .Steps }
+                left -= 1
+                if w.stack.len() > RE_STACK_MAX { return .Stack }
+                w.stack.push(re_entry(RE_CHOICE, (pc + 1).to_u32(), at))
+                pc = to.to_u64()
+            }
+            .Jump(to) => {
+                if to.to_u64() < pc {
+                    if left == 1 { return .Steps }
+                    left -= 1
+                    if w.stack.len() > RE_STACK_MAX { return .Stack }
+                }
+                pc = to.to_u64()
+            }
+            .Save(slot) => { w.set(slot, at.to_u32()); pc += 1 }
+            .Forget { from, to } => {
+                for slot in from..to { if w.caps[slot.to_u64()] != RE_NONE { w.set(slot, RE_NONE) } }
+                pc += 1
+            }
+            .Run(i) => {
+                let run = re.runs[i.to_u64()]
+                let n: u32 = 0
+                let shortest = at
+                if run.points {
+                    while n < run.max && at < s.len {
+                        let (c, units) = re_point(s, at)
+                        if !re.has_unit(run.set, c) { break }
+                        at += units
+                        n += 1
+                        if n == run.min { shortest = at }
+                    }
+                } else {
+                    let end = if run.max.to_u64() < s.len - at { at + run.max.to_u64() } else { s.len }
+                    while at < end && re.has_unit(run.set, s[at].wide()) { at += 1 }
+                    n = (at - shortest).to_u32()
+                    shortest += run.min.to_u64()
+                }
+                if n < run.min { failed = true } else {
+                    if at > shortest && !run.possessive {
+                        w.stack.push(shortest)
+                        w.stack.push(re_entry(RE_RUN, pc.to_u32(), at))
+                    }
+                    pc += 1
+                }
+            }
+            .RunLazy(i) => {
+                let run = re.runs[i.to_u64()]
+                let n: u32 = 0
+                while n < run.min && at < s.len {
+                    let (c, units) = if run.points { re_point(s, at) } else { (s[at].wide(), 1u64) }
+                    if !re.has_unit(run.set, c) { break }
+                    at += units
+                    n += 1
+                }
+                if n < run.min { failed = true } else {
+                    if n < run.max {
+                        w.stack.push(n.to_u64())
+                        w.stack.push(re_entry(RE_LAZY, pc.to_u32(), at))
+                    }
+                    pc += 1
+                }
+            }
+            .Begin(i) => { w.set(re.loops[i.to_u64()].slot, 0); pc += 1 }
+            .Loop(i) => {
+                let l = re.loops[i.to_u64()]
+                let n = w.caps[l.slot.to_u64()]
+                if n >= l.max && l.max != RE_INFINITY { pc = l.after.to_u64() } else {
+                    if n < l.min { pc += 1 } else if l.lazy {
+                        w.stack.push(re_entry(RE_CHOICE, l.body, at))
+                        pc = l.after.to_u64()
+                    } else {
+                        w.stack.push(re_entry(RE_CHOICE, l.after, at))
+                        pc += 1
+                    }
+                }
+            }
+            .Again(i) => {
+                let l = re.loops[i.to_u64()]
+                let n = w.caps[l.slot.to_u64()]
+                if l.may_be_empty && n >= l.min && w.caps[l.slot.to_u64() + 1].to_u64() == at { failed = true } else {
+                    if left == 1 { return .Steps }
+                    left -= 1
+                    if w.stack.len() > RE_STACK_MAX { return .Stack }
+                    w.set(l.slot, n + 1)
+                    pc = l.body.to_u64() - 1
+                }
+            }
+            .Moved(slot) => { if w.caps[slot.to_u64()].to_u64() == at { failed = true } else { pc += 1 } }
+            .At(kind) => { if re_at(re, s, at, kind) { pc += 1 } else { failed = true } }
+            .Back { group, icase } => {
+                if re.back_reference(s, w.caps, at, group, icase, false) is .Some(to) { at = to; pc += 1 } else { failed = true }
+            }
+            .BackBack { group, icase } => {
+                if re.back_reference(s, w.caps, at, group, icase, true) is .Some(to) { at = to; pc += 1 } else { failed = true }
+            }
+            .Look { slot, after, negative } => {
+                w.caps[slot.to_u64()] = w.stack.len().to_u32()
+                w.caps[slot.to_u64() + 1] = at.to_u32()
+                if negative { w.stack.push(re_entry(RE_CHOICE, after, at)) }
+                pc += 1
+            }
+            .LookEnd { slot, negative } => {
+                let height = w.caps[slot.to_u64()].to_u64()
+                if negative {
+                    w.unwind(height)
+                    failed = true
+                } else {
+                    w.commit(height)
+                    at = w.caps[slot.to_u64() + 1].to_u64()
+                    pc += 1
+                }
+            }
+        }
+    }
+}
+
+/// Undoes every write above `height` and drops the choices there.
+priv fn RegexpWork.unwind(mut w: RegexpWork, height: u64) {
+    while w.stack.len() > height {
+        let entry = w.stack.pop() ?? 0
+        let kind = entry >> 62 << 62
+        if kind == RE_UNDO { w.caps[(entry >> 32) & 0x3fff_ffff] = (entry & 0xffff_ffff).to_u32() } else if kind != RE_CHOICE { w.stack.truncate(w.stack.len() - 1) }
+    }
+}
+
+/// Drops the choices above `height` but keeps the undo entries, which older choices still need.
+priv fn RegexpWork.commit(mut w: RegexpWork, height: u64) {
+    let (from, to) = (w.stack.len(), w.stack.len())
+    while from > height {
+        from -= 1
+        let entry = w.stack[from]
+        let kind = entry >> 62 << 62
+        if kind == RE_UNDO {
+            to -= 1
+            w.stack[to] = entry
+        } else if kind != RE_CHOICE { from -= 1 }
+    }
+    let n = w.stack.len() - to
+    for i in 0..n { w.stack[height + i] = w.stack[to + i] }
+    w.stack.truncate(height + n)
+}
+
+@inline priv fn is_line_end(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+priv fn is_word(c: u32, folded: bool) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_decimal(c) || c == '_' || (folded && (c == 0x17f || c == 0x212a))
+}
+
+priv fn re_at<T: ReUnit>(re: Regexp, s: [T], at: u64, kind: ReAt) -> bool {
+    match kind {
+        .Start => at == 0
+        .LineStart => at == 0 || is_line_end(s[at - 1].wide())
+        .End => at == s.len
+        .LineEnd => at == s.len || is_line_end(s[at].wide())
+        .LastLineEnd => at == s.len || (at + 1 == s.len && is_line_end(s[at].wide())) || (at + 2 == s.len && s[at].wide() == 13 && s[at + 1].wide() == 10)
+        .Word { folded } => re_is_edge(s, at, folded)
+        .NotWord { folded } => !re_is_edge(s, at, folded)
+    }
+}
+
+priv fn re_is_edge<T: ReUnit>(s: [T], at: u64, folded: bool) -> bool {
+    let before = at > 0 && is_word(s[at - 1].wide(), folded)
+    let after = at < s.len && is_word(s[at].wide(), folded)
+    before != after
+}
+
+priv fn re_splits_pair<T: ReUnit>(s: [T], at: u64) -> bool {
+    at > 0 && at < s.len && s[at].wide() >> 10 == 0x37 && s[at - 1].wide() >> 10 == 0x36
+}
+
+/// Where the text of `group` ends when read from `at`, or starts when read `back` from it.
+priv fn Regexp.back_reference<T: ReUnit>(re: Regexp, s: [T], caps: [u32], at: u64, group: u32, icase: bool, back: bool) -> Option<u64> {
+    let (from, to) = (caps[group.to_u64() * 2], caps[group.to_u64() * 2 + 1])
+    if from == RE_NONE || to == RE_NONE { return .Some(at) }
+    let n = (to - from).to_u64()
+    if n > (if back { at } else { s.len - at }) { return .None }
+    let (a, b) = (from.to_u64(), if back { at - n } else { at })
+    let unicode = re.flags & (RE_U | RE_V) != 0
+    // A lone surrogate in the group must not match half of a pair.
+    if unicode && (re_splits_pair(s, b) || re_splits_pair(s, b + n)) { return .None }
+    let i: u64 = 0
+    while i < n {
+        let (x, y) = (s[a + i].wide(), s[b + i].wide())
+        if icase {
+            if unicode {
+                // Folding keeps a character's length in units.
+                let (p, q) = (re_point(s, a + i), re_point(s, b + i))
+                if p.1 == q.1 && i + p.1 <= n { x = p.0; y = q.0; i += p.1 - 1 }
+            }
+            x = canonicalize(x, unicode)
+            y = canonicalize(y, unicode)
+        }
+        if x != y { return .None }
+        i += 1
+    }
+    .Some(if back { at - n } else { at + n })
+}

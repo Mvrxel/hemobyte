@@ -1,0 +1,148 @@
+/// Code point sets for RegExp classes, and the case equivalences that widen them.
+namespace hb
+
+/// Inclusive.
+@derive(Copy, Eq)
+struct Span { lo: u32, hi: u32 }
+
+/// Every operation except `add` needs, and `normalize` restores, sorted spans with gaps between them.
+struct CharSet { spans: Vec<Span> }
+
+const CHAR_MAX: u32 = 0x10_ffff
+
+fn CharSet.new() -> CharSet { CharSet { spans: [] } }
+
+fn CharSet.add(mut s: CharSet, lo: u32, hi: u32) { s.spans.push(Span { lo, hi }) }
+
+fn CharSet.add_set(mut s: CharSet, other: CharSet) {
+    for x in other.spans { s.spans.push(x) }
+}
+
+fn CharSet.normalize(mut s: CharSet) {
+    s.spans.sort_by() { (a: Span, b: Span) -> Ordering => a.lo.cmp(b.lo) }
+    let n: u64 = 0
+    for i in 0..s.spans.len() {
+        let x = s.spans[i]
+        if n > 0 && x.lo <= s.spans[n - 1].hi + 1 {
+            if x.hi > s.spans[n - 1].hi { s.spans[n - 1].hi = x.hi }
+        } else {
+            s.spans[n] = x
+            n += 1
+        }
+    }
+    s.spans.truncate(n)
+}
+
+fn CharSet.inverted(s: CharSet) -> CharSet {
+    let out = CharSet.new()
+    let next: u32 = 0
+    for x in s.spans {
+        if x.lo > next { out.add(next, x.lo - 1) }
+        next = x.hi + 1
+    }
+    if next <= CHAR_MAX { out.add(next, CHAR_MAX) }
+    out
+}
+
+/// Index of the first span that ends at or after c.
+priv fn CharSet.seek(s: CharSet, c: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = s.spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.spans[mid].hi < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn CharSet.overlaps(s: CharSet, lo: u32, hi: u32) -> bool {
+    let i = s.seek(lo)
+    i < s.spans.len() && s.spans[i].lo <= hi
+}
+
+fn CharSet.has(s: CharSet, c: u32) -> bool { s.overlaps(c, c) }
+
+/// JS has two Canonicalize operations: simple case folding with u or v, uppercasing without.
+/// Returns the first row of UNICODE_CASE and the one after the last.
+priv fn case_rows(unicode: bool) -> (u64, u64) {
+    if unicode { (UNICODE_CASE_FOLD, UNICODE_CASE.len / 4) } else { (0, UNICODE_CASE_FOLD) }
+}
+
+fn canonicalize(c: u32, unicode: bool) -> u32 {
+    if c < 128 {
+        if unicode { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+        return if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    }
+    let (lo, end) = case_rows(unicode)
+    let hi = end
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if UNICODE_CASE[mid * 4 + 1] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == end || UNICODE_CASE[lo * 4] > c { return c }
+    let distance = c - UNICODE_CASE[lo * 4]
+    if distance % UNICODE_CASE[lo * 4 + 3] == 0 { UNICODE_CASE[lo * 4 + 2] + distance } else { c }
+}
+
+/// Every character that some member equals once both are canonicalized.
+fn CharSet.close_case(s: CharSet, unicode: bool) -> CharSet {
+    let (from, to) = case_rows(unicode)
+    let out = s.clone()
+    // Canonical forms are fixed points, so one step reaches them and one more reaches all their sources.
+    for row in from..to {
+        let (first, last) = (UNICODE_CASE[row * 4], UNICODE_CASE[row * 4 + 1])
+        let (image, step) = (UNICODE_CASE[row * 4 + 2], UNICODE_CASE[row * 4 + 3])
+        if !s.overlaps(first, last) { continue }
+        for i in 0..=(last - first) / step {
+            if s.has(first + i * step) { out.add(image + i * step, image + i * step) }
+        }
+    }
+    out.normalize()
+    let canonical = out.clone()
+    for row in from..to {
+        let (first, last) = (UNICODE_CASE[row * 4], UNICODE_CASE[row * 4 + 1])
+        let (image, step) = (UNICODE_CASE[row * 4 + 2], UNICODE_CASE[row * 4 + 3])
+        if !canonical.overlaps(image, image + (last - first)) { continue }
+        for i in 0..=(last - first) / step {
+            if canonical.has(image + i * step) { out.add(first + i * step, first + i * step) }
+        }
+    }
+    out.normalize()
+    out
+}
+
+/// `ranges` holds sorted inclusive pairs.
+fn in_ranges(ranges: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = ranges.len / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ranges[mid * 2 + 1] < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo * 2 < ranges.len && ranges[lo * 2] <= c
+}
+
+fn CharSet.digits() -> CharSet { CharSet { spans: [Span { lo: '0', hi: '9' }] } }
+
+/// With both i and u, two characters outside ASCII fold to word characters.
+fn CharSet.words(folded: bool) -> CharSet {
+    let s = CharSet {
+        spans: [Span { lo: '0', hi: '9' }, Span { lo: 'A', hi: 'Z' }, Span { lo: '_', hi: '_' }, Span { lo: 'a', hi: 'z' }]
+    }
+    if folded { s.add(0x17f, 0x17f); s.add(0x212a, 0x212a) }
+    s
+}
+
+fn CharSet.spaces() -> CharSet {
+    CharSet {
+        spans: [
+            Span { lo: 9, hi: 13 }, Span { lo: 32, hi: 32 }, Span { lo: 0xa0, hi: 0xa0 }, Span { lo: 0x1680, hi: 0x1680 }
+            Span { lo: 0x2000, hi: 0x200a }, Span { lo: 0x2028, hi: 0x2029 }, Span { lo: 0x202f, hi: 0x202f }
+            Span { lo: 0x205f, hi: 0x205f }, Span { lo: 0x3000, hi: 0x3000 }, Span { lo: 0xfeff, hi: 0xfeff }
+        ]
+    }
+}
+
+fn CharSet.line_ends() -> CharSet {
+    CharSet { spans: [Span { lo: 10, hi: 10 }, Span { lo: 13, hi: 13 }, Span { lo: 0x2028, hi: 0x2029 }] }
+}

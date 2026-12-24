@@ -1,0 +1,539 @@
+/// RegExp pattern syntax: ECMA-262 22.2.1 with the Annex B grammar when neither u nor v is set.
+/// Flags and modifiers are resolved here, so nodes carry no case, line or dot mode.
+namespace hb
+
+@derive(Copy, Eq)
+enum ReAt { Start, LineStart, End, LineEnd, LastLineEnd, Word { folded: bool }, NotWord { folded: bool } }
+
+/// Nodes refer to others by index. Cat and Alt list theirs in `kids`.
+@derive(Copy)
+enum ReNode {
+    Char(u32)
+    Set(u32)
+    Cat { first: u32, n: u32 }
+    Alt { first: u32, n: u32 }
+    Group { index: u32, body: u32 }
+    Look { ahead: bool, negative: bool, body: u32 }
+    Repeat { body: u32, min: u32, max: u32, lazy: bool, from: u32, to: u32 } // contains groups from..to
+    At(ReAt)
+    Back { group: u32, icase: bool }
+}
+
+pub struct RegexpName { name: Text, group: u32 }
+
+/// One alternative of one disjunction.
+@derive(Copy, Eq)
+struct ReTurn { disjunction: u32, alternative: u32 }
+
+struct ReNamed { path: Vec<ReTurn>, name: Text, group: u32 }
+struct ReRef { node: u32, name: Text, icase: bool, at: u64 }
+
+priv enum ReAtom { One(u32), Many(CharSet) }
+
+struct ReParser {
+    src: Vec<u32>      // code points with u, else code units
+    at: u64
+    unicode: bool
+    icase: bool
+    multiline: bool
+    dotall: bool
+    has_names: bool    // anywhere in the pattern: \k is then always a reference
+    total: u32         // capture count of the whole pattern, including group 0
+    groups: u32 = 1    // groups opened so far, including group 0
+    disjunctions: u32 = 0
+    path: Vec<ReTurn> = []
+    named: Vec<ReNamed> = []
+    refs: Vec<ReRef> = []
+    nodes: Vec<ReNode> = []
+    kids: Vec<u32> = []
+    sets: Vec<CharSet> = []
+}
+
+priv const RE_EOF: u32 = 0xffff_ffff
+const RE_INFINITY: u32 = 0xffff_ffff
+/// Nesting is recursion on the native stack, here and in the compiler.
+priv const RE_DEPTH_MAX: u32 = 500
+priv const RE_GROUPS_MAX: u32 = 65535
+
+priv fn ReParser.peek(p: ReParser, ahead: u64) -> u32 {
+    let i = p.at + ahead
+    if i < p.src.len() { p.src[i] } else { RE_EOF }
+}
+
+priv fn ReParser.eat(mut p: ReParser, c: u32) -> bool {
+    if p.peek(0) != c { return false }
+    p.at += 1
+    true
+}
+
+/// Offsets count code units, but `src` holds code points with u.
+priv fn ReParser.diag(p: ReParser, kind: DiagKind, msg: str, at: u64) -> Diag {
+    let units = std.num.min(at, p.src.len())
+    for i in 0..units {
+        if p.src[i] > 0xffff { units += 1 }
+    }
+    Diag { kind, msg: msg.clone(), at: units.to_u32() }
+}
+
+priv fn ReParser.syntax(p: ReParser, msg: str) -> Diag { p.diag(.Syntax, msg, p.at) }
+
+priv fn ReParser.node(mut p: ReParser, n: ReNode) -> u32 {
+    p.nodes.push(n)
+    (p.nodes.len() - 1).to_u32()
+}
+
+priv fn ReParser.set_node(mut p: ReParser, move s: CharSet) -> u32 {
+    p.sets.push(move s)
+    p.node(.Set((p.sets.len() - 1).to_u32()))
+}
+
+priv fn ReParser.list(mut p: ReParser, nodes: Vec<u32>, alternatives: bool) -> u32 {
+    if nodes.len() == 1 { return nodes[0] }
+    let first = p.kids.len().to_u32()
+    for x in nodes { p.kids.push(x) }
+    let n = nodes.len().to_u32()
+    p.node(if alternatives { .Alt { first, n } } else { .Cat { first, n } })
+}
+
+/// \1 and \k mean different things depending on groups that may come later.
+priv fn ReParser.count_groups(mut p: ReParser) {
+    let in_class = false
+    let i: u64 = 0
+    let n = p.src.len()
+    while i < n {
+        let c = p.src[i]
+        if c == '\\' { i += 2; continue }
+        if in_class { in_class = c != ']' } else if c == '[' { in_class = true } else if c == '(' {
+            if i + 1 >= n || p.src[i + 1] != '?' { p.total += 1 } else if i + 3 < n && p.src[i + 2] == '<' && p.src[i + 3] != '=' && p.src[i + 3] != '!' {
+                p.total += 1
+                p.has_names = true
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn ReParser.disjunction(mut p: ReParser, depth: u32) -> u32 fails { Diag } {
+    if depth > RE_DEPTH_MAX { fail p.diag(.Limit, "regular expression nested too deeply", p.at) }
+    p.path.push(ReTurn { disjunction: p.disjunctions, alternative: 0 })
+    p.disjunctions += 1
+    let alternatives: Vec<u32> = []
+    while true {
+        let terms: Vec<u32> = []
+        while true {
+            let c = p.peek(0)
+            if c == RE_EOF || c == '|' || c == ')' { break }
+            terms.push(p.term(depth)?)
+        }
+        alternatives.push(p.list(terms, false))
+        if !p.eat('|') { break }
+        p.path[p.path.len() - 1].alternative += 1
+    }
+    let _ = p.path.pop() ?? ReTurn { disjunction: 0, alternative: 0 }
+    p.list(alternatives, true)
+}
+
+priv fn ReParser.term(mut p: ReParser, depth: u32) -> u32 fails { Diag } {
+    let c = p.peek(0)
+    let from = p.groups
+    let body: u32 = 0
+    if c == '^' || c == '$' {
+        p.at += 1
+        return p.node(.At(if c == '^' {
+            if p.multiline { .LineStart } else { .Start }
+        } else {
+            if p.multiline { .LineEnd } else { .End }
+        }))
+    }
+    if c == '(' {
+        // Annex B lets a lookahead repeat, but not a lookbehind.
+        let fixed = p.peek(1) == '?' && (p.peek(2) == '<' && (p.peek(3) == '=' || p.peek(3) == '!') || p.unicode && (p.peek(2) == '=' || p.peek(2) == '!'))
+        body = p.group(depth)?
+        if fixed { return body }
+    } else if c == '\\' {
+        body = p.atom_escape()?
+        if p.nodes[body.to_u64()] is .At(_) { return body }
+    } else if c == '[' {
+        p.at += 1
+        let s = p.class()?
+        body = p.set_node(move s)
+    } else if c == '.' {
+        p.at += 1
+        body = p.set_node((if p.dotall { CharSet.new() } else { CharSet.line_ends() }).inverted())
+    } else if c == '*' || c == '+' || c == '?' {
+        fail p.syntax("nothing to repeat")
+    } else if p.unicode && (c == '{' || c == '}' || c == ']') {
+        fail p.syntax("syntax error")
+    } else {
+        let start = p.at
+        if c == '{' && p.braces() is .Some(_) { fail p.diag(.Syntax, "nothing to repeat", start) }
+        p.at += 1
+        body = p.char_node(c)
+    }
+    p.quantified(body, from)?
+}
+
+priv fn ReParser.char_node(mut p: ReParser, c: u32) -> u32 {
+    if p.icase {
+        let s = CharSet { spans: [Span { lo: c, hi: c }] }
+        let closed = s.close_case(p.unicode)
+        if closed.spans.len() > 1 || closed.spans[0].lo != closed.spans[0].hi { return p.set_node(move closed) }
+    }
+    p.node(.Char(c))
+}
+
+priv fn ReParser.quantified(mut p: ReParser, body: u32, from: u32) -> u32 fails { Diag } {
+    let c = p.peek(0)
+    let (min, max): (u32, u32) = (0, RE_INFINITY)
+    if c == '*' { p.at += 1 } else if c == '+' { p.at += 1; min = 1 } else if c == '?' { p.at += 1; max = 1 } else if c == '{' {
+        let start = p.at
+        if p.braces() is .Some(q) {
+            if q.0 > q.1 { fail p.diag(.Syntax, "invalid repetition count", start) }
+            min = q.0
+            max = q.1
+        } else {
+            if p.unicode { fail p.syntax("invalid repetition count") }
+            return body
+        }
+    } else { return body }
+    let lazy = p.eat('?')
+    p.node(.Repeat { body, min, max, lazy, from, to: p.groups })
+}
+
+/// {n}, {n,} or {n,m}. Consumes nothing unless the whole form is there.
+priv fn ReParser.braces(mut p: ReParser) -> Option<(u32, u32)> {
+    let start = p.at
+    p.at += 1
+    if p.decimal() is .Some(min) {
+        let max = min
+        if p.eat(',') { max = p.decimal() ?? RE_INFINITY }
+        if p.eat('}') { return .Some((min, max)) }
+    }
+    p.at = start
+    .None
+}
+
+/// Saturates: a longer count cannot be told from infinity.
+priv fn ReParser.decimal(mut p: ReParser) -> Option<u32> {
+    let start = p.at
+    let n: u64 = 0
+    while is_decimal(p.peek(0)) {
+        n = std.num.min(n * 10 + (p.peek(0) - '0').to_u64(), RE_INFINITY.to_u64())
+        p.at += 1
+    }
+    if p.at == start { .None } else { .Some(n.to_u32()) }
+}
+
+@inline fn is_decimal(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn hex_value(c: u32) -> u32 {
+    if is_decimal(c) { return c - '0' }
+    let lower = c | 32
+    if lower >= 'a' && lower <= 'f' { lower - 'a' + 10 } else { 16 }
+}
+
+priv fn ReParser.group(mut p: ReParser, depth: u32) -> u32 fails { Diag } {
+    let start = p.at
+    p.at += 1
+    if !p.eat('?') { return p.capture(depth, start)? }
+    let c = p.peek(0)
+    let ahead = c == '=' || c == '!'
+    if ahead || (c == '<' && (p.peek(1) == '=' || p.peek(1) == '!')) {
+        if !ahead { p.at += 1 }
+        let negative = p.peek(0) == '!'
+        p.at += 1
+        let body = p.disjunction(depth + 1)?
+        p.close(start)?
+        return p.node(.Look { ahead, negative, body })
+    }
+    if c == '<' {
+        p.at += 1
+        let at = p.at
+        let name = p.group_name()?
+        for other in p.named {
+            if other.name.eq(name) && !are_exclusive(other.path, p.path) { fail p.diag(.Syntax, "duplicate group name", at) }
+        }
+        p.named.push(ReNamed { path: p.path.clone(), name: move name, group: p.groups })
+        return p.capture(depth, start)?
+    }
+    let (icase, multiline, dotall) = (p.icase, p.multiline, p.dotall)
+    if c == ':' { p.at += 1 } else { p.modifiers()? }
+    let body = p.disjunction(depth + 1)?
+    p.icase = icase
+    p.multiline = multiline
+    p.dotall = dotall
+    p.close(start)?
+    body
+}
+
+priv fn ReParser.capture(mut p: ReParser, depth: u32, start: u64) -> u32 fails { Diag } {
+    let index = p.groups
+    if index > RE_GROUPS_MAX { fail p.diag(.Limit, "too many captures", start) }
+    p.groups += 1
+    let body = p.disjunction(depth + 1)?
+    p.close(start)?
+    p.node(.Group { index, body })
+}
+
+priv fn ReParser.close(mut p: ReParser, start: u64) fails { Diag } {
+    if !p.eat(')') { fail p.diag(.Syntax, "expecting ')'", start) }
+}
+
+/// Two groups may share a name only if no match can go through both.
+priv fn are_exclusive(a: [ReTurn], b: [ReTurn]) -> bool {
+    for i in 0..std.num.min(a.len, b.len) {
+        if a[i] != b[i] { return a[i].disjunction == b[i].disjunction }
+    }
+    false
+}
+
+/// (?ims-ims: with every letter at most once and at least one in all.
+priv fn ReParser.modifiers(mut p: ReParser) fails { Diag } {
+    let seen: Vec<u32> = []
+    let on = true
+    while true {
+        let c = p.peek(0)
+        if c == '-' && on { on = false } else if (c == 'i' || c == 'm' || c == 's') && !seen.contains(c) {
+            seen.push(c)
+            if c == 'i' { p.icase = on } else if c == 'm' { p.multiline = on } else { p.dotall = on }
+        } else if c == ':' && !seen.is_empty() {
+            p.at += 1
+            return
+        } else if seen.is_empty() && on { fail p.syntax("invalid group") } else {
+            fail p.syntax(if seen.is_empty() || c == '-' { "invalid modifiers" } else if seen.contains(c) { "duplicate modifier" } else { "expecting ':'" })
+        }
+        p.at += 1
+    }
+}
+
+/// The rest of <name>, whose escapes and surrogate pairs join even without u.
+priv fn ReParser.group_name(mut p: ReParser) -> Text fails { Diag } {
+    let units: Vec<u16> = []
+    while true {
+        let start = p.at
+        let c = p.peek(0)
+        p.at += 1
+        if c == '>' && !units.is_empty() { break }
+        if c == '\\' {
+            c = RE_EOF
+            if p.eat('u') { c = p.unicode_escape(true) ?? RE_EOF }
+        } else if c >> 10 == 0x36 && p.peek(0) >> 10 == 0x37 {
+            c = join_pair(c, p.peek(0))
+            p.at += 1
+        }
+        if c > CHAR_MAX || !id_char(c, units.is_empty()) {
+            fail p.diag(.Syntax, "invalid group name", start)
+        }
+        push_point(mut units, c)
+    }
+    Text.compact(move units)
+}
+
+@inline fn join_pair(lead: u32, trail: u32) -> u32 { ((lead & 0x3ff) << 10) + (trail & 0x3ff) + 0x1_0000 }
+
+priv fn push_point(mut units: Vec<u16>, c: u32) {
+    if c > 0xffff {
+        units.push((0xd800 + ((c - 0x1_0000) >> 10)).to_u16())
+        units.push((0xdc00 + (c & 0x3ff)).to_u16())
+    } else { units.push(c.to_u16()) }
+}
+
+/// An escape outside a class: assertions and references, then what classes share.
+priv fn ReParser.atom_escape(mut p: ReParser) -> u32 fails { Diag } {
+    let start = p.at
+    p.at += 1
+    let c = p.peek(0)
+    let folded = p.unicode && p.icase
+    let assertion: Option<ReAt> = if c == 'b' { .Some(.Word { folded }) } else if c == 'B' { .Some(.NotWord { folded }) } else if !p.unicode { .None } else if c == 'A' { .Some(.Start) } else if c == 'z' { .Some(.End) } else if c == 'Z' { .Some(.LastLineEnd) } else { .None }
+    if assertion is .Some(at) {
+        p.at += 1
+        return p.node(.At(at))
+    }
+    if c >= '1' && c <= '9' {
+        let digits = p.at
+        let group = p.decimal() ?? RE_INFINITY
+        if group < p.total { return p.node(.Back { group, icase: p.icase }) }
+        if p.unicode { fail p.diag(.Syntax, "back reference out of range in regular expression", start) }
+        p.at = digits
+    }
+    if c == 'k' && (p.unicode || p.has_names) {
+        p.at += 1
+        if !p.eat('<') { fail p.syntax("expecting group name") }
+        let name = p.group_name()?
+        let node = p.node(.Cat { first: 0, n: 0 })
+        p.refs.push(ReRef { node, name: move name, icase: p.icase, at: start })
+        return node
+    }
+    match p.escape(false)? {
+        .One(x) => p.char_node(x)
+        .Many(s) => p.set_node(if p.icase { s.close_case(p.unicode) } else { s.clone() })
+    }
+}
+
+/// The part after a backslash.
+priv fn ReParser.escape(mut p: ReParser, in_class: bool) -> ReAtom fails { Diag } {
+    let c = p.peek(0)
+    if c == RE_EOF { fail p.syntax("unexpected end") }
+    p.at += 1
+    if c == 'd' { return .Many(CharSet.digits()) }
+    if c == 'D' { return .Many(CharSet.digits().inverted()) }
+    if c == 's' { return .Many(CharSet.spaces()) }
+    if c == 'S' { return .Many(CharSet.spaces().inverted()) }
+    if c == 'w' { return .Many(CharSet.words(p.unicode && p.icase)) }
+    if c == 'W' { return .Many(CharSet.words(p.unicode && p.icase).inverted()) }
+    if c == 't' { return .One(9) }
+    if c == 'n' { return .One(10) }
+    if c == 'v' { return .One(11) }
+    if c == 'f' { return .One(12) }
+    if c == 'r' { return .One(13) }
+    if c == 'b' && in_class { return .One(8) }
+    if c == 'c' {
+        let x = p.peek(0)
+        let letter = (x | 32) >= 'a' && (x | 32) <= 'z'
+        if letter || (in_class && !p.unicode && (is_decimal(x) || x == '_')) {
+            p.at += 1
+            return .One(x & 31)
+        }
+        if !p.unicode {
+            // The backslash stands for itself and c is read again.
+            p.at -= 1
+            return .One('\\')
+        }
+    }
+    if c == '0' && !is_decimal(p.peek(0)) { return .One(0) }
+    if c == 'x' {
+        let (hi, lo) = (hex_value(p.peek(0)), hex_value(p.peek(1)))
+        if hi < 16 && lo < 16 {
+            p.at += 2
+            return .One(hi * 16 + lo)
+        }
+    }
+    if c == 'u' {
+        if p.unicode_escape(p.unicode) is .Some(x) { return .One(x) }
+    }
+    if p.unicode {
+        if c == 'p' || c == 'P' {
+            fail p.diag(.Unsupported, "Unicode property escapes are not implemented", p.at - 2)
+        }
+        if is_syntax_character(c) || (in_class && c == '-') { return .One(c) }
+        if c == '0' { fail p.diag(.Syntax, "invalid decimal escape in regular expression", p.at - 2) }
+        fail p.diag(.Syntax, "invalid escape sequence in regular expression", p.at - 2)
+    }
+    if c >= '0' && c <= '7' {
+        let x = c - '0'
+        let more: u32 = if c <= '3' { 2 } else { 1 }
+        while more > 0 && p.peek(0) >= '0' && p.peek(0) <= '7' {
+            x = x * 8 + (p.peek(0) - '0')
+            p.at += 1
+            more -= 1
+        }
+        return .One(x)
+    }
+    if c == 'k' && p.has_names { fail p.diag(.Syntax, "invalid escape sequence in regular expression", p.at - 2) }
+    .One(c)
+}
+
+/// ^ $ \ . * + ? ( ) [ ] { } | and /
+priv fn is_syntax_character(c: u32) -> bool {
+    c == '$' || (c >= '(' && c <= '+') || c == '.' || c == '/' || c == '?' || (c >= '[' && c <= '^') || (c >= '{' && c <= '}')
+}
+
+/// The part after \u. Consumes nothing unless it is complete.
+priv fn ReParser.unicode_escape(mut p: ReParser, unicode: bool) -> Option<u32> {
+    if unicode && p.peek(0) == '{' {
+        let i: u64 = 1
+        let x: u32 = 0
+        while hex_value(p.peek(i)) < 16 {
+            x = x * 16 + hex_value(p.peek(i))
+            if x > CHAR_MAX { return .None }
+            i += 1
+        }
+        if i == 1 || p.peek(i) != '}' { return .None }
+        p.at += i + 1
+        return .Some(x)
+    }
+    let x = p.hex4(0)
+    if x == RE_EOF { return .None }
+    p.at += 4
+    if unicode && x >> 10 == 0x36 && p.peek(0) == '\\' && p.peek(1) == 'u' {
+        let trail = p.hex4(2)
+        if trail >> 10 == 0x37 {
+            p.at += 6
+            return .Some(join_pair(x, trail))
+        }
+    }
+    .Some(x)
+}
+
+priv fn ReParser.hex4(p: ReParser, ahead: u64) -> u32 {
+    let x: u32 = 0
+    for i in ahead..ahead + 4 {
+        let digit = hex_value(p.peek(i))
+        if digit == 16 { return RE_EOF }
+        x = x * 16 + digit
+    }
+    x
+}
+
+/// The rest of [...].
+priv fn ReParser.class(mut p: ReParser) -> CharSet fails { Diag } {
+    let invert = p.eat('^')
+    let out = CharSet.new()
+    while !p.eat(']') {
+        let start = p.at
+        let a = p.class_atom()?
+        if p.peek(0) != '-' || p.peek(1) == ']' || p.peek(1) == RE_EOF {
+            out.add_atom(a)
+            continue
+        }
+        p.at += 1
+        let b = p.class_atom()?
+        if a is .One(lo) && b is .One(hi) {
+            if lo > hi { fail p.diag(.Syntax, "invalid class range", start) }
+            out.add(lo, hi)
+        } else {
+            if p.unicode { fail p.diag(.Syntax, "invalid class range", start) }
+            out.add_atom(a)
+            out.add('-', '-')
+            out.add_atom(b)
+        }
+    }
+    out.normalize()
+    if p.icase { out = out.close_case(p.unicode) }
+    if invert { out.inverted() } else { out }
+}
+
+priv fn ReParser.class_atom(mut p: ReParser) -> ReAtom fails { Diag } {
+    let c = p.peek(0)
+    if c == RE_EOF { fail p.syntax("unexpected end") }
+    p.at += 1
+    if c == '\\' { p.escape(true)? } else { .One(c) }
+}
+
+priv fn CharSet.add_atom(mut s: CharSet, a: ReAtom) {
+    match a { .One(c) => s.add(c, c), .Many(set) => s.add_set(set) }
+}
+
+/// References may precede their groups. At most one group of a shared name participates, and the
+/// others match the empty string, so a reference to a name is one to each of its groups in turn.
+priv fn ReParser.resolve_names(mut p: ReParser) fails { Diag } {
+    for i in 0..p.refs.len() {
+        let first = p.kids.len()
+        for j in 0..p.named.len() {
+            if !p.named[j].name.eq(p.refs[i].name) { continue }
+            let back = p.node(.Back { group: p.named[j].group, icase: p.refs[i].icase })
+            p.kids.push(back)
+        }
+        if p.kids.len() == first { fail p.diag(.Syntax, "group name not defined", p.refs[i].at) }
+        p.nodes[p.refs[i].node.to_u64()] = .Cat { first: first.to_u32(), n: (p.kids.len() - first).to_u32() }
+    }
+}
+
+/// Returns the root node.
+fn ReParser.pattern(mut p: ReParser) -> u32 fails { Diag } {
+    p.count_groups()
+    let root = p.disjunction(0)?
+    if p.at < p.src.len() { fail p.syntax("extraneous characters at the end") }
+    p.resolve_names()?
+    root
+}
