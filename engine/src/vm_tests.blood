@@ -78,6 +78,25 @@ test "memory and stack limits are catchable errors" {
     }
 }
 
+test "native recursion shares a depth budget with callbacks and releases it on throw" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { native_depth: 16, gc_stress: true })
+        let src = r#"
+            const a = []; a.push(a);
+            function callback() { [1].forEach(callback); }
+            let bound = Array;
+            for (let i = 0; i < 20; i++) bound = bound.bind(null);
+            function check(f) {
+                try { f(); } catch (e) { return e.name === 'InternalError' && e.message === 'stack overflow'; }
+                return false;
+            }
+            check(() => a.join()) && check(() => a.toLocaleString()) && check(callback) && check(bound)
+        "#
+        assert vm.eval(std.bytes.of_str(src), "cycles.js", false)? == hb.TRUE
+        assert vm.eval(std.bytes.of_str("[1, 2].map(x => x + 1).join() === '2,3'"), "after.js", false)? == hb.TRUE
+    }
+}
+
 test "values reachable only from closures, frames and handlers survive a collection at every safe point" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })
@@ -117,5 +136,58 @@ test "iteration keeps the cached next, captured bindings and pending completions
         "#
         let _ = vm.eval(std.bytes.of_str(src), "loop.js", false)?
         assert Captured.take() == std.bytes.of_str("1:2\n1:2\n")
+    }
+}
+
+test "class homes and derived arguments survive collection at every safe point" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            function make() {
+                class A {
+                    constructor(a, b) { this.n = a.x * 10 + b.x; this.target = new.target; }
+                    get x() { return this.n; }
+                    set x(v) { this.n = v; }
+                }
+                class B extends A {
+                    constructor(a, b) { let init = () => super(b, a); init(); }
+                    ["st" + "ep"]() { return () => ++super.x; }
+                }
+                return class C extends B {};
+            }
+            function detach() {
+                let C = make(), c = new C({x: 2}, {x: 7});
+                print(c.target === C, c.step()());
+                return { n: 3, step: c.step }.step();
+            }
+            let step = detach();
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        let _ = vm.eval(std.bytes.of_str("print(step(), step())"), "b.js", false)?
+        assert Captured.take() == std.bytes.of_str("true 73\n4 5\n")
+    }
+}
+
+test "class constructor errors unwind to the caller even under collection" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let calls = 0;
+            class A { constructor() { calls++; } }
+            class B extends A {
+                constructor(i) {
+                    if (i === 0) return this;
+                    if (i === 1) return;
+                    if (i === 2) try { return 0; } catch (e) { print('wrong handler'); }
+                    super(); super();
+                }
+            }
+            for (let i = 0; i < 4; i++) {
+                try { new B(i); } catch (e) { print(e.name); }
+            }
+            print(calls);
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        assert Captured.take() == std.bytes.of_str("ReferenceError\nReferenceError\nTypeError\nReferenceError\n2\n")
     }
 }

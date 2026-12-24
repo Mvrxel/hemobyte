@@ -1,0 +1,109 @@
+/// Parser: class declarations, expressions and method definitions.
+namespace hb
+
+fn Parser.class_declaration(mut p: Parser) -> u32 fails { Diag } { p.class_definition(true)? }
+fn Parser.class_expression(mut p: Parser) -> u32 fails { Diag } { p.class_definition(false)? }
+
+/// ClassDecl(target, scoped); Scoped(class, scope, constructor function, inner binding);
+/// Class(name, heritage, methods, count). An inferred name does not introduce a binding.
+fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag } {
+    p.enter()?
+    let at = p.tok.start
+    let strict = p.strict
+    p.strict = true
+    p.advance()?
+    let name_at = p.tok.start
+    let name = if p.at(.Ident) { p.identifier()? } else { NO_ID }
+    let outer = NO_ID
+    let target = NO_ID
+    if declaration {
+        if name == NO_ID { fail p.fail_at(name_at, "class statement requires a name") }
+        outer = p.declare(name, .Class, name_at)?
+        target = p.name_node(name, name_at)
+    }
+    let scope = p.open(.Class)
+    let inner = if name == NO_ID { NO_ID } else { p.add_bind(scope, name, .Const, name_at) }
+    let base = NO_ID
+    let ctor_flags = CF_CTOR
+    if p.accept(.KExtends)? {
+        base = p.postfix()?
+        p.settle()?
+        let n = p.get(base)
+        if n.kind == .Func && (n.flags & NF_PAREN) == 0u16 && (p.tree.funs[n.a.to_u64()].flags & CF_ARROW) != 0u32 {
+            fail p.fail_at(n.at, "expecting '{'")
+        }
+        ctor_flags = ctor_flags | CF_DERIVED
+    }
+    p.expect(.LBrace, "{")?
+    p.class_depth += 1u32
+    let mark = p.stack.len()
+    let ctor = NO_ID
+    while !p.at(.RBrace) {
+        if p.accept(.Semi)? { continue }
+        let start = p.tok.start
+        let flags = 0u16
+        if p.at_word(T_STATIC) && p.is_modifier()? {
+            p.advance()?
+            if p.at(.LBrace) { fail p.unsupported(start, "class static blocks") }
+            flags = NF_STATIC
+        }
+        let method_at = p.tok.start
+        let f = p.method_flags()?
+        if p.at(.Private) {
+            if text_is(p.lex.texts[p.tok.val.to_u64()], "#constructor") { fail p.fail_at(p.tok.start, "invalid method name") }
+            fail p.unsupported(start, "private class members")
+        }
+        if p.at(.LBracket) { flags = flags | NF_COMPUTED }
+        let key = p.property_key()?
+        let text = p.key_text(key, flags)
+        let constructor = text != NO_ID && text_is(p.lex.texts[text.to_u64()], "constructor")
+        let prototype = text != NO_ID && text_is(p.lex.texts[text.to_u64()], "prototype")
+        let is_static = (flags & NF_STATIC) != 0u16
+        if is_static && prototype || !is_static && constructor && f != 0u32 { fail p.fail_at(start, "invalid method name") }
+        if f == 0u32 && !p.at(.LParen) {
+            if constructor || prototype { fail p.fail_at(start, "invalid field name") }
+            if !p.at(.Assign) && !p.ends_statement() { fail p.fail_at(p.tok.start, "expecting ';'") }
+            fail p.unsupported(start, "class fields")
+        }
+        if constructor && !is_static {
+            if ctor != NO_ID { fail p.fail_at(start, "property constructor appears more than once") }
+            ctor = p.function(ctor_flags, name, at)?
+        } else {
+            let kind = if (f & CF_GETTER) != 0u32 { NF_GET } else if (f & CF_SETTER) != 0u32 { NF_SET } else { NF_METHOD }
+            let id = p.function(if f == 0u32 { CF_METHOD } else { f }, text, method_at)?
+            let value = p.node(.Func, method_at, id, NO_ID)
+            let prop = p.full(.Prop, .Eof, flags | kind, start, key, value, NO_ID, NO_ID)
+            p.stack.push(prop)
+        }
+    }
+    p.class_depth -= 1u32
+    // A class with a private declaration already failed as unsupported. Only the outermost
+    // class can rule out a private name declared later in an enclosing class.
+    if p.class_depth == 0u32 && !p.private_refs.is_empty() {
+        let (id, pos) = p.private_refs[0u64]
+        let b = std.bytes.Bytes.new()
+        p.lex.texts[id.to_u64()].push_utf8(mut b)
+        let s = std.text.from_utf8_lossy(b.view_of())
+        fail p.fail_at(pos, "undefined private field '${s}'")
+    }
+    if ctor == NO_ID {
+        let enclosing = p.fun
+        ctor = p.begin_function(ctor_flags, name, at)
+        p.tree.funs[ctor.to_u64()].body = NO_ID  // default derived constructors forward all arguments
+        p.close()
+        p.fun = enclosing
+    }
+    let end = p.tok.end
+    p.tree.funs[ctor.to_u64()].end = end
+    if inner != NO_ID { p.tree.binds[inner.to_u64()].at = end }
+    if outer != NO_ID { p.tree.binds[outer.to_u64()].at = end }
+    p.close()
+    p.strict = strict
+    p.depth -= 1u32
+    p.advance()?
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    let class_node = p.full(.Class, .Eof, 0u16, at, name, base, list, count)
+    let scoped = p.full(.Scoped, .Eof, 0u16, at, class_node, scope, ctor, inner)
+    if declaration { p.node(.ClassDecl, at, target, scoped) } else { scoped }
+}

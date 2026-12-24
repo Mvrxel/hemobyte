@@ -1,0 +1,153 @@
+/// Family 18: ArrayBuffer. buffer.blood holds the bytes.
+namespace hb
+
+priv const BUFFER_BASE: u16 = 18u16 << 8u16
+
+pub fn buffer_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.new_object(.Object, vm.protos.object)?
+    vm.protos.array_buffer = proto
+    for (name, index) in [("byteLength", 2u16), ("maxByteLength", 3u16), ("resizable", 4u16), ("detached", 5u16), ("immutable", 6u16)] {
+        vm.accessor(proto, name, BUFFER_BASE | index, .None)?
+    }
+    vm.native(proto, "resize", 1, BUFFER_BASE | 7)?
+    vm.native(proto, "slice", 2, BUFFER_BASE | 8)?
+    vm.native(proto, "sliceToImmutable", 2, BUFFER_BASE | 9)?
+    vm.native(proto, "transfer", 0, BUFFER_BASE | 10)?
+    vm.native(proto, "transferToImmutable", 0, BUFFER_BASE | 11)?
+    vm.native(proto, "transferToFixedLength", 0, BUFFER_BASE | 12)?
+    let tag = vm.new_text(.Latin1(std.bytes.of_str("ArrayBuffer")))?
+    vm.put(proto, K_TO_STRING_TAG, tag, PF_CONFIG)?
+    // Last, because QuickJS lists `constructor` after the methods.
+    let ctor = vm.constructor("ArrayBuffer", 1, BUFFER_BASE, proto)?
+    vm.protos.array_buffer_ctor = ctor
+    vm.native(ctor, "isView", 1, BUFFER_BASE | 1)?
+    vm.species(ctor)?
+}
+
+pub fn buffer_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { return buffer_construct(mut vm, c)? }
+    if index == 1 { return Value.bool(vm.class_of(vm.arg(c, 0)) is .TypedArray | .DataView) }
+    let d = vm.buffer_data(c.this)?
+    match index {
+        2 => Value.num(vm.heap.buffers[d].bytes.len().to_f64())
+        3 => {
+            // Like QuickJS, a detached resizable buffer still reports its maximum. The specification says 0.
+            let max = vm.heap.buffers[d].max
+            Value.num((if max == NO_MAX { vm.heap.buffers[d].bytes.len() } else { max }).to_f64())
+        }
+        4 => Value.bool(vm.heap.buffers[d].max != NO_MAX)
+        5 => Value.bool(vm.heap.buffers[d].detached)
+        6 => Value.bool(vm.heap.buffers[d].immutable)
+        7 => buffer_resize(mut vm, c, d)?
+        8 => buffer_slice(mut vm, c, d)?
+        9 => buffer_slice_to_immutable(mut vm, c, d)?
+        10 | 11 | 12 => buffer_transfer(mut vm, c, d, index)?
+        _ => { fail vm.unsupported("ArrayBuffer.prototype") }
+    }
+}
+
+/// The place of v in Heap.buffers. It stays the same for as long as v lives.
+fn Vm.buffer_data(mut vm: Vm, v: Value) -> u64 fails { Stop } {
+    if vm.class_of(v) != .ArrayBuffer { fail vm.error(.Type, "ArrayBuffer object expected") }
+    vm.heap.objs[v.id().to_u64()].data.to_u64()
+}
+fn Vm.buffer_attached(mut vm: Vm, d: u64) fails { Stop } {
+    if vm.heap.buffers[d].detached { fail vm.error(.Type, "ArrayBuffer is detached") }
+}
+fn Vm.buffer_mutable(mut vm: Vm, d: u64) fails { Stop } {
+    if vm.heap.buffers[d].immutable { fail vm.error(.Type, "ArrayBuffer is immutable") }
+}
+priv fn Vm.buffer_new(mut vm: Vm, proto: Value, len: u64, max: u64) -> Value fails { Stop } {
+    vm.heap.add_buffer(proto, len, max) catch { _ => fail vm.full() }
+}
+
+priv fn buffer_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "must be called with new") }
+    let len = vm.to_index(vm.arg(c, 0))?
+    let max = NO_MAX
+    let options = vm.arg(c, 1)
+    if options.is_obj() {
+        let key = vm.key_of("maxByteLength")?
+        let v = vm.get(options, key)?
+        if v != UNDEF {
+            vm.root(v)
+            max = vm.to_index(v)?
+            if len > max { fail vm.error(.Range, "invalid array buffer max length") }
+        }
+    }
+    let fallback = vm.protos.array_buffer
+    let proto = vm.new_proto(c.new_target, fallback)?
+    if len > MAX_BUFFER { fail vm.error(.Range, "invalid array buffer length") }
+    if max != NO_MAX && max > MAX_BUFFER { fail vm.error(.Range, "invalid max array buffer length") }
+    vm.buffer_new(proto, len, max)?
+}
+
+priv fn buffer_resize(mut vm: Vm, c: Call, d: u64) -> Value needs { hb.Host } fails { Stop } {
+    vm.buffer_mutable(d)?
+    let len = vm.to_index(vm.arg(c, 0))?
+    vm.buffer_attached(d)?
+    if vm.heap.buffers[d].max == NO_MAX { fail vm.error(.Type, "array buffer is not resizable") }
+    if len > vm.heap.buffers[d].max { fail vm.error(.Range, "invalid array buffer length") }
+    vm.heap.resize_buffer(c.this, len) catch { _ => fail vm.full() }
+    UNDEF
+}
+
+/// Both ends of a slice, as offsets from 0 to len.
+priv fn buffer_bounds(mut vm: Vm, c: Call, len: u64) -> (u64, u64) needs { hb.Host } fails { Stop } {
+    let from = vm.buffer_offset(vm.arg(c, 0), len)?
+    let end = vm.arg(c, 1)
+    (from, std.num.max(from, if end == UNDEF { len } else { vm.buffer_offset(end, len)? }))
+}
+priv fn Vm.buffer_offset(mut vm: Vm, v: Value, len: u64) -> u64 needs { hb.Host } fails { Stop } {
+    let x = vm.to_integer(v)?
+    let n = len.to_f64()
+    std.num.clamp(if x < 0.0 { x + n } else { x }, 0.0, n).to_u64()
+}
+
+priv fn buffer_slice(mut vm: Vm, c: Call, d: u64) -> Value needs { hb.Host } fails { Stop } {
+    vm.buffer_attached(d)?
+    vm.buffer_mutable(d)?
+    let (from, end) = buffer_bounds(mut vm, c, vm.heap.buffers[d].bytes.len())?
+    let n = end - from
+    let fallback = vm.protos.array_buffer_ctor
+    let ctor = vm.species_constructor(c.this, fallback)?
+    let made = vm.construct(ctor, ctor, [Value.num(n.to_f64())])?
+    let to = vm.buffer_data(made)?
+    vm.buffer_mutable(to)?
+    if made == c.this { fail vm.error(.Type, "cannot use identical ArrayBuffer") }
+    vm.buffer_attached(to)?
+    if vm.heap.buffers[to].bytes.len() < n { fail vm.error(.Type, "new ArrayBuffer is too small") }
+    // The conversions and the constructor may have detached or shrunk this buffer. Like QuickJS, refuse a shrunk one;
+    // the specification copies the bytes that remain.
+    vm.buffer_attached(d)?
+    if vm.heap.buffers[d].bytes.len() < end { fail vm.error(.Type, "ArrayBuffer is detached") }
+    vm.heap.copy_bytes(c.this, from, made, n)
+    made
+}
+
+priv fn buffer_slice_to_immutable(mut vm: Vm, c: Call, d: u64) -> Value needs { hb.Host } fails { Stop } {
+    vm.buffer_attached(d)?
+    vm.buffer_mutable(d)?
+    let (from, end) = buffer_bounds(mut vm, c, vm.heap.buffers[d].bytes.len())?
+    let made = vm.buffer_new(vm.protos.array_buffer, end - from, NO_MAX)?
+    vm.buffer_attached(d)?
+    if vm.heap.buffers[d].bytes.len() < end { fail vm.error(.Range, "invalid array buffer length") }
+    vm.heap.copy_bytes(c.this, from, made, end - from)
+    let to = vm.buffer_data(made)?
+    vm.heap.buffers[to].immutable = true
+    made
+}
+
+/// index 10: transfer, which stays resizable. 11: transferToImmutable. 12: transferToFixedLength.
+priv fn buffer_transfer(mut vm: Vm, c: Call, d: u64, index: u8) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    let len = if arg == UNDEF { vm.heap.buffers[d].bytes.len() } else { vm.to_index(arg)? }
+    vm.buffer_mutable(d)?
+    vm.buffer_attached(d)?
+    let max = if index == 10 { vm.heap.buffers[d].max } else { NO_MAX }
+    if len > std.num.min(max, MAX_BUFFER) { fail vm.error(.Range, "invalid array buffer length") }
+    let made = vm.heap.transfer_buffer(c.this, vm.protos.array_buffer, len, max) catch { _ => fail vm.full() }
+    let to = vm.buffer_data(made)?
+    vm.heap.buffers[to].immutable = index == 11
+    made
+}

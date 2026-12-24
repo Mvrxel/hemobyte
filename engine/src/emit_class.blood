@@ -1,0 +1,119 @@
+/// Emitter: class evaluation, home objects and derived construction.
+namespace hb
+
+fn Emitter.class_value(mut e: Emitter, scope: Node, dst: u8) fails { Diag } {
+    let c = e.get(scope.a)
+    e.at = c.at
+    e.enter(scope.b)?
+    let ctor = e.alloc()?
+    let proto = e.alloc()?
+    let mark = e.f.top
+    let parent = e.alloc()?
+    if c.b == NO_ID { e.misc(parent, M_UNDEF) } else { e.into(c.b, parent)? }
+    e.at = c.at
+    // Name inference may have named an anonymous class after its constructor was parsed.
+    e.tree.funs[scope.c.to_u64()].name = c.a
+    e.closure(scope.c, ctor)?
+    e.op3(.InitClass, ctor, parent, proto)
+    e.f.top = mark
+    for i in 0u32..c.d {
+        let p = e.get(e.item(c.c, i))
+        e.method(p, if (p.flags & NF_STATIC) != 0u16 { ctor } else { proto }, false)?
+    }
+    // Both heritage and computed keys can still observe the uninitialized inner name.
+    if scope.d != NO_ID { let loc = e.locate(scope.d); e.put(loc, ctor) }
+    e.leave(scope.b)
+    e.move_to(dst, ctor)
+}
+
+fn Emitter.method(mut e: Emitter, p: Node, home: u8, enumerable: bool) fails { Diag } {
+    let mark = e.f.top
+    let k = e.alloc()?
+    e.into(p.a, k)?
+    e.at = p.at
+    if (p.flags & NF_COMPUTED) != 0u16 || e.get(p.a).kind != .Str { e.op3(.ToKey, k, k, 0u8) }
+    let v = e.value(p.b)?
+    let kind = if (p.flags & NF_GET) != 0u16 { 1i32 } else if (p.flags & NF_SET) != 0u16 { 2i32 } else { 0i32 }
+    let _ = e.op(.DefMethod, home, k, v, if enumerable { kind + 4i32 } else { kind })
+    e.f.top = mark
+}
+
+/// Only object literal methods that use super need the home-setting definition path.
+fn Emitter.needs_home(e: Emitter, p: Node) -> bool {
+    if (p.flags & (NF_METHOD | NF_GET | NF_SET)) == 0u16 { return false }
+    let f = e.tree.funs[e.get(p.b).a.to_u64()]
+    let b = e.tree.scopes[f.scope.to_u64()].first
+    while b != NO_ID {
+        let bind = e.tree.binds[b.to_u64()]
+        if bind.kind == .Home { return true }
+        b = bind.next
+    }
+    false
+}
+
+/// The receiver can belong to an enclosing constructor, e.g. in an arrow.
+fn Emitter.check_receiver(mut e: Emitter, n: Node, r: u8) {
+    let scope = e.tree.binds[n.b.to_u64()].scope
+    let f = e.tree.scopes[scope.to_u64()].func
+    if (e.tree.funs[f.to_u64()].flags & CF_DERIVED) != 0u32 { e.at = n.at; e.op1(.CheckThis, r, 0i32) }
+}
+
+/// The VM consults r0 when a derived constructor returns undefined. A nested arrow may
+/// have called super(), updating the cell even though this frame never wrote r0.
+fn Emitter.sync_receiver(mut e: Emitter) {
+    if (e.f.out.flags & CF_DERIVED) == 0u32 { return }
+    let scope = e.tree.funs[e.f.fun.to_u64()].scope
+    let b = e.tree.scopes[scope.to_u64()].first
+    while b != NO_ID {
+        let bind = e.tree.binds[b.to_u64()]
+        if bind.kind == .This && bind.captured { e.op3(.CellGet, 0u8, bind.slot.to_u8(), 0u8); return }
+        b = bind.next
+    }
+}
+
+/// Snapshot both receiver and base before evaluating a computed key. GetSuper and
+/// SetSuper use the same pair even if the key or RHS changes the home's prototype.
+fn Emitter.super_ref(mut e: Emitter, n: Node) -> PropRef fails { Diag } {
+    let home = e.get(n.a)
+    let base = e.alloc_many(2u32)?
+    e.into(home.c, base + 1u8)?
+    e.load_name(home, base)
+    e.op3(.SuperBase, base, base, 0u8)
+    let k = e.alloc()?
+    if n.kind == .Member { let name = e.text(n.b); e.op1(.LoadConst, k, name) }
+    else { e.into(n.b, k)? }
+    e.at = n.at
+    PropRef { base, key: k, name: NO_ID, is_super: true }
+}
+
+fn Emitter.super_call(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    let home = e.get(n.a)
+    let base = e.alloc_many(2u32)?
+    e.load_name(home, base)
+    let _ = e.op(.SuperBase, base, base, 0u8, 1i32)
+    e.into(home.d, base + 1u8)?
+    let count = e.arguments(n)?
+    let result = e.alloc()?
+    e.at = n.at
+    let _ = e.op(.SuperCall, result, base, count, 0i32)
+    // A second super() runs the parent constructor before the duplicate binding fails.
+    let receiver = e.get(home.c)
+    e.load_name(receiver, base)
+    e.op1(.CheckThis, base, 1i32)
+    let loc = e.locate(receiver.b)
+    e.put(loc, result)
+    e.move_to(dst, result)
+}
+
+/// The synthesized derived constructor has length zero and forwards the actual arguments
+/// without consulting an iterator. Its prologue has reserved only r0 so far.
+fn Emitter.default_super(mut e: Emitter) fails { Diag } {
+    e.f.out.flags = e.f.out.flags | CF_ARGS
+    let all = e.alloc()?
+    let base = e.alloc_many(3u32)?
+    e.op1(.Callee, base, 0i32)
+    let _ = e.op(.SuperBase, base, base, 0u8, 1i32)
+    e.op1(.NewTarget, base + 1u8, 0i32)
+    e.move_to(base + 2u8, all)
+    let _ = e.op(.SuperCall, 0u8, base, 1u8, 1i32)
+}

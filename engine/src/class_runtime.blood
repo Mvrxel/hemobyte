@@ -1,0 +1,115 @@
+/// Class definition, the two forms of super, and derived constructor completion.
+namespace hb
+
+fn Vm.class_instruction(mut vm: Vm, i: Ins, a: u64, b: u64, c: u64) needs { hb.Host } fails { Stop } {
+    match i.op {
+        .InitClass => {
+            let p = vm.init_class(vm.stack[a], vm.stack[b])?
+            vm.stack[c] = p
+        }
+        .DefMethod => vm.define_method(vm.stack[a], vm.stack[b], vm.stack[c], i.imm)?
+        .SuperBase => {
+            let f = vm.stack[b]
+            let home = if i.imm == 0i32 { vm.heap.funcs[vm.func_data(f.id())].home } else { f }
+            vm.stack[a] = vm.proto_of(home.id())
+        }
+        .GetSuper => {
+            let k = vm.to_key(vm.stack[c])?
+            if vm.stack[b] == NULL { fail vm.no_property("read", k, NULL) }
+            let v = vm.get_from(vm.stack[b], k, vm.stack[b + 1u64])?
+            vm.stack[a] = v
+        }
+        .SetSuper => {
+            let k = vm.to_key(vm.stack[c])?
+            if vm.stack[b] == NULL { fail vm.error(.Type, "not an object") }
+            let r = vm.assign(vm.stack[b], k, vm.stack[a], vm.stack[b + 1u64])?
+            if r != .None && vm.is_strict() { vm.refuse(r, k)? }
+        }
+        .SuperCall => {
+            let f = vm.stack[b]
+            let target = vm.stack[b + 1u64]
+            if !vm.is_constructor(f) { fail vm.error(.Type, " is not a constructor") }
+            let result = if i.imm == 0i32 {
+                vm.stack[b + 1u64] = UNDEF
+                let top = vm.top
+                let r = try vm.construct_at(b, i.c.to_u32(), target)
+                vm.top = top
+                r?
+            } else {
+                // The default constructor's argument array is still rooted in the frame.
+                let data = vm.heap.objs[vm.stack[b + 2u64].id().to_u64()].data
+                let args = vm.heap.arrays[data.to_u64()].clone()
+                vm.construct(f, target, args)?
+            }
+            vm.stack[a] = result
+        }
+        .CheckThis => {
+            if i.imm == 0i32 && vm.stack[a] == UNINIT { fail vm.error(.Reference, "this is not initialized") }
+            if i.imm == 1i32 && vm.stack[a] != UNINIT { fail vm.error(.Reference, "'this' can be initialized only once") }
+        }
+        _ => { fail Stop.Halt(.Internal) }
+    }
+}
+
+/// The constructor inherits static properties from its parent. Its own home object is
+/// the instance prototype, so super.m() inside a constructor finds instance methods.
+fn Vm.init_class(mut vm: Vm, ctor: Value, parent: Value) -> Value needs { hb.Host } fails { Stop } {
+    let code = vm.closure_code(ctor).to_u64()
+    let base = vm.protos.object
+    if vm.codes[code].flags & CF_DERIVED != 0u32 {
+        if parent == NULL { base = NULL } else {
+            if !vm.is_constructor(parent) { fail vm.error(.Type, "parent class must be constructor") }
+            base = vm.get(parent, K_PROTOTYPE)?
+            if base != NULL && !base.is_obj() { fail vm.error(.Type, "parent prototype must be an object or null") }
+            let _ = vm.heap.set_proto(ctor.id(), parent) catch { _ => fail vm.full() }
+        }
+    }
+    vm.settle(ctor.id())?
+    let proto = vm.plain(.Object, base)?
+    let data = vm.func_data(ctor.id())
+    vm.heap.funcs[data].home = proto
+    vm.put(proto, K_CONSTRUCTOR, ctor, PF_METHOD)?
+    vm.put(ctor, K_PROTOTYPE, proto, 0u8)?
+    proto
+}
+
+fn Vm.define_method(mut vm: Vm, home: Value, key: Value, f: Value, imm: i32) needs { hb.Host } fails { Stop } {
+    let k = vm.to_key(key)?
+    let kind = imm & 3i32
+    let data = vm.func_data(f.id())
+    vm.heap.funcs[data].home = home
+    let name = vm.key_value(k)?
+    if name.is_sym() {
+        let description = vm.heap.description(name)
+        name = vm.key_text(K_EMPTY)
+        if description != UNDEF {
+            let open = Text.Latin1(std.bytes.of_str("["))
+            let text = open.concat(vm.text(description)).concat(.Latin1(std.bytes.of_str("]")))
+            name = vm.new_text(move text)?
+        }
+    }
+    if kind != 0i32 {
+        let prefix = Text.Latin1(std.bytes.of_str(if kind == 1i32 { "get " } else { "set " }))
+        let text = prefix.concat(vm.text(name))
+        name = vm.new_text(move text)?
+    }
+    vm.settle(f.id())?
+    vm.put(f, K_NAME, name, PF_CONFIG)?
+    let flags = PF_CONFIG | (if imm & 4i32 != 0i32 { PF_ENUM } else { 0u8 })
+    let d = match kind {
+        1i32 => Desc { has: PF_ENUM | PF_CONFIG | DH_GET, flags, getter: f }
+        2i32 => Desc { has: PF_ENUM | PF_CONFIG | DH_SET, flags, setter: f }
+        _ => Desc { has: PF_DATA | DH_VALUE, flags: flags | PF_WRITE, value: f }
+    }
+    let ok = vm.heap.define(home.id(), k, d) catch { _ => fail vm.full() }
+    if !ok { fail vm.error(.Type, "property is not configurable") }
+}
+
+/// Only reached for a non-object result, after leaving the constructor's handlers.
+fn Vm.constructor_result(mut vm: Vm, flags: u32, result: Value, receiver: Value) -> Value fails { Stop } {
+    if flags & CF_DERIVED != 0u32 {
+        if result != UNDEF { fail vm.error(.Type, "derived class constructor must return an object or undefined") }
+        if receiver == UNINIT { fail vm.error(.Reference, "this is not initialized") }
+    }
+    receiver
+}

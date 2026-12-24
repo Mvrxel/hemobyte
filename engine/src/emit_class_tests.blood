@@ -1,0 +1,80 @@
+namespace hb
+
+priv fn class_op(f: Proto, op: Op) -> u64 {
+    for i in 0u64..f.ins.len() { if f.ins[i].op == op { return i } }
+    f.ins.len()
+}
+
+test "class definition orders heritage, computed keys, home objects and binding initialization" {
+    let src = "let X = class extends base() { [key()]() {} static get x() {} set x(v) {} };"
+    let (tree, fs) = emit(parse(std.bytes.of_str(src), false)?, false)?
+    let program = fs.len() - 1u64
+    let ctor = fs[program].children[0].to_u64()
+    assert text_is(tree.texts[fs[ctor].name.to_u64()], "X")
+    assert fs[ctor].flags == (CF_CTOR | CF_DERIVED | CF_STRICT | CF_ARGS) && fs[ctor].length == 0
+    let forward = fs[ctor].ins[class_op(fs[ctor], .SuperCall)]
+    assert forward.imm == 1 && forward.c == 1 && forward.a == 0
+    let init = class_op(fs[program], .InitClass)
+    let key = class_op(fs[program], .ToKey)
+    assert class_op(fs[program], .Call) < init && init < key && key < class_op(fs[program], .DefMethod)
+    let defined = fs[program].ins[init]
+    let methods: Vec<i32> = []
+    for i in fs[program].ins {
+        if i.op == .DefMethod {
+            assert i.a == (if i.imm == 1 { defined.a } else { defined.c })
+            methods.push(i.imm)
+        }
+        if i.op == .InitLex { assert methods.len() == 3 }
+    }
+    assert methods.len() == 3 && methods[0] == 0 && methods[1] == 1 && methods[2] == 2
+}
+
+test "derived arrow constructs before checking double super and synchronizes the captured receiver on return" {
+    let src = "class D extends B { constructor() { let f = () => super(1, 2); f(); return; } }"
+    let (_, fs) = emit(parse(std.bytes.of_str(src), false)?, false)?
+    let ctor = fs[fs.len() - 1u64].children[0].to_u64()
+    let arrow = fs[ctor].children[0].to_u64()
+    let call = class_op(fs[arrow], .SuperCall)
+    let check = class_op(fs[arrow], .CheckThis)
+    let store = class_op(fs[arrow], .CapSet)
+    assert fs[arrow].captures.len() == 3 && class_op(fs[arrow], .SuperBase) < call && call < check && check < store
+    assert fs[arrow].ins[call].c == 2 && fs[arrow].ins[call].imm == 0 && fs[arrow].ins[check].imm == 1
+    let cell = fs[arrow].captures[fs[arrow].ins[store].imm.to_u64()]
+    let sync = fs[ctor].ins[class_op(fs[ctor], .ReturnUndef) - 1u64]
+    assert cell.from_register && sync.op == .CellGet && sync.a == 0 && sync.b.to_u32() == cell.index
+}
+
+test "super compound assignment evaluates its key once and reuses the same base and receiver" {
+    let src = "class D extends B { constructor() { this; super(); } m() { super[key()] += rhs(); } }"
+    let (_, fs) = emit(parse(std.bytes.of_str(src), false)?, false)?
+    let ctor = fs[fs.len() - 1u64].children[0].to_u64()
+    assert class_op(fs[ctor], .CheckThis) < class_op(fs[ctor], .SuperCall)
+    let m = fs[fs.len() - 1u64].children[1].to_u64()
+    let key = class_op(fs[m], .ToKey)
+    let read = class_op(fs[m], .GetSuper)
+    let write = class_op(fs[m], .SetSuper)
+    assert class_op(fs[m], .SuperBase) < class_op(fs[m], .Call) && class_op(fs[m], .Call) < key && key < read && read < write
+    assert fs[m].ins[read].b == fs[m].ins[write].b && fs[m].ins[read].c == fs[m].ins[write].c
+    let keys = 0u32
+    for i in fs[m].ins { if i.op == .ToKey { keys += 1u32 } }
+    assert keys == 1
+}
+
+test "class verifier checks implicit receiver and forwarded argument registers" {
+    let ret = Ins { op: .ReturnUndef, a: 0, b: 0, c: 0, imm: 0 }
+    let code = Code { ins: [ret, ret], consts: [], children: [], captures: [], handlers: [], lines: [], name: UNDEF, script: 0, regs: 3, params: 0, length: 0, flags: 0 }
+    for op in [Op.GetSuper, Op.SetSuper] {
+        code.ins[0] = Ins { op, a: 0, b: 1, c: 0, imm: 0 }
+        assert code.verify(0)
+        code.ins[0].b = 2
+        assert !code.verify(0)
+    }
+    code.ins[0] = Ins { op: .SuperCall, a: 0, b: 0, c: 1, imm: 1 }
+    assert code.verify(0)
+    code.ins[0].b = 1
+    assert !code.verify(0)
+    code.ins[0].c = 0
+    assert !code.verify(0)
+    code.ins[0].imm = 0
+    assert code.verify(0)
+}

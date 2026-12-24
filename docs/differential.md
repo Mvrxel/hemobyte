@@ -77,6 +77,7 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `error_messages.js` | `'missing' is not defined` | `missing is not defined` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
 | `iterator_prototype.js`, `iterator_receivers.js` | A reentrant `length` getter leaves the outer call able to read index 0 | The outer call throws `TypeError`; the read-only error also differs |
+| `locale_compare.js` | Returns the difference between the first unequal NFC code points, e.g. 64157 for `ﬃ` vs `ffi` | Returns the sign of the difference, here 1 |
 | `loop_iterators.js` | Skips the deleted `b` in `for-in` | Visits `b` from the prototype |
 | `math_sum_precise.js` | Returns positive infinity when adding 125 ones to `-Number.MAX_VALUE` | Correctly rounds to `-Number.MAX_VALUE` |
 | `symbol-replace-limit.js` | Throws `RangeError` above 65,534 replacement callback arguments, including the position, input and optional groups | Calls the replacement with 65,535 arguments |

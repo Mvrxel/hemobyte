@@ -8,6 +8,7 @@ fn Emitter.value(mut e: Emitter, id: u32) -> u8 fails { Diag } {
         if e.locate(n.b) is .Reg(r) {
             e.at = n.at
             if !e.too_early(n) && (n.flags & NF_TDZ) != 0u16 { e.check_init(r, n.a) }
+            if n.kind == .This { e.check_receiver(n, r) }
             return r
         }
     }
@@ -43,7 +44,8 @@ fn Emitter.operand(mut e: Emitter, id: u32, later: bool) -> u8 fails { Diag } {
 
 /// Whether into(id, dst) writes dst only as its last step, so dst may be a variable the expression reads.
 fn Emitter.writes_last(e: Emitter, id: u32) -> bool {
-    e.get(id).kind is .Num | .Str | .BigInt | .Null | .True | .False | .Ident | .This | .Binary | .Member | .Index | .Call | .New | .Func
+    // Loading `this` in a derived constructor can fail its initialization check after the load.
+    e.get(id).kind is .Num | .Str | .BigInt | .Null | .True | .False | .Ident | .Binary | .Member | .Index | .Call | .New | .Func
 }
 
 fn small_int(x: f64) -> Option<i32> {
@@ -77,11 +79,13 @@ fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
         .Null => e.misc(dst, M_NULL)
         .True => e.misc(dst, M_TRUE)
         .False => e.misc(dst, M_FALSE)
-        .Ident | .This | .NewTarget => e.load_name(n, dst)
+        .Ident | .NewTarget => e.load_name(n, dst)
+        .This => { e.load_name(n, dst); e.check_receiver(n, dst) }
         .Template => e.template(n, dst)?
         .Array => e.array(n, dst)?
         .Object => e.object(n, dst)?
         .Func => { e.at = n.at; e.closure(n.a, dst)? }
+        .Scoped => e.class_value(n, dst)?
         .Unary => e.unary(n, dst)?
         .Update => e.update(n, dst.to_u32())?
         .Binary => e.binary(n, dst)?
@@ -117,18 +121,16 @@ fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
             e.at = n.at
             let _ = e.op(.New, dst, base, count, 0i32)
         }
-        .Member => {
-            if e.get(n.a).kind == .Super { fail e.unsupported(n.at, "super") }
-            let o = e.value(n.a)?
-            e.link(n, o)
-            e.at = n.at
-            e.get_field(dst, o, n.b)
-        }
-        .Index => {
-            if e.get(n.a).kind == .Super { fail e.unsupported(n.at, "super") }
-            let o = e.operand(n.a, (n.flags & NF_LATER) != 0u16)?
-            e.link(n, o)
-            e.get_index(n, dst, o)?
+        .Member | .Index => {
+            if e.get(n.a).kind == .Super {
+                let prop = e.super_ref(n)?
+                e.read_property(prop, dst)
+            } else {
+                let o = e.operand(n.a, (n.flags & NF_LATER) != 0u16)?
+                e.link(n, o)
+                e.at = n.at
+                if n.kind == .Member { e.get_field(dst, o, n.b) } else { e.get_index(n, dst, o)? }
+            }
         }
         .Chain => {
             let outer = std.mem.take(mut e.f.chain)
@@ -165,7 +167,7 @@ fn Emitter.discard(mut e: Emitter, id: u32) fails { Diag } {
     let n = e.get(id)
     let mark = e.f.top
     match n.kind {
-        .Num | .Str | .BigInt | .Null | .True | .False | .This | .Func => {}
+        .Num | .Str | .BigInt | .Null | .True | .False | .Func => {}
         .Assign => e.assign(n, NO_ID)?
         .Update => e.update(n, NO_ID)?
         .Seq => { for i in 0u32..n.b { e.discard(e.item(n.a, i))? } }
@@ -282,6 +284,11 @@ fn Emitter.delete(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
         e.patch_all(short, e.here())
         e.misc(dst, M_TRUE)
         e.patch(end)
+        return
+    }
+    if (a.kind is .Member | .Index) && e.get(a.a).kind == .Super {
+        let _ = e.super_ref(a)?
+        e.throw_error(.Reference, "unsupported reference to 'super'")
         return
     }
     if a.kind == .Member {
@@ -410,11 +417,16 @@ fn Emitter.callee(mut e: Emitter, id: u32, base: u8) fails { Diag } {
     let c = e.get(id)
     let mark = e.f.top
     if c.kind is .Member | .Index {
-        if e.get(c.a).kind == .Super { fail e.unsupported(c.at, "super") }
-        e.into_free(c.a, base + 1u8, base)?
-        e.link(c, base + 1u8)
-        e.at = c.at
-        if c.kind == .Member { e.get_field(base, base + 1u8, c.b) } else { e.get_index(c, base, base + 1u8)? }
+        if e.get(c.a).kind == .Super {
+            let prop = e.super_ref(c)?
+            e.read_property(prop, base)
+            e.move_to(base + 1u8, prop.base + 1u8)
+        } else {
+            e.into_free(c.a, base + 1u8, base)?
+            e.link(c, base + 1u8)
+            e.at = c.at
+            if c.kind == .Member { e.get_field(base, base + 1u8, c.b) } else { e.get_index(c, base, base + 1u8)? }
+        }
     } else if c.kind == .Chain {
         let outer = std.mem.take(mut e.f.chain)
         e.callee(c.a, base)?
@@ -431,6 +443,7 @@ fn Emitter.callee(mut e: Emitter, id: u32, base: u8) fails { Diag } {
     e.f.top = mark
 }
 fn Emitter.call(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    if e.get(n.a).kind == .Super { return e.super_call(n, dst)? }
     let base = e.alloc_many(2u32)?
     e.callee(n.a, base)?
     e.link(n, base)
@@ -478,6 +491,8 @@ fn Emitter.object(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
         } else if (p.flags & NF_PROTO) != 0u16 {
             let v = e.value(p.b)?
             e.op3(.SetProto, o, v, 0u8)
+        } else if e.needs_home(p) {
+            e.method(p, o, true)?
         } else {
             let accessor = p.flags & (NF_GET | NF_SET)
             let name = if (p.flags & NF_COMPUTED) != 0u16 { NO_ID } else { e.literal_name(p.a) }

@@ -30,27 +30,19 @@ fn Emitter.assign(mut e: Emitter, n: Node, dst: u32) fails { Diag } {
             }
         }
         .Member | .Index => {
-            if e.get(t.a).kind == .Super { fail e.unsupported(t.at, "super") }
-            let o = e.operand(t.a, later || (t.flags & NF_LATER) != 0u16)?
-            let name = if t.kind == .Member { t.b } else { e.literal_name(t.b) }
-            let k = 0u8
-            if name == NO_ID {
-                k = e.operand(t.b, later)?
-                // Converting an object to a key can run code, so do it once for the read and the write.
-                if n.op != .Assign && e.get(t.b).kind != .Num { let once = e.alloc()?; e.at = t.at; e.op3(.ToKey, once, k, 0u8); k = once }
-            }
+            let prop = e.property_ref(t, n.op, later)?
             if n.op == .Assign {
                 let v = e.result(n.b, dst)?
                 e.at = t.at
-                e.set_property(o, name, k, v)
+                e.set_property(prop, v)
             } else {
                 let v = e.alloc()?
                 e.at = t.at
-                if name != NO_ID { e.get_field(v, o, name) } else { e.op3(.GetElem, v, o, k) }
+                e.read_property(prop, v)
                 let skip = if logical { e.unless(n.op, v) } else { NO_ID }
                 if logical { e.into(n.b, v)? } else { e.apply(n, v, n.b, v)? }
                 e.at = t.at
-                e.set_property(o, name, k, v)
+                e.set_property(prop, v)
                 if skip != NO_ID { e.patch(skip) }
                 if dst != NO_ID { e.move_to(dst.to_u8(), v) }
             }
@@ -81,11 +73,38 @@ fn Emitter.unless(mut e: Emitter, op: Tok, v: u8) -> u32 {
     skip
 }
 
-/// r[o].name = r[v], or r[o][r[k]] = r[v] when name is NO_ID.
-fn Emitter.set_property(mut e: Emitter, o: u8, name: u32, k: u8, v: u8) {
-    if name == NO_ID { e.op3(.SetElem, o, k, v); return }
-    let s = e.site(name)
-    let _ = e.op(.SetField, o, v, 0u8, s)
+/// One evaluation of a property reference, shared by the read and write of an update.
+@derive(Copy)
+struct PropRef { base: u8, key: u8, name: u32, is_super: bool }
+
+fn Emitter.property_ref(mut e: Emitter, t: Node, op: Tok, later: bool) -> PropRef fails { Diag } {
+    let p = if e.get(t.a).kind == .Super { e.super_ref(t)? } else {
+        let base = e.operand(t.a, later || (t.flags & NF_LATER) != 0u16)?
+        let name = if t.kind == .Member { t.b } else { e.literal_name(t.b) }
+        let key = if name == NO_ID { e.operand(t.b, later)? } else { 0u8 }
+        PropRef { base, key, name, is_super: false }
+    }
+    // Converting an object to a key can run code. A simple assignment converts after the RHS.
+    if op != .Assign && p.name == NO_ID && t.kind == .Index && e.get(t.b).kind != .Num {
+        let once = e.alloc()?
+        e.at = t.at
+        e.op3(.ToKey, once, p.key, 0u8)
+        p.key = once
+    }
+    p
+}
+
+fn Emitter.read_property(mut e: Emitter, p: PropRef, v: u8) {
+    if p.is_super { e.op3(.GetSuper, v, p.base, p.key) }
+    else if p.name == NO_ID { e.op3(.GetElem, v, p.base, p.key) }
+    else { e.get_field(v, p.base, p.name) }
+}
+
+fn Emitter.set_property(mut e: Emitter, p: PropRef, v: u8) {
+    if p.is_super { e.op3(.SetSuper, v, p.base, p.key); return }
+    if p.name == NO_ID { e.op3(.SetElem, p.base, p.key, v); return }
+    let s = e.site(p.name)
+    let _ = e.op(.SetField, p.base, v, 0u8, s)
 }
 
 fn Emitter.update(mut e: Emitter, n: Node, dst: u32) fails { Diag } {
@@ -112,23 +131,16 @@ fn Emitter.update(mut e: Emitter, n: Node, dst: u32) fails { Diag } {
         e.store_name(t, v)?
         if dst != NO_ID { e.move_to(dst.to_u8(), if postfix { old } else { v }) }
     } else if t.kind is .Member | .Index {
-        if e.get(t.a).kind == .Super { fail e.unsupported(t.at, "super") }
-        let o = e.operand(t.a, (t.flags & NF_LATER) != 0u16)?
-        let name = if t.kind == .Member { t.b } else { e.literal_name(t.b) }
-        let k = 0u8
-        if name == NO_ID {
-            k = e.value(t.b)?
-            if e.get(t.b).kind != .Num { let once = e.alloc()?; e.at = t.at; e.op3(.ToKey, once, k, 0u8); k = once }
-        }
+        let prop = e.property_ref(t, n.op, false)?
         let old = e.alloc()?
         let v = e.alloc()?
         e.at = t.at
-        if name != NO_ID { e.get_field(old, o, name) } else { e.op3(.GetElem, old, o, k) }
+        e.read_property(prop, old)
         e.at = n.at
         if postfix { e.op3(.ToNumeric, old, old, 0u8) }
         let _ = e.op(.Inc, v, old, 0u8, step)
         e.at = t.at
-        e.set_property(o, name, k, v)
+        e.set_property(prop, v)
         if dst != NO_ID { e.move_to(dst.to_u8(), if postfix { old } else { v }) }
     } else { fail e.unsupported(t.at, "this assignment") }
     e.f.top = mark
@@ -149,12 +161,9 @@ fn Emitter.target(mut e: Emitter, id: u32, v: u8, fresh: bool) fails { Diag } {
             e.target(n.a, t, fresh)?
         }
         .Member | .Index => {
-            if e.get(n.a).kind == .Super { fail e.unsupported(n.at, "super") }
-            let o = e.value(n.a)?
-            let name = if n.kind == .Member { n.b } else { e.literal_name(n.b) }
-            let k = if name == NO_ID { e.value(n.b)? } else { 0u8 }
+            let prop = e.property_ref(n, .Assign, false)?
             e.at = n.at
-            e.set_property(o, name, k, v)
+            e.set_property(prop, v)
         }
         _ => e.pattern(id, v, fresh)?
     }

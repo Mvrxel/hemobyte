@@ -31,6 +31,7 @@ UPSTREAM = {
     "host_globals.js": ["stdout"],
     "iterator_prototype.js": ["exit", "stdout", "error"],
     "iterator_receivers.js": ["exit", "stdout", "error"],
+    "locale_compare.js": ["stdout"],
     "loop_iterators.js": ["stdout"],
     "math_sum_precise.js": ["stdout"],
     "print_values.js": ["stdout"],

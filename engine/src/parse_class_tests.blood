@@ -1,0 +1,69 @@
+namespace hb
+
+test "class names have a mutable outer binding and a distinct immutable inner binding" {
+    let tree = parse(std.bytes.of_str("class X extends X { [X]() { return X; } static get x() { return X; } }; X = 1; var static;"), false)?
+    let decl = tree.nodes[tree.lists[tree.funs[0].body.to_u64()].to_u64()]
+    assert decl.kind == .ClassDecl
+    let outer = tree.binds[tree.nodes[decl.a.to_u64()].b.to_u64()]
+    let scope = tree.nodes[decl.b.to_u64()]
+    let inner = tree.binds[scope.d.to_u64()]
+    assert outer.kind == .Class && outer.assigned && !outer.captured
+    assert inner.kind == .Const && inner.captured && inner.tdz && inner.scope == scope.b
+    let c = tree.nodes[scope.a.to_u64()]
+    let base = tree.nodes[c.b.to_u64()]
+    assert c.kind == .Class && c.d == 2 && base.b == scope.d && (base.flags & NF_TDZ) != 0u16
+    let method = tree.nodes[tree.lists[c.c.to_u64()].to_u64()]
+    let getter = tree.nodes[tree.lists[c.c.to_u64() + 1u64].to_u64()]
+    assert method.flags == (NF_COMPUTED | NF_METHOD) && tree.nodes[method.a.to_u64()].b == scope.d
+    assert getter.flags == (NF_STATIC | NF_GET)
+    let ctor = tree.funs[scope.c.to_u64()]
+    assert ctor.flags == (CF_CTOR | CF_DERIVED | CF_STRICT) && ctor.body == NO_ID
+}
+
+test "class methods inherit strictness and arrow super captures the constructor's implicit bindings" {
+    let tree = parse(std.bytes.of_str("let C = class extends B { constructor(a, b = 1) { (() => super(a))(); } static() {} static constructor() {} ['constructor']() {} };"), false)?
+    let ctor = tree.funs[1]
+    assert ctor.flags == (CF_STRICT | CF_CTOR | CF_DERIVED) && ctor.length == 1 && ctor.body != NO_ID
+    assert tree.funs[2].flags == (CF_STRICT | CF_ARROW)
+    for i in 3u64..6u64 { assert tree.funs[i].flags == (CF_STRICT | CF_METHOD) }
+    let inherited = 0u32
+    for b in tree.binds {
+        if b.kind is .Home | .This | .NewTarget {
+            assert b.scope == ctor.scope && b.captured
+            inherited += 1u32
+        }
+    }
+    assert inherited == 3
+    for n in tree.nodes { if n.kind == .Class { assert n.a != NO_ID && text_is(tree.texts[n.a.to_u64()], "C") } }
+}
+
+test "QuickJS permits eval and arguments as class names, not strict parameters" {
+    let _ = parse(std.bytes.of_str("'use strict'; class eval {} let x = class arguments {};"), false)?
+    let bad = try parse(std.bytes.of_str("class C { method(arguments) {} }"), false)
+    assert bad is .Err(_)
+}
+
+test "classes reject early errors before emission" {
+    for src in [
+        "class {}", "class let {}", "class X {} var X;", "let X; class X {}", "class A extends (x) => x {}",
+        "class A { constructor(){} 'constructor'(){} }", "class A { static 'prototype'(){} }",
+        "class A { get constructor(){} }", "class A { *constructor(){} }", "class A { async constructor(){} }",
+        "class A { constructor; }", "class A { #constructor; }", "class A { set x(...a){} }", "class A { get x(a){} }",
+        "class A { m(a,a){} }", "class A { m(a=0){'use strict'} }", "class A { m(){delete x} }",
+        "class A { m(){return this.#missing} }", "class A { m(){return #missing in this} }",
+        "class A { constructor(){super()} }", "class A extends B { m(){super()} }",
+        "class A extends B { constructor(){function f(){super()}} }", "class A { m(){super.#x} }"
+    ] {
+        let result = try parse(std.bytes.of_str(src), false)
+        assert result is .Err(_)
+        if result is .Err(e) { assert e.kind == .Syntax }
+    }
+}
+
+test "deferred class elements report unsupported rather than syntax errors" {
+    for src in ["class A { field = 1 }", "class A { static x; }", "class A { #x(){} }", "class A { static {} }", "class A { m(){ return this.#x } #x; }"] {
+        let result = try parse(std.bytes.of_str(src), false)
+        assert result is .Err(_)
+        if result is .Err(e) { assert e.kind == .Unsupported }
+    }
+}
