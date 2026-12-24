@@ -57,7 +57,7 @@ The begin marker separates error phases. A `parse` or `resolution` error must co
 - `parse` and `resolution` errors in modules are not told apart. Both must occur before evaluation.
 - The harness and the test share one script, so an early error in the harness hides the test.
 - An engine that rejects valid syntax passes negative tests that use that syntax. Read negative passes together with the positive tests for the same feature.
-- Neither QuickJS shell provides `$262`, so realm, agent, `detachArrayBuffer`, `evalScript` and garbage collection tests are unsupported there.
+- Neither QuickJS shell provides `$262`, so realm, agent, `evalScript` and garbage collection tests are unsupported there. If the host lacks `detachArrayBuffer`, the runner uses the engine's own `ArrayBuffer.prototype.transferToFixedLength(0)` to detach the original buffer and discard the empty result. Without either capability the test is unsupported.
 - `qjs` enables `Temporal` and `Intl` only with `--experimental`. To measure them, pass an executable wrapper that runs `exec qjs --experimental "$@"` as the engine.
 - `qjs-ng FILE` runs a file as a module if it parses as one. The harness contains a line that prevents this for test262 scripts. Raw tests and QuickJS's tests run unmodified, so the guess still applies to them.
 - An unhandled promise rejection is not a test262 failure, although both QuickJS shells exit 1 for it.

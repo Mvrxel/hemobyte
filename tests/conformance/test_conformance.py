@@ -39,6 +39,7 @@ CONTROLS = {
     'isolation-2': ('pass', ''),
     'loops': ('timeout', ''),
     'host-hook': ('unsupported', '$262.createRealm'),
+    'detach-buffer': ('pass', ''),
     'unknown-flag': ('unsupported', 'fromTheFuture'),
     'dynamic-import': ('pass', ''),
     'module-passes': ('pass', ''),

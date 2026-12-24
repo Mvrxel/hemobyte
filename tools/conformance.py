@@ -61,6 +61,16 @@ var $262 = typeof $262 === "undefined" ? {} : $262;
   }
   if (typeof $262.global === "undefined") $262.global = global;
   if (typeof $262.agent === "undefined") $262.agent = {};
+  var proto = global.ArrayBuffer && global.ArrayBuffer.prototype;
+  if (typeof $262.detachArrayBuffer === "undefined" && proto && typeof proto.transferToFixedLength === "function") {
+    var transfer = Function.call.bind(proto.transferToFixedLength);
+    var descriptor = Object.getOwnPropertyDescriptor(proto, "detached");
+    var detached = descriptor && Function.call.bind(descriptor.get);
+    $262.detachArrayBuffer = function (buffer) {
+      if (!detached || !detached(buffer)) transfer(buffer, 0);
+      return null;
+    };
+  }
   fill($262, "$262.", ["createRealm", "detachArrayBuffer", "evalScript", "gc"]);
   fill($262.agent, "$262.agent.", ["start", "broadcast", "getReport", "sleep", "monotonicNow"]);
 })(this, print);
