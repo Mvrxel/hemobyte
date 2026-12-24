@@ -1,0 +1,51 @@
+namespace chunk_agent
+
+test "chunk agent: both reads and the result share one byte cap, including under GC" {
+    provide { FileHost } {
+        let run = start(READ, true)
+        assert run.state() is .Waiting(1)
+        assert drive(move run, 9) is .Ok(bytes) && bytes == [0u8,255u8,65u8]
+        assert drive(start(READ, true), 8) is .Err(msg) && msg.starts_with("RangeError: byte limit exceeded")
+        // Each read fits on its own. Catching a JS error cannot bypass the total cap.
+        let caught = "(async()=>{try {await readChunk(0,1); await readChunk(1,5)} catch {} return new Uint8Array()})()"
+        assert drive(start(caught), 5) is .Err(reason) && reason == "read budget exceeded"
+        assert Reads.take().is_none()
+        assert drive(start("readChunk(6,0)"), 0) is .Ok(empty) && empty.is_empty()
+    }
+}
+
+test "chunk agent: abort and early completion discard queued reads and refuse late delivery" {
+    provide { FileHost } {
+        let run = start(READ, true)
+        assert run.state() is .Waiting(1)
+        run.abort()
+        assert drive(move run, 9) is .Err(reason) && reason == "cancelled"
+        assert Reads.take().is_none()
+        let late = start(READ)
+        let .Some(request) = Reads.take() else { assert false; return }
+        late.abort()
+        let settled = try late.settle(request.ticket) { mut _vm => assert false; .Ok(.Resolve(hb.UNDEF)) }
+        assert settled is .Err(.Stale)
+        assert drive(start("readChunk(0,1); new Uint8Array()"), 0) is .Ok(empty) && empty.is_empty()
+        assert Reads.take().is_none()
+        assert drive(start("readChunk(0,1); throw 1"), 9) is .Err(_)
+        assert Reads.take().is_none()
+    }
+}
+
+test "chunk agent: arguments never coerce and a prototype then getter cannot intercept delivery" {
+    provide { FileHost } {
+        let src = r#"
+            let hits = 0;
+            try { readChunk({valueOf(){ ++hits; return 0 }},1) } catch (e) { if (!(e instanceof TypeError)) throw e }
+            if (hits) throw 'coerced offset';
+            Object.defineProperty(Uint8Array.prototype, 'then', {get(){ throw 'intercepted' }});
+            readChunk(2, 2)
+        "#
+        assert drive(start(src, true), 4) is .Ok(data) && data == [0u8,255u8]
+        for bad in ["readChunk(-1,1)", "readChunk(1,-1)", "readChunk(6,1)", "readChunk(0,1.5)"] {
+            assert drive(start(bad), 9) is .Err(_)
+            assert Reads.take().is_none()
+        }
+    }
+}

@@ -1,0 +1,127 @@
+namespace vm_tests
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_borrowed(mut vm: hb.Vm, view: hb.Value, expected: [u8]) fails { hb.Stop } {
+    vm.with_bytes(view, expected.len()) { bytes => assert std.bytes.cmp(bytes, expected) == .Equal }?
+}
+
+test "owned bytes: raw subrange, byte limit and independent transfer through GC" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            const bytes = Uint8Array.of(91,92,0,255,128,1,93,94);
+            const words = new Uint16Array(bytes.buffer, 2, 2);
+            let hits = 0;
+            function trap() { ++hits; throw 1 }
+            for (const k of ['buffer','byteLength','byteOffset','length','constructor',Symbol.iterator])
+                Object.defineProperty(words, k, {get:trap});
+            words
+        "#
+        let view = vm.eval(std.bytes.of_str(src), "words.js", false)?
+        let short = try vm.snapshot_bytes(view, 3)
+        assert short is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("RangeError:")
+        check_borrowed(mut vm, view, [0,255,128,1])?
+        let refused = try vm.with_bytes(view, 3) { _ => assert false }
+        assert refused is .Err(.Throw(_))
+        let copy = vm.snapshot_bytes(view, 4)?
+        assert copy == [0u8,255u8,128u8,1u8]
+        assert vm.eval(b"bytes.fill(7); bytes.buffer.transfer(); hits", "forget.js", false)? == hb.Value.int(0)
+        let other = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = other.eval(b"const U = Uint8Array; Uint8Array = ArrayBuffer = () => { throw 1 }", "hooks.js", false)?
+        let reply = other.import_bytes(move copy)?
+        other.global("reply", reply)?
+        let check = r#"
+            reply instanceof U && reply.byteOffset === 0 && reply.buffer.byteLength === 4 &&
+            !reply.buffer.resizable && reply.toHex() === '00ff8001' && ++reply[0] === 1
+        "#
+        assert other.eval(std.bytes.of_str(check), "reply.js", false)? == hb.TRUE
+    }
+}
+
+test "owned bytes: check brands, bounds and detachment before accepting even an empty view" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let hits = 0;
+            function trap() { ++hits; throw 1 }
+            const b = new ArrayBuffer(8, {maxByteLength:16});
+            new Uint8Array(b).set([0,1,2,3,4,5,6,7]);
+            const fixed = new DataView(b, 3, 4), tracking = new Uint16Array(b, 2);
+            const empty = new Uint8Array(b, 6, 0);
+            const bad = [null, b, [1,2], {get buffer(){trap()}}, Object.create(DataView.prototype),
+                         new Proxy(fixed, {get:trap, getPrototypeOf:trap})];
+            bad.length
+        "#
+        let n = vm.eval(std.bytes.of_str(src), "buffer.js", false)?.as_int()
+        for i in 0i32..n {
+            let value = vm.eval(std.bytes.of_str("bad[$i]"), "brand.js", false)?
+            let r = try vm.snapshot_bytes(value, 8)
+            assert r is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError:")
+        }
+        assert vm.eval(b"hits", "check.js", false)? == hb.Value.int(0)
+        let fixed = vm.eval(b"fixed", "fixed.js", false)?
+        let tracking = vm.eval(b"tracking", "tail.js", false)?
+        let empty = vm.eval(b"empty", "empty.js", false)?
+        assert vm.snapshot_bytes(fixed, 4)? == [3u8,4u8,5u8,6u8]
+        let _ = vm.eval(b"b.resize(5)", "shrink.js", false)?
+        assert (try vm.snapshot_bytes(fixed, 4)) is .Err(.Throw(_))
+        assert (try vm.snapshot_bytes(empty, 0)) is .Err(.Throw(_))
+        assert vm.snapshot_bytes(tracking, 2)? == [2u8,3u8]
+        let _ = vm.eval(b"b.resize(6)", "edge.js", false)?
+        assert vm.snapshot_bytes(empty, 0)?.is_empty()
+        let _ = vm.eval(b"b.resize(8)", "grow.js", false)?
+        assert vm.snapshot_bytes(fixed, 4)? == [3u8,4u8,0u8,0u8]
+        let _ = vm.eval(b"b.transfer()", "detach.js", false)?
+        for v in [fixed, tracking, empty] {
+            let r = try vm.snapshot_bytes(v, 8)
+            assert r is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError:")
+        }
+    }
+}
+
+test "owned bytes: shared and immutable views are read by value, never detached" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            const b = new SharedArrayBuffer(3, {maxByteLength:6});
+            const a = new Uint8Array(b);
+            a.set([6,7,8]);
+            const tail = new DataView(b, 1); tail
+        "#
+        let tail = vm.eval(std.bytes.of_str(src), "shared.js", false)?
+        let old = vm.snapshot_bytes(tail, 2)?
+        let refused = try vm.with_bytes(tail, 2) { _ => assert false }
+        assert refused is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError:")
+        let _ = vm.eval(b"b.grow(4); a[1] = 99", "grow.js", false)?
+        assert old == [7u8,8u8] && vm.snapshot_bytes(tail, 3)? == [99u8,8u8,0u8]
+        let read = vm.eval(b"const frozen = Uint8Array.of(4,5,6).buffer.transferToImmutable(); new Uint8Array(frozen,1)", "read.js", false)?
+        let fresh = vm.import_bytes(vm.snapshot_bytes(read, 2)?)?
+        vm.global("fresh", fresh)?
+        assert vm.eval(b"fresh[0]=42; frozen.immutable && new Uint8Array(frozen)[1]===5 && fresh[0]===42", "independent.js", false)? == hb.TRUE
+    }
+}
+
+test "owned bytes: import charges spare capacity to the VM and recovers after rejection" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { memory_bytes: 1000000, gc_stress: true })
+        let bytes: Vec<u8> = Vec.with_capacity(1100000)
+        bytes.push(1)
+        let result = try vm.import_bytes(move bytes)
+        assert result is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("InternalError: out of memory")
+        let value = vm.import_bytes([])?
+        vm.global("empty", value)?
+        assert vm.eval(b"empty instanceof Uint8Array && empty.buffer.byteLength === 0", "empty.js", false)? == hb.TRUE
+        assert vm.snapshot_bytes(value, 0)?.is_empty()
+    }
+}
+
+test "owned bytes: failed view allocation releases the moved payload immediately" {
+    let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+    let _ = vm.import_bytes([])?
+    let next = vm.heap.buffers.len()
+    vm.heap.limit = vm.heap.bytes + std.mem.size_of<hb.Obj>() + std.mem.size_of<hb.Buffer>() + 8192
+    let result = try vm.import_bytes(Vec.filled(8192, 0u8))
+    assert result is .Err(.Throw(e)) && vm.describe(.Thrown(e)).contains("out of memory")
+    assert vm.heap.buffers.len() == next + 1
+    assert vm.heap.buffers[next].detached && vm.heap.buffers[next].bytes.cap() == 0
+}

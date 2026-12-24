@@ -62,6 +62,16 @@ Inside a tool, `vm.snapshot_args(c, hb.DataLimits {})?` copies the arguments int
 
 To check PsychoScript, run `tools/references.sh psychoscript` then `python3 tools/agents.py compare qjs qjs-ng psychoscript`. On the pinned Blood CLI, `--file` installs the [fixed benchmark tools](https://github.com/anomalyco/psychoscript/blob/430022e57b26604c9ea329e3c05abd0f8b3e83ba/blood/psychoscript/src/host.blood#L516-L537): async `echo`, `git.status` and `fail`, plus synchronous `upload`. `tools.findMember` rejects as missing. `--eval` has no `tools`. The `--file` adapter reads the same events from a successful, untruncated outcome's `logs` and rejects warnings or an unexpected return value. Its strict async function body, host setup and JSON envelope differ from script execution, so **it never contributes to script speedups**.
 
+## Read a bounded binary chunk
+
+Run `blood run chunk_agent.main` for the [in-memory reader](../examples/agent_host/src/chunk_agent.blood). JavaScript awaits a one-byte header, then reads the five bytes it names and returns a three-byte subarray. The host prints `00ff41`. Its nine-byte budget covers **both replies and the final snapshot**. It checks each request before reading, aborts on excess and clears its own request slot on every exit. `AgentRun.abort()` invalidates tickets but cannot cancel external I/O.
+
+`vm.snapshot_bytes(view, limit)?` copies only the current byte range of a typed array or `DataView`, without converting elements. A tracking typed array excludes any partial last element. Immutable and single-agent shared views are readable. Bare buffers, proxies, detached and out-of-bounds views raise `TypeError`. Exceeding `limit` raises `RangeError` before the copy. Zero permits an empty view.
+
+Use `vm.with_bytes(view, limit) { bytes => bytes.len() }?` to decode a non-shared view synchronously without copying. The decoder cannot return a reference to `bytes` or reenter the VM. Use a snapshot when a worker will need the bytes later.
+
+`vm.import_bytes(move bytes)?` transfers a Blood vector into a fresh fixed `Uint8Array`. The VM charges the vector's capacity against its heap. Return or root the view before calling back into JS. None of the byte operations invoke guest code. Promise resolution separately looks up `then`, so the example defines it as an own, non-enumerable `undefined` property on each reply.
+
 ## Measure only verified runs
 
 By default the runner checks correctness once. To collect repeated measurements on an idle machine:

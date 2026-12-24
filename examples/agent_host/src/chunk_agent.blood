@@ -1,0 +1,91 @@
+/// blood run chunk_agent.main
+namespace chunk_agent
+
+// A length-prefixed record. Only the three payload bytes should come back.
+priv const FILE: [u8; 6] = [5, 0xaa, 0, 255, 65, 0xbb]
+priv const READ: str = r#"
+    (async () => {
+        const header = await readChunk(0, 1);
+        const record = await readChunk(1, header[0]);
+        return record.subarray(1, -1);
+    })()
+"#
+
+@derive(Copy)
+priv struct Request { ticket: hb.HostTicket, offset: u64, count: u64 }
+priv service Reads { fn take() -> Option<Request> }
+
+priv layer FileHost: hb.Host, Reads {
+    // One pending call. Queue only a validated range, not a VM value or a buffer borrow.
+    let pending: std.sync.Mutex<Option<Request>> = std.sync.Mutex.new<Option<Request>>(.None)
+    fn take() -> Option<Request> { pending.with { mut slot => std.mem.replace(mut slot, .None) } }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}
+
+    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let at = vm.arg(c, 0)
+        let size = vm.arg(c, 1)
+        if c.argc != 2 || !at.is_int() || !size.is_int() { fail vm.error(.Type, "expected integer offset and size") }
+        if at.as_int() < 0 || size.as_int() < 0 { fail vm.error(.Range, "negative range") }
+        let offset = at.as_int().to_u64()
+        let count = size.as_int().to_u64()
+        if offset + count > FILE.len() { fail vm.error(.Range, "read past end") }
+        let (promise, ticket) = vm.host_pending()?
+        pending.with { mut slot => slot = .Some(Request { ticket, offset, count }) }
+        promise
+    }
+}
+
+priv fn start(src: str, stress: bool = false) -> hb.AgentRun needs { hb.Host } {
+    let tools = [hb.AgentTool { name: "readChunk", id: 1, length: 2 }]
+    let limits = hb.Limits { memory_bytes: 16777216, steps: 10000, pending_calls: 1, gc_stress: stress }
+    hb.AgentRun.start(limits, 4, tools, std.bytes.of_str(src), "read.js")
+}
+
+priv fn drive(move run: hb.AgentRun, limit: u64) -> Result<Vec<u8>, str> needs { hb.Host, Reads } {
+    // abort() invalidates VM tickets, but the host owns any abandoned request.
+    defer { let _ = Reads.take() }
+    let left = limit
+    loop {
+        match run.state() {
+            .Ready => run.pump(8)
+            .Waiting(_) => {
+                let .Some(r) = Reads.take() else { return .Err("missing request") }
+                if r.count > left { run.abort(); return .Err("read budget exceeded") }
+                left -= r.count
+                let settled = try run.settle(r.ticket) { mut vm => try {
+                    let bytes = FILE[r.offset..r.offset + r.count].to_vec()
+                    let reply = vm.import_bytes(move bytes)?
+                    // Promise resolution must not read a guest-installed prototype getter.
+                    vm.constant(reply, "then", hb.UNDEF, hb.PF_METHOD)?
+                    hb.HostReply.Resolve(reply)
+                } }
+                if settled is .Err(e) { return .Err("ticket error: $e") }
+            }
+            .Failed(.Script(message)) => return .Err(message.clone())
+            .Failed(.Cancelled) => return .Err("cancelled")
+            .Failed(_) => return .Err("run failed")
+            .Done(_) => break
+        }
+    }
+    let answer = run.finish { (mut vm, v) -> Result<Vec<u8>, str> =>
+        let bytes = vm.snapshot_bytes(v, left) catch {
+            hb.Stop.Throw(e) => return .Err(vm.describe(.Thrown(e)))
+            hb.Stop.Halt(h) => return .Err(vm.describe(.Halted(h)))
+        }
+        .Ok(move bytes)
+    }
+    answer ?? .Err("missing result")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, FileHost } {
+        // One header byte, five record bytes, three bytes returned to the host.
+        match drive(start(READ), 9) {
+            .Ok(bytes) => if (try std.sys.Stdio.write_out("${std.enc.hex_str(bytes)}\n")).is_ok() { 0u8 } else { 1u8 }
+            .Err(message) => { std.sys.Stdio.eprintln(message); 1u8 }
+        }
+    }
+}

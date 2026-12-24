@@ -6,6 +6,45 @@ namespace hb
 @derive(Copy)
 pub struct DataLimits { nodes: u32 = 16384, bytes: u64 = 16384, depth: u32 = 12 }
 
+priv fn Vm.byte_span(mut vm: Vm, v: Value, limit: u64) -> (u64, u64, u64) fails { Stop } {
+    let width = if vm.class_of(v) == .DataView { 1u64 } else { vm.typed_view(v)?.kind.width() }
+    let r = vm.typed_range(v)?
+    let n = r.len * width
+    if n > limit { fail vm.error(.Range, "byte limit exceeded") }
+    (r.buffer, r.from, r.from + n)
+}
+
+/// A synchronous decoder can inspect a non-shared view without copying. Its
+/// result cannot borrow the VM's storage, even if the view is immutable.
+pub fn Vm.with_bytes<T>(mut vm: Vm, v: Value, limit: u64, read: [u8] -> T from {}) -> T from {} fails { Stop } {
+    let (id, start, end) = vm.byte_span(v, limit)?
+    if vm.heap.buffers[id].shared { fail vm.error(.Type, "cannot borrow shared bytes") }
+    read(vm.heap.buffers[id].bytes[start..end])
+}
+
+/// Copy only the live bytes of a TypedArray or DataView, including views of immutable
+/// and single-agent shared buffers. Check the byte limit before allocating host storage.
+pub fn Vm.snapshot_bytes(mut vm: Vm, v: Value, limit: u64) -> Vec<u8> fails { Stop } {
+    let (id, start, end) = vm.byte_span(v, limit)?
+    vm.heap.buffers[id].bytes[start..end].to_vec()
+}
+
+/// Move an owned vector into a fresh fixed Uint8Array. Its capacity counts against
+/// the VM heap. Return or root the view before a call that may collect.
+pub fn Vm.import_bytes(mut vm: Vm, move bytes: Vec<u8>) -> Value fails { Stop } {
+    let length = bytes.len()
+    if length > MAX_BUFFER { fail vm.error(.Range, "invalid array buffer length") }
+    let buffer = vm.heap.attach_buffer(vm.protos.array_buffer, move bytes) catch { _ => fail vm.full() }
+    let view = View { buffer, offset: 0, length, kind: .Uint8 }
+    let proto = vm.protos.typed[ViewKind.Uint8.typed_index()]
+    vm.heap.add_view(.TypedArray, proto, view) catch {
+        _ => {
+            let _ = vm.heap.detach_buffer(buffer)
+            fail vm.full()
+        }
+    }
+}
+
 /// Copy a live value into an owned tree. Shared references become independent copies.
 pub fn Vm.snapshot_data(mut vm: Vm, v: Value, limits: DataLimits) -> std.json.Value fails { Stop } {
     let room = limits
