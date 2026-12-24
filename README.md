@@ -33,9 +33,17 @@ The first three examples print `42`, `42`, and the three counter results. The la
 
 Pass inputs as arguments instead of interpolating them into JavaScript. `build/hemobyte -e 'print(scriptArgs.join(" / "))' one 'two words'` prints `one / two words`. With a script or module file, `scriptArgs[0]` holds the path as typed and inputs start at index 1. The shell also exposes `performance.now()` in monotonic milliseconds. Neither helper is installed in embedded VMs.
 
-JSON and text modules export only `default`. `import data from './data.json' with { type: 'json' }` and `await import('./data.json', { with: { type: 'json' } })` share the same value. As in QuickJS, omitting the attribute on a `.json` file loads a separate JSON instance. `import raw from './data.json' with { type: 'text' }` gives the UTF-8 text without parsing it. Other types and attribute keys raise `TypeError`. Unlike both pinned engines, hemobyte reports an earlier missing export before a later unknown attribute, as test262 expects.
+JSON, text and byte modules export only `default`. `import data from './data.json' with { type: 'json' }` and `await import('./data.json', { with: { type: 'json' } })` share the same value. As in QuickJS, omitting the attribute on a `.json` file loads a separate JSON instance. `import raw from './data.json' with { type: 'text' }` gives the UTF-8 text without parsing it. Use `type: 'bytes'` for a `Uint8Array` over an immutable buffer. Call `slice()` to get a writable copy. Other types and attribute keys raise `TypeError`. Unlike both pinned engines, hemobyte reports an earlier missing export before a later unknown attribute, as test262 expects.
 
 `import defer * as ns from './dep.mjs'` and `await import.defer('./dep.mjs')` link the graph immediately and wait for dependencies with top-level `await`. Synchronous bodies run on the first export lookup or enumeration. Reading a symbol or `then` does not trigger evaluation. Neither pinned QuickJS engine accepts this syntax.
+
+`import source x from './dep.mjs'` and `import.source('./dep.mjs')` request a module source object. The shell has no source-object provider. A valid JavaScript module raises `SyntaxError` in this phase without running the module body.
+
+The shell provides a subset of QuickJS's `std` and `os` modules. Use `std.puts`, `std.loadFile`, `std.loadScript`, `std.gc` and `std.exit` for output, relative file reads, global script execution, collection and termination. File paths resolve relative to the calling script and can include `..`. The shell also exposes `setTimeout`, `clearTimeout` and `sleepAsync` as globals and through `os`. For example:
+
+```sh
+echo 'import { sleepAsync } from "os"; import { puts } from "std"; await sleepAsync(1); puts("ready\n")' | build/hemobyte -m -
+```
 
 The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. Some standard builtins and syntax are still missing. Do not use it as a security boundary for untrusted code.
 

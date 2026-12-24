@@ -2,7 +2,7 @@ namespace shell
 
 const NOW: u32 = 1
 
-pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Timers, ExitStatus, ProcessId } {
     fn now_ms() -> f64 { (std.sys.Clock.wall().ns / 1000000i64).to_f64() }
     fn seed() -> u64 {
         let bytes = std.sys.Random.bytes(8) catch { _ => return std.sys.Clock.now() }
@@ -15,8 +15,13 @@ pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Ra
         let data = std.sys.Fs.read(hb.module_id(specifier, referrer)) catch { _ => return .None }
         .Some(move data)
     }
-    fn call(mut vm: hb.Vm, id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } {
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         if id == NOW { return hb.Value.num(std.sys.Clock.now().to_f64() / 1_000_000.0) }
+        if id == GETPID { return hb.Value.int(ProcessId.get().to_i32()) }
+        if id >= SET_TIMEOUT && id <= SLEEP_ASYNC {
+            provide { shell.Output } { return timer_call(mut vm, id, c)? }
+        }
+        if id >= GC && id <= LOAD_FILE { provide { shell.Output } { return standard_call(mut vm, id, c)? } }
         fail vm.unsupported("host function")
     }
     fn write(stream: u8, bytes: [u8]) {
@@ -40,25 +45,37 @@ priv fn helpers(mut vm: hb.Vm, args: [str]) fails { hb.Stop } {
     let now = vm.host_value("now", 0, NOW)?
     vm.constant(performance, "now", now, hb.PF_DATA)?
     vm.constant(vm.global_object, "performance", performance, hb.PF_DATA)?
+    install_os(mut vm)?
+    install_standard(mut vm)?
 }
 
-priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio } {
-    let vm = hb.Vm.new(hb.Limits { steps })
+priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio, Timers, std.sys.Clock, ExitStatus } {
+    // The shell uses tickets only for sleepAsync. Leave the embedding default intact.
+    let vm = hb.Vm.new(hb.Limits { pending_calls: std.u32.MAX })
     if (try helpers(mut vm, args)) is .Err(s) {
         let e = match s { .Throw(v) => hb.EvalError.Thrown(v), .Halt(h) => hb.EvalError.Halted(h) }
         std.sys.Stdio.eprintln(vm.describe(e))
         return 1
     }
+    for (id, src) in [("std", STD_MODULE), ("os", os_module())] {
+        if (try vm.eval(std.bytes.of_str(src), id, true)) is .Err(e) {
+            std.sys.Stdio.eprintln(vm.describe(e))
+            return 1
+        }
+    }
+    vm.limits.steps = steps
     if (try vm.eval(move source, name, module)) is .Err(e) {
+        if ExitStatus.get() is .Some(code) { return code }
         std.sys.Stdio.eprintln(vm.describe(e))
         return if e.is_unsupported() { 2 } else { 1 }
     }
-    let jobs = if module { try vm.run_module_jobs(name) } else { try vm.run_jobs() }
+    let jobs = try run_events(mut vm, name, module)
+    if ExitStatus.get() is .Some(code) { return code }
     if module && !(jobs is .Err(.Halted(_))) {
         match try vm.module_result(name) {
             .Err(e) => { std.sys.Stdio.eprintln(vm.describe(e)); return 1 }
-            .Ok(.None) => { return error("unsettled top-level await") }
-            .Ok(.Some(_)) => {}
+            .Ok(.None) if jobs.is_ok() => { return error("unsettled top-level await") }
+            .Ok(_) => {}
         }
     }
     if jobs is .Err(e) {
@@ -78,7 +95,8 @@ priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, shell.Output } {
+    let pid = std.os.current_pid()
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, TimerQueue, ShellExit, CurrentProcess(pid), shell.Output } {
         let args = std.os.args()
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
             let _ = try std.sys.Stdio.write_out("${USAGE}\n")

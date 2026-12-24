@@ -1,0 +1,154 @@
+namespace shell
+
+const SET_TIMEOUT: u32 = 2
+const CLEAR_TIMEOUT: u32 = 3
+const SLEEP_ASYNC: u32 = 4
+const GETPID: u32 = 5
+
+// Pass just the shell's ID through re-entry, without granting the Process service.
+service ProcessId { fn get() -> u32 }
+layer CurrentProcess(move pid: u32): ProcessId { fn get() -> u32 { pid } }
+
+// Capture the CLI bindings before user code can replace globals ahead of import('os').
+fn os_module() -> str {
+    let platform = match std.os.target() {
+        .Linux => "linux", .MacOs => "darwin", .Windows => "win32", .Wasm => "js"
+    }
+    let source = "export const { setTimeout, clearTimeout, sleepAsync } = globalThis;\n"
+    source.push("export const platform = '$platform';\n")
+    source.push("export const now = globalThis.__shellOs.now;\n")
+    if std.os.target() is .Linux || std.os.target() is .MacOs {
+        source.push("export const getpid = globalThis.__shellOs.getpid;\n")
+    }
+    source.push("delete globalThis.__shellOs;")
+    move source
+}
+
+fn install_os(mut vm: hb.Vm) fails { hb.Stop } {
+    vm.host_fn("setTimeout", 2, SET_TIMEOUT)?
+    vm.host_fn("clearTimeout", 1, CLEAR_TIMEOUT)?
+    vm.host_fn("sleepAsync", 1, SLEEP_ASYNC)?
+    let exports = vm.new_object(.Object, hb.NULL)?
+    for (name, id) in [("now", NOW), ("getpid", GETPID)] {
+        let f = vm.host_value(name, 0, id)?
+        vm.constant(exports, name, f, hb.PF_DATA)?
+    }
+    vm.global("__shellOs", exports)?
+}
+
+// A handle keeps the whole closure alive. The VM already roots pending sleep promises.
+enum Alarm { Call(hb.Handle), Wake(hb.HostTicket) }
+struct Timer { due: u64, id: i32, alarm: Alarm }
+enum Poll { Empty, Wait(u64), Ready(Alarm) }
+priv struct Queue { items: Vec<Timer> = [], next_id: i32 = 1 }
+
+service Timers {
+    fn add(due: u64, alarm: Alarm) -> i32
+    fn cancel(id: i32) -> Option<hb.Handle>
+    fn poll(now: u64) -> Poll
+}
+
+// Re-entering Output during JS coercion must see the same queue, never a held lock.
+layer TimerQueue: Timers {
+    let state: std.sync.Mutex<Queue> = std.sync.Mutex.new(Queue {})
+    fn add(due: u64, alarm: Alarm) -> i32 {
+        state.with { mut q =>
+            let id = 0i32
+            if alarm is .Call(_) {
+                id = q.next_id
+                q.next_id = if id == std.i32.MAX { 1 } else { id + 1 }
+            }
+            q.items.push(Timer { due, id, alarm: alarm.clone() })
+            id
+        }
+    }
+    fn cancel(id: i32) -> Option<hb.Handle> {
+        if id <= 0 { return .None }
+        state.with { mut q =>
+            for i in 0..q.items.len() {
+                if q.items[i].id != id { continue }
+                let item = q.items.remove(i) ?? return .None
+                if item.alarm is .Call(h) { return .Some(h) }
+            }
+            .None
+        }
+    }
+    fn poll(now: u64) -> Poll {
+        state.with { mut q =>
+            if q.items.is_empty() { return .Empty }
+            // QuickJS takes the first ready timer in registration order, even after oversleeping.
+            let first = q.items[0].due
+            for i in 0..q.items.len() {
+                if q.items[i].due <= now {
+                    let item = q.items.remove(i) ?? return .Empty
+                    return .Ready(move item.alarm)
+                }
+                first = std.num.min(first, q.items[i].due)
+            }
+            .Wait(first - now)
+        }
+    }
+}
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+// QuickJS converts to a signed 64-bit delay. Non-finite and overdue timers are ready now.
+priv fn delay_ms(x: f64) -> u64 {
+    if !x.is_finite() { return 0 }
+    let magnitude = (x.abs() % 18_446_744_073_709_551_616.0).to_u64()
+    let bits = if x < 0.0 { 0u64.wrapping_sub(magnitude) } else { magnitude }
+    if bits.to_i64() > 0 { bits } else { 0 }
+}
+
+fn timer_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Timers, std.sys.Clock } fails { hb.Stop } {
+    let arg = vm.arg(c, 0)
+    if id == CLEAR_TIMEOUT {
+        let key = hb.to_int32(vm.to_number(arg)?)
+        if Timers.cancel(key) is .Some(h) {
+            vm.heap.release_handle(move h) catch { _ => fail hb.Stop.Halt(.Internal) }
+        }
+        return hb.UNDEF
+    }
+    if id == SET_TIMEOUT && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+    let delay = delay_ms(vm.to_number(if id == SET_TIMEOUT { vm.arg(c, 1) } else { arg })?)
+    let due = clock_ms() + delay
+    if id == SLEEP_ASYNC {
+        let (promise, ticket) = vm.host_pending()?
+        let _ = Timers.add(due, .Wake(ticket))
+        return promise
+    }
+    let h = vm.heap.retain(arg) catch { _ => fail vm.error(.Internal, "out of memory") }
+    hb.Value.int(Timers.add(due, .Call(move h)))
+}
+
+fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, std.sys.Clock, std.sys.Stdio } fails { hb.EvalError } {
+    loop {
+        if module { vm.run_module_jobs(name)? } else { vm.run_jobs()? }
+        let next = Timers.poll(clock_ms())
+        if next is .Empty { return }
+        // Never re-eval to dispatch: callbacks and promise jobs spend the original fuel.
+        vm.tick() catch { _ => fail hb.EvalError.Halted(.Steps) }
+        while next is .Wait(ms) {
+            let wait = std.num.min(ms, 10_000u64)
+            std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() * 1_000_000 })
+            next = Timers.poll(clock_ms())
+        }
+        let .Ready(alarm) = next else { return }
+        try {
+            match alarm {
+                .Wake(ticket) => vm.host_settle(ticket, .Resolve(hb.UNDEF))?
+                .Call(h) => {
+                    let f = vm.heap.held(h)?
+                    let result = try vm.call(f, hb.UNDEF, [])
+                    vm.heap.release_handle(move h)?
+                    let _ = result?
+                }
+            }
+        } catch {
+            // A raw timer throw is reported and the next checkpoint still runs.
+            hb.Stop.Throw(v) => std.sys.Stdio.eprintln(vm.describe(.Thrown(v)))
+            hb.Stop.Halt(h) => fail hb.EvalError.Halted(h)
+            _ => fail hb.EvalError.Halted(.Internal)
+        }
+    }
+}

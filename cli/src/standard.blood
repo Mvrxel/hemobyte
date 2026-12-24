@@ -1,0 +1,77 @@
+/// The CLI's read-only subset of the QuickJS std module.
+namespace shell
+
+const GC: u32 = 100
+const PUTS: u32 = 101
+const EXIT: u32 = 102
+const LOAD_SCRIPT: u32 = 103
+const LOAD_FILE: u32 = 104
+
+// The host re-provides Output on reentry. Keep the status in the outer shell instead.
+service ExitStatus {
+    fn set(code: u8)
+    fn get() -> Option<u8>
+}
+
+layer ShellExit: ExitStatus {
+    let status: std.sync.Mutex<Option<u8>> = std.sync.Mutex.new<Option<u8>>(.None)
+    fn set(code: u8) { status.with { mut s => s = .Some(code) } }
+    fn get() -> Option<u8> { status.with { mut s => s } }
+}
+
+// Cache the real native functions in a module before running any guest code. No
+// global is left for ordinary scripts to see or replace before a dynamic import.
+const STD_MODULE: str = r#"
+    export const { gc, puts, exit, loadScript, loadFile } = globalThis.__shellStd;
+    delete globalThis.__shellStd;
+"#
+
+fn install_standard(mut vm: hb.Vm) fails { hb.Stop } {
+    let exports = vm.new_object(.Object, hb.NULL)?
+    for (name, id) in [("gc", GC), ("puts", PUTS), ("exit", EXIT), ("loadScript", LOAD_SCRIPT), ("loadFile", LOAD_FILE)] {
+        let f = vm.host_value(name, if id == GC { 0 } else { 1 }, id)?
+        vm.constant(exports, name, f, hb.PF_DATA)?
+    }
+    vm.global("__shellStd", exports)?
+}
+
+fn standard_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, ExitStatus } fails { hb.Stop } {
+    if id == GC { vm.collect(); return hb.UNDEF }
+    if id == PUTS {
+        for i in 0u32..c.argc {
+            let s = vm.to_string(vm.arg(c, i))?
+            let bytes = std.bytes.Bytes.new()
+            vm.text(s).push_utf8(mut bytes)
+            hb.Host.write(1, bytes.view_of())
+        }
+        return hb.UNDEF
+    }
+    let arg = vm.arg(c, 0)
+    if id == EXIT {
+        let status = match try vm.to_number(arg) {
+            .Ok(n) => hb.to_int32(n).to_u8()
+            .Err(.Throw(_)) => 255u8
+            .Err(.Halt(h)) => { fail hb.Stop.Halt(h) }
+        }
+        ExitStatus.set(status)
+        // Unwind past guest catch/finally and pending jobs without exiting the host process.
+        fail hb.Stop.Halt(.Steps)
+    }
+    let path = vm.to_string(arg)?
+    let bytes = std.bytes.Bytes.new()
+    vm.text(path).push_utf8(mut bytes)
+    let name = std.text.from_utf8_lossy(bytes.view_of())
+    let spec = if name.starts_with("../") || name.starts_with("./") { name.clone() } else { "./$name" }
+    let base = if vm.frames.is_empty() { "<shell>" } else {
+        let code = vm.frames[vm.frames.len() - 1].code
+        vm.scripts[vm.codes[code.to_u64()].script.to_u64()].name.clone()
+    }
+    let data: Option<Vec<u8>> = if name.starts_with("/") || name.contains(":") || name.contains("\0") { .None } else { hb.Host.load(spec, base) }
+    let .Some(source) = move data else {
+        if id == LOAD_FILE { return hb.NULL }
+        fail vm.error(.Reference, "could not load '$name'")
+    }
+    if id == LOAD_SCRIPT { return vm.eval_nested_script(move source, hb.module_id(spec, base))? }
+    let text = hb.Text.from_utf8(source) catch { _ => hb.Text.Utf16(std.utf16.utf8_to_utf16(std.text.from_utf8_lossy(source))) }
+    vm.new_text(move text)?
+}
