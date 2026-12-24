@@ -63,7 +63,7 @@ The [first measurements](results/README.md) put the engine at 1.172× QuickJS ov
 
 ## Live integration
 
-At 19:00 UTC, 4 h 15 min remain. Latest verified engine: `3026f72`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
+At 19:18 UTC, 3 h 57 min remain. Latest verified engine: `4d3f05f`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
 
 | Revision | Smoke pass / fail / unsupported | New behavior |
 |---|---:|---|
@@ -116,3 +116,11 @@ Astra's next two findings: an agent request needs a wrapper to call a module exp
 `868cc76` added ISO Temporal and `3026f72` added named zones. Guard passed 477 tests. All 9,256 built-in Temporal modes and 1,222 Date modes passed; six Date modes lack the realm hook. Smoke stayed at 2,053/4/21 with no crash or timeout, five mock tasks passed, and differential reached 382 matches with 12 differences. The new duration witness requires Temporal, absent from the default reference. Non-ISO calendar work belongs to the lexer owner with providers from Date, Number, Text and Array.
 
 Current assignments: B handles direct eval after parameter and scope corrections. The Blood expert delivered RegExp budgets. The coordinator integrates these, deferred and text imports, WeakRef and one-shot module invocation. Astra found two obstacles to agent use: unresponsive guests can block unrelated requests and the sample grants every run all tools. The jobs owner is building a supervised worker and the typed host owner explicit grants. The coordinator owns Intl registration and locale negotiation, with Locale and Collator from the module owner, Segmenter and DurationFormat from Text, ListFormat and DisplayNames from Array, NumberFormat from C, PluralRules from Math, DateTimeFormat from Object and RelativeTimeFormat from the resumable host owner.
+
+[Round 10 of 30](results/README.md): accept the heap owner's live-name tracing and D's fixed RegExp keys on `27a2580`. Transient-key peak RSS fell from 240.44 to 25.04 MiB and the eight-task time fell 5.1%. Check the apparent agent and JSON losses in the next comparison.
+
+[Round 11 of 30](results/README.md): accept the lead's iterator method caches and guarded direct open on top of round 10. Time fell 7.2% overall. Agent and JSON were faster, not slower, against both controls. Round 12 tests direct built-in RegExp operations and compilation budgets separately and together. The coordinator will merge the accepted engine changes and verify again on expanded main.
+
+`4d3f05f` passed 504 guarded tests and 2,053 smoke modes (four failed, 21 unsupported, no crashes or timeouts). The pre-reclassification differential run matched 394 and differed on 15. Both default pins lack Temporal. Experimental QuickJS agrees on seven Temporal fixtures and differs on duration arithmetic. All five native and mock tasks passed and 20 mismatched grant profiles were refused. Module entry points, supervised execution and write reconciliation work in the examples.
+
+The Function owner handles source imports, Date byte imports, jobs CLI timers, typed host CLI std, Error JSON positions, property constructor order and the Blood expert nested execution limits. The two fresh-agent owners compare program reuse and cloning, and investigate startup allocations. The lead owns interpreter exits. Next: integrate traced names before WeakRef, complete Intl and calendar wiring, and measure both fresh-agent strategies with the same native calls.

@@ -1,5 +1,39 @@
 # Performance history
 
+## Round 11: remember iterator methods and skip a built-in call
+
+Keep the eight-slot caches for `Symbol.iterator`, `next` and `return`, and call the built-in array iterator directly when the nesting limit allows. One slot was not enough: it raised the mixed-loop instruction count by 6.5% on the lead's orb. On the coordinator the combined change cut mixed-loop time by 18.1%, agent time by 10.6% and generator time by 10.0% over round 10. Cleanup took 5.7% longer, within noise. The paired speedup was 1.077× (95% interval 1.042–1.115×).
+
+| Median ms | Mixed | Agent | Generators | JSON | Cleanup | Peak MiB | 7 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `27a2580` | 25.69 | 156.04 | 217.09 | 173.45 | 211.27 | 25.04 | 0.527× |
+| Previous | 25.65 | 141.46 | 217.19 | 171.02 | 167.14 | 25.07 | 0.554× |
+| Iterators alone | 20.90 | 142.43 | 187.98 | 172.75 | 189.79 | 25.71 | 0.572× |
+| Combined | 21.02 | 126.49 | 195.45 | 147.78 | 176.72 | 25.19 | 0.597× |
+| QuickJS | 10.87 | 69.21 | 69.66 | 141.99 | 97.24 | 10.44 | 1.000× |
+| QuickJS-NG | 11.47 | 70.31 | 72.44 | 168.55 | 107.12 | 12.01 | 0.918× |
+| PsychoScript (adapted) | 26.81 | 180.44 | 152.94 | 146.06 | — | 37.51 | — |
+
+Use the [recorded command](round11.json.gz) with release builds of `27a2580`, the [round 10 engine](round10-both.patch.gz), the [iterator delta](round11-open.patch.gz) alone and the [combined engine](round11-both.patch.gz), each patch relative to `27a2580`. The first executable passed only property (76.17 ms). PsychoScript failed property and cleanup. No builds ran during measurement. Initial load average was 1.50.
+
+## Round 10: reclaim transient names and cache fixed RegExp keys
+
+Keep both. On an eight-stage program that creates and discards property names and symbols, tracing live names cut process peak memory 89.6% and time 17.8% against matched main. All 500 retained objects still passed every check. Reusing fixed keys avoided interning the same names on each match. The combined speedup across eight tasks was 1.054× (1.039–1.147×). JSON and agent medians rose 20.8% and 11.3% with wide intervals. The same binaries in round 11 showed no repeatable loss on either task. Against the unmerged LTO build of round 9, the speed ratio was 0.977× (0.927–1.023×).
+
+| Median ms | Churn | Cleanup | RegExp log | Agent | JSON | Peak MiB | 8 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Previous candidate | 1264.96 | 193.60 | 226.11 | 141.69 | 124.87 | 240.70 | 0.592× |
+| Round 8 build | 1237.90 | 222.05 | 238.97 | 153.82 | 159.10 | 232.91 | 0.529× |
+| `27a2580` | 1301.68 | 235.82 | 233.10 | 123.60 | 139.93 | 240.44 | 0.549× |
+| Keys | 1361.44 | 177.19 | 168.86 | 132.88 | 161.05 | 242.29 | 0.569× |
+| Names | 1038.65 | 199.42 | 245.24 | 142.43 | 164.91 | 25.74 | 0.549× |
+| Combined | 1069.80 | 174.60 | 180.45 | 137.60 | 169.10 | 25.04 | 0.579× |
+| QuickJS | 465.32 | 78.62 | 77.39 | 66.23 | 127.21 | 10.44 | 1.000× |
+| QuickJS-NG | 521.93 | 104.89 | 93.92 | 65.15 | 149.40 | 11.91 | 0.894× |
+| PsychoScript (adapted) | — | — | 142.83 | 176.25 | 131.65 | 46.76 | — |
+
+The [recorded command](round10.json.gz) uses nine timed runs, two warmups and three memory samples. Apply the [keys](round10-keys.patch.gz), [names](round10-names.patch.gz) or [combined](round10-both.patch.gz) patch to `27a2580` and build with `blood build --release shell.main`. Initial load was 0.81. No builds ran concurrently. The first executable passed only startup and property. The adapted host also passed startup and collections but failed churn, property and cleanup.
+
 ## Round 9: keep JavaScript calls inside one interpreter loop
 
 Hold this candidate. On `27a2580` it cut recursive call time 42.9% and closure time 31.8%. The ten-workload speedup was 1.180× (95% interval 1.122–1.200×). But entering the larger interpreter for small amounts of guest work can cost more than the saved calls. Agent time rose 3.1% on this pair and 1.2–3.3% across four layouts of the earlier base. Investigate entry costs before replacing the loop.
