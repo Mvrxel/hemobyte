@@ -44,6 +44,7 @@ UPSTREAM = {
     "proxy_for_in.js": ["stdout"],
     "proxy_for_in_parent.js": ["stdout"],
     "proxy_integrity.js": ["stdout"],
+    "shell-helpers.js": ["stdout"],
     "spread_failed_step.js": ["stdout"],
     "stack_overflow.js": ["error_type"],
     "string_spread.js": ["stdout"],

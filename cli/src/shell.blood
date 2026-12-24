@@ -1,5 +1,7 @@
 namespace shell
 
+const NOW: u32 = 1
+
 pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     fn now_ms() -> f64 { (std.sys.Clock.wall().ns / 1000000i64).to_f64() }
     fn seed() -> u64 {
@@ -13,7 +15,10 @@ pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Ra
         let data = std.sys.Fs.read(hb.module_id(specifier, referrer)) catch { _ => return .None }
         .Some(move data)
     }
-    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+    fn call(mut vm: hb.Vm, id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id == NOW { return hb.Value.num(std.sys.Clock.now().to_f64() / 1_000_000.0) }
+        fail vm.unsupported("host function")
+    }
     fn write(stream: u8, bytes: [u8]) {
         if stream == 2 {
             let _ = try std.sys.Stdio.write_err_bytes(bytes)
@@ -23,8 +28,27 @@ pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Ra
     }
 }
 
-priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64) -> u8 needs { hb.Host, std.sys.Stdio } {
+priv fn helpers(mut vm: hb.Vm, args: [str]) fails { hb.Stop } {
+    let values: Vec<hb.Value> = Vec.with_capacity(args.len())
+    for arg in args {
+        let text = hb.Text.from_utf8(std.bytes.of_str(arg)) catch { _ => fail vm.error(.Type, "invalid argument encoding") }
+        values.push(vm.new_text(move text)?)
+    }
+    let argv = vm.new_array(move values)?
+    vm.constant(vm.global_object, "scriptArgs", argv, hb.PF_DATA)?
+    let performance = vm.new_object(.Object, vm.protos.object)?
+    let now = vm.host_value("now", 0, NOW)?
+    vm.constant(performance, "now", now, hb.PF_DATA)?
+    vm.constant(vm.global_object, "performance", performance, hb.PF_DATA)?
+}
+
+priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio } {
     let vm = hb.Vm.new(hb.Limits { steps })
+    if (try helpers(mut vm, args)) is .Err(s) {
+        let e = match s { .Throw(v) => hb.EvalError.Thrown(v), .Halt(h) => hb.EvalError.Halted(h) }
+        std.sys.Stdio.eprintln(vm.describe(e))
+        return 1
+    }
     if (try vm.eval(move source, name, module)) is .Err(e) {
         std.sys.Stdio.eprintln(vm.describe(e))
         return if e.is_unsupported() { 2 } else { 1 }
@@ -46,7 +70,7 @@ priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64) -> u8 nee
     0
 }
 
-const USAGE: str = "usage: hemobyte [--steps N] (FILE | - | -e CODE | -m FILE)"
+const USAGE: str = "usage: hemobyte [--steps N] (FILE | - | -e CODE | -m FILE | --script FILE) [ARG ...]"
 
 priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("hemobyte: ${message}")
@@ -67,16 +91,18 @@ pub fn main() -> u8 {
             if steps == 0 { return error("--steps expects a positive integer") }
             first = 2
         }
-        let count = args.len() - first
-        if count == 2 && args[first] == "-e" {
-            return run(std.bytes.of_str(args[first + 1]), "<cmdline>", false, steps)
+        if first == args.len() { return error(USAGE) }
+        if args[first] == "-e" {
+            if first + 1 == args.len() { return error(USAGE) }
+            return run(std.bytes.of_str(args[first + 1]), "<cmdline>", false, steps, args[first + 2..])
         }
-        let module = count == 2 && args[first] == "-m"
-        if !module && count != 1 { return error(USAGE) }
-        let path = args[args.len() - 1].clone()
+        let module = args[first] == "-m" || args[first] == "--module"
+        if module || args[first] == "--script" { first += 1 }
+        if first == args.len() { return error(USAGE) }
+        let path = args[first].clone()
         if path == "-" {
             match try std.sys.Stdio.read_all_bytes(2147483647) {
-                .Ok(data) => run(std.bytes.Bytes.into_vec(move data), "<stdin>", module, steps),
+                .Ok(data) => run(std.bytes.Bytes.into_vec(move data), "<stdin>", module, steps, args[first..]),
                 .Err(_) => error("cannot read standard input")
             }
         } else {
@@ -84,7 +110,7 @@ pub fn main() -> u8 {
             match try std.sys.Fs.read(path) {
                 .Ok(data) => {
                     let name = std.sys.Fs.resolve(path) catch { _ => path.clone() }
-                    run(move data, name, module, steps)
+                    run(move data, name, module, steps, args[first..])
                 },
                 .Err(_) => error("cannot read ${path}")
             }

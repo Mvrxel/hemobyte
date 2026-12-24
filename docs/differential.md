@@ -93,6 +93,7 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `locale_compare.js` | Returns the difference between the first unequal NFC code points, e.g. 64157 for `ﬃ` vs `ffi` | Returns the sign of the difference, here 1 |
 | `loop_iterators.js` | Skips the deleted `b` in `for-in` | Visits `b` from the prototype |
 | `math_sum_precise.js` | Returns positive infinity when adding 125 ones to `-Number.MAX_VALUE` | Correctly rounds to `-Number.MAX_VALUE` |
+| `shell-helpers.js` | `performance.now` is writable and configurable | The property is read-only and nonconfigurable |
 | `symbol-replace-limit.js` | Throws `RangeError` above 65,534 replacement callback arguments, including the position, input and optional groups | Calls the replacement with 65,535 arguments |
 | `system_modules.mjs` | `std` | `qjs:std` |
 | `typed_index_immutable.js` | A typed array on an immutable buffer has read-only elements, and strict writes throw before the value converts | Elements look writable, and strict writes convert the value and are ignored |

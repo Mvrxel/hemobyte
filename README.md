@@ -31,6 +31,8 @@ build/hemobyte --steps 10000 -e 'while (true) {}'
 
 The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time or compilation. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` loads a module and reports an error if top-level `await` never settles. The CLI resolves static and dynamic imports beginning with `./` or `../` relative to the importing file.
 
+Pass inputs as arguments instead of interpolating them into JavaScript. `build/hemobyte -e 'print(scriptArgs.join(" / "))' one 'two words'` prints `one / two words`. With a script or module file, `scriptArgs[0]` holds the path as typed and inputs start at index 1. The shell also exposes `performance.now()` in monotonic milliseconds. Neither helper is installed in embedded VMs.
+
 The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. Some standard builtins and syntax are still missing. Do not use it as a security boundary for untrusted code.
 
 ## Call Blood from JavaScript
