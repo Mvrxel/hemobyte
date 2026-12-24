@@ -233,3 +233,72 @@ test "Promise: then keeps custom species callbacks alive after the constructor r
         assert vm.eval(std.bytes.of_str(check), "check.js", false)? == TRUE
     }
 }
+
+test "Promise: try preserves identity and roots callback results through construction" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            let trace = '', total = 0;
+            function Box(executor) {
+                trace += 'C';
+                executor(x => total += x.n, e => total -= e.n);
+            }
+            Promise.try.call(Box, (x, y) => { trace += 'V'; return { n: x + y }; }, 47, 3);
+            Promise.try.call(Box, () => { trace += 'E'; throw { n: 8 }; });
+            class Sub extends Promise {}
+            const p = Sub.resolve(1);
+            trace === 'VCEC' && total === 42 && Sub.try(() => p) === p
+        "#
+        assert vm.eval(std.bytes.of_str(src), "try.js", false)? == TRUE
+        let _ = vm.job_test_fn(2)?
+        assert (try vm.eval(b"Promise.try(job2)", "halt.js", false)) is .Err(.Halted(.Steps))
+        assert !vm.pump_jobs(0)?.more && vm.jobs.rejected == UNDEF
+    }
+}
+
+test "Promise: keyed combinators retain keys and resolvers across job slices" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const token = Symbol(), pair = Promise.withResolvers();
+            const input = {
+                slow: pair.promise,
+                get fast() { delete this.deleted; this.newKey = 99; return { n: 2 }; },
+                deleted: 0,
+                ['__proto__']: 3,
+                [token]: 4
+            };
+            let result;
+            Promise.allKeyed(input).then(x => { result = x; });
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "keys.js", false)?
+        assert vm.pump_jobs(3)? == JobSlice { ran: 3, more: false }
+        vm.collect()
+        assert vm.eval(b"result", "pending.js", false)? == UNDEF
+        let _ = vm.eval(b"pair.resolve({n: 33}); pair.reject(99)", "settle.js", false)?
+        vm.collect()
+        vm.run_jobs()?
+        let check = r#"
+            Object.getPrototypeOf(result) === null && Object.keys(result).join() === 'slow,fast,__proto__' &&
+            result.slow.n + result.fast.n + result.__proto__ + result[token] === 42
+        "#
+        assert vm.eval(std.bytes.of_str(check), "result.js", false)? == TRUE
+    }
+}
+
+test "Promise: keyed resolve is read once and hostile synchronous callbacks share a latch" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            let reads = 0, result, calls = 0;
+            function Box(executor) { executor(r => { calls++; result = r; }, e => { throw e; }); }
+            Object.defineProperty(Box, 'resolve', { get() { reads++; return x => x; } });
+            Promise.allSettledKeyed.call(Box, {
+                a: { then(yes, no) { no(12); yes(90); } },
+                b: { then(yes, no) { if (calls) throw 'early'; yes(30); no(99); } }
+            });
+            reads === 1 && calls === 1 && result.a.reason + result.b.value === 42
+        "#
+        assert vm.eval(std.bytes.of_str(src), "latch.js", false)? == TRUE
+    }
+}

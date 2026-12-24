@@ -79,6 +79,8 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
 | `bigint_messages.js` | Has its own `BigInt.prototype.toLocaleString` | Inherits it from `Object.prototype`, and words four of these error messages differently |
 | `computed_key_order.js` | Converts the key, then evaluates the value | The reverse, against the specification |
+| `promise-keyed.js` | `Promise.allKeyed` and `Promise.allSettledKeyed` produce objects with null prototypes | Has neither method |
+| `promise-try-order.js` | `Promise.try` calls the callback before construction and reuses a promise with a matching constructor | Constructs first and wraps the returned promise |
 | `proxy_for_in.js` | Checks each key again before visiting it | Checks once, and also reads the prototype |
 | `proxy_for_in_parent.js` | Probes the parent when own keys run out, skips a deleted key, then visits inherited `c` | Probes earlier, visits the deleted key and can miss `c` |
 | `proxy_integrity.js` | Checks extensibility before listing keys for `isSealed` and `isFrozen` | Checks it after inspecting the descriptors |

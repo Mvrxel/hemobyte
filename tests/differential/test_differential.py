@@ -41,6 +41,8 @@ UPSTREAM = {
     "loop_iterators.js": ["stdout"],
     "math_sum_precise.js": ["stdout"],
     "print_values.js": ["stdout"],
+    "promise-keyed.js": ["stdout"],
+    "promise-try-order.js": ["stdout"],
     "proxy_for_in.js": ["stdout"],
     "proxy_for_in_parent.js": ["stdout"],
     "proxy_integrity.js": ["stdout"],
