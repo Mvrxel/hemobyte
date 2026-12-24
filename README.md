@@ -69,7 +69,7 @@ To [embed a trusted module in C](examples/c_host/README.md), build the shared li
 
 For binary data, `blood run chunk_agent.main` reads a length-prefixed record through two asynchronous tool calls. Use `vm.with_bytes` to read a view during a callback, `vm.snapshot_bytes` to keep an owned copy, or `vm.import_bytes` to move a byte vector into a JavaScript `Uint8Array`. The [example](examples/agent_host/src/chunk_agent.blood) charges the bytes in both directions.
 
-`blood run module_agent.main` calls an exported async function with a structured order as its argument. `hb.AgentRun.start_module` links the export and copies the input before executing module code. It waits for top-level `await`, then calls the function once. Initialization and the call share the same tool and execution limits.
+`blood run module_agent.main` calls an exported async function with a structured order as its argument. `hb.AgentRun.start_module` links the export and copies the input before executing module code. It waits for top-level `await`, then calls the function once. Initialization and the call share the same tool and execution limits. To repeat a script or module without rebuilding its realm or compiling it, start each run from [an `hb.AgentProgram`](docs/agents.md#start-many-runs-from-one-program).
 
 For a single task, [the agent host](examples/agent_host/src/agent_host.blood) uses `hb.AgentRun` to limit total tool calls and wait for the final expression's promise. A pending answer with no jobs or tickets left is a stalled run. Try all five workflows with real Blood callbacks:
 

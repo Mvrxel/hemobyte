@@ -139,6 +139,29 @@ python3 tools/reuse.py 'qjs=build/reuse/qjs --prepared' 'qjs-ng=build/reuse/qjs-
     prepared=build/reuse/prepared --out build/prepared.json
 ```
 
+## Repeat an agent task in new VMs
+
+`tools/reuse.py --tasks` runs each [native agent task](agents.md) 500 times per process, with a new VM and new host state every time. `bench/repeat/build.sh` builds a host for one of three modes:
+
+| Mode | Each run |
+| --- | --- |
+| `fresh` | builds a realm and compiles the task with `hb.AgentRun.start`. Works back to `77d0430`. |
+| `prepared` | starts from one `hb.AgentProgram` and frees its buffers. |
+| `reuse` | starts from one `hb.AgentProgram` and hands its buffers to the next run with `program.finish`. |
+
+```sh
+bench/repeat/build.sh base 77d0430 fresh
+bench/repeat/build.sh fresh . fresh
+bench/repeat/build.sh prepared . prepared
+bench/repeat/build.sh reuse . reuse
+python3 tools/reuse.py --tasks fresh=build/repeat/fresh prepared=build/repeat/prepared \
+    reuse=build/repeat/reuse base=build/repeat/base --out build/repeat.json
+```
+
+The first argument names the binary. The second picks the revision of both the engine and its agent host, or `.` for this tree, so the same bench files compare two revisions. The first host given to `tools/reuse.py` is the baseline. Times and peak memory include the one `prepare` call. Each process compares the trace of every run with its first, and the harness compares that one with `tasks/expected.json`.
+
+For exact work instead of time, add `--symbols` to a build and count calls: `valgrind --tool=callgrind build/repeat/reuse 100 tasks/quotes.js`.
+
 ## Check the harness
 
 ```sh

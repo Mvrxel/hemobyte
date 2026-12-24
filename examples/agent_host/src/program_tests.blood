@@ -1,0 +1,95 @@
+/// Checks for a host that prepares a task once and starts it many times. The tools a script can see belong to the
+/// program. Everything a grant spends, the store, the trace and the request queue belong to one start.
+namespace agent_host
+
+priv const SCOPED: hb.Limits = hb.Limits { memory_bytes: 16777216, steps: 100000, pending_calls: 2, interruptible: true }
+
+priv fn granted_tools(grant: Grant) -> Vec<hb.AgentTool> {
+    let tools: Vec<hb.AgentTool> = []
+    provide { Scoped(grant) } {
+        for i in 0u64..TOOLS.len() {
+            let (name, length) = TOOLS[i]
+            if Access.includes(name) { tools.push(hb.AgentTool { name: name.clone(), length, id: i.to_u32() }) }
+        }
+    }
+    move tools
+}
+
+/// The trace of one start and why it failed, if it did. A finished run hands its buffers to the next start.
+priv fn start_again(mut program: hb.AgentProgram, grant: Grant, max_calls: u32 = 16, input: Option<std.json.Value> = .None) -> (str, str) {
+    provide { Ledger, ToolHost, Scoped(grant) } {
+        let run = if input is .Some(data) { program.start_module(max_calls, data) } else { program.start(max_calls) }
+        loop {
+            match run.state() {
+                .Ready => run.pump(16)
+                .Waiting(_) => {
+                    let .Some(request) = Requests.next() else { break }
+                    if (try run.settle(request.ticket) { mut vm => try reply(mut vm, request.query) }).is_err() { break }
+                }
+                _ => break
+            }
+        }
+        let failure = ""
+        if run.state() is .Done(_) && Requests.trace_error().is_none() {
+            let answer = program.finish(move run) { (mut vm, v) -> str => match try vm.snapshot_data(v, hb.DataLimits {}) { .Ok(data) => data.encode(), .Err(_) => "unreadable" } }
+            Effects.emit("[\"done\",${answer ?? "missing"}]")
+        } else if drive(move run) is .Err(reason) { failure = reason.clone() }
+        (std.text.from_utf8_lossy(Effects.drain()), move failure)
+    }
+}
+
+test "every granted workflow repeats from one program, with each write permitted once per start" {
+    provide { std.sys.SystemFs } {
+        let expected = std.json.Value.parse(std.text.from_utf8_lossy(std.sys.Fs.read("tasks/expected.json")?))?
+        for (name, grant) in [("lookup", Grant.Lookup), ("invoices", Grant.Invoices), ("quotes", Grant.Quotes), ("retry", Grant.Retry), ("triage", Grant.Triage)] {
+            let .Some(task) = expected.get_view(name) else { assert false; return }
+            let .Some(events) = task.get_view("trace") else { assert false; return }
+            let trace = ""
+            for i in 0u64..events.len() { if events.at_view(i) is .Some(event) { trace = "$trace${event.encode()}\n" } }
+            let program = hb.AgentProgram.prepare(SCOPED, granted_tools(grant), std.sys.Fs.read("tasks/$name.js")?, "$name.js")?
+            for _ in 0u32..3 { assert start_again(mut program, grant) == (trace.clone(), "") }
+        }
+    }
+}
+
+test "a denied, exhausted or overwritten start leaves the program and its next grant whole" {
+    let src = r#"
+        if (globalThis.dirty || quote.name !== 'quote') throw 'leak';
+        const book = async () => {
+            const offer = await quote('rail', 7), booked = await reserve(offer);
+            dirty = Object.prototype.dirty = true;
+            quote = reserve = null;
+            Promise.prototype.then = () => { throw 'patched' };
+            return booked;
+        };
+        book()
+    "#
+    let program = hb.AgentProgram.prepare(SCOPED, granted_tools(.Quotes), std.bytes.of_str(src), "task.js")?
+    let (trace, ok) = start_again(mut program, .Quotes)
+    assert ok == "" && trace.ends_with("[\"done\",\"rail\"]\n")
+    // The grant of a start decides, even if the program was prepared with more tools.
+    assert start_again(mut program, .Retry) == ("", "grant denied: quote")
+    assert start_again(mut program, .Quotes) == (trace.clone(), "")
+    let (partial, spent) = start_again(mut program, .Quotes, 1)
+    assert spent == "tool call limit exceeded" && partial == "[\"call\",\"quote\",[\"rail\",7]]\n[\"ready\",\"rail\"]\n"
+    assert start_again(mut program, .Quotes) == (trace.clone(), "")
+
+    let twice = hb.AgentProgram.prepare(SCOPED, granted_tools(.Quotes), b"let x={carrier:'rail',cents:315}; Promise.all([reserve(x),reserve(x)])", "task.js")?
+    for _ in 0u32..2 {
+        let (calls, denied) = start_again(mut twice, .Quotes)
+        assert denied == "grant denied: reserve" && calls == "[\"call\",\"reserve\",[{\"carrier\":\"rail\",\"cents\":315}]]\n"
+    }
+}
+
+test "a prepared module takes a new order at each start and a refused order does not reach the next" {
+    let src = "let orders = 0; export async function book({carrier, weight}) { orders++; const offer = await quote(carrier, weight); return [orders, await reserve(offer)] }"
+    provide { Ledger, ToolHost, Scoped(Grant.Quotes) } {
+        let program = hb.AgentProgram.prepare_module(SCOPED, granted_tools(.Quotes), std.bytes.of_str(src), "shipping.mjs", "book")?
+        for (weight, end) in [(7i64, "[\"done\",[1,\"rail\"]]\n"), (8, ""), (7, "[\"done\",[1,\"rail\"]]\n")] {
+            let order = std.json.Value.parse("{\"carrier\":\"rail\",\"weight\":$weight}")?
+            let (trace, failure) = start_again(mut program, .Quotes, 2, .Some(move order))
+            assert trace.ends_with(end) && failure == (if weight == 7 { "" } else { "grant denied: quote" })
+            assert (weight == 8) == trace.is_empty()
+        }
+    }
+}

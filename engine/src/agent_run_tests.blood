@@ -2,16 +2,22 @@ namespace agent_run_tests
 
 @derive(Copy)
 priv struct Request { arg: i32, ticket: hb.HostTicket }
-priv service Trace { fn take() -> Vec<Request>; fn calls() -> u32 }
+priv service Trace { fn take() -> Vec<Request>; fn calls() -> u32; fn loads() -> u32; fn set_clock(ms: f64) }
 
 priv layer Tools: hb.Host, Trace {
     let requests: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new(Vec.new<Request>())
     let count: std.sync.Mutex<u32> = std.sync.Mutex.new(0u32)
-    fn now_ms() -> f64 { 0.0 }
+    let loaded: std.sync.Mutex<u32> = std.sync.Mutex.new(0u32)
+    let clock: std.sync.Mutex<f64> = std.sync.Mutex.new(0.0)
+    fn now_ms() -> f64 { clock.with { mut t => t } }
+    fn set_clock(ms: f64) { clock.with { mut t => t = ms } }
     fn seed() -> u64 { 1 }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> {
+        loaded.with { mut n => n += 1 }
         match hb.module_id(specifier, referrer) {
             "pkg/lib" => .Some(b"export let f = () => save(-1); const n = await fetch(3); f = async x => ({value: x.n + await fetch(n)});")
+            "pkg/data.json" => .Some(b"{\"list\": []}")
+            "pkg/late" => .Some(b"export const late = 'late' + typeof leaked")
             "a" | "b" => .Some(b"export function run() {}")
             _ => .None
         }
@@ -29,12 +35,13 @@ priv layer Tools: hb.Host, Trace {
     }
     fn take() -> Vec<Request> { requests.with { mut q => std.mem.take(mut q) } }
     fn calls() -> u32 { count.with { mut n => n } }
+    fn loads() -> u32 { loaded.with { mut n => n } }
 }
 
 priv const TOOLS: [hb.AgentTool; 2] = [hb.AgentTool { name: "fetch", id: 1, length: 1 }, hb.AgentTool { name: "save", id: 2 }]
+priv const STRICT: hb.Limits = hb.Limits { steps: 1000, pending_calls: 2, gc_stress: true }
 
-priv fn start(src: str, budget: u32) -> hb.AgentRun needs { hb.Host } {
-    let limits = hb.Limits { steps: 1000, pending_calls: 2, gc_stress: true }
+priv fn start(src: str, budget: u32, limits: hb.Limits = STRICT) -> hb.AgentRun needs { hb.Host } {
     hb.AgentRun.start(limits, budget, TOOLS, std.bytes.of_str(src), "task.js")
 }
 
@@ -290,5 +297,338 @@ test "step, call, script and stalled failures stay distinct and direct Vm calls 
         vm.host_fn("save", 1, 2)?
         assert vm.eval(std.bytes.of_str("save(save(42))"), "direct.js", false)? == hb.Value.int(42)
         assert Trace.calls() == 3
+    }
+}
+
+// Programs
+
+priv fn prepare(limits: hb.Limits, src: str) -> hb.AgentProgram fails { hb.AgentFailure } {
+    hb.AgentProgram.prepare(limits, TOOLS, std.bytes.of_str(src), "task.js")?
+}
+priv fn text(mut vm: hb.Vm, v: hb.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    vm.text(v).push_utf8(mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn cause(reason: hb.AgentFailure) -> str {
+    match reason { .Script(message) => message.clone(), .Steps => "steps", .CallLimit => "calls", .Stalled => "stalled", .Cancelled => "cancelled" }
+}
+/// How a run ended, with the text of its answer.
+priv fn ending(mut program: hb.AgentProgram, move run: hb.AgentRun) -> str {
+    match run.state() {
+        .Done(_) => program.finish(move run) { (mut vm, v) -> str => text(mut vm, v) } ?? "no answer"
+        .Failed(reason) => cause(reason).lines()[0].clone()
+        .Ready => "ready"
+        .Waiting(_) => "waiting"
+    }
+}
+
+/// Entry by entry, with the capacities that memory accounting reads.
+priv fn assert_same(a: hb.Arenas, b: hb.Arenas) {
+    assert a.objs.len() == b.objs.len() && a.shapes.len() == b.shapes.len() && a.funcs.len() == b.funcs.len() && a.texts.len() == b.texts.len()
+    for i in 0u64..a.objs.len() {
+        let x = a.objs[i]
+        let y = b.objs[i]
+        assert x.shape == y.shape && x.data == y.data && x.class == y.class && x.flags == y.flags
+        assert x.slots == y.slots && x.slots.cap() == y.slots.cap()
+    }
+    for i in 0u64..a.shapes.len() {
+        let x = a.shapes[i]
+        let y = b.shapes[i]
+        assert x.proto == y.proto && x.dictionary == y.dictionary && x.dead == y.dead
+        assert x.keys == y.keys && x.flags == y.flags && x.index == y.index && x.heap_bytes() == y.heap_bytes()
+    }
+    for i in 0u64..a.funcs.len() {
+        let x = a.funcs[i]
+        let y = b.funcs[i]
+        assert x.code == y.code && x.native == y.native && x.this == y.this && x.target == y.target && x.home == y.home
+        assert x.cells == y.cells && x.bound == y.bound && x.heap_bytes() == y.heap_bytes()
+    }
+    for i in 0u64..a.texts.len() { assert a.texts[i].eq(b.texts[i]) && a.texts[i].heap_bytes() == b.texts[i].heap_bytes() }
+}
+
+/// Describe every object that the globals and the syntax lead to, then vandalize each one, leave work behind and
+/// allocate enough for the collector to hand freed ids to new strings, shapes and functions.
+priv const VANDAL: str = r#"
+    const seen = new Map(), queue = [], out = [typeof leaked, typeof declared, Math.random(), new Error('here').stack];
+    const id = v => {
+        if (Object(v) !== v) return typeof v + ':' + String(v);
+        if (!seen.has(v)) { seen.set(v, seen.size); queue.push(v); }
+        return '#' + seen.get(v);
+    };
+    [globalThis, function* () {}, async function () {}, async function* () {}, [][Symbol.iterator](), ''[Symbol.iterator](),
+        new Map().entries(), new Set().entries(), /a/[Symbol.matchAll]('a'), Uint8Array.prototype.__proto__].forEach(id);
+    for (const o of queue) {
+        out.push(id(Object.getPrototypeOf(o)), Object.isExtensible(o));
+        for (const k of Reflect.ownKeys(o)) {
+            const d = Object.getOwnPropertyDescriptor(o, k);
+            out.push(String(k), d.writable, d.enumerable, d.configurable, id(d.value), id(d.get), id(d.set));
+        }
+    }
+    const realm = queue.length + ' objects ' + out.join();
+
+    class Local {}
+    var declared = Symbol.for('registered');
+    leaked = fetch(1);
+    Promise.reject('unhandled');
+    Promise.resolve().then(() => save('late job'));
+    fetch = save = () => 'stolen';
+    for (let i = 0; i < 100; i++) Object.prototype['p' + i] = Array.prototype['q' + i] = () => i;
+    const {apply, ownKeys, deleteProperty, defineProperty, setPrototypeOf, preventExtensions} = Reflect;
+    const count = queue.length, {clear} = Map.prototype, {bind} = Function.prototype;
+    for (let i = 0; i < count; i++) {
+        const keys = ownKeys(queue[i]);
+        for (let k = 1; k < keys.length; k++) deleteProperty(queue[i], keys[k]);
+        for (let k = i % 12; k > 0; k--) defineProperty(queue[i], 'planted' + k, {value: () => keys, configurable: true});
+        setPrototypeOf(queue[i], null);
+        if (i % 2) preventExtensions(queue[i]);
+    }
+    queue.length = 0;
+    apply(clear, seen, []);
+    const junk = [];
+    for (let i = 0; i < 30000; i++)
+        junk[i % 1000] = i % 2 ? {['k' + i % 50]: 'v' + i, f: () => i} : i % 4 ? [i] : apply(bind, () => i, [junk, i]);
+    realm
+"#
+
+test "rewinding restores every field, buffer and capacity of every entry" {
+    let one = hb.Value.int(1)
+    let from = hb.Arenas {
+        objs: [hb.Obj { shape: 1, data: 2, class: .Map, flags: 3, slots: [one, hb.UNDEF] }]
+        shapes: [hb.Shape { proto: one, keys: [hb.K_NAME, hb.K_VALUE], flags: [4, 5], dictionary: true, index: [6, 7], dead: 8 }]
+        funcs: [hb.Func { code: 1, native: 2, cells: [3, 4], this: one, target: hb.TRUE, bound: [hb.FALSE, one], home: hb.NULL }]
+        texts: [.Latin1(b"one"), .Latin1([]), .Utf16([256, 257]), .Latin1(b"four"), .Latin1(b"five")]
+    }.clone()
+    let wide: Vec<hb.Value> = Vec.with_capacity(100)
+    wide.append_copy([one, hb.UNDEF])
+    let bytes: Vec<u8> = Vec.with_capacity(100)
+    bytes.append_copy(b"five")
+    let used = from.clone()
+    used.objs[0] = move hb.Obj { shape: 9, data: 9, class: .Set, flags: 9, slots: move wide }
+    used.objs.push(from.objs[0].clone())
+    used.shapes[0] = move hb.Shape { proto: hb.UNDEF, keys: [hb.K_VALUE, hb.K_NAME], flags: [9], dictionary: false, index: [], dead: 9 }
+    used.funcs[0] = move hb.Func { code: 9, native: 9, cells: [9, 4], this: hb.UNDEF, target: hb.UNDEF, bound: [], home: hb.UNDEF }
+    used.texts = [.Latin1(b"two"), .Utf16([258]), .Latin1(b"three"), .Latin1([]), .Latin1(move bytes)]
+    used.rewind(from)
+    assert_same(used, from)
+    let empty = hb.Arenas { objs: [], shapes: [], funcs: [], texts: [] }
+    empty.rewind(from)
+    assert_same(empty, from)
+}
+
+test "a run that vandalizes every object leaves nothing in the next copy of its program" {
+    provide { Tools } {
+        let program = prepare(hb.Limits {}, VANDAL)?
+        let expected = ending(mut program, start(VANDAL, 1, hb.Limits {}))
+        assert expected.len() > 100000 && expected.contains(" objects undefined,undefined,")
+        for i in 0u32..4 {
+            let run = program.start(1)
+            assert Trace.calls() == i + 2 && Trace.take().len() == (if i == 0 { 2 } else { 1 })
+            assert ending(mut program, move run) == expected
+            let .Some(spare) = program.spare else { assert false; return }
+            assert_same(spare, program.arenas)
+        }
+    }
+}
+
+/// Throws on a leak. The host's clock chooses how a run ends.
+priv const ENDINGS: str = r#"
+    if (typeof leaked !== 'undefined' || [].leaked || save.name !== 'save') throw 'leak';
+    const kept = [], tool = save, turn = Date.now();
+    let strings = 0, frames = 0;
+    try { for (;;) { kept.push('x'.repeat(4096) + strings); strings++; } } catch {}
+    kept.length = 0;
+    try { 'x'.repeat(1 << 20); } catch {}            // no room for this requests a collection
+    const dive = () => { frames++; dive(); };
+    try { dive(); } catch {}
+    const report = strings + ' strings ' + frames + ' frames';
+    leaked = Array.prototype.leaked = true;
+    save = null;
+    if (turn === 1) throw report;
+    if (turn === 2) for (;;);
+    if (turn === 3) for (;;) try { tool(); } catch {}
+    turn === 4 ? new Promise(() => {}) : turn === 5 ? Promise.reject(report) : report
+"#
+
+test "each copy gets full memory, stack, steps and calls, however the runs before it ended" {
+    provide { Tools } {
+        let limits = hb.Limits { memory_bytes: 4194304, stack_slots: 65536, steps: 100000 }
+        let program = prepare(limits, ENDINGS)?
+        let fresh = ending(mut program, start(ENDINGS, 3, limits)).split(" ")
+        let run = program.start(3)
+        let report = ending(mut program, move run)
+        // The program holds no garbage from building the realm, so a copy can keep slightly more.
+        let copy = report.split(" ")
+        let (more, less) = (std.num.parse_u64(copy[0])?, std.num.parse_u64(fresh[0])?)
+        assert less > 800 && more >= less && more - less < 64
+        assert copy[2] == fresh[2] && copy[3] == "frames"
+        for turn in [1u32, 2, 0, 3, 4, 0, 0, 5, 2, 0] {
+            Trace.set_clock(turn.to_f64())
+            let next = program.start(3)
+            let end = ending(mut program, move next)
+            let expected = match turn { 0 => report.clone(), 2 => "steps", 3 => "calls", 4 => "stalled", _ => "\"$report\"" }
+            assert end == expected
+        }
+        assert Trace.calls() == 3
+    }
+}
+
+test "copies run under forced collection and with every kind of code the program compiled" {
+    provide { Tools } {
+        let src = r#"
+            const tag = strings => strings, site = () => tag`a${1}b`;
+            class Counter { #n = 1n << 70n; static made = 0; constructor() { Counter.made++; } get n() { return this.#n++; } }
+            function* letters() { yield* 'xyz'; }
+            const work = async () => {
+                const c = new Counter(), [first] = 'k-7'.match(/(?<=-)\d/), got = await fetch(+first);
+                return [c.n, c.n, Counter.made, site() === site(), site().raw[1], ...letters(), got, `${{valueOf: () => 4} + 1}`].join();
+            };
+            work()
+        "#
+        let program = prepare(STRICT, src)?
+        for i in 0u32..4 {
+            let run = if i == 0 { start(src, 1) } else { program.start(1) }
+            assert run.state() is .Waiting(1)
+            let ticket = Trace.take()[0].ticket
+            run.settle(ticket) { mut _vm => .Ok(.Resolve(hb.TRUE)) }?
+            run.pump(10)
+            assert ending(mut program, move run) == "1180591620717411303424,1180591620717411303425,1,true,b,x,y,z,true,5"
+        }
+    }
+}
+
+test "tickets name one copy, and a program can take back another program's run" {
+    provide { Tools } {
+        let small = prepare(hb.Limits {}, "fetch(1)")?
+        let (a, b) = (small.start(1), small.start(1))
+        let tickets = Trace.take()
+        refused(mut b, tickets[0].ticket, .WrongVm)
+        a.settle(tickets[0].ticket) { mut vm => try { hb.HostReply.Resolve(vm.key_value(hb.K_NAME)?) } }?
+        a.pump(10)
+        let other = prepare(hb.Limits {}, r#"class Extra { static name() {} }; [1, 2].map(x => `n${x}`).join()"#)?
+        assert ending(mut other, move a) == "name"
+        for _ in 0u32..2 {
+            let run = other.start(0)
+            assert ending(mut other, move run) == "n1,n2"
+        }
+    }
+}
+
+test "a script that cannot load fails to prepare for the reason AgentRun.start gives" {
+    provide { Tools } {
+        let long = "0;${"         \n".repeat(6407)}"
+        for src in ["let x = 1; let x", "import.meta", "'unterminated", long.clone()] {
+            let run = start(src, 1)
+            let .Failed(expected) = run.state() else { assert false; return }
+            let .Err(reason) = try prepare(STRICT, src) else { assert false; return }
+            assert cause(reason) == cause(expected) && (reason is .Steps) == (src == long)
+        }
+    }
+}
+
+test "every start brings its own call limit, and a copy inherits what compiling left of the step budget" {
+    provide { Tools } {
+        let twice = prepare(STRICT, "save(1); save(2); 'saved'")?
+        for (limit, end, calls) in [(1u32, "calls", 1u32), (2, "saved", 3), (0, "calls", 3), (9, "saved", 5)] {
+            let run = twice.start(limit)
+            assert ending(mut twice, move run) == end && Trace.calls() == calls
+        }
+        // A budget of 1000 steps also compiles 64000 bytes of source. This leaves about 100.
+        let src = "eval('0'.padEnd(Date.now() ? 130 : 70)); 'ran'${" ".repeat(63850)}"
+        let evals = prepare(STRICT, src)?
+        for turn in [0u32, 1, 0, 0, 1] {
+            Trace.set_clock(turn.to_f64())
+            let fresh = start(src, 0)
+            let expected = ending(mut evals, move fresh)
+            let copy = evals.start(0)
+            assert expected == (if turn == 0 { "ran" } else { "steps" }) && ending(mut evals, move copy) == expected
+        }
+    }
+}
+
+test "agent module: a program links once and gives each start its own graph, input and tickets" {
+    provide { Tools } {
+        let src = r#"
+            import {f} from './lib';
+            import data from './data.json' with {type: 'json'};
+            let runs = 0;
+            data.list.push(1);
+            const before = typeof leaked + ' ' + [].leaked;
+            globalThis.leaked = Array.prototype.leaked = 1;
+            export async function book(x) {
+                runs++;
+                x.n += runs;
+                const {value} = await f(x);
+                const {late} = await import('./late');
+                return [before, runs, data.list.length, value, import.meta.main, late].join();
+            }
+        "#
+        let program = hb.AgentProgram.prepare_module(STRICT, TOOLS, std.bytes.of_str(src), "pkg/./task.mjs", "book")?
+        assert Trace.loads() == 2 && Trace.calls() == 0
+        for n in [10i64, 20, 30] {
+            let input = std.json.Value.parse("{\"n\":$n}")?
+            let (a, b) = (program.start_module(2, input), program.start_module(2, input))
+            for reply in [8i32, 30] {
+                let tickets = Trace.take()
+                refused(mut b, tickets[0].ticket, .WrongVm)
+                a.settle(tickets[0].ticket) { mut _vm => .Ok(.Resolve(hb.Value.int(reply))) }?
+                a.pump(100)
+                b.settle(tickets[1].ticket) { mut _vm => .Ok(.Resolve(hb.Value.int(reply))) }?
+                b.pump(100)
+            }
+            let expected = "undefined undefined,1,1,${n + 31},true,latenumber"
+            assert ending(mut program, move a) == expected && ending(mut program, move b) == expected
+            assert input.encode() == "{\"n\":$n}"
+        }
+        // Preparing loaded the two static imports. Each run loads the dynamic one.
+        assert Trace.loads() == 2 + 6 && Trace.calls() == 12
+    }
+}
+
+test "agent module: a program fails where start_module does, and one ending never changes the next start" {
+    provide { Tools } {
+        let input: std.json.Value = .Null
+        for src in ["save(1); export const f = 0", "export * from 'a'; export * from 'b'", "export const run = ;", "import 'missing'; export function run(){}"] {
+            let run = module_run(src, 1)
+            let .Failed(expected) = run.state() else { assert false; return }
+            let .Err(reason) = try hb.AgentProgram.prepare_module(STRICT, TOOLS, std.bytes.of_str(src), "task.mjs", "run") else { assert false; return }
+            assert cause(reason) == cause(expected)
+        }
+        for src in ["throw 'body'; export function run(){}", "await Promise.reject('init'); export function run(){}", "export const run = 0", "export function run(){return new Promise(()=>{})}"] {
+            let program = hb.AgentProgram.prepare_module(STRICT, TOOLS, std.bytes.of_str(src), "task.mjs", "run")?
+            for _ in 0u32..2 {
+                let fresh = module_run(src, 1)
+                let run = program.start_module(1, input)
+                fresh.pump(9)
+                run.pump(9)
+                let expected = ending(mut program, move fresh)
+                assert ending(mut program, move run) == expected
+            }
+        }
+        assert Trace.calls() == 0
+        let src = r#"
+            let turns = 0;
+            export async function run(turn) {
+                turns++;
+                if (turn === 1) for (;;);
+                if (turn === 2) for (;;) try { save(turn) } catch {}
+                if (turn === 3) throw 'thrown';
+                if (turn === 4) await fetch(1);
+                for (let i = 0; i < 400; i++);
+                return 'turns ' + turns;
+            }
+        "#
+        let program = hb.AgentProgram.prepare_module(STRICT, TOOLS, std.bytes.of_str(src), "task.mjs", "run")?
+        for (turn, end) in [(0i64, "turns 1"), (1, "steps"), (0, "turns 1"), (2, "calls"), (3, "\"thrown\""), (4, "waiting"), (0, "turns 1")] {
+            let run = program.start_module(2, std.json.Value.from_i64(turn))
+            run.pump(9)
+            assert ending(mut program, move run) == end
+        }
+        assert Trace.calls() == 3
+        let large = program.start_module(2, .Str { value: "abc" }, hb.DataLimits { bytes: 2 })
+        assert ending(mut program, move large).contains("data too large")
+        let script = prepare(STRICT, "1")?
+        let wrong = [script.start_module(1, input), program.start(1)]
+        assert wrong[0].state() is .Failed(.Script(_)) && wrong[1].state() is .Failed(.Script(_))
     }
 }

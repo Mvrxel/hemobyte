@@ -529,6 +529,80 @@ pub fn Heap.release_handle(mut h: Heap, move k: Handle) fails { HandleError } {
     if !last { h.free_handles.push(k.slot) }
 }
 
+// Copying a heap
+
+/// The arenas whose entries own buffers. Cloning and freeing those one by one is most of the cost of copying a heap.
+struct Arenas { objs: Vec<Obj>, shapes: Vec<Shape>, funcs: Vec<Func>, texts: Vec<Text> }
+
+/// The heap is unusable until put_arenas.
+fn Heap.take_arenas(mut h: Heap) -> Arenas {
+    Arenas { objs: std.mem.take(mut h.objs), shapes: std.mem.take(mut h.shapes), funcs: std.mem.take(mut h.funcs), texts: std.mem.take(mut h.texts) }
+}
+fn Heap.put_arenas(mut h: Heap, move a: Arenas) {
+    let Arenas { objs, shapes, funcs, texts } = move a
+    h.objs = move objs
+    h.shapes = move shapes
+    h.funcs = move funcs
+    h.texts = move texts
+}
+
+/// Make used arenas equal to `from`, whatever a script did to them. Only an entry whose buffer changed size allocates.
+/// Capacities end up equal too, because memory accounting reads them.
+fn Arenas.rewind(mut a: Arenas, from: Arenas) {
+    match_length(mut a.objs, from.objs)
+    for i in 0u64..from.objs.len() { a.objs[i].rewind(from.objs[i]) }
+    match_length(mut a.shapes, from.shapes)
+    for i in 0u64..from.shapes.len() { a.shapes[i].rewind(from.shapes[i]) }
+    match_length(mut a.funcs, from.funcs)
+    for i in 0u64..from.funcs.len() { a.funcs[i].rewind(from.funcs[i]) }
+    match_length(mut a.texts, from.texts)
+    for i in 0u64..from.texts.len() {
+        // A string's units never change, but a collection may have given its id to another string.
+        if !a.texts[i].is_copy(from.texts[i]) { a.texts[i] = from.texts[i].clone() }
+    }
+}
+// Each entry keeps its buffers and takes every other field from `from`, so a new field needs no change here. One that
+// owns memory does not compile until it gets the same treatment.
+@inline
+fn Obj.rewind(mut o: Obj, from: Obj) {
+    rewind_copy(mut o.slots, from.slots)
+    o = move Obj { slots: move o.slots, ..from }
+}
+@inline
+fn Shape.rewind(mut s: Shape, from: Shape) {
+    rewind_copy(mut s.keys, from.keys)
+    rewind_copy(mut s.flags, from.flags)
+    rewind_copy(mut s.index, from.index)
+    s = move Shape { keys: move s.keys, flags: move s.flags, index: move s.index, ..from }
+}
+@inline
+fn Func.rewind(mut f: Func, from: Func) {
+    rewind_copy(mut f.cells, from.cells)
+    rewind_copy(mut f.bound, from.bound)
+    f = move Func { cells: move f.cells, bound: move f.bound, ..from }
+}
+fn match_length<T: std.Storable + std.Clone>(mut v: Vec<T>, from: Vec<T>) {
+    v.truncate(from.len())
+    trim(mut v)
+    while v.len() < from.len() { v.push(from[v.len()].clone()) }
+}
+@inline(always)
+fn rewind_copy<T: std.Copy>(mut v: Vec<T>, from: Vec<T>) {
+    let n = from.len()
+    if v.cap() != from.cap() { v = from.clone(); return }
+    if v.len() != n { v.clear(); v.append_copy(from); return }
+    if n == 0u64 { return }
+    let to = v.slice_mut(0u64, n)
+    let _ = to.copy_from(from)
+}
+@inline
+fn Text.is_copy(t: Text, from: Text) -> bool {
+    match from {
+        .Latin1(b) => t is .Latin1(x) && x.cap() == b.cap() && std.bytes.eq(x, b)
+        .Utf16(u) => t is .Utf16(x) && x.cap() == u.cap() && x == u
+    }
+}
+
 // Collection. The core calls begin, marks every root, then calls finish. Nothing else frees anything.
 
 @inline pub fn Heap.wants_collect(h: Heap) -> bool { h.bytes >= h.next_collect || h.stress }

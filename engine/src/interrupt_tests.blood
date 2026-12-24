@@ -256,6 +256,26 @@ test "agent module: cooperative cancellation stops initialization and active han
     }
 }
 
+test "agent module: a cancelled preparation or start leaves the program usable" {
+    provide { Watch } {
+        let tools = [hb.AgentTool { name: "cancel", id: 2 }]
+        let limits = hb.Limits { interruptible: true, steps: 50000 }
+        let src = "let n = 0; await 0; export function run(stop) { n++; if (stop) try { cancel() } catch {} return n }"
+        Switch.after(0)
+        assert (try hb.AgentProgram.prepare_module(limits, tools, std.bytes.of_str(src), "m", "run")) is .Err(.Cancelled)
+        Switch.after(std.u32.MAX)
+        let program = hb.AgentProgram.prepare_module(limits, tools, std.bytes.of_str(src), "m", "run")?
+        for (ready, stop) in [(true, false), (false, false), (true, true), (true, false)] {
+            Switch.after(if ready { std.u32.MAX } else { 0 })
+            let run = program.start_module(1, .Bool { value: stop })
+            run.pump(100)
+            if ready && !stop { assert run.state() is .Done(v) && v == hb.Value.int(1) }
+            else { assert run.state() is .Failed(.Cancelled) }
+        }
+        assert Switch.calls() == 1
+    }
+}
+
 test "cancel: a busy resumed async job releases tickets and never resumes the run" {
     provide { Watch } {
         let src = r#"
@@ -297,6 +317,25 @@ test "cancel: synchronous JS reentry during ticket settlement cannot catch a hal
             hb.HostReply.Resolve(vm.new_object(.Object, proto)?)
         } }?
         assert run.state() is .Failed(.Cancelled)
+    }
+}
+
+test "cancel: a prepared program polls when a fresh run does, and its next start is unaffected" {
+    provide { Watch } {
+        let src = "let n = 0; while (n < 9000) n++; n"
+        let tools = [hb.AgentTool { name: "getData", id: 1 }]
+        let program = hb.AgentProgram.prepare(hb.Limits { interruptible: true, steps: 50000 }, tools, std.bytes.of_str(src), "task.js")?
+        Switch.after(std.u32.MAX)
+        let fresh = start(src)
+        assert fresh.state() is .Done(_)
+        let polls = Switch.polls()
+        assert polls > 5
+        for stop in 0u32..polls + 1 {
+            Switch.after(stop)
+            let run = program.start(8)
+            if stop < polls { assert run.state() is .Failed(.Cancelled) && Switch.polls() == stop + 1 }
+            else { assert run.state() is .Done(v) && v == hb.Value.int(9000) && Switch.polls() == polls }
+        }
     }
 }
 

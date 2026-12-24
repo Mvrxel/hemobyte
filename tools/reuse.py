@@ -1,4 +1,5 @@
-"""Measure evaluations in one long-lived context. Build hosts with bench/reuse/build.sh."""
+"""Measure repeated work in one process: scripts in one context (hosts from bench/reuse/build.sh)
+or, with --tasks, native agent tasks in a new VM per run (hosts from bench/repeat/build.sh)."""
 import argparse
 import json
 import os
@@ -10,9 +11,24 @@ from pathlib import Path
 import benchmark
 
 
+def scripts():
+    for name, count, padding in [('small', 20000, 0), ('large', 128, 1 << 20)]:
+        source = b'/*' + b'.' * padding + b'*/\n++count; if (count % 3 === 0) throw old(count); old(count);'
+        total = count * (count + 3) // 2
+        yield name, source, 'evals', count, f'{total} {count // 3} 42\n'
+
+
+def tasks():
+    root = Path(__file__).resolve().parent.parent / 'tasks'
+    for name, task in json.loads((root / 'expected.json').read_text()).items():
+        trace = ''.join(json.dumps(event, separators=(',', ':')) + '\n' for event in task['trace'])
+        yield name, (root / f'{name}.js').read_bytes(), 'runs', 500, trace
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('hosts', nargs='+', type=benchmark.named_command, metavar='NAME=COMMAND')
+    parser.add_argument('--tasks', action='store_true', help='repeat the native agent tasks, 500 runs per process')
     parser.add_argument('--out', type=Path, default=Path('build/reuse.json'))
     args = parser.parse_args()
     engines = {name: {'argv': argv, 'adapter': None, 'files': benchmark.files(argv)} for name, argv in args.hosts}
@@ -26,13 +42,10 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         scratch = Path(directory)
         (scratch / 'None').mkdir()
-        for name, count, padding in [('small', 20000, 0), ('large', 128, 1 << 20)]:
-            source = b'/*' + b'.' * padding + b'*/\n++count; if (count % 3 === 0) throw old(count); old(count);'
+        for name, source, unit, count, expect in tasks() if args.tasks else scripts():
             (scratch / 'None' / f'{name}.js').write_bytes(source)
-            total = count * (count + 3) // 2
-            record['workloads'][name] = {'unit': 'evals', 'group': 'reuse', 'ops': count,
-                                         'source_sha256': benchmark.sha256(source),
-                                         'expect': f'{total} {count // 3} 42\n'}
+            record['workloads'][name] = {'unit': unit, 'group': 'reuse', 'ops': count,
+                                         'source_sha256': benchmark.sha256(source), 'expect': expect}
         workloads = [dict(name=k, **v) for k, v in record['workloads'].items()]
         record['load_before'] = os.getloadavg()
         started = time.perf_counter()

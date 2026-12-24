@@ -12,6 +12,9 @@ pub struct AgentRun {
 }
 @derive(Copy)
 priv struct AgentEntry { cell: u32, input_slot: u64 }
+/// A linked graph whose bodies have not run, and the cell of the export to call.
+@derive(Copy)
+priv struct AgentModule { index: u32, cell: u32 }
 
 /// A direct Vm never opts into this additional fuel counter. Use the existing uncatchable
 /// interrupt path and distinguish the exhausted counter at the run boundary.
@@ -26,23 +29,25 @@ fn Vm.charge_host_call(mut vm: Vm) fails { Stop } {
     }
 }
 
-priv fn AgentRun.create(limits: Limits, max_calls: u32, tools: [AgentTool]) -> AgentRun {
+priv fn agent_realm(limits: Limits, tools: [AgentTool]) -> Vm fails { AgentFailure } {
     let vm = Vm.new(limits)
-    vm.call_budget = .Left(max_calls)
-    let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
-    for tool in tools {
-        vm.host_fn(tool.name, tool.length, tool.id) catch { s => { run.error(mut vm, eval_stop(s)); return move run } }
-    }
-    run.realm = .Some(move vm)
-    move run
+    for tool in tools { vm.host_fn(tool.name, tool.length, tool.id) catch { s => fail vm.agent_failure(eval_stop(s)) } }
+    move vm
 }
+priv fn AgentRun.failed(move reason: AgentFailure) -> AgentRun { AgentRun { realm: .None, root: UNDEF, state: .Failed(move reason) } }
 
 /// The last expression is the answer, or a Promise for it. Every Host.call counts,
 /// even if the tool throws or rejects. Zero permits no calls. Built-ins are free.
 pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentRun needs { hb.Host } {
-    let run = AgentRun.create(limits, max_calls, tools)
-    let .Some(vm) = run.realm.take() else { return move run }
-    match try vm.eval(move src, name, false) {
+    let vm = agent_realm(limits, tools) catch { reason => return AgentRun.failed(move reason) }
+    vm.call_budget = .Left(max_calls)
+    let result = try vm.eval(move src, name, false)
+    AgentRun.after_script(move vm, move result)
+}
+
+priv fn AgentRun.after_script(move vm: Vm, move result: Result<Value, EvalError>) -> AgentRun needs { hb.Host } {
+    let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
+    match result {
         .Err(e) => run.error(mut vm, e)
         .Ok(v) => {
             vm.root(v)
@@ -57,20 +62,28 @@ pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move s
 /// await, call the live binding once with undefined this. Both phases share the run limits.
 pub fn AgentRun.start_module(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str,
                              export_name: str, input: std.json.Value, data_limits: DataLimits = DataLimits {}) -> AgentRun needs { hb.Host } {
-    let run = AgentRun.create(limits, max_calls, tools)
-    let .Some(vm) = run.realm.take() else { return move run }
+    let vm = agent_realm(limits, tools) catch { reason => return AgentRun.failed(move reason) }
+    vm.call_budget = .Left(max_calls)
+    let module = try { vm.begin_eval()?; vm.link_agent(move src, name, export_name)? } catch { e => return AgentRun.failed(vm.agent_failure(e)) }
+    AgentRun.enter_module(move vm, module, input, data_limits)
+}
+
+priv fn Vm.link_agent(mut vm: Vm, move src: Vec<u8>, name: str, export_name: str) -> AgentModule needs { hb.Host } fails { EvalError } {
+    let index = vm.register_graph(move src, std.path.normalize(name), .Script)?
+    vm.modules[index.to_u64()].main = true
+    let cell = try { let key = vm.key_of(export_name)?; vm.required_export(index, key.raw)? } catch { s => fail eval_stop(s) }
+    AgentModule { index, cell }
+}
+
+priv fn AgentRun.enter_module(move vm: Vm, module: AgentModule, input: std.json.Value, data_limits: DataLimits) -> AgentRun needs { hb.Host } {
+    let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
     try {
-        vm.begin_eval()?
-        let index = vm.register_graph(move src, std.path.normalize(name), .Script)?
-        vm.modules[index.to_u64()].main = true
-        let key = vm.key_of(export_name)?
-        let cell = vm.required_export(index, key.raw)?
         let arg = vm.import_data(input, data_limits)?
-        run.entry = .Some(AgentEntry { cell, input_slot: vm.roots.len() })
+        run.entry = .Some(AgentEntry { cell: module.cell, input_slot: vm.roots.len() })
         vm.root(arg)
-        vm.evaluate_graph(index)?
+        vm.evaluate_graph(module.index)?
         // A synchronous module's last expression may itself be an unrelated promise.
-        if vm.module_outcome(index)?.is_none() { run.root = vm.evaluation_promise(index)? }
+        if vm.module_outcome(module.index)?.is_none() { run.root = vm.evaluation_promise(module.index)? }
     } catch {
         Stop.Throw(v) => { run.error(mut vm, .Thrown(v)); return move run }
         Stop.Halt(h) => { run.error(mut vm, .Halted(h)); return move run }
@@ -84,10 +97,13 @@ pub fn AgentRun.state(run: AgentRun) -> view AgentState { run.state }
 
 priv fn AgentRun.error(mut run: AgentRun, mut vm: Vm, e: EvalError) {
     vm.cancel_pending()
-    if vm.call_budget is .Exceeded { run.state = .Failed(.CallLimit) }
-    else if vm.cancelled { run.state = .Failed(.Cancelled) }
-    else if e is .Halted(.Steps) { run.state = .Failed(.Steps) }
-    else { run.state = .Failed(.Script(vm.describe(e))) }
+    run.state = .Failed(vm.agent_failure(e))
+}
+priv fn Vm.agent_failure(mut vm: Vm, e: EvalError) -> AgentFailure {
+    if vm.call_budget is .Exceeded { .CallLimit }
+    else if vm.cancelled { .Cancelled }
+    else if e is .Halted(.Steps) { .Steps }
+    else { .Script(vm.describe(e)) }
 }
 
 /// Only the root decides success. Abandon unrelated work as soon as it settles.
@@ -165,4 +181,73 @@ pub fn AgentRun.finish<T>(move run: AgentRun, read: (mut Vm, Value) -> T) -> Opt
     let .Done(answer) = run.state else { return .None }
     let .Some(vm) = move run.realm else { return .None }
     .Some(read(mut vm, answer))
+}
+
+/// One script or module and its tools, loaded once. No guest code ever runs in the image: each start gets a copy.
+/// arenas belongs to the image. spare holds what the last finished run left behind, made equal to arenas again.
+pub struct AgentProgram { priv image: Vm, priv arenas: Arenas, priv task: AgentTask, priv spare: Option<Arenas> = .None }
+@derive(Copy)
+priv enum AgentTask { Script(u32), Module(AgentModule) }
+
+/// Fails for the reason AgentRun.start gives when the script cannot load.
+pub fn AgentProgram.prepare(limits: Limits, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentProgram fails { AgentFailure } {
+    let vm = agent_realm(limits, tools)?
+    vm.collect()
+    let (entry, _) = vm.compile_source(move src, name, false) catch { e => fail vm.agent_failure(e) }
+    AgentProgram.create(vm, .Script(entry))
+}
+
+/// Fails for the reason AgentRun.start_module gives when the graph cannot load or link. The host supplies every static
+/// import here, not at each start.
+pub fn AgentProgram.prepare_module(limits: Limits, tools: [AgentTool], move src: Vec<u8>, name: str,
+                                   export_name: str) -> AgentProgram needs { hb.Host } fails { AgentFailure } {
+    let vm = agent_realm(limits, tools)?
+    vm.collect()
+    let module = try { vm.begin_eval()?; vm.link_agent(move src, name, export_name)? } catch { e => fail vm.agent_failure(e) }
+    AgentProgram.create(vm, .Module(module))
+}
+
+/// Both callers collect before they load: building a realm leaves more dead strings and shapes than live ones, and every
+/// run would copy them. They keep a clone because Arenas.rewind reuses a buffer of the capacity a clone would have.
+priv fn AgentProgram.create(vm: Vm, task: AgentTask) -> AgentProgram {
+    let image = vm.clone()
+    let arenas = image.heap.take_arenas()
+    AgentProgram { image: move image, arenas: move arenas, task }
+}
+
+/// The run AgentRun.start gives, without building the realm or compiling.
+pub fn AgentProgram.start(mut p: AgentProgram, max_calls: u32) -> AgentRun needs { hb.Host } {
+    let .Script(entry) = p.task else { return AgentRun.failed(.Script("start_module runs a module")) }
+    let vm = p.next_vm(max_calls) catch { reason => return AgentRun.failed(move reason) }
+    // No collection may run before this, because only the frame it pushes keeps the entry alive.
+    let result = try vm.run_script(entry)
+    AgentRun.after_script(move vm, move result)
+}
+
+/// The run AgentRun.start_module gives, without building the realm, loading or linking.
+pub fn AgentProgram.start_module(mut p: AgentProgram, max_calls: u32, input: std.json.Value, data_limits: DataLimits = DataLimits {}) -> AgentRun needs { hb.Host } {
+    let .Module(module) = p.task else { return AgentRun.failed(.Script("start runs a script")) }
+    let vm = p.next_vm(max_calls) catch { reason => return AgentRun.failed(move reason) }
+    AgentRun.enter_module(move vm, module, input, data_limits)
+}
+
+priv fn AgentProgram.next_vm(mut p: AgentProgram, max_calls: u32) -> Vm needs { hb.Host } fails { AgentFailure } {
+    let vm = p.image.clone()
+    vm.heap.put_arenas(p.spare.take() ?? p.arenas.clone())
+    // Tickets and handles name the VM that made them.
+    vm.heap.serial = std.sync.next_unique_id()
+    vm.call_budget = .Left(max_calls)
+    vm.poll() catch { s => fail vm.agent_failure(eval_stop(s)) }
+    move vm
+}
+
+/// AgentRun.finish, keeping the run's buffers for the next start. Optional: any other end of a run frees them.
+pub fn AgentProgram.finish<T>(mut p: AgentProgram, move run: AgentRun, read: (mut Vm, Value) -> T) -> Option<T> {
+    let .Done(answer) = run.state else { return .None }
+    let .Some(vm) = move run.realm else { return .None }
+    let result = read(mut vm, answer)
+    let used = vm.heap.take_arenas()
+    used.rewind(p.arenas)
+    p.spare = .Some(move used)
+    .Some(move result)
 }

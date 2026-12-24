@@ -72,6 +72,29 @@ Use `vm.with_bytes(view, limit) { bytes => bytes.len() }?` to decode a non-share
 
 `vm.import_bytes(move bytes)?` transfers a Blood vector into a fresh fixed `Uint8Array`. The VM charges the vector's capacity against its heap. Return or root the view before calling back into JS. None of the byte operations invoke guest code. Promise resolution separately looks up `then`, so the example defines it as an own, non-enumerable `undefined` property on each reply.
 
+## Start many runs from one program
+
+`hb.AgentProgram` builds the realm, installs the tools and compiles the task once. Each start returns an ordinary `hb.AgentRun` on its own copy. No guest code runs in the program itself, so a run can't reach another run's globals, prototypes, tickets, caches or remaining budget.
+
+```blood
+let program = hb.AgentProgram.prepare(limits, tools, source, "task.js")?
+let run = program.start(max_calls)
+// Pump and settle the run as usual.
+let answer = program.finish(move run) { (mut vm, value) -> str => read(mut vm, value) }
+```
+
+`prepare` fails with the reason `AgentRun.start` would give when a script can't load. The tools and limits belong to the program, the call limit to each start. `program.finish` is optional. It reads the answer as `run.finish` does, makes the run's buffers equal to the program's again and hands them to the next start. Any other end of a run frees them.
+
+For a module, use `prepare_module(limits, tools, source, name, export_name)` and `start_module(max_calls, input)`. **The host's `load` supplies static imports once, while preparing.** Every start gets its own instances of those modules, with the source they had then. A dynamic `import()` still calls `load` in each run. Prepare a new program when a static import changes. `AgentRun.start_module` loads both kinds in every run.
+
+Effects, pending requests and spent permissions live in the host's services, so provide new ones around each start. [These checks](../examples/agent_host/src/program_tests.blood) repeat all five workflows under their grants, with denied, exhausted and hostile runs in between:
+
+```sh
+blood test examples/agent_host/src/program_tests.blood
+```
+
+A program keeps one more realm in memory, and two after a `program.finish`. Copies start without the garbage that building a realm leaves, so a script can keep slightly more before it reaches the memory limit.
+
 ## Measure only verified runs
 
 By default the runner checks correctness once. To collect repeated measurements on an idle machine:
