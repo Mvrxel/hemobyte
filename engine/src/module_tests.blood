@@ -38,6 +38,8 @@ priv layer Sources: hb.Host {
             "pkg/dir/from" => .Some(b"export const load = () => import('../counter'); export function meta(){ return import.meta }")
             "pause" => .Some(b"runs++; export const answer = await new Promise(r => {globalThis.wake = r});")
             "reject" => .Some(b"await 0; throw {reason:'rejected'};")
+            "cycle-await" => .Some(b"import * as ns from 'cycle-view'; globalThis.view = ns; export const ready = 7; export const late = await new Promise((_, reject) => {globalThis.rejectLate = reject});")
+            "cycle-view" => .Some(b"export * from 'cycle-await'; export {late as alias} from 'cycle-await';")
             "long" => .Some(std.bytes.of_str("export const x = 1;${" ".repeat(40000)}"))
             "blocked" | "second" => .Some(b"import 'reject'; ran = true;")
             "named" => .Some(b"let first = 1, second = 2; export {first, second as imported_name};")
@@ -371,6 +373,21 @@ test "module importers share suspended evaluation and resume across host turns" 
         assert vm.module_result("a")? is .Some(v) && v == hb.Value.int(42)
         assert vm.module_result("other")? is .Some(v) && v == hb.Value.int(43)
         assert vm.eval(b"runs === 1 && log === 'abc'", "script", false)? == hb.TRUE
+    }
+}
+
+test "namespace descriptors check re-exported cells during and after a rejected await in a cycle" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var error, again, token = {}; import('cycle-await').catch(e => error = e); function blocked(f) { try { f() } catch(e) { return e instanceof ReferenceError } return false }", "script", false)?
+        vm.run_jobs()?
+        assert vm.module_result("cycle-await")?.is_none()
+        let check = "Object.hasOwn(view, 'ready') && view.ready === 7 && 'late' in view && Reflect.has(view, 'alias') && blocked(() => Object.hasOwn(view, 'alias')) && blocked(() => Object.keys(view))"
+        assert vm.eval(std.bytes.of_str(check), "script", false)? == hb.TRUE
+        let _ = vm.eval(b"rejectLate(token); import('cycle-view').catch(e => again = e);", "script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"error === token && again === token", "script", false)? == hb.TRUE
+        assert vm.eval(std.bytes.of_str(check), "script", false)? == hb.TRUE
     }
 }
 
