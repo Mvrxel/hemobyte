@@ -31,3 +31,16 @@ print(map, [map, set]);
 const weak = new WeakMap([[map, set]]);
 weak.extra = weak;
 print([weak, new WeakSet([set])]);
+function named() {}
+const arrow = () => 1, fn = function inner() {};
+const traps = { get() { throw 1; }, ownKeys() { throw 2; }, getPrototypeOf() { throw 3; } };
+const obj = { named, method() {}, get value() { throw 4; }, set value(x) { throw 5; } };
+obj.self = obj;
+print(named, [arrow, fn], obj, new Proxy(named, traps));
+console.log(new Map([[fn, arrow]]), [[async () => {}, function* () {}, async function* () {}]]);
+named.self = named;
+delete named.name;
+Object.setPrototypeOf(named, fn);
+print(named);
+Object.defineProperty(named, "name", { get: traps.get, enumerable: true });
+print(named, [named, new Proxy(obj, traps)]);

@@ -13,6 +13,19 @@ d.b = 9;
 Object.defineProperty(d, "b", { get() { return 1; }, enumerable: true });
 is("redefinition keeps its place", Object.keys(d), "b,c,a");
 
+const fn = x => x;
+fn.note = 1;
+Object.defineProperty(fn, "name", { enumerable: true });
+Object.defineProperty(fn, "length", { enumerable: true });
+is("function keys predate assignment", Object.keys(fn), "length,name,note");
+is("function entries", Object.entries(fn).map(e => e[0]), "length,name,note");
+function Receiver() {}
+Reflect.set({}, "note", 2, Receiver);
+is("function receiver", Reflect.ownKeys(Receiver), "length,name,prototype,note");
+delete Receiver.name;
+Object.defineProperty(Receiver, "name", { value: "again" });
+is("recreated function name", Reflect.ownKeys(Receiver), "length,prototype,note,name");
+
 const big = {};
 for (let i = 0; i < 40; i++) big["k" + i] = i;
 for (let i = 0; i < 40; i++) if (i % 4) delete big["k" + i];
