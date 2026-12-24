@@ -439,6 +439,85 @@ static void cancelled(uint64_t h, uint64_t token) {
     CHECK(hb_release(h));
 }
 
+static void run_context(void) {
+    const int64_t limit = INT64_C(8640000000000000);
+    const char tools[] = "[\"ask\"]";
+    taskmap_RunOptions opts = {.limits = hb_default_policy(), .exact_integers = true};
+    hbc_RunContext ctx = {.epoch_ms = -limit, .seed = UINT64_MAX};
+    /* Delay the first random draw until after a host reply. */
+    const char source[] = "export default async () => { await ask(new Date().toISOString());"
+        "return [new Date().toISOString(), Math.floor(Math.random()*1e9)] }";
+    uint64_t h = hb_start_with_context(BYTES(source), BYTES("0"), BYTES(tools), &opts, &ctx);
+    CHECK(h);
+    memset(&ctx, 0, sizeof ctx);
+    uint32_t call = expect(h, hbc_Kind_Call, "ask", "[\"-271821-04-20T00:00:00.000Z\"]");
+    CHECK(!hb_reply_at(h, call, false, BYTES("0"), limit + 1));
+    CHECK(!hb_reply_at(h, call, false, BYTES("0"), -limit - 1));
+    CHECK(hb_reply_at(h, call, false, BYTES("0"), limit));
+    expect(h, hbc_Kind_Done, "", "[\"+275760-09-13T00:00:00.000Z\",973339670]");
+    CHECK(hb_release(h));
+
+    /* A zero-initialized C context and a legacy start both use epoch 0, seed 1. */
+    for (int i = 0; i < 2; ++i) {
+        h = i ? hb_start_with_context(BYTES(source), BYTES("0"), BYTES(tools), &opts, &ctx)
+              : hb_start(BYTES(source), BYTES("0"), BYTES(tools));
+        CHECK(h);
+        call = expect(h, hbc_Kind_Call, "ask", "[\"1970-01-01T00:00:00.000Z\"]");
+        CHECK(hb_reply(h, call, false, BYTES("0")));
+        expect(h, hbc_Kind_Done, "", "[\"1970-01-01T00:00:00.000Z\",280835050]");
+        CHECK(hb_release(h));
+    }
+
+    const char task[] = "{\"entry\":\"m\",\"export\":\"run\",\"modules\":{\"m\":"
+        "\"function draw(){return Math.floor(Math.random()*1e9)}"
+        "await ask(String(Date.now()),draw()); export async function run(){"
+        "try { await ask(Temporal.Now.plainDateISO().toString(),draw()) }"
+        "catch { return [new Date().toISOString(),draw()] } }\"}}";
+    hbc_Preparation p = hb_prepare_task_with_options(BYTES(task), BYTES(tools), &opts);
+    CHECK(p.program && !p.failure);
+    ctx.epoch_ms = INT64_MIN;
+    ctx.attempt = hb_new_attempt();
+    CHECK(ctx.attempt);
+    CHECK(!hb_start_with_context(BYTES(source), BYTES("0"), BYTES(tools), &opts, &ctx));
+    CHECK(!hb_start_task_with_context(BYTES(task), BYTES("0"), BYTES(tools), &opts, &ctx));
+    ctx.epoch_ms = limit + 1;
+    CHECK(!hb_start_prepared_with_context(p.program, BYTES("0"), &ctx));
+    CHECK(hb_interrupt(ctx.attempt));
+    ctx.epoch_ms = 0;
+    h = hb_start_prepared_with_context(p.program, BYTES("0"), &ctx);
+    cancelled(h, ctx.attempt);
+
+    /* Interleave two independent clocks, then replay the first on recycled storage
+       and through the one-shot module-map entry. Draws follow QuickJS xorshift64*. */
+    ctx = (hbc_RunContext){.epoch_ms = INT64_C(1709164800000), .seed = 42};
+    for (int i = 0; i < 3; ++i) {
+        h = i == 2 ? hb_start_task_with_context(BYTES(task), BYTES("0"), BYTES(tools), &opts, &ctx)
+                   : hb_start_prepared_with_context(p.program, BYTES("0"), &ctx);
+        CHECK(h);
+        call = expect(h, hbc_Kind_Call, "ask", "[\"1709164800000\",339085264]");
+        if (!i) {
+            hbc_RunContext other = {.epoch_ms = -1, .seed = 2};
+            uint64_t b = hb_start_prepared_with_context(p.program, BYTES("0"), &other);
+            CHECK(b);
+            uint32_t first = expect(b, hbc_Kind_Call, "ask", "[\"-1\",561670100]");
+            CHECK(!hb_reply_at(b, first, false, BYTES("{"), 0));
+            CHECK(!hb_reply_at(b, first + 1, false, BYTES("0"), 0));
+            CHECK(hb_reply(b, first, false, BYTES("0")));
+            uint32_t second = expect(b, hbc_Kind_Call, "ask", "[\"1969-12-31\",342274506]");
+            CHECK(hb_reply_at(b, second, true, BYTES("0"), 1));
+            expect(b, hbc_Kind_Done, "", "[\"1970-01-01T00:00:00.001Z\",462054608]");
+            CHECK(hb_release(b));
+        }
+        CHECK(hb_reply_at(h, call, false, BYTES("0"), INT64_C(1709251200000)));
+        uint32_t next = expect(h, hbc_Kind_Call, "ask", "[\"2024-03-01\",782255847]");
+        CHECK(!hb_reply_at(h, call, true, BYTES("0"), -1));
+        CHECK(hb_reply(h, next, true, BYTES("0")));
+        expect(h, hbc_Kind_Done, "", "[\"2024-03-01T00:00:00.000Z\",790137045]");
+        CHECK(hb_release(h));
+    }
+    CHECK(hb_release_program(p.program));
+}
+
 typedef struct { uint64_t token; bool accepted; } Signal;
 
 static void *signal_attempt(void *arg) {
@@ -551,6 +630,7 @@ int main(void) {
     preparation();
     prepared_runs();
     exact_integers();
+    run_context();
     interruption();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);

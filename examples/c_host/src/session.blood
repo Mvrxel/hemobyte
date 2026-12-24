@@ -5,16 +5,17 @@ priv struct Pending { ticket: hb.HostTicket, tool: u32, args: str }
 priv service Outbox { fn take() -> Vec<Pending> }
 
 // The host is never called back while the VM is on the stack.
-priv layer Capture(files: taskmap.Task, data: hb.DataLimits, attempt: u64): hb.Host, Outbox {
-    let watch: Watch = Watch.open(attempt)
+priv layer Capture(files: taskmap.Task, data: hb.DataLimits, context: RunContext): hb.Host, Outbox {
+    let watch: Watch = Watch.open(context)
     let queue: std.sync.Mutex<Vec<Pending>> = std.sync.Mutex.new(Vec.new<Pending>())
     defer Watch.close(move watch)
     fn cancelled() -> bool { watch.cancelled(true) }
     fn take() -> Vec<Pending> { queue.with { mut q => std.mem.take(mut q) } }
     fn write(_stream: u8, _bytes: [u8]) {}
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { files.load(specifier, referrer) }
-    fn now_ms() -> f64 { 0.0 }
-    fn seed() -> u64 { 1 }
+    fn now_ms() -> f64 { context.epoch_ms.to_f64() }
+    fn monotonic_ms() -> u64 { 0 } // Wall time may run backwards. The adapter has no timer driver.
+    fn seed() -> u64 { context.seed }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         let args = vm.snapshot_args(c, data)?
         let (promise, ticket) = vm.host_pending()?
@@ -26,7 +27,7 @@ priv layer Capture(files: taskmap.Task, data: hb.DataLimits, attempt: u64): hb.H
 struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None }
 struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, policy: taskmap.RunPolicy, data: hb.DataLimits }
 struct Session {
-    attempt: u64 = 0
+    context: RunContext = RunContext {}
     active: Option<hb.AgentRun> = .None
     messages: std.VecDeque<Message> = std.VecDeque.new()
     tickets: Map<u32, hb.HostTicket> = Map.new(), delivered: u32 = 0
@@ -55,9 +56,9 @@ fn Config.limits(c: Config, interruptible: bool) -> Option<hb.Limits> {
 }
 
 fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> {
-    // An image can serve ordinary and interruptible starts. It never owns the token.
+    // Only a run owns a clock, random stream and optional interruption token.
     let .Some(limits) = c.limits(true) else { return .Err(failure("requirements")) }
-    provide { Capture(c.files, c.data, 0) } {
+    provide { Capture(c.files, c.data, RunContext {}) } {
         let image = hb.AgentProgram.prepare_module(limits, c.tools, c.files.source(), c.files.entry, c.files.export_name) catch {
             hb.AgentFailure.Steps => return .Err(failure("steps"))
             hb.AgentFailure.Script(text) => return .Err(failure("script", text))
@@ -67,10 +68,10 @@ fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> {
     }
 }
 
-fn Session.start(c: Config, input: std.json.Value, attempt: u64) -> Session {
-    let s = Session { attempt }
-    let .Some(limits) = c.limits(attempt != 0) else { s.finish(failure("requirements")); return move s }
-    provide { Capture(c.files, c.data, attempt) } {
+fn Session.start(c: Config, input: std.json.Value, context: RunContext) -> Session {
+    let s = Session { context }
+    let .Some(limits) = c.limits(context.attempt != 0) else { s.finish(failure("requirements")); return move s }
+    provide { Capture(c.files, c.data, context) } {
         let task = hb.AgentRun.start_module(limits, c.policy.max_calls.to_u32(), c.tools, c.files.source(),
                                             c.files.entry, c.files.export_name, input, c.data)
         s.advance(c, move task, finish_once)
@@ -78,24 +79,28 @@ fn Session.start(c: Config, input: std.json.Value, attempt: u64) -> Session {
     move s
 }
 
-fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: std.json.Value, attempt: u64) -> Session {
-    let s = Session { attempt }
-    provide { Capture(c.files, c.data, attempt) } {
+fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: std.json.Value, context: RunContext) -> Session {
+    let s = Session { context }
+    provide { Capture(c.files, c.data, context) } {
         let task = image.start_module(c.policy.max_calls.to_u32(), input, c.data)
         s.advance(c, move task) { move run, limits => recycle(mut image, move run, limits) }
     }
     move s
 }
 
-fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, call: u32, reject: bool, value: std.json.Value) -> bool {
-    s.reply(c, call, reject, value) { move run, limits => recycle(mut image, move run, limits) }
+fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, call: u32, reject: bool,
+                          value: std.json.Value, epoch_ms: Option<i64>) -> bool {
+    s.reply(c, call, reject, value, epoch_ms) { move run, limits => recycle(mut image, move run, limits) }
 }
 
-fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.json.Value,
+fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.json.Value, epoch_ms: Option<i64>,
                  complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) -> bool {
     let .Some(ticket) = s.tickets.remove(call) else { return false }
     let .Some(task) = s.active.take() else { return false }
-    provide { Capture(c.files, c.data, s.attempt) } {
+    // A stale ticket cannot change the snapshot. Settlement itself can reenter JS.
+    if epoch_ms is .Some(ms) { s.context.epoch_ms = ms }
+    let context = s.context
+    provide { Capture(c.files, c.data, context) } {
         let delivered = try task.settle(ticket) { mut vm => try {
             let v = vm.import_data(value, c.data)?
             if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
@@ -109,8 +114,8 @@ fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.
 }
 
 fn Session.check_interrupt(mut s: Session) {
-    if s.attempt == 0 { return }
-    let watch = Watch.open(s.attempt)
+    if s.context.attempt == 0 { return }
+    let watch = Watch.open(s.context)
     if watch.cancelled(false) { let _ = s.cancel() }
     watch.close()
 }
@@ -143,9 +148,9 @@ priv fn run_failure(task: hb.AgentRun) -> Message {
 fn Session.finish(mut s: Session, move message: Message) {
     s.tickets.clear()
     s.messages.clear()
-    if end_attempt(s.attempt) { s.messages.push_back(failure("cancelled")) }
+    if end_attempt(s.context.attempt) { s.messages.push_back(failure("cancelled")) }
     else { s.messages.push_back(move message) }
-    s.attempt = 0
+    s.context.attempt = 0
 }
 
 priv fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun,

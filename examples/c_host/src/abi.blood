@@ -12,6 +12,13 @@ pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 =
 @derive(Copy)
 pub struct Preparation { program: u64 = 0, failure: u64 = 0 }
 
+/// Each start copies its own clock, initial random seed and optional interruption token.
+@repr(C)
+@derive(Copy)
+pub struct RunContext { epoch_ms: i64 = 0, seed: u64 = 1, attempt: u64 = 0 }
+
+priv fn valid_epoch(ms: i64) -> bool { ms >= -hb.T_LIMIT_MS && ms <= hb.T_LIMIT_MS }
+
 // Prepared runs borrow their program's immutable files, grants and limits.
 // Keep it alive until the last run is released, including during late imports.
 priv struct Program { config: Config, image: hb.AgentProgram, runs: u64 = 0 }
@@ -44,17 +51,17 @@ priv fn program_limits(id: u64) -> taskmap.RunPolicy {
 }
 
 @export("hb_start_with_options") pub fn start_with_options(source: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions) -> u64 {
-    start_source(source, input, tools, options, 0)
+    start_with_context(source, input, tools, options, RunContext {})
 }
 
 @export("hb_start_attempt") pub fn start_attempt(source: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, attempt: u64) -> u64 {
     if attempt == 0 { return 0 }
-    start_source(source, input, tools, options, attempt)
+    start_with_context(source, input, tools, options, RunContext { attempt })
 }
 
-priv fn start_source(source: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, attempt: u64) -> u64 {
+@export("hb_start_with_context") pub fn start_with_context(source: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, context: RunContext) -> u64 {
     if source.len() > 32768 || !std.bytes.is_valid_utf8(source) { return 0 }
-    begin(taskmap.Task.single(source, "task.mjs", "default"), input, tools, options, attempt)
+    begin(taskmap.Task.single(source, "task.mjs", "default"), input, tools, options, context)
 }
 
 @export("hb_start_task") pub fn start_task(manifest: [u8], input: [u8], tools: [u8]) -> u64 {
@@ -66,14 +73,17 @@ priv fn start_source(source: [u8], input: [u8], tools: [u8], options: taskmap.Ru
 }
 
 @export("hb_start_task_with_options") pub fn start_task_with_options(manifest: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions) -> u64 {
-    let .Some(files) = parse_task(manifest) else { return 0 }
-    begin(move files, input, tools, options, 0)
+    start_task_with_context(manifest, input, tools, options, RunContext {})
 }
 
 @export("hb_start_task_attempt") pub fn start_task_attempt(manifest: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, attempt: u64) -> u64 {
     if attempt == 0 { return 0 }
+    start_task_with_context(manifest, input, tools, options, RunContext { attempt })
+}
+
+@export("hb_start_task_with_context") pub fn start_task_with_context(manifest: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, context: RunContext) -> u64 {
     let .Some(files) = parse_task(manifest) else { return 0 }
-    begin(move files, input, tools, options, attempt)
+    begin(move files, input, tools, options, context)
 }
 
 priv fn parse_task(manifest: [u8]) -> Option<taskmap.Task> {
@@ -83,19 +93,19 @@ priv fn parse_task(manifest: [u8]) -> Option<taskmap.Task> {
     taskmap.Task.parse(doc.to_value())
 }
 
-priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], options: taskmap.RunOptions, attempt: u64) -> u64 {
-    if input.len() > 65536 { return 0 }
+priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], options: taskmap.RunOptions, context: RunContext) -> u64 {
+    if input.len() > 65536 || !valid_epoch(context.epoch_ms) { return 0 }
     let arg = std.json.Value.parse_bytes(input) ?? return 0
     let .Some(config) = Config.new(move files, tools, options) else { return 0 }
-    if !bind_attempt(attempt) { return 0 }
-    let session = Session.start(config, arg, attempt)
+    if !bind_attempt(context.attempt) { return 0 }
+    let session = Session.start(config, arg, context)
     register(.Single(move config), move session)
 }
 
 priv fn register(move owner: Owner, move session: Session) -> u64 {
     match std.hot.try_box_new<Run>(Run { owner: move owner, session: move session }) {
         .Ok(handle) => handle
-        .Err(run) => { let _ = end_attempt(run.session.attempt); 0 }
+        .Err(run) => { let _ = end_attempt(run.session.context.attempt); 0 }
     }
 }
 
@@ -124,20 +134,20 @@ priv fn register(move owner: Owner, move session: Session) -> u64 {
 }
 
 @export("hb_start_prepared") pub fn start_prepared(program: u64, input: [u8]) -> u64 {
-    begin_prepared(program, input, 0)
+    start_prepared_with_context(program, input, RunContext {})
 }
 
 @export("hb_start_prepared_attempt") pub fn start_prepared_attempt(program: u64, input: [u8], attempt: u64) -> u64 {
     if attempt == 0 { return 0 }
-    begin_prepared(program, input, attempt)
+    start_prepared_with_context(program, input, RunContext { attempt })
 }
 
-priv fn begin_prepared(program: u64, input: [u8], attempt: u64) -> u64 {
-    if input.len() > 65536 { return 0 }
+@export("hb_start_prepared_with_context") pub fn start_prepared_with_context(program: u64, input: [u8], context: RunContext) -> u64 {
+    if input.len() > 65536 || !valid_epoch(context.epoch_ms) { return 0 }
     let arg = std.json.Value.parse_bytes(input) ?? return 0
     let handle = std.hot.try_with_box_mut<Program, u64>(program) { mut p =>
-        if !bind_attempt(attempt) { return 0u64 }
-        let session = Session.start_prepared(p.config, mut p.image, arg, attempt)
+        if !bind_attempt(context.attempt) { return 0u64 }
+        let session = Session.start_prepared(p.config, mut p.image, arg, context)
         let id = register(.Prepared(program), move session)
         if id != 0 { p.runs += 1 }
         id
@@ -173,21 +183,30 @@ priv fn begin_prepared(program: u64, input: [u8], attempt: u64) -> u64 {
 }
 
 @export("hb_reply") pub fn reply(handle: u64, call: u32, reject: bool, json: [u8]) -> bool {
+    deliver(handle, call, reject, json, .None)
+}
+
+@export("hb_reply_at") pub fn reply_at(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: i64) -> bool {
+    if !valid_epoch(epoch_ms) { return false }
+    deliver(handle, call, reject, json, .Some(epoch_ms))
+}
+
+priv fn deliver(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: Option<i64>) -> bool {
     if json.len() > 65536 { return false }
     let value = std.json.Value.parse_bytes(json) ?? return false
     let accepted = std.hot.try_with_box_mut<Run, bool>(handle) { mut run =>
         run.session.check_interrupt()
-        run.owner.reply(mut run.session, call, reject, value)
+        run.owner.reply(mut run.session, call, reject, value, epoch_ms)
     }
     accepted ?? false
 }
 
-priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool, value: std.json.Value) -> bool {
+priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool, value: std.json.Value, epoch_ms: Option<i64>) -> bool {
     match owner {
-        .Single(c) => session.reply(c, call, reject, value, finish_once)
+        .Single(c) => session.reply(c, call, reject, value, epoch_ms, finish_once)
         .Prepared(id) => {
             let ok = std.hot.try_with_box_mut<Program, bool>(id) { mut p =>
-                session.reply_prepared(p.config, mut p.image, call, reject, value)
+                session.reply_prepared(p.config, mut p.image, call, reject, value, epoch_ms)
             }
             ok ?? false
         }
@@ -201,7 +220,7 @@ priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool,
 
 @export("hb_release") pub fn release(handle: u64) -> bool {
     let .Some(run) = std.hot.try_box_into_inner<Run>(handle) else { return false }
-    let _ = end_attempt(run.session.attempt)
+    let _ = end_attempt(run.session.context.attempt)
     if run.owner is .Prepared(id) {
         let _ = std.hot.try_with_box_mut<Program, ()>(id) { mut p => p.runs -= 1 }
     }

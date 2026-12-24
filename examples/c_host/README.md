@@ -41,6 +41,19 @@ The [supervisor](interrupt.c) interrupts a busy function during entry, then inte
 
 Interruption is cooperative. It neither undoes host I/O nor establishes a hard deadline. Use a separate process for fault isolation or a hard deadline. Do not call these functions from a signal handler.
 
+## Supply time and randomness per run
+
+```c
+hbc_RunContext context = {.epoch_ms = INT64_C(1709164800000), .seed = 42};
+uint64_t run = hb_start_prepared_with_context(program, input, len, &context);
+```
+
+For source and module maps, use `hb_start_with_context` or `hb_start_task_with_context` with the `_with_options` arguments followed by `&context`. Set `context.attempt` to a fresh token if you also need interruption. The run copies the context before module initialization. Concurrent runs of the same prepared program have independent clocks and random sequences.
+
+`Date` and `Temporal.Now` see the supplied Unix milliseconds until the host changes them. Use `hb_reply_at(run, call, reject, json, len, epoch_ms)` to refresh time before resolving or rejecting a tool call. `hb_reply` keeps the last snapshot. Times outside ±8,640,000,000,000,000 return zero at start or false on reply. A refused reply leaves the clock unchanged and consumes no ticket.
+
+Legacy starts keep epoch 0 and seed 1. `Math.random()` accepts any unsigned 64-bit seed, treating zero as one. For deterministic replay, repeat the seed, timestamps and reply order. Replies never reseed the generator. These snapshots do not drive timers or deadlines.
+
 ## Prepare once and run with different inputs
 
 ```sh
