@@ -26,20 +26,23 @@ Phase 1 cleared at `0782971`. The common smoke suite ran 2,074 modes: QuickJS 2,
 
 ## Phase 2: first execution
 
-At 16:19 UTC, 6 h 56 min remain, 0/30 rounds. `f747978` joined the independent GitHub and Amp main histories. The coordinator pushes verified commits to both `origin` (Amp) and `github` (Mvrxel/hemobyte). Recheck their heads before resuming. `4234fc7` passes 146 component tests in release, guarded and UBSan builds. No runnable VM or accepted or rejected performance experiments yet.
+At 16:27 UTC, 6 h 48 min remain, 0/30 improvement rounds. `f747978` joined the independent GitHub and Amp main histories. The coordinator pushes verified commits to both `origin` (Amp) and `github` (Mvrxel/hemobyte). Recheck their heads before resuming.
 
 `edf7835` compiles and verifies 1,080 generated scripts. The other 1,210 report unsupported spread elements. This checks bytecode generation, not execution. Both QuickJS pins agree on 123 shared differential cases at `66fb548`. The RegExp matcher does not yet handle Unicode property escapes or the v flag. For `-2147483648n / -1n` keep the positive result required by ECMAScript and returned by NG, despite the negative result on the Bellard pin.
 
 `80f2a93` expanded the smoke suite to 2,078 modes. QuickJS passes 2,047 and NG passes 2,040 with 7 failures. Each has 31 unsupported and no crashes or timeouts. All three references completed all five [mock agent tasks](docs/agents.md); no native tool calls were tested. Known gaps include finite powers differing by one ULP, shortest decimal and radix spelling differences on some powers of two, no collection of interned property names and ISO-only date parsing in UTC.
 
-The first target is running arithmetic, variables, loops, functions, output and errors in a register interpreter. The coordinator owns the CLI and integration. Use `blood build --release shell.main -o build/hemobyte` when the VM and CLI land. Run the full supported checks before timing. First measure startup, loop, int, float and call with the same flags as the reference baseline. Profile the dominant paths before choosing dispatch experiments.
+`87adcad` is the first runnable engine. Release and guard passed 150 tests. All 514 core differential comparisons matched. On the wider set 43 matched, 44 differed and 36 were unsupported. Conformance: 0 passed, 1,458 failed, 620 unsupported, no crashes or timeouts. All five agent workflows stopped at unsupported spread. The coordinator owns the CLI and native integration. Next: connect the builtins, iterators, promises and spread, then rerun all three checks.
+
+The [first measurements](results/README.md) put the engine at 1.172× QuickJS over eight workloads, but calls took 49% longer. The lead's sampling profile attributes about 60% of recursive call work to frame management and interpreter reentry. Compare a fixed register window against a variable base on the same source including the arguments and BigInt change. No performance candidates accepted or rejected yet.
 
 | Owner | Assignment and boundary |
 |---|---|
-| Lead | Compiler, register VM, calls, errors and native dispatch. Owns optimization. |
+| Lead | Compiler and VM delivered. Profile and specialize calls in the fixed register window. |
+| `T-01a2a8e0-c66d-7573-a5e5-bd71f2697790` | Competing single-loop interpreter using a variable register base. |
 | C | Value representation and BigInt arithmetic delivered. BigInt builtins, family 16. |
 | A, B, D | RegExp Unicode extensions, parser early errors, [profiling](docs/profiling.md) respectively. |
-| `T-01a2a8af-38da-71b6-b125-deba7f91a733` | Blood contract probes complete: no outstanding views across host reentry. |
+| `T-01a2a8af-38da-71b6-b125-deba7f91a733` | Blood contract probes complete. Bound retained compiler state across evaluations. |
 | `T-01a2a8af-5940-74b6-b8a5-b317423d9b9c` | Heap, atoms, ropes, memory accounting and collection. |
 | `T-01a2a8af-61c3-7046-a3ce-d38b257fd5ae` | Property storage delivered. Symbol keys and family 9. |
 | `T-01a2a8b6-0b64-75af-8f50-1e19c3eee29f` | Lexer delivered. Family 10, iterator protocol and loop records. |
@@ -56,6 +59,6 @@ The first target is running arithmetic, variables, loops, functions, output and 
 | `T-01a2a8c2-b738-7464-8a10-1e4b0bb64bf5` | Array methods, family 3. |
 | `T-01a2a8c2-bf03-7076-b4c6-9f39ae8661a4` | Math functions, family 6. |
 | `T-01a2a8c2-c5f8-76f3-819b-99deaa107fce` | JSON, family 7. RegExp constructor and execution, family 13. |
-| `T-01a2a8af-7408-71c9-b729-870f20c4033c` | Milestone evaluation: retain handles and code explicitly; bound async work. |
+| `T-01a2a8af-7408-71c9-b729-870f20c4033c` | Milestone evaluation delivered. Static module linking. |
 
 Both embedding prototypes passed host-only tests. Prefer a typed host for synchronous calls, with a bounded job pump and single-use pending tickets for asynchronous work. Validate with live JavaScript before committing to a public API. Keep independent comparison separate from optimization and published results.

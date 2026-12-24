@@ -19,9 +19,23 @@ Amp runs the executable setup hook on fresh provisioning and the resume hook on 
 
 Setup creates a temporary package with `blood new`, runs `blood test` and `blood run`, compiles a C smoke test with `clang-19 -O3`, runs it under Valgrind and checks the measurement tools. Rerun setup to verify a warm environment. `perf stat -e task-clock true` probes software counter access. Use Callgrind when hardware counters are unavailable. See `blood guide` and `blood guide std` for the pinned language and library reference.
 
+## Run a script
+
+```sh
+blood build --release shell.main -o build/hemobyte
+build/hemobyte -e 'function add(x) { return y => x + y } print(add(7)(35))'
+echo 'console.log(6 * 7)' | build/hemobyte -
+build/hemobyte bench/closure.js
+build/hemobyte --steps 10000 -e 'while (true) {}'
+```
+
+The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time or compilation. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` enables module grammar and strict mode but cannot link imports yet.
+
+The first runnable revision supports closures, objects, arrays, exceptions and arithmetic. Its only host functions are `print` and `console.log`. Many builtins are still missing. Do not use it as a security boundary for untrusted code.
+
 ## Check the engine
 
-The engine is a Blood package with no host capabilities. Run `blood test --release` inside `engine/` to exercise the parser, register bytecode compiler, heap, property model and primitive operations. There is no runnable CLI on this revision yet. `tools/unicode.py` regenerates the regexp case tables from the pinned Unicode 17.0 files ([license](docs/unicode-license.txt)).
+Run `blood test --release` from the workspace root. The engine package has no host capabilities. The shell provides output through `hb.Host`. `tools/unicode.py` regenerates the regexp case tables from the pinned Unicode 17.0 files ([license](docs/unicode-license.txt)).
 
 Run `tools/references.sh` to build [the reference engines](docs/references.md). The [conformance runner](docs/conformance.md), [differential checks](docs/differential.md) and [benchmark harness](docs/benchmark.md) take an executable path, so the same workloads can target a candidate or a saved build. See [measured results](results/README.md) for the first baseline.
 
