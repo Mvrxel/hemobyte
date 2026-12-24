@@ -1,5 +1,20 @@
 # Performance history
 
+## Round 5: append outside the hot loop
+
+Accepted `9bb9556` against `8684923`. Plain dense arrays can use space they already own. The slow path checks prototype changes and grows the array. Keeping the shortcut outside `window` avoided increasing the number of spilled registers for other instructions. The ordinary release gained 1.073× across 11 workloads (95% interval 1.038–1.114×). Array p95 dropped from 157.37 to 97.14 ms. Property and cleanup took 1.2% and 1.4% longer, both within noise. The 385 guarded tests passed, all 359 differential observations and 2,078 smoke classifications stayed the same, and all five mock tasks passed.
+
+| Median ms | Array | Property | Agent | Cleanup | Peak MiB | 11 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|
+| First `87adcad` | 116.53 | 77.94 | — | — | 10.43 | — |
+| Previous `8684923` | 145.32 | 78.42 | 227.90 | 734.49 | 12.02 | 0.729× |
+| Accepted `9bb9556` | 76.31 | 79.33 | 216.02 | 744.77 | 12.14 | 0.782× |
+| QuickJS | 93.84 | 86.70 | 68.31 | 104.94 | 11.48 | 1.000× |
+| QuickJS-NG | 102.68 | 92.78 | 72.49 | 114.08 | 18.24 | 0.952× |
+| PsychoScript (adapted) | 554.31 | — | 184.55 | — | 191.78 | — |
+
+The [raw report](round05.json.gz) also compares three full-LTO builds based on `a837705`: `control`, `inside` with the round 3 patch and `outside` with the [new patch](round05-outside.patch.gz). The array medians were 125.60, 61.01 and 77.03 ms. The earlier 5.9% property loss with `inside` shrank to an inconclusive 1.7%. The larger loop frame and sensitivity to code placement make that version a less predictable choice. `outside` cut array time on both source revisions. Only count verified outputs: the first build lacks three application workloads and the adapted host failed three checks. Starting load average 1.42 after builds, no concurrent builds.
+
 ## Round 4: prepare a script once per VM
 
 Preparing the same input once removes repeated copies, parsing and compilation. This is an opt-in embedding operation. It does not speed up arbitrary new scripts. In prepared mode hemobyte ran 1.065× as fast as prepared QuickJS across the two inputs (95% interval 1.000–1.171×). Small scripts took 20.5% less time, large scripts 11.1% more. Ordinary evaluation on the changed build vs its unmodified control was inconclusive (1.105×, 0.998–1.222×).
