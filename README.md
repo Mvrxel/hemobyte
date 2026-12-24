@@ -45,6 +45,10 @@ The shell provides a subset of QuickJS's `std` and `os` modules. Use `std.puts` 
 echo 'import { sleepAsync } from "os"; import { puts } from "std"; await sleepAsync(1); puts("ready\n")' | build/hemobyte -m -
 ```
 
+`std.tmpfile()` opens a private read/write file and unlinks it before returning. `std.open(path, 'r')` opens a regular file relative to the calling script. Only `build/hemobyte --allow-write -m FILE` or another shell invocation with `--allow-write` before the entry point permits named writes (`w`, `a` and `+` modes). This grants access to paths containing `..` too. Failed opens return `null` and set `errno` on an optional error object. Use `getline()`, `readAsString()`, byte methods or `read` and `write` with an `ArrayBuffer`. Call `close()` when finished: the shell keeps up to 256 files open until explicitly closed or the shell exits.
+
+`std.parseExtJSON` reads QuickJS's extended JSON dialect without evaluating JavaScript. Ordinary `JSON.parse` stays strict. `os.pipe()` creates two private endpoints for nonblocking byte transfers. `os.setReadHandler` and `os.setWriteHandler` register callbacks. These endpoints are local to this shell and cannot access inherited system descriptors.
+
 The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. The shell can wake `Atomics.waitAsync` with `Atomics.notify` or a finite timeout. This is a single-agent implementation. An indefinite wait alone does not keep the shell running. Some standard builtins and syntax are still missing. Do not use it as a security boundary for untrusted code.
 
 `Temporal` supports ISO dates, durations, instants and zoned date-times. For example, `build/hemobyte -e 'print(Temporal.ZonedDateTime.from("2024-03-10T01:30-05:00[America/New_York]").add({hours:1}).toString())'` prints `2024-03-10T03:30:00-04:00[America/New_York]`. The default zone is UTC. Named zones use the bundled [tzdb 2026f](docs/tzdata-license.txt) rather than the system database. Run `python3 tools/tzdata.py` to regenerate the pinned data.

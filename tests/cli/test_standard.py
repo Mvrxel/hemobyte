@@ -40,7 +40,7 @@ class StandardModule(unittest.TestCase):
         self.check('-e', '''
             globalThis.__shellStd = { puts() { print('wrong') } };
             import('std').then(m => m.puts(Object.keys(m).sort().join(',')));
-        ''', out='exit,gc,loadFile,loadScript,parseExtJSON,printf,puts,sprintf')
+        ''', out='SEEK_CUR,SEEK_END,SEEK_SET,exit,gc,loadFile,loadScript,open,parseExtJSON,printf,puts,sprintf,tmpfile')
 
     def test_parse_ext_json(self):
         (self.cwd / 'main.js').write_text(r'''
@@ -255,6 +255,119 @@ class StandardModule(unittest.TestCase):
             try { print(loadScript('loop.js')) } catch (e) { print('caught') }
         ''')
         self.check('--steps', '1000', '-m', 'main.js', out='600\n', code=1, err='InternalError: interrupted\n')
+
+    def test_tempfile_lines_and_byte_positions(self):
+        (self.cwd / 'main.js').write_text(r'''
+            import * as std from 'std';
+            const err = {}, f = std.tmpfile(err);
+            print(err.errno, f.puts('π', '\0\r\n\n', 'tail'), f.tell(), f.tello() === 10n);
+            std.gc();
+            print(f.seek(0, std.SEEK_SET), JSON.stringify(f.getline()), f.tell(), f.eof());
+            print(f.getline() === '', f.getline(), f.eof(), f.getline(), f.getByte());
+            print(f.seek(-4n, std.SEEK_END), f.readAsString(0).length, f.readAsString(4), f.eof());
+            print(f.getByte(), f.eof(), f.clearerr(), f.eof(), f.close());
+            try { f.close() } catch(e) { print(e.name, e.message) }
+        ''')
+        self.check('-m', 'main.js', engines=(HB, QJS), out=(
+            '0 undefined 10 true\n0 "π\\u0000\\r" 5 false\ntrue tail true null -1\n'
+            '0 0 tail false\n-1 true undefined false 0\nTypeError invalid file handle\n'))
+
+    def test_string_reads_use_byte_limits_and_preserve_surrogates(self):
+        (self.cwd / 'main.js').write_text(r'''
+            import * as std from 'std';
+            const f = std.tmpfile();
+            f.puts('🙂x\ud800', '\ud83d', '\ude00');
+            f.seek(0, 0);
+            print(f.readAsString(2), f.readAsString(3), JSON.stringify(f.readAsString()), f.tell());
+            f.close();
+        ''')
+        self.check('-m', 'main.js', engines=(HB, QJS), out='� � "\\ud800😀" 14\n')
+
+    def test_tempfile_arraybuffer_slices_and_short_read(self):
+        (self.cwd / 'main.js').write_text('''
+            import * as std from 'std';
+            const f = std.tmpfile(), a = new Uint8Array([88,12,220,0,9,23]);
+            print(f.putByte(-1), f.putByte(256), f.write(a.buffer, 1, 3));
+            print(f.seek(-4, std.SEEK_CUR), f.read(a.buffer, 1, 5), a.join(), f.eof());
+            for (const args of [[a,0,1], [a.buffer,-1,1], [a.buffer,4,3]]) {
+                try { f.read(...args) } catch(e) { print(e.name) }
+            }
+            print(f.tell(), f.seek(-1, 0), f.seek(0, 9), f.tell());
+            print(f.seek(0, 0), f.printf('%04d', 42), f.flush(), f.seek(0, 0), f.readAsString(4));
+            f.close();
+        ''')
+        self.check('-m', 'main.js', engines=(HB, QJS), out=(
+            '255 0 3\n0 4 88,0,12,220,0,23 true\nTypeError\nRangeError\nRangeError\n'
+            '5 -22 -22 5\n0 4 undefined 0 0042\n'))
+
+    def test_open_read_only_and_opt_in_named_writes(self):
+        sub = self.cwd / 'sub'
+        sub.mkdir()
+        (sub / 'data').write_bytes(b'original')
+        (sub / 'read.js').write_text(r'''
+            import * as std from 'std';
+            const err = {}, f = std.open('data', 'rb', err);
+            print(err.errno, f.putByte(42), f.error(), f.clearerr(), f.error(), f.readAsString(), f.close());
+            print(std.open('missing', 'r', err), err.errno);
+            for (const mode of ['w','r+','w+b','ab','a+']) print(std.open('data', mode, err), err.errno);
+            for (const name of ['new', 'data\0ignored', scriptArgs[1], 'file://data']) print(std.open(name, 'w'));
+            try { std.open('data', 'rw!') } catch(e) { print(e.name) }
+        ''')
+        self.check('-m', 'sub/read.js', str(sub / 'data'), '--allow-write', out=(
+            '0 -1 true undefined false original 0\nnull 2\n' + 'null 13\n' * 5 + 'null\n' * 4 + 'TypeError\n'))
+        self.assertEqual((sub / 'data').read_bytes(), b'original')
+        self.assertFalse((sub / 'new').exists())
+        (sub / 'write.js').write_text(r'''
+            import * as std from 'std';
+            const f = std.open('data','wb+'); f.puts('one'); f.seek(0,0); print(f.readAsString()); f.close();
+            const a = std.open('data','ab'); a.seek(0,0); a.puts('two'); a.close();
+            const b = std.open('data','r+'); b.seek(1,0); b.puts('!'); b.close();
+            print(std.loadFile('data'));
+            print(std.open('data\0ignored', 'w'), std.open(scriptArgs[1], 'w'));
+        ''')
+        for options in [('--allow-write', '--steps', '5000'), ('--steps', '5000', '--allow-write')]:
+            self.check(*options, '-m', 'sub/write.js', str(sub / 'data'), out='one\no!etwo\nnull null\n')
+            self.assertEqual((sub / 'data').read_bytes(), b'o!etwo')
+
+    def test_file_reentry_does_not_reuse_receiver_or_buffer(self):
+        (self.cwd / 'bytes').write_bytes(b'abc')
+        (self.cwd / 'main.js').write_text('''
+            import * as std from 'std';
+            import bytes from './bytes' with { type: 'bytes' };
+            let f = std.tmpfile(), g;
+            try { f.puts({toString(){ f.close(); g = std.tmpfile(); std.gc(); return 'bad' }}) }
+            catch(e) { print(e.name, g.tell()) }
+            try { f.tell.call(Object.create(g)) } catch(e) { print(e.name) }
+            const b = new ArrayBuffer(3);
+            g.puts('hello'); g.seek(0,0);
+            try { g.read(b, 0, { valueOf(){ b.transfer(); return 1 } }) } catch(e) { print(e.name) }
+            try { g.read(bytes.buffer, 0, 1) } catch(e) { print(e.name) }
+            print(g.tell(), bytes[0], g.readAsString(), g.close());
+        ''')
+        self.check('-m', 'main.js', out='TypeError 0\nTypeError\nTypeError\nTypeError\n0 97 hello 0\n')
+
+    def test_long_lines_and_file_reads_share_the_step_budget(self):
+        (self.cwd / 'data').write_bytes(b'a' * 4095 + b'\n' + b'b' * 8192 + b'\nlast')
+        (self.cwd / 'main.js').write_text('''
+            import * as std from 'std';
+            const f = std.open('data', 'r');
+            print(f.getline().length, f.tell());
+            try { print(f.getline().length, f.getline(), f.eof()); } catch(e) { print('caught') }
+            f.close();
+        ''')
+        self.check('-m', 'main.js', engines=(HB, QJS), out='4095 4096\n8192 last true\n')
+        self.check('--steps', '120', '-m', 'main.js', code=1, out='4095 4096\n', err='InternalError: interrupted\n')
+
+    def test_throwing_errno_setter_does_not_leak_file_slots(self):
+        (self.cwd / 'main.js').write_text('''
+            import * as std from 'std';
+            const bad = { set errno(v) { std.gc(); throw 42 } };
+            for (let i = 0; i < 300; i++) {
+                try { std.tmpfile(bad); throw Error('setter ignored') } catch(e) { if (e !== 42) throw e }
+            }
+            print(std.tmpfile().close());
+        ''')
+        self.check('-m', 'main.js', out='0\n')
 
 
 if __name__ == '__main__':

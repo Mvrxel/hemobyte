@@ -1,4 +1,4 @@
-/// The CLI's read-only subset of the QuickJS std module.
+/// The CLI's subset of the QuickJS std module.
 namespace shell
 
 const GC: u32 = 100
@@ -26,6 +26,7 @@ layer ShellExit: ExitStatus {
 // global is left for ordinary scripts to see or replace before a dynamic import.
 const STD_MODULE: str = r#"
     export const { gc, puts, exit, loadScript, loadFile, printf, sprintf, parseExtJSON } = globalThis.__shellStd;
+    export const { open, tmpfile, SEEK_SET, SEEK_CUR, SEEK_END } = globalThis.__shellStd;
     delete globalThis.__shellStd;
 "#
 
@@ -36,7 +37,18 @@ fn install_standard(mut vm: hb.Vm) fails { hb.Stop } {
         let f = vm.host_value(name, if id == GC { 0 } else { 1 }, id)?
         vm.constant(exports, name, f, hb.PF_DATA)?
     }
+    install_files(mut vm, exports)?
     vm.global("__shellStd", exports)?
+}
+
+fn standard_path(vm: hb.Vm, name: str) -> Option<(str, str)> {
+    if name.starts_with("/") || name.contains(":") || name.contains("\0") { return .None }
+    let spec = if name.starts_with("../") || name.starts_with("./") { name.clone() } else { "./$name" }
+    let base = if vm.frames.is_empty() { "<shell>" } else {
+        let code = vm.frames[vm.frames.len() - 1].code
+        vm.scripts[vm.codes[code.to_u64()].script.to_u64()].name.clone()
+    }
+    .Some((move spec, move base))
 }
 
 fn standard_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, ExitStatus } fails { hb.Stop } {
@@ -58,13 +70,11 @@ fn standard_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host
     let bytes = std.bytes.Bytes.new()
     vm.text(path).push_utf8(mut bytes)
     let name = std.text.from_utf8_lossy(bytes.view_of())
-    let spec = if name.starts_with("../") || name.starts_with("./") { name.clone() } else { "./$name" }
-    let base = if vm.frames.is_empty() { "<shell>" } else {
-        let code = vm.frames[vm.frames.len() - 1].code
-        vm.scripts[vm.codes[code.to_u64()].script.to_u64()].name.clone()
+    let .Some((spec, base)) = standard_path(vm, name) else {
+        if id == LOAD_FILE { return hb.NULL }
+        fail vm.error(.Reference, "could not load '$name'")
     }
-    let data: Option<Vec<u8>> = if name.starts_with("/") || name.contains(":") || name.contains("\0") { .None } else { hb.Host.load(spec, base) }
-    let .Some(source) = move data else {
+    let .Some(source) = hb.Host.load(spec, base) else {
         if id == LOAD_FILE { return hb.NULL }
         fail vm.error(.Reference, "could not load '$name'")
     }
