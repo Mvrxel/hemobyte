@@ -1,0 +1,68 @@
+# Conformance runner
+
+`tools/conformance.py` runs test262 and QuickJS's own tests through an engine's command line. It treats `build/hemobyte`, `build/qjs` and `build/qjs-ng` the same way, so their results can be compared.
+
+```sh
+python3 tools/conformance.py --engine build/qjs                 # smoke suite, about 5 seconds
+python3 tools/conformance.py --engine build/qjs language        # a named selection; --list shows them all
+python3 tools/conformance.py --engine build/qjs test262/test/built-ins/Map quickjs/tests/test_loop.js
+python3 tests/conformance/test_conformance.py build/qjs         # prove that failures are detected
+```
+
+It needs Python 3.13, PyYAML and the reference checkouts in `.deps/quickjs` and `.deps/test262`. [selections.yaml](../tests/conformance/selections.yaml) pins both revisions, and the runner refuses any other. Local edits to a checkout, such as QuickJS's test262 patch, produce a warning and `"modified": true` in the report.
+
+## Outcomes
+
+| Outcome | Meaning |
+| --- | --- |
+| pass | The test did what its metadata requires. |
+| fail | Wrong result, wrong error, wrong error phase, or an exit before the end of the test. |
+| unsupported | The engine or its command line cannot run the test. The reason is recorded. |
+| crash | Killed by a signal, any exit status above 1 other than the unsupported one, or a `blood failure:` message. |
+| timeout | Still running after `--timeout` seconds (default 20). The whole process group is killed. |
+
+Every selected test produces a result for each mode, and `total` counts all five outcomes. Helper files that are not tests are listed in `not_tests`. The exit status is 1 if anything failed, crashed or timed out, 0 otherwise, and 2 if the run could not start. **Exit status 0 can include unsupported tests**, so read that count too.
+
+A missing language feature is a failure. A test is unsupported only when:
+
+- the engine writes `UnsupportedError: reason` first on stderr and exits 2
+- the test calls a `$262` hook that the engine lacks, such as `createRealm`
+- the test is in an `intl402` directory and the engine has no `Intl`
+- the test requires a main thread that can block, or one that cannot, and this engine's is the other kind
+- the test has a flag that the runner does not know
+- a raw negative test gives no evidence of its error phase
+- `selections.yaml` gives a reason that a QuickJS test cannot run, such as a native module
+
+## What an engine must do
+
+- Run `engine FILE` as a script and `engine -m FILE` as a module.
+- Provide a global `print` that writes one line to stdout.
+- Exit 0 on success. For an uncaught exception, write `Name: message` first on stderr and exit 1.
+- For a feature it knows it lacks, write `UnsupportedError: reason` first on stderr and exit 2.
+- Resolve relative imports against the importing file, through symbolic links.
+- Support indirect `eval` for module tests, which load the harness that way.
+
+An engine can define `$262` to enable more tests. The runner fills in only the hooks that are missing.
+
+## How a test262 test runs
+
+Each mode of each test gets a new process, session and empty working directory. It has a 1 GiB data limit, a 16 MiB output limit and `TZ=America/Los_Angeles`, which QuickJS's own runner also uses.
+
+A script is one file: `"use strict"` in strict mode, then the harness, a begin marker, the test and an end marker. Without the end marker a test cannot pass, so an engine that stops early and exits 0 fails. A module test is imported unchanged after a module that loads the harness. Raw tests run from their original file, and pass only if the engine was first seen to report exceptions correctly.
+
+The begin marker separates error phases. A `parse` or `resolution` error must come before it and a `runtime` error after it. A negative test passes only if the harness also loads alone, because an engine that cannot parse the harness throws a `SyntaxError` everywhere.
+
+## Limits
+
+- `parse` and `resolution` errors in modules are not told apart. Both must occur before evaluation.
+- The harness and the test share one script, so an early error in the harness hides the test.
+- An engine that rejects valid syntax passes negative tests that use that syntax. Read negative passes together with the positive tests for the same feature.
+- Neither QuickJS shell provides `$262`, so realm, agent, `detachArrayBuffer`, `evalScript` and garbage collection tests are unsupported there.
+- `qjs` enables `Temporal` and `Intl` only with `--experimental`. To measure them, pass an executable wrapper that runs `exec qjs --experimental "$@"` as the engine.
+- `qjs-ng FILE` runs a file as a module if it parses as one. The harness contains a line that prevents this for test262 scripts. Raw tests and QuickJS's tests run unmodified, so the guess still applies to them.
+- An unhandled promise rejection is not a test262 failure, although both QuickJS shells exit 1 for it.
+- `bjson.so` is not built, so `test_bjson.js` is unsupported.
+
+## Results file
+
+The default is `build/conformance/ENGINE.SELECTION.json`. It records the engine's SHA-256, detected host features, reference revisions and a summary. `results` holds one object on each line with `test`, `mode`, `outcome` and `reason`. Results are sorted and contain no timings, so `diff` compares two engines or two runs.
