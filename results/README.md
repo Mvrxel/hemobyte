@@ -1,5 +1,22 @@
 # Performance history
 
+## Round 15: cheaper entry makes the single loop competitive
+
+Port this version to the current runtime. On `27a2580` it reduces call time 47.0%, closure time 31.1% and property time 41.8%. Across ten workloads, the three layout pairs reach 1.301×, 1.306× and 1.320× their respective controls. The first pair's 95% interval is 1.291–1.326×. The agent task's 6.6% saving on that pair is uncertain. This older branch lacks the iterator and RegExp gains on main: it takes 24.3% longer on that task than the round 14 candidate despite a 25.9% overall saving.
+
+| Median ms | Call | Closure | Agent | Generators | Peak MiB | 10 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|
+| First | 51.99 | 90.34 | — | — | 2.87 | — |
+| Round 14 candidate | 61.00 | 97.94 | 138.33 | 335.70 | 6.93 | 0.788× |
+| Matched control | 56.55 | 90.03 | 184.06 | 306.66 | 7.19 | 0.818× |
+| Round 9 loop | 34.81 | 62.44 | 190.52 | 305.88 | 7.15 | 0.970× |
+| Cheaper entry | 29.98 | 61.99 | 171.98 | 280.89 | 7.18 | 1.064× |
+| QuickJS | 35.29 | 67.23 | 81.91 | 101.69 | 4.77 | 1.000× |
+| QuickJS-NG | 40.33 | 69.05 | 87.35 | 96.53 | 4.18 | 0.956× |
+| PsychoScript (adapted) | 79.26 | 235.34 | 254.19 | 226.45 | 37.53 | — |
+
+Rebuilt on the four-CPU coordinator. Compare only within these [samples](round15.json.gz). Build `27a2580` with `blood build --release --lto full shell.main`, with and without the [complete entry patch](round15-entry.patch.gz). Use the [same permutation script](round09-permute.py.gz) as round 9, seeds 0, 1 and 2. `original` uses the round 9 patch instead. `previous` is the release build with all three round 14 patches. All 2,078 smoke and 418 differential outcomes agreed on the matched pair. Both passed five mock tasks. The first executable verified six programs and PsychoScript eight. Starting load average was 2.40. No concurrent builds.
+
 ## Round 14: hold all three interpreter changes
 
 Keeping global lexical stores, string length and inherited string method lookups in the interpreter loop saves 30.1% on strings and 12.2% on the agent task against the matching build. Integer time rises 13.5%. The first change alone causes a 9.6% integer loss. Across ten workloads the combined candidate reaches 1.028× the control (95% interval 0.996–1.052×). Isolate string handling before trying again.
