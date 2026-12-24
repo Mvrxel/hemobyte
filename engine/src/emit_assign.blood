@@ -1,0 +1,168 @@
+/// Emitter: assignment, compound assignment, ++ and --, and patterns.
+namespace hb
+
+/// `target op= value`. The result goes to dst unless that is NO_ID.
+fn Emitter.assign(mut e: Emitter, n: Node, dst: u32) fails { Diag } {
+    let t = e.get(n.a)
+    let later = (n.flags & NF_LATER) != 0u16
+    let logical = n.op is .AmpAmpAssign | .PipePipeAssign | .QQAssign
+    let mark = e.f.top
+    match t.kind {
+        .Ident => {
+            let local = e.direct(t)
+            if n.op == .Assign {
+                if local != NO_ID && dst == NO_ID && e.writes_last(n.b) { return e.into(n.b, local.to_u8())? }
+                let v = e.result(n.b, dst)?
+                e.store_name(t, v)?
+            } else if logical {
+                let v = if dst == NO_ID { e.alloc()? } else { dst.to_u8() }
+                e.load_name(t, v)
+                let skip = e.unless(n.op, v)
+                e.into(n.b, v)?
+                e.store_name(t, v)?
+                e.patch(skip)
+            } else {
+                let old = e.operand(n.a, later)?
+                let v = if local != NO_ID { local.to_u8() } else if dst != NO_ID { dst.to_u8() } else { e.alloc()? }
+                e.apply(n, old, n.b, v)?
+                if local == NO_ID { e.store_name(t, v)? }
+                if dst != NO_ID { e.move_to(dst.to_u8(), v) }
+            }
+        }
+        .Member | .Index => {
+            if e.get(t.a).kind == .Super { fail e.unsupported(t.at, "super") }
+            let o = e.operand(t.a, later || (t.flags & NF_LATER) != 0u16)?
+            let name = if t.kind == .Member { t.b } else { e.literal_name(t.b) }
+            let k = 0u8
+            if name == NO_ID {
+                k = e.operand(t.b, later)?
+                // Converting an object to a key can run code, so do it once for the read and the write.
+                if n.op != .Assign && e.get(t.b).kind != .Num { let once = e.alloc()?; e.at = t.at; e.op3(.ToKey, once, k, 0u8); k = once }
+            }
+            if n.op == .Assign {
+                let v = e.result(n.b, dst)?
+                e.at = t.at
+                e.set_property(o, name, k, v)
+            } else {
+                let v = e.alloc()?
+                e.at = t.at
+                if name != NO_ID { e.get_field(v, o, name) } else { e.op3(.GetElem, v, o, k) }
+                let skip = if logical { e.unless(n.op, v) } else { NO_ID }
+                if logical { e.into(n.b, v)? } else { e.apply(n, v, n.b, v)? }
+                e.at = t.at
+                e.set_property(o, name, k, v)
+                if skip != NO_ID { e.patch(skip) }
+                if dst != NO_ID { e.move_to(dst.to_u8(), v) }
+            }
+        }
+        .ArrayPat | .ObjectPat => {
+            let v = e.result(n.b, dst)?
+            e.pattern(n.a, v, false)?
+        }
+        _ => { fail e.unsupported(t.at, "this assignment") }
+    }
+    e.f.top = mark
+}
+
+/// Evaluate into dst when there is one, else wherever is cheapest.
+fn Emitter.result(mut e: Emitter, id: u32, dst: u32) -> u8 fails { Diag } {
+    if dst == NO_ID { return e.value(id)? }
+    e.into(id, dst.to_u8())?
+    dst.to_u8()
+}
+
+/// The jump over a logical assignment that does not happen.
+fn Emitter.unless(mut e: Emitter, op: Tok, v: u8) -> u32 {
+    if op == .AmpAmpAssign { return e.op(.JumpFalse, v, 0u8, 0u8, 0i32) }
+    if op == .PipePipeAssign { return e.op(.JumpTrue, v, 0u8, 0u8, 0i32) }
+    let assign = e.op(.JumpNullish, v, 0u8, 0u8, 0i32)
+    let skip = e.jump()
+    e.patch(assign)
+    skip
+}
+
+/// r[o].name = r[v], or r[o][r[k]] = r[v] when name is NO_ID.
+fn Emitter.set_property(mut e: Emitter, o: u8, name: u32, k: u8, v: u8) {
+    if name == NO_ID { e.op3(.SetElem, o, k, v); return }
+    let s = e.site(name)
+    let _ = e.op(.SetField, o, v, 0u8, s)
+}
+
+fn Emitter.update(mut e: Emitter, n: Node, dst: u32) fails { Diag } {
+    let t = e.get(n.a)
+    let step: i32 = if n.op == .PlusPlus { 1i32 } else { -1i32 }
+    let postfix = (n.flags & NF_PREFIX) == 0u16 && dst != NO_ID
+    let mark = e.f.top
+    if t.kind == .Ident {
+        let local = e.direct(t)
+        if local != NO_ID && (!postfix || dst != local) {
+            let r = local.to_u8()
+            e.at = n.at
+            if postfix { e.op3(.ToNumeric, dst.to_u8(), r, 0u8) }
+            let _ = e.op(.Inc, r, if postfix { dst.to_u8() } else { r }, 0u8, step)
+            if !postfix && dst != NO_ID { e.move_to(dst.to_u8(), r) }
+            return
+        }
+        let v = e.alloc()?
+        let old = e.alloc()?
+        e.load_name(t, old)
+        e.at = n.at
+        if postfix { e.op3(.ToNumeric, old, old, 0u8) }
+        let _ = e.op(.Inc, v, old, 0u8, step)
+        e.store_name(t, v)?
+        if dst != NO_ID { e.move_to(dst.to_u8(), if postfix { old } else { v }) }
+    } else if t.kind is .Member | .Index {
+        if e.get(t.a).kind == .Super { fail e.unsupported(t.at, "super") }
+        let o = e.operand(t.a, (t.flags & NF_LATER) != 0u16)?
+        let name = if t.kind == .Member { t.b } else { e.literal_name(t.b) }
+        let k = 0u8
+        if name == NO_ID {
+            k = e.value(t.b)?
+            if e.get(t.b).kind != .Num { let once = e.alloc()?; e.at = t.at; e.op3(.ToKey, once, k, 0u8); k = once }
+        }
+        let old = e.alloc()?
+        let v = e.alloc()?
+        e.at = t.at
+        if name != NO_ID { e.get_field(old, o, name) } else { e.op3(.GetElem, old, o, k) }
+        e.at = n.at
+        if postfix { e.op3(.ToNumeric, old, old, 0u8) }
+        let _ = e.op(.Inc, v, old, 0u8, step)
+        e.at = t.at
+        e.set_property(o, name, k, v)
+        if dst != NO_ID { e.move_to(dst.to_u8(), if postfix { old } else { v }) }
+    } else { fail e.unsupported(t.at, "this assignment") }
+    e.f.top = mark
+}
+
+/// Store r[v] in a target: a name, a property or a nested pattern. `fresh` gives declared names their first value.
+fn Emitter.target(mut e: Emitter, id: u32, v: u8, fresh: bool) fails { Diag } {
+    let n = e.get(id)
+    let mark = e.f.top
+    match n.kind {
+        .Ident => { if fresh { e.init_name(n, v) } else { e.store_name(n, v)? } }
+        .Default => {
+            let t = e.alloc()?
+            e.op3(.Move, t, v, 0u8)
+            let skip = e.op(.JumpDefined, t, 0u8, 0u8, 0i32)
+            e.into(n.b, t)?
+            e.patch(skip)
+            e.target(n.a, t, fresh)?
+        }
+        .Member | .Index => {
+            if e.get(n.a).kind == .Super { fail e.unsupported(n.at, "super") }
+            let o = e.value(n.a)?
+            let name = if n.kind == .Member { n.b } else { e.literal_name(n.b) }
+            let k = if name == NO_ID { e.value(n.b)? } else { 0u8 }
+            e.at = n.at
+            e.set_property(o, name, k, v)
+        }
+        _ => e.pattern(id, v, fresh)?
+    }
+    e.f.top = mark
+}
+
+fn Emitter.pattern(mut e: Emitter, id: u32, v: u8, fresh: bool) fails { Diag } {
+    let n = e.get(id)
+    let _ = (v, fresh)
+    fail e.unsupported(n.at, "destructuring")
+}

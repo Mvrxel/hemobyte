@@ -1,0 +1,285 @@
+/// Parser: literals, parentheses, templates and property keys.
+namespace hb
+
+fn Parser.primary(mut p: Parser) -> u32 fails { Diag } {
+    let t = p.tok
+    let at = t.start
+    match t.kind {
+        .Num => { p.advance_literal(t)?; p.node(.Num, at, t.val, NO_ID) }
+        .Str => { p.advance_literal(t)?; p.node(.Str, at, t.val, NO_ID) }
+        .BigInt => { p.advance()?; p.node(.BigInt, at, t.val, NO_ID) }
+        .Template => p.template(false)?
+        .Slash | .SlashAssign => {
+            p.lex.seek(at)
+            p.tok = p.lex.next(true)?
+            let body = p.tok.val
+            p.advance()?
+            p.node(.Regex, at, body, NO_ID)
+        }
+        .KThis => { p.advance()?; p.implicit(.This, NAME_THIS, at) }
+        .KNull => { p.advance()?; p.node(.Null, at, NO_ID, NO_ID) }
+        .KTrue => { p.advance()?; p.node(.True, at, NO_ID, NO_ID) }
+        .KFalse => { p.advance()?; p.node(.False, at, NO_ID, NO_ID) }
+        .KFunction => p.function_expression(at, 0u32)?
+        .KClass => p.class_expression()?
+        .KSuper => p.super_expression()?
+        .KImport => { fail p.unsupported(at, "import expressions") }
+        .LParen => p.parenthesized()?
+        .LBracket => p.array_literal()?
+        .LBrace => p.object_literal()?
+        .Ident => {
+            if p.at_word(T_ASYNC) && p.async_function()? {
+                p.advance()?
+                return p.function_expression(at, CF_ASYNC)?
+            }
+            p.check_reserved(t)?
+            p.advance()?
+            p.name_node(t.val, at)
+        }
+        _ => { fail p.unexpected() }
+    }
+}
+
+fn Parser.advance_literal(mut p: Parser, t: Token) fails { Diag } {
+    if p.strict && (t.flags & TF_OCTAL) != 0u8 {
+        fail p.fail_at(t.start, if t.kind == .Num { "octal literals are deprecated in strict mode" } else { "octal escape sequences are not allowed in strict mode" })
+    }
+    p.advance()?
+}
+
+fn Parser.super_expression(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    p.advance()?
+    let f = p.tree.funs[p.this_function().to_u64()].flags
+    if p.at(.LParen) {
+        if (f & CF_DERIVED) == 0u32 { fail p.fail_at(p.tok.start, "super() is only valid in a derived class constructor") }
+    } else if p.at(.Dot) || p.at(.LBracket) {
+        if (f & (CF_METHOD | CF_CTOR | CF_GETTER | CF_SETTER)) == 0u32 { fail p.fail_at(p.tok.start, "'super' is only valid in a method") }
+    } else { fail p.fail_at(p.tok.start, "invalid use of 'super'") }
+    p.implicit(.Super, NAME_HOME, at)
+}
+
+/// `(...)`: an expression, or the parameters of an arrow function.
+fn Parser.parenthesized(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let m = p.mark()
+    let was = p.no_in
+    p.no_in = false
+    p.advance()?
+    // Set by what only a parameter list may contain: nothing at all, a rest element or a trailing comma.
+    let only_params = p.at(.RParen)
+    while !p.at(.RParen) {
+        let start = p.tok.start
+        if p.accept(.Ellipsis)? {
+            let v = p.assignment()?
+            let s = p.node(.Spread, start, v, NO_ID)
+            p.stack.push(s)
+            only_params = true
+            break
+        }
+        let v = p.assignment()?
+        p.stack.push(v)
+        if p.at(.RParen) { break }
+        p.expect(.Comma, ",")?
+        only_params = p.at(.RParen)
+    }
+    p.expect(.RParen, ")")?
+    p.no_in = was
+    if p.at(.Arrow) {
+        for i in m.stack..p.stack.len() { p.to_param(p.stack[i])? }
+        p.cover = NO_ID
+        return p.arrow(at, m, false)?
+    }
+    if only_params { fail p.unexpected() }
+    p.settle()?
+    let count = p.since(m.stack)
+    let e = p.stack[m.stack]
+    if count == 1u32 { p.stack.truncate(m.stack) }
+    else { let list = p.seal(m.stack); e = p.node(.Seq, at, list, count) }
+    p.tree.nodes[e.to_u64()].flags = p.get(e).flags | NF_PAREN
+    e
+}
+
+fn Parser.array_literal(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let was = p.no_in
+    p.no_in = false
+    p.advance()?
+    let mark = p.stack.len()
+    let flags = 0u16
+    while !p.at(.RBracket) {
+        let start = p.tok.start
+        if p.accept(.Comma)? {
+            let e = p.node(.Elision, start, NO_ID, NO_ID)
+            p.stack.push(e)
+            flags = flags | NF_OPT
+            continue
+        }
+        let spread = p.accept(.Ellipsis)?
+        let v = p.assignment()?
+        if spread { v = p.node(.Spread, start, v, NO_ID); flags = flags | NF_SPREAD }
+        p.stack.push(v)
+        if p.at(.RBracket) { break }
+        p.expect(.Comma, ",")?
+        if spread { flags = flags | NF_SHORTHAND }
+    }
+    p.advance()?
+    p.no_in = was
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    p.full(.Array, .Eof, flags, at, list, count, NO_ID, NO_ID)
+}
+
+fn Parser.object_literal(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let was = p.no_in
+    p.no_in = false
+    p.advance()?
+    let mark = p.stack.len()
+    let flags = 0u16
+    let protos = 0u32
+    while !p.at(.RBrace) {
+        let start = p.tok.start
+        let spread = p.accept(.Ellipsis)?
+        let e = NO_ID
+        if spread {
+            let v = p.assignment()?
+            e = p.node(.Spread, start, v, NO_ID)
+            flags = flags | NF_SPREAD
+        } else {
+            e = p.object_property()?
+            if (p.get(e).flags & NF_PROTO) != 0u16 { protos += 1u32 }
+        }
+        p.stack.push(e)
+        if p.at(.RBrace) { break }
+        p.expect(.Comma, ",")?
+        if spread { flags = flags | NF_SHORTHAND }
+    }
+    p.advance()?
+    p.no_in = was
+    if protos > 1u32 && !p.at(.Assign) { fail p.fail_at(at, "duplicate __proto__ property name") }
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    p.full(.Object, .Eof, flags, at, list, count, NO_ID, NO_ID)
+}
+
+/// Whether the current get, set, async or static is a modifier: a property name or `*` follows it.
+fn Parser.is_modifier(mut p: Parser) -> bool fails { Diag } {
+    let next = p.peek()?
+    !(next.kind is .Comma | .Colon | .LParen | .RBrace | .Assign | .Semi | .Eof)
+}
+
+/// Read a method's modifiers. Returns its function flags, 0 for a plain name.
+fn Parser.method_flags(mut p: Parser) -> u32 fails { Diag } {
+    if (p.at_word(T_GET) || p.at_word(T_SET)) && p.is_modifier()? {
+        let next = p.peek()?
+        if next.kind == .Star { return 0u32 }
+        let f = if p.at_word(T_GET) { CF_GETTER } else { CF_SETTER }
+        p.advance()?
+        return f
+    }
+    let f = 0u32
+    if p.at_word(T_ASYNC) && p.is_modifier()? {
+        let next = p.peek()?
+        if (next.flags & TF_NL) == 0u8 { p.advance()?; f = CF_ASYNC }
+    }
+    if p.accept(.Star)? { f = f | CF_GENERATOR }
+    if f != 0u32 { f | CF_METHOD } else { 0u32 }
+}
+
+/// Prop(key, value).
+fn Parser.object_property(mut p: Parser) -> u32 fails { Diag } {
+    let start = p.tok.start
+    let f = p.method_flags()?
+    let t = p.tok
+    let flags = if p.at(.LBracket) { NF_COMPUTED } else { 0u16 }
+    let key = p.property_key()?
+    if f != 0u32 || p.at(.LParen) {
+        let id = p.function(f | (if (f & (CF_GETTER | CF_SETTER)) == 0u32 { CF_METHOD } else { 0u32 }), p.key_text(key, flags), start)?
+        let value = p.node(.Func, start, id, NO_ID)
+        flags = flags | (if (f & CF_GETTER) != 0u32 { NF_GET } else if (f & CF_SETTER) != 0u32 { NF_SET } else { NF_METHOD })
+        return p.full(.Prop, .Eof, flags, start, key, value, NO_ID, NO_ID)
+    }
+    if p.accept(.Colon)? {
+        let value = p.assignment()?
+        if flags == 0u16 {
+            if p.get(key).kind == .Str && text_is(p.lex.texts[p.get(key).a.to_u64()], "__proto__") { flags = NF_PROTO }
+            else { let name = p.key_text(key, flags); p.name_value(value, name) }
+        }
+        return p.full(.Prop, .Eof, flags, start, key, value, NO_ID, NO_ID)
+    }
+    if t.kind != .Ident { fail p.fail_at(p.tok.start, "expecting ':'") }
+    p.check_reserved(t)?
+    let value = p.name_node(t.val, t.start)
+    if p.at(.Assign) {
+        let pending = if p.cover != NO_ID { p.cover } else { p.tok.start }
+        p.cover = NO_ID
+        p.advance()?
+        let v = p.assignment()?
+        p.settle()?
+        p.cover = pending
+        p.name_function(v, value)
+        value = p.full(.Assign, .Assign, 0u16, t.start, value, v, NO_ID, NO_ID)
+    }
+    p.full(.Prop, .Eof, NF_SHORTHAND, start, key, value, NO_ID, NO_ID)
+}
+
+/// A property name: Str for names and strings, Num, or any expression in brackets.
+fn Parser.property_key(mut p: Parser) -> u32 fails { Diag } {
+    let t = p.tok
+    if t.kind == .LBracket {
+        p.advance()?
+        let was = p.no_in
+        p.no_in = false
+        let outer = p.cover
+        p.cover = NO_ID
+        let e = p.assignment()?
+        p.settle()?
+        p.cover = outer
+        p.no_in = was
+        p.expect(.RBracket, "]")?
+        return e
+    }
+    if t.kind == .Num { p.advance_literal(t)?; return p.node(.Num, t.start, t.val, NO_ID) }
+    if t.kind == .Str { p.advance_literal(t)?; return p.node(.Str, t.start, t.val, NO_ID) }
+    if !(t.kind is .Ident | .BigInt) && !is_keyword(t.kind) { fail p.fail_at(t.start, "invalid property name") }
+    p.advance()?
+    p.node(.Str, t.start, t.val, NO_ID)
+}
+
+/// The text that names a function stored under this key, or NO_ID when only running code can tell.
+fn Parser.key_text(mut p: Parser, key: u32, flags: u16) -> u32 {
+    if (flags & NF_COMPUTED) != 0u16 { return NO_ID }
+    let k = p.get(key)
+    if k.kind == .Str { return k.a }
+    p.lex.texts.push(num_to_text(p.lex.nums[k.a.to_u64()]))
+    (p.lex.texts.len() - 1u64).to_u32()
+}
+
+/// Template: chunk, expression, chunk, ... Each chunk is a Str whose raw text follows its cooked text in Tree.texts.
+fn Parser.template(mut p: Parser, tagged: bool) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let mark = p.stack.len()
+    let was = p.no_in
+    p.no_in = false
+    loop {
+        let t = p.tok
+        let bad = (t.flags & TF_BAD_COOKED) != 0u8
+        if bad && !tagged { fail p.fail_at(t.start, "malformed escape sequence in string literal") }
+        let chunk = p.full(.Str, .Eof, if bad { NF_OPT } else { 0u16 }, t.start, t.val, NO_ID, NO_ID, NO_ID)
+        p.stack.push(chunk)
+        p.advance()?
+        if (t.flags & TF_TAIL) != 0u8 { break }
+        let e = p.expression()?
+        p.stack.push(e)
+        if !p.at(.RBrace) { fail p.fail_at(p.tok.start, "expected '}' after template expression") }
+        p.tok = p.lex.template_next()?
+    }
+    p.no_in = was
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    p.node(.Template, at, list, count)
+}
+
+fn Parser.class_declaration(mut p: Parser) -> u32 fails { Diag } { fail p.unsupported(p.tok.start, "class declarations") }
+fn Parser.class_expression(mut p: Parser) -> u32 fails { Diag } { fail p.unsupported(p.tok.start, "class expressions") }

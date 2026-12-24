@@ -1,0 +1,683 @@
+/// Source to syntax tree: tokens, scopes and statements. Names are declared while parsing and resolved at the end.
+namespace hb
+
+@derive(Copy)
+struct Ref { node: u32, scope: u32 }
+
+@derive(Copy)
+struct Label { name: u32, loop_label: bool }
+
+pub struct Parser {
+    lex: Lexer, tok: Token, prev_end: u32, tree: Tree
+    refs: Vec<Ref>, stack: Vec<u32>, labels: Vec<Label>, index: Map<u64, u32>
+    scope: u32, fun: u32
+    assigns: u32               // assignments parsed so far; a change means the text between had one
+    depth: u32, label_run: u64
+    cover: u32                 // where a pending `{a = 1}` needs to become a pattern
+    strict: bool, module: bool, no_in: bool, in_loop: bool, in_switch: bool
+    class_depth: u32, private_refs: Vec<(u32, u32)>
+}
+
+const MAX_NESTING: u32 = 600u32
+
+fn Parser.fail_at(p: Parser, at: u32, msg: str) -> Diag { Diag { kind: .Syntax, msg: msg.clone(), at } }
+fn Parser.unsupported(p: Parser, at: u32, msg: str) -> Diag { Diag { kind: .Unsupported, msg: msg.clone(), at } }
+
+fn Parser.spelling(p: Parser, t: Token) -> str {
+    if t.kind == .Eof { return "" }
+    std.text.from_utf8_slice(p.lex.src[t.start.to_u64()..t.end.to_u64()]) ?? "?"
+}
+fn Parser.unexpected(p: Parser) -> Diag {
+    let s = p.spelling(p.tok)
+    p.fail_at(p.tok.start, "unexpected token in expression: '${s}'")
+}
+
+fn Parser.advance(mut p: Parser) fails { Diag } {
+    p.prev_end = p.tok.end
+    p.tok = p.lex.next(false)?
+}
+/// The token after the current one, without consuming anything.
+fn Parser.peek(mut p: Parser) -> Token fails { Diag } {
+    let t = p.lex.next(false)?
+    p.lex.seek(p.tok.end)
+    t
+}
+@inline fn Parser.at(p: Parser, k: Tok) -> bool { p.tok.kind == k }
+fn Parser.accept(mut p: Parser, k: Tok) -> bool fails { Diag } {
+    if p.tok.kind != k { return false }
+    p.advance()?
+    true
+}
+fn Parser.expect(mut p: Parser, k: Tok, spelled: str) fails { Diag } {
+    if p.tok.kind != k { fail p.fail_at(p.tok.start, "expecting '${spelled}'") }
+    p.advance()?
+}
+@inline fn Parser.newline(p: Parser) -> bool { (p.tok.flags & TF_NL) != 0u8 }
+/// The current token is this contextual keyword, spelled without escapes.
+@inline fn Parser.at_word(p: Parser, word: u32) -> bool { p.tok.kind == .Ident && p.tok.val == word && (p.tok.flags & TF_ESCAPED) == 0u8 }
+
+fn Parser.ends_statement(p: Parser) -> bool { p.at(.Semi) || p.at(.RBrace) || p.at(.Eof) || p.newline() }
+fn Parser.semicolon(mut p: Parser) fails { Diag } {
+    if p.at(.Semi) { p.advance()?; return }
+    if !p.ends_statement() { fail p.fail_at(p.tok.start, "expecting ';'") }
+}
+
+fn Parser.enter(mut p: Parser) fails { Diag } {
+    p.depth += 1u32
+    if p.depth > MAX_NESTING { fail Diag { kind: .Limit, msg: "stack overflow", at: p.tok.start } }
+}
+
+// Nodes
+
+fn Parser.node(mut p: Parser, kind: Nk, at: u32, a: u32, b: u32) -> u32 { p.full(kind, .Eof, 0u16, at, a, b, NO_ID, NO_ID) }
+fn Parser.full(mut p: Parser, kind: Nk, op: Tok, flags: u16, at: u32, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let id = p.tree.nodes.len().to_u32()
+    p.tree.nodes.push(Node { kind, op, flags, at, a, b, c, d })
+    id
+}
+@inline fn Parser.get(p: Parser, id: u32) -> Node { p.tree.nodes[id.to_u64()] }
+@inline fn Parser.fun_flags(p: Parser) -> u32 { p.tree.funs[p.fun.to_u64()].flags }
+@inline fn Parser.since(p: Parser, mark: u64) -> u32 { (p.stack.len() - mark).to_u32() }
+/// Move stack[mark..] into a list and return its start. Read the count with `since` first.
+fn Parser.seal(mut p: Parser, mark: u64) -> u32 {
+    let start = p.tree.lists.len().to_u32()
+    for i in mark..p.stack.len() { p.tree.lists.push(p.stack[i]) }
+    p.stack.truncate(mark)
+    start
+}
+
+// Scopes
+
+fn Parser.open(mut p: Parser, kind: Sk) -> u32 {
+    let id = p.tree.scopes.len().to_u32()
+    p.tree.scopes.push(Scope { kind, parent: p.scope, func: p.fun, first: NO_ID, count: 0u32, bloom: 0u64, hoist_first: NO_ID, hoist_last: NO_ID })
+    p.scope = id
+    id
+}
+fn Parser.close(mut p: Parser) { p.scope = p.tree.scopes[p.scope.to_u64()].parent }
+
+@inline fn bloom_bit(name: u32) -> u64 { 1u64 << (name & 63u32).to_u64() }
+
+fn Parser.lookup(p: Parser, scope: u32, name: u32) -> u32 {
+    let s = p.tree.scopes[scope.to_u64()]
+    if (s.bloom & bloom_bit(name)) == 0u64 { return NO_ID }
+    if s.count > 8u32 { return p.index.lookup((scope.to_u64() << 32u64) | name.to_u64()) ?? NO_ID }
+    let b = s.first
+    while b != NO_ID {
+        let bind = p.tree.binds[b.to_u64()]
+        if bind.name == name { return b }
+        b = bind.next
+    }
+    NO_ID
+}
+
+fn Parser.add_bind(mut p: Parser, scope: u32, name: u32, kind: Bk, at: u32) -> u32 {
+    let id = p.tree.binds.len().to_u32()
+    let s = p.tree.scopes[scope.to_u64()]
+    p.tree.binds.push(Bind { name, kind, captured: false, assigned: false, tdz: false, scope, at, next: s.first, slot: NO_ID })
+    p.tree.scopes[scope.to_u64()].first = id
+    p.tree.scopes[scope.to_u64()].count = s.count + 1u32
+    p.tree.scopes[scope.to_u64()].bloom = s.bloom | bloom_bit(name)
+    let hi: u64 = scope.to_u64() << 32u64
+    if s.count == 8u32 {
+        let b = id
+        while b != NO_ID {
+            let bind = p.tree.binds[b.to_u64()]
+            p.index.insert(hi | bind.name.to_u64(), b)
+            b = bind.next
+        }
+    } else if s.count > 8u32 { p.index.insert(hi | name.to_u64(), id) }
+    id
+}
+
+const CLASH: str = "invalid redefinition of lexical identifier"
+
+/// Declare `name` in the current scope, or in its function's scope for var. `at` is the name's position.
+fn Parser.declare(mut p: Parser, name: u32, kind: Bk, at: u32) -> u32 fails { Diag } {
+    if p.strict && (name == T_EVAL || name == T_ARGUMENTS) { fail p.fail_at(at, "invalid variable name in strict mode") }
+    if kind == .Var { return p.declare_var(name, at)? }
+    let old = p.lookup(p.scope, name)
+    let scope = p.tree.scopes[p.scope.to_u64()]
+    if old != NO_ID {
+        let was = p.tree.binds[old.to_u64()].kind
+        if kind == .Func {
+            let top = scope.kind == .Function
+            if top && (was is .Var | .Func | .Param) {
+                if was == .Var { p.tree.binds[old.to_u64()].kind = .Func }
+                return old
+            }
+            if !top && was == .Func && !p.strict { return old }
+        }
+        if kind == .Param && was == .Param { return old }
+        fail p.fail_at(at, CLASH)
+    }
+    if is_lexical(kind) {
+        if name == T_LET { fail p.fail_at(at, "'let' is not a valid lexical identifier") }
+        // `catch (e) { let e }` is an error although the block has its own scope.
+        if scope.parent != NO_ID && p.tree.scopes[scope.parent.to_u64()].kind == .Catch && p.lookup(scope.parent, name) != NO_ID { fail p.fail_at(at, CLASH) }
+    }
+    p.add_bind(p.scope, name, kind, at)
+}
+
+fn Parser.declare_var(mut p: Parser, name: u32, at: u32) -> u32 fails { Diag } {
+    let s = p.scope
+    loop {
+        let scope = p.tree.scopes[s.to_u64()]
+        let old = p.lookup(s, name)
+        let was: Bk = if old == NO_ID { .Var } else { p.tree.binds[old.to_u64()].kind }
+        if scope.kind == .Function {
+            if old == NO_ID { return p.add_bind(s, name, .Var, at) }
+            if is_lexical(was) { fail p.fail_at(at, CLASH) }
+            return old
+        }
+        if old == NO_ID { let _ = p.add_bind(s, name, .Passed, at) }
+        else if !(was is .Passed | .CatchParam) { fail p.fail_at(at, CLASH) }
+        s = scope.parent
+    }
+}
+
+@inline fn Parser.refer(mut p: Parser, node: u32) { p.refs.push(Ref { node, scope: p.scope }) }
+
+fn Parser.name_node(mut p: Parser, name: u32, at: u32) -> u32 {
+    let id = p.node(.Ident, at, name, NO_ID)
+    p.refer(id)
+    id
+}
+/// `this`, `new.target` or a home object, looked up like any name so that arrows capture it.
+fn Parser.implicit(mut p: Parser, kind: Nk, name: u32, at: u32) -> u32 {
+    let id = p.node(kind, at, name, NO_ID)
+    p.refer(id)
+    id
+}
+
+// Program
+
+pub fn parse(move src: Vec<u8>, module: bool) -> Tree fails { Diag } {
+    let lex = Lexer.new(move src)?
+    lex.module = module
+    let p = Parser {
+        lex: move lex, tok: Token { kind: .Eof, flags: 0u8, val: 0u32, start: 0u32, end: 0u32 }, prev_end: 0u32
+        tree: Tree { nodes: [], lists: [], funs: [], scopes: [], binds: [], texts: [], nums: [], src: [] }
+        refs: [], stack: [], labels: [], index: Map.new<u64, u32>()
+        scope: NO_ID, fun: 0u32, assigns: 0u32, depth: 0u32, label_run: 0u64, cover: NO_ID
+        strict: module, module, no_in: false, in_loop: false, in_switch: false, class_depth: 0u32, private_refs: []
+    }
+    p.tree.funs.push(Fun {
+        flags: if module { CF_STRICT | CF_ASYNC } else { 0u32 }, name: NO_ID, parent: NO_ID, scope: 0u32, at: 0u32, end: 0u32
+        params: 0u32, param_count: 0u32, body: 0u32, body_count: 0u32, length: 0u16, simple: true, declared: false, script: true, args: false
+    })
+    let _ = p.open(.Function)
+    p.tok = p.lex.next(false)?
+    p.directives()?
+    let mark = p.stack.len()
+    while !p.at(.Eof) { let s = p.item()?; p.stack.push(s) }
+    let count = p.since(mark)
+    p.tree.funs[0u64].body = p.seal(mark)
+    p.tree.funs[0u64].body_count = count
+    p.tree.funs[0u64].end = p.tok.start
+    if p.strict { p.tree.funs[0u64].flags = p.tree.funs[0u64].flags | CF_STRICT }
+    p.resolve()
+    let Parser { tree, lex, .. } = move p
+    let Lexer { texts, nums, src, .. } = move lex
+    Tree { texts: move texts, nums: move nums, src: move src, ..move tree }
+}
+
+/// Look ahead over the leading string statements for "use strict". They are parsed again as expressions.
+fn Parser.directives(mut p: Parser) fails { Diag } {
+    let first = p.tok
+    let before = p.prev_end
+    let octal = NO_ID
+    while p.at(.Str) {
+        let t = p.tok
+        p.advance()?
+        if !p.ends_statement() { break }
+        if (t.flags & TF_OCTAL) != 0u8 && octal == NO_ID { octal = t.start }
+        if (t.flags & TF_ESCAPED) == 0u8 && t.end - t.start == 12u32 && p.lex.src[t.start.to_u64() + 1u64..t.end.to_u64() - 1u64] == b"use strict" { p.strict = true }
+        if p.at(.Semi) { p.advance()? }
+    }
+    if p.strict && octal != NO_ID { fail p.fail_at(octal, "octal escape sequences are not allowed in strict mode") }
+    p.tok = first
+    p.prev_end = before
+    p.lex.seek(first.end)
+}
+
+// Statements
+
+fn Parser.item(mut p: Parser) -> u32 fails { Diag } {
+    match p.tok.kind {
+        .KFunction => p.function_declaration(false)?
+        .KClass => p.class_declaration()?
+        .KConst => p.declaration(.KConst)?
+        .KImport => {
+            let next = p.peek()?
+            if next.kind is .LParen | .Dot { return p.statement()? }
+            if !p.module { fail p.unexpected() }
+            fail p.unsupported(p.tok.start, "import declarations")
+        }
+        .KExport => {
+            if !p.module { fail p.unexpected() }
+            fail p.unsupported(p.tok.start, "export declarations")
+        }
+        .Ident => {
+            if p.at_word(T_LET) && p.starts_binding()? { return p.declaration(.Ident)? }
+            if p.at_word(T_ASYNC) && p.async_function()? { return p.function_declaration(true)? }
+            p.statement()?
+        }
+        _ => p.statement()?
+    }
+}
+
+/// `let` begins a declaration when a binding follows it.
+fn Parser.starts_binding(mut p: Parser) -> bool fails { Diag } {
+    let next = p.peek()?
+    next.kind is .Ident | .LBracket | .LBrace
+}
+fn Parser.async_function(mut p: Parser) -> bool fails { Diag } {
+    let next = p.peek()?
+    next.kind == .KFunction && (next.flags & TF_NL) == 0u8
+}
+
+fn Parser.declaration(mut p: Parser, op: Tok) -> u32 fails { Diag } {
+    let id = p.variables(op)?
+    p.semicolon()?
+    id
+}
+
+/// `var`, `let` or `const` with its declarators, each an Assign node. op is KVar, Ident (let) or KConst.
+fn Parser.variables(mut p: Parser, op: Tok) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let kind: Bk = match op { .KVar => .Var, .KConst => .Const, _ => .Let }
+    p.advance()?
+    let mark = p.stack.len()
+    loop {
+        let start = p.tok.start
+        let first = p.tree.binds.len()
+        let target = p.binding(kind)?
+        // A lexical name is uninitialized inside its own initializer.
+        p.initialize(first, NO_ID)
+        let init = NO_ID
+        if p.accept(.Assign)? {
+            init = p.assignment()?
+            p.settle()?
+            p.name_function(init, target)
+        } else if !(p.no_in && (p.at(.KIn) || p.at_word(T_OF))) {
+            if p.get(target).kind != .Ident { fail p.fail_at(p.tok.start, "expecting '='") }
+            if op == .KConst { fail p.fail_at(p.tok.start, "missing initializer for const variable") }
+        }
+        p.initialize(first, p.prev_end)
+        let d = p.full(.Assign, .Assign, 0u16, start, target, init, NO_ID, NO_ID)
+        p.stack.push(d)
+        if !p.accept(.Comma)? { break }
+    }
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    p.full(.Var, op, 0u16, at, list, count, NO_ID, NO_ID)
+}
+
+/// Set where the lexical bindings that this scope gained since `first` become usable.
+fn Parser.initialize(mut p: Parser, first: u64, at: u32) {
+    for i in first..p.tree.binds.len() {
+        if is_lexical(p.tree.binds[i].kind) && p.tree.binds[i].scope == p.scope { p.tree.binds[i].at = at }
+    }
+}
+
+fn Parser.block(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    p.expect(.LBrace, "{")?
+    let scope = p.open(.Block)
+    let mark = p.stack.len()
+    while !p.at(.RBrace) {
+        if p.at(.Eof) { fail p.fail_at(p.tok.start, "expecting '}'") }
+        let s = p.item()?
+        p.stack.push(s)
+    }
+    p.advance()?
+    p.close()
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    p.full(.Block, .Eof, 0u16, at, list, count, scope, NO_ID)
+}
+
+/// The body of `if`, a loop or a label: no declarations, except sloppy functions where Annex B allows them.
+fn Parser.sub_statement(mut p: Parser, allow_function: bool) -> u32 fails { Diag } {
+    let lexical = "lexical declarations can't appear in single-statement context"
+    let function = "function declarations can't appear in single-statement context"
+    match p.tok.kind {
+        .KConst => { fail p.fail_at(p.tok.start, lexical) }
+        .KFunction => {
+            if p.strict || !allow_function { fail p.fail_at(p.tok.start, function) }
+            let at = p.tok.start
+            let scope = p.open(.Block)
+            let f = p.function_declaration(false)?
+            p.close()
+            let mark = p.stack.len()
+            p.stack.push(f)
+            let list = p.seal(mark)
+            return p.full(.Block, .Eof, 0u16, at, list, 1u32, scope, NO_ID)
+        }
+        .Ident => {
+            if p.at_word(T_LET) {
+                let next = p.peek()?
+                if next.kind == .LBracket || (next.flags & TF_NL) == 0u8 && (next.kind is .Ident | .LBrace) { fail p.fail_at(p.tok.start, lexical) }
+            }
+            if p.at_word(T_ASYNC) && p.async_function()? { fail p.fail_at(p.tok.start, function) }
+        }
+        _ => {}
+    }
+    p.statement()?
+}
+
+fn Parser.condition(mut p: Parser) -> u32 fails { Diag } {
+    p.expect(.LParen, "(")?
+    let e = p.expression()?
+    p.expect(.RParen, ")")?
+    e
+}
+
+fn Parser.loop_body(mut p: Parser) -> u32 fails { Diag } {
+    let was = p.in_loop
+    p.in_loop = true
+    let b = p.sub_statement(false)?
+    p.in_loop = was
+    b
+}
+
+fn Parser.statement(mut p: Parser) -> u32 fails { Diag } {
+    p.enter()?
+    let s = p.statement_inner()?
+    p.depth -= 1u32
+    s
+}
+
+fn Parser.statement_inner(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    // Every label stacked directly on a loop is a target for `continue`.
+    let run = p.label_run
+    p.label_run = 0u64
+    if run != 0u64 && (p.tok.kind is .KFor | .KWhile | .KDo) {
+        for i in p.labels.len() - run..p.labels.len() { p.labels[i].loop_label = true }
+    }
+    match p.tok.kind {
+        .LBrace => p.block()?
+        .Semi => { p.advance()?; p.node(.Empty, at, NO_ID, NO_ID) }
+        .KVar => p.declaration(.KVar)?
+        .KIf => {
+            p.advance()?
+            let c = p.condition()?
+            let t = p.sub_statement(true)?
+            let e = NO_ID
+            if p.accept(.KElse)? { e = p.sub_statement(true)? }
+            p.full(.If, .Eof, 0u16, at, c, t, e, NO_ID)
+        }
+        .KWhile => {
+            p.advance()?
+            let c = p.condition()?
+            let b = p.loop_body()?
+            p.node(.While, at, c, b)
+        }
+        .KDo => {
+            p.advance()?
+            let b = p.loop_body()?
+            p.expect(.KWhile, "while")?
+            let c = p.condition()?
+            if p.at(.Semi) { p.advance()? }
+            p.node(.DoWhile, at, b, c)
+        }
+        .KFor => p.for_statement()?
+        .KReturn => {
+            if p.tree.funs[p.fun.to_u64()].script { fail p.fail_at(at, "return not in a function") }
+            p.advance()?
+            let v = NO_ID
+            if !p.ends_statement() { v = p.expression()? }
+            p.semicolon()?
+            p.node(.Return, at, v, NO_ID)
+        }
+        .KBreak | .KContinue => p.jump_statement()?
+        .KThrow => {
+            p.advance()?
+            if p.newline() { fail p.fail_at(p.tok.start, "line terminator not allowed after throw") }
+            let v = p.expression()?
+            p.semicolon()?
+            p.node(.Throw, at, v, NO_ID)
+        }
+        .KTry => p.try_statement()?
+        .KSwitch => p.switch_statement()?
+        .KDebugger => { p.advance()?; p.semicolon()?; p.node(.Empty, at, NO_ID, NO_ID) }
+        .KWith => {
+            if p.strict { fail p.fail_at(at, "invalid keyword: with") }
+            fail p.unsupported(at, "with statement")
+        }
+        .KFunction => { fail p.fail_at(at, "function declarations can't appear in single-statement context") }
+        .KClass => { fail p.fail_at(at, "class declarations can't appear in single-statement context") }
+        .Ident => {
+            let next = p.peek()?
+            if next.kind != .Colon { return p.expression_statement()? }
+            p.check_reserved(p.tok)?
+            let name = p.tok.val
+            for l in p.labels { if l.name == name { fail p.fail_at(at, "duplicate label name") } }
+            p.advance()?
+            p.advance()?
+            p.labels.push(Label { name, loop_label: false })
+            p.label_run = run + 1u64
+            let body = p.sub_statement(true)?
+            p.label_run = 0u64
+            p.labels.truncate(p.labels.len() - 1u64)
+            p.node(.Labeled, at, name, body)
+        }
+        _ => p.expression_statement()?
+    }
+}
+
+fn Parser.expression_statement(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let e = p.expression()?
+    p.semicolon()?
+    p.node(.Expr, at, e, NO_ID)
+}
+
+fn Parser.jump_statement(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let is_break = p.at(.KBreak)
+    p.advance()?
+    let name = NO_ID
+    if p.at(.Ident) && !p.newline() {
+        name = p.tok.val
+        let found = false
+        for l in p.labels { if l.name == name && (is_break || l.loop_label) { found = true } }
+        if !found { fail p.fail_at(p.tok.start, "break/continue label not found") }
+        p.advance()?
+    } else if is_break { if !p.in_loop && !p.in_switch { fail p.fail_at(p.tok.start, "break must be inside loop or switch") } }
+    else if !p.in_loop { fail p.fail_at(p.tok.start, "continue must be inside loop") }
+    p.semicolon()?
+    let kind: Nk = if is_break { .Break } else { .Continue }
+    p.node(kind, at, name, NO_ID)
+}
+
+fn Parser.try_statement(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    p.advance()?
+    let body = p.block()?
+    let handler = NO_ID
+    let last = NO_ID
+    if p.at(.KCatch) {
+        let start = p.tok.start
+        p.advance()?
+        let scope = p.open(.Catch)
+        let param = NO_ID
+        if p.accept(.LParen)? {
+            let first = p.tree.binds.len()
+            // Only a plain identifier may be redeclared with var in the body.
+            let kind: Bk = if p.at(.Ident) { .CatchParam } else { .Let }
+            param = p.binding(kind)?
+            p.initialize(first, p.prev_end)
+            p.expect(.RParen, ")")?
+        }
+        let b = p.block()?
+        p.close()
+        handler = p.full(.Catch, .Eof, 0u16, start, param, b, scope, NO_ID)
+    }
+    if p.accept(.KFinally)? { last = p.block()? }
+    if handler == NO_ID && last == NO_ID { fail p.fail_at(p.tok.start, "expecting catch or finally") }
+    p.full(.Try, .Eof, 0u16, at, body, handler, last, NO_ID)
+}
+
+fn Parser.switch_statement(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    p.advance()?
+    let value = p.condition()?
+    p.expect(.LBrace, "{")?
+    let scope = p.open(.Switch)
+    let was = p.in_switch
+    p.in_switch = true
+    let has_default = false
+    let mark = p.stack.len()
+    while !p.at(.RBrace) {
+        let start = p.tok.start
+        let check = NO_ID
+        if p.accept(.KCase)? { check = p.expression()? }
+        else if p.accept(.KDefault)? {
+            if has_default { fail p.fail_at(start, "duplicate default") }
+            has_default = true
+        } else { fail p.fail_at(p.tok.start, "invalid switch statement") }
+        p.expect(.Colon, ":")?
+        let inner = p.stack.len()
+        while !(p.at(.KCase) || p.at(.KDefault) || p.at(.RBrace)) {
+            if p.at(.Eof) { fail p.fail_at(p.tok.start, "expecting '}'") }
+            let s = p.item()?
+            p.stack.push(s)
+        }
+        let count = p.since(inner)
+        let list = p.seal(inner)
+        let c = p.full(.Case, .Eof, 0u16, start, check, list, count, NO_ID)
+        p.stack.push(c)
+    }
+    p.advance()?
+    p.in_switch = was
+    p.close()
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    p.full(.Switch, .Eof, 0u16, at, value, list, count, scope)
+}
+
+/// Scoped(For | ForIn | ForOf). The scope holds the head's lexical names.
+fn Parser.for_statement(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    p.advance()?
+    let is_await = false
+    if p.at_word(T_AWAIT) {
+        if !p.awaits() { fail p.fail_at(p.tok.start, "for await is only valid in asynchronous functions") }
+        is_await = true
+        p.advance()?
+    }
+    p.expect(.LParen, "(")?
+    let scope = p.open(.Loop)
+    let start = p.tok
+    let init = NO_ID
+    let declared = p.at(.KVar) || p.at(.KConst) || p.at_word(T_LET) && p.starts_binding()?
+    let first = p.tree.binds.len()
+    p.no_in = true
+    let word = p.tok.kind
+    if declared { init = p.variables(word)? }
+    else if !p.at(.Semi) { init = p.sequence()? }
+    p.no_in = false
+    let is_of = p.at_word(T_OF)
+    if init != NO_ID && (is_of || p.at(.KIn)) {
+        p.for_target(init, declared, is_of)?
+        if is_of && !is_await && start.kind == .Ident && start.val == T_ASYNC && (start.flags & TF_ESCAPED) == 0u8 && p.get(init).kind == .Ident {
+            fail p.fail_at(start.start, "'for of' expression cannot start with 'async'")
+        }
+        p.advance()?
+        // The loop variable is uninitialized while the subject is evaluated.
+        p.initialize(first, NO_ID)
+        let subject = if is_of { p.assignment()? } else { p.expression()? }
+        p.settle()?
+        p.initialize(first, p.tok.start)
+        p.expect(.RParen, ")")?
+        let body = p.loop_body()?
+        p.close()
+        let kind: Nk = if is_of { .ForOf } else { .ForIn }
+        let n = p.full(kind, .Eof, if is_await { NF_ASYNC } else { 0u16 }, at, init, subject, body, NO_ID)
+        return p.node(.Scoped, at, n, scope)
+    }
+    p.settle()?
+    if is_await { fail p.fail_at(p.tok.start, "'for await' loop should be used with 'of'") }
+    p.expect(.Semi, ";")?
+    let check = if p.at(.Semi) { NO_ID } else { p.expression()? }
+    p.expect(.Semi, ";")?
+    let update = if p.at(.RParen) { NO_ID } else { p.expression()? }
+    p.expect(.RParen, ")")?
+    let body = p.loop_body()?
+    p.close()
+    let n = p.full(.For, .Eof, 0u16, at, init, check, update, body)
+    p.node(.Scoped, at, n, scope)
+}
+
+fn Parser.for_target(mut p: Parser, init: u32, declared: bool, is_of: bool) fails { Diag } {
+    let bad = "invalid for in/of left hand-side"
+    if !declared {
+        if !(p.get(init).kind is .Ident | .Member | .Index | .Private | .Array | .Object | .ArrayPat | .ObjectPat) { fail p.fail_at(p.tok.start, bad) }
+        p.cover = NO_ID
+        return p.to_target(init)?
+    }
+    let v = p.get(init)
+    if v.b != 1u32 { fail p.fail_at(p.tok.start, bad) }
+    let decl = p.get(p.tree.lists[v.a.to_u64()])
+    if decl.b != NO_ID && (is_of || p.strict || v.op != .KVar || p.get(decl.a).kind != .Ident) {
+        let word = if is_of { "of" } else { "in" }
+        fail p.fail_at(p.tok.start, "a declaration in the head of a for-${word} loop can't have an initializer")
+    }
+}
+
+// Resolution
+
+/// Point every name at its binding (node.b), or NO_ID for a global, and note captures and early uses.
+fn Parser.resolve(mut p: Parser) {
+    for i in 0u64..p.refs.len() {
+        let r = p.refs[i]
+        let n = p.get(r.node)
+        let from = p.tree.scopes[r.scope.to_u64()].func
+        let found = p.find_binding(r.scope, n.a)
+        p.tree.nodes[r.node.to_u64()].b = found
+        if found == NO_ID { continue }
+        let bind = p.tree.binds[found.to_u64()]
+        let home = p.tree.scopes[bind.scope.to_u64()]
+        if home.func != from { p.tree.binds[found.to_u64()].captured = true }
+        if (n.flags & NF_WRITE) != 0u16 { p.tree.binds[found.to_u64()].assigned = true }
+        if !is_lexical(bind.kind) { continue }
+        let safe = n.at >= bind.at && home.kind != .Switch
+        let f = from
+        // A closure made after initialization is safe. A hoisted declaration may run before it.
+        while safe && f != home.func {
+            let fun = p.tree.funs[f.to_u64()]
+            safe = !fun.declared && fun.at >= bind.at
+            f = fun.parent
+        }
+        if !safe {
+            p.tree.nodes[r.node.to_u64()].flags = n.flags | NF_TDZ
+            p.tree.binds[found.to_u64()].tdz = true
+        }
+    }
+}
+
+fn Parser.find_binding(mut p: Parser, scope: u32, name: u32) -> u32 {
+    let s = scope
+    while s != NO_ID {
+        let b = p.lookup(s, name)
+        if b != NO_ID && p.tree.binds[b.to_u64()].kind != .Passed { return b }
+        let at = p.tree.scopes[s.to_u64()]
+        if at.kind == .Function {
+            let f = p.tree.funs[at.func.to_u64()]
+            if (f.flags & CF_ARROW) == 0u32 {
+                if name == NAME_THIS { return p.add_bind(s, name, .This, 0u32) }
+                if name == NAME_NEW_TARGET { return p.add_bind(s, name, .NewTarget, 0u32) }
+                if name == NAME_HOME { return p.add_bind(s, name, .Home, 0u32) }
+                if name == T_ARGUMENTS && !f.script {
+                    p.tree.funs[at.func.to_u64()].args = true
+                    return p.add_bind(s, name, .Args, 0u32)
+                }
+            }
+        }
+        s = at.parent
+    }
+    NO_ID
+}

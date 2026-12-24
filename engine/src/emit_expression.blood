@@ -1,0 +1,455 @@
+/// Emitter: expressions.
+namespace hb
+
+/// The register holding the value: a local's own register when that is enough, else a new temporary.
+fn Emitter.value(mut e: Emitter, id: u32) -> u8 fails { Diag } {
+    let n = e.get(id)
+    if n.kind is .Ident | .This | .NewTarget {
+        if e.locate(n.b) is .Reg(r) {
+            if (n.flags & NF_TDZ) != 0u16 { e.at = n.at; e.check_init(r, n.a) }
+            return r
+        }
+    }
+    let target = if n.kind == .Assign || n.kind == .Update && (n.flags & NF_PREFIX) != 0u16 { e.direct(e.get(n.a)) } else { NO_ID }
+    if target != NO_ID { e.discard(id)?; return target.to_u8() }
+    let t = e.alloc()?
+    e.into(id, t)?
+    t
+}
+
+/// Like value, but safe to keep while a later operand assigns to a local.
+fn Emitter.operand(mut e: Emitter, id: u32, later: bool) -> u8 fails { Diag } {
+    let mark = e.f.top
+    let r = e.value(id)?
+    if !later || r.to_u32() >= mark { return r }
+    let t = e.alloc()?
+    e.op3(.Move, t, r, 0u8)
+    t
+}
+
+/// Whether into(id, dst) writes dst only as its last step, so dst may be a variable the expression reads.
+fn Emitter.writes_last(e: Emitter, id: u32) -> bool {
+    e.get(id).kind is .Num | .Str | .Null | .True | .False | .Ident | .This | .Binary | .Member | .Index | .Call | .New | .Func
+}
+
+fn small_int(x: f64) -> Option<i32> {
+    let v = Value.num(x)
+    if v.is_int() { .Some(v.as_int()) } else { .None }
+}
+
+fn Emitter.into(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
+    let n = e.get(id)
+    let mark = e.f.top
+    match n.kind {
+        .Num => {
+            let x = e.tree.nums[n.a.to_u64()]
+            match small_int(x) {
+                .Some(i) => e.op1(.LoadInt, dst, i)
+                .None => { let c = e.constant(Value.num(x)); e.op1(.LoadConst, dst, c) }
+            }
+        }
+        .Str => { let c = e.text(n.a); e.op1(.LoadConst, dst, c) }
+        .Null => e.misc(dst, M_NULL)
+        .True => e.misc(dst, M_TRUE)
+        .False => e.misc(dst, M_FALSE)
+        .Ident | .This | .NewTarget => e.load_name(n, dst)
+        .Template => e.template(n, dst)?
+        .Array => e.array(n, dst)?
+        .Object => e.object(n, dst)?
+        .Func => { e.at = n.at; e.closure(n.a, dst)? }
+        .Unary => e.unary(n, dst)?
+        .Update => e.update(n, dst.to_u32())?
+        .Binary => e.binary(n, dst)?
+        .Logical => {
+            e.into(n.a, dst)?
+            let skip = e.op(match n.op { .AmpAmp => .JumpFalse, .PipePipe => .JumpTrue, _ => .JumpNullish }, dst, 0u8, 0u8, 0i32)
+            if n.op == .QQ {
+                // JumpNullish leaves for the right operand, so step over it.
+                let end = e.jump()
+                e.patch(skip)
+                skip = end
+            }
+            e.into(n.b, dst)?
+            e.patch(skip)
+        }
+        .Assign => e.assign(n, dst.to_u32())?
+        .Cond => {
+            let other: Vec<u32> = []
+            e.branch(n.a, false, mut other)?
+            e.f.top = mark
+            e.into(n.b, dst)?
+            let end = e.jump()
+            e.patch_all(other, e.here())
+            e.into(n.c, dst)?
+            e.patch(end)
+        }
+        .Call => e.call(n, dst)?
+        .New => {
+            let base = e.alloc_many(2u32)?
+            e.into(n.a, base)?
+            e.misc(base + 1u8, M_UNDEF)
+            let count = e.arguments(n)?
+            e.at = n.at
+            let _ = e.op(.New, dst, base, count, 0i32)
+        }
+        .Member => {
+            if e.get(n.a).kind == .Super { fail e.unsupported(n.at, "super") }
+            let o = e.value(n.a)?
+            e.link(n, o)
+            e.at = n.at
+            e.get_field(dst, o, n.b)
+        }
+        .Index => {
+            if e.get(n.a).kind == .Super { fail e.unsupported(n.at, "super") }
+            let o = e.operand(n.a, (n.flags & NF_LATER) != 0u16)?
+            e.link(n, o)
+            e.get_index(n, dst, o)?
+        }
+        .Chain => {
+            let outer = std.mem.take(mut e.f.chain)
+            e.into(n.a, dst)?
+            let end = e.jump()
+            let short = std.mem.replace(mut e.f.chain, move outer)
+            e.patch_all(short, e.here())
+            e.misc(dst, M_UNDEF)
+            e.patch(end)
+        }
+        .Seq => {
+            for i in 0u32..n.b - 1u32 { e.discard(e.item(n.a, i))? }
+            e.into(e.item(n.a, n.b - 1u32), dst)?
+        }
+        .Regex => { fail e.unsupported(n.at, "RegExp") }
+        .BigInt => { fail e.unsupported(n.at, "BigInt") }
+        .Tagged => { fail e.unsupported(n.at, "tagged templates") }
+        .Super => { fail e.unsupported(n.at, "super") }
+        .Private | .PrivateIn => { fail e.unsupported(n.at, "private names") }
+        .Yield | .YieldStar => { fail e.unsupported(n.at, "generators") }
+        .Await => { fail e.unsupported(n.at, "await") }
+        _ => { fail e.unsupported(n.at, "this expression") }
+    }
+    e.f.top = mark
+}
+
+/// Evaluate for its effects only.
+fn Emitter.discard(mut e: Emitter, id: u32) fails { Diag } {
+    let n = e.get(id)
+    let mark = e.f.top
+    match n.kind {
+        .Num | .Str | .Null | .True | .False | .This | .Func => {}
+        .Assign => e.assign(n, NO_ID)?
+        .Update => e.update(n, NO_ID)?
+        .Seq => { for i in 0u32..n.b { e.discard(e.item(n.a, i))? } }
+        .Logical | .Cond => {
+            let skip: Vec<u32> = []
+            if n.op == .QQ { let _ = e.value(id)? }
+            else {
+                e.branch(n.a, n.kind == .Logical && n.op == .PipePipe, mut skip)?
+                e.f.top = mark
+                e.discard(n.b)?
+                if n.kind == .Cond {
+                    let end = e.jump()
+                    e.patch_all(skip, e.here())
+                    e.discard(n.c)?
+                    e.patch(end)
+                } else { e.patch_all(skip, e.here()) }
+            }
+        }
+        _ => { let _ = e.value(id)? }
+    }
+    e.f.top = mark
+}
+
+fn binary_op(k: Tok) -> Op {
+    match k {
+        .Plus | .PlusAssign => .Add
+        .Minus | .MinusAssign => .Sub
+        .Star | .StarAssign => .Mul
+        .Slash | .SlashAssign => .Div
+        .Percent | .PercentAssign => .Rem
+        .StarStar | .StarStarAssign => .Pow
+        .Amp | .AmpAssign => .And
+        .Pipe | .PipeAssign => .Or
+        .Caret | .CaretAssign => .Xor
+        .Shl | .ShlAssign => .Shl
+        .Sar | .SarAssign => .Sar
+        .Shr | .ShrAssign => .Shr
+        .Lt => .Lt
+        .Le => .Le
+        .Gt => .Gt
+        .Ge => .Ge
+        .EqEq => .Eq
+        .Ne => .Ne
+        .EqEqEq => .SEq
+        .NeEq => .SNe
+        .KIn => .In
+        _ => .InstanceOf
+    }
+}
+
+fn Emitter.binary(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    let l = e.operand(n.a, (n.flags & NF_LATER) != 0u16)?
+    e.apply(n, l, n.b, dst)?
+}
+/// dst = r[l] op the expression `right`.
+fn Emitter.apply(mut e: Emitter, n: Node, l: u8, right: u32, dst: u8) fails { Diag } {
+    let op = binary_op(n.op)
+    let r = e.get(right)
+    if (op is .Add | .Sub) && r.kind == .Num {
+        if small_int(e.tree.nums[r.a.to_u64()]) is .Some(i) {
+            e.at = n.at
+            let _ = e.op(if op == .Add { .AddInt } else { .SubInt }, dst, l, 0u8, i)
+            return
+        }
+    }
+    let v = e.value(right)?
+    e.at = n.at
+    e.op3(op, dst, l, v)
+}
+
+fn Emitter.unary(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    let a = e.get(n.a)
+    let op: Op = match n.op {
+        .Bang => .Not
+        .Tilde => .BitNot
+        .Plus => .ToNumber
+        .Minus => .Neg
+        .KTypeof => {
+            if a.kind == .Ident && e.is_script_name(a.b) {
+                e.at = a.at
+                let s = e.site(a.a)
+                e.op1(.GlobalTypeof, dst, s)
+                return
+            }
+            .TypeOf
+        }
+        .KVoid => { e.discard(n.a)?; e.misc(dst, M_UNDEF); return }
+        _ => return e.delete(n, dst)?
+    }
+    let v = e.value(n.a)?
+    e.at = n.at
+    e.op3(op, dst, v, 0u8)
+}
+
+fn Emitter.delete(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    let a = e.get(n.a)
+    if a.kind == .Chain {
+        let outer = std.mem.take(mut e.f.chain)
+        e.delete(Node { a: a.a, ..n }, dst)?
+        let end = e.jump()
+        let short = std.mem.replace(mut e.f.chain, move outer)
+        e.patch_all(short, e.here())
+        e.misc(dst, M_TRUE)
+        e.patch(end)
+        return
+    }
+    if a.kind == .Member {
+        let o = e.value(a.a)?
+        e.link(a, o)
+        e.at = a.at
+        let s = e.site(a.b)
+        let _ = e.op(.DelField, dst, o, 0u8, s)
+        return
+    }
+    if a.kind == .Index {
+        let o = e.operand(a.a, (a.flags & NF_LATER) != 0u16)?
+        e.link(a, o)
+        let k = e.value(a.b)?
+        e.at = a.at
+        e.op3(.DelElem, dst, o, k)
+        return
+    }
+    if a.kind == .Ident {
+        if !e.is_script_name(a.b) { e.misc(dst, M_FALSE); return }
+        fail e.unsupported(a.at, "delete of a global variable")
+    }
+    e.discard(n.a)?
+    e.misc(dst, M_TRUE)
+}
+
+/// Jump, adding to `out`, when the truth of an expression equals `sense`. Otherwise fall through.
+fn Emitter.branch(mut e: Emitter, id: u32, sense: bool, mut out: Vec<u32>) fails { Diag } {
+    let n = e.get(id)
+    let mark = e.f.top
+    match n.kind {
+        .True => { if sense { out.push(e.jump()) }; return }
+        .False => { if !sense { out.push(e.jump()) }; return }
+        .Unary if n.op == .Bang => return e.branch(n.a, !sense, mut out)?
+        .Logical if n.op != .QQ => {
+            // For && a false operand decides the result, for || a true one.
+            let decides = n.op == .PipePipe
+            if sense == decides {
+                e.branch(n.a, sense, mut out)?
+                e.branch(n.b, sense, mut out)?
+            } else {
+                let skip: Vec<u32> = []
+                e.branch(n.a, decides, mut skip)?
+                e.branch(n.b, sense, mut out)?
+                e.patch_all(skip, e.here())
+            }
+            return
+        }
+        .Binary if precedence(n.op) == 7u8 || (n.op is .Lt | .Le | .Gt | .Ge) => {
+            let l = e.operand(n.a, (n.flags & NF_LATER) != 0u16)?
+            let r = e.value(n.b)?
+            e.at = n.at
+            let want = if n.op is .Ne | .NeEq { !sense } else { sense }
+            let op: Op = match n.op { .Lt => .JumpLt, .Le => .JumpLe, .Gt => .JumpGt, .Ge => .JumpGe, .EqEq | .Ne => .JumpEq, _ => .JumpSEq }
+            out.push(e.op(op, l, r, if want { 1u8 } else { 0u8 }, 0i32))
+        }
+        _ => {
+            let v = e.value(id)?
+            out.push(e.op(if sense { .JumpTrue } else { .JumpFalse }, v, 0u8, 0u8, 0i32))
+        }
+    }
+    e.f.top = mark
+}
+
+fn Emitter.template(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    let t = e.alloc()?
+    let part = e.alloc()?
+    let started = false
+    for i in 0u32..n.b {
+        let id = e.item(n.a, i)
+        let c = e.get(id)
+        if i % 2u32 == 0u32 {
+            // Skip empty chunks, except the first: it makes the result a string even with one expression.
+            if e.tree.texts[c.a.to_u64()].len() == 0u64 && n.b > 1u32 { continue }
+            e.into(id, if started { part } else { t })?
+        } else {
+            let into = if started { part } else { t }
+            e.into(id, into)?
+            e.at = c.at
+            e.op3(.ToStr, into, into, 0u8)
+        }
+        if started { e.op3(.Add, t, t, part) }
+        started = true
+    }
+    e.move_to(dst, t)
+}
+
+// Properties and calls
+
+/// An optional link leaves the chain when the value before it is null or undefined.
+fn Emitter.link(mut e: Emitter, n: Node, o: u8) {
+    if (n.flags & NF_OPT) != 0u16 { let j = e.op(.JumpNullish, o, 0u8, 0u8, 0i32); e.f.chain.push(j) }
+}
+fn Emitter.get_field(mut e: Emitter, dst: u8, o: u8, name: u32) {
+    let s = e.site(name)
+    let op: Op = if text_is(e.tree.texts[name.to_u64()], "length") { .GetLength } else { .GetField }
+    let _ = e.op(op, dst, o, 0u8, s)
+}
+/// The property name when an index is a string literal such as a["b"]. A literal that spells an array index is not.
+fn Emitter.literal_name(e: Emitter, key: u32) -> u32 {
+    let k = e.get(key)
+    if k.kind == .Str && e.tree.texts[k.a.to_u64()].array_index() is .None { k.a } else { NO_ID }
+}
+fn Emitter.get_index(mut e: Emitter, n: Node, dst: u8, o: u8) fails { Diag } {
+    let name = e.literal_name(n.b)
+    if name != NO_ID { e.at = n.at; e.get_field(dst, o, name); return }
+    let k = e.value(n.b)?
+    e.at = n.at
+    e.op3(.GetElem, dst, o, k)
+}
+
+/// Arguments in the registers after the ones just allocated. Returns how many.
+fn Emitter.arguments(mut e: Emitter, n: Node) -> u8 fails { Diag } {
+    if (n.flags & NF_SPREAD) != 0u16 { fail e.unsupported(n.at, "spread arguments") }
+    for i in 0u32..n.c { let r = e.alloc()?; e.into(e.item(n.b, i), r)? }
+    n.c.to_u8()
+}
+
+/// Put a callee and its `this` in r[base] and r[base + 1].
+fn Emitter.callee(mut e: Emitter, id: u32, base: u8) fails { Diag } {
+    let c = e.get(id)
+    let mark = e.f.top
+    if c.kind is .Member | .Index {
+        if e.get(c.a).kind == .Super { fail e.unsupported(c.at, "super") }
+        e.into(c.a, base + 1u8)?
+        e.link(c, base + 1u8)
+        e.at = c.at
+        if c.kind == .Member { e.get_field(base, base + 1u8, c.b) } else { e.get_index(c, base, base + 1u8)? }
+    } else if c.kind == .Chain {
+        let outer = std.mem.take(mut e.f.chain)
+        e.callee(c.a, base)?
+        let end = e.jump()
+        let short = std.mem.replace(mut e.f.chain, move outer)
+        e.patch_all(short, e.here())
+        e.op3(.Fill, base, 2u8, 0u8)
+        e.patch(end)
+    } else {
+        if c.kind == .Super { fail e.unsupported(c.at, "super") }
+        e.into(id, base)?
+        e.misc(base + 1u8, M_UNDEF)
+    }
+    e.f.top = mark
+}
+fn Emitter.call(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    let base = e.alloc_many(2u32)?
+    e.callee(n.a, base)?
+    e.link(n, base)
+    let count = e.arguments(n)?
+    e.at = n.at
+    let _ = e.op(.Call, dst, base, count, 0i32)
+}
+
+// Literals
+
+fn Emitter.array(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    if (n.flags & NF_SPREAD) != 0u16 { fail e.unsupported(n.at, "spread elements") }
+    let t = e.alloc()?
+    let made = false
+    let i = 0u32
+    while i < n.b || !made {
+        let mark = e.f.top
+        let count = std.num.min(n.b - i, 32u32)
+        let first = if count == 0u32 { t } else { e.alloc_many(count)? }
+        for j in 0u32..count {
+            let id = e.item(n.a, i + j)
+            let r = first + j.to_u8()
+            if e.get(id).kind == .Elision { e.misc(r, M_HOLE) } else { e.into(id, r)? }
+        }
+        e.at = n.at
+        let _ = e.op(if made { .ArrayPush } else { .NewArray }, t, first, count.to_u8(), 0i32)
+        made = true
+        i += count
+        e.f.top = mark
+    }
+    e.move_to(dst, t)
+}
+
+fn Emitter.object(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    let o = e.alloc()?
+    e.at = n.at
+    e.op1(.NewObject, o, 0i32)
+    for i in 0u32..n.b {
+        let p = e.get(e.item(n.a, i))
+        let mark = e.f.top
+        if p.kind == .Spread {
+            let v = e.value(p.a)?
+            e.at = p.at
+            e.op3(.CopyProps, o, v, 0u8)
+        } else if (p.flags & NF_PROTO) != 0u16 {
+            let v = e.value(p.b)?
+            e.op3(.SetProto, o, v, 0u8)
+        } else {
+            let accessor = p.flags & (NF_GET | NF_SET)
+            let name = if (p.flags & NF_COMPUTED) != 0u16 { NO_ID } else { e.literal_name(p.a) }
+            if name != NO_ID && accessor == 0u16 {
+                let v = e.value(p.b)?
+                e.at = p.at
+                let s = e.site(name)
+                let _ = e.op(.DefField, o, v, 0u8, s)
+            } else {
+                let k = e.alloc()?
+                e.into(p.a, k)?
+                if (p.flags & NF_COMPUTED) != 0u16 { e.op3(.ToKey, k, k, 0u8) }
+                let v = e.value(p.b)?
+                e.at = p.at
+                if accessor == 0u16 { e.op3(.DefElem, o, k, v) }
+                else { let _ = e.op(.DefAccessor, o, k, v, if accessor == NF_GET { 5i32 } else { 6i32 }) }
+            }
+        }
+        e.f.top = mark
+    }
+    e.move_to(dst, o)
+}

@@ -1,0 +1,278 @@
+/// Emitter: statements, and leaving them early.
+namespace hb
+
+fn Emitter.statement(mut e: Emitter, id: u32) fails { Diag } {
+    let n = e.get(id)
+    let mark = e.f.top
+    e.at = n.at
+    match n.kind {
+        .Empty => {}
+        .Expr => e.discard(n.a)?
+        .Var => { for i in 0u32..n.b { e.declarator(e.get(e.item(n.a, i)), n.op)? }; return }
+        .FuncDecl => {
+            // Annex B: running the declaration copies the block's function to the enclosing function's var.
+            if n.d != NO_ID { let v = e.value(n.b)?; e.store_name(e.get(n.d), v)? }
+        }
+        .Block => {
+            e.push_labels()
+            e.enter(n.c)?
+            for i in 0u32..n.b { e.statement(e.item(n.a, i))? }
+            e.leave(n.c)
+            e.pop_labels()
+        }
+        .If => {
+            e.push_labels()
+            let other: Vec<u32> = []
+            e.branch(n.a, false, mut other)?
+            e.statement(n.b)?
+            if n.c != NO_ID {
+                let end = e.jump()
+                e.patch_all(other, e.here())
+                e.statement(n.c)?
+                e.patch(end)
+            } else { e.patch_all(other, e.here()) }
+            e.pop_labels()
+        }
+        .While => e.loop_of(NO_ID, NO_ID, n.a, NO_ID, n.b)?
+        .DoWhile => {
+            e.push_loop()
+            let top = e.here()
+            let _ = e.op(.Poll, 0u8, 0u8, 0u8, 0i32)
+            e.statement(n.a)?
+            let continues = e.here()
+            let again: Vec<u32> = []
+            e.branch(n.b, true, mut again)?
+            e.patch_all(again, top)
+            e.pop_ctl(continues)
+        }
+        .Scoped => {
+            let l = e.get(n.a)
+            if l.kind != .For { fail e.unsupported(l.at, if l.kind == .ForIn { "for-in loops" } else { "for-of loops" }) }
+            e.enter(n.b)?
+            e.loop_of(l.a, n.b, l.b, l.c, l.d)?
+            e.leave(n.b)
+        }
+        .Return => e.return_statement(n)?
+        .Break | .Continue => e.jump_out(n)?
+        .Throw => { let v = e.value(n.a)?; e.at = n.at; e.op1(.Throw, v, 0i32) }
+        .Try => { e.push_labels(); e.try_statement(n)?; e.pop_labels() }
+        .Switch => e.switch_statement(n)?
+        .Labeled => {
+            e.f.labels.push(n.a)
+            e.statement(n.b)?
+            // A statement that cannot use its labels left them here.
+            e.f.labels.clear()
+        }
+        _ => { fail e.unsupported(n.at, "this statement") }
+    }
+    e.f.top = mark
+}
+
+fn Emitter.declarator(mut e: Emitter, d: Node, op: Tok) fails { Diag } {
+    let t = e.get(d.a)
+    let mark = e.f.top
+    if t.kind != .Ident {
+        if d.b == NO_ID { return }
+        let v = e.value(d.b)?
+        e.pattern(d.a, v, true)?
+    } else if d.b == NO_ID {
+        if op != .KVar { let v = e.alloc()?; e.misc(v, M_UNDEF); e.init_name(t, v) }
+    } else {
+        let local = if e.is_script_name(t.b) || !e.writes_last(d.b) { NO_ID }
+            else { match e.locate(t.b) { .Reg(r) => r.to_u32(), _ => NO_ID } }
+        if local != NO_ID { e.into(d.b, local.to_u8())? } else { let v = e.value(d.b)?; e.init_name(t, v) }
+    }
+    e.f.top = mark
+}
+
+/// while and for. The test runs at the bottom, so each iteration takes one jump.
+fn Emitter.loop_of(mut e: Emitter, init: u32, scope: u32, check: u32, update: u32, body: u32) fails { Diag } {
+    let mark = e.f.top
+    e.push_loop()
+    if init != NO_ID {
+        if e.get(init).kind == .Var { e.statement(init)? } else { e.discard(init)? }
+    }
+    if scope != NO_ID { e.renew(scope)? }
+    let first = if check == NO_ID { NO_ID } else { e.jump() }
+    let top = e.here()
+    e.statement(body)?
+    let continues = e.here()
+    if scope != NO_ID { e.renew(scope)? }
+    if update != NO_ID { e.discard(update)? }
+    if first != NO_ID { e.patch(first) }
+    let _ = e.op(.Poll, 0u8, 0u8, 0u8, 0i32)
+    if check == NO_ID { e.jump_to(top) }
+    else {
+        let again: Vec<u32> = []
+        e.branch(check, true, mut again)?
+        e.patch_all(again, top)
+    }
+    e.pop_ctl(continues)
+    e.f.top = mark
+}
+
+// Leaving a statement
+
+fn Emitter.push_ctl(mut e: Emitter, kind: Ck, k: u8) {
+    let labels = std.mem.take(mut e.f.labels)
+    e.f.ctl.push(move Ctl { kind, labels: move labels, breaks: [], continues: [], k, entries: [], exits: [], returns: false })
+}
+fn Ctl.empty() -> Ctl { Ctl { kind: .Label, labels: [], breaks: [], continues: [], k: 0u8, entries: [], exits: [], returns: false } }
+fn Emitter.push_loop(mut e: Emitter) { e.push_ctl(.Loop, 0u8) }
+/// `name: statement` for a statement that is not a loop or switch: only `break name` can target it.
+fn Emitter.push_labels(mut e: Emitter) { e.push_ctl(.Label, 0u8) }
+fn Emitter.pop_labels(mut e: Emitter) { let t = e.here(); e.pop_ctl(t) }
+/// Point the construct's breaks here and its continues at `continues`.
+fn Emitter.pop_ctl(mut e: Emitter, continues: u32) {
+    let c = e.f.ctl.pop() ?? Ctl.empty()
+    e.patch_all(c.breaks, e.here())
+    e.patch_all(c.continues, continues)
+}
+
+fn Emitter.jump_out(mut e: Emitter, n: Node) fails { Diag } {
+    let is_continue = n.kind == .Continue
+    let i = e.f.ctl.len()
+    while i > 0u64 {
+        i -= 1u64
+        let kind = e.f.ctl[i].kind
+        let hit = if n.a == NO_ID { kind == .Loop || kind == .Switch && !is_continue }
+            else { let found = false; for l in e.f.ctl[i].labels { if l == n.a { found = true } }; found }
+        if hit { e.leave_to(Exit { target: i.to_u32(), is_continue }); return }
+    }
+    fail e.unsupported(n.at, "this jump")
+}
+/// Jump to the end or next iteration of ctl[x.target], through any finally block on the way.
+fn Emitter.leave_to(mut e: Emitter, x: Exit) {
+    let i = e.f.ctl.len()
+    while i > x.target.to_u64() + 1u64 {
+        i -= 1u64
+        if e.f.ctl[i].kind != .Finally { continue }
+        let which = e.f.ctl[i].exits.len()
+        for j in 0u64..e.f.ctl[i].exits.len() { if e.f.ctl[i].exits[j] == x { which = j } }
+        if which == e.f.ctl[i].exits.len() { e.f.ctl[i].exits.push(x) }
+        e.op1(.LoadInt, e.f.ctl[i].k, C_EXIT + which.to_i32())
+        let j = e.jump()
+        e.f.ctl[i].entries.push(j)
+        return
+    }
+    let j = e.jump()
+    if x.is_continue { e.f.ctl[x.target.to_u64()].continues.push(j) } else { e.f.ctl[x.target.to_u64()].breaks.push(j) }
+}
+
+/// Completion kinds in a finally block's first register. Leaving by exits[i] is C_EXIT + i.
+const C_NORMAL: i32 = 0i32
+const C_THROW: i32 = 1i32
+const C_RETURN: i32 = 2i32
+const C_EXIT: i32 = 3i32
+
+fn Emitter.return_statement(mut e: Emitter, n: Node) fails { Diag } {
+    let inside = false
+    for c in e.f.ctl { if c.kind == .Finally { inside = true } }
+    if n.a == NO_ID && !inside { let _ = e.op(.ReturnUndef, 0u8, 0u8, 0u8, 0i32); return }
+    let v = if n.a == NO_ID { let t = e.alloc()?; e.misc(t, M_UNDEF); t } else { e.value(n.a)? }
+    e.at = n.at
+    e.return_value(v)
+}
+/// Return r[v], through the innermost finally block if there is one.
+fn Emitter.return_value(mut e: Emitter, v: u8) {
+    let i = e.f.ctl.len()
+    while i > 0u64 {
+        i -= 1u64
+        if e.f.ctl[i].kind != .Finally { continue }
+        let k = e.f.ctl[i].k
+        e.move_to(k + 1u8, v)
+        e.op1(.LoadInt, k, C_RETURN)
+        let j = e.jump()
+        e.f.ctl[i].entries.push(j)
+        e.f.ctl[i].returns = true
+        return
+    }
+    e.op1(.Return, v, 0i32)
+}
+
+fn Emitter.handler(mut e: Emitter, start: u32, end: u32, reg: u8) {
+    let target = e.here()
+    e.f.out.handlers.push(Handler { start, end, target, reg })
+}
+
+fn Emitter.try_statement(mut e: Emitter, n: Node) fails { Diag } {
+    if n.c == NO_ID { return e.try_catch(n)? }
+    let k = e.alloc_many(2u32)?
+    e.push_ctl(.Finally, k)
+    let start = e.here()
+    if n.b != NO_ID { e.try_catch(n)? } else { e.statement(n.a)? }
+    e.op1(.LoadInt, k, C_NORMAL)
+    let normal = e.jump()
+    let end = e.here()
+    e.handler(start, end, k + 1u8)
+    e.op1(.LoadInt, k, C_THROW)
+    let c = e.f.ctl.pop() ?? Ctl.empty()
+    e.patch(normal)
+    e.patch_all(c.entries, e.here())
+    e.statement(n.c)?
+    // Resume whatever brought us here.
+    e.when(k, C_THROW, k + 1u8)?
+    if c.returns { e.when(k, C_RETURN, k + 1u8)? }
+    for i in 0u64..c.exits.len() {
+        let skip = e.unless_kind(k, C_EXIT + i.to_i32())?
+        e.leave_to(c.exits[i])
+        e.patch(skip)
+    }
+}
+/// The jump taken when the completion kind in r[k] is not `kind`.
+fn Emitter.unless_kind(mut e: Emitter, k: u8, kind: i32) -> u32 fails { Diag } {
+    let mark = e.f.top
+    let t = e.alloc()?
+    e.op1(.LoadInt, t, kind)
+    e.f.top = mark
+    e.op(.JumpSEq, k, t, 0u8, 0i32)
+}
+fn Emitter.when(mut e: Emitter, k: u8, kind: i32, v: u8) fails { Diag } {
+    let skip = e.unless_kind(k, kind)?
+    if kind == C_THROW { e.op1(.Throw, v, 0i32) } else { e.return_value(v) }
+    e.patch(skip)
+}
+
+fn Emitter.try_catch(mut e: Emitter, n: Node) fails { Diag } {
+    let c = e.get(n.b)
+    let caught = e.alloc()?
+    let start = e.here()
+    e.statement(n.a)?
+    let end = e.here()
+    let done = e.jump()
+    e.handler(start, end, caught)
+    let mark = e.f.top
+    e.enter(c.c)?
+    if c.a != NO_ID { e.target(c.a, caught, true)? }
+    e.statement(c.b)?
+    e.leave(c.c)
+    e.f.top = mark
+    e.patch(done)
+}
+
+fn Emitter.switch_statement(mut e: Emitter, n: Node) fails { Diag } {
+    e.push_ctl(.Switch, 0u8)
+    let v = e.operand(n.a, true)?
+    e.enter(n.d)?
+    let jumps: Vec<u32> = []
+    let fallback = NO_ID
+    for i in 0u32..n.c {
+        let c = e.get(e.item(n.b, i))
+        if c.a == NO_ID { fallback = i; jumps.push(NO_ID); continue }
+        let mark = e.f.top
+        let t = e.value(c.a)?
+        e.at = c.at
+        jumps.push(e.op(.JumpSEq, v, t, 1u8, 0i32))
+        e.f.top = mark
+    }
+    let none = e.jump()
+    for i in 0u32..n.c {
+        let c = e.get(e.item(n.b, i))
+        if i == fallback { e.patch(none) } else { e.patch(jumps[i.to_u64()]) }
+        for j in 0u32..c.c { e.statement(e.item(c.b, j))? }
+    }
+    if fallback == NO_ID { e.patch(none) }
+    e.leave(n.d)
+    let t = e.here()
+    e.pop_ctl(t)
+}

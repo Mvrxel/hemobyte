@@ -1,0 +1,133 @@
+/// Register code: what the emitter produces and the interpreter runs.
+namespace hb
+
+/// r[x] is the running frame's register x. r0 is `this`, then parameters, locals and temporaries.
+/// S is vm.sites[imm]: a property or global name with its cache. Jump targets are instruction indexes.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Move, LoadInt, LoadConst, LoadMisc          // r[a] = r[b] | imm | consts[imm] | the TAG_MISC value imm
+    Fill                                        // r[a .. a + b] = the TAG_MISC value imm
+    NewCell, CellGet, CellSet                   // r[a] = new cell holding r[b] | r[a] = *r[b] | *r[a] = r[b]
+    CapGet, CapSet                              // r[a] = *capture[imm] | *capture[imm] = r[a]
+    CheckInit                                   // ReferenceError naming consts[imm] when r[a] is UNINIT
+    GlobalGet, GlobalSet, GlobalTypeof          // through S
+    DeclareVar, DeclareFunc, DeclareLex, InitLex // script names through S: DeclareFunc and InitLex store r[a]; DeclareLex b: 1 = const
+    Add, Sub, Mul, Div, Rem, Pow, And, Or, Xor, Shl, Sar, Shr   // r[a] = r[b] op r[c]
+    AddInt, SubInt                              // r[a] = r[b] op imm
+    Inc                                         // r[a] = ToNumeric(r[b]) + imm, where imm is 1 or -1
+    Neg, BitNot, Not, TypeOf, ToNumber, ToNumeric, ToStr, ToKey // r[a] = op r[b]
+    Lt, Le, Gt, Ge, Eq, Ne, SEq, SNe, InstanceOf, In            // r[a] = r[b] op r[c]
+    Jump, JumpTrue, JumpFalse, JumpNullish, JumpDefined         // to imm, testing r[a]
+    JumpLt, JumpLe, JumpGt, JumpGe, JumpEq, JumpSEq             // to imm when (r[a] op r[b]) == (c != 0)
+    Poll                                        // loop header: counts a step
+    GetField, GetLength, SetField, DefField, DelField           // r[a] = r[b].S | same, S is length | r[a].S = r[b] | own | r[a] = delete r[b].S
+    GetElem, SetElem, DefElem, DelElem          // r[a] = r[b][r[c]] | r[a][r[b]] = r[c] | same, own | r[a] = delete r[b][r[c]]
+    DefAccessor                                 // r[a] gets accessor r[c] under key r[b]. imm: 1 getter, 2 setter, +4 enumerable
+    SetProto, CopyProps                         // `__proto__: r[b]` | `...r[b]` in the object literal r[a]
+    NewObject, NewArray, ArrayPush              // NewArray: r[a] = [r[b] .. r[b + c - 1]]. ArrayPush appends the same range
+    NewFunc                                     // r[a] = closure over children[imm]
+    Call, New                                   // callee r[b], this r[b + 1], c arguments from r[b + 2], result r[a]
+    Return, ReturnUndef, Throw, ThrowError      // r[a] | | r[a] | ErrKind b, message consts[imm]
+    BindThis, Callee, NewTarget                 // coerce r0 as sloppy code sees it | r[a] = running function | r[a] = new.target
+    Arguments, Rest                             // from the argument array in r[b]; Rest starts at argument imm
+}
+
+/// 8 bytes.
+@derive(Copy)
+pub struct Ins { op: Op, a: u8, b: u8, c: u8, imm: i32 }
+
+/// Innermost first. The thrown value lands in reg.
+@derive(Copy)
+pub struct Handler { start: u32, end: u32, target: u32, reg: u8 }
+
+/// A cell of the enclosing function: one of its registers, or one of its own captures.
+@derive(Copy)
+pub struct Capture { from_register: bool, index: u32 }
+
+pub const CF_STRICT: u32 = 1u32
+pub const CF_ARROW: u32 = 2u32
+pub const CF_METHOD: u32 = 4u32
+pub const CF_CTOR: u32 = 8u32
+pub const CF_DERIVED: u32 = 16u32
+pub const CF_ARGS: u32 = 32u32       // r[params + 1] receives an array of every argument at entry
+pub const CF_GENERATOR: u32 = 64u32
+pub const CF_ASYNC: u32 = 128u32
+pub const CF_GETTER: u32 = 256u32
+pub const CF_SETTER: u32 = 512u32
+
+pub struct Code {
+    ins: Vec<Ins>, consts: Vec<Value>, children: Vec<u32>, captures: Vec<Capture>, handlers: Vec<Handler>
+    lines: Vec<(u32, u32)>   // (first instruction, source offset), ascending
+    name: Value, script: u32, regs: u32, params: u32, length: u32, flags: u32
+}
+
+/// Registers a function may use. The interpreter's window is 256 slots, so a u8 operand cannot leave it.
+pub const MAX_REGS: u32 = 250u32
+
+/// What an instruction's operands name.
+@derive(Copy)
+struct Shape8 { a: bool, b: bool, c: bool, imm: Imm }
+@derive(Copy, Eq)
+enum Imm { Plain, Const, Site, Child, Capture, Target }
+
+fn regs3(imm: Imm) -> Shape8 { Shape8 { a: true, b: true, c: true, imm } }
+fn regs2(imm: Imm) -> Shape8 { Shape8 { a: true, b: true, c: false, imm } }
+fn regs1(imm: Imm) -> Shape8 { Shape8 { a: true, b: false, c: false, imm } }
+fn regs0(imm: Imm) -> Shape8 { Shape8 { a: false, b: false, c: false, imm } }
+
+fn Op.operands(op: Op) -> Shape8 {
+    match op {
+        .Move | .NewCell | .CellGet | .CellSet | .Neg | .BitNot | .Not | .TypeOf | .ToNumber | .ToNumeric | .ToStr | .ToKey => regs2(.Plain)
+        .AddInt | .SubInt | .Inc | .SetProto | .CopyProps | .Arguments | .Rest => regs2(.Plain)
+        .LoadInt | .LoadMisc | .Fill | .Return | .Throw | .Callee | .NewTarget | .NewObject => regs1(.Plain)
+        .LoadConst | .CheckInit => regs1(.Const)
+        .CapGet | .CapSet => regs1(.Capture)
+        .GlobalGet | .GlobalSet | .GlobalTypeof | .DeclareFunc | .InitLex => regs1(.Site)
+        .DeclareVar | .DeclareLex => regs0(.Site)
+        .Add | .Sub | .Mul | .Div | .Rem | .Pow | .And | .Or | .Xor | .Shl | .Sar | .Shr => regs3(.Plain)
+        .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .SEq | .SNe | .InstanceOf | .In => regs3(.Plain)
+        .GetElem | .SetElem | .DefElem | .DelElem | .DefAccessor => regs3(.Plain)
+        .Jump => regs0(.Target)
+        .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined => regs1(.Target)
+        .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq => regs2(.Target)
+        .GetField | .GetLength | .SetField | .DefField | .DelField => regs2(.Site)
+        .NewArray | .ArrayPush | .Call | .New => regs2(.Plain)
+        .NewFunc => regs1(.Child)
+        .ThrowError => regs0(.Const)
+        .Poll | .ReturnUndef | .BindThis => regs0(.Plain)
+    }
+}
+
+/// Refuse a register, constant, child, capture, site or jump outside its table. Runs once per Code, always on, so a
+/// mistake in the emitter becomes a refusal instead of a wrong answer.
+pub fn Code.verify(code: Code, sites: u64) -> bool {
+    let n = code.ins.len()
+    let regs = code.regs
+    if regs > MAX_REGS || code.params >= regs || n == 0u64 { return false }
+    for i in code.ins {
+        let s = i.op.operands()
+        if s.a && i.a.to_u32() >= regs || s.b && i.b.to_u32() >= regs || s.c && i.c.to_u32() >= regs { return false }
+        let imm = i.imm.to_i64()
+        let limit: u64 = match s.imm {
+            .Plain => { continue }
+            .Const => code.consts.len()
+            .Site => sites
+            .Child => code.children.len()
+            .Capture => code.captures.len()
+            .Target => n
+        }
+        if imm < 0i64 || imm.to_u64() >= limit { return false }
+    }
+    for i in code.ins {
+        // Ranges of registers.
+        let last: u32 = match i.op {
+            .Call | .New => i.b.to_u32() + 2u32 + i.c.to_u32()
+            .NewArray | .ArrayPush => i.b.to_u32() + i.c.to_u32()
+            .Fill => i.a.to_u32() + i.b.to_u32()
+            _ => 0u32
+        }
+        if last > regs { return false }
+    }
+    for h in code.handlers { if h.start > h.end || h.end.to_u64() > n || h.target.to_u64() >= n || h.reg.to_u32() >= regs { return false } }
+    code.ins[n - 1u64].op is .Return | .ReturnUndef | .Throw | .Jump | .ThrowError
+}

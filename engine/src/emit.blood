@@ -1,0 +1,450 @@
+/// Syntax tree to register code: registers, scopes, captured variables and functions.
+namespace hb
+
+/// A finished function before its strings and names enter a Vm. In consts a TAG_STR value holds an index into
+/// Tree.texts; children index the list of finished functions, which has children before parents.
+pub struct Proto {
+    ins: Vec<Ins>, consts: Vec<Value>, sites: Vec<u32>, children: Vec<u32>, captures: Vec<Capture>, handlers: Vec<Handler>
+    lines: Vec<(u32, u32)>, name: u32, regs: u32, params: u32, length: u32, flags: u32
+}
+
+@derive(Copy, Eq)
+enum Ck { Loop, Switch, Label, Finally }
+
+/// A construct that break, continue or return may leave.
+struct Ctl {
+    kind: Ck, labels: Vec<u32>, breaks: Vec<u32>, continues: Vec<u32>
+    /// Finally: the completion's kind goes in register k and its value in k + 1. entries are jumps to the block.
+    k: u8, entries: Vec<u32>, exits: Vec<Exit>, returns: bool
+}
+/// Leave ctl[target] by break or continue after the finally block has run.
+@derive(Copy, Eq)
+struct Exit { target: u32, is_continue: bool }
+
+struct Fn {
+    out: Proto, fun: u32, top: u32
+    ctl: Vec<Ctl>, labels: Vec<u32>, chain: Vec<u32>
+    captured: Vec<u32>             // the binding behind each entry of out.captures
+    const_ids: Map<u64, u32>, at: u32
+}
+
+pub struct Emitter { tree: Tree, f: Fn, outer: Vec<Fn>, done: Vec<Proto>, at: u32, module: bool, result: u32 }
+
+/// Where a name lives. Script-level names are looked up by name while running.
+@derive(Copy)
+enum Loc { Reg(u8), Cell(u8), Cap(u32), Global }
+
+const M_UNDEF: i32 = 0i32
+const M_NULL: i32 = 1i32
+const M_FALSE: i32 = 2i32
+const M_TRUE: i32 = 3i32
+const M_UNINIT: i32 = 4i32
+const M_HOLE: i32 = 5i32
+
+fn Fn.new(fun: u32, name: u32, flags: u32) -> Fn {
+    Fn {
+        out: Proto { ins: [], consts: [], sites: [], children: [], captures: [], handlers: [], lines: [], name, regs: 0u32, params: 0u32, length: 0u32, flags }
+        fun, top: 0u32, ctl: [], labels: [], chain: [], captured: [], const_ids: Map.new(), at: NO_ID
+    }
+}
+
+/// All functions of the program, children before parents. The last one is the program itself.
+pub fn emit(move tree: Tree, module: bool) -> (Tree, Vec<Proto>) fails { Diag } {
+    let flags = tree.funs[0u64].flags
+    let e = Emitter { tree: move tree, f: Fn.new(0u32, NO_ID, flags), outer: [], done: [], at: 0u32, module, result: NO_ID }
+    e.program()?
+    let Emitter { tree, f, done, .. } = move e
+    let Fn { out, .. } = move f
+    done.push(move out)
+    (move tree, move done)
+}
+
+fn Emitter.unsupported(e: Emitter, at: u32, msg: str) -> Diag { let _ = e.at; Diag { kind: .Unsupported, msg: msg.clone(), at } }
+@inline fn Emitter.get(e: Emitter, id: u32) -> Node { e.tree.nodes[id.to_u64()] }
+@inline fn Emitter.item(e: Emitter, list: u32, i: u32) -> u32 { e.tree.lists[(list + i).to_u64()] }
+@inline fn Emitter.strict(e: Emitter) -> bool { (e.f.out.flags & CF_STRICT) != 0u32 }
+
+// Instructions
+
+fn Emitter.op(mut e: Emitter, op: Op, a: u8, b: u8, c: u8, imm: i32) -> u32 {
+    let i = e.f.out.ins.len().to_u32()
+    if e.f.at != e.at {
+        e.f.at = e.at
+        e.f.out.lines.push((i, e.at))
+    }
+    e.f.out.ins.push(Ins { op, a, b, c, imm })
+    i
+}
+@inline fn Emitter.op3(mut e: Emitter, op: Op, a: u8, b: u8, c: u8) { let _ = e.op(op, a, b, c, 0i32) }
+@inline fn Emitter.op1(mut e: Emitter, op: Op, a: u8, imm: i32) { let _ = e.op(op, a, 0u8, 0u8, imm) }
+fn Emitter.move_to(mut e: Emitter, dst: u8, src: u8) { if dst != src { e.op3(.Move, dst, src, 0u8) } }
+fn Emitter.misc(mut e: Emitter, dst: u8, which: i32) { e.op1(.LoadMisc, dst, which) }
+@inline fn Emitter.here(e: Emitter) -> u32 { e.f.out.ins.len().to_u32() }
+fn Emitter.patch(mut e: Emitter, jump: u32) { let t = e.here(); e.patch_to(jump, t) }
+fn Emitter.patch_to(mut e: Emitter, jump: u32, target: u32) { e.f.out.ins[jump.to_u64()].imm = target.to_i32() }
+fn Emitter.patch_all(mut e: Emitter, jumps: Vec<u32>, target: u32) { for j in jumps { e.patch_to(j, target) } }
+fn Emitter.jump(mut e: Emitter) -> u32 { e.op(.Jump, 0u8, 0u8, 0u8, 0i32) }
+fn Emitter.jump_to(mut e: Emitter, target: u32) { let _ = e.op(.Jump, 0u8, 0u8, 0u8, target.to_i32()) }
+
+fn Emitter.alloc(mut e: Emitter) -> u8 fails { Diag } { e.alloc_many(1u32)? }
+/// n consecutive registers.
+fn Emitter.alloc_many(mut e: Emitter, n: u32) -> u8 fails { Diag } {
+    let r = e.f.top
+    if n > MAX_REGS || r + n > MAX_REGS { fail e.unsupported(e.at, "function that needs more than 250 registers") }
+    e.f.top = r + n
+    if e.f.top > e.f.out.regs { e.f.out.regs = e.f.top }
+    r.to_u8()
+}
+
+fn Emitter.constant(mut e: Emitter, v: Value) -> i32 {
+    if e.f.const_ids.lookup(v.raw) is .Some(i) { return i.to_i32() }
+    let i = e.f.out.consts.len().to_u32()
+    e.f.out.consts.push(v)
+    e.f.const_ids.insert(v.raw, i)
+    i.to_i32()
+}
+/// A string constant by its index in Tree.texts.
+fn Emitter.text(mut e: Emitter, id: u32) -> i32 { e.constant(Value { raw: (TAG_STR << 48u64) | id.to_u64() }) }
+fn Emitter.site(mut e: Emitter, name: u32) -> i32 {
+    e.f.out.sites.push(name)
+    (e.f.out.sites.len() - 1u64).to_i32()
+}
+fn Emitter.throw_error(mut e: Emitter, kind: ErrKind, msg: str) {
+    e.tree.texts.push(Text.Latin1(std.bytes.of_str(msg)))
+    let c = e.text((e.tree.texts.len() - 1u64).to_u32())
+    let _ = e.op(.ThrowError, 0u8, kind.code(), 0u8, c)
+}
+/// A TypeError about the variable `name`, quoted as QuickJS does.
+fn Emitter.throw_named(mut e: Emitter, kind: ErrKind, name: u32, rest: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("'")
+    e.tree.texts[name.to_u64()].push_utf8(mut b)
+    b.push_str("' ")
+    b.push_str(rest)
+    let t = Text.from_utf8(b.view_of()) catch { _ => Text.Latin1([]) }
+    e.tree.texts.push(move t)
+    let c = e.text((e.tree.texts.len() - 1u64).to_u32())
+    let _ = e.op(.ThrowError, 0u8, kind.code(), 0u8, c)
+}
+
+// Names
+
+fn Emitter.is_script_name(e: Emitter, b: u32) -> bool {
+    if b == NO_ID { return true }
+    let bind = e.tree.binds[b.to_u64()]
+    !e.module && bind.scope == 0u32 && (bind.kind is .Var | .Func | .Let | .Const | .Class)
+}
+
+fn Emitter.locate(mut e: Emitter, b: u32) -> Loc {
+    if e.is_script_name(b) { return .Global }
+    let bind = e.tree.binds[b.to_u64()]
+    let home = e.tree.scopes[bind.scope.to_u64()].func
+    if home != e.f.fun { return .Cap(e.capture(e.outer.len(), b)) }
+    if bind.captured { .Cell(bind.slot.to_u8()) } else { .Reg(bind.slot.to_u8()) }
+}
+
+fn Fn.find_capture(f: Fn, b: u32) -> u32 {
+    for i in 0u64..f.captured.len() { if f.captured[i] == b { return i.to_u32() } }
+    NO_ID
+}
+fn Fn.add_capture(mut f: Fn, b: u32, c: Capture) -> u32 {
+    f.captured.push(b)
+    f.out.captures.push(c)
+    (f.captured.len() - 1u64).to_u32()
+}
+/// The capture index of binding b in the function at `depth`, where outer.len() is the current one.
+fn Emitter.capture(mut e: Emitter, depth: u64, b: u32) -> u32 {
+    let current = depth == e.outer.len()
+    let found = if current { e.f.find_capture(b) } else { e.outer[depth].find_capture(b) }
+    if found != NO_ID { return found }
+    let bind = e.tree.binds[b.to_u64()]
+    let home = e.tree.scopes[bind.scope.to_u64()].func
+    let from = if e.outer[depth - 1u64].fun == home { Capture { from_register: true, index: bind.slot } }
+        else { let i = e.capture(depth - 1u64, b); Capture { from_register: false, index: i } }
+    if current { e.f.add_capture(b, from) } else { e.outer[depth].add_capture(b, from) }
+}
+
+fn Emitter.check_init(mut e: Emitter, r: u8, name: u32) {
+    let c = e.text(name)
+    e.op1(.CheckInit, r, c)
+}
+
+/// Read a resolved name into dst. n is an Ident, This, NewTarget or Super node.
+fn Emitter.load_name(mut e: Emitter, n: Node, dst: u8) {
+    e.at = n.at
+    match e.locate(n.b) {
+        .Reg(r) => {
+            if (n.flags & NF_TDZ) != 0u16 { e.check_init(r, n.a) }
+            e.move_to(dst, r)
+            return
+        }
+        .Cell(r) => e.op3(.CellGet, dst, r, 0u8)
+        .Cap(i) => e.op1(.CapGet, dst, i.to_i32())
+        .Global => { let s = e.site(n.a); e.op1(.GlobalGet, dst, s); return }
+    }
+    if (n.flags & NF_TDZ) != 0u16 { e.check_init(dst, n.a) }
+}
+
+/// Assign register v to a resolved Ident.
+fn Emitter.store_name(mut e: Emitter, n: Node, v: u8) fails { Diag } {
+    e.at = n.at
+    let loc = e.locate(n.b)
+    if loc is .Global && (n.b == NO_ID || !(e.tree.binds[n.b.to_u64()].kind == .Const)) {
+        let s = e.site(n.a)
+        let strict = if e.strict() { 1u8 } else { 0u8 }
+        let _ = e.op(.GlobalSet, v, strict, 0u8, s)
+        return
+    }
+    if (n.flags & NF_TDZ) != 0u16 || loc is .Global {
+        let mark = e.f.top
+        match loc {
+            .Reg(r) => e.check_init(r, n.a)
+            .Cell(r) => { let t = e.alloc()?; e.op3(.CellGet, t, r, 0u8); e.check_init(t, n.a) }
+            .Cap(i) => { let t = e.alloc()?; e.op1(.CapGet, t, i.to_i32()); e.check_init(t, n.a) }
+            .Global => { let t = e.alloc()?; let s = e.site(n.a); e.op1(.GlobalGet, t, s) }
+        }
+        e.f.top = mark
+    }
+    let kind = e.tree.binds[n.b.to_u64()].kind
+    if kind == .Const || kind == .Own && e.strict() { e.throw_named(.Type, n.a, "is read-only"); return }
+    if kind == .Own { return }
+    e.put(loc, v)
+}
+fn Emitter.put(mut e: Emitter, loc: Loc, v: u8) {
+    match loc {
+        .Reg(r) => e.move_to(r, v)
+        .Cell(r) => e.op3(.CellSet, r, v, 0u8)
+        .Cap(i) => e.op1(.CapSet, v, i.to_i32())
+        .Global => {}
+    }
+}
+/// Give a declared name its first value.
+fn Emitter.init_name(mut e: Emitter, n: Node, v: u8) {
+    e.at = n.at
+    let loc = e.locate(n.b)
+    if loc is .Global {
+        let s = e.site(n.a)
+        if is_lexical(e.tree.binds[n.b.to_u64()].kind) { e.op1(.InitLex, v, s) }
+        else { let _ = e.op(.GlobalSet, v, if e.strict() { 1u8 } else { 0u8 }, 0u8, s) }
+        return
+    }
+    e.put(loc, v)
+}
+/// The register of a plain local that may be written directly, or NO_ID.
+fn Emitter.direct(mut e: Emitter, n: Node) -> u32 {
+    if n.kind != .Ident || (n.flags & NF_TDZ) != 0u16 || n.b == NO_ID { return NO_ID }
+    if e.tree.binds[n.b.to_u64()].kind is .Const | .Own { return NO_ID }
+    match e.locate(n.b) { .Reg(r) => r.to_u32(), _ => NO_ID }
+}
+
+// Scopes
+
+/// Give each name declared in the scope a register, with a fresh cell when a closure captures it, then create the
+/// scope's functions. Registers are released by restoring f.top.
+fn Emitter.enter(mut e: Emitter, scope: u32) fails { Diag } {
+    let b = e.tree.scopes[scope.to_u64()].first
+    while b != NO_ID {
+        let bind = e.tree.binds[b.to_u64()]
+        if bind.slot == NO_ID && bind.kind != .Passed && !e.is_script_name(b) { e.place(b)? }
+        b = bind.next
+    }
+    e.hoist(scope)?
+}
+fn Emitter.place(mut e: Emitter, b: u32) fails { Diag } {
+    let bind = e.tree.binds[b.to_u64()]
+    let r = e.alloc()?
+    e.tree.binds[b.to_u64()].slot = r.to_u32()
+    let lexical = is_lexical(bind.kind)
+    if bind.captured || bind.tdz || !lexical { e.misc(r, if lexical { M_UNINIT } else { M_UNDEF }) }
+    if bind.captured { e.op3(.NewCell, r, r, 0u8) }
+}
+/// Forget the registers of a scope, so that emitting it again (a finally block, say) allocates new ones.
+fn Emitter.leave(mut e: Emitter, scope: u32) {
+    let b = e.tree.scopes[scope.to_u64()].first
+    while b != NO_ID {
+        e.tree.binds[b.to_u64()].slot = NO_ID
+        b = e.tree.binds[b.to_u64()].next
+    }
+}
+fn Emitter.hoist(mut e: Emitter, scope: u32) fails { Diag } {
+    let d = e.tree.scopes[scope.to_u64()].hoist_first
+    while d != NO_ID {
+        let n = e.get(d)
+        let mark = e.f.top
+        let t = e.alloc()?
+        e.closure(n.a, t)?
+        let name = e.get(n.b)
+        e.at = n.at
+        if e.is_script_name(name.b) { let s = e.site(name.a); e.op1(.DeclareFunc, t, s) }
+        else { let loc = e.locate(name.b); e.put(loc, t) }
+        e.f.top = mark
+        d = n.c
+    }
+}
+
+/// A new cell with the same value for each captured name, so that every loop iteration has its own.
+fn Emitter.renew(mut e: Emitter, scope: u32) fails { Diag } {
+    let b = e.tree.scopes[scope.to_u64()].first
+    while b != NO_ID {
+        let bind = e.tree.binds[b.to_u64()]
+        if bind.captured && is_lexical(bind.kind) {
+            let mark = e.f.top
+            let t = e.alloc()?
+            let r = bind.slot.to_u8()
+            e.op3(.CellGet, t, r, 0u8)
+            e.op3(.NewCell, r, t, 0u8)
+            e.f.top = mark
+        }
+        b = bind.next
+    }
+}
+
+// Functions
+
+/// Emit function `fun` and create a closure over it in dst.
+fn Emitter.closure(mut e: Emitter, fun: u32, dst: u8) fails { Diag } {
+    let at = e.at
+    let child = e.function(fun)?
+    e.at = at
+    e.f.out.children.push(child)
+    let _ = e.op(.NewFunc, dst, 0u8, 0u8, (e.f.out.children.len() - 1u64).to_i32())
+}
+
+/// Emit one nested function and return its index in done.
+fn Emitter.function(mut e: Emitter, fun: u32) -> u32 fails { Diag } {
+    let f = e.tree.funs[fun.to_u64()]
+    if (f.flags & (CF_GENERATOR | CF_ASYNC)) != 0u32 { fail e.unsupported(f.at, if (f.flags & CF_ASYNC) != 0u32 { "async functions" } else { "generators" }) }
+    let outer = std.mem.replace(mut e.f, move Fn.new(fun, f.name, f.flags))
+    e.outer.push(move outer)
+    e.at = f.at
+    e.prologue(f)?
+    for i in 0u32..f.body_count { e.statement(e.item(f.body, i))? }
+    if !e.ends_flow() { let _ = e.op(.ReturnUndef, 0u8, 0u8, 0u8, 0i32) }
+    let back = e.outer.pop() ?? Fn.new(0u32, NO_ID, 0u32)
+    let Fn { out, .. } = std.mem.replace(mut e.f, move back)
+    e.done.push(move out)
+    (e.done.len() - 1u64).to_u32()
+}
+/// The last instruction never falls through and nothing jumps past it.
+fn Emitter.ends_flow(e: Emitter) -> bool {
+    let n = e.f.out.ins.len()
+    if n == 0u64 || !(e.f.out.ins[n - 1u64].op is .Return | .ReturnUndef) { return false }
+    for i in e.f.out.ins { if i.imm.to_i64() == n.to_i64() && i.op.operands().imm == .Target { return false } }
+    for h in e.f.out.handlers { if h.target.to_u64() == n { return false } }
+    true
+}
+
+fn Emitter.prologue(mut e: Emitter, f: Fun) fails { Diag } {
+    let _ = e.alloc()?   // this
+    let params = e.alloc_many(f.param_count)?.to_u32()
+    e.f.out.params = f.param_count
+    e.f.out.length = f.length.to_u32()
+    let rest = f.param_count > 0u32 && e.get(e.item(f.params, f.param_count - 1u32)).kind == .Rest
+    let all: u8 = 0u8
+    if f.args || rest { e.f.out.flags = e.f.out.flags | CF_ARGS; all = e.alloc()? }
+    // Plain parameters live where the caller put them. A repeated name means the last one.
+    for i in 0u32..f.param_count {
+        let p = e.get(e.item(f.params, i))
+        let target = if p.kind is .Default | .Rest { e.get(p.a) } else { p }
+        if target.kind == .Ident { e.tree.binds[target.b.to_u64()].slot = params + i }
+        if p.kind == .Rest { let _ = e.op(.Rest, (params + i).to_u8(), all, 0u8, i.to_i32()) }
+    }
+    e.implicit_names(f, all)?
+    for i in 0u32..f.param_count {
+        let p = e.get(e.item(f.params, i))
+        let target = if p.kind is .Default | .Rest { e.get(p.a) } else { p }
+        if target.kind != .Ident { continue }
+        let bind = e.tree.binds[target.b.to_u64()]
+        if bind.captured && bind.slot == params + i { e.op3(.NewCell, (params + i).to_u8(), (params + i).to_u8(), 0u8) }
+    }
+    let b = e.tree.scopes[f.scope.to_u64()].first
+    while b != NO_ID {
+        let bind = e.tree.binds[b.to_u64()]
+        if bind.slot == NO_ID && bind.kind != .Passed { e.place(b)? }
+        b = bind.next
+    }
+    for i in 0u32..f.param_count { e.parameter(e.get(e.item(f.params, i)), (params + i).to_u8())? }
+    e.hoist(f.scope)?
+}
+
+/// Apply a parameter's default and take its pattern apart. r holds the argument, or the argument's cell.
+fn Emitter.parameter(mut e: Emitter, p: Node, r: u8) fails { Diag } {
+    let mark = e.f.top
+    if p.kind == .Default {
+        let target = e.get(p.a)
+        let captured = target.kind == .Ident && e.tree.binds[target.b.to_u64()].captured
+        let v = r
+        if captured { v = e.alloc()?; e.op3(.CellGet, v, r, 0u8) }
+        let skip = e.op(.JumpDefined, v, 0u8, 0u8, 0i32)
+        e.into(p.b, v)?
+        if captured { e.op3(.CellSet, r, v, 0u8) }
+        e.patch(skip)
+        if target.kind != .Ident { e.pattern(p.a, r, true)? }
+    } else if p.kind == .Rest {
+        if e.get(p.a).kind != .Ident { e.pattern(p.a, r, true)? }
+    }
+    e.f.top = mark
+}
+
+/// Bindings the function fills itself: `this`, `arguments`, new.target and its own name.
+fn Emitter.implicit_names(mut e: Emitter, f: Fun, all: u8) fails { Diag } {
+    let b = e.tree.scopes[f.scope.to_u64()].first
+    while b != NO_ID {
+        let bind = e.tree.binds[b.to_u64()]
+        if bind.kind == .This {
+            if !e.strict() { let _ = e.op(.BindThis, 0u8, 0u8, 0u8, 0i32) }
+            e.tree.binds[b.to_u64()].slot = 0u32
+            if bind.captured {
+                let r = e.alloc()?
+                e.op3(.NewCell, r, 0u8, 0u8)
+                e.tree.binds[b.to_u64()].slot = r.to_u32()
+            }
+        } else if bind.kind is .Args | .Own | .NewTarget {
+            let r = e.alloc()?
+            e.tree.binds[b.to_u64()].slot = r.to_u32()
+            match bind.kind {
+                .Args => e.op3(.Arguments, r, all, 0u8)
+                .Own => e.op1(.Callee, r, 0i32)
+                _ => e.op1(.NewTarget, r, 0i32)
+            }
+            if bind.captured { e.op3(.NewCell, r, r, 0u8) }
+        }
+        b = bind.next
+    }
+}
+
+fn Emitter.program(mut e: Emitter) fails { Diag } {
+    let f = e.tree.funs[0u64]
+    let _ = e.alloc()?   // this
+    if !e.module { e.declare_script()? }
+    e.implicit_names(f, 0u8)?
+    e.enter(f.scope)?
+    // Vm.eval returns the value of a final expression statement.
+    let last = NO_ID
+    for i in 0u32..f.body_count {
+        let id = e.item(f.body, i)
+        let n = e.get(id)
+        if i + 1u32 == f.body_count && n.kind == .Expr {
+            let r = e.value(n.a)?
+            last = r.to_u32()
+        } else { e.statement(id)? }
+    }
+    let _ = if last == NO_ID { e.op(.ReturnUndef, 0u8, 0u8, 0u8, 0i32) } else { e.op(.Return, last.to_u8(), 0u8, 0u8, 0i32) }
+}
+
+/// Check and create every name a script declares before any of it runs.
+fn Emitter.declare_script(mut e: Emitter) fails { Diag } {
+    let names: Vec<u32> = []
+    let b = e.tree.scopes[0u64].first
+    while b != NO_ID { names.push(b); b = e.tree.binds[b.to_u64()].next }
+    // Lexical names first, so a clash with an earlier script changes nothing.
+    for lexical in [true, false] {
+        for i in 0u64..names.len() {
+            let bind = e.tree.binds[names[names.len() - 1u64 - i].to_u64()]
+            if !e.is_script_name(names[names.len() - 1u64 - i]) || is_lexical(bind.kind) != lexical { continue }
+            e.at = bind.at
+            let s = e.site(bind.name)
+            let _ = e.op(if lexical { .DeclareLex } else { .DeclareVar }, 0u8, if bind.kind == .Const { 1u8 } else { 0u8 }, 0u8, s)
+        }
+    }
+}

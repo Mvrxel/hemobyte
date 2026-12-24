@@ -1,0 +1,184 @@
+/// Parser: identifiers, binding patterns, and expressions reinterpreted as patterns.
+namespace hb
+
+fn Parser.check_reserved(p: Parser, t: Token) fails { Diag } {
+    let name = t.val
+    let f = p.fun_flags()
+    if name == T_YIELD && (p.strict || (f & CF_GENERATOR) != 0u32) { fail p.fail_at(t.start, "yield is a reserved identifier") }
+    if name == T_AWAIT && (p.module || (f & CF_ASYNC) != 0u32) { fail p.fail_at(t.start, "await is a reserved identifier") }
+    if !p.strict { return }
+    let bad = name == T_LET || name == T_STATIC
+    let len = p.lex.texts[name.to_u64()].len()
+    if len >= 6u64 && len <= 10u64 {
+        for w in ["implements", "interface", "package", "private", "protected", "public"] { if text_is(p.lex.texts[name.to_u64()], w) { bad = true } }
+    }
+    if bad { let s = p.spelling(t); fail p.fail_at(t.start, "'${s}' is a reserved identifier") }
+}
+
+fn Parser.identifier(mut p: Parser) -> u32 fails { Diag } {
+    if p.tok.kind != .Ident { fail p.fail_at(p.tok.start, "variable name expected") }
+    p.check_reserved(p.tok)?
+    let name = p.tok.val
+    p.advance()?
+    name
+}
+
+fn Parser.bind_name(mut p: Parser, name: u32, kind: Bk, at: u32) -> u32 fails { Diag } {
+    let _ = p.declare(name, kind, at)?
+    p.name_node(name, at)
+}
+
+/// A binding identifier or pattern, declaring its names as `kind`.
+fn Parser.binding(mut p: Parser, kind: Bk) -> u32 fails { Diag } {
+    let at = p.tok.start
+    if !p.at(.LBracket) && !p.at(.LBrace) {
+        let name = p.identifier()?
+        return p.bind_name(name, kind, at)?
+    }
+    p.enter()?
+    let array = p.at(.LBracket)
+    let close: Tok = if array { .RBracket } else { .RBrace }
+    p.advance()?
+    let mark = p.stack.len()
+    while !p.at(close) {
+        let start = p.tok.start
+        if array && p.accept(.Comma)? { let e = p.node(.Elision, start, NO_ID, NO_ID); p.stack.push(e); continue }
+        if p.accept(.Ellipsis)? {
+            if !array && !p.at(.Ident) { fail p.fail_at(p.tok.start, "variable name expected") }
+            let t = p.binding(kind)?
+            let r = p.node(.Rest, start, t, NO_ID)
+            p.stack.push(r)
+            if !p.at(close) { fail p.fail_at(p.tok.start, "rest element must be the last one") }
+            break
+        }
+        let e = if array { p.binding_default(kind)? } else { p.binding_property(kind)? }
+        p.stack.push(e)
+        if !p.at(close) { p.expect(.Comma, ",")? }
+    }
+    p.advance()?
+    p.depth -= 1u32
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    let pattern: Nk = if array { .ArrayPat } else { .ObjectPat }
+    p.node(pattern, at, list, count)
+}
+
+fn Parser.binding_property(mut p: Parser, kind: Bk) -> u32 fails { Diag } {
+    let t = p.tok
+    let flags = if p.at(.LBracket) { NF_COMPUTED } else { 0u16 }
+    let key = p.property_key()?
+    let value = NO_ID
+    if p.accept(.Colon)? { value = p.binding_default(kind)? }
+    else {
+        if t.kind != .Ident { fail p.fail_at(p.tok.start, "expecting ':'") }
+        p.check_reserved(t)?
+        value = p.bind_name(t.val, kind, t.start)?
+        if p.accept(.Assign)? { value = p.default_of(value, t.start)? }
+    }
+    p.full(.Prop, .Eof, flags, t.start, key, value, NO_ID, NO_ID)
+}
+
+fn Parser.binding_default(mut p: Parser, kind: Bk) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let target = p.binding(kind)?
+    if p.accept(.Assign)? { return p.default_of(target, at)? }
+    target
+}
+fn Parser.default_of(mut p: Parser, target: u32, at: u32) -> u32 fails { Diag } {
+    let no_in = p.no_in
+    p.no_in = false
+    let value = p.assignment()?
+    p.settle()?
+    p.no_in = no_in
+    p.name_function(value, target)
+    p.node(.Default, at, target, value)
+}
+
+/// `x = function () {}` names the function after x.
+fn Parser.name_function(mut p: Parser, value: u32, target: u32) {
+    let t = p.get(target)
+    if t.kind == .Ident { p.name_value(value, t.a) }
+}
+fn Parser.name_value(mut p: Parser, value: u32, name: u32) {
+    let v = p.get(value)
+    if v.kind == .Func && p.tree.funs[v.a.to_u64()].name == NO_ID { p.tree.funs[v.a.to_u64()].name = name }
+    if v.kind == .Scoped {
+        let c = p.get(v.a)
+        if c.kind == .Class && c.a == NO_ID { p.tree.nodes[v.a.to_u64()].a = name }
+    }
+}
+
+/// Declare the names of arrow parameters that were parsed as expressions.
+fn Parser.declare_target(mut p: Parser, id: u32) fails { Diag } {
+    let n = p.get(id)
+    if (n.flags & NF_PAREN) != 0u16 { fail p.fail_at(n.at, "invalid destructuring target") }
+    match n.kind {
+        .Ident => {
+            p.check_reserved(Token { kind: .Ident, flags: 0u8, val: n.a, start: n.at, end: n.at })?
+            let _ = p.declare(n.a, .Param, n.at)?
+            p.tree.nodes[id.to_u64()].flags = 0u16
+        }
+        .Default | .Rest => p.declare_target(n.a)?
+        .Prop => p.declare_target(n.b)?
+        .ArrayPat | .ObjectPat => { for i in 0u32..n.b { p.declare_target(p.tree.lists[(n.a + i).to_u64()])? } }
+        .Elision => {}
+        _ => { fail p.fail_at(n.at, "invalid destructuring target") }
+    }
+}
+
+/// An argument or parenthesized item that turned out to be an arrow parameter.
+fn Parser.to_param(mut p: Parser, id: u32) fails { Diag } {
+    let n = p.get(id)
+    if n.kind == .Spread {
+        if p.get(n.a).kind == .Assign { fail p.fail_at(n.at, "rest element cannot have a default value") }
+        p.to_element(n.a)?
+        p.tree.nodes[id.to_u64()].kind = .Rest
+    } else { p.to_element(id)? }
+}
+
+/// Turn an expression into an assignment target, rewriting literals as patterns in place.
+fn Parser.to_target(mut p: Parser, id: u32) fails { Diag } {
+    let n = p.get(id)
+    let bad = "invalid destructuring target"
+    match n.kind {
+        .Ident => {
+            if p.strict && (n.a == T_EVAL || n.a == T_ARGUMENTS) { fail p.fail_at(n.at, "invalid lvalue in strict mode") }
+            p.tree.nodes[id.to_u64()].flags = n.flags | NF_WRITE
+        }
+        .Member | .Index | .Private | .ArrayPat | .ObjectPat | .Default => {}
+        .Array | .Object => {
+            if (n.flags & NF_PAREN) != 0u16 { fail p.fail_at(n.at, bad) }
+            for i in 0u32..n.b {
+                let e = p.tree.lists[(n.a + i).to_u64()]
+                let item = p.get(e)
+                if item.kind == .Spread {
+                    let inner = p.get(item.a).kind
+                    if i + 1u32 != n.b || (n.flags & NF_SHORTHAND) != 0u16 { fail p.fail_at(item.at, "assignment rest property must be last") }
+                    if inner == .Assign { fail p.fail_at(item.at, "rest element cannot have a default value") }
+                    if n.kind == .Object && !(inner is .Ident | .Member | .Index | .Private) { fail p.fail_at(item.at, bad) }
+                    p.to_target(item.a)?
+                    p.tree.nodes[e.to_u64()].kind = .Rest
+                } else if n.kind == .Array { p.to_element(e)? }
+                else {
+                    if (item.flags & (NF_GET | NF_SET | NF_METHOD)) != 0u16 { fail p.fail_at(item.at, bad) }
+                    p.to_element(item.b)?
+                }
+            }
+            let pattern: Nk = if n.kind == .Array { .ArrayPat } else { .ObjectPat }
+            p.tree.nodes[id.to_u64()].kind = pattern
+        }
+        _ => { fail p.fail_at(n.at, "invalid assignment left-hand side") }
+    }
+}
+
+/// A target with an optional default.
+fn Parser.to_element(mut p: Parser, id: u32) fails { Diag } {
+    let n = p.get(id)
+    if n.kind == .Elision { return }
+    if n.kind == .Assign && n.op == .Assign && (n.flags & NF_PAREN) == 0u16 {
+        p.tree.nodes[id.to_u64()].kind = .Default
+        return
+    }
+    if !(n.kind is .Ident | .Member | .Index | .Private | .Array | .Object | .ArrayPat | .ObjectPat | .Default) { fail p.fail_at(n.at, "invalid destructuring target") }
+    p.to_target(id)?
+}
