@@ -1,0 +1,96 @@
+namespace hb
+
+test "async: parameter parsing distinguishes nested functions and unparenthesized await" {
+    for src in [
+        "async function f(x = await 1) {}", "async (x = await) => x", "async await => 1"
+        "async function f() { (x = await 1) => x }", "async function f() { return await 3 ** 2 }"
+        "async function f() { return aw\\u0061it 3 }"
+    ] {
+        let result = try parse(std.bytes.of_str(src), false)
+        assert result is .Err(d) && d.kind == .Syntax
+    }
+    let _ = parse(b"async function f(x = async () => await 2) { return (await x()) ** 2 }", false)?
+    let _ = parse(b"function f(await) { return await }", false)?
+}
+
+test "async: a suspended call resumes once per FIFO slice across intervening evals" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            var trace = 0;
+            (async () => {
+                trace = 1;
+                trace = trace * 10 + await 2;
+                await 0;
+                trace = trace * 10 + 4;
+                return 5;
+            })().then(n => trace = trace * 10 + n);
+            Promise.resolve().then(() => trace = trace * 10 + 3);
+            trace
+        "#
+        assert vm.eval(std.bytes.of_str(src), "start.js", false)? == Value.int(1)
+        assert vm.pump_jobs(0)? == JobSlice { ran: 0, more: true }
+        let mark = vm.roots.len()
+        for expected in [12i32, 123, 1234, 12345] {
+            assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: expected != 12345 }
+            assert vm.frames.is_empty() && vm.top == 0 && vm.roots.len() == mark
+            assert vm.eval(b"trace", "check.js", false)? == Value.int(expected)
+        }
+    }
+}
+
+test "async: only reachable suspensions keep their promise, registers and captured cells alive" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let f = vm.eval(b"async (p, obj) => { const read = () => obj; await p; return read() }", "save.js", false)?
+        vm.root(f)
+        let mark = vm.roots.len()
+        let source = vm.promise_new()?
+        vm.root(source)
+        let obj = vm.new_object(.Object, NULL)?
+        vm.root(obj)
+        vm.collect()
+        let before = vm.heap.bytes
+        let result = vm.call(f, UNDEF, [source, obj])?
+        vm.roots.truncate(mark + 1)
+        vm.collect()
+        assert vm.heap.bytes > before && vm.heap.is_live(result) && vm.heap.is_live(obj)
+        vm.promise_settle(source, true, UNDEF)
+        vm.roots.truncate(mark)
+        vm.collect()
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: false }
+        assert vm.promise_status(result) == TRUE && vm.promise_result(result) == obj
+        let orphan = vm.promise_new()?
+        let child = vm.call(f, UNDEF, [orphan, TRUE])?
+        vm.collect()
+        assert !vm.heap.is_live(orphan) && !vm.heap.is_live(child)
+    }
+}
+
+test "async: suspension and dequeue both consume fuel, and a halt bypasses catch" {
+    provide { hb.JobTestHost } {
+        let src = "(async () => { try { await 1; await 2 } catch (e) { return 9 } })()"
+        let first = job_test_vm(1)?
+        assert (try first.eval(std.bytes.of_str(src), "first.js", false)) is .Err(.Halted(.Steps))
+        let vm = job_test_vm(3)?
+        let p = vm.eval(std.bytes.of_str(src), "second.js", false)?
+        vm.root(p)
+        assert (try vm.pump_jobs(1)) is .Err(.Halted(.Steps))
+        assert vm.promise_status(p) == UNDEF && vm.frames.is_empty() && vm.top == 0
+        assert !vm.jobs.running && !vm.pump_jobs(0)?.more
+        assert vm.eval(b"21 + 21", "again.js", false)? == Value.int(42)
+    }
+}
+
+test "async: a long await loop fits bounded stack and heap space" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true, memory_bytes: 1_000_000, stack_slots: 1024, native_depth: 4 })
+        let p = vm.eval(b"(async () => { let n = 0; while (n < 512) n = await (n + 1); return n })()", "loop.js", false)?
+        vm.root(p)
+        assert vm.pump_jobs(511)? == JobSlice { ran: 511, more: true }
+        assert vm.promise_status(p) == UNDEF
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: false }
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == Value.int(512)
+        assert vm.frames.is_empty() && vm.top == 0 && vm.roots.len() == 1
+    }
+}

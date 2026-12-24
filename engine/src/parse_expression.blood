@@ -40,12 +40,14 @@ fn Parser.assignment(mut p: Parser) -> u32 fails { Diag } {
 fn Parser.assignment_inner(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
     let m = p.mark()
+    p.start = at
     if p.tok.kind == .Ident {
-        if p.tok.val == T_YIELD && (p.fun_flags() & CF_GENERATOR) != 0u32 { return p.yield_expression()? }
+        if p.at_word(T_YIELD) && (p.fun_flags() & CF_GENERATOR) != 0u32 { return p.yield_expression()? }
         if p.at_word(T_ASYNC) {
             let next = p.peek()?
             if next.kind == .Ident && (next.flags & TF_NL) == 0u8 {
                 p.advance()?
+                p.check_reserved(p.tok)?
                 let id = p.name_node(p.tok.val, p.tok.start)
                 p.advance()?
                 if !p.at(.Arrow) { fail p.unexpected() }
@@ -63,8 +65,10 @@ fn Parser.assignment_inner(mut p: Parser) -> u32 fails { Diag } {
     let op = p.tok.kind
     if !assign_op(op) { return left }
     if op == .Assign && (n.kind is .Array | .Object) { p.cover = NO_ID }
-    if op != .Assign && !(n.kind is .Ident | .Member | .Index | .Private) { fail p.fail_at(p.tok.start, "invalid assignment left-hand side") }
-    p.to_target(left)?
+    if (op is .AmpAmpAssign | .PipePipeAssign | .QQAssign) || !p.is_call_target(n) {
+        if op != .Assign && !(n.kind is .Ident | .Member | .Index | .Private) { fail p.fail_at(p.tok.start, "invalid assignment left-hand side") }
+        p.to_target(left)?
+    }
     p.settle()?
     p.advance()?
     let before = p.assigns
@@ -78,6 +82,7 @@ fn Parser.assignment_inner(mut p: Parser) -> u32 fails { Diag } {
 
 fn Parser.yield_expression(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
+    p.suspended = at
     p.advance()?
     p.assigns += 1u32
     if p.newline() || (p.tok.kind is .RParen | .RBracket | .RBrace | .Comma | .Semi | .Colon | .Eof | .KIn) { return p.node(.Yield, at, NO_ID, NO_ID) }
@@ -90,7 +95,7 @@ fn Parser.yield_expression(mut p: Parser) -> u32 fails { Diag } {
 fn Parser.conditional(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
     let c = p.binary(0u8)?
-    if !p.at(.Question) { return c }
+    if !p.at(.Question) || p.is_arrow(p.get(c)) { return c }
     p.settle()?
     p.advance()?
     let was = p.no_in
@@ -141,7 +146,8 @@ fn Parser.binary(mut p: Parser, min: u8) -> u32 fails { Diag } {
         if prec <= min || op == .KIn && p.no_in { return left }
         p.settle()?
         let l = p.get(left)
-        if op == .StarStar && l.kind == .Unary && (l.flags & NF_PAREN) == 0u16 { fail p.unexpected() }
+        if p.is_arrow(l) { return left }
+        if op == .StarStar && (l.kind is .Unary | .Await) && (l.flags & NF_PAREN) == 0u16 { fail p.unexpected() }
         p.advance()?
         let before = p.assigns
         // ** is right associative.
@@ -157,6 +163,8 @@ fn Parser.binary(mut p: Parser, min: u8) -> u32 fails { Diag } {
         left = p.full(kind, op, flags, at, left, right, NO_ID, NO_ID)
     }
 }
+/// An arrow function outside parentheses, which cannot be an operand.
+fn Parser.is_arrow(p: Parser, n: Node) -> bool { n.kind == .Func && (n.flags & NF_PAREN) == 0u16 && (p.tree.funs[n.a.to_u64()].flags & CF_ARROW) != 0u32 }
 fn is_or_and(n: Node) -> bool { n.kind == .Logical && n.op != .QQ && (n.flags & NF_PAREN) == 0u16 }
 fn is_coalesce(n: Node) -> bool { n.kind == .Logical && n.op == .QQ && (n.flags & NF_PAREN) == 0u16 }
 
@@ -191,13 +199,15 @@ fn Parser.unary(mut p: Parser) -> u32 fails { Diag } {
         p.assigns += 1u32
         return p.full(.Update, op, NF_PREFIX, at, e, NO_ID, NO_ID, NO_ID)
     }
-    if op == .Ident && p.tok.val == T_AWAIT && p.awaits() {
+    if p.at_word(T_AWAIT) && p.awaits() {
         p.enter()?
+        p.suspended = at
         p.advance()?
         let e = p.unary()?
         p.settle()?
         p.depth -= 1u32
         p.assigns += 1u32
+        p.last_await = at
         return p.node(.Await, at, e, NO_ID)
     }
     let e = p.postfix()?
@@ -212,6 +222,7 @@ fn Parser.unary(mut p: Parser) -> u32 fails { Diag } {
 }
 
 fn Parser.update_target(mut p: Parser, e: u32) fails { Diag } {
+    if p.is_call_target(p.get(e)) { return }
     if !(p.get(e).kind is .Ident | .Member | .Index | .Private) { fail p.fail_at(p.tok.start, "invalid increment/decrement operand") }
     p.to_target(e)?
 }
@@ -219,11 +230,10 @@ fn Parser.update_target(mut p: Parser, e: u32) fails { Diag } {
 /// Calls, member access and optional chains.
 fn Parser.postfix(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
-    let is_async = p.at_word(T_ASYNC)
+    let is_async = at == p.start && p.at_word(T_ASYNC)
     let m = p.mark()
     let e = if p.at(.KNew) { p.new_expression()? } else { p.primary()? }
-    let first = p.get(e)
-    if first.kind == .Func && (first.flags & NF_PAREN) == 0u16 && (p.tree.funs[first.a.to_u64()].flags & CF_ARROW) != 0u32 { return e }
+    if p.is_arrow(p.get(e)) { return e }
     let chain = false
     loop {
         let dot = p.tok.start
@@ -244,6 +254,7 @@ fn Parser.postfix(mut p: Parser) -> u32 fails { Diag } {
                 let mark = p.stack.len()
                 let flags = p.arguments()?
                 if is_async && p.at(.Arrow) && p.get(e).kind == .Ident && (paren.flags & TF_NL) == 0u8 {
+                    if (flags & NF_SHORTHAND) != 0u16 { fail p.fail_at(paren.start, "rest element must be the last one") }
                     for i in mark..p.stack.len() { p.to_param(p.stack[i])? }
                     p.cover = NO_ID
                     return p.arrow(at, m, true)?
@@ -298,7 +309,7 @@ fn is_keyword(k: Tok) -> bool {
     k is .KBreak | .KCase | .KCatch | .KClass | .KConst | .KContinue | .KDebugger | .KDefault | .KDelete | .KDo | .KElse | .KEnum | .KExport | .KExtends | .KFalse | .KFinally | .KFor | .KFunction | .KIf | .KImport | .KIn | .KInstanceof | .KNew | .KNull | .KReturn | .KSuper | .KSwitch | .KThis | .KThrow | .KTrue | .KTry | .KTypeof | .KVar | .KVoid | .KWhile | .KWith
 }
 
-/// Parenthesized arguments, left on the stack. Returns NF_SPREAD and NF_LATER as they apply.
+/// Parenthesized arguments, left on the stack. Returns NF_SPREAD, NF_LATER, and NF_SHORTHAND for a comma after a spread.
 fn Parser.arguments(mut p: Parser) -> u16 fails { Diag } {
     let flags = 0u16
     let was = p.no_in
@@ -311,7 +322,9 @@ fn Parser.arguments(mut p: Parser) -> u16 fails { Diag } {
         let v = p.assignment()?
         if spread { flags = flags | NF_SPREAD; v = p.node(.Spread, start, v, NO_ID) }
         p.stack.push(v)
-        if !p.at(.RParen) { p.expect(.Comma, ",")? }
+        if p.at(.RParen) { break }
+        p.expect(.Comma, ",")?
+        if spread { flags = flags | NF_SHORTHAND }
     }
     p.advance()?
     p.no_in = was

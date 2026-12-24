@@ -1,0 +1,75 @@
+/// Per-VM properties that separate qjs processes cannot exercise.
+namespace module_tests
+
+priv layer Sources: hb.Host {
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> {
+        match hb.module_id(specifier, referrer) {
+            "pkg/counter" => .Some(b"globalThis.runs++; export let n = 5; export default function () { return ++n }")
+            "pkg/relay" => .Some(b"import {n} from './counter'; export {n as live}; export * from './counter'; export * as ns from './counter';")
+            "b" => .Some(b"import './a'; globalThis.b++; export const item = 0;")
+            "before" => .Some(b"globalThis.before++; export const ok = true;")
+            "later" => .Some(b"globalThis.later++;")
+            "bad" => .Some(b"export const x = ;")
+            _ => .None
+        }
+    }
+}
+
+test "module aliases, namespaces, results and closure cells survive collection across evals" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var runs = 0, space;", "script", false)?
+        let result = vm.eval(b"import bump, * as ns from '../counter'; import '././../counter'; space = ns; bump(); ns", "pkg/dir/main", true)?
+        assert result.is_obj()
+        assert vm.eval(b"throw 1", "./pkg/dir/main", true)? == result
+        let _ = vm.eval(b"for (let i=0; i<50; ++i) ({i});", "script", false)?
+        let value = vm.eval(b"import {live, ns, n} from './relay'; import bump from './counter'; bump(); ns === space && live === n ? runs * 100 + live : -1", "pkg/another", true)?
+        assert value == hb.Value.int(107)
+        assert vm.eval(b"typeof n === 'undefined' && space.n === 7", "pkg/counter", false)? == hb.TRUE
+    }
+}
+
+test "a failed module cycle rethrows the same object and leaves completed siblings alone" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var before = 0, b = 0, later = 0;", "script", false)?
+        let r = try vm.eval(b"import 'before'; import './b'; throw {reason: 'once'};", "a", true)
+        let .Err(.Thrown(original)) = r else { assert false; return }
+        assert original.is_obj()
+        let _ = vm.eval(b"for (let i=0; i<40; ++i) ({i});", "script", false)?
+        for name in ["a", "b", "parent"] {
+            let again = try vm.eval(b"import './b'; import 'later';", name, true)
+            assert again is .Err(.Thrown(v)) && v == original
+        }
+        let _ = vm.eval(b"import 'before'; import 'later';", "other", true)?
+        assert vm.eval(b"100*before + 10*b + later", "script", false)? == hb.Value.int(111)
+    }
+}
+
+test "module link and parse failures run no bodies and leave the graph retryable" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var before = 0;", "script", false)?
+        for src in ["import 'before'; import 'bad';", "import 'before'; import 'absent';", "export {missing} from 'before';", "import {missing} from 'before'; let missing;"] {
+            let r = try vm.eval(std.bytes.of_str(src), "root", true)
+            assert r is .Err(e) && !e.is_unsupported()
+            assert vm.eval(b"before", "script", false)? == hb.Value.int(0)
+        }
+        let value = vm.eval(b"import {ok} from 'before'; ok && before", "root", true)?
+        assert value == hb.Value.int(1)
+    }
+}
+
+test "modules refuse import attributes, dynamic import and top-level await before evaluation" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits {})
+        for src in ["import 'before' with {type:'json'};", "import('before');", "await 1;"] {
+            let r = try vm.eval(std.bytes.of_str(src), "entry", true)
+            assert r is .Err(e) && e.is_unsupported()
+        }
+    }
+}

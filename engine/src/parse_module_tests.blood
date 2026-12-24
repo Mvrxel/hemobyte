@@ -1,0 +1,95 @@
+namespace hb
+
+test "static modules keep requests in order and imports point at live bindings" {
+    let t = parse(b"import 'side'\nimport d, {default as f, 'a b' as x,} from 'dep'; import * as ns from 'dep'; export {x as y}; x;", true)?
+    assert t.links.requests.len() == 3 && t.links.imports.len() == 4
+    assert text_is(t.texts[t.links.requests[0].specifier.to_u64()], "side")
+    assert t.links.requests[1].specifier == t.links.requests[2].specifier
+    assert t.links.imports[0].request == 1 && t.links.imports[0].name == .Default
+    assert t.links.imports[1].name is .Named(n) && text_is(t.texts[n.to_u64()], "default")
+    assert t.links.imports[3].request == 2 && t.links.imports[3].name == .Namespace
+    let x = t.links.imports[2]
+    assert x.name is .Named(n) && text_is(t.texts[n.to_u64()], "a b")
+    let b = t.binds[x.binding.to_u64()]
+    assert text_is(t.texts[b.name.to_u64()], "x") && b.captured && b.tdz && b.kind == .Const
+    assert t.links.exports[0].source == .Local(x.binding)
+    assert text_is(t.texts[t.links.exports[0].name.to_u64()], "y")
+    let stmt = t.nodes[t.lists[t.funs[0].body.to_u64() + 4].to_u64()]
+    let read = t.nodes[stmt.a.to_u64()]
+    assert read.b == x.binding && read.flags & NF_TDZ != 0
+}
+
+test "module import bindings follow the pinned QuickJS shadowing rules" {
+    let t = parse(b"import {x, y, default as if} from 'dep'; let x; var y; export {x, y};", true)?
+    assert t.links.imports[0].binding == NO_ID
+    assert t.links.exports[0].source is .Local(b) && t.binds[b.to_u64()].kind == .Let
+    let y = t.links.imports[1].binding
+    assert t.links.exports[1].source == .Local(y) && t.binds[y.to_u64()].kind == .Const
+    assert text_is(t.texts[t.links.imports[2].local.to_u64()], "if")
+}
+
+test "module re-exports distinguish stars, namespaces, strings and empty requests" {
+    let t = parse(b"export * from 'one'; export * as ns from 'two'; export {'*' as default, if as ''} from 'three'; export {} from 'four' with {type:'json',};", true)?
+    assert t.links.requests.len() == 4 && t.links.imports.is_empty() && t.binds.is_empty()
+    assert t.links.exports.len() == 4
+    assert t.links.exports[0].source == .Star(0) && t.links.exports[0].name == NO_ID
+    assert t.links.exports[1].source == .Namespace(1)
+    assert t.links.exports[2].source is .Indirect { request, name } && request == 2 && text_is(t.texts[name.to_u64()], "*")
+    assert text_is(t.texts[t.links.exports[3].name.to_u64()], "")
+    let pair = t.links.requests[3].attributes[0]
+    assert text_is(t.texts[pair.0.to_u64()], "type") && text_is(t.texts[pair.1.to_u64()], "json")
+}
+
+test "module declarations export only bound names and resolve forward aliases" {
+    let t = parse(b"export {a as first}; export const {key: [a, , b = 2], ...rest} = src; var z; export var z; export default function f() {return a} export {f};", true)?
+    let names = ["first", "a", "b", "rest", "z", "default", "f"]
+    assert t.links.exports.len() == names.len()
+    for i in 0u64..names.len() {
+        let e = t.links.exports[i]
+        assert text_is(t.texts[e.name.to_u64()], names[i])
+        assert e.source is .Local(b) && t.binds[b.to_u64()].captured
+    }
+    assert t.links.exports[0].source == t.links.exports[1].source
+    assert t.links.exports[5].source == t.links.exports[6].source
+}
+
+test "module default expressions run in place and anonymous functions are hoisted" {
+    let t = parse(b"let a = 1; export default a; a = 2;", true)?
+    assert t.links.exports[0].source is .DefaultExpr(e) && t.nodes[e.to_u64()].kind == .Ident
+    let f = parse(b"export default async function* () {}", true)?
+    assert f.links.exports[0].source == .DefaultFunction(1)
+    assert f.funs[1].declared && text_is(f.texts[f.funs[1].name.to_u64()], "default")
+    assert f.funs[1].flags & (CF_ASYNC | CF_GENERATOR) == (CF_ASYNC | CF_GENERATOR)
+    let expr = parse(b"export default (function inner() {});", true)?
+    assert expr.links.exports[0].source is .DefaultExpr(_)
+}
+
+test "module early errors are reported before loading dependencies" {
+    for src in [
+        "export {missing}", "export {x}; {let x;}", "export default 1; export default 2;"
+        "export const x=1; export {x as '\\u0078'};", "export {x as y, z as y} from 'dep';"
+        "import d, {x as d} from 'dep';", "import * as ns from 'a'; import ns from 'b';"
+        "import {x as eval} from 'd';", "import {'x'} from 'dep';", "import {} from dep;"
+        "import 'd' with {type:'json','type':'json'};", "export * from 'd' with {type:1};"
+        "export {'x' as foo}; let x;", "export * as '\\ud800' from 'd';", "export default 1,2;"
+        "function f() { import 'bad'; }", "{export {}}", "if (true) import 'd';", "export {}; let x; let x;"
+        "export \\u0063onst x=1;", "export async \\u0066unction f() {}", "import * a\\u0073 ns from 'dep';"
+        "export function f() {} function f() {}", "import 'd'; with ({}) {}"
+    ] {
+        let result = try parse(std.bytes.of_str(src), true)
+        assert result is .Err(d) && d.kind == .Syntax && d.at.to_u64() <= src.len()
+    }
+}
+
+test "static declarations are only valid in modules" {
+    for src in ["export {};", "import 'side';", "export const n=2;", "export * as ns from 'dep';", "export default function() {}"] {
+        let script = try parse(std.bytes.of_str(src), false)
+        assert script is .Err(d) && d.kind == .Syntax
+        let module = parse(std.bytes.of_str(src), true)?
+        assert module.links.at == 0
+    }
+    let plain = parse(b"let n = 1; n", true)?
+    assert plain.links.at == NO_ID && plain.funs[0].flags & CF_STRICT != 0
+    let dynamic = try parse(b"import('d')", false)
+    assert dynamic is .Err(d) && d.kind == .Unsupported && d.msg == "import expressions"
+}

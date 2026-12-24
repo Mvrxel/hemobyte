@@ -66,6 +66,38 @@ test "tickets: two dependent host calls round trip through JS in bounded slices"
     }
 }
 
+test "async: pending host replies resume through catch and a suspended finally under GC" {
+    provide { Tools } {
+        let vm = hb.Vm.new(hb.Limits { pending_calls: 1, gc_stress: true })
+        vm.host_fn("fetch", 1, 1)?
+        let src = r#"
+            var answer = 0;
+            (async meta => {
+                const data = await fetch(7);
+                try { await fetch(data.n + 1); }
+                catch (e) { return () => meta.add + data.n + e.n; }
+                finally { await 0; }
+            })({add: 3}).then(read => answer = read());
+        "#
+        let _ = script(mut vm, src)?
+        let mark = vm.roots.len()
+        let first = Requests.take()
+        assert first.len() == 1 && first[0].arg == 7 && !vm.pump_jobs(0)?.more
+        let data = script(mut vm, "({n: 19})")?
+        vm.host_settle(first[0].ticket, .Resolve(data))?
+        assert Requests.take().is_empty() && vm.pump_jobs(1)? == hb.JobSlice { ran: 1, more: false }
+        let second = Requests.take()
+        assert second.len() == 1 && second[0].arg == 20
+        let error = script(mut vm, "({n: 20})")?
+        vm.host_settle(second[0].ticket, .Reject(error))?
+        assert vm.pump_jobs(2)? == hb.JobSlice { ran: 2, more: true }
+        assert script(mut vm, "answer")? == hb.Value.int(0)
+        vm.run_jobs()?
+        assert script(mut vm, "answer")? == hb.Value.int(42)
+        assert vm.pending_count() == 0 && vm.roots.len() == mark && vm.frames.is_empty() && vm.top == 0
+    }
+}
+
 test "tickets: out-of-order rejection reaches catch and a foreign VM cannot consume it" {
     provide { Tools } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })

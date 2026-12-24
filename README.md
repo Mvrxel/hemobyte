@@ -29,9 +29,15 @@ build/hemobyte bench/closure.js
 build/hemobyte --steps 10000 -e 'while (true) {}'
 ```
 
-The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time or compilation. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` enables module grammar and strict mode but cannot link imports yet.
+The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time or compilation. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` loads a module. The CLI resolves static imports beginning with `./` or `../` relative to the importing file.
 
-The first runnable revision supports closures, objects, arrays, exceptions and arithmetic. Its only host functions are `print` and `console.log`. Many builtins are still missing. Do not use it as a security boundary for untrusted code.
+The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. Some standard builtins and syntax are still missing. Do not use it as a security boundary for untrusted code.
+
+## Call Blood from JavaScript
+
+Run `blood run embed.main` for a [working host example](examples/embed/README.md). A JavaScript call to `quote({units: 6})` returns an object whose `total` is 42. The host reads the property directly, without a JSON round trip. The same VM catches an invalid request, interrupts a loop and runs another script.
+
+Run `blood run async_host.main` to [chain two asynchronous tools](examples/async_host/README.md). `vm.host_pending()` returns a promise and a single-use ticket. Return the promise to the script, send the ticket and owned input to the worker, then call `vm.host_settle` on the VM when the worker finishes. `vm.pump_jobs` runs queued callbacks. An empty queue can still have outstanding tickets. `vm.cancel_pending()` invalidates them without running JavaScript; reject an individual ticket instead to notify its caller.
 
 ## Check the engine
 
@@ -44,5 +50,5 @@ The [agent harness](docs/agents.md) runs five JavaScript workflows and checks ev
 ```sh
 python3 tools/agents.py list
 python3 tools/agents.py run qjs --task quotes
-python3 tools/agents.py compare qjs qjs-ng psychoscript --json build/agents.json
+python3 tools/agents.py compare qjs qjs-ng hemobyte psychoscript --json build/agents.json
 ```

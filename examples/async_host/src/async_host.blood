@@ -1,0 +1,148 @@
+namespace async_host
+
+const REPORT: str = r#"
+    function report(member) {
+        return findAccount({member})
+            .then(account => summarize({account: account.id}))
+            .then(s => print('orders', s.count, 'total', s.total))
+            .catch(e => print('missing member', e.member));
+    }
+    report(7).then(() => report(99));
+    Promise.resolve().then(() => print('guest ready'));
+"#
+
+const FIND: u32 = 1
+const SUMMARIZE: u32 = 2
+const ORDERS: [(i32, i32); 3] = [(42, 15), (13, 90), (42, 24)]
+
+@derive(Copy)
+priv enum Query { Find(i32), Summarize(i32) }
+@derive(Copy)
+priv struct Request { ticket: hb.HostTicket, query: Query }
+@derive(Copy)
+priv enum Reply { Account(i32), Summary { count: i32, total: i32 }, Missing(i32) }
+
+// Worker code uses only Blood data. The second query needs the first query's account ID.
+priv fn execute(query: Query) -> Reply {
+    match query {
+        .Find(member) => match member { 7 => .Account(42), 8 => .Account(13), _ => .Missing(member) }
+        .Summarize(account) => {
+            let count = 0i32
+            let total = 0i32
+            for (owner, amount) in ORDERS {
+                if owner == account { count += 1; total += amount }
+            }
+            .Summary { count, total }
+        }
+    }
+}
+
+priv service Events {
+    fn take() -> Option<Request>
+    fn trace() -> Vec<u8>
+}
+
+priv layer Shop: hb.Host, Events {
+    // Limits.pending_calls is one, so a single slot suffices.
+    let pending: std.sync.Mutex<Option<Request>> = std.sync.Mutex.new<Option<Request>>(.None)
+    let log: std.sync.Mutex<std.bytes.Bytes> = std.sync.Mutex.new(std.bytes.Bytes.new())
+    fn take() -> Option<Request> { pending.with { mut slot => std.mem.replace(mut slot, .None) } }
+    fn trace() -> Vec<u8> { log.with { mut out => std.mem.replace(mut out, std.bytes.Bytes.new()).into_vec() } }
+
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let (name, field) = match id {
+            FIND => ("findAccount", "member")
+            SUMMARIZE => ("summarize", "account")
+            _ => { fail vm.unsupported("unknown tool") }
+        }
+        // Snapshot a data property. Never keep a borrowed argument or invoke a getter.
+        let arg = vm.arg(c, 0)
+        if vm.class_of(arg) != .Object { fail vm.error(.Type, "expected an object") }
+        let key = vm.key_of_text(hb.Text.Latin1(std.bytes.of_str(field)))?
+        let .Some(p) = vm.heap.find_own(arg.id(), key) else { fail vm.error(.Type, "missing $field") }
+        if p.flags & hb.PF_ACCESSOR != 0 || !p.value.is_int() { fail vm.error(.Type, "expected an integer $field") }
+        let n = p.value.as_int()
+        let query: Query = if id == FIND { .Find(n) } else { .Summarize(n) }
+        let (promise, ticket) = vm.host_pending()?
+        pending.with { mut slot => slot = .Some(Request { ticket, query }) }
+        log.with { mut out => out.push_str("call $name($field=$n)\n") }
+        promise
+    }
+
+    fn write(_stream: u8, bytes: [u8]) { log.with { mut out => out.push_bytes(bytes) } }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+}
+
+// Only the VM owner constructs JS objects or invokes resolving functions.
+priv fn deliver(mut vm: hb.Vm, ticket: hb.HostTicket, reply: Reply) needs { hb.Host } fails { hb.Stop, hb.TicketError } {
+    let obj = vm.new_object(.Object, hb.NULL)?
+    match reply {
+        .Account(id) => vm.constant(obj, "id", hb.Value.int(id), hb.PF_DATA)?
+        .Summary { count, total } => {
+            vm.constant(obj, "count", hb.Value.int(count), hb.PF_DATA)?
+            vm.constant(obj, "total", hb.Value.int(total), hb.PF_DATA)?
+        }
+        .Missing(member) => {
+            vm.constant(obj, "member", hb.Value.int(member), hb.PF_DATA)?
+            vm.host_settle(ticket, .Reject(obj))?
+            return
+        }
+    }
+    vm.host_settle(ticket, .Resolve(obj))?
+}
+
+priv fn process_requests(mut vm: hb.Vm) needs { hb.Host, Events, std.tasks.Tasks } fails { hb.Stop, hb.EvalError, hb.TicketError } {
+    while Events.take() is .Some(request) {
+        let query = request.query
+        scope {
+            let worker = fork { execute(query) }
+            // Other JS jobs can run before the reply. Always join, even if a job fails.
+            let progress = try vm.pump_jobs(8)
+            let reply = std.tasks.Task.join_ok(move worker)
+            let _ = progress?
+            deliver(mut vm, request.ticket, reply)?
+        }
+        vm.run_jobs()?
+    }
+}
+
+priv fn run(mut vm: hb.Vm) needs { hb.Host, Events, std.tasks.Tasks } fails { hb.Stop, hb.EvalError, hb.TicketError } {
+    vm.host_fn("findAccount", 1, FIND)?
+    vm.host_fn("summarize", 1, SUMMARIZE)?
+    let _ = vm.eval(std.bytes.of_str(REPORT), "report.js", false)?
+    process_requests(mut vm)?
+
+    // Cancel delivery, not the worker. Its late result must not run either JS handler.
+    let _ = vm.eval(std.bytes.of_str("report(8)"), "cancel.js", false)?
+    let .Some(request) = Events.take() else { fail hb.Stop.Halt(.Internal) }
+    let query = request.query
+    scope {
+        let worker = fork { execute(query) }
+        vm.cancel_pending()
+        let late = std.tasks.Task.join_ok(move worker)
+        try {
+            deliver(mut vm, request.ticket, late)?
+            fail hb.Stop.Halt(.Internal)
+        } catch {
+            hb.TicketError.Stale => hb.Host.write(1, "cancelled: late reply ignored\n")
+            _ => ?
+        }
+    }
+    vm.run_jobs()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks, Shop } {
+        let vm = hb.Vm.new(hb.Limits { pending_calls: 1, steps: 10000 })
+        try { run(mut vm)?; std.sys.Stdio.write_out(Events.trace())?; 0u8 } catch {
+            std.sys.IoError { .. } => 1u8
+            hb.TicketError.Stale => { std.sys.Stdio.eprintln("stale ticket"); 1u8 }
+            hb.TicketError.WrongVm => { std.sys.Stdio.eprintln("wrong VM"); 1u8 }
+            hb.Stop.Throw(v) => { std.sys.Stdio.eprintln(vm.describe(.Thrown(v))); 1u8 }
+            hb.Stop.Halt(h) => { std.sys.Stdio.eprintln(vm.describe(.Halted(h))); 1u8 }
+            e => { std.sys.Stdio.eprintln(vm.describe(e)); 1u8 }
+        }
+    }
+}

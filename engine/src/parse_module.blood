@@ -1,0 +1,237 @@
+/// Static declarations describe edges of the module graph. No resolution or loading here.
+namespace hb
+
+fn Parser.module_declaration(mut p: Parser) -> u32 fails { Diag } {
+    let t = p.tok
+    if !p.module || p.scope != 0u32 || (t.flags & TF_ESCAPED) != 0u8 { fail p.unexpected() }
+    if p.tree.links.at == NO_ID { p.tree.links.at = t.start }
+    p.advance()?
+    if t.kind == .KImport { p.import_clause()? }
+    else if p.at(.LBrace) { p.export_list()? }
+    else if p.accept(.Star)? {
+        let request = p.tree.links.requests.len().to_u32()
+        if p.module_word("as")? {
+            let name = p.module_name()?
+            p.add_export(name.val, .Namespace(request), name.start)
+        } else { p.add_export(NO_ID, .Star(request), t.start) }
+        p.module_request(true)?
+    } else { return p.export_declaration()? }
+    p.node(.Empty, t.start, NO_ID, NO_ID)
+}
+
+/// `as` and `from` are contextual and cannot contain escapes.
+fn Parser.module_word(mut p: Parser, word: str) -> bool fails { Diag } {
+    if !p.at(.Ident) || p.spelling(p.tok) != word { return false }
+    p.advance()?
+    true
+}
+
+/// ModuleExportName accepts keywords and well-formed string literals, unlike a binding.
+fn Parser.module_name(mut p: Parser) -> Token fails { Diag } {
+    let t = p.tok
+    if t.kind == .Str {
+        if p.lex.texts[t.val.to_u64()] is .Utf16(units) {
+            let _ = std.utf16.utf16_to_utf8_strict(units) catch { _ => fail p.fail_at(t.start, "contains unpaired surrogate") }
+        }
+        p.advance_literal(t)?
+    } else {
+        if t.kind != .Ident && !is_keyword(t.kind) { fail p.fail_at(t.start, "identifier expected") }
+        p.advance()?
+    }
+    t
+}
+
+fn Parser.module_request(mut p: Parser, from: bool) fails { Diag } {
+    if from && !p.module_word("from")? { fail p.fail_at(p.tok.start, "from clause expected") }
+    let t = p.tok
+    if t.kind != .Str { fail p.fail_at(t.start, "string expected") }
+    p.advance_literal(t)?
+    let attributes: Vec<(u32, u32)> = []
+    if p.at(.KWith) && (p.tok.flags & TF_ESCAPED) == 0u8 {
+        p.advance()?
+        p.expect(.LBrace, "{")?
+        let seen: Set<u32> = Set.new()
+        while !p.at(.RBrace) {
+            let key = p.tok
+            if key.kind != .Str && key.kind != .Ident && !is_keyword(key.kind) { fail p.unexpected() }
+            if !seen.insert(key.val) { fail p.fail_at(key.start, "duplicate with key") }
+            p.advance_literal(key)?
+            p.expect(.Colon, ":")?
+            let value = p.tok
+            if value.kind != .Str { fail p.fail_at(value.start, "string expected") }
+            attributes.push((key.val, value.val))
+            p.advance_literal(value)?
+            if !p.accept(.Comma)? { break }
+        }
+        p.expect(.RBrace, "}")?
+    }
+    p.semicolon()?
+    p.tree.links.requests.push(move ModuleRequest { specifier: t.val, at: t.start, attributes: move attributes })
+}
+
+fn Parser.import_clause(mut p: Parser) fails { Diag } {
+    if p.at(.Str) { return p.module_request(false)? }
+    if p.at(.Ident) {
+        let t = p.tok
+        p.check_reserved(t)?
+        p.advance()?
+        p.import_binding(.Default, t)?
+        // QuickJS also accepts a trailing comma after the default binding.
+        if !p.accept(.Comma)? || !p.at(.Star) && !p.at(.LBrace) { return p.module_request(true)? }
+    }
+    if p.accept(.Star)? {
+        if !p.module_word("as")? { fail p.fail_at(p.tok.start, "expecting 'as'") }
+        let local = p.tok
+        p.import_binding(.Namespace, local)?
+        p.advance()?
+    } else {
+        p.expect(.LBrace, "{")?
+        while !p.at(.RBrace) {
+            let name = p.module_name()?
+            let local = name
+            if p.module_word("as")? { local = p.tok; p.advance()? }
+            else if name.kind == .Str { fail p.fail_at(name.start, "expecting 'as'") }
+            p.import_binding(.Named(name.val), local)?
+            if !p.accept(.Comma)? { break }
+        }
+        p.expect(.RBrace, "}")?
+    }
+    p.module_request(true)?
+}
+
+fn Parser.import_binding(mut p: Parser, name: ImportName, t: Token) fails { Diag } {
+    // QuickJS parses named and namespace aliases as IdentifierName, including keywords.
+    if t.kind != .Ident && !is_keyword(t.kind) { fail p.fail_at(t.start, "identifier expected") }
+    if t.val == T_EVAL || t.val == T_ARGUMENTS { fail p.fail_at(t.start, "invalid import binding") }
+    let request = p.tree.links.requests.len().to_u32()
+    p.tree.links.imports.push(ModuleImport { request, name, local: t.val, at: t.start })
+}
+
+/// Local temporarily holds a name. Only after the last declaration can we resolve forward exports.
+fn Parser.add_export(mut p: Parser, name: u32, source: ExportSource, at: u32) {
+    p.tree.links.exports.push(ModuleExport { name, source, at })
+}
+
+fn Parser.export_list(mut p: Parser) fails { Diag } {
+    p.advance()?
+    let first = p.tree.links.exports.len()
+    let quoted = NO_ID
+    while !p.at(.RBrace) {
+        let source = p.module_name()?
+        if source.kind == .Str && quoted == NO_ID { quoted = source.start }
+        let alias = if p.module_word("as")? { p.module_name()? } else { source }
+        p.add_export(alias.val, .Local(source.val), source.start)
+        if !p.accept(.Comma)? { break }
+    }
+    p.expect(.RBrace, "}")?
+    if !p.module_word("from")? {
+        if quoted != NO_ID { fail p.fail_at(quoted, "string export name only allowed with 'from' clause") }
+        return p.semicolon()?
+    }
+    let request = p.tree.links.requests.len().to_u32()
+    for i in first..p.tree.links.exports.len() {
+        if p.tree.links.exports[i].source is .Local(name) { p.tree.links.exports[i].source = .Indirect { request, name } }
+    }
+    p.module_request(false)?
+}
+
+fn Parser.export_declaration(mut p: Parser) -> u32 fails { Diag } {
+    let default_name = NO_ID
+    if p.at(.KDefault) && (p.tok.flags & TF_ESCAPED) == 0u8 { default_name = p.tok.val; p.advance()? }
+    let t = p.tok
+    if is_keyword(t.kind) && (t.flags & TF_ESCAPED) != 0u8 { fail p.fail_at(t.start, "invalid export syntax") }
+    let async_fn = p.at_word(T_ASYNC) && p.async_function()?
+    if t.kind == .KFunction || async_fn || t.kind == .KClass {
+        // A named default declares a normal module local. Anonymous declarations have no such binding.
+        if async_fn {
+            let word = p.lex.next(false)?
+            if (word.flags & TF_ESCAPED) != 0u8 { fail p.fail_at(word.start, "invalid export syntax") }
+        }
+        let next = p.lex.next(false)?
+        if next.kind == .Star { next = p.lex.next(false)? }
+        p.lex.seek(t.end)
+        if default_name != NO_ID && next.kind != .Ident {
+            if t.kind == .KClass {
+                let e = p.class_expression()?
+                p.name_value(e, default_name)
+                p.add_export(default_name, .DefaultExpr(e), t.start)
+                return p.node(.Expr, t.start, e, NO_ID)
+            }
+            if async_fn { p.advance()? }
+            let expr = p.function_expression(t.start, if async_fn { CF_ASYNC } else { 0u32 })?
+            let f = p.get(expr).a
+            p.tree.funs[f.to_u64()].declared = true
+            p.tree.funs[f.to_u64()].name = default_name
+            p.add_export(default_name, .DefaultFunction(f), t.start)
+            return p.node(.Empty, t.start, NO_ID, NO_ID)
+        }
+        let decl = if t.kind == .KClass { p.class_declaration()? } else { p.function_declaration(async_fn)? }
+        p.add_export(if default_name == NO_ID { next.val } else { default_name }, .Local(next.val), next.start)
+        return decl
+    }
+    if default_name != NO_ID {
+        let e = p.assignment()?
+        p.settle()?
+        p.semicolon()?
+        p.name_value(e, default_name)
+        p.add_export(default_name, .DefaultExpr(e), t.start)
+        return p.node(.Expr, t.start, e, NO_ID)
+    }
+    if !(t.kind is .KVar | .KConst) && !p.at_word(T_LET) { fail p.fail_at(t.start, "invalid export syntax") }
+    let id = p.declaration(t.kind)?
+    let decl = p.get(id)
+    for i in 0u32..decl.b {
+        let d = p.get(p.tree.lists[(decl.a + i).to_u64()])
+        p.export_pattern(d.a)
+    }
+    id
+}
+
+/// Walk only binding positions. This also finds `export var x` when x was declared earlier.
+fn Parser.export_pattern(mut p: Parser, id: u32) {
+    let n = p.get(id)
+    match n.kind {
+        .Ident => p.add_export(n.a, .Local(n.a), n.at)
+        .Prop => p.export_pattern(n.b)
+        .Rest | .Default => p.export_pattern(n.a)
+        .ArrayPat | .ObjectPat => { for i in 0u32..n.b { p.export_pattern(p.tree.lists[(n.a + i).to_u64()]) } }
+        _ => {}
+    }
+}
+
+fn Parser.module_spelling(p: Parser, name: u32) -> str {
+    let bytes = std.bytes.Bytes.new()
+    p.lex.texts[name.to_u64()].push_utf8(mut bytes)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn Parser.resolve_module(mut p: Parser) fails { Diag } {
+    // QuickJS separates imports from declarations: two imports conflict, a lexical
+    // declaration shadows an import, and an import takes precedence over a var.
+    let locals: Set<u32> = Set.new()
+    for i in 0u64..p.tree.links.imports.len() {
+        let entry = p.tree.links.imports[i]
+        if !locals.insert(entry.local) { fail p.fail_at(entry.at, "duplicate import binding") }
+        let b = p.lookup(0u32, entry.local)
+        if b == NO_ID { b = p.add_bind(0u32, entry.local, .Const, NO_ID) }
+        else if is_lexical(p.tree.binds[b.to_u64()].kind) { continue }
+        // A cycle can leave the exporting cell uninitialized at any source position.
+        p.tree.binds[b.to_u64()].kind = .Const
+        p.tree.binds[b.to_u64()].at = NO_ID
+        p.tree.binds[b.to_u64()].captured = true
+        p.tree.links.imports[i].binding = b
+    }
+    let seen: Set<u32> = Set.new()
+    for e in p.tree.links.exports {
+        if e.name != NO_ID && !seen.insert(e.name) { fail p.fail_at(e.at, "duplicate exported name '${p.module_spelling(e.name)}'") }
+    }
+    for i in 0u64..p.tree.links.exports.len() {
+        let e = p.tree.links.exports[i]
+        if e.source is .Local(name) {
+            let binding = p.lookup(0u32, name)
+            if binding == NO_ID { fail p.fail_at(e.at, "exported variable '${p.module_spelling(name)}' does not exist") }
+            p.tree.binds[binding.to_u64()].captured = true
+            p.tree.links.exports[i].source = .Local(binding)
+        }
+    }
+}

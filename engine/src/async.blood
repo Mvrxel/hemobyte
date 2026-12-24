@@ -1,0 +1,83 @@
+/// Async functions enter through the native call path, so an ordinary call needs no
+/// extra branch. The wrapper keeps a real closure for its captures and code lifetime.
+namespace hb
+
+fn Vm.async_install(mut vm: Vm, ctor_id: u16) fails { Stop } {
+    let proto = vm.new_object(.Object, vm.protos.function)?
+    vm.jobs.async_proto = proto
+    vm.tag(proto, "AsyncFunction")?
+    let ctor = vm.native_value("AsyncFunction", 1, ctor_id)?
+    let id = ctor.id().to_u64()
+    vm.heap.objs[id].flags = vm.heap.objs[id].flags | OF_CTOR
+    if vm.heap.find_own(vm.protos.function.id(), K_CONSTRUCTOR) is .Some(base) {
+        let _ = vm.heap.set_proto(ctor.id(), base.value) catch { Full {} => fail vm.full() }
+    }
+    vm.put(ctor, K_PROTOTYPE, proto, 0)?
+    vm.put(proto, K_CONSTRUCTOR, ctor, PF_CONFIG)?
+}
+
+fn Vm.async_closure(mut vm: Vm, body: Value) -> Value fails { Stop } {
+    let f = Func { code: NO_ID, native: ASYNC_CALL, cells: [], this: body, target: UNDEF, bound: [], home: UNDEF }
+    let wrapper = vm.heap.add_func(vm.jobs.async_proto, move f) catch { _ => fail vm.full() }
+    let code = vm.closure_code(body).to_u64()
+    vm.put(wrapper, K_LENGTH, Value.int(vm.codes[code].length.to_i32()), PF_CONFIG)?
+    vm.put(wrapper, K_NAME, vm.codes[code].name, PF_CONFIG)?
+    wrapper
+}
+
+/// `this`, arguments and the public callee are already in place. The body starts
+/// synchronously and even a throw from a parameter initializer rejects the promise.
+fn Vm.async_call(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let outer = vm.promise_new()?
+    vm.root(outer)
+    let top = vm.top
+    let floor = vm.frames.len()
+    if (try vm.start_frame(c)) is .Err(e) { vm.promise_failure(outer, e)?; return outer }
+    vm.async_run(outer, floor, top)?
+    outer
+}
+
+/// Only the async entry frame can yield here. A nested async call owns its own
+/// entry, and synchronous callees have returned by the time we reach Await.
+priv fn Vm.async_run(mut vm: Vm, outer: Value, floor: u64, top: u64) needs { hb.Host } fails { Stop } {
+    defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
+    let value = vm.run(floor) catch { e => { vm.promise_failure(outer, e)?; return } }
+    if vm.frames.len() == floor { vm.promise_resolve(outer, value)?; return }
+    if (try vm.async_suspend(outer, value, floor)) is .Err(e) { vm.promise_failure(outer, e)? }
+}
+
+/// The suspension is the reaction itself. Heap.add_array charges and traces both
+/// the header and the saved registers, including cells and finally completions.
+priv const ASYNC_FRAME: u64 = 4
+
+priv fn Vm.async_suspend(mut vm: Vm, outer: Value, value: Value, floor: u64) needs { hb.Host } fails { Stop } {
+    vm.tick()?
+    if vm.heap.wants_collect() { vm.collect() }
+    let ctor = vm.jobs.ctor
+    let source = vm.promise_from(ctor, value)?
+    let frame = vm.frames[floor]
+    let live = vm.codes[frame.code.to_u64()].ins[frame.pc.to_u64()].c.to_u64()
+    let items: Vec<Value> = Vec.with_capacity(ASYNC_FRAME + 2 + live)
+    items.append_copy([UNDEF, Value.int(JOB_ASYNC), source, outer])
+    vm.save_frame(floor, live, mut items)
+    let node = vm.job_node(move items)?
+    vm.promise_attach(source, node)
+}
+
+/// run_job roots the node throughout re-entry. Rebuild the frame above the current
+/// stack without replaying the prologue. Rejection is a throw at the Await PC.
+fn Vm.async_resume(mut vm: Vm, d: u64) needs { hb.Host } fails { Stop } {
+    let source = vm.heap.arrays[d][2]
+    let outer = vm.heap.arrays[d][3]
+    let floor = vm.frames.len()
+    let top = vm.top
+    let ins = vm.restore_frame(d, ASYNC_FRAME) catch { e => { vm.promise_failure(outer, e)?; return } }
+    let value = vm.promise_result(source)
+    if vm.promise_status(source) == TRUE {
+        vm.stack[vm.frames[floor].base.to_u64() + ins.a.to_u64()] = value
+    } else if !vm.unwind(Stop.Throw(value), floor) {
+        vm.promise_settle(outer, false, value)
+        return
+    }
+    vm.async_run(outer, floor, top)?
+}

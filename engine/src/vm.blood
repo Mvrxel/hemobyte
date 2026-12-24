@@ -38,6 +38,7 @@ pub struct Vm {
     protos: Protos, global_object: Value
     thrower: Value     // the getter and setter of `callee` on a strict arguments object
     lexicals: Map<u32, Lexical>, scripts: Vec<Script>
+    modules: Vec<Module> = [], module_ids: Map<str, u32> = Map.new()
     missing: Map<u64, bool>, missing_keys: Vec<bool>   // standard names this build lacks: (object << 32 | key), and which keys occur
     top: u64           // first stack slot no frame uses
     high: u64          // highest top since the last collection; slots from there on are UNDEF
@@ -133,29 +134,26 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
     vm.install_all()?
 }
 
-/// Compile and run one script. The value of a final expression statement is the result.
+/// Scripts run each time. A module name identifies one instance and outcome in this Vm.
 pub fn Vm.eval(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> Value needs { hb.Host } fails { EvalError } {
     // A load that ran out of memory left garbage, and only running code would collect it.
     if vm.heap.wants_collect() { vm.collect() }
-    let script = Script { name: name.clone(), src: src.clone() }
-    let entry = vm.compile(move src, module) catch { d => {
-        let place = std.bytes.Bytes.new()
-        script.push_place(mut place, d.at)
-        fail EvalError.Compile(move d, std.text.from_utf8_lossy(place.view_of()))
-    } }
-    vm.scripts.push(move script)
     vm.fuel = if vm.limits.steps == 0u64 { std.u64.MAX } else { vm.limits.steps }
-    match try vm.run_script(entry, module) {
-        .Ok(v) => v
-        .Err(.Throw(v)) => { fail EvalError.Thrown(v) }
-        .Err(.Halt(h)) => { vm.cancel_pending(); fail EvalError.Halted(h) }
+    let result = if module { try vm.eval_module(move src, name) } else {
+        let (entry, _) = vm.compile_source(move src, name, false)?
+        try vm.run_script(entry)
     }
+    if result is .Err(.Halted(_)) { vm.cancel_pending() }
+    result?
 }
-fn Vm.run_script(mut vm: Vm, entry: u32, module: bool) -> Value needs { hb.Host } fails { Stop } {
+fn eval_stop(s: Stop) -> EvalError {
+    match s { .Throw(v) => .Thrown(v), .Halt(h) => .Halted(h) }
+}
+fn Vm.run_script(mut vm: Vm, entry: u32) -> Value needs { hb.Host } fails { EvalError } {
     let floor = vm.frames.len()
-    vm.push_frame(entry, NO_ID, vm.top, 0u32, 0u32, FF_ENTRY, UNDEF)?
-    vm.stack[vm.frames[floor].base.to_u64()] = if module { UNDEF } else { vm.global_object }
-    vm.run(floor)?
+    vm.push_frame(entry, NO_ID, vm.top, 0u32, 0u32, FF_ENTRY, UNDEF) catch { s => fail eval_stop(s) }
+    vm.stack[vm.frames[floor].base.to_u64()] = vm.global_object
+    vm.run(floor) catch { s => fail eval_stop(s) }
 }
 
 /// The complete stderr text for a failed eval, without a final newline.
@@ -194,9 +192,19 @@ fn Script.push_place(s: Script, mut out: std.bytes.Bytes, at: u32) {
 
 // Compilation
 
-/// Parse, resolve, emit and verify. Returns the program's code id. The caller then adds the script itself.
+fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> (u32, ModulePlan) fails { EvalError } {
+    let script = Script { name: name.clone(), src: src.clone() }
+    let compiled = vm.compile(move src, module) catch { d => {
+        let place = std.bytes.Bytes.new()
+        script.push_place(mut place, d.at)
+        fail EvalError.Compile(move d, std.text.from_utf8_lossy(place.view_of()))
+    } }
+    vm.scripts.push(move script)
+    compiled
+}
+
 /// Functions and sites enter the Vm together at the end, so a refusal leaves only unreachable strings and atoms.
-fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool) -> u32 fails { Diag } {
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool) -> (u32, ModulePlan) fails { Diag } {
     let tree = parse(move src, module)?
     let (after, protos) = emit(move tree, module)?
     let codes: Vec<Code> = Vec.with_capacity(protos.len())
@@ -210,9 +218,10 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool) -> u32 fails { Diag }
         if !code.verify(vm.sites.len() + sites.len()) { fail Diag { kind: .Unsupported, msg: "internal: refused by the bytecode verifier", at: 0u32 } }
         codes.push(move code)
     }
+    let plan = if module { vm.module_plan(move after, mut strings)? } else { ModulePlan {} }
     vm.sites.append_move(move sites)
     vm.codes.append_move(move codes)
-    (vm.codes.len() - 1u64).to_u32()
+    ((vm.codes.len() - 1u64).to_u32(), move plan)
 }
 
 /// Prepare one function for the Vm: strings and keys become heap values, sites and children get their final ids.
@@ -431,8 +440,16 @@ fn Vm.collect(mut vm: Vm) {
     vm.jobs.mark(mut vm.heap)
     vm.heap.mark_all(vm.protos.errors)
     for l in vm.lexicals.values_view() { vm.heap.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
+    let module_bytes = 0u64
+    for m in vm.modules {
+        vm.heap.mark(m.entry)
+        vm.heap.mark(m.space)
+        vm.heap.mark(m.result)
+        module_bytes += m.heap_bytes()
+    }
     for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }
     vm.heap.finish()
+    vm.heap.bytes += module_bytes
     // Shape ids can be reused, so no cache may outlive a collection.
     for i in 0u64..vm.sites.len() { if vm.sites[i].shape != SCRIPT_CELL { vm.sites[i].shape = NO_ID } }
 }

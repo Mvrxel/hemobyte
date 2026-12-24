@@ -1,0 +1,101 @@
+/// Early errors where one token, or something later in the source, changes the verdict.
+/// test262 covers the rules broadly. These sources are cases it does not have, or where QuickJS departs from the standard.
+namespace hb
+
+/// The first script whose verdict is not the expected one, or "". .None means that it parses.
+priv fn misjudged(sources: [str], expected: Option<DiagKind>) -> str {
+    for src in sources {
+        let kind: Option<DiagKind> = match try parse(std.bytes.of_str(src), false) { .Ok(_) => .None, .Err(d) => .Some(d.kind) }
+        if kind != expected { return src.clone() }
+    }
+    ""
+}
+
+test "a catch parameter, plain or in a pattern, reserves its names in the block" {
+    assert misjudged([
+        "try {} catch (e) { let e }", "try {} catch (e) { function e() {} }", "try {} catch ([e]) { let e }",
+        "try {} catch ({ a: [e] }) { const e = 1 }", "try {} catch ([e]) { function e() {} }", "try {} catch ({ e }) { var e }",
+        "try {} catch ([e]) { { var e } }", "try {} catch ([e, e]) {}"
+    ], .Some(.Syntax)) == ""
+    assert misjudged([
+        "try {} catch (e) { var e }", "try {} catch (e) { { let e } }", "try {} catch ([e]) { { function e() {} } }",
+        "try {} catch ([e]) { () => { var e } }", "try {} catch ([e]) {} let e"
+    ], .None) == ""
+}
+
+test "a strict directive ends where its statement does, and applies to the names before it" {
+    assert misjudged([
+        "function f(a = 1) { 'use strict' }", "function f(a = 1) { 'a'\n'use strict'\n++a }", "'use strict'; function f(a = 1) { 'use strict' }",
+        "function f(a, a) { 'use strict'\n{} }", "function static() { 'use strict' }", "function f(package) { 'use strict' }",
+        "(function eval() { 'use strict' })", "async eval => { 'use strict' }"
+    ], .Some(.Syntax)) == ""
+    assert misjudged([
+        "function f(a = 1) { 'use strict'\n(a) }", "function f(a = 1) { 'use strict'\n[a] }", "function f(a = 1) { 'use strict'\n`a` }",
+        "function f(a, a) { 'use strict'\n+ a }", "function f(a, a) { 'use strict'\n.length }", "function f(a = 1) { ('use strict') }",
+        "({ eval() { 'use strict' }, static() { 'use strict' } })"
+    ], .None) == ""
+}
+
+test "yield and await are checked in arrow parameters once the arrow shows what they are" {
+    assert misjudged([
+        "function* g() { (a = yield) => 1 }", "function* g() { function* h(a = yield) {} }", "async function f() { (a = await 1) => 1 }",
+        "async (a = await) => 1", "async (a = (await) => 1) => 1", "async await => 1", "function* g() { async yield => 1 }",
+        r"async v\u0061r => 1", "async (...a,) => 1"
+    ], .Some(.Syntax)) == ""
+    assert misjudged([
+        "function* g() { (yield) }", "function* g() { (a = function* () { yield }) => 1 }", "function* g() { function f(a = yield) {} }",
+        "async (a = await)", "async (a = () => await) => 1", "async yield => 1", "function* g() { () => { async yield => 1 } }", "async(...a,)"
+    ], .None) == ""
+}
+
+test "an arrow function is an operand only in parentheses" {
+    assert misjudged([
+        "void () => {}", "a || () => {}", "a in async () => {}", "new () => {}", "() => {} || a", "() => {}\n|| a", "() => {}\n? 1 : 2",
+        "a ? b : () => {} ? c : d", "async a => {} && b"
+    ], .Some(.Syntax)) == ""
+    assert misjudged([
+        "a || (() => {})", "a ? () => 1 : async () => 2", "() => a || b", "(a = (b) => 1, c) => 1", "async (a = async (b) => 1, c) => 1",
+        "() => {}\n(1)", "async => 1", "function* g() { yield () => {} }"
+    ], .None) == ""
+}
+
+test "functions in blocks and after labels clash only with declarations of their own scope" {
+    assert misjudged([
+        "{ function f() {} async function f() {} }", "{ function* f() {} function f() {} }", "{ function f() {} var f }", "{ x: function f() {} let f }",
+        "'use strict'; { function f() {} function f() {} }", "let f; function f() {}", "while (0) x: function f() {}", "if (0) x: function f() {}",
+        "x: function* f() {}", "if (0) function* f() {}", "with (a) x: function f() {}"
+    ], .Some(.Syntax)) == ""
+    assert misjudged([
+        "{ function f() {} function f() {} }", "{ function f() {} } let f", "{ function f() {} { let f } } const f = 1",
+        "function g() { x: function f() {} function f() {} var f }", "x: y: function f() {}", "if (0) function f() {} else function f() {}"
+    ], .None) == ""
+}
+
+test "a refused construct does not hide an error after it" {
+    assert misjudged(["with (a) b", "{ using a = b }", "f() = 1", "for (f() of []);"], .Some(.Unsupported)) == ""
+    assert misjudged([
+        "with (a) b; let c; let c", "{ using a = b; using a = c }", "for (using a in b);", "f() = 1; var var", "f() &&= 1", "'use strict'; f() = 1",
+        "async function f() { for await (a in b); }"
+    ], .Some(.Syntax)) == ""
+}
+
+test "a block function becomes a var unless that would clash with a parameter or a declaration around it" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        for src in [
+            "(function () { { function a() {} } return typeof a })() === 'function'",
+            "(function (a) { { function a() {} } return a })(1) === 1",
+            "(function (a = 1) { { function a() {} } return a })() === 1",
+            "(function (a = 1) { try { throw 2 } catch (a) { { function a() {} } } return a })() === 1",
+            "(function () { { function a() {} } let a = 1; return a })() === 1",
+            "(function () { { function a() { return 1 } { function a() { return 2 } } } return a() })() === 1",
+            "(function () { let r = typeof arguments; { function arguments() {} } return r + typeof arguments })() === 'objectfunction'",
+            "(() => { { function arguments() {} } return typeof arguments })() === 'function'",
+            "(function (a) { x: function a() {} return typeof a })(1) === 'function'",
+            "(function () { let before = typeof a; { x: function a() {} } return before + typeof a })() === 'undefinedfunction'",
+            "var before = typeof q; x: function q() {} before === 'function'",
+        ] {
+            assert vm.eval(std.bytes.of_str(src), "t.js", false)? == TRUE
+        }
+    }
+}

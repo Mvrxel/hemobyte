@@ -18,11 +18,14 @@ fn Parser.begin_function(mut p: Parser, flags: u32, name: u32, at: u32) -> u32 {
 fn Parser.function(mut p: Parser, flags: u32, name: u32, at: u32) -> u32 fails { Diag } {
     p.enter()?
     let outer = p.fun
+    let before = p.last_await
     let outer_strict = p.strict
+    let outer_suspended = p.suspended
+    let outer_await = p.await_name
+    p.suspended = NO_ID
     let f = p.begin_function(flags, name, at)
     p.expect(.LParen, "(")?
     let mark = p.stack.len()
-    let first = p.tree.binds.len()
     while !p.at(.RParen) {
         let start = p.tok.start
         let names = p.tree.binds.len()
@@ -39,13 +42,17 @@ fn Parser.function(mut p: Parser, flags: u32, name: u32, at: u32) -> u32 fails {
         if !p.at(.RParen) { p.expect(.Comma, ",")? }
     }
     p.advance()?
-    let duplicate = p.finish_params(f, mark, first)?
+    if p.last_await != before { fail p.fail_at(p.last_await, "await in default expression") }
+    let duplicate = p.finish_params(f, mark)?
     let own_scope = p.open_body(f)
     p.function_body(f, name, duplicate)?
     if own_scope { p.close() }
     p.close()
     p.fun = outer
+    p.last_await = before
     p.strict = outer_strict
+    p.suspended = outer_suspended
+    p.await_name = outer_await
     p.depth -= 1u32
     f
 }
@@ -63,19 +70,18 @@ fn Parser.open_body(mut p: Parser, f: u32) -> bool {
 }
 
 /// Record stack[mark..] as f's parameters. Returns whether a name appears twice.
-fn Parser.finish_params(mut p: Parser, f: u32, mark: u64, first_bind: u64) -> bool fails { Diag } {
+fn Parser.finish_params(mut p: Parser, f: u32, mark: u64) -> bool fails { Diag } {
     let length = 0u16
     let counting = true
     let simple = true
-    let names = 0u64
+    let names = 0u32
     for i in mark..p.stack.len() {
         let n = p.get(p.stack[i])
-        if n.kind == .Ident { names += 1u64 } else { simple = false }
+        names += p.count_names(p.stack[i])
+        if n.kind != .Ident { simple = false }
         if n.kind is .Default | .Rest { counting = false }
         if counting { length += 1u16 }
     }
-    // Declaring a parameter again returns the old binding, so a duplicate leaves fewer bindings than names.
-    let duplicate = simple && p.tree.binds.len() - first_bind < names
     let count = p.since(mark)
     let list = p.seal(mark)
     let i = f.to_u64()
@@ -84,11 +90,34 @@ fn Parser.finish_params(mut p: Parser, f: u32, mark: u64, first_bind: u64) -> bo
     p.tree.funs[i].length = length
     p.tree.funs[i].simple = simple
     let fun = p.tree.funs[i]
-    if duplicate && (p.strict || (fun.flags & (CF_ARROW | CF_METHOD)) != 0u32) { fail p.fail_at(fun.at, "duplicate argument names not allowed in this context") }
+    if p.suspended != NO_ID && p.suspended >= fun.at {
+        let word = if p.lex.src[p.suspended.to_u64()] == 'y' { "yield" } else { "await" }
+        let own = (fun.flags & (CF_ASYNC | CF_GENERATOR)) != 0u32
+        fail p.fail_at(p.suspended, if own { "${word} in default expression" } else { "unexpected '${word}' keyword" })
+    }
+    // Declaring a parameter again returns the old binding, so a duplicate leaves fewer bindings than names.
+    let duplicate = p.tree.scopes[fun.scope.to_u64()].count < names
+    if duplicate && (p.strict || !simple || (fun.flags & (CF_ARROW | CF_METHOD)) != 0u32) { fail p.fail_at(fun.at, "duplicate argument names not allowed in this context") }
     let setter = (fun.flags & CF_SETTER) != 0u32
     if (fun.flags & CF_GETTER) != 0u32 && count != 0u32 || setter && count != 1u32 { fail p.fail_at(fun.at, "invalid number of arguments for getter or setter") }
     if setter && p.get(p.tree.lists[list.to_u64()]).kind == .Rest { fail p.fail_at(fun.at, "invalid number of arguments for getter or setter") }
     duplicate
+}
+
+/// How many names a parameter declares.
+fn Parser.count_names(p: Parser, id: u32) -> u32 {
+    let n = p.get(id)
+    match n.kind {
+        .Ident => 1u32
+        .Default | .Rest => p.count_names(n.a)
+        .Prop => p.count_names(n.b)
+        .ArrayPat | .ObjectPat => {
+            let sum = 0u32
+            for i in 0u32..n.b { sum += p.count_names(p.tree.lists[(n.a + i).to_u64()]) }
+            sum
+        }
+        _ => 0u32
+    }
 }
 
 fn Parser.function_body(mut p: Parser, f: u32, name: u32, duplicate: bool) fails { Diag } {
@@ -100,15 +129,15 @@ fn Parser.function_body(mut p: Parser, f: u32, name: u32, duplicate: bool) fails
     p.in_switch = false
     p.no_in = false
     p.expect(.LBrace, "{")?
-    let sloppy = !p.strict
-    p.directives()?
-    if sloppy && p.strict { p.became_strict(f, name, duplicate)? }
+    if p.directives()? { p.became_strict(f, name, duplicate)? }
     let mark = p.stack.len()
+    let hoists = p.hoists.len()
     while !p.at(.RBrace) {
         if p.at(.Eof) { fail p.fail_at(p.tok.start, "expecting '}'") }
         let s = p.item()?
         p.stack.push(s)
     }
+    p.hoist_functions(hoists)
     let count = p.since(mark)
     let list = p.seal(mark)
     let i = f.to_u64()
@@ -125,11 +154,13 @@ fn Parser.function_body(mut p: Parser, f: u32, name: u32, duplicate: bool) fails
 /// A "use strict" directive applies to the name and parameters that came before it.
 fn Parser.became_strict(mut p: Parser, f: u32, name: u32, duplicate: bool) fails { Diag } {
     let fun = p.tree.funs[f.to_u64()]
-    if name == T_EVAL || name == T_ARGUMENTS { fail p.fail_at(fun.at, "invalid function name in strict code") }
+    if !fun.simple { fail p.fail_at(fun.at, "\"use strict\" not allowed in function with default or destructuring parameter") }
+    let named = name != NO_ID && (fun.flags & (CF_METHOD | CF_GETTER | CF_SETTER)) == 0u32
+    if named && (name == T_EVAL || name == T_ARGUMENTS || p.strict_reserved(name)) { fail p.fail_at(fun.at, "invalid function name in strict code") }
     if duplicate { fail p.fail_at(fun.at, "duplicate argument names not allowed in this context") }
     for i in 0u32..fun.param_count {
         let n = p.get(p.tree.lists[(fun.params + i).to_u64()])
-        if n.a == T_EVAL || n.a == T_ARGUMENTS || n.a == T_YIELD || n.a == T_LET || n.a == T_STATIC { fail p.fail_at(n.at, "invalid argument name in strict code") }
+        if n.a == T_EVAL || n.a == T_ARGUMENTS || p.strict_reserved(n.a) { fail p.fail_at(n.at, "invalid argument name in strict code") }
     }
     p.tree.funs[f.to_u64()].flags = fun.flags | CF_STRICT
 }
@@ -142,23 +173,17 @@ fn Parser.function_declaration(mut p: Parser, is_async: bool) -> u32 fails { Dia
     if !p.at(.Ident) { fail p.fail_at(p.tok.start, "function name expected") }
     let name_at = p.tok.start
     let name = p.identifier()?
+    let here = p.tree.scopes[p.scope.to_u64()]
+    let plain = !is_async && !generator
+    if here.kind != .Function && p.lookup(p.scope, name) != NO_ID && !(plain && p.repeats_plain(here.hoist_first, name)) { fail p.fail_at(name_at, CLASH) }
     let _ = p.declare(name, .Func, name_at)?
-    // Annex B: a sloppy block function is also a var of the enclosing function, unless that would clash.
-    let outer = NO_ID
-    if p.tree.scopes[p.scope.to_u64()].kind != .Function && !p.strict && !is_async && !generator && p.can_hoist_var(name) {
-        let here = p.scope
-        p.scope = p.tree.scopes[here.to_u64()].parent
-        let _ = p.declare_var(name, name_at)?
-        outer = p.name_node(name, name_at)
-        p.tree.nodes[outer.to_u64()].flags = NF_WRITE
-        p.scope = here
-    }
     let target = p.name_node(name, name_at)
     let flags = (if is_async { CF_ASYNC } else { 0u32 }) | (if generator { CF_GENERATOR } else { 0u32 })
     let f = p.function(flags, name, at)?
     p.tree.funs[f.to_u64()].declared = true
     // a: function, b: its own binding, c: next hoisted declaration in this scope, d: Annex B var.
-    let id = p.full(.FuncDecl, .Eof, 0u16, at, f, target, NO_ID, outer)
+    let id = p.full(.FuncDecl, .Eof, 0u16, at, f, target, NO_ID, NO_ID)
+    if here.kind != .Function && !p.strict && plain { p.hoists.push(Ref { node: id, scope: p.scope }) }
     let s = p.scope.to_u64()
     let last = p.tree.scopes[s].hoist_last
     if last == NO_ID { p.tree.scopes[s].hoist_first = id } else { p.tree.nodes[last.to_u64()].c = id }
@@ -166,8 +191,37 @@ fn Parser.function_declaration(mut p: Parser, is_async: bool) -> u32 fails { Dia
     id
 }
 
-fn Parser.can_hoist_var(p: Parser, name: u32) -> bool {
-    let s = p.tree.scopes[p.scope.to_u64()].parent
+/// Annex B lets a sloppy block repeat plain functions, but not async functions or generators.
+fn Parser.repeats_plain(p: Parser, first: u32, name: u32) -> bool {
+    let d = first
+    while d != NO_ID {
+        let old = p.get(d)
+        if p.get(old.b).a == name { return !p.strict && (p.tree.funs[old.a.to_u64()].flags & (CF_ASYNC | CF_GENERATOR)) == 0u32 }
+        d = old.c
+    }
+    false
+}
+
+/// Annex B: a sloppy block function is also a var of the enclosing function, unless that would clash with
+/// another declaration. That may come later, so this runs at the end of the function, in its scope.
+fn Parser.hoist_functions(mut p: Parser, mark: u64) {
+    let f = p.tree.funs[p.fun.to_u64()]
+    for i in mark..p.hoists.len() {
+        let h = p.hoists[i]
+        let own = p.get(p.get(h.node).b)
+        if !p.can_hoist_var(p.tree.scopes[h.scope.to_u64()].parent, own.a) { continue }
+        // A function that has its own `arguments` gets no second one. The block function replaces it.
+        let implicit = own.a == T_ARGUMENTS && !f.script && (f.flags & CF_ARROW) == 0u32
+        if !implicit && p.lookup(p.scope, own.a) == NO_ID { let _ = p.add_bind(p.scope, own.a, .Var, own.at) }
+        let outer = p.name_node(own.a, own.at)
+        p.tree.nodes[outer.to_u64()].flags = NF_WRITE
+        p.tree.nodes[h.node.to_u64()].d = outer
+    }
+    p.hoists.truncate(mark)
+}
+
+fn Parser.can_hoist_var(p: Parser, from: u32, name: u32) -> bool {
+    let s = from
     loop {
         let scope = p.tree.scopes[s.to_u64()]
         let old = p.lookup(s, name)
@@ -175,7 +229,11 @@ fn Parser.can_hoist_var(p: Parser, name: u32) -> bool {
             let k = p.tree.binds[old.to_u64()].kind
             if is_lexical(k) || k == .Param || k == .Func && scope.kind != .Function { return false }
         }
-        if scope.kind == .Function { return name != T_ARGUMENTS }
+        if scope.kind == .Function {
+            // Parameters that are not plain names have a scope of their own around the body's.
+            let f = p.tree.funs[scope.func.to_u64()]
+            return f.body_scope != s || p.lookup(f.scope, name) == NO_ID
+        }
         s = scope.parent
     }
 }
@@ -203,40 +261,52 @@ fn Parser.function_expression(mut p: Parser, at: u32, flags: u32) -> u32 fails {
 
 /// Where the tree stood before some tokens that may turn out to be arrow parameters.
 @derive(Copy)
-struct Mark { stack: u64, refs: u64, scopes: u64, funs: u64 }
-fn Parser.mark(p: Parser) -> Mark { Mark { stack: p.stack.len(), refs: p.refs.len(), scopes: p.tree.scopes.len(), funs: p.tree.funs.len() } }
+struct Mark { stack: u64, refs: u64, scopes: u64, funs: u64, last_await: u32 }
+fn Parser.mark(p: Parser) -> Mark { Mark { stack: p.stack.len(), refs: p.refs.len(), scopes: p.tree.scopes.len(), funs: p.tree.funs.len(), last_await: p.last_await } }
 
 /// `=>` and the body. stack[m.stack..] holds the parameters, already converted to patterns.
 fn Parser.arrow(mut p: Parser, at: u32, m: Mark, is_async: bool) -> u32 fails { Diag } {
     if p.newline() { fail p.unexpected() }
+    if p.last_await != m.last_await { fail p.fail_at(p.last_await, "await in default expression") }
     p.enter()?
     let outer = p.fun
     let outer_scope = p.scope
     let outer_strict = p.strict
+    let outer_suspended = p.suspended
+    let outer_await = p.await_name
     let last_scope = p.tree.scopes.len()
     let last_fun = p.tree.funs.len()
     let f = p.begin_function(CF_ARROW | (if is_async { CF_ASYNC } else { 0u32 }), NO_ID, at)
+    // `await` was still a name when the parameters were read.
+    if is_async && p.await_name != NO_ID && p.await_name >= at { fail p.fail_at(p.await_name, "await in default expression") }
     // What the parameters mention belongs to the arrow, not to the function around it.
-    for i in m.refs..p.refs.len() { if p.refs[i].scope == outer_scope { p.refs[i].scope = p.scope } }
+    for i in m.refs..p.refs.len() {
+        if p.refs[i].scope != outer_scope { continue }
+        let n = p.get(p.refs[i].node)
+        if is_async && n.kind == .Ident && n.a == T_AWAIT { fail p.fail_at(n.at, "await in default expression") }
+        p.refs[i].scope = p.scope
+    }
     for i in m.scopes..last_scope {
         if p.tree.scopes[i].parent == outer_scope { p.tree.scopes[i].parent = p.scope }
         if p.tree.scopes[i].func == outer { p.tree.scopes[i].func = f }
     }
     for i in m.funs..last_fun { if p.tree.funs[i].parent == outer { p.tree.funs[i].parent = f } }
-    let first = p.tree.binds.len()
     for i in m.stack..p.stack.len() {
         let names = p.tree.binds.len()
         p.declare_target(p.stack[i])?
         p.initialize_params(names, if i + 1u64 < p.stack.len() { p.get(p.stack[i + 1u64]).at } else { p.tok.start })
     }
-    let _ = p.finish_params(f, m.stack, first)?
+    let _ = p.finish_params(f, m.stack)?
     let own_scope = p.open_body(f)
     p.advance()?
     if p.at(.LBrace) { p.function_body(f, NO_ID, false)? } else { p.expression_body(f, p.tok.start)? }
     if own_scope { p.close() }
     p.close()
     p.fun = outer
+    p.last_await = m.last_await
     p.strict = outer_strict
+    p.suspended = outer_suspended
+    p.await_name = outer_await
     p.depth -= 1u32
     p.node(.Func, at, f, NO_ID)
 }

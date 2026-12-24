@@ -141,11 +141,17 @@ fn Emitter.is_script_name(e: Emitter, b: u32) -> bool {
     !e.module && bind.scope == 0u32 && (bind.kind is .Var | .Func | .Let | .Const | .Class)
 }
 
+/// A module entry is itself a closure. Its cells must exist before any body runs.
+fn Emitter.module_cell(e: Emitter, bind: Bind) -> bool {
+    e.module && bind.scope == 0u32 && bind.captured && bind.kind != .This
+}
+
 fn Emitter.locate(mut e: Emitter, b: u32) -> Loc {
     if e.is_script_name(b) { return .Global }
     let bind = e.tree.binds[b.to_u64()]
     let home = e.tree.scopes[bind.scope.to_u64()].func
     if home != e.f.fun { return .Cap(e.capture(e.outer.len(), b)) }
+    if e.module_cell(bind) { return .Cap(bind.slot) }
     if bind.captured { .Cell(bind.slot.to_u8()) } else { .Reg(bind.slot.to_u8()) }
 }
 
@@ -165,7 +171,7 @@ fn Emitter.capture(mut e: Emitter, depth: u64, b: u32) -> u32 {
     if found != NO_ID { return found }
     let bind = e.tree.binds[b.to_u64()]
     let home = e.tree.scopes[bind.scope.to_u64()].func
-    let from = if e.outer[depth - 1u64].fun == home { Capture { from_register: true, index: bind.slot } }
+    let from = if e.outer[depth - 1u64].fun == home { Capture { from_register: !e.module_cell(bind), index: bind.slot } }
         else { let i = e.capture(depth - 1u64, b); Capture { from_register: false, index: i } }
     if current { e.f.add_capture(b, from) } else { e.outer[depth].add_capture(b, from) }
 }
@@ -235,6 +241,11 @@ fn Emitter.put(mut e: Emitter, loc: Loc, v: u8) {
 /// Give a declared name its first value.
 fn Emitter.init_name(mut e: Emitter, n: Node, v: u8) {
     e.at = n.at
+    // A colliding var declaration cannot initialize the imported cell.
+    if e.module && n.b != NO_ID && e.tree.binds[n.b.to_u64()].at == NO_ID {
+        e.throw_named(.Type, n.a, "is read-only")
+        return
+    }
     let loc = e.locate(n.b)
     if loc is .Global {
         let s = e.site(n.a)
@@ -264,8 +275,19 @@ fn Emitter.enter(mut e: Emitter, scope: u32) fails { Diag } {
     }
     e.hoist(scope)?
 }
+fn Emitter.module_slot(mut e: Emitter, initial: Value) -> u32 {
+    let slot = e.tree.links.initial.len().to_u32()
+    e.tree.links.initial.push(initial)
+    e.f.out.captures.push(Capture { from_register: false, index: slot })
+    slot
+}
 fn Emitter.place(mut e: Emitter, b: u32) fails { Diag } {
     let bind = e.tree.binds[b.to_u64()]
+    if e.module_cell(bind) {
+        let slot = e.module_slot(if is_lexical(bind.kind) { UNINIT } else { UNDEF })
+        e.tree.binds[b.to_u64()].slot = slot
+        return
+    }
     let r = e.alloc()?
     e.tree.binds[b.to_u64()].slot = r.to_u32()
     let lexical = is_lexical(bind.kind)
@@ -284,10 +306,18 @@ fn Emitter.hoist(mut e: Emitter, scope: u32) fails { Diag } {
     let d = e.tree.scopes[scope.to_u64()].hoist_first
     while d != NO_ID {
         let n = e.get(d)
+        let name = e.get(n.b)
+        if e.module && scope == 0u32 {
+            let bind = e.tree.binds[name.b.to_u64()]
+            if e.module_cell(bind) {
+                if bind.at != NO_ID { e.module_hoist(n.a, bind.slot)? }
+                d = n.c
+                continue
+            }
+        }
         let mark = e.f.top
         let t = e.alloc()?
         e.closure(n.a, t)?
-        let name = e.get(n.b)
         e.at = n.at
         if e.is_script_name(name.b) { let s = e.site(name.a); e.op1(.DeclareFunc, t, s) }
         else { let loc = e.locate(name.b); e.put(loc, t) }
@@ -315,19 +345,27 @@ fn Emitter.renew(mut e: Emitter, scope: u32) fails { Diag } {
 
 // Functions
 
-/// Emit function `fun` and create a closure over it in dst.
-fn Emitter.closure(mut e: Emitter, fun: u32, dst: u8) fails { Diag } {
+fn Emitter.child(mut e: Emitter, fun: u32) -> u32 fails { Diag } {
     let at = e.at
     let child = e.function(fun)?
     e.at = at
     e.f.out.children.push(child)
-    let _ = e.op(.NewFunc, dst, 0u8, 0u8, (e.f.out.children.len() - 1u64).to_i32())
+    (e.f.out.children.len() - 1u64).to_u32()
+}
+fn Emitter.module_hoist(mut e: Emitter, fun: u32, slot: u32) fails { Diag } {
+    let child = e.child(fun)?
+    e.tree.links.hoists.push((slot, child))
+}
+/// Emit function `fun` and create a closure over it in dst.
+fn Emitter.closure(mut e: Emitter, fun: u32, dst: u8) fails { Diag } {
+    let child = e.child(fun)?
+    let _ = e.op(.NewFunc, dst, 0u8, 0u8, child.to_i32())
 }
 
 /// Emit one nested function and return its index in done.
 fn Emitter.function(mut e: Emitter, fun: u32) -> u32 fails { Diag } {
     let f = e.tree.funs[fun.to_u64()]
-    if (f.flags & (CF_GENERATOR | CF_ASYNC)) != 0u32 { fail e.unsupported(f.at, if (f.flags & CF_ASYNC) != 0u32 { "async functions" } else { "generators" }) }
+    if f.flags & CF_GENERATOR != 0 { fail e.unsupported(f.at, "generators") }
     let outer = std.mem.replace(mut e.f, move Fn.new(fun, f.name, f.flags))
     e.outer.push(move outer)
     e.at = f.at
@@ -461,12 +499,27 @@ fn Emitter.program(mut e: Emitter) fails { Diag } {
     if !e.module { e.declare_script()? }
     e.implicit_names(f, 0u8)?
     e.enter(f.scope)?
+    let snapshot = NO_ID
+    for i in 0u64..e.tree.links.exports.len() {
+        let source = e.tree.links.exports[i].source
+        if source is .DefaultFunction(_) | .DefaultExpr(_) {
+            let slot = e.module_slot(UNINIT)
+            e.tree.links.default_slot = slot
+            if source is .DefaultFunction(fun) { e.module_hoist(fun, slot)? }
+            if source is .DefaultExpr(expr) { snapshot = expr }
+        }
+    }
     // Vm.eval returns the value of a final expression statement.
     let last = NO_ID
     for i in 0u32..f.body_count {
         let id = e.item(f.body, i)
         let n = e.get(id)
-        if i + 1u32 == f.body_count && n.kind == .Expr {
+        if n.kind == .Expr && n.a == snapshot {
+            let mark = e.f.top
+            let r = e.value(n.a)?
+            e.op1(.CapSet, r, e.tree.links.default_slot.to_i32())
+            e.f.top = mark
+        } else if i + 1u32 == f.body_count && n.kind == .Expr {
             let r = e.value(n.a)?
             last = r.to_u32()
         } else { e.statement(id)? }

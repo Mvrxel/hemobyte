@@ -1,0 +1,40 @@
+namespace async_host
+
+test "async host: exact trace of dependent tools, rejection and cancelled delivery" {
+    provide { std.tasks.PoolTasks, Shop } {
+        let vm = hb.Vm.new(hb.Limits { pending_calls: 1, steps: 10000, gc_stress: true })
+        run(mut vm)?
+        let expected = r#"call findAccount(member=7)
+guest ready
+call summarize(account=42)
+orders 2 total 39
+call findAccount(member=99)
+missing member 99
+call findAccount(member=8)
+cancelled: late reply ignored
+"#
+        assert std.bytes.cmp(Events.trace(), expected) == .Equal
+        assert vm.pending_count() == 0 && Events.take().is_none() && !vm.pump_jobs(0)?.more
+    }
+}
+
+test "async host: the worker sees the original argument and never invokes a getter" {
+    provide { std.tasks.PoolTasks, Shop } {
+        let vm = hb.Vm.new(hb.Limits { pending_calls: 1, steps: 10000, gc_stress: true })
+        vm.host_fn("findAccount", 1, FIND)?
+        vm.host_fn("summarize", 1, SUMMARIZE)?
+        let script = r#"
+            let reads = 0;
+            try { findAccount({get member() { ++reads; return 7 }}) } catch (e) { print(e.name, reads) }
+            let request = {member: 8};
+            findAccount(request).then(a => summarize({account: a.id})).then(s => print(s.count, s.total));
+            request.member = 7;
+        "#
+        let _ = vm.eval(std.bytes.of_str(script), "snapshot.js", false)?
+        assert vm.pending_count() == 1
+        process_requests(mut vm)?
+        let expected = "TypeError 0\ncall findAccount(member=8)\ncall summarize(account=13)\n1 90\n"
+        assert std.bytes.cmp(Events.trace(), expected) == .Equal
+        assert vm.pending_count() == 0
+    }
+}
