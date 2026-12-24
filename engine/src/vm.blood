@@ -180,11 +180,15 @@ pub fn Vm.new(limits: Limits) -> Vm {
 }
 
 fn Vm.build(mut vm: Vm) fails { Stop } {
+    // For a later realm: which shapes are dictionaries of objects that exist already.
+    let private: Vec<bool> = Vec.with_capacity(vm.heap.shapes.len())
+    for s in vm.heap.shapes { private.push(s.dictionary) }
     for name in CORE_NAMES { let _ = vm.key_of(name)? }
     assert vm.key_of("raw")? == K_RAW && vm.key_of("sticky")?.raw == K_HAS_INDICES.raw + 7
     vm.protos.object = vm.plain(.Object, NULL)?
     vm.protos.function = vm.protos.object
     vm.protos.function = vm.native_value("", 0u32, FUNCTION_BASE | 5)?
+    vm.settle(vm.protos.function.id())?   // before anything is installed on it
     vm.protos.array = vm.new_array_with(vm.protos.object, [])?
     vm.protos.boolean = vm.box_value(.Boolean, vm.protos.object, FALSE)?
     vm.protos.number = vm.box_value(.Number, vm.protos.object, Value.int(0))?
@@ -202,6 +206,7 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
     vm.protos.iterator = vm.plain(.Object, vm.protos.object)?
     vm.global_object = vm.plain(.Object, vm.protos.object)?
     vm.thrower = vm.native_value("", 0u32, 1u16)?
+    vm.settle(vm.thrower.id())?
     vm.put(vm.thrower, K_LENGTH, Value.int(0), 0u8)?
     vm.put(vm.thrower, K_NAME, empty, 0u8)?
     vm.heap.prevent_extensions(vm.thrower.id()) catch { _ => fail vm.full() }
@@ -210,6 +215,11 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
     vm.constant(vm.global_object, "NaN", Value.num(std.f64.NAN), 0u8)?
     vm.constant(vm.global_object, "Infinity", Value.num(std.f64.INFINITY), 0u8)?
     vm.install_all()?
+    // The built-ins are complete, so share their shapes: only then are inherited reads through them, as in Array.apply,
+    // cached. Nothing was collected meanwhile, so every other dictionary is new and belongs to a built-in.
+    for i in 0..vm.heap.shapes.len() {
+        if vm.heap.shapes[i].keys.len() <= SHARED_KEYS && !(i < private.len() && private[i]) { vm.heap.shapes[i].dictionary = false }
+    }
 }
 
 /// A verified script in one VM. Clones refer to the same reservation.
@@ -691,10 +701,10 @@ pub fn Vm.unbox(vm: Vm, o: Value) -> Value {
 
 /// Built-ins and host functions may keep a Key across Vm.call and Vm.construct. Outside JS, a host's Key is good until
 /// it next evaluates or prepares a script, runs jobs or calls Vm.enter.
-pub fn Vm.key_of_text(mut vm: Vm, move t: Text) -> Key fails { Stop } { let v = vm.new_text(move t)?; vm.string_key(v)? }
+pub fn Vm.key_of_text(mut vm: Vm, move t: Text) -> Key fails { Stop } { vm.heap.text_key(move t) catch { _ => fail vm.full() } }
 fn Vm.string_key(mut vm: Vm, v: Value) -> Key fails { Stop } { vm.heap.key(v) catch { _ => fail vm.full() } }
 fn Vm.key_of(mut vm: Vm, name: str) -> Key fails { Stop } {
-    let t = Text.from_utf8(std.bytes.of_str(name)) catch { _ => Text.Latin1([]) }
+    let t = Text.from_utf8(name) catch { _ => Text.Latin1([]) }
     vm.key_of_text(move t)?
 }
 pub fn Vm.key_value(mut vm: Vm, k: Key) -> Value fails { Stop } { vm.heap.key_value(k) catch { _ => fail vm.full() } }
@@ -705,17 +715,32 @@ pub fn Vm.key_value(mut vm: Vm, k: Key) -> Value fails { Stop } { vm.heap.key_va
 
 /// Install native `id` (family << 8 | index) as method `name` on o.
 pub fn Vm.native(mut vm: Vm, o: Value, name: str, length: u32, id: u16) fails { Stop } {
-    let f = vm.native_value(name, length, id)?
-    vm.constant(o, name, f, PF_METHOD)?
+    let k = vm.key_of(name)?
+    let f = vm.native_named(k, length, id)?
+    vm.unshare(o)?
+    vm.put(o, k, f, PF_METHOD)?
 }
 pub fn Vm.native_value(mut vm: Vm, name: str, length: u32, id: u16) -> Value fails { Stop } {
-    let f = Func { code: NO_ID, native: id, realm: vm.realm, cells: [], this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
-    let v = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail vm.full() }
-    vm.put(v, K_LENGTH, Value.num(length.to_f64()), PF_CONFIG)?
     let k = vm.key_of(name)?
-    let label = vm.key_value(k)?
-    vm.put(v, K_NAME, label, PF_CONFIG)?
+    vm.native_named(k, length, id)?
+}
+fn Vm.native_named(mut vm: Vm, name: Key, length: u32, id: u16) -> Value fails { Stop } {
+    let label = vm.key_value(name)?
+    vm.lazy_native(id, length, label, [])?
+}
+/// Vm.settle stores length and name as properties once something asks for them.
+fn Vm.lazy_native(mut vm: Vm, id: u16, length: u32, name: Value, move bound: Vec<Value>) -> Value fails { Stop } {
+    let f = Func { code: NO_ID, native: id, realm: vm.realm, cells: [], this: UNDEF, target: Value.num(length.to_f64()), bound: move bound, home: name }
+    let v = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail vm.full() }
+    let i = v.id().to_u64()
+    vm.heap.objs[i].flags = vm.heap.objs[i].flags | OF_LAZY
     v
+}
+/// Methods go on one-off objects, where a shared shape for each step would only be garbage.
+fn Vm.unshare(mut vm: Vm, o: Value) fails { Stop } {
+    vm.settle(o.id())?
+    if vm.heap.shapes[vm.heap.objs[o.id().to_u64()].shape.to_u64()].dictionary { return }
+    let _ = vm.heap.own_shape(o.id()) catch { _ => fail vm.full() }
 }
 /// Define global `name` as a constructor, linked with `proto` both ways.
 pub fn Vm.constructor(mut vm: Vm, name: str, length: u32, id: u16, proto: Value) -> Value fails { Stop } {
@@ -725,8 +750,10 @@ pub fn Vm.constructor(mut vm: Vm, name: str, length: u32, id: u16, proto: Value)
 }
 /// Define global `name` as a constructor that still needs Vm.link.
 pub fn Vm.unlinked_constructor(mut vm: Vm, name: str, length: u32, id: u16) -> Value fails { Stop } {
-    let f = vm.native_value(name, length, id)?
-    vm.global(name, f)?
+    let k = vm.key_of(name)?
+    let f = vm.native_named(k, length, id)?
+    vm.settle(f.id())?
+    vm.put(vm.global_object, k, f, PF_METHOD)?
     f
 }
 /// Make f a constructor of objects that inherit from proto. QuickJS lists `prototype` after the static methods and
@@ -734,18 +761,25 @@ pub fn Vm.unlinked_constructor(mut vm: Vm, name: str, length: u32, id: u16) -> V
 pub fn Vm.link(mut vm: Vm, f: Value, proto: Value) fails { Stop } {
     let i = f.id().to_u64()
     vm.heap.objs[i].flags = vm.heap.objs[i].flags | OF_CTOR
+    vm.settle(f.id())?
     vm.put(f, K_PROTOTYPE, proto, 0u8)?
     vm.put(proto, K_CONSTRUCTOR, f, PF_METHOD)?
 }
 pub fn Vm.global(mut vm: Vm, name: str, v: Value) fails { Stop } { vm.constant(vm.global_object, name, v, PF_METHOD)? }
 /// Define a data property during installation. flags is a PF_* set, 0 for values such as Math.PI.
-pub fn Vm.constant(mut vm: Vm, o: Value, name: str, v: Value, flags: u8) fails { Stop } { let k = vm.key_of(name)?; vm.put(o, k, v, flags)? }
+pub fn Vm.constant(mut vm: Vm, o: Value, name: str, v: Value, flags: u8) fails { Stop } {
+    let k = vm.key_of(name)?
+    vm.settle(o.id())?
+    vm.put(o, k, v, flags)?
+}
 pub fn Vm.accessor(mut vm: Vm, o: Value, name: str, getter: u16, setter: Option<u16>) fails { Stop } {
     let k = vm.key_of(name)?
     let g = vm.native_value("get ${name}", 0u32, getter)?
     let s = match setter { .Some(id) => vm.native_value("set ${name}", 1u32, id)?, .None => UNDEF }
+    vm.unshare(o)?
     let _ = vm.heap.put_accessor(o.id(), k, g, s, PF_CONFIG) catch { _ => fail vm.full() }
 }
+/// Precondition: a function has its length and name, see Vm.settle.
 fn Vm.put(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) fails { Stop } { let _ = vm.heap.put_own(o.id(), k, v, flags) catch { _ => fail vm.full() } }
 /// Standard names this build lacks on o. A read that misses on one halts as Unsupported, not undefined. Only for use
 /// while the realm is built, because nothing else keeps these keys.

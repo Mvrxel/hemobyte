@@ -30,6 +30,7 @@ pub const OF_SLOW: u8 = 8u8       // an array whose elements live in its own dic
 pub struct Shape { proto: Value, keys: Vec<Key>, flags: Vec<u8>, dictionary: bool, index: Vec<u32> = [], dead: u32 = 0u32 }
 
 /// Obj.data of a Class.Function. code NO_ID: native `native`, or a bound function when target is an object.
+/// While a native function is OF_LAZY, target is its length and home its name. What a native keeps for itself goes in this.
 /// realm is the Vm's running realm when it was created.
 pub struct Func { code: u32, native: u16, realm: u16, cells: Vec<u32>, this: Value, target: Value, bound: Vec<Value>, home: Value }
 
@@ -135,13 +136,15 @@ const GRAY_MATCHER: u64 = 6u64
 const GRAY_ATOM: u64 = 7u64
 const STR_BYTES: u64 = std.mem.size_of<Text>() + std.mem.size_of<Str>()
 const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
+/// Room for the built-ins. The large arenas would double to this size anyway and copy everything at each step.
+const REALM_ITEMS: u64 = 1024u64
 
 /// memory_bytes 0 means unlimited.
 pub fn Heap.new(memory_bytes: u64) -> Heap {
     let limit = if memory_bytes == 0u64 { std.u64.MAX } else { memory_bytes }
     let h = Heap {
-        objs: [], shapes: [], cells: [], texts: [], arrays: [], funcs: [], pairs: [], bigs: [], iters: [], collections: [], regexps: [], matchers: [], buffers: [], views: []
-        strs: [], atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(256u64, 0u32), symbols: Symbols.new(), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
+        objs: Vec.with_capacity(REALM_ITEMS), shapes: [], cells: [], texts: Vec.with_capacity(REALM_ITEMS), arrays: [], funcs: Vec.with_capacity(REALM_ITEMS), pairs: [], bigs: [], iters: [], collections: [], regexps: [], matchers: [], buffers: [], views: []
+        strs: Vec.with_capacity(REALM_ITEMS), atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(REALM_ITEMS * 2u64, 0u32), symbols: Symbols.new(), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
         marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), bigs: Slots.new(), matchers: Slots.new(), atoms: Slots { state: [0u8], free: [] }, gray: [], color: 1u8 }
         handles: [], free_arrays: [], free_funcs: [], free_iters: [], free_collections: [], free_regexps: [], free_buffers: [], free_views: [], free_handles: [], serial: std.sync.next_unique_id()
         proto_epoch: 0u32, bytes: 0u64, limit: std.u64.MAX, next_collect: std.num.min(MIN_GROWTH, limit / 2u64), stress: false
@@ -164,8 +167,7 @@ fn Heap.add_fixed_atoms(mut h: Heap) fails { Full } {
 
 fn Heap.add_names(mut h: Heap, names: Vec<str>) fails { Full } {
     for name in names {
-        let v = h.add_text(move Text.Latin1(std.bytes.of_str(name)))?
-        let _ = h.key(v)?
+        let _ = h.text_key(move Text.Latin1(std.bytes.of_str(name)))?
     }
 }
 
@@ -313,18 +315,41 @@ pub fn Heap.key(mut h: Heap, v: Value) -> Key fails { Full } {
 /// Find or add the atom for a flat string. The atom keeps this string as its spelling.
 fn Heap.atom(mut h: Heap, v: Value) -> u32 fails { Full } {
     let hash = h.texts[v.id().to_u64()].hash()
+    let at = h.atom_place(h.texts[v.id().to_u64()], hash)
+    if h.atom_index[at] != 0u32 { return h.atom_index[at] }
+    h.new_atom(v, hash, at)?
+}
+
+/// The entry of atom_index with the atom for t, or the free one where that atom belongs.
+fn Heap.atom_place(h: Heap, t: Text, hash: u32) -> u64 {
     let mask = h.atom_index.len() - 1u64
     let at = hash.to_u64() & mask
     while h.atom_index[at] != 0u32 {
-        let a = h.atom_index[at]
-        if h.atom_hash[a.to_u64()] == hash && h.texts[h.atoms[a.to_u64()].id().to_u64()].eq(h.texts[v.id().to_u64()]) { return a }
+        let a = h.atom_index[at].to_u64()
+        if h.atom_hash[a] == hash && h.texts[h.atoms[a].id().to_u64()].eq(t) { return at }
         at = (at + 1u64) & mask
     }
+    at
+}
+
+fn Heap.new_atom(mut h: Heap, v: Value, hash: u32, at: u64) -> u32 fails { Full } {
     h.charge(ATOM_BYTES)?
     let a = h.put_atom(v, hash)
     h.atom_index[at] = a
     if h.atoms.len() * 2u64 > h.atom_index.len() { h.index_atoms(h.atom_index.len() * 2u64) }
     a
+}
+
+/// The same as key for text that is not in the heap. Stores it only as the spelling of a new atom.
+pub fn Heap.text_key(mut h: Heap, move t: Text) -> Key fails { Full } {
+    if t.array_index() is .Some(n) && n < INDEX_BIT { return Key { raw: INDEX_BIT | n } }
+    let hash = t.hash()
+    let at = h.atom_place(t, hash)
+    if h.atom_index[at] != 0u32 { return Key { raw: h.atom_index[at] } }
+    let v = h.add_text(move t)?
+    let raw = h.new_atom(v, hash, at)?
+    h.strs[v.id().to_u64()].key = raw
+    Key { raw }
 }
 
 /// Give v an atom id. The caller has charged it.

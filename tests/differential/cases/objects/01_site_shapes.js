@@ -69,3 +69,10 @@ for (let i = 0; i < 40; i++) { const o = {}; o["k" + i] = i; o.x = i; many.push(
 let sum = 0;
 for (let r = 0; r < 3; r++) for (const o of many) sum += get(o);
 is("forty shapes", sum, "2340");
+
+// Built-ins as receivers of an inherited read that is cached by then.
+Object.prototype.x = "root";
+const builtIns = [Math, JSON, Reflect, globalThis, Array.prototype, String.prototype, Map.prototype, Object, Uint8Array];
+is("inherited through built-ins", [...builtIns, ...builtIns].map(get).every((v) => v === "root"), "true");
+is("built-ins shadow it", builtIns.map((o) => { get(o); o.x = "own"; const own = get(o); delete o.x; return own + get(o); }).every((v) => v === "ownroot"), "true");
+delete Object.prototype.x;
