@@ -17,7 +17,7 @@ fn os_module() -> str {
     let source = "export const { setTimeout, clearTimeout, sleepAsync } = globalThis;\n"
     source.push("export const platform = '$platform';\n")
     source.push("export const now = globalThis.__shellOs.now;\n")
-    source.push("export const { pipe, close, read, write, setReadHandler, setWriteHandler } = globalThis.__shellOs;\n")
+    source.push("export const { Worker, pipe, close, read, write, setReadHandler, setWriteHandler } = globalThis.__shellOs;\n")
     if std.os.target() is .Linux || std.os.target() is .MacOs {
         source.push("export const getpid = globalThis.__shellOs.getpid;\n")
     }
@@ -25,7 +25,7 @@ fn os_module() -> str {
     move source
 }
 
-fn install_os(mut vm: hb.Vm) fails { hb.Stop } {
+fn install_os(mut vm: hb.Vm) needs { Ports } fails { hb.Stop } {
     vm.host_fn("setTimeout", 2, SET_TIMEOUT)?
     vm.host_fn("clearTimeout", 1, CLEAR_TIMEOUT)?
     vm.host_fn("sleepAsync", 1, SLEEP_ASYNC)?
@@ -35,6 +35,7 @@ fn install_os(mut vm: hb.Vm) fails { hb.Stop } {
         vm.constant(exports, name, f, hb.PF_DATA)?
     }
     install_pipes(mut vm, exports)?
+    install_worker(mut vm, exports)?
     vm.global("__shellOs", exports)?
 }
 
@@ -123,20 +124,23 @@ fn timer_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, T
     hb.Value.int(Timers.add(due, .Call(move h)))
 }
 
-fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, Pipes, std.sys.Clock, std.sys.Stdio } fails { hb.EvalError } {
+fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, Pipes, std.sys.Clock, std.sys.Stdio, Ports, Workers, ExitStatus } fails { hb.EvalError } {
     loop {
         if module { vm.run_module_jobs(name)? } else { vm.run_jobs()? }
+        if Workers.stopping() || (Ports.id() == 0 && Workers.pending()) { return }
         let now = clock_ms()
         let next = Timers.poll(now)
         if !(next is .Ready(_)) && Pipes.ready() is .Some(h) { next = .Ready(.Handler(move h)) }
-        if next is .Wait(ms) {
+        if !(next is .Ready(_)) {
             // A finite atomic wait can wake an active loop, but never keeps it alive by itself.
-            let wait = std.num.min(ms, 10_000u64)
+            let wait = match next { .Wait(ms) => ms, _ => 10_000u64 }
             if vm.next_wait_deadline() is .Some(due) {
                 if due <= now { continue }
                 wait = std.num.min(wait, due - now)
             }
-            std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() * 1_000_000 })
+            if Ports.active() != 0 && worker_event(mut vm, .Wait(wait))? { continue }
+            if next is .Empty { return }
+            Workers.wait(Ports.id(), wait)
             continue
         }
         let .Ready(alarm) = next else { return }
