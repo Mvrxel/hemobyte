@@ -23,12 +23,15 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
         .AddInt => { let v = vm.add(vm.stack[b], Value.int(i.imm))?; vm.stack[a] = v }
         .Sub | .Mul | .Div | .Rem | .Pow | .And | .Or | .Xor | .Shl | .Sar | .Shr => { let v = vm.arithmetic(i.op, vm.stack[b], vm.stack[c])?; vm.stack[a] = v }
         .SubInt => { let v = vm.arithmetic(.Sub, vm.stack[b], Value.int(i.imm))?; vm.stack[a] = v }
-        .Inc => { let x = vm.to_number(vm.stack[b])?; vm.stack[a] = Value.num(x + i.imm.to_f64()) }
-        .Neg => { let x = vm.to_number(vm.stack[b])?; vm.stack[a] = Value.num(-x) }
-        .BitNot => { let x = vm.to_number(vm.stack[b])?; vm.stack[a] = Value.int(~to_int32(x)) }
+        .Inc | .Neg | .BitNot => { let v = vm.unary(i.op, vm.stack[b], i.imm)?; vm.stack[a] = v }
         .Not => { vm.stack[a] = Value.bool(!vm.truthy(vm.stack[b])) }
         .TypeOf => { vm.stack[a] = vm.type_of(vm.stack[b]) }
-        .ToNumber | .ToNumeric => { let x = vm.to_number(vm.stack[b])?; vm.stack[a] = Value.num(x) }
+        .ToNumber => {
+            let v = vm.to_numeric(vm.stack[b])?
+            if v.is_big() { fail vm.error(.Type, "bigint argument with unary +") }
+            vm.stack[a] = v
+        }
+        .ToNumeric => { let v = vm.to_numeric(vm.stack[b])?; vm.stack[a] = v }
         .ToStr => { let v = vm.to_string(vm.stack[b])?; vm.stack[a] = v }
         .ToKey => {
             if vm.stack[b] == UNDEF || !vm.stack[b].is_obj() { vm.stack[a] = vm.stack[b]; return false }
@@ -112,7 +115,7 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
             let v = vm.new_array(move items)?
             vm.stack[a] = v
         }
-        .Arguments => { fail vm.unsupported("the arguments object") }
+        .Arguments => { let v = vm.new_arguments(vm.stack[base + s], base)?; vm.stack[a] = v }
         // The window never leaves the rest, and drive handles calls and returns.
         _ => { fail Stop.Halt(.Internal) }
     }
@@ -166,6 +169,28 @@ fn Vm.copy_props(mut vm: Vm, to: Value, from: Value) needs { hb.Host } fails { S
         }
     }
     vm.roots.truncate(mark)
+}
+
+/// The arguments object. `all` is the array push_frame made, which becomes the object unless a rest parameter reads it.
+fn Vm.new_arguments(mut vm: Vm, all: Value, base: u64) -> Value fails { Stop } {
+    let frame = vm.frames[vm.frames.len() - 1u64]
+    let code = frame.code.to_u64()
+    let items = vm.heap.arrays[vm.heap.objs[all.id().to_u64()].data.to_u64()].clone()
+    let count = items.len()
+    // A parameter that has a cell here shares it. Emitter boxes parameters only when that matters.
+    for i in 0u64..std.num.min(count, vm.codes[code].params.to_u64()) {
+        let r = vm.stack[base + 1u64 + i]
+        if r.raw >> 48u64 == TAG_CELL && vm.codes[code].flags & CF_SHARES != 0u32 { items[i] = r }
+    }
+    let o = vm.new_array_with(vm.protos.object, move items)?
+    vm.heap.objs[o.id().to_u64()].class = .Arguments
+    vm.put(o, K_LENGTH, Value.int(count.to_i32()), PF_METHOD)?
+    if vm.codes[code].flags & CF_STRICT == 0u32 { vm.constant(o, "callee", vm.stack[base - 1u64], PF_METHOD)? }
+    else {
+        let k = vm.key_of("callee")?
+        let _ = vm.heap.put_accessor(o.id(), k, vm.thrower, vm.thrower, 0u8) catch { _ => fail vm.full() }
+    }
+    o
 }
 
 fn Vm.new_closure(mut vm: Vm, child: u64, base: u64) -> Value fails { Stop } {

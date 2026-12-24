@@ -32,6 +32,7 @@ pub struct Vm {
     stack: Vec<Value>, frames: Vec<Frame>, sites: Vec<Site>, codes: Vec<Code>, roots: Vec<Value>
     features: Vec<str>, heap: Heap, limits: Limits
     protos: Protos, global_object: Value
+    thrower: Value     // the getter and setter of `callee` on a strict arguments object
     lexicals: Map<u32, Lexical>, scripts: Vec<Script>
     missing: Map<u64, bool>, missing_keys: Vec<bool>   // standard names this build lacks: (object << 32 | key), and which keys occur
     top: u64           // first stack slot no frame uses
@@ -79,7 +80,7 @@ pub fn Vm.new(limits: Limits) -> Vm {
         stack: Vec.filled(1024u64, UNDEF), frames: [], sites: [], codes: [], roots: [], features: []
         heap: Heap.new(0u64), limits
         protos: Protos { object: NULL, function: NULL, array: NULL, string: NULL, number: NULL, boolean: NULL, symbol: NULL, bigint: NULL, error: NULL, errors: [] }
-        global_object: UNDEF, lexicals: Map.new(), scripts: [], missing: Map.new(), missing_keys: []
+        global_object: UNDEF, thrower: UNDEF, lexicals: Map.new(), scripts: [], missing: Map.new(), missing_keys: []
         top: 0u64, high: 0u64, fuel: 0u64, depth: 0u32, line: std.bytes.Bytes.new()
     }
     // The realm is built before the limits apply, so nothing here can fail.
@@ -109,6 +110,7 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
         vm.constant(e, "name", name, PF_METHOD)?
         vm.constant(e, "message", vm.key_text(K_EMPTY), PF_METHOD)?
     }
+    vm.thrower = vm.native_value("", 0u32, 1u16)?
     vm.global("globalThis", vm.global_object)?
     vm.constant(vm.global_object, "undefined", UNDEF, 0u8)?
     vm.constant(vm.global_object, "NaN", Value.num(std.f64.NAN), 0u8)?
@@ -195,7 +197,14 @@ fn Vm.load_code(mut vm: Vm, move p: Proto, ids: [u32], texts: [Text], mut string
     }
     if vm.sites.len() > 2147483647u64 { fail Full {} }
     for i in 0u64..ins.len() { if ins[i].op.operands().imm == .Site { ins[i].imm += first.to_i32() } }
-    for i in 0u64..consts.len() { if consts[i].is_str() { let v = vm.source_text(texts, mut strings, consts[i].id())?; consts[i] = v } }
+    for i in 0u64..consts.len() {
+        if consts[i].is_str() { let v = vm.source_text(texts, mut strings, consts[i].id())?; consts[i] = v }
+        else if consts[i].is_big() {
+            // The lexer passed the digits, so only size can stop this.
+            let x = big_parse(texts[consts[i].id().to_u64()]) catch { _ => fail Full {} }
+            consts[i] = vm.heap.add_big(move x)?
+        }
+    }
     for i in 0u64..children.len() { children[i] = ids[children[i].to_u64()] }
     let shown = if name == NO_ID { vm.key_text(K_EMPTY) } else { vm.source_text(texts, mut strings, name)? }
     vm.heap.charge((ins.len() * 8u64) + (consts.len() * 8u64) + (lines.len() * 8u64) + 200u64)?
@@ -380,7 +389,7 @@ fn Vm.collect(mut vm: Vm) {
         vm.heap.mark(f.new_target)
     }
     let p = vm.protos
-    for v in [p.object, p.function, p.array, p.string, p.number, p.boolean, p.symbol, p.bigint, vm.global_object] { vm.heap.mark(v) }
+    for v in [p.object, p.function, p.array, p.string, p.number, p.boolean, p.symbol, p.bigint, vm.global_object, vm.thrower] { vm.heap.mark(v) }
     vm.heap.mark_all(vm.protos.errors)
     for l in vm.lexicals.values_view() { vm.heap.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
     for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }

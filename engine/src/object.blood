@@ -28,8 +28,10 @@ const SHAPE_IDS: u32 = 0x1000_0000u32
 const MAX_GAP: u64 = 4096u64
 const MAX_FILL: u64 = 16777216u64
 
+/// An arguments object stores its elements as an array does, but its length is an ordinary property. While an element
+/// still shares a parameter's variable, it holds that variable's cell.
 @inline fn Heap.is_dense(h: Heap, id: u32) -> bool {
-    h.objs[id.to_u64()].class == .Array && h.objs[id.to_u64()].flags & OF_SLOW == 0u8
+    (h.objs[id.to_u64()].class is .Array | .Arguments) && h.objs[id.to_u64()].flags & OF_SLOW == 0u8
 }
 
 /// The array index a key spells, 0..2^32-2. Those from 2^31 up are atoms.
@@ -215,6 +217,9 @@ pub fn Heap.get_own(mut h: Heap, id: u32, k: Key) -> Option<Prop> fails { Full }
     .Some(Prop { holder: id, slot: NO_ID, flags: PF_ENUM, value: h.add_text(move unit)? })
 }
 
+/// What an element of a dense object reads as.
+@inline fn Heap.element(h: Heap, v: Value) -> Value { if v.raw >> 48u64 == TAG_CELL { h.cells[v.id().to_u64()] } else { v } }
+
 /// Stored properties only. Use get_own for a possible string index.
 pub fn Heap.find_own(h: Heap, id: u32, k: Key) -> Option<Prop> {
     let i = id.to_u64()
@@ -223,9 +228,9 @@ pub fn Heap.find_own(h: Heap, id: u32, k: Key) -> Option<Prop> {
         if k.raw >= INDEX_BIT {
             let n = (k.raw - INDEX_BIT).to_u64()
             if n >= items.len() || items[n] == HOLE { return .None }
-            return .Some(Prop { holder: id, slot: NO_ID, flags: PF_DATA, value: items[n] })
+            return .Some(Prop { holder: id, slot: NO_ID, flags: PF_DATA, value: h.element(items[n]) })
         }
-        if k == K_LENGTH { return .Some(Prop { holder: id, slot: NO_ID, flags: PF_WRITE, value: Value.num(items.len().to_f64()) }) }
+        if k == K_LENGTH && h.objs[i].class == .Array { return .Some(Prop { holder: id, slot: NO_ID, flags: PF_WRITE, value: Value.num(items.len().to_f64()) }) }
     }
     if k == K_LENGTH && h.objs[i].class == .Array {
         let flags = h.shapes[h.objs[i].shape.to_u64()].flags[0u64]
@@ -265,7 +270,7 @@ pub fn Heap.own_keys(h: Heap, id: u32, which: u8) -> Vec<Key> {
         for n in 0u64..items.len() {
             if items[n] != HOLE { indexes.push((n.to_u32(), Key { raw: INDEX_BIT | n.to_u32() })) }
         }
-        if which & 4u8 == 0u8 { names.push(K_LENGTH) }
+        if which & 4u8 == 0u8 && h.objs[i].class == .Array { names.push(K_LENGTH) }
     }
     let s = h.objs[i].shape.to_u64()
     let sorted = true
@@ -327,7 +332,7 @@ fn Heap.put(mut h: Heap, id: u32, k: Key, v: Value, w: Value, flags: u8) -> bool
         return unit == h.text(v).unit(0)
     }
     let fixed = h.objs[i].flags & OF_FIXED != 0u8
-    let index: Option<u32> = if h.objs[i].class == .Array { h.key_index(k) } else { .None }
+    let index: Option<u32> = if h.objs[i].class is .Array | .Arguments { h.key_index(k) } else { .None }
     if h.objs[i].class == .Array && k == K_LENGTH { return h.put_length(id, v, flags)? }
     if index is .Some(at) && h.is_dense(id) {
         let n = at.to_u64()
@@ -341,7 +346,8 @@ fn Heap.put(mut h: Heap, id: u32, k: Key, v: Value, w: Value, flags: u8) -> bool
                 for _hole in len..n { h.arrays[data].push(HOLE) }
                 h.arrays[data].push(v)
             } else {
-                h.arrays[data][n] = v
+                let old = h.arrays[data][n]
+                if old.raw >> 48u64 == TAG_CELL { h.cells[old.id().to_u64()] = v } else { h.arrays[data][n] = v }
             }
             if !present { h.touch(id) }
             return true
@@ -352,7 +358,7 @@ fn Heap.put(mut h: Heap, id: u32, k: Key, v: Value, w: Value, flags: u8) -> bool
     let slot = h.shapes[s].slot(k)
     if slot != NO_ID { return h.replace(id, slot.to_u64(), v, w, flags)? }
     if fixed { return false }
-    let grows = if index is .Some(at) { at >= h.length(id) } else { false }
+    let grows = if index is .Some(at) { h.objs[i].class == .Array && at >= h.length(id) } else { false }
     if grows && h.shapes[s].flags[0u64] & PF_WRITE == 0u8 { return false }
     let stored = if flags & PF_ACCESSOR != 0u8 { h.add_pair(v, w)? } else { v }
     h.add_slot(id, k, stored, flags)?
@@ -419,7 +425,7 @@ pub fn Heap.delete_own(mut h: Heap, id: u32, k: Key) -> bool fails { Full } {
     let i = id.to_u64()
     if h.string_index(id, k) { return false }
     if h.is_dense(id) {
-        if k == K_LENGTH { return false }
+        if k == K_LENGTH && h.objs[i].class == .Array { return false }
         if k.raw >= INDEX_BIT {
             let n = (k.raw - INDEX_BIT).to_u64()
             let data = h.objs[i].data.to_u64()
@@ -475,7 +481,8 @@ pub fn Heap.prevent_extensions(mut h: Heap, id: u32) fails { Full } {
 
 // Arrays
 
-/// Move a dense array's length and elements into its own dictionary, with length in slot 0.
+/// Move a dense object's elements into its own dictionary, after an array's length in slot 0. Elements that shared a
+/// parameter's variable keep the value they have now.
 fn Heap.slow_array(mut h: Heap, id: u32) fails { Full } {
     let i = id.to_u64()
     let data = h.objs[i].data.to_u64()
@@ -488,14 +495,16 @@ fn Heap.slow_array(mut h: Heap, id: u32) fails { Full } {
     let flags: Vec<u8> = Vec.with_capacity(n)
     let slots: Vec<Value> = Vec.with_capacity(n)
     h.charge(slots.cap() * 8u64)?
-    keys.push(K_LENGTH)
-    flags.push(PF_WRITE)
-    slots.push(Value.num(len.to_f64()))
+    if h.objs[i].class == .Array {
+        keys.push(K_LENGTH)
+        flags.push(PF_WRITE)
+        slots.push(Value.num(len.to_f64()))
+    }
     for at in 0u64..len {
         if h.arrays[data][at] == HOLE { continue }
         keys.push(Key { raw: INDEX_BIT | at.to_u32() })
         flags.push(PF_DATA)
-        slots.push(h.arrays[data][at])
+        slots.push(h.element(h.arrays[data][at]))
     }
     for at in 0u64..h.shapes[s].keys.len() {
         if h.shapes[s].keys[at] == DELETED { continue }

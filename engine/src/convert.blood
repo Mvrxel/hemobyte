@@ -37,8 +37,9 @@ pub fn Vm.to_string(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Sto
 fn Vm.primitive_text(mut vm: Vm, p: Value) -> Value fails { Stop } {
     if p.is_str() { return p }
     if p.is_num() { return vm.new_text(num_to_text(p.as_num()))? }
+    if p.is_big() { match try big_to_text(vm.heap.big(p), 10u32) { .Ok(t) => return vm.new_text(t.clone())?, .Err(e) => { fail vm.error(.Range, e.message()) } } }
     if p.raw >> 48u64 == TAG_SYM { fail vm.error(.Type, "cannot convert symbol to string") }
-    let name = if p == UNDEF { "undefined" } else if p == NULL { "null" } else if p == TRUE { "true" } else if p == FALSE { "false" } else { fail vm.unsupported("BigInt") }
+    let name = if p == UNDEF { "undefined" } else if p == NULL { "null" } else if p == TRUE { "true" } else { "false" }
     let k = vm.key_of(name)?
     vm.key_text(k)
 }
@@ -55,7 +56,7 @@ pub fn Vm.to_object(mut vm: Vm, v: Value) -> Value fails { Stop } {
     vm.box_value(class, vm.primitive_proto(v), v)?
 }
 pub fn Vm.truthy(vm: Vm, v: Value) -> bool {
-    match quick_truth(v) { 0u8 => false, 1u8 => true, _ => !v.is_str() || vm.heap.text_len(v) > 0u64 }
+    match quick_truth(v) { 0u8 => false, 1u8 => true, _ => if v.is_str() { vm.heap.text_len(v) > 0u64 } else { !vm.heap.big(v).is_zero() } }
 }
 fn Vm.same_text(mut vm: Vm, a: Value, b: Value) -> bool {
     if a == b { return true }
@@ -65,7 +66,7 @@ fn Vm.same_text(mut vm: Vm, a: Value, b: Value) -> bool {
     vm.heap.flat(a).eq(vm.heap.flat(b))
 }
 pub fn Vm.strict_eq(mut vm: Vm, a: Value, b: Value) -> bool {
-    match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => a.is_str() && vm.same_text(a, b) }
+    match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => if a.is_str() { vm.same_text(a, b) } else { vm.heap.big(a) == vm.heap.big(b) } }
 }
 pub fn Vm.loose_eq(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fails { Stop } {
     let x = a
@@ -79,6 +80,9 @@ pub fn Vm.loose_eq(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fai
         if y == TRUE || y == FALSE { y = Value.int(if y == TRUE { 1i32 } else { 0i32 }); continue }
         if x.is_obj() { x = vm.to_primitive(x, 0u8)?; continue }
         if y.is_obj() { y = vm.to_primitive(y, 0u8)?; continue }
+        if x.is_big() && y.is_str() { match vm.text_to_big(y)? { .Some(n) => { y = n; continue }, .None => return false } }
+        if x.is_str() && y.is_big() { match vm.text_to_big(x)? { .Some(n) => { x = n; continue }, .None => return false } }
+        if x.is_big() || y.is_big() { return (x.is_num() || y.is_num()) && vm.numeric_order(x, y) is .Some(.Equal) }
         if x.is_num() && y.is_str() { return x.as_num() == text_to_num(vm.heap.text(y)) }
         if x.is_str() && y.is_num() { return text_to_num(vm.heap.text(x)) == y.as_num() }
         return false
@@ -100,11 +104,17 @@ fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> 
         let order = vm.heap.flat(x).cmp(vm.heap.flat(y))
         return if or_equal { order <= 0i32 } else { order < 0i32 }
     }
-    let m = vm.to_number(first)?
-    let n = vm.to_number(second)?
-    let p = if swapped { n } else { m }
-    let q = if swapped { m } else { n }
-    if or_equal { p <= q } else { p < q }
+    if x.is_big() && y.is_str() { return vm.ordered(x, vm.text_to_big(y)?, or_equal) }
+    if x.is_str() && y.is_big() { return if vm.text_to_big(x)? is .Some(n) { vm.ordered(n, .Some(y), or_equal) } else { false } }
+    let m = vm.to_numeric(first)?
+    let n = vm.to_numeric(second)?
+    if swapped { vm.ordered(n, .Some(m), or_equal) } else { vm.ordered(m, .Some(n), or_equal) }
+}
+fn Vm.ordered(vm: Vm, x: Value, y: Option<Value>, or_equal: bool) -> bool {
+    match y {
+        .None => false
+        .Some(v) => match vm.numeric_order(x, v) { .Some(.Less) => true, .Some(.Equal) => or_equal, _ => false }
+    }
 }
 fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { hb.Host } fails { Stop } {
     if a.is_str() && b.is_str() { return vm.join(a, b)? }
@@ -117,17 +127,47 @@ fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { hb.Host } fails { Sto
         let s = vm.primitive_text(x)?
         return vm.join(s, vm.primitive_text(y)?)?
     }
-    let p = vm.to_number(x)?
-    Value.num(p + vm.to_number(y)?)
+    vm.arithmetic(.Add, x, y)?
 }
 fn Vm.join(mut vm: Vm, a: Value, b: Value) -> Value fails { Stop } {
     if vm.heap.text_len(a) + vm.heap.text_len(b) > MAX_TEXT { fail vm.error(.Internal, "string too long") }
     vm.heap.join(a, b) catch { _ => fail vm.full() }
 }
+/// ToNumeric: a number or a BigInt.
+pub fn Vm.to_numeric(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    let p = vm.to_primitive(v, 1u8)?
+    if p.is_big() { p } else { Value.num(vm.to_number(p)?) }
+}
+pub fn Vm.new_big(mut vm: Vm, move x: std.bigint.BigInt) -> Value fails { Stop } { vm.heap.add_big(move x) catch { _ => fail vm.full() } }
+
+/// r = ToNumeric(v) + step, -v or ~v.
+fn Vm.unary(mut vm: Vm, op: Op, v: Value, step: i32) -> Value needs { hb.Host } fails { Stop } {
+    let x = vm.to_numeric(v)?
+    if !x.is_big() {
+        return match op { .Inc => Value.num(x.as_num() + step.to_f64()), .Neg => Value.num(-x.as_num()), _ => Value.int(~to_int32(x.as_num())) }
+    }
+    let r = match op {
+        .Inc => try big_add(vm.heap.big(x), std.bigint.BigInt.from_i64(step.to_i64()))
+        .Neg => try big_neg(vm.heap.big(x))
+        _ => try big_not(vm.heap.big(x))
+    }
+    match r { .Ok(n) => vm.new_big(n.clone())?, .Err(e) => { fail vm.error(.Range, e.message()) } }
+}
+
 fn Vm.arithmetic(mut vm: Vm, op: Op, a: Value, b: Value) -> Value needs { hb.Host } fails { Stop } {
-    let x = vm.to_number(a)?
-    let y = vm.to_number(b)?
+    let mark = vm.roots.len()
+    let l = vm.to_numeric(a)?
+    vm.root(l)
+    let r = vm.to_numeric(b)?
+    vm.roots.truncate(mark)
+    if l.is_big() || r.is_big() {
+        if !l.is_big() || !r.is_big() { fail vm.error(.Type, "cannot convert bigint to number") }
+        return vm.big_arithmetic(op, l, r)?
+    }
+    let x = l.as_num()
+    let y = r.as_num()
     match op {
+        .Add => Value.num(x + y)
         .Sub => Value.num(x - y)
         .Mul => Value.num(x * y)
         .Div => Value.num(x / y)
@@ -140,6 +180,41 @@ fn Vm.arithmetic(mut vm: Vm, op: Op, a: Value, b: Value) -> Value needs { hb.Hos
         .Sar => Value.int(to_int32(x) >> (to_uint32(y) & 31u32).to_i32())
         _ => Value.num((to_uint32(x) >> (to_uint32(y) & 31u32)).to_f64())
     }
+}
+fn Vm.big_arithmetic(mut vm: Vm, op: Op, l: Value, r: Value) -> Value fails { Stop } {
+    if op == .Shr { fail vm.error(.Type, "bigint operands are forbidden for >>>") }
+    let x = vm.heap.big(l)
+    let y = vm.heap.big(r)
+    let result = match op {
+        .Add => try big_add(x, y)
+        .Sub => try big_sub(x, y)
+        .Mul => try big_mul(x, y)
+        .Div => try big_div(x, y)
+        .Rem => try big_rem(x, y)
+        .Pow => try big_pow(x, y)
+        .And => try big_and(x, y)
+        .Or => try big_or(x, y)
+        .Xor => try big_xor(x, y)
+        .Shl => try big_shl(x, y)
+        _ => try big_shr(x, y)
+    }
+    match result { .Ok(n) => vm.new_big(n.clone())?, .Err(e) => { fail vm.error(.Range, e.message()) } }
+}
+/// The order of two numeric values, .None when one is NaN.
+fn Vm.numeric_order(vm: Vm, x: Value, y: Value) -> Option<std.Ordering> {
+    if x.is_big() && y.is_big() { return .Some(vm.heap.big(x).cmp(vm.heap.big(y))) }
+    if x.is_big() { return big_cmp_num(vm.heap.big(x), y.as_num()) }
+    if y.is_big() {
+        return match big_cmp_num(vm.heap.big(y), x.as_num()) { .Some(.Less) => .Some(.Greater), .Some(.Greater) => .Some(.Less), o => o }
+    }
+    let p = x.as_num()
+    let q = y.as_num()
+    if p < q { .Some(.Less) } else if p > q { .Some(.Greater) } else if p == q { .Some(.Equal) } else { .None }
+}
+/// The BigInt a string spells, to compare it with one. .None when it spells none.
+fn Vm.text_to_big(mut vm: Vm, s: Value) -> Option<Value> fails { Stop } {
+    let parsed: Option<std.bigint.BigInt> = try big_parse(vm.heap.text(s))
+    match move parsed { .Some(x) => .Some(vm.new_big(move x)?), .None => .None }
 }
 fn Vm.type_of(vm: Vm, v: Value) -> Value {
     vm.key_text(
