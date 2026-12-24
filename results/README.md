@@ -1,5 +1,58 @@
 # Performance history
 
+## Round 27: memory accounting and realm collection cost no measurable time
+
+`d5ccf74` ran at 1.017× `1523f9a` across ten workloads (95% interval 0.992–1.044×), so this round claims no speed gain. It landed for correctness and memory. No workload has a clear regression. `5ee2352` took 4.2% longer than `1523f9a` on the interpreter workload. With realm collection added the difference was 3.8%, inside noise. The five commits in `5ee2352` were not timed one by one.
+
+| Median ms | Startup | Agent | Classes | Compiler | Generators | Strings | Interpreter | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| First | 1.07 | — | — | — | — | — | — | 10.43 | — |
+| `1523f9a` | 3.22 | 119.15 | 185.08 | 166.32 | 165.06 | 142.26 | 101.26 | 31.18 | 0.860× |
+| String memory, error positions, C limits (`5ee2352`) | 3.19 | 121.52 | 177.11 | 165.10 | 163.10 | 141.05 | 105.52 | 31.48 | 0.862× |
+| Plus realm collection (`d5ccf74`) | 2.98 | 121.73 | 175.18 | 163.78 | 151.94 | 142.87 | 105.06 | 31.25 | 0.875× |
+| QuickJS | 1.53 | 82.06 | 157.01 | 137.12 | 104.04 | 96.21 | 68.18 | 11.50 | 1.000× |
+| QuickJS-NG | 1.30 | 86.76 | 180.36 | 204.44 | 98.85 | 101.67 | 75.52 | 18.26 | 0.918× |
+| PsychoScript (adapted) | 2.01 | 254.52 | — | — | 225.01 | 406.01 | 189.16 | 191.75 | — |
+
+| Median ms | Calls | Integers | Arrays |
+|---|---:|---:|---:|
+| First | 52.56 | 69.44 | 135.02 |
+| `1523f9a` | 32.19 | 42.38 | 75.46 |
+| Plus realm collection (`d5ccf74`) | 31.14 | 43.27 | 76.10 |
+| QuickJS | 34.58 | 94.26 | 106.67 |
+
+One run each of two realm scripts, peak RSS: creating and dropping 400 realms fell from 120.5 to 13.2 MiB, and holding 40 while dropping 400 fell from 126.1 to 36.4 MiB with all 40 still working.
+
+[Raw samples](round27.json.gz) have 15 interleaved timings and three memory readings per verified pair. The load average was 0.99 at the start. Build each commit with `blood build --release --lto full shell.main`.
+
+## Round 26: seven changes land together
+
+Current `main` takes 7.9% less time than `eb4e282` across ten workloads (1.086×, 95% interval 1.069–1.104×), and no workload has a clear regression. The property, constructor and loop changes gave 1.048× (1.031–1.069). Merging RegExp character sets a run at a time took 7.2% less time than those changes alone on patterns compiled at run time (1.078×, 1.024–1.104). Storing native function names on first use saved another 12.8% on startup, and generators did not regress as they had in round 24. All seven landed.
+
+| Median ms | Startup | Agent | Classes | Compiler | Generators | Strings | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| First | 1.04 | — | — | — | — | — | 10.44 | — |
+| Round 25 selection | 3.31 | 132.36 | 173.22 | 156.28 | 174.29 | 137.13 | 31.77 | 0.874× |
+| Control (`eb4e282`) | 3.55 | 143.47 | 226.91 | 181.60 | 186.83 | 142.03 | 32.84 | 0.806× |
+| Properties, constructors, loops (`6eb88da`) | 3.65 | 129.44 | 182.10 | 169.58 | 170.05 | 144.60 | 32.60 | 0.845× |
+| Plus RegExp sets (`e65293e`) | 3.39 | 124.28 | 186.27 | 171.36 | 162.02 | 143.34 | 32.94 | 0.860× |
+| Plus native names (`1523f9a`) | 2.96 | 123.28 | 184.35 | 167.20 | 164.17 | 145.49 | 31.23 | 0.875× |
+| QuickJS | 1.57 | 81.86 | 154.83 | 142.36 | 104.53 | 100.36 | 11.41 | 1.000× |
+| QuickJS-NG | 1.32 | 90.30 | 182.33 | 216.82 | 98.81 | 104.82 | 18.10 | 0.913× |
+| PsychoScript (adapted) | 1.98 | 261.97 | — | — | 239.13 | 411.06 | 191.78 | — |
+
+| Median ms | Calls | Integers | Arrays | Interpreter | Run-time RegExp |
+|---|---:|---:|---:|---:|---:|
+| `eb4e282` | 32.53 | 43.31 | 75.93 | 111.67 | 513.85 |
+| `6eb88da` | 32.64 | 43.08 | 77.37 | 106.54 | 493.16 |
+| `e65293e` | 32.96 | 42.55 | 75.06 | 105.56 | 457.63 |
+| `1523f9a` | 32.13 | 42.67 | 76.47 | 104.10 | not run |
+| QuickJS | 35.56 | 94.22 | 107.39 | 72.11 | 428.94 |
+
+The round 25 selection predates the step charges, error positions and run clocks in `eb4e282`. It ran classes 6.4% and the interpreter workload 5.8% faster than `1523f9a`, and overall the two are level (1.001×, 0.982–1.022). The cause of that gap has not been isolated. The load average was 2.50 at the start, so treat small differences with caution.
+
+Check out each commit and build with `blood build --release --lto full shell.main`. Raw samples: [ten workloads](round26.json.gz) and [run-time patterns](round26-regexp.json.gz), each with 15 interleaved timings and three memory readings per verified pair.
+
 ## Round 25: constructors run in the main loop
 
 Caching property stores per site, writing top-level `let` bindings without a lookup and running constructors in the interpreter loop cut class time by 16.3% and total time by 3.5% against the matched control (1.036×, 95% interval 1.020–1.061×). Cached stores alone gave 1.026× (1.004–1.052). Adding the `let` change was level with stores alone (0.994×, 0.974–1.019). Strings took 4.7% longer, inside the noise. Select all three, then recheck them on current `main`.

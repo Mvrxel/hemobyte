@@ -192,3 +192,20 @@ Astra found that C and Python always use the Unix epoch and the same random sequ
 [Round 25 of 30](results/README.md): select cached stores, `let` writes and constructor frames. They saved 16.3% on classes and 3.5% overall. Round 26 compares these with two further loop changes, faster RegExp case expansion and the revised startup change on `eb4e282`.
 
 At 22:31 UTC the user limited all work to Claude Opus 5.6. The Astra workers get no new assignments, including milestone evaluations and the private comparison. Their finished patches stay eligible after coordinator checks. At 22:39 UTC, 36 minutes and five rounds remain.
+
+[Round 26 of 30](results/README.md): landed as seven commits ending at `1523f9a`. Cached stores, `let` writes, constructor and getter frames, vectorized line lookup, array loop steps, RegExp set merging and native names stored on first use saved 7.9% overall against `eb4e282` with no clear regression. `1523f9a` [passed 103,953 test262 modes](results/test262-1523f9a.json.gz), the same ones as `eb4e282`, and 699 guarded tests.
+
+[Round 27 of 30](results/README.md): no measurable speed change (1.017×, 0.992–1.044). Landed as six commits ending at `d5ccf74` for correctness and memory. Text of joined strings in use now counts against the memory limit, unreachable realms are freed, all of a class is strict code, syntax errors from `eval`, `Function` and `import()` carry a position, and C hosts can raise their source, JSON and data limits.
+
+## State at the stop
+
+`d5ccf74` [passed 103,956 test262 modes](results/test262-d5ccf74.json.gz) and failed 14, with three gains, no lost passes and no unsupported modes, crashes or timeouts. The pinned QuickJS fails the same 14: 13 Mozilla staging modes, mostly about `caller` and `arguments` on functions, and `assign-to-global-undefined.js` in strict mode. All 710 guarded tests passed in dev and release on the same engine source. One memory test was then corrected and passed with the other ShadowRealm tests in release. All 89 shell checks, 31 stream checks, the C session and interruption checks and all five native and mock tasks passed. Smoke: 2,073 pass, three fail, two unsupported. Differential: 407 match, 27 differ. The new difference is `super[key]` when evaluating `key` replaces the prototype, where hemobyte follows the specification.
+
+Open work, in order of expected value:
+
+- Startup takes about 1.9 times QuickJS's time, and strings, generators, agent and interpreter workloads take about 1.5 times. Profile the interpreter workload first: the five commits up to `5ee2352` made it 4.2% slower and were not timed one by one. String memory accounting is the one that changes the main loop.
+- `construct_here` collects with `wants_collect` and `collect`. `vm.safe_point()?` at that line would report a full heap at the `new`, as bound constructors do. It is untested.
+- [Shell file names](results/pending-file-names.patch.gz) shows paths as the user typed them. It is on `525a19b` and conflicts with `--memory-limit` in three files.
+- [Null `super` base](results/pending-super-null-base.patch.gz) follows the specification where both pins differ from it. Undecided.
+- A script that nearly fills its heap and then drops data can still run out before the next collection.
+- Seven differential cases were too slow to finish under forced collection.

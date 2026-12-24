@@ -25,6 +25,8 @@ Each full run covers the same 103,970 modes in 54,111 files. This selection excl
 | [2219b26](../results/test262-2219b26.json.gz) | 103,938 | 32 | 0 | 0 | 0 |
 | [059b091](../results/test262-059b091.json.gz) | 103,948 | 22 | 0 | 0 | 0 |
 | [eb4e282](../results/test262-eb4e282.json.gz) | 103,953 | 17 | 0 | 0 | 0 |
+| [1523f9a](../results/test262-1523f9a.json.gz) | 103,953 | 17 | 0 | 0 | 0 |
+| [d5ccf74](../results/test262-d5ccf74.json.gz) | 103,956 | 14 | 0 | 0 | 0 |
 
 `eb4e282` gained five staging Function modes that check native function source and lost none. Sixteen of its 17 failures are in staging, mostly SpiderMonkey's `caller` and `arguments` extensions.
 
