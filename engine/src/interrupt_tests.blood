@@ -1,0 +1,303 @@
+namespace interrupt_tests
+
+// A deterministic stand-in for an embedder checking its own atomic flag or deadline.
+priv service Switch {
+    fn after(n: u32)
+    fn polls() -> u32
+    fn calls() -> u32
+    fn pending() -> Option<hb.HostTicket>
+}
+
+priv layer Watch: hb.Host, Switch {
+    let count: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    let stop: std.sync.Atomic<u32> = std.sync.Atomic.new(std.u32.MAX)
+    let dispatch: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    let saved: std.sync.Mutex<Option<hb.HostTicket>> = std.sync.Mutex.new<Option<hb.HostTicket>>(.None)
+    fn after(n: u32) { count.store(0, .Relaxed); stop.store(n, .Relaxed) }
+    fn polls() -> u32 { count.load(.Relaxed) }
+    fn calls() -> u32 { dispatch.load(.Relaxed) }
+    fn pending() -> Option<hb.HostTicket> { saved.with { mut t => t } }
+    fn cancelled() -> bool { count.fetch_add(1, .Relaxed) >= stop.load(.Relaxed) }
+    fn now_ms() -> f64 { assert false; 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) { assert false }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let _ = dispatch.fetch_add(1, .Relaxed)
+        if id == 1 {
+            let (p, ticket) = vm.host_pending()?
+            saved.with { mut t => t = .Some(ticket) }
+            return p
+        }
+        stop.store(0, .Relaxed)
+        if vm.arg(c, 0) == hb.TRUE { fail vm.error(.Type, "handler error") }
+        hb.TRUE
+    }
+}
+
+priv fn eval(mut vm: hb.Vm, src: str) -> hb.Value needs { hb.Host } fails { hb.EvalError } {
+    vm.eval(std.bytes.of_str(src), "turn.js", false)?
+}
+
+priv fn start(src: str) -> hb.AgentRun needs { hb.Host } {
+    let tools = [hb.AgentTool { name: "getData", id: 1 }, hb.AgentTool { name: "cancel", id: 2 }]
+    hb.AgentRun.start(hb.Limits { interruptible: true, steps: 50000 }, 8, tools, std.bytes.of_str(src), "task.js")
+}
+
+test "cancel: embedders can still tick without providing a Host or changing Halt matches" {
+    let vm = hb.Vm.new(hb.Limits { interruptible: true, steps: 1024 })
+    for _ in 0..1024 { vm.tick()? }
+    let .Err(.Halt(reason)) = try vm.tick() else { assert false; return }
+    match reason {
+        .Steps => { assert vm.fuel == 0 && !vm.cancelled }
+        .Internal | .Unsupported { .. } => { assert false }
+    }
+}
+
+test "cancel: the next eval clears the cause, even on compile failure, and stored errors stay stable" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true, steps: 3 })
+        let .Err(steps) = try eval(mut vm, "while (true) {}") else { assert false; return }
+        assert steps is .Halted(.Steps) && !vm.cancelled
+        Switch.after(0)
+        let .Err(cancel) = try eval(mut vm, "42") else { assert false; return }
+        assert cancel is .Halted(.Steps) && vm.cancelled
+        assert vm.describe(steps) == "InternalError: interrupted"
+        Switch.after(std.u32.MAX)
+        assert (try eval(mut vm, "var =")) is .Err(.Compile(_, _)) && !vm.cancelled
+        assert eval(mut vm, "40 + 2")? == hb.Value.int(42) && !vm.cancelled
+        assert vm.describe(cancel) == "InternalError: interrupted"
+    }
+}
+
+test "cancel: a prepared script can be interrupted before entry and reused on the next turn" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true })
+        let script = vm.prepare(b"var runs = (runs || 0) + 1; runs", "count.js")?
+        Switch.after(0)
+        try {
+            let _ = vm.run_prepared(script)?
+            assert false
+        } catch {
+            hb.EvalError.Halted(.Steps) => assert vm.cancelled
+            _ => ?
+        }
+        Switch.after(std.u32.MAX)
+        assert vm.run_prepared(script)? == hb.Value.int(1) && !vm.cancelled
+        assert vm.run_prepared(script)? == hb.Value.int(2)
+        vm.release_prepared(move script)?
+    }
+}
+
+test "cancel: hot loops and slow instructions both stop mid-turn and bypass catch and finally" {
+    provide { Watch } {
+        for body in ["", "let obj = {i};", "step();"] {
+            let vm = hb.Vm.new(hb.Limits { interruptible: true })
+            Switch.after(4)
+            let src = "var i = 0; function step() {} try { for (; i < 100000; ++i) { $body } } catch(e) { i = -1 } finally { i = -2 }"
+            let .Err(e) = try eval(mut vm, src) else { assert false; return }
+            assert e is .Halted(.Steps) && vm.cancelled
+            assert Switch.polls() == 5 && vm.frames.is_empty() && vm.roots.is_empty() && vm.top == 0 && vm.depth == 0
+            Switch.after(std.u32.MAX)
+            assert eval(mut vm, "i > 0 && i < 5000")? == hb.TRUE
+            assert eval(mut vm, "6 * 7")? == hb.Value.int(42)
+        }
+    }
+}
+
+test "cancel: the default never polls and opt-in preserves exact step boundaries" {
+    provide { Watch } {
+        let src = "var i = 0; while (i < 1024) i++; i"
+        Switch.after(0)
+        let plain = hb.Vm.new(hb.Limits {})
+        assert eval(mut plain, src)? == hb.Value.int(1024) && Switch.polls() == 0
+        let vm = hb.Vm.new(hb.Limits { interruptible: true })
+        assert (try eval(mut vm, "throw 1")) is .Err(.Halted(.Steps)) && vm.cancelled
+        Switch.after(std.u32.MAX)
+        for enabled in [true, false] {
+            let short = hb.Vm.new(hb.Limits { steps: 1024, interruptible: enabled })
+            assert (try eval(mut short, src)) is .Err(.Halted(.Steps))
+            let exact = hb.Vm.new(hb.Limits { steps: 1025, interruptible: enabled })
+            assert eval(mut exact, src)? == hb.Value.int(1024) && exact.fuel == 0
+        }
+    }
+}
+
+test "cancel: a single JSON token polls during the scan, after bulk prepayment" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true })
+        let limit = vm.heap.limit
+        let _ = eval(mut vm, r#"
+            var ws = ' '.repeat(140000) + '1', digits = '9'.repeat(140000);
+            var escaped = '"' + '\\u0041'.repeat(24000) + '"';
+            var wide = 'x' + '😀'.repeat(70000);
+        "#)?
+        for expr in ["JSON.parse(ws)", "JSON.parse(digits)", "JSON.parse(escaped)",
+                     "JSON.rawJSON(escaped)", "JSON.stringify({wide})"] {
+            // Admit eval, drive, bulk charging and the first in-token checkpoint.
+            Switch.after(4)
+            let src = "try { $expr } catch(e) { print(e) } finally { print('finally') }"
+            assert (try eval(mut vm, src)) is .Err(.Halted(.Steps)) && vm.cancelled
+            assert Switch.polls() == 5 && vm.heap.limit == limit && vm.roots.is_empty()
+        }
+        Switch.after(std.u32.MAX)
+        assert eval(mut vm, "JSON.parse(escaped).length === 24000 && JSON.parse(JSON.stringify(wide)) === wide")? == hb.TRUE
+        assert (try eval(mut vm, "JSON.rawJSON('x')")) is .Err(.Thrown(_)) && !vm.cancelled
+    }
+}
+
+test "cancel: native item iteration stops without guest reentry and preserves the heap limit" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true })
+        let limit = vm.heap.limit
+        let _ = eval(mut vm, "var data = '[' + '0,'.repeat(4096) + '0]', xs = new Array(4096)")?
+        for expr in ["JSON.parse(data)", "JSON.stringify(xs)", "Promise.all(xs)", "xs.includes(42)"] {
+            Switch.after(3)
+            assert (try eval(mut vm, expr)) is .Err(.Halted(.Steps)) && vm.cancelled
+            assert vm.heap.limit == limit && vm.roots.is_empty() && vm.frames.is_empty()
+            Switch.after(std.u32.MAX)
+            assert vm.pump_jobs(1)? == hb.JobSlice { ran: 0, more: false }
+            assert eval(mut vm, "42")? == hb.Value.int(42)
+        }
+    }
+}
+
+test "cancel: a bulk prepayment that skips a checkpoint polls before consuming fuel" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1027, interruptible: true })
+        let _ = eval(mut vm, "var str = 'a'.repeat(192)")?
+        // One call leaves 1026. Three prepaid steps cross 1024 inside a short string.
+        Switch.after(2)
+        assert (try eval(mut vm, "JSON.stringify(str)")) is .Err(.Halted(.Steps))
+        assert vm.cancelled && vm.fuel == 1026
+        Switch.after(std.u32.MAX)
+        assert eval(mut vm, "JSON.stringify(str).length")? == hb.Value.int(194) && vm.fuel == 1023
+    }
+}
+
+test "cancel: JSON bulk charges keep the same exact fuel limit, even across a poll boundary" {
+    provide { Watch } {
+        // repeat + parse + one JSON value + 65536 / 64 units.
+        let src = "JSON.parse(' '.repeat(65536) + '1')"
+        for enabled in [false, true] {
+            Switch.after(if enabled { std.u32.MAX } else { 0u32 })
+            let short = hb.Vm.new(hb.Limits { steps: 1026, interruptible: enabled })
+            assert (try eval(mut short, src)) is .Err(.Halted(.Steps)) && !short.cancelled
+            let exact = hb.Vm.new(hb.Limits { steps: 1027, interruptible: enabled })
+            assert eval(mut exact, src)? == hb.Value.int(1) && exact.fuel == 0
+            if !enabled { assert Switch.polls() == 0 }
+        }
+    }
+}
+
+test "cancel: typed array writes stop between chunks without rolling back completed writes" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true })
+        let _ = eval(mut vm, "var bytes = new Uint8Array(8192)")?
+        Switch.after(3)
+        assert (try eval(mut vm, "bytes.fill(7)")) is .Err(.Halted(.Steps)) && vm.cancelled
+        Switch.after(std.u32.MAX)
+        assert eval(mut vm, "bytes[2047] === 7 && bytes[2048] === 0")? == hb.TRUE
+        // The snapshot polls seven times. Stop during native comparisons, before writeback.
+        Switch.after(9)
+        assert (try eval(mut vm, "bytes.sort()")) is .Err(.Halted(.Steps)) && vm.cancelled
+        Switch.after(std.u32.MAX)
+        assert eval(mut vm, "bytes[0] === 7 && bytes[8191] === 0")? == hb.TRUE
+        assert eval(mut vm, "bytes.sort(); bytes[0] === 0 && bytes[8191] === 7")? == hb.TRUE
+    }
+}
+
+test "cancel: a synchronous host handler wins over both its return and its throw" {
+    provide { Watch } {
+        for arg in ["false", "true"] {
+            Switch.after(std.u32.MAX)
+            let run = start("try { cancel($arg); print('returned') } catch(e) { print('caught') } finally { print('finally') }")
+            assert run.state() is .Failed(.Cancelled)
+        }
+        assert Switch.calls() == 2
+        Switch.after(std.u32.MAX)
+        let next = start("42")
+        assert next.state() is .Done(v) && v == hb.Value.int(42)
+    }
+}
+
+test "cancel: a busy resumed async job releases tickets and never resumes the run" {
+    provide { Watch } {
+        let src = r#"
+            getData();
+            async function busy() {
+                await 1;
+                try { while (true) {} } finally { print('finally') }
+            }
+            busy().catch(() => print('rejected'))
+        "#
+        let run = start(src)
+        assert run.state() is .Ready
+        let .Some(ticket) = Switch.pending() else { assert false; return }
+        Switch.after(4)
+        run.pump(1)
+        assert run.state() is .Failed(.Cancelled) && Switch.polls() == 5
+        Switch.after(std.u32.MAX)
+        run.pump(100)
+        let late = try run.settle(ticket) { mut _vm => assert false; .Ok(.Resolve(hb.TRUE)) }
+        assert late is .Err(.Stale) && run.state() is .Failed(.Cancelled)
+        assert run.finish { (mut _vm, _v) -> bool => true }.is_none()
+    }
+}
+
+test "cancel: synchronous JS reentry during ticket settlement cannot catch a halt" {
+    provide { Watch } {
+        let src = r#"
+            Object.defineProperty(Object.prototype, 'then', {get() {
+                try { while (true) {} } catch (e) { print('caught') }
+            }});
+            getData()
+        "#
+        let run = start(src)
+        assert run.state() is .Waiting(1)
+        let .Some(ticket) = Switch.pending() else { assert false; return }
+        Switch.after(5)
+        run.settle(ticket) { mut vm => try {
+            let proto = vm.protos.object
+            hb.HostReply.Resolve(vm.new_object(.Object, proto)?)
+        } }?
+        assert run.state() is .Failed(.Cancelled)
+    }
+}
+
+test "cancel: stop before consuming a live reply or running a queued reaction" {
+    provide { Watch } {
+        let waiting = start("getData()")
+        let .Some(ticket) = Switch.pending() else { assert false; return }
+        Switch.after(0)
+        waiting.settle(ticket) { mut _vm => assert false; .Ok(.Resolve(hb.TRUE)) }?
+        assert waiting.state() is .Failed(.Cancelled)
+        Switch.after(std.u32.MAX)
+        let ready = start("Promise.resolve(1).then(() => print('ran'))")
+        Switch.after(0)
+        ready.pump(1)
+        assert ready.state() is .Failed(.Cancelled)
+    }
+}
+
+test "cancel: direct VM reuse discards queued work and unlinks old rejected promises" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true, gc_stress: true })
+        vm.host_fn("getData", 0, 1)?
+        vm.host_fn("cancel", 0, 2)?
+        let src = r#"
+            var old = Promise.reject('old'); Promise.reject('another');
+            getData(); Promise.resolve().then(() => cancel());
+            Promise.resolve().then(() => print('late'));
+        "#
+        let _ = eval(mut vm, src)?
+        assert vm.pending_count() == 1
+        assert (try vm.pump_jobs(1)) is .Err(.Halted(.Steps)) && vm.cancelled
+        assert !vm.jobs.running && vm.pending_count() == 0 && vm.roots.is_empty()
+        Switch.after(std.u32.MAX)
+        assert vm.pump_jobs(1)? == hb.JobSlice { ran: 0, more: false }
+        let _ = eval(mut vm, "var fresh = Promise.reject(42); old.catch(() => 1)")?
+        assert (try vm.run_jobs()) is .Err(.Thrown(v)) && v == hb.Value.int(42)
+        assert eval(mut vm, "40 + 2")? == hb.Value.int(42)
+    }
+}

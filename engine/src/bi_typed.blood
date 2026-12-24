@@ -181,6 +181,7 @@ priv fn Vm.typed_items(mut vm: Vm, src: Value) -> (Value, u64) needs { hb.Host }
     let n = 0u64
     let mark = vm.roots.len()
     while vm.iter_next(it)? is .Some(v) {
+        vm.poll_chunk(n)?
         vm.root(v)
         let key = vm.array_index_key(n)?
         let ok = vm.define(items, key, v, PF_DATA) catch { e => fail vm.iter_close_throw(it, e) }
@@ -194,6 +195,7 @@ priv fn Vm.typed_items(mut vm: Vm, src: Value) -> (Value, u64) needs { hb.Host }
 priv fn Vm.typed_write_items(mut vm: Vm, out: Value, offset: u64, items: Value, len: u64, map: Value, this: Value) needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
     for i in 0..len {
+        vm.poll_chunk(i)?
         let key = vm.array_index_key(i)?
         let v = vm.get(items, key)?
         vm.root(v)
@@ -245,7 +247,7 @@ priv fn Vm.typed_species(mut vm: Vm, o: Value, kind: ViewKind, args: [Value]) ->
 
 /// No JS in this loop. set and copyWithin read the original elements even on overlap;
 /// slice with an aliasing species constructor explicitly copies forward instead.
-priv fn Vm.typed_copy(mut vm: Vm, out: Value, to: u64, src: Value, from: u64, count: u64, slice: bool) fails { Stop } {
+priv fn Vm.typed_copy(mut vm: Vm, out: Value, to: u64, src: Value, from: u64, count: u64, slice: bool) needs { hb.Host } fails { Stop } {
     if count == 0 { return }
     let input = vm.typed_view(src)?.kind
     let output = vm.typed_view(out)?.kind
@@ -265,6 +267,7 @@ priv fn Vm.typed_copy(mut vm: Vm, out: Value, to: u64, src: Value, from: u64, co
         vm.heap.buffers[s.buffer].bytes[start..end].to_vec()
     } else { [] }
     for k in 0..count {
+        vm.poll_chunk(k)?
         let i = if reverse { count - k - 1 } else { k }
         let pos = i * input.width()
         let bits = if snapshot.is_empty() { load_bits(vm.heap.buffers[s.buffer].bytes, start + pos, input, true) }
@@ -325,7 +328,10 @@ priv fn Vm.typed_mutate(mut vm: Vm, c: Call, kind: ViewKind, len: u64, fill: boo
     let r = vm.typed_range(c.this)?
     let stop = std.num.min(end, r.len)
     if fill {
-        for i in from..stop { vm.heap.store_element(kind, r.buffer, r.from + i * kind.width(), true, first) }
+        for i in from..stop {
+            vm.poll_chunk(i - from)?
+            vm.heap.store_element(kind, r.buffer, r.from + i * kind.width(), true, first)
+        }
     } else if from < stop && first < r.len {
         let n = std.num.min(stop - from, std.num.min(len, r.len) - first)
         vm.typed_copy(c.this, first, c.this, from, n, false)?
@@ -346,7 +352,10 @@ priv fn Vm.typed_with(mut vm: Vm, c: Call, kind: ViewKind, len: u64) -> Value ne
     if now < len {
         let missing = vm.element_bits(kind, UNDEF)?
         let r = vm.typed_range(out)?
-        for i in now..len { vm.heap.store_element(kind, r.buffer, i * kind.width(), true, missing) }
+        for i in now..len {
+            vm.poll_chunk(i - now)?
+            vm.heap.store_element(kind, r.buffer, i * kind.width(), true, missing)
+        }
     }
     if index < len.to_f64() {
         let r = vm.typed_range(out)?
@@ -355,13 +364,14 @@ priv fn Vm.typed_with(mut vm: Vm, c: Call, kind: ViewKind, len: u64) -> Value ne
     out
 }
 
-priv fn Vm.typed_reverse(mut vm: Vm, o: Value, kind: ViewKind, len: u64, copy: bool) -> Value fails { Stop } {
+priv fn Vm.typed_reverse(mut vm: Vm, o: Value, kind: ViewKind, len: u64, copy: bool) -> Value needs { hb.Host } fails { Stop } {
     let proto = vm.protos.typed[kind.typed_index()]
     let out = if copy { vm.typed_new(proto, kind, len)? } else { o }
     let src = vm.typed_range(o)?
     let dst = vm.typed_range(out)?
     let count = if copy { len } else { len / 2 }
     for i in 0..count {
+        vm.poll_chunk(i)?
         let a = src.from + i * kind.width()
         let b = dst.from + (len - i - 1) * kind.width()
         let x = load_bits(vm.heap.buffers[src.buffer].bytes, a, kind, true)
@@ -393,6 +403,7 @@ priv fn Vm.typed_visit(mut vm: Vm, c: Call, kind: ViewKind, len: u64, op: TypedO
     let kept: Vec<Value> = []
     let mark = vm.roots.len()
     for k in 0..len {
+        vm.poll_chunk(k)?
         let i = if reverse { len - k - 1 } else { k }
         let index = Value.num(i.to_f64())
         let v = vm.element_get(c.this, i)?
@@ -422,7 +433,10 @@ priv fn Vm.typed_visit(mut vm: Vm, c: Call, kind: ViewKind, len: u64, op: TypedO
     if result == HOLE { fail vm.error(.Type, "empty array") }
     if op == .Filter {
         result = vm.typed_species(c.this, kind, [Value.num(kept.len().to_f64())])?
-        for i in 0..kept.len() { vm.element_set(result, i, kept[i])? }
+        for i in 0..kept.len() {
+            vm.poll_chunk(i)?
+            vm.element_set(result, i, kept[i])?
+        }
     }
     result
 }
@@ -449,13 +463,17 @@ priv fn Vm.typed_sort(mut vm: Vm, c: Call, kind: ViewKind, len: u64, copy: bool)
     vm.charge(len * 16)?
     let elements: Vec<(Value, u64)> = []
     for i in 0..len {
+        vm.poll_chunk(i)?
         let bits = load_bits(vm.heap.buffers[src.buffer].bytes, src.from + i * kind.width(), kind, true)
         let value = vm.heap.element_value(kind, bits) catch { _ => fail vm.full() }
         if value.is_big() { vm.root(value) }
         elements.push((value, bits))
     }
     let mark = vm.roots.len()
+    let comparisons = 0u64
     elements.sort_by { a, b =>
+        comparisons += 1
+        vm.poll_chunk(comparisons)?
         if cmp == UNDEF { vm.typed_order(a.0, b.0) } else {
             let v = vm.call(cmp, UNDEF, [a.0, b.0])?
             vm.root(v)
@@ -466,6 +484,7 @@ priv fn Vm.typed_sort(mut vm: Vm, c: Call, kind: ViewKind, len: u64, copy: bool)
     }?
     if vm.heap.view_range(out) is .Some(r) {
         for i in 0..std.num.min(len, r.len) {
+            vm.poll_chunk(i)?
             vm.heap.store_element(kind, r.buffer, r.from + i * kind.width(), true, elements[i].1)
         }
     }

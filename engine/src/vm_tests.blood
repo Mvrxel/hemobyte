@@ -226,6 +226,55 @@ test "the memory limit covers a script for as long as something can use it" {
     }
 }
 
+test "a script is refused before its syntax tree or its code outgrow the memory limit" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { memory_bytes: 3000000 })
+        let full = "InternalError: out of memory\n    at t.js:1:1"
+        // The syntax error at the end shows how far a refusal got: the parser never reached it.
+        for item in ["a,", "[],", "()=>1,", "a.b+", "`$${1}`,"] {
+            let e = try vm.eval(std.bytes.of_str("if (0) (${item.repeat(200000)};;)"), "t.js", false)
+            assert e is .Err(e) && vm.describe(e) == full
+        }
+        assert failure(mut vm, "if (0) (a;)").starts_with("SyntaxError")
+        // Garbage does not count against the tree, and neither does a long comment.
+        for _ in 0..3 {
+            let _ = vm.eval(std.bytes.of_str("var s; 'x'.repeat(1200000); 0"), "a.js", false)?
+            let _ = vm.eval(std.bytes.of_str("s;".repeat(14000)), "b.js", false)?
+        }
+        let _ = vm.eval(std.bytes.of_str("/*${"0123456789".repeat(200000)}*/"), "c.js", false)?
+    }
+}
+
+test "compiling has a step budget of its own, and each eval renews it" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000 })
+        // 64 bytes to a step. Running this takes nearly the whole budget as well.
+        let loops = "var n = 0; while (n < 900) n++; n"
+        for _ in 0..3 { assert vm.eval(std.bytes.of_str("${loops}${" ".repeat(60000)}"), "a.js", false)? == hb.Value.int(900) }
+        let long = try vm.eval(std.bytes.of_str("${loops}${" ".repeat(64064)}"), "b.js", false)
+        assert long is .Err(.Halted(.Steps))
+        assert vm.eval(std.bytes.of_str("n"), "c.js", false)? == hb.Value.int(900)
+    }
+}
+
+test "every prepared script compiles on a new step budget and leaves running code its own" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000 })
+        let loops = "var n = 0; while (n < 900) n++; n"
+        // Neither a compilation nor a halt before it takes from the next one.
+        let first = vm.prepare(std.bytes.of_str("${loops}${" ".repeat(60000)}"), "a.js")?
+        assert (try vm.prepare(std.bytes.of_str("${loops}${" ".repeat(64064)}"), "long.js")) is .Err(.Halted(.Steps))
+        let second = vm.prepare(std.bytes.of_str("${loops}${" ".repeat(60000)}"), "b.js")?
+        for script in [first, second] {
+            assert vm.run_prepared(script)? == hb.Value.int(900)
+            // Preparing does not hand steps back to code that used them up.
+            assert (try vm.eval(b"for (;;) {}", "t.js", false)) is .Err(.Halted(.Steps))
+            let _ = vm.prepare(b"1", "c.js")?
+            assert vm.fuel == 0
+        }
+    }
+}
+
 test "a step limit stops code that catches everything, and each eval gets a new budget" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { steps: 1000 })

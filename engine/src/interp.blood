@@ -309,6 +309,8 @@ fn Vm.unwind(mut vm: Vm, s: Stop, floor: u64) -> bool {
 }
 
 fn Vm.drive(mut vm: Vm, floor: u64) -> Value needs { hb.Host } fails { Stop } {
+    vm.poll()?
+    let mask = if vm.limits.interruptible { POLL_MASK } else { std.u64.MAX }
     let last = vm.frames.len() - 1u64
     let code = vm.frames[last].code.to_u64()
     let base = vm.frames[last].base.to_u64()
@@ -316,18 +318,20 @@ fn Vm.drive(mut vm: Vm, floor: u64) -> Value needs { hb.Host } fails { Stop } {
     // Unwinding leaves pc before the handler, and a new frame starts before its first instruction.
     let pc = vm.frames[last].pc.wrapping_add(1u32).to_u64()
     loop {
+        // Lend just the low bits to the unchanged hot loop. Carry the rest across
+        // stops for slow instructions, so even a loop that exits window every lap polls.
+        let slice = vm.fuel & mask
         let x = window(
             mut vm.stack[base..base + WINDOW], vm.codes[code].ins, vm.codes[code].consts, vm.sites, vm.heap.funcs[func].cells
-            mut vm.heap.cells, mut vm.heap.objs, mut vm.heap.arrays, vm.global_object.id().to_u64(), vm.heap.proto_epoch, pc, vm.fuel
+            mut vm.heap.cells, mut vm.heap.objs, mut vm.heap.arrays, vm.global_object.id().to_u64(), vm.heap.proto_epoch, pc, slice
         )
         pc = x.pc
-        vm.fuel = x.fuel
+        vm.fuel = (vm.fuel - slice) + x.fuel
         vm.frames[last].pc = pc.to_u32()
         let i = vm.codes[code].ins[pc]
         match i.op {
             .Call | .CallSpread => {
-                if vm.fuel == 0u64 { fail Stop.Halt(.Steps) }
-                vm.fuel -= 1u64
+                vm.poll_tick()?
                 let at = base + i.b.to_u64()
                 let dst = base + i.a.to_u64()
                 let argc = if i.op == .Call { i.c.to_u32() } else { vm.spread_out(at)? }
@@ -362,7 +366,7 @@ fn Vm.drive(mut vm: Vm, floor: u64) -> Value needs { hb.Host } fails { Stop } {
             }
             .Await => { return vm.stack[base + i.b.to_u64()] }
             .GeneratorStart | .Yield => {
-                vm.tick()?
+                vm.poll_tick()?
                 return if i.op == .Yield { vm.stack[base + i.a.to_u64()] } else { UNDEF }
             }
             _ => {

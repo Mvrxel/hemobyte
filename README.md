@@ -29,7 +29,7 @@ build/hemobyte bench/closure.js
 build/hemobyte --steps 10000 -e 'while (true) {}'
 ```
 
-The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time or compilation. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` loads a module and reports an error if top-level `await` never settles. The CLI resolves static and dynamic imports beginning with `./` or `../` relative to the importing file.
+The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time. Compiling has a budget of the same size, where a step pays for 64 bytes of source. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` loads a module and reports an error if top-level `await` never settles. The CLI resolves static and dynamic imports beginning with `./` or `../` relative to the importing file.
 
 Pass inputs as arguments instead of interpolating them into JavaScript. `build/hemobyte -e 'print(scriptArgs.join(" / "))' one 'two words'` prints `one / two words`. With a script or module file, `scriptArgs[0]` holds the path as typed and inputs start at index 1. The shell also exposes `performance.now()` in monotonic milliseconds. Neither helper is installed in embedded VMs.
 
@@ -42,6 +42,8 @@ Run `blood run embed.main` for a [working host example](examples/embed/README.md
 If the same script runs against changing data, `blood run prepared.main` shows how to prepare it once. Call `vm.run_prepared` for each input. Each call checks declarations again, runs side effects and resets the step budget. `vm.release_prepared` invalidates all copies of that VM's handle. Ordinary `vm.eval` still compiles on every call.
 
 Run `blood run async_host.main` to [chain two asynchronous tools](examples/async_host/README.md). `vm.host_pending()` returns a promise and a single-use ticket. Return the promise to the script, send the ticket and owned input to the worker, then call `vm.host_settle` on the VM when the worker finishes. `vm.pump_jobs` runs queued callbacks. An empty queue can still have outstanding tickets. `vm.cancel_pending()` invalidates them without running JavaScript; reject an individual ticket instead to notify its caller.
+
+To interrupt active code, set `hb.Limits { interruptible: true }` and implement `fn cancelled() -> bool` on the host. The VM checks at safe points, including during long loops and before entering a prepared script. Cancellation discards jobs and invalidates tickets. It does not undo writes. `AgentRun` reports `Cancelled`; a direct VM reports `Halted(.Steps)` with `vm.cancelled` set for that turn. Polling cannot preempt compilation, garbage collection, a blocking host call or all native routines. Use a separate process for hard deadlines.
 
 For a single task, [the agent host](examples/agent_host/src/agent_host.blood) uses `hb.AgentRun` to limit total tool calls and wait for the final expression's promise. A pending answer with no jobs or tickets left is a stalled run. Try all five workflows with real Blood callbacks:
 

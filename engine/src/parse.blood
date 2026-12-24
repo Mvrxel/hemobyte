@@ -49,9 +49,21 @@ fn Parser.scan(mut p: Parser) -> Token fails { Diag } {
     if (t.flags & TF_ESCAPED) != 0u8 && is_keyword(t.kind) { t.kind = .Ident; t.flags = t.flags | TF_RESERVED }
     t
 }
+/// About what the tree and the tables around it take. Twice their length, because a table doubles as it grows.
+/// The characters of names and strings are not counted: they take at most a few bytes for one of the source.
+fn Parser.heap_bytes(p: Parser) -> u64 {
+    let t = p.tree
+    2u64 * ((t.nodes.len() * std.mem.size_of<Node>()) + (t.funs.len() * std.mem.size_of<Fun>()) + (t.scopes.len() * std.mem.size_of<Scope>())
+        + (t.binds.len() * (std.mem.size_of<Bind>() + 16u64)) + (p.refs.len() * std.mem.size_of<Ref>()) + (p.lex.texts.len() * TEXT_BYTES)
+        + ((t.lists.len() + p.stack.len()) * 4u64) + (p.lex.nums.len() * 8u64))
+}
+/// A text, its characters and its entry in Lexer.dedup.
+const TEXT_BYTES: u64 = std.mem.size_of<Text>() + 64u64
+
 fn Parser.advance(mut p: Parser) fails { Diag } {
     p.prev_end = p.tok.end
     p.tok = p.scan()?
+    if p.heap_bytes() > p.tree.room { fail out_of_memory() }
 }
 /// The token after the current one, without consuming anything.
 fn Parser.peek(mut p: Parser) -> Token fails { Diag } {
@@ -220,16 +232,17 @@ fn Parser.implicit(mut p: Parser, kind: Nk, name: u32, at: u32) -> u32 {
 // Program
 
 pub fn parse(move src: Vec<u8>, module: bool) -> Tree fails { Diag } {
-    parse_program(move src, module, NO_ID)?
+    parse_program(move src, module, NO_ID, std.u64.MAX)?
 }
 
 /// A Function constructor supplies the byte offset of its generated `)` instead of NO_ID.
-fn parse_program(move src: Vec<u8>, module: bool, params_end: u32) -> Tree fails { Diag } {
+/// Fails before the tree, or later the code, takes much more than `room` bytes.
+fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64) -> Tree fails { Diag } {
     let lex = Lexer.new(move src)?
     lex.module = module
     let p = Parser {
         lex: move lex, tok: Token { kind: .Eof, flags: 0u8, val: 0u32, start: 0u32, end: 0u32 }, prev_end: 0u32
-        tree: Tree { nodes: [], lists: [], funs: [], scopes: [], binds: [], texts: [], nums: [], src: [] }
+        tree: Tree { nodes: [], lists: [], funs: [], scopes: [], binds: [], texts: [], nums: [], src: [], room }
         refs: [], stack: [], labels: [], index: Map.new<u64, u32>()
         scope: NO_ID, fun: 0u32, assigns: 0u32, depth: 0u32, label_run: 0u64, cover: NO_ID
         strict: module, module, no_in: false, in_loop: false, in_switch: false, class_depth: 0u32, private_refs: []
@@ -258,6 +271,8 @@ fn parse_program(move src: Vec<u8>, module: bool, params_end: u32) -> Tree fails
     if p.strict { p.tree.funs[0u64].flags = p.tree.funs[0u64].flags | CF_STRICT }
     if p.tree.links.at != NO_ID { p.resolve_module()? }
     p.resolve()
+    let used = p.heap_bytes()
+    p.tree.room -= std.num.min(used, room)
     let Parser { tree, lex, .. } = move p
     let Lexer { texts, nums, src, .. } = move lex
     Tree { texts: move texts, nums: move nums, src: move src, ..move tree }

@@ -93,7 +93,10 @@ pub fn array_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
             let from = vm.array_bound(vm.arg(c, 1), len, 0)?
             let end = vm.array_bound(vm.arg(c, 2), len, len)?
             if op == .Fill {
-                for k in from..end { vm.array_write(o, k, arg)? }
+                for k in from..end {
+                    vm.poll_chunk(k - from)?
+                    vm.array_write(o, k, arg)?
+                }
             } else if end > from {
                 let count = std.num.min(end - from, len - to)
                 vm.array_move(o, to, from, count, from < to && to < from + count)?
@@ -238,6 +241,7 @@ priv fn Vm.array_from(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
         let k = 0u64
         // Errors from next (including its done/value getters) do not close the iterator.
         while vm.iter_next(it)? is .Some(v) {
+            vm.poll_chunk(k)?
             vm.array_hold(v)
             vm.array_from_item(result, k, v, map, this_arg) catch { e => fail vm.iter_close_throw(it, e) }
             vm.roots.truncate(mark)
@@ -252,6 +256,7 @@ priv fn Vm.array_from(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
     let result = vm.array_static_result(c.this, .Some(len))?
     let mark = vm.roots.len()
     for k in 0..len {
+        vm.poll_chunk(k)?
         let v = vm.array_get(o, k, false)?
         vm.array_from_item(result, k, v, map, this_arg)?
         vm.roots.truncate(mark)
@@ -280,6 +285,7 @@ priv fn Vm.array_at(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Val
     let result = vm.array_new(len)?
     let mark = vm.roots.len()
     for i in 0..len {
+        vm.poll_chunk(i)?
         let v = if i == at.to_u64() { vm.arg(c, 1) } else { vm.array_get(o, i, false)? }
         vm.array_define(result, i, v)?
         vm.roots.truncate(mark)
@@ -290,6 +296,7 @@ priv fn Vm.array_at(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Val
 priv fn Vm.array_move(mut vm: Vm, o: Value, to: u64, from: u64, count: u64, backward: bool) needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
     for k in 0..count {
+        vm.poll_chunk(k)?
         let i = if backward { count - k - 1 } else { k }
         let v = vm.array_get(o, from + i, true)?
         vm.array_write(o, to + i, v)?
@@ -320,6 +327,7 @@ priv fn Vm.array_pop(mut vm: Vm, o: Value, len: u64, front: bool) -> Value needs
 priv fn Vm.array_copy_present(mut vm: Vm, result: Value, to: u64, o: Value, from: u64, n: u64) needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
     for k in 0..n {
+        vm.poll_chunk(k)?
         let v = vm.array_get(o, from + k, true)?
         if v != HOLE { vm.array_define(result, to + k, v)? }
         vm.roots.truncate(mark)
@@ -359,6 +367,7 @@ priv fn Vm.array_reverse(mut vm: Vm, o: Value, len: u64, copy: bool) -> Value ne
     let count = if copy { len } else { len / 2 }
     let mark = vm.roots.len()
     for lo in 0..count {
+        vm.poll_chunk(lo)?
         let hi = len - lo - 1
         if copy {
             let v = vm.array_get(o, hi, false)?
@@ -390,6 +399,7 @@ priv fn Vm.array_splice(mut vm: Vm, o: Value, len: u64, c: Call, copy: bool) -> 
         let result = vm.array_new(size)?
         let mark = vm.roots.len()
         for i in 0..size {
+            vm.poll_chunk(i)?
             let v = if i < start { vm.array_get(o, i, false)? }
                 else if i < start + add { vm.arg(c, (i - start).to_u32() + 2) }
                 else { vm.array_get(o, i - add + remove, false)? }
@@ -402,7 +412,11 @@ priv fn Vm.array_splice(mut vm: Vm, o: Value, len: u64, c: Call, copy: bool) -> 
     if add != remove {
         vm.array_move(o, start + add, start + remove, len - start - remove, add > remove)?
         let k = len
-        while k > size { k -= 1; vm.array_write(o, k, HOLE)? }
+        while k > size {
+            vm.poll_chunk(len - k)?
+            k -= 1
+            vm.array_write(o, k, HOLE)?
+        }
     }
     for i in 0..add { vm.array_write(o, start + i, vm.arg(c, i.to_u32() + 2))? }
     vm.array_set_len(o, size)?
@@ -421,6 +435,7 @@ fn Vm.array_search(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Valu
     let count = if reverse { start + 1 } else { len - start }
     let mark = vm.roots.len()
     for k in 0..count {
+        vm.poll_chunk(k)?
         let i = if reverse { start - k } else { start + k }
         let v = vm.array_get(o, i, !includes)?
         if v != HOLE && vm.strict_eq(target, v) { return if includes { TRUE } else { Value.num(i.to_f64()) } }
@@ -450,6 +465,7 @@ priv fn Vm.array_visit(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> 
     let mark = vm.roots.len()
     let next = 0u64
     for k in 0..len {
+        vm.poll_chunk(k)?
         let i = if reverse { len - k - 1 } else { k }
         let value = vm.array_get(o, i, !find)?
         if value == HOLE { continue }
@@ -517,6 +533,7 @@ fn Vm.array_join(mut vm: Vm, o: Value, len: u64, arg: Value, locale: bool) -> Va
     let b = ArrayJoin {}
     let mark = vm.roots.len()
     for i in 0..len {
+        vm.poll_chunk(i)?
         if i != 0 && !b.append(sep) { fail vm.error(.Internal, "string too long") }
         let v = vm.array_get(o, i, false)?
         if v != NULL && v != UNDEF {
@@ -555,6 +572,7 @@ priv fn Vm.array_flat(mut vm: Vm, o: Value, len: u64, c: Call, map: bool) -> Val
             levels.truncate(top)
             continue
         }
+        vm.poll_chunk(level.next)?
         levels[top].next += 1
         let mark = vm.roots.len()
         let v = vm.array_get(level.source, level.next, true)?
@@ -588,6 +606,7 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
     // No writes until all gets and comparisons succeed. array_get roots the
     // entire snapshot, even if the comparator removes the original elements.
     for i in 0..len {
+        vm.poll_chunk(i)?
         let v = vm.array_get(o, i, !copy)?
         if v == HOLE { continue }
         if v == UNDEF { undef += 1; continue }
@@ -601,7 +620,10 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
     }
     let mark = vm.roots.len()
     // Vec.sort_by is stable. Like QuickJS, convert each slot lazily at most once.
+    let comparisons = 0u64
     order.sort_by { a, b =>
+        comparisons += 1
+        vm.poll_chunk(comparisons)?
         let d = 0.0
         if cmp == UNDEF {
             for i in [a, b] {
@@ -621,6 +643,7 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
         if d < 0.0 { std.Ordering.Less } else if d > 0.0 { .Greater } else { .Equal }
     }?
     for i in 0..len {
+        vm.poll_chunk(i)?
         let v = if i < order.len() { values[order[i]] } else if i < order.len() + undef { UNDEF } else { HOLE }
         if copy { vm.array_define(result, i, v)? } else { vm.array_write(result, i, v)? }
     }
