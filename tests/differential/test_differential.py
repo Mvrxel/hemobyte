@@ -40,6 +40,7 @@ UPSTREAM = {
     "function_positions.js": ["stdout"],
     "generator_messages.js": ["stdout"],
     "host_globals.js": ["stdout"],
+    "import_syntax_errors.js": ["stdout"],
     "iterator_prototype.js": ["exit", "stdout", "error"],
     "iterator_receivers.js": ["exit", "stdout", "error"],
     "json_parse.js": ["stdout"],

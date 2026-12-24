@@ -98,6 +98,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `function_positions.js` | Places a class without a constructor at its closing `}`, an accessor at `get` or `set`, and code compiled in parentheses after the `(`; columns count code points | Places them one or a few columns away, and columns count UTF-8 bytes |
 | `generator_messages.js` | A primitive delegated `return` result gives `iterator must return an object`; `new f()` with a name getter gives `not a constructor` | `not an object` and `f is not a constructor` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
+| `import_syntax_errors.js` | `import()` of a module that does not parse rejects with an error that has its own `fileName`, `lineNumber` and `columnNumber` | The error has only `message` |
 | `iterator_prototype.js`, `iterator_receivers.js` | A reentrant `length` getter leaves the outer call able to read index 0 | The outer call throws `TypeError`; the read-only error also differs |
 | `json_parse.js` | Syntax errors carry file, line and column properties and an input frame | Puts positions in the error message instead |
 | `locale_compare.js` | Returns the difference between the first unequal NFC code points, e.g. 64157 for `ﬃ` vs `ffi` | Returns the sign of the difference, here 1 |
@@ -160,6 +161,8 @@ A RegExp also belongs to the realm that made it. When one realm's `exec` matches
 `cases/function/bind-native.js` and `cases/function/source.js` print the source of bound functions. Both pins print names such as `function bound f()`, which the [NativeFunction grammar](https://tc39.es/ecma262/#sec-function.prototype.tostring) does not allow. Hemobyte keeps `bound f` as the function's `name` and prints anonymous native source. It still reads and converts a replacement name, as both pins do.
 
 `upstream/syntax_error_positions.js` covers the places where hemobyte and qjs report the same syntax error. qjs gives no place for an undefined private name or for `-a ** b`, and hemobyte does. Where the parsers give up at different points or word an error differently, the place can differ too: qjs reports a repeated class name after the class, for example, and hemobyte after the name.
+
+For modules, qjs gives no place for an export of an undeclared name, and hemobyte does. qjs reports a repeated export name after it, and hemobyte at the name. Neither gives a place for an error found while linking. Both pins also accept `export const a = 1 2;`, because they do not check for a semicolon after an exported `var`, `let` or `const`; hemobyte rejects it, as the specification says.
 
 Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding. Report these separately from agreement with `qjs`.
 

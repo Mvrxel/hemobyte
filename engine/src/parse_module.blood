@@ -82,11 +82,11 @@ fn Parser.module_request(mut p: Parser, from: bool, phase: ImportPhase) fails { 
         while !p.at(.RBrace) {
             let key = p.tok
             if key.kind != .Str && key.kind != .Ident && !is_keyword(key.kind) { fail p.unexpected() }
-            if !seen.insert(key.val) { fail p.fail_at(key.start, "duplicate with key") }
             p.advance_literal(key)?
             p.expect(.Colon, ":")?
             let value = p.tok
-            if value.kind != .Str { fail p.fail_at(value.start, "string expected") }
+            if value.kind != .Str { fail p.fail_at(key.start, "string expected") }
+            if !seen.insert(key.val) { fail p.fail_at(value.start, "duplicate with key") }
             attributes.push((key.val, value.val))
             p.advance_literal(value)?
             if !p.accept(.Comma)? { break }
@@ -125,8 +125,8 @@ fn Parser.import_clause(mut p: Parser) fails { Diag } {
             if local.kind != .Ident { fail p.unexpected() }
             p.check_reserved(local)?
         }
-        p.import_binding(.Namespace, local)?
         p.advance()?
+        p.import_binding(.Namespace, local)?
     } else {
         p.expect(.LBrace, "{")?
         while !p.at(.RBrace) {
@@ -142,12 +142,13 @@ fn Parser.import_clause(mut p: Parser) fails { Diag } {
     p.module_request(true, if deferred { .Deferred } else { .Evaluation })?
 }
 
+/// Precondition: the parser is past the local name t, where QuickJS reports a bad one.
 fn Parser.import_binding(mut p: Parser, name: ImportName, t: Token) fails { Diag } {
     // QuickJS parses named and namespace aliases as IdentifierName, including keywords.
     if t.kind != .Ident && !is_keyword(t.kind) { fail p.fail_at(t.start, "identifier expected") }
-    if t.val == T_EVAL || t.val == T_ARGUMENTS { fail p.fail_at(t.start, "invalid import binding") }
+    if t.val == T_EVAL || t.val == T_ARGUMENTS { fail p.fail_at(p.tok.start, "invalid import binding") }
     let request = p.tree.links.requests.len().to_u32()
-    p.tree.links.imports.push(ModuleImport { request, name, local: t.val, at: t.start })
+    p.tree.links.imports.push(ModuleImport { request, name, local: t.val, at: p.tok.start })
 }
 
 /// Local temporarily holds a name. Only after the last declaration can we resolve forward exports.
@@ -158,17 +159,17 @@ fn Parser.add_export(mut p: Parser, name: u32, source: ExportSource, at: u32) {
 fn Parser.export_list(mut p: Parser) fails { Diag } {
     p.advance()?
     let first = p.tree.links.exports.len()
-    let quoted = NO_ID
+    let quoted = false
     while !p.at(.RBrace) {
         let source = p.module_name()?
-        if source.kind == .Str && quoted == NO_ID { quoted = source.start }
+        if source.kind == .Str { quoted = true }
         let alias = if p.module_word("as")? { p.module_name()? } else { source }
         p.add_export(alias.val, .Local(source.val), source.start)
         if !p.accept(.Comma)? { break }
     }
     p.expect(.RBrace, "}")?
     if !p.module_word("from")? {
-        if quoted != NO_ID { fail p.fail_at(quoted, "string export name only allowed with 'from' clause") }
+        if quoted { fail p.fail_at(p.tok.start, "string export name only allowed with 'from' clause") }
         return p.semicolon()?
     }
     let request = p.tree.links.requests.len().to_u32()
@@ -183,7 +184,7 @@ fn Parser.export_declaration(mut p: Parser) -> u32 fails { Diag } {
     if p.at(.KDefault) && (p.tok.flags & TF_ESCAPED) == 0u8 { default_name = p.tok.val; p.advance()? }
     if p.at(.At) { let decorators = p.decorators()?; return p.export_decorated(decorators, default_name)? }
     let t = p.tok
-    if is_keyword(t.kind) && (t.flags & TF_ESCAPED) != 0u8 { fail p.fail_at(t.start, "invalid export syntax") }
+    if is_keyword(t.kind) && (t.flags & TF_ESCAPED) != 0u8 { p.advance()?; fail p.fail_at(p.tok.start, "invalid export syntax") }
     let async_fn = p.at_word(T_ASYNC) && p.async_function()?
     if t.kind == .KFunction || async_fn || t.kind == .KClass {
         // A named default declares a normal module local. Anonymous declarations have no such binding.
@@ -221,7 +222,7 @@ fn Parser.export_declaration(mut p: Parser) -> u32 fails { Diag } {
         p.add_export(default_name, .DefaultExpr(e), t.start)
         return p.node(.Expr, t.start, e, NO_ID)
     }
-    if !(t.kind is .KVar | .KConst) && !p.at_word(T_LET) { fail p.fail_at(t.start, "invalid export syntax") }
+    if !(t.kind is .KVar | .KConst) && !p.at_word(T_LET) { p.advance()?; fail p.fail_at(p.tok.start, "invalid export syntax") }
     let id = p.declaration(t.kind)?
     let decl = p.get(id)
     for i in 0u32..decl.b {
