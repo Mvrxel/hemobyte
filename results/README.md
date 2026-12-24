@@ -1,5 +1,19 @@
 # Performance history
 
+## Round 8: step built-in iterators without a temporary object
+
+Keep `2b15287`. The VM checks the cached `next` function, so replacements and user iterators still run JavaScript. Skipping invisible result objects cut the agent median 27.9% and its p95 from 212.35 to 165.46 ms. Throughput rose from 494 to 686 tickets/s. The property control took 3.2% longer, within noise. The six-task geometric speedup over round 7 was 1.196× (95% interval 1.158–1.242×).
+
+| Median ms | Property | Agent | Collections | Generators | Async | Cleanup | Peak MiB | vs qjs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Previous `6b0d6c6` | 76.89 | 202.29 | 153.81 | 265.87 | 109.22 | 255.15 | 29.30 | 0.475× |
+| Direct steps | 79.36 | 145.75 | 109.78 | 214.80 | 96.18 | 231.21 | 25.05 | 0.568× |
+| QuickJS | 84.55 | 65.54 | 50.24 | 70.28 | 111.36 | 93.70 | 10.43 | 1.000× |
+| QuickJS-NG | 85.56 | 69.56 | 61.27 | 72.09 | 96.42 | 108.97 | 12.05 | 0.951× |
+| PsychoScript (adapted) | — | 173.79 | 184.99 | 156.73 | 64.46 | — | 46.80 | — |
+
+Use the [recorded command](round08.json.gz) with ordinary release builds. `previous` and `current` use `6b0d6c6` before and after the [direct step patch](round08-step.patch.gz). Repeating that comparison on `bb0d108` (`control` and `candidate`) gave 1.180× (1.129–1.218×). No builds ran during the measurements. Initial load average was 1.95. The first engine passed only property (72.74 ms), and the adapted host failed two workloads. The final integration on `92f7b50` also includes intervening language changes. All smoke outcomes were unchanged and the new observable `next` case matches QuickJS.
+
 ## Round 7: compile character sets and reuse RegExp literals
 
 Keep both changes. Matching a literal now shares an immutable program, while `lastIndex` and other mutable state belong to each object. Constructors that receive new pattern text still benefit from merging ordered ranges and filling bitmaps directly. On `c900296`, compilation alone improved the nine-workload geometric mean by 1.241×, sharing alone by 1.242×, and both by 1.348×. Sharing alone made dynamic patterns 3.8% slower, within noise.
