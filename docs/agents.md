@@ -1,6 +1,13 @@
 # Agent tasks
 
-`tools/agents.py` checks five workflows against fixed event traces. Every variant gets the same JavaScript, including deterministic mock tools. **These checks exercise JavaScript, not native tool calls or external I/O.**
+`tools/agents.py` checks five workflows against fixed event traces. **Native mode calls Blood tools from JavaScript.** Mock mode runs the same workflows with JavaScript tools for portable comparisons. Both use deterministic, in-memory data.
+
+```sh
+blood build --release agent_host.main -o build/agent-host
+python3 tools/agents.py run --mode native
+```
+
+For mock comparisons:
 
 ```sh
 tools/references.sh quickjs quickjs-ng
@@ -10,13 +17,13 @@ python3 tools/agents.py compare qjs qjs-ng --json build/agents.json
 python3 tools/agents.py run qjs --task retry --json -
 ```
 
-`run` defaults to `qjs`, `compare` to both QuickJS builds. Both select all tasks unless you repeat `--task NAME` for the ones you want. End any command with `--json` or `--json -` for JSON alone, or `--json PATH` to save it alongside the human report. Exit 0 means all selected pairs passed, 1 means at least one did not, and 2 means a usage error.
+In the default `--mode mock`, `run` defaults to `qjs`, `compare` to both QuickJS builds. Both modes select all tasks unless you repeat `--task NAME` for the ones you want. End any command with `--json` or `--json -` for JSON alone, or `--json PATH` to save it alongside the human report. Exit 0 means all selected pairs passed, 1 means at least one did not, and 2 means a usage error.
 
 ## Select a candidate by name or path
 
 `list` shows the expected `build/hemobyte`, the three [reference binaries](references.md) and every executable `build/hemobyte-*`. For example, after saving a release build as `build/hemobyte-first`, compare it with `python3 tools/agents.py compare qjs hemobyte-first hemobyte`. The harness reports a missing registered binary as `unavailable` and never substitutes another engine.
 
-For a one-off name, pass `NAME=COMMAND`, for example `python3 tools/agents.py run 'candidate=build/qjs --script'`. The command takes a script path as its last argument and must support `console.log`. The runner splits arguments without invoking a shell. Only run trusted commands. The temporary working directory and timeout are not a security sandbox.
+For a one-off mock variant, pass `NAME=COMMAND`, for example `python3 tools/agents.py run 'candidate=build/qjs --script'`. The command takes a script path as its last argument and must support `console.log`. The runner splits arguments without invoking a shell. Only run trusted commands. The temporary working directory and timeout are not a security sandbox.
 
 ## A correct answer alone cannot pass
 
@@ -28,13 +35,17 @@ For a one-off name, pass `NAME=COMMAND`, for example `python3 tools/agents.py ru
 | `retry` | Catch the expired-session rejection, persist one refresh and retry the same document with the new token. |
 | `triage` | Page through overlapping results, inspect each issue once, assign only urgent open issues and send one digest. |
 
-Each fresh process runs [mock.js](../tasks/mock.js) followed by the task file. The mocks serialize the full JSON argument list at invocation, before mutation. They record writes to an in-memory store, including their order and values. The runner compares **every line** with [expected.json](../tasks/expected.json), including exactly one final `done` event with the answer. A missing await, duplicate completion, late write, stderr, unexpected working-directory file or nonzero exit can invalidate a run. A mismatch names the first differing event. The expected trace is never injected into guest code.
+Each fresh process runs one [workflow](../tasks). Only mock mode adds [the tracing helpers](../tasks/mock.js), the task's [JS tools](../tasks/mock) and `complete(answer)`. Both modes snapshot arguments at invocation, before mutation, and record writes to an in-memory store. The runner compares **every line** with [expected.json](../tasks/expected.json), including exactly one final `done` event with the answer. A missing await, duplicate completion, late write, stderr, unexpected working-directory file or nonzero exit can invalidate a run. A mismatch names the first differing event. The expected trace is never injected into guest code.
 
 The JSON includes executable and source hashes, matching reference revisions from `build/references.json`, expected traces, observed answers, sample details and counts. Success rate is passing tasks divided by all selected tasks per variant. `fail`, `crash`, `timeout`, `unsupported` and `unavailable` each have their own count. The engine must pair `UnsupportedError:` on stderr with exit 2 to declare missing language support. `--timeout` defaults to five seconds per process.
 
 ## Native capabilities stay separate
 
-`--mode native` reports `unsupported` without launching any task. No current adapter installs the workflow-specific native bindings and records their effects. The default `--mode mock` uses JS promises, including the two different completion orders in `quotes`. It does not test a host scheduler, suspension or an embedding API.
+`run --mode native` selects `hemobyte` and runs [the Blood host](../examples/agent_host/src/agent_host.blood) instead of the shell. The host registers [12 tools](../examples/agent_host/src/tools.blood) and runs just the workflow file in a fresh `hb.AgentRun`. The last expression supplies the answer or a promise for it. Blood pumps runnable jobs, settles pending tickets newest first and stops when the root settles. Guest output fails the run. Only the host writes the trace. To see it directly, run `build/agent-host tasks/quotes.js`.
+
+`--max-calls N` sets the native budget per task (default 16, zero disables tools). Every call counts, including a rejected read. The host also allows two pending requests, 100,000 VM steps and a 16 MiB VM heap. For example, `python3 tools/agents.py run --mode native --task retry --max-calls 2 --json -` fails after the refresh write, before dispatching the retry. Set the limit to 3 and it passes. A failure preserves the partial trace in the sample and emits no `done`.
+
+`compare --mode native` selects hemobyte and the three references. It exits 1 because the references have no bindings for these tasks. They and any other unbound variants report `unsupported` without running, even if they pass mock mode. A missing `build/agent-host` reports `unavailable`. No mock fallback or cross-mode speedup applies.
 
 To check PsychoScript, run `tools/references.sh psychoscript` then `python3 tools/agents.py compare qjs qjs-ng psychoscript`. On the pinned Blood CLI, `--file` installs the [fixed benchmark tools](https://github.com/anomalyco/psychoscript/blob/430022e57b26604c9ea329e3c05abd0f8b3e83ba/blood/psychoscript/src/host.blood#L516-L537): async `echo`, `git.status` and `fail`, plus synchronous `upload`. `tools.findMember` rejects as missing. `--eval` has no `tools`. The `--file` adapter reads the same events from a successful, untruncated outcome's `logs` and rejects warnings or an unexpected return value. Its strict async function body, host setup and JSON envelope differ from script execution, so **it never contributes to script speedups**.
 
@@ -50,4 +61,4 @@ The initial check doubles as warmup. The runner pins one CPU, interleaves varian
 
 Only variants that the script-mode probe confirms run as scripts share ratios. The first such variant is the baseline. Speedup divides its median by the candidate's on each task all those variants passed. The JSON names that shared set and gives its geometric mean. No shared tasks means no ratio.
 
-Run `python3 -m unittest discover -s tests/agents -v` after building both QuickJS pins. The optional PsychoScript check runs when its binary exists. Controls corrupt events, hang, crash, leave files, change a binary and fail after a correct answer. Timing-path tests use stand-ins, not performance baselines.
+Run `python3 -m unittest discover -s tests/agents -v` after building both QuickJS pins and `build/agent-host`. The native and PsychoScript checks run when their binaries exist. Controls corrupt events, hang, crash, leave files, change a binary and fail after a correct answer. Timing-path tests use stand-ins, not performance baselines.

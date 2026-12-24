@@ -18,6 +18,7 @@ import benchmark
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / 'build'
 TASKS = ROOT / 'tasks'
+NATIVE = BUILD / 'agent-host'
 EXPECTED = json.loads((TASKS / 'expected.json').read_text())
 OUTCOMES = ('pass', 'fail', 'unsupported', 'unavailable', 'crash', 'timeout')
 
@@ -152,8 +153,11 @@ def summarize(record):
 
 def run(engines, options):
     tasks = {name: EXPECTED[name] for name in options.task or EXPECTED}
-    prelude = (TASKS / 'mock.js').read_bytes()
-    sources = {name: prelude + (TASKS / f'{name}.js').read_bytes() for name in tasks}
+    sources = {name: (TASKS / f'{name}.js').read_bytes() for name in tasks}
+    if options.mode == 'mock':
+        prelude = (TASKS / 'mock.js').read_bytes()
+        sources = {name: prelude + (TASKS / 'mock' / f'{name}.js').read_bytes() + src + b'\ncomplete(answer);\n'
+                   for name, src in sources.items()}
     expected = {name: ''.join(json.dumps(event, separators=(',', ':')) + '\n' for event in task['trace'])
                 for name, task in tasks.items()}
     results = {name: {} for name in engines}
@@ -165,17 +169,19 @@ def run(engines, options):
               'source_sha256': {name: benchmark.sha256(data) for name, data in sources.items()},
               'results': results, 'samples': []}
     phases = ['check']
-    if options.rounds and options.mode == 'mock':
+    if options.rounds and (options.mode == 'mock' or 'hemobyte' in engines):
         cpu = max(os.sched_getaffinity(0))
         record |= {'cpu': cpu, 'machine': benchmark.machine(), 'environment': benchmark.ENVIRONMENT}
         os.sched_setaffinity(0, {cpu})
         phases += ['timed'] * options.rounds + ['memory']
     for name, engine in engines.items():
-        if options.mode == 'native':
+        if options.mode == 'native' and name != 'hemobyte':
             reason = 'no native binding for these task tools; JS mocks disabled'
             results[name] = {t: {'outcome': 'unsupported', 'reason': reason} for t in tasks}
         elif not engine['available']:
             results[name] = {t: {'outcome': 'unavailable', 'reason': engine['argv'][0]} for t in tasks}
+        elif options.mode == 'native':
+            engine['mode'] = 'Blood host'
         elif options.rounds:
             if engine['adapter']:
                 engine['mode'] = 'async function body'
@@ -204,7 +210,8 @@ def report(record):
         for name, engine in record['variants'].items():
             status = 'ready' if engine['available'] else 'missing'
             print(f'{name:20} {status:8} {" ".join(engine["argv"])}')
-        print('\nTasks (JS mocks only; native task bindings unsupported):')
+        print(f'\nNative hemobyte: {record["modes"]["native"]}')
+        print('\nTasks:')
         for name, about in record['tasks'].items():
             print(f'{name:12} {about}')
         return
@@ -238,6 +245,7 @@ def main():
         cmd.add_argument('variants', nargs='*', metavar='VARIANT', help='registered name or NAME=COMMAND')
         cmd.add_argument('--task', action='append', choices=EXPECTED, help='repeat to select tasks, default: all')
         cmd.add_argument('--mode', choices=('mock', 'native'), default='mock')
+        cmd.add_argument('--max-calls', type=int, help='per-task native tool budget (default: 16)')
         cmd.add_argument('--timeout', type=float, default=5, help='seconds per process (default: 5)')
         cmd.add_argument('--rounds', type=benchmark.positive, default=0, help='timed rounds after checks (default: none)')
         cmd.add_argument('--seed', type=int, default=1, help='seed for interleaving variants')
@@ -245,9 +253,19 @@ def main():
     variants = discover()
     if args.action == 'list':
         record = {'schema': 1, 'variants': variants, 'tasks': {n: t['about'] for n, t in EXPECTED.items()},
-                  'modes': {'mock': 'JavaScript tools', 'native': 'unsupported: no task bindings'}}
+                  'modes': {'mock': 'JavaScript tools', 'native': f'Blood tools ({NATIVE})'}}
     else:
-        names = args.variants or (['qjs'] if args.action == 'run' else ['qjs', 'qjs-ng'])
+        if args.max_calls is not None and (args.mode != 'native' or not 0 <= args.max_calls <= 2**32 - 1):
+            parser.error('--max-calls requires --mode native and an unsigned 32-bit count')
+        if args.mode == 'native':
+            argv = [str(NATIVE)]
+            if args.max_calls is not None:
+                argv += ['--max-calls', str(args.max_calls)]
+            variants['hemobyte'] = variant(argv)
+            defaults = ['hemobyte', 'qjs', 'qjs-ng', 'psychoscript']
+        else:
+            defaults = ['qjs', 'qjs-ng']
+        names = args.variants or (defaults[:1] if args.action == 'run' else defaults)
         if args.action == 'run' and len(names) != 1:
             parser.error('run takes one variant; use compare for multiple variants')
         if args.action == 'compare' and len(names) < 2:

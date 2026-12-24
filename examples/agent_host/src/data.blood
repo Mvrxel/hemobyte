@@ -1,0 +1,52 @@
+namespace agent_host
+
+// Snapshot the workflow's JSON data without invoking guest getters, proxies or toJSON.
+// Bound the copy independently of VM fuel, including repeated references and cycles.
+priv fn text(mut vm: hb.Vm, v: hb.Value, mut left: u64) -> str fails { hb.Stop } {
+    let n = vm.heap.text_len(v)
+    if n > left { fail vm.error(.Range, "task data too large") }
+    left -= n
+    let bytes = std.bytes.Bytes.new()
+    vm.text(v).push_utf8(mut bytes)
+    bytes.to_str() catch { _ => fail vm.error(.Type, "invalid Unicode") }
+}
+
+priv fn snapshot(mut vm: hb.Vm, v: hb.Value, mut left: u64, depth: u32) -> std.json.Value fails { hb.Stop } {
+    if left == 0 || depth > 12 { fail vm.error(.Range, "task data too large or deep") }
+    left -= 1
+    if v == hb.NULL { return .Null }
+    if v == hb.TRUE || v == hb.FALSE { return .Bool { value: v == hb.TRUE } }
+    if v.is_int() { return std.json.Value.from_i64(v.as_int().to_i64()) }
+    if v.is_double() && std.f64.is_finite(v.as_num()) { return std.json.Value.from_f64(v.as_num()) }
+    if v.is_str() { return .Str { value: text(mut vm, v, mut left)? } }
+    let array = vm.class_of(v) == .Array
+    if !array && vm.class_of(v) != .Object { fail vm.error(.Type, "expected JSON task data") }
+    let keys = vm.heap.own_keys(v.id(), 5)
+    if array && vm.heap.length(v.id()).to_u64() != keys.len() { fail vm.error(.Type, "expected dense array") }
+    let names: Vec<str> = []
+    let items: Vec<std.json.Value> = []
+    for key in keys {
+        let .Some(p) = vm.heap.find_own(v.id(), key) else { fail hb.Stop.Halt(.Internal) }
+        if p.flags & hb.PF_ACCESSOR != 0 { fail vm.error(.Type, "expected data properties") }
+        if array {
+            if key != vm.array_index_key(items.len())? { fail vm.error(.Type, "expected dense array") }
+        } else {
+            let name = vm.key_value(key)?
+            names.push(text(mut vm, name, mut left)?)
+        }
+        items.push(snapshot(mut vm, p.value, mut left, depth + 1)?)
+    }
+    if array { .List { items: move items.items } }
+    else { .Object { keys: move names.items, values: move items.items } }
+}
+
+priv fn string(mut vm: hb.Vm, s: str) -> hb.Value fails { hb.Stop } {
+    let t = hb.Text.from_utf8(s) catch { _ => fail vm.error(.Type, "invalid Unicode") }
+    vm.new_text(move t)?
+}
+
+priv fn object(mut vm: hb.Vm, fields: [(str, hb.Value)]) -> hb.Value fails { hb.Stop } {
+    let o = vm.new_object(.Object, hb.NULL)?
+    for (key, value) in fields { vm.constant(o, key, value, hb.PF_DATA)? }
+    o
+}

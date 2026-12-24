@@ -1,12 +1,4 @@
-const readDocument = tool("readDocument", async (id, token) => {
-    if (token !== "fresh") throw new Error("expired");
-    return {id, revision: 14};
-});
-const refresh = tool("refresh", async () => {
-    write("session", "fresh");
-    return store.session;
-});
-
+"use strict";
 async function read(id) {
     try {
         return await readDocument(id, "old");
@@ -15,4 +7,5 @@ async function read(id) {
         return readDocument(id, await refresh());
     }
 }
-read("doc-8").then(complete);
+const answer = read("doc-8");
+answer;

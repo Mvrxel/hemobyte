@@ -1,0 +1,64 @@
+namespace agent_host
+
+priv fn execute(move source: Vec<u8>, path: str, max_calls: u32) -> Result<str, str> needs { hb.Host, Requests, Effects } {
+    let tools: Vec<hb.AgentTool> = []
+    for (name, length) in TOOLS {
+        let id = tools.len().to_u32()
+        tools.push(hb.AgentTool { name: name.clone(), length, id })
+    }
+    let limits = hb.Limits { memory_bytes: 16777216, steps: 100000, pending_calls: 2 }
+    let run = hb.AgentRun.start(limits, max_calls, tools, move source, path)
+    loop {
+        match run.state() {
+            .Ready => run.pump(16)
+            .Waiting(_) => {
+                let .Some(request) = Requests.next() else { return .Err("missing request") }
+                let settled = try run.settle(request.ticket) { mut vm => try reply(mut vm, request.query) }
+                if settled is .Err(e) { return .Err("ticket error: $e") }
+            }
+            .Done(_) => break
+            .Failed(reason) => return .Err(match reason {
+                .Cancelled => "cancelled"
+                .CallLimit => "tool call limit exceeded"
+                .Steps => "step limit exceeded"
+                .Stalled => "unresolved root promise"
+                .Script(message) => message.clone()
+            })
+        }
+    }
+    if Requests.trace_error() is .Some(reason) { return .Err(move reason) }
+    let result = run.finish { (mut vm, value) -> Result<str, str> =>
+        let left = 16384u64
+        match try snapshot(mut vm, value, mut left, 0) {
+            .Ok(data) => .Ok(data.encode())
+            .Err(.Throw(e)) => .Err(vm.describe(.Thrown(e)))
+            .Err(.Halt(h)) => .Err(vm.describe(.Halted(h)))
+        }
+    }
+    result ?? .Err("missing result")
+}
+
+priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, Ledger, Bindings } {
+        let args = std.os.args()
+        let max_calls = 16u32
+        if args.len() == 3 && args[0] == "--max-calls" {
+            max_calls = std.num.parse_u32(args[1]) ?? return error("expected unsigned call count")
+        } else if args.len() != 1 {
+            return error("usage: agent-host [--max-calls N] FILE")
+        }
+        let path = args[args.len() - 1]
+        let source = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return error("cannot read $path") }
+        let result = execute(move source, path, max_calls)
+        // Preserve partial effects on failure. Only the host may write trace records.
+        if result is .Ok(answer) { Effects.emit("[\"done\",$answer]") }
+        if (try std.sys.Stdio.write_out(Effects.drain())).is_err() { return error("cannot write trace") }
+        if result is .Err(message) { return error(message) }
+        0
+    }
+}

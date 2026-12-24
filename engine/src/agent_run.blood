@@ -1,0 +1,121 @@
+/// One script, one root result and one private realm. No eval on a previous run's VM.
+namespace hb
+
+pub struct AgentTool { name: str, id: u32, length: u32 = 0 }
+/// Stalled means the root is pending with no job or ticket that could advance it.
+pub enum AgentFailure { Cancelled, CallLimit, Steps, Stalled, Script(str) }
+/// Pump when Ready. Waiting counts outstanding tickets. A Done value belongs to this run.
+pub enum AgentState { Ready, Waiting(u32), Done(Value), Failed(AgentFailure) }
+pub struct AgentRun { priv realm: Option<Vm>, priv root: Value, priv state: AgentState }
+
+/// A direct Vm never opts into this additional fuel counter. Use the existing uncatchable
+/// interrupt path and distinguish the exhausted counter at the run boundary.
+@derive(Copy)
+enum CallBudget { Unlimited, Left(u32), Exceeded }
+
+fn Vm.charge_host_call(mut vm: Vm) fails { Stop } {
+    match vm.call_budget {
+        .Unlimited => {}
+        .Left(n) if n > 0 => { vm.call_budget = .Left(n - 1) }
+        _ => { vm.call_budget = .Exceeded; fail Stop.Halt(.Steps) }
+    }
+}
+
+/// The last expression is the answer, or a Promise for it. Every Host.call counts,
+/// even if the tool throws or rejects. Zero permits no calls. Built-ins are free.
+pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentRun needs { hb.Host } {
+    let vm = Vm.new(limits)
+    vm.call_budget = .Left(max_calls)
+    let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
+    for tool in tools {
+        match try vm.host_fn(tool.name, tool.length, tool.id) {
+            .Ok(_) => {}
+            .Err(.Throw(v)) => { run.error(mut vm, .Thrown(v)); return move run }
+            .Err(.Halt(h)) => { run.error(mut vm, .Halted(h)); return move run }
+        }
+    }
+    match try vm.eval(move src, name, false) {
+        .Err(e) => run.error(mut vm, e)
+        .Ok(v) => {
+            vm.root(v)
+            run.root = v
+            run.update(move vm)
+        }
+    }
+    move run
+}
+
+pub fn AgentRun.state(run: AgentRun) -> view AgentState { run.state }
+
+priv fn AgentRun.error(mut run: AgentRun, mut vm: Vm, e: EvalError) {
+    vm.cancel_pending()
+    if vm.call_budget is .Exceeded { run.state = .Failed(.CallLimit) }
+    else if e is .Halted(.Steps) { run.state = .Failed(.Steps) }
+    else { run.state = .Failed(.Script(vm.describe(e))) }
+}
+
+/// Only the root decides success. Abandon unrelated work as soon as it settles.
+priv fn AgentRun.update(mut run: AgentRun, move vm: Vm) {
+    let answer = run.root
+    if vm.class_of(answer) == .Promise {
+        let status = vm.promise_status(answer)
+        if status == UNDEF {
+            if vm.jobs.head != UNDEF { run.state = .Ready }
+            else if vm.pending_count() != 0 { run.state = .Waiting(vm.pending_count()) }
+            else { run.state = .Failed(.Stalled); return }
+            run.realm = .Some(move vm)
+            return
+        }
+        answer = vm.promise_result(answer)
+        if status == FALSE { run.error(mut vm, .Thrown(answer)); return }
+    }
+    vm.cancel_pending()
+    vm.jobs.head = UNDEF
+    vm.jobs.tail = UNDEF
+    vm.call_budget = .Left(0)
+    run.state = .Done(answer)
+    run.realm = .Some(move vm)
+}
+
+/// Pump at most max_jobs, stopping before any work queued behind the root's completion.
+pub fn AgentRun.pump(mut run: AgentRun, max_jobs: u32) needs { hb.Host } {
+    if !(run.state is .Ready) { return }
+    let .Some(vm) = run.realm.take() else { return }
+    for _ in 0u32..max_jobs {
+        match try vm.pump_jobs(1) {
+            .Err(e) => { run.error(mut vm, e); return }
+            .Ok(slice) => { if !slice.more || vm.promise_status(run.root) != UNDEF { break } }
+        }
+    }
+    run.update(move vm)
+}
+
+/// Build the reply only for a live ticket, in this VM. No queued jobs run until pump.
+pub fn AgentRun.settle(mut run: AgentRun, ticket: HostTicket, reply: (mut Vm) -> Result<HostReply, Stop>) needs { hb.Host } fails { TicketError } {
+    if run.state is .Done(_) | .Failed(_) { fail TicketError.Stale }
+    let .Some(vm) = run.realm.take() else { fail TicketError.Stale }
+    if (try vm.pending_call(ticket)) is .Err(e) { run.realm = .Some(move vm); fail e }
+    try {
+        let value = reply(mut vm)?
+        vm.host_settle(ticket, value)?
+    } catch {
+        Stop.Throw(v) => { run.error(mut vm, .Thrown(v)); return }
+        Stop.Halt(h) => { run.error(mut vm, .Halted(h)); return }
+        e => { run.realm = .Some(move vm); fail e }
+    }
+    run.update(move vm)
+}
+
+/// Drop the realm without running guest handlers. The host owns any I/O already dispatched.
+pub fn AgentRun.abort(mut run: AgentRun) {
+    if run.state is .Done(_) | .Failed(_) { return }
+    if run.realm.take() is .Some(vm) { vm.cancel_pending() }
+    run.state = .Failed(.Cancelled)
+}
+
+/// Copy a structured answer out while its VM is still alive. The run is consumed.
+pub fn AgentRun.finish<T>(move run: AgentRun, read: (mut Vm, Value) -> T) -> Option<T> {
+    let .Done(answer) = run.state else { return .None }
+    let .Some(vm) = move run.realm else { return .None }
+    .Some(read(mut vm, answer))
+}

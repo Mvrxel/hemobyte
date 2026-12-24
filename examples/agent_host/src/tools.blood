@@ -1,0 +1,183 @@
+namespace agent_host
+
+priv const TOOLS: [(str, u32); 12] = [
+    ("findMember", 1), ("quota", 1), ("exportInvoices", 1), ("saveReport", 2),
+    ("quote", 2), ("reserve", 1), ("readDocument", 2), ("refresh", 0),
+    ("listIssues", 1), ("inspectIssue", 1), ("assign", 2), ("notify", 2)
+]
+
+priv const INVOICES: str = r#"[
+    {"team":"west","paid":true,"cents":4200,"refund":700},
+    {"team":"east","paid":false,"cents":12500,"refund":0},
+    {"team":"west","paid":true,"cents":525,"refund":0},
+    {"team":"east","paid":true,"cents":2400,"refund":400}
+]"#
+
+priv service Effects {
+    fn emit(line: str)
+    fn save(key: str, value: std.json.Value)
+    fn get(key: str) -> Option<std.json.Value>
+    fn drain() -> Vec<u8>
+}
+
+priv layer Ledger: Effects {
+    let store: std.sync.Mutex<Map<str, std.json.Value>> = std.sync.Mutex.new(Map.new<str, std.json.Value>())
+    let log: std.sync.Mutex<std.bytes.Bytes> = std.sync.Mutex.new(std.bytes.Bytes.new())
+    fn emit(line: str) { log.with { mut b => b.push_str(line); b.push_byte('\n') } }
+    fn save(key: str, value: std.json.Value) {
+        store.with { mut data => data.insert(key.clone(), value.clone()) }
+        log.with { mut b => b.push_str("[\"write\",${std.json.encode(key)},${value.encode()}]\n") }
+    }
+    fn get(key: str) -> Option<std.json.Value> { store.with { mut data => data.lookup(key) } }
+    fn drain() -> Vec<u8> { log.with { mut b => std.mem.replace(mut b, std.bytes.Bytes.new()).into_vec() } }
+}
+
+// No guest value or VM borrow in the queue. Even reserve's object is an owned snapshot.
+priv enum Query { Quote(str, i64), Reserve(std.json.Value, str), Read(str, str), Refresh }
+priv struct Request { ticket: hb.HostTicket, query: Query }
+priv service Requests {
+    fn next() -> Option<Request>
+    fn trace_error() -> Option<str>
+}
+
+priv layer Bindings: hb.Host, Requests needs { Effects } {
+    let pending: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new(Vec.new<Request>())
+    let invalid: std.sync.Mutex<Option<str>> = std.sync.Mutex.new<Option<str>>(.None)
+    // Newest first: two concurrent quotes complete in reverse order without timers.
+    fn next() -> Option<Request> { pending.with { mut q => (try q.pop()).ok() } }
+    fn trace_error() -> Option<str> { invalid.with { mut reason => reason.clone() } }
+    fn write(_stream: u8, _bytes: [u8]) { invalid.with { mut reason => reason = .Some("unexpected guest output") } }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let (name, arity) = TOOLS[id.to_u64()]
+        let args: Vec<std.json.Value> = []
+        let left = 16384u64
+        for i in 0u32..c.argc {
+            let arg = vm.arg(c, i)
+            // Even if JS catches the conversion error, the incomplete trace must fail.
+            match try snapshot(mut vm, arg, mut left, 0) {
+                .Ok(data) => args.push(move data)
+                .Err(e) => {
+                    invalid.with { mut reason => reason = .Some("untraceable arguments to $name") }
+                    fail e
+                }
+            }
+        }
+        Effects.emit("[\"call\",\"$name\",${std.json.encode(args)}]")
+        if c.argc != arity { fail vm.error(.Type, "wrong number of arguments for $name") }
+        let query: Query = match name {
+            "quote" => {
+                let carrier = args[0].as_str() ?? fail vm.error(.Type, "expected carrier")
+                let weight = args[1].as_i64() ?? fail vm.error(.Type, "expected integer weight")
+                if weight < 0 || weight > 1000000 { fail vm.error(.Range, "weight out of range") }
+                .Quote(move carrier, weight)
+            }
+            "reserve" => {
+                let .Some(field) = args[0].get_view("carrier") else { fail vm.error(.Type, "missing carrier") }
+                let carrier = field.as_str() ?? fail vm.error(.Type, "expected carrier")
+                .Reserve(args[0].clone(), move carrier)
+            }
+            "readDocument" => {
+                let doc = args[0].as_str() ?? fail vm.error(.Type, "expected document ID")
+                let token = args[1].as_str() ?? fail vm.error(.Type, "expected token")
+                .Read(move doc, move token)
+            }
+            "refresh" => .Refresh
+            _ => return sync(mut vm, name, args)?
+        }
+        let (promise, ticket) = vm.host_pending()?
+        pending.with { mut q => q.push(Request { ticket, query: query.clone() }) }
+        promise
+    }
+}
+
+priv fn sync(mut vm: hb.Vm, name: str, args: [std.json.Value]) -> hb.Value needs { Effects } fails { hb.Stop } {
+    match name {
+        "findMember" => {
+            let email = args[0].as_str() ?? fail vm.error(.Type, "expected email")
+            let team = match email { "lee@example.test" => "T7", "kai@example.test" => "T3", _ => return hb.UNDEF }
+            let value = string(mut vm, team)?
+            object(mut vm, [("team", value)])?
+        }
+        "quota" => {
+            let team = args[0].as_str() ?? fail vm.error(.Type, "expected team")
+            let (seats, used) = match team { "T7" => (12i32, 5i32), "T3" => (20i32, 17i32), _ => return hb.UNDEF }
+            object(mut vm, [("seats", hb.Value.int(seats)), ("used", hb.Value.int(used))])?
+        }
+        "exportInvoices" => string(mut vm, INVOICES)?
+        "saveReport" => {
+            let month = args[0].as_str() ?? fail vm.error(.Type, "expected month")
+            if !args[1].is_array() { fail vm.error(.Type, "expected report rows") }
+            Effects.save("reports/$month", args[1])
+            hb.Value.int(args[1].len().to_i32())
+        }
+        "listIssues" => {
+            let cursor = args[0].as_str() ?? fail vm.error(.Type, "expected cursor")
+            let ids: Vec<hb.Value> = match cursor {
+                "first" => [hb.Value.int(8), hb.Value.int(4)]
+                "p2" => [hb.Value.int(4), hb.Value.int(9), hb.Value.int(2)]
+                _ => return hb.UNDEF
+            }
+            let next = if cursor == "first" { string(mut vm, "p2")? } else { hb.NULL }
+            let list = vm.new_array(move ids)?
+            object(mut vm, [("ids", list), ("next", next)])?
+        }
+        "inspectIssue" => {
+            let id = args[0].as_i64() ?? fail vm.error(.Type, "expected issue ID")
+            let priority = match id { 4 => 3i32, 8 | 9 | 2 => 1i32, _ => return hb.UNDEF }
+            object(mut vm, [("priority", hb.Value.int(priority)), ("open", hb.Value.bool(id != 9))])?
+        }
+        "assign" => {
+            let id = args[0].as_i64() ?? fail vm.error(.Type, "expected issue ID")
+            if !args[1].is_str() { fail vm.error(.Type, "expected owner") }
+            Effects.save("issue/$id", args[1])
+            hb.UNDEF
+        }
+        "notify" => {
+            let owner = args[0].as_str() ?? fail vm.error(.Type, "expected owner")
+            if !args[1].is_array() { fail vm.error(.Type, "expected issue IDs") }
+            let assigned: Vec<std.json.Value> = []
+            for i in 0..args[1].len() {
+                let .Some(item) = args[1].at_view(i) else { fail hb.Stop.Halt(.Internal) }
+                let id = item.as_i64() ?? fail vm.error(.Type, "expected issue ID")
+                if Effects.get("issue/$id") is .Some(who) && who == args[0] { assigned.push(item.to_owned()) }
+            }
+            let count = assigned.len()
+            Effects.save("inbox/$owner", .List { items: move assigned.items })
+            hb.Value.int(count.to_i32())
+        }
+        _ => fail vm.unsupported("unknown tool")
+    }
+}
+
+priv fn reply(mut vm: hb.Vm, query: Query) -> hb.HostReply needs { Effects } fails { hb.Stop } {
+    match query {
+        .Quote(carrier, weight) => {
+            let cents = weight * (if carrier == "rail" { 45 } else { 60 })
+            let label = string(mut vm, carrier)?
+            let offer = object(mut vm, [("carrier", label), ("cents", hb.Value.int(cents.to_i32()))])?
+            Effects.emit("[\"ready\",${std.json.encode(carrier)}]")
+            .Resolve(offer)
+        }
+        .Reserve(offer, carrier) => {
+            Effects.save("shipment", offer)
+            .Resolve(string(mut vm, carrier)?)
+        }
+        .Read(id, token) => {
+            if token != "fresh" {
+                let error = vm.error(.Error, "expired")
+                let .Throw(e) = error else { fail error }
+                return .Reject(e)
+            }
+            let doc = string(mut vm, id)?
+            .Resolve(object(mut vm, [("id", doc), ("revision", hb.Value.int(14))])?)
+        }
+        .Refresh => {
+            Effects.save("session", .Str { value: "fresh" })
+            .Resolve(string(mut vm, "fresh")?)
+        }
+    }
+}

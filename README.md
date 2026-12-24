@@ -29,7 +29,7 @@ build/hemobyte bench/closure.js
 build/hemobyte --steps 10000 -e 'while (true) {}'
 ```
 
-The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time or compilation. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` loads a module. The CLI resolves static imports beginning with `./` or `../` relative to the importing file.
+The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time or compilation. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` loads a module and reports an error if top-level `await` never settles. The CLI resolves static and dynamic imports beginning with `./` or `../` relative to the importing file.
 
 The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. Some standard builtins and syntax are still missing. Do not use it as a security boundary for untrusted code.
 
@@ -38,6 +38,13 @@ The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, ex
 Run `blood run embed.main` for a [working host example](examples/embed/README.md). A JavaScript call to `quote({units: 6})` returns an object whose `total` is 42. The host reads the property directly, without a JSON round trip. The same VM catches an invalid request, interrupts a loop and runs another script.
 
 Run `blood run async_host.main` to [chain two asynchronous tools](examples/async_host/README.md). `vm.host_pending()` returns a promise and a single-use ticket. Return the promise to the script, send the ticket and owned input to the worker, then call `vm.host_settle` on the VM when the worker finishes. `vm.pump_jobs` runs queued callbacks. An empty queue can still have outstanding tickets. `vm.cancel_pending()` invalidates them without running JavaScript; reject an individual ticket instead to notify its caller.
+
+For a single task, [the agent host](examples/agent_host/src/agent_host.blood) uses `hb.AgentRun` to limit total tool calls and wait for the final expression's promise. A pending answer with no jobs or tickets left is a stalled run. Try all five workflows with real Blood callbacks:
+
+```sh
+blood build --release agent_host.main -o build/agent-host
+python3 tools/agents.py run --mode native
+```
 
 ## Check the engine
 

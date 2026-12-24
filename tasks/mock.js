@@ -19,5 +19,6 @@ function write(key, value) {
 }
 
 function complete(answer) {
-    emit(["done", answer]);
+    if (answer instanceof Promise) answer.then(complete);
+    else emit(["done", answer]);
 }
