@@ -63,7 +63,7 @@ The [first measurements](results/README.md) put the engine at 1.172× QuickJS ov
 
 ## Live integration
 
-At 17:59 UTC, 5 h 16 min remain. Latest verified engine: `13d8c36`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
+At 18:14 UTC, 5 h 01 min remain. Latest verified engine: `cc17170`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
 
 | Revision | Smoke pass / fail / unsupported | New behavior |
 |---|---:|---|
@@ -98,3 +98,9 @@ These smoke runs had zero crashes or timeouts. `9e8d054` passed 328 guarded test
 Current assignments: A and D own RegExp compilation and literal reuse, the sliding interpreter owner handles calls and the lead profiles the agent program. C handles eval, B arguments, heap name reclamation, Function `with`, lexer full test262, Number JSON modules and the Blood expert compiler budgets. Integrate the typed host's cooperative cancellation and new Promise methods next.
 
 Astra's two findings: fresh agent runs still pay to compile each time, and hosts duplicate the logic for moving tool data safely. Opus owners `T-01a2a92c-79ee-75dc-adaa-6732c1345469` and `T-01a2a92c-8234-737a-ad75-1b1a127b7965` compete on shared code vs fresh snapshots. The module and resumable host owners compare owned Blood values with bounded JSON bytes. Neither design may run guest code to read tool inputs.
+
+[Round 6 of 30](results/README.md): accepted `80a58c3`. Combined integer checks and loop literal reuse save 33.8% on integers and 5.8% on the full selection. Keep a compact source copy for register exhaustion retries. Retaining callers' excess buffer capacity failed two memory-limit tests. `cc17170` passes all 426 guarded tests, the 12 agent checks, all five native and mock workflows, 357 differential comparisons (12 mismatches, one unsupported), and 1,971 smoke modes (78 failures, 29 unsupported, zero crashes or timeouts). The owned tree won over JSON bytes for in-process tools because the host can use the result without parsing it.
+
+The [first complete test262 run](results/test262-77d0430.json.gz) on `77d0430` had 79,270 passes, 14,761 failures, 9,939 unsupported and zero crashes or timeouts. Temporal accounts for 9,256 failing modes and Intl for 6,872 unsupported modes. Lexer owns Temporal shared helpers and Instant, Math Duration, Text Time and DateTime, Object Date and its partial forms, Date ZonedDateTime. The resumable host and Array owners handle single-agent SharedArrayBuffer and Atomics. C owns eval and parameter defaults, B scope and directives, Function `with`, Number JSON and deferred imports. Preserve strict directives and per-iteration scope even where both pins differ.
+
+Next: compare A's faster class compilation to D's literal matcher reuse and their combination on `c900296`, then recheck against `cc17170`. The lead owns agent throughput. Astra's next two findings are that an agent request needs a script wrapper to call a module export and that a retry after a failed task can duplicate a completed write. Compare module entry point designs and keep write identity and reconciliation in the host.
