@@ -1,0 +1,51 @@
+namespace retry_host
+
+test "retry host: fresh VMs replay the owned confirmation after a real step interruption" {
+    let host = Host {}
+    let key = "order-7/reserve"
+    assert (try host.attempt(key, INTERRUPTED, false)) is .Err(.Run(.Steps))
+    assert host.writes.len() == 1 && host.writes[0].0 == key
+    assert host.writes[0].1 == Offer { carrier: "rail", cents: 315 }
+    let retry = r#"
+        if (typeof pending !== 'undefined') throw 'reused realm';
+        reserve({cents:315, carrier:'rail'}).then(r => [r.booking, r.carrier]);
+    "#
+    assert host.attempt(key, retry, false)? == std.json.Value.parse(r#"["R1","rail"]"#)?
+    assert (try host.attempt(key, CHANGED, false)) is .Err(.Conflict)
+    let road = "reserve({carrier:'road', cents:315})"
+    assert (try host.attempt(key, road, false)) is .Err(.Conflict)
+    assert host.writes.len() == 1
+    // An identical offer for another order is a separate operation.
+    assert host.attempt("order-8/reserve", BOOK, false)? == std.json.Value.parse(r#"{"booking":"R2","carrier":"rail"}"#)?
+    assert host.attempt(key, BOOK, false)? == std.json.Value.parse(r#"{"booking":"R1","carrier":"rail"}"#)?
+    assert host.writes.len() == 2
+}
+
+test "retry host: a lost confirmation blocks redispatch and conflicting input" {
+    let host = Host {}
+    let key = "order-8/reserve"
+    assert (try host.attempt(key, BOOK, true)) is .Err(.Unconfirmed)
+    assert host.writes.len() == 1
+    assert (try host.attempt(key, BOOK, false)) is .Err(.Unconfirmed)
+    assert (try host.attempt(key, CHANGED, false)) is .Err(.Conflict)
+    assert (try host.attempt(key, BOOK, false)) is .Err(.Unconfirmed)
+    assert host.writes.len() == 1
+}
+
+test "retry host: invalid or abandoned requests never claim a key" {
+    let host = Host {}
+    let key = "order-9/reserve"
+    for src in [
+        "reserve({get carrier(){return 'rail'}, cents:315})",
+        "reserve({carrier:'rail', cents:315, extra:1})",
+        "reserve({carrier:'rail', cents:-1})"
+    ] {
+        assert (try host.attempt(key, src, false)) is .Err(.Run(.Script(_)))
+    }
+    assert (try host.attempt(key, "$BOOK; 1", false)) is .Err(.Invalid)
+    assert (try host.attempt(key, "$BOOK; while (true) {}", false)) is .Err(.Run(.Steps))
+    assert (try host.attempt(key, "$BOOK; $BOOK", false)) is .Err(.Run(.CallLimit))
+    assert host.journal.len() == 0 && host.writes.len() == 0
+    let _ = host.attempt(key, CHANGED, false)?
+    assert host.writes.len() == 1 && host.writes[0].1.cents == 420
+}

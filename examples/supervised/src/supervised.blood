@@ -1,0 +1,106 @@
+namespace supervised
+
+priv const SOFT_NS: u64 = 100_000_000
+priv const HARD_NS: u64 = 1_000_000_000
+priv const CANCELLED: u8 = 2
+
+priv layer Tools(deadline: u64): hb.Host needs { std.sys.Clock } {
+    fn cancelled() -> bool { std.sys.Clock.now() >= deadline }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}  // Only the worker can write a reply.
+
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id == 1 {
+            // A blocking native call cannot poll Host.cancelled. The parent must intervene.
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000_000 })
+            return hb.UNDEF
+        }
+        let n = vm.arg(c, 0)
+        if !n.is_int() { fail vm.error(.Type, "expected an integer") }
+        hb.Value.num(n.as_num() * 2.0)
+    }
+}
+
+fn evaluate(src: str) -> i32 needs { std.sys.Clock } fails { hb.AgentFailure } {
+    let deadline = std.sys.Clock.now() + SOFT_NS
+    provide { Tools(deadline) } {
+        let tools = [hb.AgentTool { name: "block", id: 1 }, hb.AgentTool { name: "double", id: 2, length: 1 }]
+        let limits = hb.Limits {
+            memory_bytes: 16_777_216, stack_slots: 8192, native_depth: 64,
+            steps: 250_000_000, pending_calls: 0, interruptible: true
+        }
+        let run = hb.AgentRun.start(limits, 1, tools, std.bytes.of_str(src), "request.js")
+        while run.state() is .Ready { run.pump(8) }
+        match run.state() {
+            .Done(v) if v.is_int() => v.as_int()
+            .Done(_) => fail hb.AgentFailure.Script("expected an integer result")
+            .Failed(reason) => fail reason.clone()
+            _ => { run.abort(); fail hb.AgentFailure.Stalled }
+        }
+    }
+}
+
+priv fn worker(name: str) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let src = match name {
+        "blocked" => "globalThis.dirty = true; block()"
+        "busy" => "Promise.resolve().then(() => { while (true) {} })"
+        "healthy" => "globalThis.dirty = true; Promise.resolve(21).then(double)"
+        "recovery" => "typeof dirty === 'undefined' ? double(7) : -1"
+        _ => return 1
+    }
+    match try evaluate(src) {
+        .Ok(n) => { std.sys.Stdio.write_out("$n") catch { _ => return 1 }; 0 }
+        .Err(.Cancelled) => CANCELLED
+        .Err(_) => 1
+    }
+}
+
+priv fn outcome(result: std.sys.Output) -> str {
+    if result.timed_out { return "process timeout" }
+    match result.status {
+        .Code { code } if code == 0 => result.stdout.clone()
+        .Code { code } if code == CANCELLED => "VM cancelled"
+        _ => "worker failed"
+    }
+}
+
+// Each child owns its VM. Report completions immediately, even if the first child is stuck.
+priv fn batch(exe: str, names: [str]) -> Vec<std.sys.Output> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let commands: Vec<std.sys.Command> = []
+    for name in names {
+        let cmd = std.sys.command(exe)
+        cmd.args = ["--worker", name.clone()]
+        cmd.env = .Some([])
+        std.sys.timeout(mut cmd, HARD_NS)
+        commands.push(move cmd)
+    }
+    let results: Vec<std.sys.Output> = []
+    let progress = std.sys.batch_progress()
+    let error = std.sys.run_batch_each(commands, 2, mut results, mut progress) { p, result =>
+        (try std.sys.Stdio.write_out("${names[p.last_index]}: ${outcome(result)}\n")).is_ok()
+    }
+    if error is .Some(e) { fail e }
+    if progress.stopped_early { return [] }
+    move results
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--worker" { return worker(args[1]) }
+        if !args.is_empty() { return 1 }
+        try {
+            let exe = std.sys.Process.self_path()?
+            let first = batch(exe, ["blocked", "healthy", "busy"])?
+            // A second batch starts only after all the first batch's children have been reaped.
+            let next = batch(exe, ["recovery"])?
+            if first.len() != 3 || next.len() != 1 { return 1 }
+            if !first[0].timed_out || outcome(first[1]) != "42" || outcome(first[2]) != "VM cancelled" { return 1 }
+            if outcome(next[0]) == "14" { 0u8 } else { 1u8 }
+        } catch {
+            e => { std.sys.Stdio.eprintln("supervisor: $e"); 1u8 }
+        }
+    }
+}

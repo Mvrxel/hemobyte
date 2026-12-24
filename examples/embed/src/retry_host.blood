@@ -1,0 +1,116 @@
+/// blood run retry_host.main
+namespace retry_host
+
+@derive(Eq)
+priv struct Offer { carrier: str, cents: i64 }
+priv struct Request { ticket: hb.HostTicket, offer: Offer }
+priv service Inbox { fn take() -> Option<Request> }
+
+// This slot lives for one attempt. Only the owner of the run can dispatch a write.
+priv layer Booking: hb.Host, Inbox {
+    let pending: std.sync.Mutex<Option<Request>> = std.sync.Mutex.new<Option<Request>>(.None)
+    fn take() -> Option<Request> { pending.with { mut slot => std.mem.replace(mut slot, .None) } }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}
+
+    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if c.argc != 1 { fail vm.error(.Type, "expected one offer") }
+        let args = vm.snapshot_args(c, hb.DataLimits { nodes: 3, bytes: 128, depth: 1 })?
+        let .Some(name) = args[0].get_view("carrier") else { fail vm.error(.Type, "missing carrier") }
+        let .Some(price) = args[0].get_view("cents") else { fail vm.error(.Type, "missing cents") }
+        let carrier = name.as_str() ?? fail vm.error(.Type, "expected carrier name")
+        let cents = price.as_i64() ?? fail vm.error(.Type, "expected integer cents")
+        if carrier.len() == 0 || cents < 0 { fail vm.error(.Range, "invalid offer") }
+        let offer = Offer { carrier: move carrier, cents }
+        let (promise, ticket) = vm.host_pending()?
+        pending.with { mut slot => slot = .Some(Request { ticket, offer: offer.clone() }) }
+        promise
+    }
+}
+
+priv enum Problem { Conflict, Unconfirmed, Run(hb.AgentFailure), Invalid }
+priv struct Entry { offer: Offer, receipt: Option<std.json.Value> = .None }
+struct Host {
+    journal: Map<str, Entry> = Map.new()
+    writes: Vec<(str, Offer)> = []
+}
+
+// The trusted caller names the logical step. Never derive its key from a VM ticket,
+// an attempt number or the offer: changed input for the same step must conflict.
+priv fn Host.reserve(mut host: Host, key: str, offer: Offer, lose_reply: bool) -> std.json.Value fails { Problem } {
+    if host.journal.lookup(key) is .Some(entry) {
+        if entry.offer != offer { fail Problem.Conflict }
+        return entry.receipt ?? fail Problem.Unconfirmed
+    }
+    host.journal.insert(key.clone(), Entry { offer: offer.clone() })
+    host.writes.push((key.clone(), offer.clone()))  // The in-memory carrier books a shipment.
+    if lose_reply { fail Problem.Unconfirmed }
+    let reply = std.json.object()
+    reply.push("booking", .Str { value: "R${host.writes.len()}" })
+    reply.push("carrier", .Str { value: offer.carrier.clone() })
+    let receipt = std.json.ObjectBuilder.finish(move reply)
+    // Confirmation precedes delivery. JS may mutate its copy or exhaust its budget.
+    host.journal.insert(key.clone(), Entry { offer: offer.clone(), receipt: .Some(receipt.clone()) })
+    move receipt
+}
+
+fn Host.attempt(mut host: Host, key: str, src: str, lose_reply: bool) -> std.json.Value fails { Problem } {
+    provide { Booking } {
+        let limits = hb.Limits { steps: 10000, pending_calls: 1 }
+        let tools = [hb.AgentTool { name: "reserve", length: 1, id: 1 }]
+        let run = hb.AgentRun.start(limits, 1, tools, std.bytes.of_str(src), "reserve.js")
+        let delivered = false
+        loop {
+            match run.state() {
+                .Ready => run.pump(8)
+                .Waiting(_) => {
+                    let .Some(request) = Inbox.take() else { fail Problem.Invalid }
+                    let receipt = host.reserve(key, request.offer, lose_reply) catch { e => { run.abort(); fail e } }
+                    let settled = try run.settle(request.ticket) { mut vm => try {
+                        hb.HostReply.Resolve(vm.import_data(receipt, hb.DataLimits {})?)
+                    } }
+                    if settled.is_err() { fail Problem.Invalid }
+                    delivered = true
+                }
+                .Failed(reason) => fail Problem.Run(reason.clone())
+                .Done(_) if !delivered => fail Problem.Invalid
+                .Done(_) => break
+            }
+        }
+        let answer = run.finish { (mut vm, v) -> Option<std.json.Value> => (try vm.snapshot_data(v, hb.DataLimits {})).ok() }
+        let .Some(.Some(data)) = answer else { fail Problem.Invalid }
+        move data
+    }
+}
+
+priv const BOOK: str = "reserve({carrier:'rail', cents:315})"
+priv const CHANGED: str = "reserve({carrier:'rail', cents:420})"
+priv const INTERRUPTED: str = r#"
+    const offer = {carrier:'rail', cents:315};
+    const pending = reserve(offer);
+    offer.cents = 0;
+    pending.then(receipt => { receipt.carrier = 'changed'; while (true) {} });
+"#
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        let host = Host {}
+        for (order, src, lose_reply) in [
+            (7u32, INTERRUPTED, false), (7u32, BOOK, false), (7u32, CHANGED, false),
+            (8u32, BOOK, true), (8u32, BOOK, false)
+        ] {
+            let key = "order-$order/reserve"
+            let outcome = match try host.attempt(key, src, lose_reply) {
+                .Ok(data) => data.encode()
+                .Err(.Run(.Steps)) => "interrupted"
+                .Err(.Conflict) => "conflict"
+                .Err(.Unconfirmed) => "unconfirmed: reconcile with carrier"
+                .Err(_) => return 1
+            }
+            std.sys.Stdio.write_out("$key: $outcome (writes: ${host.writes.len()})\n") catch { _ => return 1 }
+        }
+        0
+    }
+}
