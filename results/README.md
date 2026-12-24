@@ -1,5 +1,20 @@
 # Performance history
 
+## Round 9: keep JavaScript calls inside one interpreter loop
+
+Hold this candidate. On `27a2580` it cut recursive call time 42.9% and closure time 31.8%. The ten-workload speedup was 1.180× (95% interval 1.122–1.200×). But entering the larger interpreter for small amounts of guest work can cost more than the saved calls. Agent time rose 3.1% on this pair and 1.2–3.3% across four layouts of the earlier base. Investigate entry costs before replacing the loop.
+
+| Median ms | Call | Closure | Property | Agent | Peak MiB | 10 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|
+| Round 8 build | 45.39 | 74.46 | 76.99 | 148.76 | 6.96 | 0.863× |
+| Matched control | 44.03 | 72.47 | 75.88 | 131.54 | 7.20 | 0.887× |
+| Single loop | 25.12 | 49.46 | 50.18 | 135.59 | 7.20 | 1.047× |
+| QuickJS | 29.44 | 56.19 | 84.37 | 61.84 | 4.68 | 1.000× |
+| QuickJS-NG | 31.97 | 56.67 | 85.28 | 65.71 | 4.14 | 0.981× |
+| PsychoScript (adapted) | 58.07 | 166.82 | — | 178.52 | 37.45 | — |
+
+Use `blood build --release --lto full shell.main` with and without the [candidate](round09-27a2580.patch.gz) and the [recorded command](round09.json.gz). For `base0`–`base3` and `loop0`–`loop3`, use `bb0d108` and its [patch](round09-bb0d108.patch.gz). Run the [permutation script](round09-permute.py.gz) on `engine/src/interp.blood` before building each pair, passing the same file for input and output and the suffix as seed. Zero retains source order. Integer time varied from a 25% reduction to a 13% increase. The first executable passed only six workloads. PsychoScript failed property and classes. No builds ran during measurement.
+
 ## Round 8: step built-in iterators without a temporary object
 
 Keep `2b15287`. The VM checks the cached `next` function, so replacements and user iterators still run JavaScript. Skipping invisible result objects cut the agent median 27.9% and its p95 from 212.35 to 165.46 ms. Throughput rose from 494 to 686 tickets/s. The property control took 3.2% longer, within noise. The six-task geometric speedup over round 7 was 1.196× (95% interval 1.158–1.242×).
