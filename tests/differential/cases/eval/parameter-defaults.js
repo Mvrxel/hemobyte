@@ -1,0 +1,16 @@
+const t = (name, f) => { let r; try { r = f(); r = typeof r === "string" ? r : JSON.stringify(r); } catch (e) { r = e.name + ": " + e.message; } print(name, "|", r); };
+const log = []; const L = (n, v) => (log.push(n), v); const logged = f => { log.length = 0; let r; try { r = f(); } catch (e) { r = e.name + ": " + e.message; } return [r, ...log]; };
+t("eval earlier", () => (function ({ a, b = eval("a * 2") }) { return [a, b]; })({ a: 2 }));
+t("eval later", () => (function ({ a = eval("b"), b }) { return [a, b]; })({ b: 2 }));
+t("eval self", () => (function ({ a = eval("a") }) { return a; })({}));
+t("eval body", () => (function ({ a, b = a }) { return eval("[a, b]"); })({ a: 2 }));
+t("eval closure later", () => (function ({ a = eval("() => b"), b }) { return a(); })({ b: 2 }));
+t("eval closure later called", () => (function ({ a = eval("(() => b)()"), b }) { return a; })({ b: 2 }));
+t("eval closure plain later", () => (function (a = eval("() => b"), b) { return a(); })(undefined, 2));
+t("eval arrow", () => (({ a, b = eval("a") }) => b)({ a: 2 }));
+t("eval in closure called early", () => (function (a = (() => eval("b"))(), b) { return a; })(undefined, 2));
+t("eval in closure called late", () => (function (a = () => eval("b"), b) { return a(); })(undefined, 2));
+t("eval in body after captured default", () => (function (a = () => b, b) { eval("var b = 5"); return [a(), b]; })(undefined, 2));
+t("eval assigns later", () => (function (a = eval("b = 5"), b) { return b; })(undefined, 2));
+t("eval redeclares later", () => (function (a = eval("var b = 5"), b) { return b; })(undefined, 2));
+t("nested eval closure later", () => (function (a = eval("eval('() => b')"), b) { return a(); })(undefined, 2));

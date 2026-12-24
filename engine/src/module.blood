@@ -16,8 +16,13 @@ struct RequestName { request: u32, name: u32 }
 enum ExportTarget { Slot(u32), From(RequestName) }
 
 // Only requests go through format selection. An entry passed to eval is always source code.
-@derive(Copy, Eq)
-enum ModuleFormat { Script, JsonBySuffix, Json }
+@derive(Copy, Eq, Hash)
+enum ModuleFormat { Script, JsonBySuffix, Json, Text }
+
+// Cache by explicit type, not by the decoder selected from the file name.
+fn ModuleFormat.cache_type(format: ModuleFormat) -> ModuleFormat {
+    if format == .JsonBySuffix { .Script } else { format }
+}
 
 fn attribute_spelling(t: Text) -> str {
     let b = std.bytes.Bytes.new()
@@ -32,6 +37,7 @@ fn Vm.unknown_attribute(mut vm: Vm, name: str) -> Stop {
 fn Vm.import_format(mut vm: Vm, id: str, kind: Option<str>) -> ModuleFormat fails { Stop } {
     if kind is .Some(name) {
         if name == "json" { return .Json }
+        if name == "text" { return .Text }
         fail vm.error(.Type, "unsupported module type: '${name}'")
     }
     if id.ends_with(".json") { .JsonBySuffix } else { .Script }
@@ -39,7 +45,7 @@ fn Vm.import_format(mut vm: Vm, id: str, kind: Option<str>) -> ModuleFormat fail
 
 /// Used only during linking. No tree, source slices or heap references survive here.
 struct ModulePlan {
-    requests: Vec<(str, Option<str>)> = [], unknown_key: Option<str> = .None
+    requests: Vec<(str, Option<str>, bool)> = [], unknown_key: Option<str> = .None
     imports: Vec<(u32, RequestName)> = [], stars: Vec<u32> = []
     exports: Map<u32, ExportTarget> = Map.new(), initial: Vec<Value> = [], hoists: Vec<(u32, u32)> = []
 }
@@ -59,16 +65,18 @@ fn Vm.module_plan(mut vm: Vm, move tree: Tree, mut strings: Vec<Value>) -> Modul
         let kind: Option<str> = .None
         for (key, value) in r.attributes {
             if !text_is(texts[key.to_u64()], "type") {
-                // Raise a TypeError after compilation, before loading any dependency.
+                // Link the earlier requests before reporting this error. Never
+                // ask the host for the invalid request or anything after it.
                 plan.unknown_key = .Some(attribute_spelling(texts[key.to_u64()]))
-                return move plan
+                break
             }
             kind = .Some(attribute_spelling(texts[value.to_u64()]))
         }
+        if plan.unknown_key is .Some(_) { break }
         let b = std.bytes.Bytes.new()
         texts[r.specifier.to_u64()].push_utf8(mut b)
         let s = std.text.from_utf8_slice(b.view_of()) catch { _ => fail Diag { kind: .Syntax, msg: "invalid module specifier", at: r.at } }
-        plan.requests.push((s.clone(), move kind))
+        plan.requests.push((s.clone(), move kind, r.deferred))
     }
     let aliases: Map<u32, RequestName> = Map.new()
     for i in imports {
@@ -105,21 +113,26 @@ fn Vm.module_plan(mut vm: Vm, move tree: Tree, mut strings: Vec<Value>) -> Modul
 @derive(Copy)
 enum ModuleState { Ready, Running(u32), Waiting, Done, Thrown, Halted(Halt) }
 
-/// entry owns the code and its captured cells, or the JSON default cell. space is a cell too: re-exporting
+/// Phase belongs to the request. Both phases link to the same module and live exports.
+@derive(Copy)
+struct ModuleEdge { index: u32, deferred: bool }
+
+/// entry owns the code and its captured cells, or the synthetic default cell. space is a cell too: re-exporting
 /// a namespace by several paths must resolve to the same binding.
 struct Module {
-    id: str, format: ModuleFormat, entry: Value, space: Value, deps: Vec<u32>, bindings: Map<u32, u32> = Map.new()
+    id: str, format: ModuleFormat, entry: Value, space: Value, deferred_space: Value = UNDEF
+    deps: Vec<ModuleEdge>, bindings: Map<u32, u32> = Map.new()
     state: ModuleState = .Ready, result: Value = UNDEF
     main: bool = false, meta: Value = UNDEF
     cycle: u32, order: u64 = 0, waiting: u32 = 0, parents: Vec<u32> = [], completion: Value = UNDEF
 }
 fn Module.heap_bytes(m: Module) -> u64 {
-    std.mem.size_of<Module>() + 2 * m.id.len() + 4 * (m.deps.cap() + m.parents.cap()) + (m.bindings.len() + 1) * MAP_BYTES
+    std.mem.size_of<Module>() + 2 * m.id.len() + vec_bytes(m.deps) + vec_bytes(m.parents) + (m.bindings.len() + 1) * MAP_BYTES
 }
 
 fn Vm.eval_module(mut vm: Vm, move src: Vec<u8>, name: str) -> Value needs { hb.Host } fails { EvalError } {
     let id = std.path.normalize(name)
-    let root = match vm.module_ids.lookup((id.clone(), false)) {
+    let root = match vm.module_ids.lookup((id.clone(), ModuleFormat.Script)) {
         .Some(existing) => existing
         .None => {
             let index = vm.register_graph(move src, move id, .Script)?
@@ -134,7 +147,7 @@ fn Vm.eval_module(mut vm: Vm, move src: Vec<u8>, name: str) -> Value needs { hb.
 
 /// Poll after pumping jobs. Absent and still-evaluating modules have no result yet.
 pub fn Vm.module_result(vm: Vm, name: str) -> Option<Value> fails { EvalError } {
-    let .Some(root) = vm.module_ids.lookup((std.path.normalize(name), false)) else { return .None }
+    let .Some(root) = vm.module_ids.lookup((std.path.normalize(name), ModuleFormat.Script)) else { return .None }
     vm.module_outcome(root)?
 }
 
@@ -154,7 +167,7 @@ fn Vm.register_graph(mut vm: Vm, move src: Vec<u8>, move id: str, format: Module
     if loaded is .Err(_) {
         // No body has run. A corrected graph may be tried with the same names.
         for i in first..vm.modules.len() {
-            let _ = vm.module_ids.remove((vm.modules[i].id.clone(), vm.modules[i].format == .Json))
+            let _ = vm.module_ids.remove((vm.modules[i].id.clone(), vm.modules[i].format.cache_type()))
         }
         vm.modules.truncate(first)
     }
@@ -164,7 +177,6 @@ fn Vm.register_graph(mut vm: Vm, move src: Vec<u8>, move id: str, format: Module
 
 fn Vm.script_entry(mut vm: Vm, move src: Vec<u8>, id: str) -> (Value, ModulePlan) fails { EvalError } {
     let (code, plan) = vm.compile_source(move src, id, true)?
-    if plan.unknown_key is .Some(key) { fail eval_stop(vm.unknown_attribute(key)) }
     let cells: Vec<u32> = Vec.with_capacity(plan.initial.len())
     for initial in plan.initial {
         let cell = vm.heap.add_cell(initial) catch { _ => fail eval_stop(vm.full()) }
@@ -175,9 +187,14 @@ fn Vm.script_entry(mut vm: Vm, move src: Vec<u8>, id: str) -> (Value, ModulePlan
     (entry, move plan)
 }
 
-/// Parse as data, never generated JavaScript. The intrinsic reader owns temporary
-/// roots and heap reservations normally released at the end of JSON.parse.
-fn Vm.json_entry(mut vm: Vm, src: [u8]) -> Value needs { hb.Host } fails { Stop } {
+/// Parse as data, never generated JavaScript. Both formats export just one cell.
+fn Vm.data_entry(mut vm: Vm, src: [u8], format: ModuleFormat) -> Value needs { hb.Host } fails { Stop } {
+    if format == .Text {
+        let text = source_text(src, true) catch { _ => fail Stop.Halt(.Internal) }
+        let value = vm.new_text(move text)?
+        return vm.heap.add_cell(value) catch { _ => fail vm.full() }
+    }
+    // The intrinsic reader owns temporary roots and heap reservations normally released by JSON.parse.
     let mark = vm.roots.len()
     let limit = vm.heap.limit
     defer { vm.roots.truncate(mark); vm.heap.limit = limit }
@@ -195,44 +212,55 @@ fn Vm.json_entry(mut vm: Vm, src: [u8]) -> Value needs { hb.Host } fails { Stop 
 
 fn Vm.add_module(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleFormat) -> ModulePlan needs { hb.Host } fails { EvalError } {
     let (entry, plan) = if format == .Script { vm.script_entry(move src, id)? } else {
-        let cell = vm.json_entry(src) catch { s => fail eval_stop(s) }
+        let cell = vm.data_entry(src, format) catch { s => fail eval_stop(s) }
         (cell, ModulePlan {})
     }
     let space = vm.heap.add_cell(UNINIT) catch { _ => fail eval_stop(vm.full()) }
     let m = Module { id: move id, format, entry, space, deps: Vec.with_capacity(plan.requests.len()), cycle: vm.modules.len().to_u32() }
     if format != .Script { m.state = .Done }
     vm.heap.charge(m.heap_bytes()) catch { _ => fail eval_stop(vm.full()) }
-    vm.module_ids.insert((m.id.clone(), format == .Json), vm.modules.len().to_u32())
+    vm.module_ids.insert((m.id.clone(), format.cache_type()), vm.modules.len().to_u32())
     vm.modules.push(move m)
     plan
 }
 
 /// Each module is registered and rooted before compiling any of its dependencies.
+/// Visit them in source order. Only append an edge once its target has loaded:
+/// on an unknown attribute, deps then describes the exact prefix to link.
 fn Vm.load_graph(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleFormat, first: u64) needs { hb.Host } fails { EvalError } {
     let plans: Vec<ModulePlan> = []
     let root = vm.add_module(move src, move id, format)?
     plans.push(move root)
+    let pending: Vec<(u64, ModuleEdge)> = []
     let i = first
-    while i < vm.modules.len() {
-        for j in 0..plans[i - first].requests.len() {
-            vm.poll_tick() catch { s => fail eval_stop(s) }
-            let spec = plans[i - first].requests[j].0.clone()
-            let dep = module_id(spec, vm.modules[i].id)
-            let fmt = vm.import_format(dep, plans[i - first].requests[j].1) catch { s => fail eval_stop(s) }
-            let index = vm.modules.len().to_u32()
-            if vm.module_ids.lookup((dep.clone(), fmt == .Json)) is .Some(existing) { index = existing }
-            else {
-                let .Some(bytes) = Host.load(spec, vm.modules[i].id) else {
-                    fail eval_stop(vm.error(.Reference, "could not load module filename '${dep}'"))
-                }
-                let plan = vm.add_module(move bytes, move dep, fmt)?
-                plans.push(move plan)
-            }
-            vm.modules[i].deps.push(index)
+    loop {
+        let j = vm.modules[i].deps.len()
+        if j == plans[i - first].requests.len() {
+            if plans[i - first].unknown_key is .Some(_) { break }
+            let .Ok((parent, edge)) = try pending.pop() else { break }
+            i = parent
+            vm.modules[i].deps.push(edge)
+            continue
         }
-        i += 1
+        vm.poll_tick() catch { s => fail eval_stop(s) }
+        let spec = plans[i - first].requests[j].0.clone()
+        let dep = module_id(spec, vm.modules[i].id)
+        let fmt = vm.import_format(dep, plans[i - first].requests[j].1) catch { s => fail eval_stop(s) }
+        let deferred = plans[i - first].requests[j].2
+        if vm.module_ids.lookup((dep.clone(), fmt.cache_type())) is .Some(index) {
+            vm.modules[i].deps.push(ModuleEdge { index, deferred })
+            continue
+        }
+        let .Some(bytes) = Host.load(spec, vm.modules[i].id) else {
+            fail eval_stop(vm.error(.Reference, "could not load module filename '${dep}'"))
+        }
+        let index = vm.modules.len().to_u32()
+        let plan = vm.add_module(move bytes, move dep, fmt)?
+        plans.push(move plan)
+        pending.push((i, ModuleEdge { index, deferred }))
+        i = index.to_u64()
     }
-    vm.link_graph(first, plans) catch { s => fail eval_stop(s) }
+    vm.link_graph(first, plans, plans[i - first].unknown_key) catch { s => fail eval_stop(s) }
 }
 
 /// Export propagation is monotonic: absent -> one cell -> ambiguous (NO_ID).
@@ -255,10 +283,10 @@ fn Vm.publish_binding(mut vm: Vm, mut queue: Vec<Binding>, module: u32, name: u3
     queue.push(Binding { module, name, cell: value })
 }
 
-fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan]) fails { Stop } {
+fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan], unknown: Option<str>) fails { Stop } {
     let queue: Vec<Binding> = []
     let edges: Map<u64, Vec<(u32, u32)>> = Map.new()
-    let spaces: Set<u32> = Set.new()
+    let spaces: Set<(u32, bool)> = Set.new()
     for i in first..vm.modules.len() {
         if vm.modules[i].format != .Script {
             vm.publish_binding(mut queue, i.to_u32(), K_DEFAULT.raw, vm.modules[i].entry.id())?
@@ -272,10 +300,12 @@ fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan]) fails { Stop } {
             match plan.exports.values_view()[j] {
                 .Slot(slot) => { cell = vm.heap.funcs[data].cells[slot.to_u64()] }
                 .From(from) => {
-                    let dep = vm.modules[i].deps[from.request.to_u64()]
+                    if from.request.to_u64() >= vm.modules[i].deps.len() { continue }
+                    let edge = vm.modules[i].deps[from.request.to_u64()]
+                    let dep = edge.index
                     if from.name == 0 {
-                        let _ = spaces.insert(dep)
-                        cell = vm.modules[dep.to_u64()].space.id()
+                        let _ = spaces.insert((dep, edge.deferred))
+                        cell = vm.namespace_cell(dep.to_u64(), edge.deferred)?
                     } else if dep.to_u64() < first {
                         let .Some(c) = vm.modules[dep.to_u64()].bindings.lookup(from.name) else { continue }
                         cell = c
@@ -288,7 +318,8 @@ fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan]) fails { Stop } {
             vm.publish_binding(mut queue, i.to_u32(), name, cell)?
         }
         for star in plan.stars {
-            let dep = vm.modules[i].deps[star.to_u64()]
+            if star.to_u64() >= vm.modules[i].deps.len() { break }
+            let dep = vm.modules[i].deps[star.to_u64()].index
             if dep.to_u64() >= first { edges.push_entry(export_key(dep, 0), (i.to_u32(), 0)); continue }
             let old = dep.to_u64()
             for j in 0..vm.modules[old].bindings.len() {
@@ -321,18 +352,20 @@ fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan]) fails { Stop } {
         let data = vm.func_data(entry.id())
         // A named re-export must resolve even if nobody has imported it yet.
         for j in 0..plan.exports.len() {
-            if plan.exports.values_view()[j] is .From(_) {
+            if plan.exports.values_view()[j] is .From(from) && from.request.to_u64() < vm.modules[i].deps.len() {
                 let _ = vm.required_export(i.to_u32(), plan.exports.keys_view()[j])?
             }
         }
         for (slot, from) in plan.imports {
-            let dep = vm.modules[i].deps[from.request.to_u64()]
+            if from.request.to_u64() >= vm.modules[i].deps.len() { break }
+            let edge = vm.modules[i].deps[from.request.to_u64()]
             let cell = if from.name == 0 {
-                let _ = spaces.insert(dep)
-                vm.modules[dep.to_u64()].space.id()
-            } else { vm.required_export(dep, from.name)? }
+                let _ = spaces.insert((edge.index, edge.deferred))
+                vm.namespace_cell(edge.index.to_u64(), edge.deferred)?
+            } else { vm.required_export(edge.index, from.name)? }
             if slot != NO_ID { vm.heap.funcs[data].cells[slot.to_u64()] = cell }
         }
+        if unknown is .Some(_) { continue }
         let code = vm.heap.funcs[data].code.to_u64()
         for (slot, child) in plan.hoists {
             let id = vm.codes[code].children[child.to_u64()]
@@ -341,7 +374,8 @@ fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan]) fails { Stop } {
             vm.heap.cells[cell.to_u64()] = f
         }
     }
-    for i in spaces.items_view() { vm.module_namespace(i.to_u64())? }
+    if unknown is .Some(key) { fail vm.unknown_attribute(key) }
+    for (index, deferred) in spaces.items_view() { let _ = vm.make_namespace(index.to_u64(), deferred)? }
 }
 
 fn Vm.required_export(mut vm: Vm, dep: u32, name: u32) -> u32 fails { Stop } {
@@ -357,17 +391,33 @@ fn Vm.required_export(mut vm: Vm, dep: u32, name: u32) -> u32 fails { Stop } {
 
 const OF_MODULE: u8 = 64u8
 
+fn Vm.namespace_cell(mut vm: Vm, i: u64, deferred: bool) -> u32 fails { Stop } {
+    if !deferred { return vm.modules[i].space.id() }
+    if vm.modules[i].deferred_space == UNDEF {
+        let cell = vm.heap.add_cell(UNINIT) catch { _ => fail vm.full() }
+        vm.modules[i].deferred_space = cell
+    }
+    vm.modules[i].deferred_space.id()
+}
+
+fn Vm.module_namespace(mut vm: Vm, i: u64) fails { Stop } {
+    let _ = vm.make_namespace(i, false)?
+}
+
 /// Only namespace requests need an object. It stores the actual cells rather than
 /// their values, so even a namespace created in a cycle sees subsequent writes.
-fn Vm.module_namespace(mut vm: Vm, i: u64) fails { Stop } {
-    let space = vm.modules[i].space.id().to_u64()
-    if vm.heap.cells[space] != UNINIT { return }
+fn Vm.make_namespace(mut vm: Vm, i: u64, deferred: bool) -> Value fails { Stop } {
+    let space = vm.namespace_cell(i, deferred)?.to_u64()
+    if vm.heap.cells[space] != UNINIT { return vm.heap.cells[space] }
     let o = vm.plain(.Object, NULL)?
     let names: Vec<(Key, Value, u32)> = []
+    let then_key = if deferred { vm.key_of("then")? } else { K_EMPTY }
     for j in 0..vm.modules[i].bindings.len() {
         let cell = vm.modules[i].bindings.values_view()[j]
         if cell == NO_ID { continue }
         let key = Key { raw: vm.modules[i].bindings.keys_view()[j] }
+        // The deferred namespace must never be assimilated as a thenable.
+        if deferred && key == then_key { continue }
         names.push((key, vm.key_value(key)?, cell))
     }
     names.sort_by { a, b =>
@@ -377,17 +427,18 @@ fn Vm.module_namespace(mut vm: Vm, i: u64) fails { Stop } {
     for (key, _, cell) in names {
         vm.put(o, key, Value { raw: (TAG_CELL << 48u64) | cell.to_u64() }, PF_ENUM | PF_WRITE)?
     }
-    let tag = vm.new_text(move Text.Latin1(b"Module"))?
+    let tag = vm.new_text(move Text.Latin1(if deferred { b"Deferred Module" } else { b"Module" }))?
     vm.put(o, K_TO_STRING_TAG, tag, 0)?
     vm.heap.prevent_extensions(o.id()) catch { _ => fail vm.full() }
     let obj = o.id().to_u64()
     vm.heap.objs[obj].flags = vm.heap.objs[obj].flags | OF_MODULE
+    if deferred { vm.heap.objs[obj].data = i.to_u32() }
     vm.heap.cells[space] = o
+    o
 }
 
 /// Explicit DFS frames avoid growing the native stack on a long import chain.
-@derive(Copy)
-struct Visit { index: u32, next: u64 = 0, start: u32, low: u32 }
+struct Visit { index: u32, next: u64 = 0, start: u32, low: u32, children: Vec<u32> }
 
 fn Vm.evaluate_graph(mut vm: Vm, root: u32) needs { hb.Host } fails { Stop } {
     if !(vm.modules[root.to_u64()].state is .Ready) { return }
@@ -402,7 +453,8 @@ fn Vm.evaluate_graph(mut vm: Vm, root: u32) needs { hb.Host } fails { Stop } {
                     let start = active.len().to_u32()
                     vm.modules[i].state = .Running(start)
                     active.push(next)
-                    pending.push(Visit { index: next, start, low: start })
+                    let children = vm.evaluation_list(next, false) catch { s => fail vm.fail_modules(active, s) }
+                    pending.push(move Visit { index: next, start, low: start, children: move children })
                 }
                 .Running(start) => {
                     let top = pending.len() - 1
@@ -417,11 +469,11 @@ fn Vm.evaluate_graph(mut vm: Vm, root: u32) needs { hb.Host } fails { Stop } {
         let v = pending[top]
         let i = v.index.to_u64()
         if v.next > 0 {
-            let child = vm.modules[i].deps[v.next - 1]
+            let child = v.children[v.next - 1]
             vm.module_dependency(v.index, child) catch { s => fail vm.fail_modules(active, s) }
         }
-        if v.next < vm.modules[i].deps.len() {
-            next = vm.modules[i].deps[v.next]
+        if v.next < v.children.len() {
+            next = v.children[v.next]
             pending[top].next += 1
             continue
         }
@@ -430,7 +482,6 @@ fn Vm.evaluate_graph(mut vm: Vm, root: u32) needs { hb.Host } fails { Stop } {
             vm.modules[i].order = vm.module_order
         }
         if vm.modules[i].waiting == 0 { vm.execute_module(v.index) catch { s => fail vm.fail_modules(active, s) } }
-        pending.truncate(top)
         // Outside this component every member waits for its cycle root.
         if v.low == v.start {
             for j in v.start.to_u64()..active.len() {
@@ -440,6 +491,7 @@ fn Vm.evaluate_graph(mut vm: Vm, root: u32) needs { hb.Host } fails { Stop } {
             }
             active.truncate(v.start.to_u64())
         } else { pending[top - 1].low = std.num.min(pending[top - 1].low, v.low) }
+        pending.truncate(top)
     }
 }
 

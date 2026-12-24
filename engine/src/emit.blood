@@ -131,12 +131,6 @@ fn Emitter.throw_error(mut e: Emitter, kind: ErrKind, msg: str) {
     let c = e.text((e.tree.texts.len() - 1u64).to_u32())
     let _ = e.op(.ThrowError, 0u8, kind.code(), 0u8, c)
 }
-fn Emitter.throw_uninitialized(mut e: Emitter, name: u32) {
-    let b = std.bytes.Bytes.new()
-    e.tree.texts[name.to_u64()].push_utf8(mut b)
-    b.push_str(" is not initialized")
-    e.throw_error(.Reference, std.text.from_utf8_lossy(b.view_of()))
-}
 /// A TypeError about the variable `name`, quoted as QuickJS does.
 fn Emitter.throw_named(mut e: Emitter, kind: ErrKind, name: u32, rest: str) {
     let b = std.bytes.Bytes.new()
@@ -198,12 +192,6 @@ fn Emitter.check_init(mut e: Emitter, r: u8, name: u32) {
     e.op1(.CheckInit, r, c)
 }
 
-/// A default that reads or assigns a later parameter always throws.
-fn Emitter.too_early(mut e: Emitter, n: Node) -> bool {
-    if (n.flags & NF_TDZ) == 0u16 || n.b == NO_ID || e.tree.binds[n.b.to_u64()].kind != .Param { return false }
-    e.throw_uninitialized(n.a)
-    true
-}
 /// Read a resolved name into dst. n is an Ident, This, NewTarget or Super node.
 fn Emitter.load_name(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
     let done = e.added(n, .GetField, dst)?
@@ -212,7 +200,6 @@ fn Emitter.load_name(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
 }
 fn Emitter.load_bound(mut e: Emitter, n: Node, dst: u8) {
     e.at = n.at
-    if e.too_early(n) { return }
     match e.locate(n.b) {
         .Reg(r) => {
             if (n.flags & NF_TDZ) != 0u16 { e.check_init(r, n.a) }
@@ -234,7 +221,6 @@ fn Emitter.store_name(mut e: Emitter, n: Node, v: u8) fails { Diag } {
 }
 fn Emitter.store_bound(mut e: Emitter, n: Node, v: u8) fails { Diag } {
     e.at = n.at
-    if e.too_early(n) { return }
     let loc = e.locate(n.b)
     if loc is .Global && (n.b == NO_ID || !(e.tree.binds[n.b.to_u64()].kind == .Const)) {
         let s = e.site(n.a)
@@ -329,8 +315,8 @@ fn Emitter.place(mut e: Emitter, b: u32) fails { Diag } {
         e.op3(.NewCell, r, r, 0u8)
         return
     }
-    let lexical = is_lexical(bind.kind)
-    if bind.captured || bind.tdz || !lexical { e.misc(r, if lexical { M_UNINIT } else { M_UNDEF }) }
+    let checked = is_lexical(bind.kind) || bind.kind == .Param && bind.tdz
+    if bind.captured || bind.tdz || !checked { e.misc(r, if checked { M_UNINIT } else { M_UNDEF }) }
     if bind.captured { e.op3(.NewCell, r, r, 0u8) }
 }
 /// Forget the registers of a scope, so that emitting it again (a finally block, say) allocates new ones.
@@ -442,7 +428,8 @@ fn Emitter.prologue(mut e: Emitter, f: Fun) fails { Diag } {
     for i in 0u32..f.param_count {
         let p = e.get(e.item(f.params, i))
         let target = if p.kind is .Default | .Rest { e.get(p.a) } else { p }
-        if target.kind == .Ident { e.tree.binds[target.b.to_u64()].slot = params + i }
+        // One that can be read too early gets a register of its own, and its value in its turn.
+        if target.kind == .Ident && !e.tree.binds[target.b.to_u64()].tdz { e.tree.binds[target.b.to_u64()].slot = params + i }
         if p.kind == .Rest { let _ = e.op(.Rest, (params + i).to_u8(), all, 0u8, i.to_i32()) }
     }
     for i in 0u32..f.param_count {
@@ -490,10 +477,11 @@ fn Emitter.body_names(mut e: Emitter, f: Fun) fails { Diag } {
 /// Apply a parameter's default and take its pattern apart. r holds the argument, or the argument's cell.
 fn Emitter.parameter(mut e: Emitter, id: u32, r: u8) fails { Diag } {
     let p = e.get(id)
+    let target = if p.kind is .Default | .Rest { e.get(p.a) } else { p }
+    let own = target.kind == .Ident && e.tree.binds[target.b.to_u64()].tdz
     let mark = e.f.top
     if p.kind == .Default {
-        let target = e.get(p.a)
-        let captured = target.kind == .Ident && e.tree.binds[target.b.to_u64()].captured
+        let captured = target.kind == .Ident && !own && e.tree.binds[target.b.to_u64()].captured
         let v = r
         if captured { v = e.alloc()?; e.op3(.CellGet, v, r, 0u8) }
         let skip = e.op(.JumpDefined, v, 0u8, 0u8, 0i32)
@@ -502,8 +490,9 @@ fn Emitter.parameter(mut e: Emitter, id: u32, r: u8) fails { Diag } {
         e.patch(skip)
         if target.kind != .Ident { e.pattern(p.a, r, true)? }
     } else if p.kind == .Rest {
-        if e.get(p.a).kind != .Ident { e.pattern(p.a, r, true)? }
+        if target.kind != .Ident { e.pattern(p.a, r, true)? }
     } else if p.kind != .Ident { e.pattern(id, r, true)? }
+    if own { let loc = e.locate(target.b); e.put(loc, r) }
     e.f.top = mark
 }
 

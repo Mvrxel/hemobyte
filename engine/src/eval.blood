@@ -41,9 +41,8 @@ fn Parser.surround(mut p: Parser, env: Env) fails { Diag } {
         let name = if v.name < NAME_THIS { p.lex.intern(env.names[i].text.clone())? } else { v.name }
         if v.name < NAME_THIS && env.names[i].text[0u64] == '#' { p.class_depth = 1u32 }
         // Whether a lexical name is initialized only shows when the code runs.
-        let b = p.add_bind(scope, name, v.kind, NO_ID)
+        let b = p.add_bind(scope, name, v.kind, if is_lexical(v.kind) { NO_ID } else { 0u32 })
         p.tree.binds[b.to_u64()].captured = true
-        p.tree.binds[b.to_u64()].tdz = v.early
         p.tree.binds[b.to_u64()].slot = p.tree.env.len().to_u32()
         p.tree.env.push(v.at)
         if v.kind is .Vars | .With { p.tree.scopes[scope.to_u64()].vars = b; p.adds_vars = true }
@@ -67,6 +66,7 @@ fn Parser.resolve_outer_private(mut p: Parser) fails { Diag } {
 /// Let a direct eval use every name around it. Each needs a cell, and the implicit ones a binding.
 fn Parser.expose(mut p: Parser, r: Ref) {
     p.tree.nodes[r.node.to_u64()].d = r.scope
+    let at = p.get(r.node).at
     let s = r.scope
     while p.tree.scopes[s.to_u64()].kind != .Function { s = p.tree.scopes[s.to_u64()].parent }
     let f = p.tree.scopes[s.to_u64()].func
@@ -87,7 +87,9 @@ fn Parser.expose(mut p: Parser, r: Ref) {
     while s != NO_ID {
         let b = p.tree.scopes[s.to_u64()].first
         while b != NO_ID {
-            if p.tree.binds[b.to_u64()].kind != .Passed { p.tree.binds[b.to_u64()].captured = true }
+            let bind = p.tree.binds[b.to_u64()]
+            if bind.kind != .Passed { p.tree.binds[b.to_u64()].captured = true }
+            if bind.kind == .Param && at < bind.at { p.tree.binds[b.to_u64()].tdz = true }
             b = p.tree.binds[b.to_u64()].next
         }
         s = p.tree.scopes[s.to_u64()].parent
@@ -108,7 +110,7 @@ const MAX_EXPOSED: u64 = 0x10_0000u64
 /// Describe the code around the direct eval at node n, and return the description's index.
 fn Emitter.eval_site(mut e: Emitter, n: Node, args: u32) -> u8 fails { Diag } {
     if e.f.out.evals.len() == 256u64 { fail e.unsupported(n.at, "function with more than 256 direct evals") }
-    // An eval among parameters that have their own scope cannot redeclare them.
+    // An eval among parameters that have their own scope cannot redeclare them, and may find them uninitialized.
     let params = n.d
     while e.tree.scopes[params.to_u64()].kind != .Function { params = e.tree.scopes[params.to_u64()].parent }
     let f = e.tree.funs[e.f.fun.to_u64()]
@@ -125,14 +127,12 @@ fn Emitter.eval_site(mut e: Emitter, n: Node, args: u32) -> u8 fails { Diag } {
             let b = x.first
             while b != NO_ID {
                 let bind = e.tree.binds[b.to_u64()]
-                let after = x.kind != .Env && s != params && (bind.kind is .Args | .Own | .This | .NewTarget | .Home)
+                let after = x.kind != .Env && s != params && (bind.kind is .Own | .This | .NewTarget | .Home || bind.kind == .Args && bind.at == 0u32)
                 if after == implicit && !(bind.kind is .Passed | .Vars | .With) && !(seen.lookup(bind.name) is .Some(_)) {
-                    let early = bind.kind == .Param && (if x.kind == .Env { bind.tdz } else { s == params && n.at < bind.at })
-                    if early && x.kind == .Env && e.f.fun != 0u32 { fail e.unsupported(n.at, "eval closure over a later parameter") }
                     if e.visible(b, fields) is .Some(v) {
-                        let kind: Bk = if s == params && !early && (bind.kind is .Param | .Args) { .Let } else { v.kind }
+                        let kind: Bk = if s == params && bind.kind == .Args || bind.kind == .Param && (s == params || bind.tdz) { .Let } else { v.kind }
                         seen.insert(bind.name, true)
-                        names.push(Visible { kind, early, ..v })
+                        names.push(Visible { kind, ..v })
                     }
                 }
                 b = bind.next
@@ -187,7 +187,7 @@ fn Emitter.added(mut e: Emitter, n: Node, use: Op, r: u8) -> Vec<u32> fails { Di
         let bind = e.tree.binds[n.b.to_u64()]
         home = bind.scope
         // In a function's own code these two come first.
-        if bind.kind is .Args | .Own { own = e.tree.scopes[home.to_u64()].func }
+        if bind.kind == .Own || bind.kind == .Args && bind.at == 0u32 { own = e.tree.scopes[home.to_u64()].func }
     }
     let s = n.c
     while s != NO_ID && s != home {
@@ -281,7 +281,7 @@ fn Emitter.check_outside(mut e: Emitter, b: u32) {
     e.at = bind.at
     if to == NO_ID { let s = e.site(bind.name); let _ = e.op(if bind.kind == .Func { .DeclareFunc } else { .DeclareVar }, 0u8, 2u8, 0u8, s); return }
     let old = e.tree.binds[to.to_u64()]
-    if !is_lexical(old.kind) && !(old.kind == .Param && old.tdz) { return }
+    if !is_lexical(old.kind) { return }
     let m = std.bytes.Bytes.new()
     m.push_str("redeclaration of '")
     e.tree.texts[bind.name.to_u64()].push_utf8(mut m)

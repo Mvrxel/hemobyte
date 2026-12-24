@@ -24,6 +24,7 @@ UPSTREAM = {
     "array-from-async-close.js": ["stdout"],
     "array-from-async-order.js": ["stdout"],
     "array_from_iterator.js": ["stdout"],
+    "assign_to_call.js": ["exit", "stdout", "error"],
     "async-generator-drain.js": ["stdout"],
     "bigint_fraction_order.js": ["stdout"],
     "bigint_messages.js": ["stdout"],

@@ -1,0 +1,73 @@
+/// Deferred edges link normally. Evaluation follows only the asynchronous frontier
+/// beneath each such edge until something requests the namespace's exports.
+namespace hb
+
+/// Build this list before visiting any child: earlier siblings may change the
+/// evaluation state of later ones. Sets preserve first-request order.
+fn Vm.evaluation_list(mut vm: Vm, index: u32, deferred: bool) -> Vec<u32> fails { Stop } {
+    let seen: Set<u32> = Set.new()
+    let order: Set<u32> = Set.new()
+    let todo: Vec<u32> = []
+    let count = if deferred { 1u64 } else { vm.modules[index.to_u64()].deps.len() }
+    for j in 0u64..count {
+        if deferred { todo.push(index) }
+        else {
+            let edge = vm.modules[index.to_u64()].deps[j]
+            if !edge.deferred { let _ = order.insert(edge.index); continue }
+            todo.push(edge.index)
+        }
+        while (try todo.pop()) is .Ok(dep) {
+            if !seen.insert(dep) { continue }
+            vm.tick()?
+            let i = dep.to_u64()
+            if vm.modules[i].format != .Script { continue }
+            let root = vm.modules[i].cycle.to_u64()
+            let state = vm.modules[root].state
+            if state is .Done { continue }
+            if state is .Thrown && !vm.has_tla(i) { continue }
+            // Include a suspended cycle even if this member finished its own body.
+            if !(state is .Ready) || vm.has_tla(i) { let _ = order.insert(dep); continue }
+            let n = vm.modules[i].deps.len()
+            for k in 0u64..n { todo.push(vm.modules[i].deps[n - 1 - k].index) }
+        }
+    }
+    order.items_view().to_vec()
+}
+
+/// Check the entire reachable graph before running even the first side effect.
+/// A read during a cycle must be retryable once its evaluation has completed.
+priv fn Vm.ready_for_sync(mut vm: Vm, index: u32) -> bool fails { Stop } {
+    let todo: Vec<u32> = [index]
+    let seen: Set<u32> = Set.new()
+    while (try todo.pop()) is .Ok(dep) {
+        if !seen.insert(dep) { continue }
+        vm.tick()?
+        let i = dep.to_u64()
+        let state = vm.modules[vm.modules[i].cycle.to_u64()].state
+        if state is .Done | .Thrown { continue }
+        if state is .Halted(h) { fail Stop.Halt(h) }
+        if !(state is .Ready) || vm.has_tla(i) { return false }
+        for edge in vm.modules[i].deps { todo.push(edge.index) }
+    }
+    true
+}
+
+/// Direct assignment never asks for the exports. For other operations symbols
+/// and "then" are ordinary keys. OwnKeys always requests the list (K_EMPTY).
+fn Vm.ensure_module(mut vm: Vm, id: u32, k: Key) needs { hb.Host } fails { Stop } {
+    let index = vm.heap.objs[id.to_u64()].data
+    if index == NO_ID { return }
+    if k.raw < INDEX_BIT {
+        let name = vm.heap.atoms[k.raw.to_u64()]
+        if !name.is_str() || text_is(vm.heap.flat(name), "then") { return }
+    }
+    let root = vm.modules[index.to_u64()].cycle.to_u64()
+    match vm.modules[root].state {
+        .Done => return
+        .Thrown => { fail Stop.Throw(vm.modules[root].result) }
+        .Halted(h) => { fail Stop.Halt(h) }
+        _ => {}
+    }
+    if !vm.ready_for_sync(index)? { fail vm.error(.Type, "module is not ready for synchronous evaluation") }
+    vm.evaluate_graph(index)?
+}

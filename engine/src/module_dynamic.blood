@@ -8,7 +8,7 @@ priv fn Vm.calling_script(vm: Vm) -> u64 {
 
 fn Vm.import_meta(mut vm: Vm) -> Value fails { Stop } {
     let script = vm.calling_script()
-    let .Some(index) = vm.module_ids.lookup((vm.scripts[script].name.clone(), false)) else { fail Stop.Halt(.Internal) }
+    let .Some(index) = vm.module_ids.lookup((vm.scripts[script].name.clone(), ModuleFormat.Script)) else { fail Stop.Halt(.Internal) }
     let i = index.to_u64()
     if vm.modules[i].meta != UNDEF { return vm.modules[i].meta }
     let id = vm.modules[i].id
@@ -21,17 +21,17 @@ fn Vm.import_meta(mut vm: Vm) -> Value fails { Stop } {
     meta
 }
 
-fn Vm.dynamic_import(mut vm: Vm, spec: Value, options: Value) -> Value needs { hb.Host } fails { Stop } {
+fn Vm.dynamic_import(mut vm: Vm, spec: Value, options: Value, deferred: bool) -> Value needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
     defer { vm.roots.truncate(mark) }
     let p = vm.promise_new()?
     vm.root(p)
-    if (try vm.prepare_import(p, spec, options)) is .Err(s) { vm.promise_failure(p, s)? }
+    if (try vm.prepare_import(p, spec, options, deferred)) is .Err(s) { vm.promise_failure(p, s)? }
     p
 }
 
 /// Coercion and option getters run now; loading and evaluation wait for the next job.
-priv fn Vm.prepare_import(mut vm: Vm, p: Value, spec: Value, options: Value) needs { hb.Host } fails { Stop } {
+priv fn Vm.prepare_import(mut vm: Vm, p: Value, spec: Value, options: Value, deferred: bool) needs { hb.Host } fails { Stop } {
     let name = vm.to_string(spec)?
     vm.root(name)
     let kind = UNDEF
@@ -62,7 +62,7 @@ priv fn Vm.prepare_import(mut vm: Vm, p: Value, spec: Value, options: Value) nee
     }
     let script = vm.calling_script()
     let referrer = vm.new_text(Text.from_utf8(vm.scripts[script].name) ?? .Latin1([]))?
-    let job = vm.job_node([UNDEF, Value.int(JOB_IMPORT), p, name, referrer, kind])?
+    let job = vm.job_node([UNDEF, Value.int(JOB_IMPORT), p, name, referrer, kind, Value.bool(deferred)])?
     vm.append_jobs(job, job)
 }
 
@@ -79,7 +79,7 @@ priv fn Vm.import_graph(mut vm: Vm, name: Value, base: Value, attr: Value) -> u3
     let id = module_id(spec, referrer)
     let kind: Option<str> = if attr == UNDEF { .None } else { .Some(attribute_spelling(vm.text(attr))) }
     let format = vm.import_format(id, kind)?
-    if vm.module_ids.lookup((id.clone(), format == .Json)) is .Some(index) { return index }
+    if vm.module_ids.lookup((id.clone(), format.cache_type())) is .Some(index) { return index }
     let .Some(bytes) = Host.load(spec, referrer) else { fail vm.error(.Reference, "could not load module filename '${id}'") }
     vm.register_graph(move bytes, move id, format) catch {
         EvalError.Thrown(v) => fail Stop.Throw(v)
@@ -93,18 +93,22 @@ priv fn Vm.import_graph(mut vm: Vm, name: Value, base: Value, attr: Value) -> u3
     }
 }
 
-/// Reuse the node as the evaluation reaction. A load failure rejects in the first
-/// job; successful linking adds a turn even for a cached module or a body throw.
+/// Reuse the load job as the evaluation reaction. A deferred request with no
+/// asynchronous dependencies can resolve as soon as linking finishes.
 fn Vm.import_job(mut vm: Vm, job: Value) needs { hb.Host } fails { Stop } {
     let d = vm.job_data(job)
     let p = vm.heap.arrays[d][2]
     let name = vm.heap.arrays[d][3]
     if name.is_str() {
         let index = vm.import_graph(name, vm.heap.arrays[d][4], vm.heap.arrays[d][5]) catch { s => { vm.promise_failure(p, s)?; return } }
-        if (try vm.evaluate_graph(index)) is .Err(.Halt(h)) { fail Stop.Halt(h) }
         vm.heap.arrays[d][3] = Value.int(index.to_i32())
         vm.heap.arrays[d][4] = UNDEF
         vm.heap.arrays[d][5] = UNDEF
+        if vm.heap.arrays[d][6] == TRUE {
+            if (try vm.defer_import(job, index)) is .Err(s) { vm.promise_failure(p, s)? }
+            return
+        }
+        if (try vm.evaluate_graph(index)) is .Err(.Halt(h)) { fail Stop.Halt(h) }
         let root = vm.modules[index.to_u64()].cycle.to_u64()
         if vm.modules[root].state is .Waiting {
             let source = vm.evaluation_promise(index) catch { s => { vm.promise_failure(p, s)?; return } }
@@ -113,9 +117,53 @@ fn Vm.import_job(mut vm: Vm, job: Value) needs { hb.Host } fails { Stop } {
         return
     }
     let i = name.as_int().to_u64()
+    if vm.heap.arrays[d][6] == TRUE {
+        if vm.heap.arrays[d][4] == FALSE { vm.promise_settle(p, false, vm.heap.arrays[d][5]); return }
+        let ns = vm.make_namespace(i, true) catch { s => { vm.promise_failure(p, s)?; return } }
+        return vm.promise_resolve(p, ns)?
+    }
     let root = vm.modules[i].cycle.to_u64()
     if vm.modules[root].state is .Halted(h) { fail Stop.Halt(h) }
     if vm.modules[root].state is .Thrown { vm.promise_settle(p, false, vm.modules[root].result); return }
     if (try vm.module_namespace(i)) is .Err(s) { return vm.promise_failure(p, s)? }
     vm.promise_resolve(p, vm.heap.cells[vm.modules[i].space.id().to_u64()])?
+}
+
+/// Start every asynchronous dependency before waiting. Internal reactions avoid
+/// observable calls to Promise.all, Promise.prototype.then or species getters.
+priv fn Vm.defer_import(mut vm: Vm, job: Value, index: u32) needs { hb.Host } fails { Stop } {
+    let d = vm.job_data(job)
+    let list = vm.evaluation_list(index, true)?
+    if list.is_empty() {
+        let ns = vm.make_namespace(index.to_u64(), true)?
+        return vm.promise_resolve(vm.heap.arrays[d][2], ns)?
+    }
+    vm.heap.arrays[d][4] = Value.int(list.len().to_i32())
+    for dep in list {
+        if (try vm.evaluate_graph(dep)) is .Err(.Halt(h)) { fail Stop.Halt(h) }
+        let root = vm.modules[dep.to_u64()].cycle
+        let reaction = vm.job_node([UNDEF, Value.int(JOB_DEFER), job, Value.int(root.to_i32())])?
+        if vm.modules[root.to_u64()].state is .Waiting {
+            let source = vm.evaluation_promise(root)?
+            vm.promise_attach(source, reaction)
+        } else { vm.append_jobs(reaction, reaction) }
+    }
+}
+
+/// The import job holds the count, or FALSE and the first rejection reason.
+fn Vm.defer_job(mut vm: Vm, d: u64) fails { Stop } {
+    let job = vm.heap.arrays[d][2]
+    let target = vm.job_data(job)
+    let count = vm.heap.arrays[target][4]
+    if count == FALSE { return }
+    let root = vm.heap.arrays[d][3].as_int().to_u64()
+    if vm.modules[root].state is .Halted(h) { fail Stop.Halt(h) }
+    if vm.modules[root].state is .Thrown {
+        vm.heap.arrays[target][4] = FALSE
+        vm.heap.arrays[target][5] = vm.modules[root].result
+    } else {
+        vm.heap.arrays[target][4] = Value.int(count.as_int() - 1)
+        if count.as_int() != 1 { return }
+    }
+    vm.append_jobs(job, job)
 }

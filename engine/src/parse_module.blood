@@ -5,7 +5,8 @@ fn Parser.import_expression(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
     if p.tok.flags & TF_ESCAPED != 0 { fail p.unexpected() }
     p.advance()?
-    if p.accept(.Dot)? {
+    let dotted = p.accept(.Dot)?
+    if dotted && !p.module_word("defer")? {
         if !p.module { fail p.fail_at(at, "import.meta only valid in module code") }
         if !p.module_word("meta")? { fail p.fail_at(p.tok.start, "meta expected") }
         return p.node(.ImportMeta, at, NO_ID, NO_ID)
@@ -21,7 +22,7 @@ fn Parser.import_expression(mut p: Parser) -> u32 fails { Diag } {
     }
     p.expect(.RParen, ")")?
     p.no_in = was
-    p.node(.Import, at, spec, options)
+    p.full(.Import, if dotted { .Dot } else { .Eof }, 0u16, at, spec, options, NO_ID, NO_ID)
 }
 
 fn Parser.module_declaration(mut p: Parser) -> u32 fails { Diag } {
@@ -37,7 +38,7 @@ fn Parser.module_declaration(mut p: Parser) -> u32 fails { Diag } {
             let name = p.module_name()?
             p.add_export(name.val, .Namespace(request), name.start)
         } else { p.add_export(NO_ID, .Star(request), t.start) }
-        p.module_request(true)?
+        p.module_request(true, false)?
     } else { return p.export_declaration()? }
     p.node(.Empty, t.start, NO_ID, NO_ID)
 }
@@ -64,7 +65,7 @@ fn Parser.module_name(mut p: Parser) -> Token fails { Diag } {
     t
 }
 
-fn Parser.module_request(mut p: Parser, from: bool) fails { Diag } {
+fn Parser.module_request(mut p: Parser, from: bool, deferred: bool) fails { Diag } {
     if from && !p.module_word("from")? { fail p.fail_at(p.tok.start, "from clause expected") }
     let t = p.tok
     if t.kind != .Str { fail p.fail_at(t.start, "string expected") }
@@ -89,22 +90,29 @@ fn Parser.module_request(mut p: Parser, from: bool) fails { Diag } {
         p.expect(.RBrace, "}")?
     }
     p.semicolon()?
-    p.tree.links.requests.push(move ModuleRequest { specifier: t.val, at: t.start, attributes: move attributes })
+    p.tree.links.requests.push(move ModuleRequest { specifier: t.val, at: t.start, attributes: move attributes, deferred })
 }
 
 fn Parser.import_clause(mut p: Parser) fails { Diag } {
-    if p.at(.Str) { return p.module_request(false)? }
-    if p.at(.Ident) {
+    if p.at(.Str) { return p.module_request(false, false)? }
+    // `defer` is also a legal default binding, including in `import defer, * as ns`.
+    let deferred = p.at(.Ident) && p.spelling(p.tok) == "defer" && p.peek()?.kind == .Star
+    if deferred { p.advance()? }
+    else if p.at(.Ident) {
         let t = p.tok
         p.check_reserved(t)?
         p.advance()?
         p.import_binding(.Default, t)?
         // QuickJS also accepts a trailing comma after the default binding.
-        if !p.accept(.Comma)? || !p.at(.Star) && !p.at(.LBrace) { return p.module_request(true)? }
+        if !p.accept(.Comma)? || !p.at(.Star) && !p.at(.LBrace) { return p.module_request(true, false)? }
     }
     if p.accept(.Star)? {
         if !p.module_word("as")? { fail p.fail_at(p.tok.start, "expecting 'as'") }
         let local = p.tok
+        if deferred {
+            if local.kind != .Ident { fail p.unexpected() }
+            p.check_reserved(local)?
+        }
         p.import_binding(.Namespace, local)?
         p.advance()?
     } else {
@@ -119,7 +127,7 @@ fn Parser.import_clause(mut p: Parser) fails { Diag } {
         }
         p.expect(.RBrace, "}")?
     }
-    p.module_request(true)?
+    p.module_request(true, deferred)?
 }
 
 fn Parser.import_binding(mut p: Parser, name: ImportName, t: Token) fails { Diag } {
@@ -155,7 +163,7 @@ fn Parser.export_list(mut p: Parser) fails { Diag } {
     for i in first..p.tree.links.exports.len() {
         if p.tree.links.exports[i].source is .Local(name) { p.tree.links.exports[i].source = .Indirect { request, name } }
     }
-    p.module_request(false)?
+    p.module_request(false, false)?
 }
 
 fn Parser.export_declaration(mut p: Parser) -> u32 fails { Diag } {

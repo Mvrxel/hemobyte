@@ -53,6 +53,8 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 
 `cases/core` needs only `print`, and `00` to `02` need no builtins at all. `cases/full` covers conversion order, number formatting, objects, regular expressions, generators, promise order, modules and a small interpreter.
 
+Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental` and `build/hemobyte`. Both default pins throw `ReferenceError` before reaching the first observation. With the flag, Bellard differs on `temporal_duration.js`: it drops subsecond fields and a minus sign when balancing, counts a negative fractional month differently and accepts `PT1.0H0M`.
+
 `--generate N` writes N programs to `build/differential/`, named by profile, seed and index. The same three values always give the same program, and the file can be passed back as an input. `core` programs use operators, control flow, functions and exceptions. `full` programs add builtins whose results the specification fixes exactly.
 
 ## Real differences between the references
@@ -102,12 +104,32 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `typed_index_immutable.js` | A typed array on an immutable buffer has read-only elements, and strict writes throw before the value converts | Elements look writable, and strict writes convert the value and are ignored |
 | `typed_index_messages.js` | `NaN` is a numeric name of a typed array, so assigning to it stores nothing; `for-in` lists an inherited index out of range | Stores a property named `NaN`; skips that index. Words several of these errors differently |
 | `view_out_of_bounds.js` | A `DataView` outside its buffer reports length and offset 0, and every stored NaN has the same bits | The getters throw `TypeError`, and a NaN keeps its sign and payload |
+| `assign_to_call.js` | Sloppy `f() = 1` calls `f`, then throws `ReferenceError` | `SyntaxError` |
 
 `cases/eval` leaves out two points where both pins agree and hemobyte follows the specification instead. In a sloppy function that repeats a parameter name, `eval("a")` reads the last `a`, like the function's own code. The pins read the first. When a parameter has a default, the pins also give the body its own copy of the parameters, so an assignment made by an eval in one place does not show in the other.
 
+`cases/scope/parameter-defaults.js` leaves out three such points as well. The pins lose an assignment that a later default makes to an earlier plain parameter, as in `(a, b = (a = 8)) => a`. A computed key that reads a later parameter, as in `({ [b]: a, b }) => a`, and a `catch` pattern's default that reads a later name both get `undefined` there. The specification keeps the assignment and throws `ReferenceError` for both reads, and so does hemobyte.
+
+Both pins also leave the specification in these programs, and hemobyte follows it. `spec/scope_rules.js` and `spec/arguments_block_function.js` hold all but the last:
+
+| Program | Both pins | hemobyte |
+| --- | --- | --- |
+| A body's `var arguments` when a parameter has a default | Closures in the parameters see its value | They keep the object |
+| A body's assignment to a parameter `a`, with `get = () => a` among the parameters | `get()` returns the old value | It returns the new one |
+| Two functions with one name in a block | The function around the block gets the first | It gets the second |
+| `if (0) function f() {} else function f() {}` | Both share one scope, and `f` stays undefined | `f` is the second |
+| A block function | The variable outside gets another function object | It gets the same one |
+| A block function named like a variable in a parameter's pattern | Replaces it | Leaves it alone |
+| `x: function f() {}` in a script | Sets `f` when the statement runs | Sets `f` at the start |
+| Assigning to a function's `const` before its declaration | `TypeError` | `ReferenceError` |
+| `function arguments() {}` in a block | Leaves the arguments object alone | Replaces it once the block has run |
+| `f(...a)++` and `eval(s) = 1` in sloppy code | `SyntaxError` | Calls the function, then throws `ReferenceError`, as `qjs` does for `f()++` |
+
+`cases/number` leaves out three inputs where both pins agree and hemobyte prints what Node prints instead. For some powers of two the pins give more digits than the specification allows: `2 ** -24` is `5.9604644775390625e-8` there and `5.960464477539063e-8` in hemobyte. The other two need more than 20 significant digits, where the specification permits either result and hemobyte rounds exactly. `Number("9007199254740993.0000000000000000000000000000001")` gives `9007199254740992` in the pins and `9007199254740994` in hemobyte, and `parseFloat` of 2 to the 1024 minus 2 to the 970 gives `Number.MAX_VALUE` and `Infinity`. `cases/full/numbers.js` still mismatches on six `Math.cbrt` results, which are one bit off in the pins and correctly rounded in hemobyte.
+
 `cases/jobs/async-generator-errors.js` also records a shared quirk. When `await` encounters a native promise whose `constructor` getter throws, both pins and hemobyte reject the ordinary async function's outer promise without running its surrounding `catch` or `finally`. In an async generator they throw at the suspension point, so `catch` and `finally` run.
 
-Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding, and a block function named `arguments` need not replace the arguments object. Report these separately from agreement with `qjs`.
+Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding. Report these separately from agreement with `qjs`.
 
 quickjs-ng also runs any plain file that parses as a module in module mode, which makes sloppy scripts strict. The runner detects this and passes `--script`; the report records it as `script_arguments`.
 

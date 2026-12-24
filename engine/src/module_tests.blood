@@ -15,6 +15,14 @@ priv layer Sources: hb.Host {
             "pkg/array" => .Some(b"[1,2,3]")
             "invalid.json" => .Some(b"globalThis.before++;")
             "bad-encoding" => .Some([34, 255, 34])
+            "raw" => .Some([239, 187, 191, 0, 13, 10, 237, 160, 128, 226, 130, 88])
+            "pkg/lazy-relay" => .Some(b"import defer * as ns from './counter'; export {ns};")
+            "thenable" => .Some(b"before++; export function then(){throw 1} let n=1; export {n as '2', n as '10'};")
+            "back" => .Some(b"import 'before'; import 'cycle'; export const value = 42;")
+            "broken-link" => .Some(b"import {missing} from 'before';")
+            "bad-attribute" => .Some(b"export {x} from 'absent' with {other:''};")
+            "two-awaits" => .Some(b"import {answer} from 'pause'; import 'other-pause'; ran = true; export {answer};")
+            "other-pause" => .Some(b"runs++; await new Promise(r => {globalThis.otherWake = r});")
             "b" => .Some(b"import './a'; globalThis.b++; export const item = 0;")
             "before" => .Some(b"globalThis.before++; export const ok = true;")
             "later" => .Some(b"globalThis.later++;")
@@ -108,6 +116,111 @@ test "JSON failures precede every module body and roll back only new cache entri
         }
         let result = vm.eval(b"import x from './data.json'; import y from './data.json' with {type:'json'}; before === 0 && x === plain && y.n === 42", "pkg/root", true)?
         assert result == hb.TRUE
+    }
+}
+
+test "text imports preserve source units and share a cache distinct from scripts and JSON" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var eager, lazy, old, data; import('./array', {with:{type:'text'}}).then(x => eager = x); import.defer('./array', {with:{type:'text'}}).then(x => lazy = x);", "pkg/script", false)?
+        vm.run_jobs()?
+        let r = vm.eval(b"import * as ns from './array' with {type:'text'}; import defer * as d from './array' with {type:'text'}; import * as js from './array'; import a from './array' with {type:'json'}; ns === eager && d === lazy && ns !== d && d.default === '[1,2,3]' && !('default' in js) && a[1] === 2", "pkg/main", true)?
+        assert r == hb.TRUE
+        let units = vm.eval(b"import raw from 'raw' with {type:'text'}; raw === '\\ufeff\\0\\r\\n\\ud800\\ufffd\\ufffdX'", "units", true)?
+        assert units == hb.TRUE
+        let _ = vm.eval(b"import a from './data.json'; import b from './data.json' with {type:'json'}; old = a; data = b", "pkg/json", true)?
+        let bad = try vm.eval(b"import {n} from './data.json' with {type:'text'};", "pkg/retry", true)
+        assert bad is .Err(e) && vm.describe(e).starts_with("SyntaxError:")
+        let again = vm.eval(b"import a from './data.json'; import b from './data.json' with {type:'json'}; import t from './data.json' with {type:'text'}; a === old && b === data && a !== b && JSON.parse(t).n === 42", "pkg/retry", true)?
+        assert again == hb.TRUE
+    }
+}
+
+test "an earlier link error takes precedence over an unsupported attribute without running bodies" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var before = 0;", "script", false)?
+        for src in ["import 'broken-link'; import x from 'absent' with {other:''}; export {x};",
+            "import 'broken-link'; import 'bad-attribute';",
+            "import {missing} from 'before'; export * from 'absent' with {other:''};",
+            "export {missing} from 'before'; export * as ns from 'absent' with {other:''};"] {
+            let r = try vm.eval(std.bytes.of_str(src), "root", true)
+            assert r is .Err(e) && vm.describe(e).starts_with("SyntaxError:")
+        }
+        for src in ["import 'before'; export {x} from 'absent' with {other:''}; import 'broken-link';",
+            "import {x} from 'bad-attribute'; import 'broken-link';"] {
+            let r = try vm.eval(std.bytes.of_str(src), "root", true)
+            assert r is .Err(e) && vm.describe(e).starts_with("TypeError:")
+        }
+        assert vm.eval(b"before", "script", false)? == hb.Value.int(0)
+        assert vm.eval(b"import 'before'; before", "root", true)? == hb.Value.int(1)
+    }
+}
+
+test "deferred namespaces share live exports but not eager namespace identity" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var runs = 0, saved, other, json;", "script", false)?
+        let linked = vm.eval(b"import defer * as x from './counter'; import {ns} from './lazy-relay'; saved = x; ns === x && runs === 0", "pkg/main", true)?
+        assert linked == hb.TRUE && vm.module_result("pkg/counter")?.is_none()
+        let _ = vm.eval(b"import.defer('././counter').then(x => other = x); import.defer('./data.json', {with:{type:'json'}}).then(x => json = x);", "pkg/script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"saved === other && runs === 0 && saved[Symbol.toStringTag] === 'Deferred Module' && saved.n === 5 && runs === 1", "script", false)? == hb.TRUE
+        let value = vm.eval(b"import * as y from './counter'; import data from './data.json' with {type:'json'}; y.default(); y !== saved && saved.n === 6 && runs === 1 && json.default === data", "pkg/again", true)?
+        assert value == hb.TRUE
+    }
+}
+
+test "deferred string operations trigger once while then, symbols and assignment stay lazy" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var before = 0, ns; import.defer('thenable').then(x => ns = x);", "script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"ns.then === undefined && !('then' in ns) && ns[Symbol.iterator] === undefined && !Reflect.set(ns, '2', 3) && before === 0", "script", false)? == hb.TRUE
+        assert vm.eval(b"!('missing' in Object.create(ns)) && before === 1 && Object.keys(ns).join() === '10,2' && ns[2] === 1", "script", false)? == hb.TRUE
+        assert vm.eval(b"import * as eager from 'thenable'; Object.keys(eager).join() === '2,10,then' && before === 1", "main", true)? == hb.TRUE
+    }
+}
+
+test "deferred links fail early and synchronous cycles check readiness before side effects" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var before = 0, saved, error;", "script", false)?
+        for src in ["import 'before'; import defer * as x from 'broken-link';", "import defer * as x from 'bad';"] {
+            let r = try vm.eval(std.bytes.of_str(src), "cycle", true)
+            assert r is .Err(e) && vm.describe(e).starts_with("SyntaxError:")
+        }
+        let r = vm.eval(b"import defer * as x from 'back'; saved = x; try { x.value } catch(e) { error = e }; error instanceof TypeError && before === 0", "cycle", true)?
+        assert r == hb.TRUE
+        assert vm.eval(b"saved.value === 42 && before === 1", "script", false)? == hb.TRUE
+    }
+}
+
+test "deferred imports wait for all asynchronous leaves without starting the sync parent" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var runs = 0, ran = false, a, b; import.defer('two-awaits').then(x => a = x);", "script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"runs === 2 && !a && !ran", "script", false)? == hb.TRUE
+        let _ = vm.eval(b"import defer * as ns from 'two-awaits'; b = ns;", "main", true)?
+        let _ = vm.eval(b"otherWake()", "script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"!a && !b && !ran", "script", false)? == hb.TRUE
+        let _ = vm.eval(b"wake(42)", "script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"a === b && !ran && a.answer === 42 && ran && runs === 2", "script", false)? == hb.TRUE
+    }
+}
+
+test "deferred imports reject async errors but replay sync throws only on access" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var ran = false, ns, a, b, c, d; import.defer('throws').then(x => ns=x); import.defer('blocked').catch(e => a=e);", "script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"try { Object.keys(ns) } catch(e) { b=e }; b.reason === 'once' && a.reason === 'rejected' && !ran", "script", false)? == hb.TRUE
+        let _ = vm.eval(b"import('throws').catch(e => c=e); import.defer('reject').catch(e => d=e);", "script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"var same; try { ns.x } catch(e) { same = e === c && e === b }; same && d === a && !ran", "script", false)? == hb.TRUE
     }
 }
 

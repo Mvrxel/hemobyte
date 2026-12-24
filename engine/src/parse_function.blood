@@ -46,17 +46,17 @@ fn Parser.function_until(mut p: Parser, flags: u32, name: u32, at: u32, params_e
     let mark = p.stack.len()
     while !p.at(.RParen) {
         let start = p.tok.start
-        let names = p.tree.binds.len()
         if p.accept(.Ellipsis)? {
             let t = p.binding(.Param)?
             let r = p.node(.Rest, start, t, NO_ID)
             p.stack.push(r)
+            p.initialize_param(r, p.prev_end, false)
             if !p.at(.RParen) { fail p.fail_at(p.tok.start, "rest element must be the last one") }
             break
         }
         let e = p.binding_default(.Param)?
         p.stack.push(e)
-        p.initialize_params(names, p.prev_end)
+        p.initialize_param(e, p.prev_end, false)
         if !p.at(.RParen) { p.expect(.Comma, ",")? }
     }
     // A comment or default expression must not swallow the generated delimiter and end in the body.
@@ -77,9 +77,27 @@ fn Parser.function_until(mut p: Parser, flags: u32, name: u32, at: u32, params_e
     f
 }
 
-/// Set where the parameters added since `first` become usable by the defaults of later ones.
-fn Parser.initialize_params(mut p: Parser, first: u64, at: u32) {
-    for i in first..p.tree.binds.len() { if p.tree.binds[i].kind == .Param && p.tree.binds[i].scope == p.scope { p.tree.binds[i].at = at } }
+/// Set where each name that parameter `id` declares becomes usable: after its element, or at `end` when `whole` is set.
+/// The default of a pattern comes after the pattern's names in the text, but runs before they get their values.
+fn Parser.initialize_param(mut p: Parser, id: u32, end: u32, whole: bool) {
+    let n = p.get(id)
+    match n.kind {
+        .Ident => {
+            p.tree.nodes[id.to_u64()].flags = n.flags | NF_OPT
+            let b = p.lookup(p.scope, n.a)
+            if b != NO_ID { p.tree.binds[b.to_u64()].at = end }
+        }
+        .Default => p.initialize_param(n.a, end, true)
+        .Rest => p.initialize_param(n.a, end, whole)
+        .Prop => p.initialize_param(n.b, end, whole)
+        .ArrayPat | .ObjectPat => {
+            for i in 0u32..n.b {
+                let next = if whole || i + 1u32 == n.b { end } else { p.get(p.tree.lists[(n.a + i + 1u32).to_u64()]).at }
+                p.initialize_param(p.tree.lists[(n.a + i).to_u64()], next, whole)
+            }
+        }
+        _ => {}
+    }
 }
 /// Defaults and patterns must not see the body's variables, so the body gets its own scope after them.
 fn Parser.open_body(mut p: Parser, f: u32) -> bool {
@@ -276,7 +294,8 @@ fn Parser.function_expression(mut p: Parser, at: u32, flags: u32) -> u32 fails {
         p.advance()?
     }
     let id = p.function(f, name, at)?
-    if name != NO_ID {
+    // The arguments object hides a function expression's own name.
+    if name != NO_ID && name != T_ARGUMENTS {
         let scope = p.tree.funs[id.to_u64()].scope
         if p.lookup(scope, name) == NO_ID { let _ = p.add_bind(scope, name, .Own, at) }
     }
@@ -317,9 +336,8 @@ fn Parser.arrow(mut p: Parser, at: u32, m: Mark, is_async: bool) -> u32 fails { 
     }
     for i in m.funs..last_fun { if p.tree.funs[i].parent == outer { p.tree.funs[i].parent = f } }
     for i in m.stack..p.stack.len() {
-        let names = p.tree.binds.len()
         p.declare_target(p.stack[i])?
-        p.initialize_params(names, if i + 1u64 < p.stack.len() { p.get(p.stack[i + 1u64]).at } else { p.tok.start })
+        p.initialize_param(p.stack[i], if i + 1u64 < p.stack.len() { p.get(p.stack[i + 1u64]).at } else { p.tok.start }, false)
     }
     let _ = p.finish_params(f, m.stack)?
     let own_scope = p.open_body(f)
