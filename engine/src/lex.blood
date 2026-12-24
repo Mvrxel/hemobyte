@@ -1,0 +1,321 @@
+namespace hb
+
+@derive(Copy, Eq, Show)
+pub enum Tok {
+    Eof, Ident, Private, Num, BigInt, Str, Template, Regex
+    // reserved words
+    KBreak, KCase, KCatch, KClass, KConst, KContinue, KDebugger, KDefault, KDelete, KDo, KElse, KEnum, KExport
+    KExtends, KFalse, KFinally, KFor, KFunction, KIf, KImport, KIn, KInstanceof, KNew, KNull, KReturn, KSuper
+    KSwitch, KThis, KThrow, KTrue, KTry, KTypeof, KVar, KVoid, KWhile, KWith
+    // punctuators
+    LBrace, RBrace, LParen, RParen, LBracket, RBracket, Dot, Ellipsis, Semi, Comma, Question, QDot, Colon, Arrow
+    Lt, Gt, Le, Ge, EqEq, Ne, EqEqEq, NeEq, Plus, Minus, Star, Slash, Percent, StarStar, PlusPlus, MinusMinus
+    Shl, Sar, Shr, Amp, Pipe, Caret, Bang, Tilde, AmpAmp, PipePipe, QQ
+    Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign, StarStarAssign, ShlAssign, SarAssign
+    ShrAssign, AmpAssign, PipeAssign, CaretAssign, AmpAmpAssign, PipePipeAssign, QQAssign
+}
+
+/// 16 bytes. val by kind: Ident/Private/Str/BigInt/Regex/Template index Lexer.texts, Num indexes Lexer.nums.
+/// BigInt text is decimal digits. Regex text is the body and texts[val + 1] its flags.
+/// Template text is cooked and texts[val + 1] is raw. Only Ident, Private and Str texts are deduplicated.
+/// let static async of get set await yield eval arguments are Ident with val T_*.
+@derive(Copy)
+pub struct Token { kind: Tok, flags: u8, val: u32, start: u32, end: u32 }
+
+pub const TF_NL: u8 = 1u8            // a line terminator precedes the token
+pub const TF_ESCAPED: u8 = 2u8       // identifier or string spelled with an escape
+pub const TF_TAIL: u8 = 4u8          // template chunk ends the template
+pub const TF_OCTAL: u8 = 8u8         // legacy octal number or escape, an error in strict code
+pub const TF_BAD_COOKED: u8 = 16u8   // invalid template escape: an error unless tagged
+
+pub const T_LET: u32 = 0u32
+pub const T_STATIC: u32 = 1u32
+pub const T_ASYNC: u32 = 2u32
+pub const T_OF: u32 = 3u32
+pub const T_GET: u32 = 4u32
+pub const T_SET: u32 = 5u32
+pub const T_AWAIT: u32 = 6u32
+pub const T_YIELD: u32 = 7u32
+pub const T_EVAL: u32 = 8u32
+pub const T_ARGUMENTS: u32 = 9u32
+
+pub struct Lexer { src: Vec<u8>, pos: u32, texts: Vec<Text>, nums: Vec<f64>, dedup: Map<Vec<u8>, u32> }
+
+priv fn lex_error(at: u64, msg: str) -> Diag {
+    Diag { kind: .Syntax, msg: msg.clone(), at: at.to_u32() }
+}
+
+// Zero is only a lookahead sentinel. A literal NUL inside the input is not EOF.
+@inline priv fn peek(s: [u8], i: u64) -> u8 {
+    if i < s.len() { s[i] } else { 0 }
+}
+
+priv fn newline(s: [u8], i: u64) -> u64 {
+    match peek(s, i) {
+        '\n' => 1
+        '\r' => if peek(s, i + 1) == '\n' { 2 } else { 1 }
+        0xe2 if peek(s, i + 1) == 0x80 && (peek(s, i + 2) == 0xa8 || peek(s, i + 2) == 0xa9) => 3
+        _ => 0
+    }
+}
+
+priv fn line_end(s: [u8], mut i: u64) {
+    while i < s.len() && newline(s, i) == 0 { i += 1 }
+}
+
+priv fn trivia(s: [u8], mut i: u64) -> u8 fails { Diag } {
+    let flags: u8 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == ' ' || b == '\t' || b == 11 || b == 12 { i += 1; continue }
+        let n = newline(s, i)
+        if n > 0 { flags = TF_NL; i += n; continue }
+        if b >= 128 {
+            let d = std.bytes.decode_utf8_at(s, i) catch { _ => fail lex_error(i, "invalid UTF-8 sequence") }
+            let cp: u32 = d.c
+            if cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f || cp == 0x3000 || cp == 0xfeff {
+                i += d.len
+                continue
+            }
+        }
+        if b != '/' { break }
+        let second = peek(s, i + 1)
+        if second == '/' { line_end(s, mut i); continue }
+        if second != '*' { break }
+        let start = i
+        i += 2
+        while i < s.len() && !(s[i] == '*' && peek(s, i + 1) == '/') {
+            if newline(s, i) > 0 { flags = TF_NL }
+            i += 1
+        }
+        if i == s.len() { fail lex_error(start, "unexpected end of comment") }
+        i += 2
+    }
+    flags
+}
+
+priv fn Lexer.intern(mut l: Lexer, move key: Vec<u8>) -> u32 fails { Diag } {
+    if l.dedup.lookup(key) is .Some(id) { return id }
+    let id = l.texts.len().to_u32()
+    let text = Text.from_utf8(key) catch { _ => fail lex_error(l.pos.to_u64(), "invalid UTF-8 sequence") }
+    l.texts.push(move text)
+    l.dedup.insert(move key, id)
+    id
+}
+
+/// Validates UTF-8, skips a BOM and #! line, seeds T_* and rejects sources over 2^31 bytes.
+pub fn Lexer.new(move src: Vec<u8>) -> Lexer fails { Diag } {
+    if src.len() > 2147483647u64 { fail Diag { kind: .Limit, msg: "source too large", at: 0u32 } }
+    std.bytes.validate_utf8(src) catch { e => fail lex_error(e.at, "invalid UTF-8 sequence") }
+    let i: u64 = 0
+    if peek(src, 0) == 0xef && peek(src, 1) == 0xbb && peek(src, 2) == 0xbf { i = 3 }
+    if peek(src, i) == '#' && peek(src, i + 1) == '!' { line_end(src, mut i) }
+    let l = Lexer { src: move src, pos: i.to_u32(), texts: [], nums: [], dedup: Map.new() }
+    let names: Vec<str> = ["let", "static", "async", "of", "get", "set", "await", "yield", "eval", "arguments"]
+    for name in names { let _ = l.intern(std.bytes.of_str(name))? }
+    move l
+}
+
+priv fn word_kind(name: str) -> Tok {
+    match name {
+        "break" => .KBreak, "case" => .KCase, "catch" => .KCatch, "class" => .KClass
+        "const" => .KConst, "continue" => .KContinue, "debugger" => .KDebugger, "default" => .KDefault
+        "delete" => .KDelete, "do" => .KDo, "else" => .KElse, "enum" => .KEnum, "export" => .KExport
+        "extends" => .KExtends, "false" => .KFalse, "finally" => .KFinally, "for" => .KFor
+        "function" => .KFunction, "if" => .KIf, "import" => .KImport, "in" => .KIn
+        "instanceof" => .KInstanceof, "new" => .KNew, "null" => .KNull, "return" => .KReturn
+        "super" => .KSuper, "switch" => .KSwitch, "this" => .KThis, "throw" => .KThrow
+        "true" => .KTrue, "try" => .KTry, "typeof" => .KTypeof, "var" => .KVar
+        "void" => .KVoid, "while" => .KWhile, "with" => .KWith
+        _ => .Ident
+    }
+}
+
+priv fn id_start(b: u8) -> bool { std.text.is_ascii_alpha(b) || b == '_' || b == '$' }
+
+priv fn take_byte(s: [u8], mut i: u64, b: u8) -> bool {
+    if peek(s, i) != b { return false }
+    i += 1
+    true
+}
+
+priv fn punct(s: [u8], mut i: u64) -> Tok fails { Diag } {
+    let b = s[i]
+    i += 1
+    match b {
+        '{' => .LBrace, '}' => .RBrace, '(' => .LParen, ')' => .RParen, '[' => .LBracket, ']' => .RBracket
+        ';' => .Semi, ',' => .Comma, ':' => .Colon, '~' => .Tilde
+        '.' => if peek(s, i) == '.' && peek(s, i + 1) == '.' { i += 2; .Ellipsis } else { .Dot }
+        '?' => {
+            if take_byte(s, mut i, '?') { if take_byte(s, mut i, '=') { .QQAssign } else { .QQ } }
+            else if peek(s, i) == '.' && !std.text.is_ascii_digit(peek(s, i + 1)) { i += 1; .QDot }
+            else { .Question }
+        }
+        '=' => {
+            if take_byte(s, mut i, '=') { if take_byte(s, mut i, '=') { .EqEqEq } else { .EqEq } }
+            else if take_byte(s, mut i, '>') { .Arrow } else { .Assign }
+        }
+        '!' => if !take_byte(s, mut i, '=') { .Bang } else if take_byte(s, mut i, '=') { .NeEq } else { .Ne }
+        '<' => {
+            if take_byte(s, mut i, '<') { if take_byte(s, mut i, '=') { .ShlAssign } else { .Shl } }
+            else if take_byte(s, mut i, '=') { .Le } else { .Lt }
+        }
+        '>' => {
+            if !take_byte(s, mut i, '>') { if take_byte(s, mut i, '=') { .Ge } else { .Gt } }
+            else if take_byte(s, mut i, '>') { if take_byte(s, mut i, '=') { .ShrAssign } else { .Shr } }
+            else if take_byte(s, mut i, '=') { .SarAssign } else { .Sar }
+        }
+        '+' => if take_byte(s, mut i, '+') { .PlusPlus } else if take_byte(s, mut i, '=') { .PlusAssign } else { .Plus }
+        '-' => if take_byte(s, mut i, '-') { .MinusMinus } else if take_byte(s, mut i, '=') { .MinusAssign } else { .Minus }
+        '/' => if take_byte(s, mut i, '=') { .SlashAssign } else { .Slash }
+        '%' => if take_byte(s, mut i, '=') { .PercentAssign } else { .Percent }
+        '^' => if take_byte(s, mut i, '=') { .CaretAssign } else { .Caret }
+        '*' => {
+            if take_byte(s, mut i, '*') { if take_byte(s, mut i, '=') { .StarStarAssign } else { .StarStar } }
+            else if take_byte(s, mut i, '=') { .StarAssign } else { .Star }
+        }
+        '&' => {
+            if take_byte(s, mut i, '&') { if take_byte(s, mut i, '=') { .AmpAmpAssign } else { .AmpAmp } }
+            else if take_byte(s, mut i, '=') { .AmpAssign } else { .Amp }
+        }
+        '|' => {
+            if take_byte(s, mut i, '|') { if take_byte(s, mut i, '=') { .PipePipeAssign } else { .PipePipe } }
+            else if take_byte(s, mut i, '=') { .PipeAssign } else { .Pipe }
+        }
+        _ => fail lex_error(i - 1, "unexpected character")
+    }
+}
+
+priv fn digits(s: [u8], mut i: u64, radix: u8) {
+    let start = i
+    while i < s.len() {
+        if (std.enc.hex_nibble(s[i]) ?? 16) < radix { i += 1 }
+        else if i > start && s[i] == '_' && (std.enc.hex_nibble(peek(s, i + 1)) ?? 16) < radix { i += 2 }
+        else { break }
+    }
+}
+
+priv fn number(s: [u8], mut i: u64, mut flags: u8) -> f64 fails { Diag } {
+    let start = i
+    let radix: u8 = if s[i] == '0' {
+        match peek(s, i + 1) { 'x' | 'X' => 16, 'o' | 'O' => 8, 'b' | 'B' => 2, _ => 10 }
+    } else { 10 }
+    if radix != 10 {
+        i += 2
+        digits(s, mut i, radix)
+        if i == start + 2 { fail lex_error(start, "invalid number literal") }
+    } else {
+        if s[i] == '0' && peek(s, i + 1) == '_' { fail lex_error(start, "invalid number literal") }
+        if s[i] == '0' && std.text.is_ascii_digit(peek(s, i + 1)) {
+            flags |= TF_OCTAL
+            while std.text.is_ascii_digit(peek(s, i)) {
+                if s[i] >= '8' { radix = 10 } else if i == start { radix = 8 }
+                i += 1
+            }
+        } else { digits(s, mut i, 10) }
+        if radix == 10 {
+            if take_byte(s, mut i, '.') { digits(s, mut i, 10) }
+            if take_byte(s, mut i, 'e') || take_byte(s, mut i, 'E') {
+                if peek(s, i) == '+' || peek(s, i) == '-' { i += 1 }
+                if !std.text.is_ascii_digit(peek(s, i)) { fail lex_error(start, "invalid number literal") }
+                digits(s, mut i, 10)
+            }
+        }
+    }
+    let b = peek(s, i)
+    if b == 'n' { fail Diag { kind: .Unsupported, msg: "BigInt", at: start.to_u32() } }
+    if id_start(b) || std.text.is_ascii_digit(b) { fail lex_error(start, "invalid number literal") }
+    let bytes: Vec<u8> = []
+    if radix == 8 && (flags & TF_OCTAL) != 0 { bytes.push('0'); bytes.push('o') }
+    for j in start..i { if s[j] != '_' { bytes.push(s[j]) } }
+    text_to_num(.Latin1(move bytes))
+}
+
+priv fn quoted(s: [u8], mut i: u64, mut flags: u8) -> Vec<u8> fails { Diag } {
+    let start = i
+    let quote = s[i]
+    i += 1
+    let out: Vec<u8> = []
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == quote { return move out }
+        if c == '\n' || c == '\r' { break }
+        if c != '\\' { out.push(c); continue }
+        flags |= TF_ESCAPED
+        if i == s.len() { break }
+        let n = newline(s, i)
+        if n > 0 { i += n; continue }
+        let esc = s[i]
+        i += 1
+        match esc {
+            'n' => out.push('\n'), 'r' => out.push('\r'), 't' => out.push('\t')
+            'v' => out.push(11), 'b' => out.push(8), 'f' => out.push(12)
+            '0' if !std.text.is_ascii_digit(peek(s, i)) => out.push(0)
+            'x' | 'u' => fail Diag { kind: .Unsupported, msg: "hexadecimal string escape", at: (i - 2).to_u32() }
+            _ if std.text.is_ascii_digit(esc) => fail Diag { kind: .Unsupported, msg: "legacy string escape", at: (i - 2).to_u32() }
+            _ => out.push(esc)
+        }
+    }
+    fail lex_error(start, "unexpected end of string")
+}
+
+/// regex_ok: the parser is at an expression start, so `/` begins a regular expression.
+pub fn Lexer.next(mut l: Lexer, regex_ok: bool) -> Token fails { Diag } {
+    let i = l.pos.to_u64()
+    let flags = trivia(l.src, mut i)?
+    let start = i.to_u32()
+    let val: u32 = 0
+    let kind: Tok = .Eof
+    if i < l.src.len() {
+        let b = l.src[i]
+        if id_start(b) || b == '#' {
+            if b == '#' {
+                i += 1
+                if !id_start(peek(l.src, i)) { fail lex_error(i - 1, "invalid first character of private name") }
+            }
+            while id_start(peek(l.src, i)) || std.text.is_ascii_digit(peek(l.src, i)) { i += 1 }
+            let key = l.src.slice(start.to_u64(), i)
+            kind = if b == '#' { .Private } else { word_kind(std.text.from_utf8_lossy(key)) }
+            val = l.intern(move key)?
+        } else if std.text.is_ascii_digit(b) || (b == '.' && std.text.is_ascii_digit(peek(l.src, i + 1))) {
+            kind = .Num
+            val = l.nums.len().to_u32()
+            let num = number(l.src, mut i, mut flags)?
+            l.nums.push(num)
+        } else if b == '\'' || b == '"' {
+            kind = .Str
+            let bytes = quoted(l.src, mut i, mut flags)?
+            val = l.intern(move bytes)?
+        } else if b == '/' && regex_ok { fail Diag { kind: .Unsupported, msg: "RegExp", at: start } }
+        else if b == '`' { fail Diag { kind: .Unsupported, msg: "template literal", at: start } }
+        else if b == '\\' || b >= 128 { fail Diag { kind: .Unsupported, msg: "Unicode identifier", at: start } }
+        else { kind = punct(l.src, mut i)? }
+    }
+    l.pos = i.to_u32()
+    Token { kind, flags, val, start, end: l.pos }
+}
+
+/// Continue a template after the parser consumed the expression and saw RBrace.
+pub fn Lexer.template_next(mut l: Lexer) -> Token fails { Diag } {
+    fail Diag { kind: .Unsupported, msg: "template literal", at: l.pos }
+}
+
+/// Rewind to a byte offset previously returned as Token.start/end. Interned texts stay valid.
+pub fn Lexer.seek(mut l: Lexer, pos: u32) { l.pos = pos }
+
+/// 1-based line and column; column counts code points, as QuickJS reports it.
+pub fn line_col(src: [u8], at: u32) -> (u32, u32) {
+    let line: u32 = 1
+    let col: u32 = 1
+    let i: u64 = 0
+    while i < at.to_u64() && i < src.len() {
+        let n = newline(src, i)
+        if n > 0 { line += 1; col = 1; i += n }
+        else {
+            if (src[i] & 0xc0) != 0x80 { col += 1 }
+            i += 1
+        }
+    }
+    (line, col)
+}
