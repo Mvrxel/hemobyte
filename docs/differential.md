@@ -80,7 +80,9 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `array_from_iterator.js` | Reads the iterator once and does not close after `next` throws | Reads it twice and closes it |
 | `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
 | `bigint_messages.js` | Has its own `BigInt.prototype.toLocaleString` | Inherits it from `Object.prototype`, and words four of these error messages differently |
+| `bytes-static.mjs` | Byte indices on an immutable buffer are neither writable nor configurable | Reports both attributes as true |
 | `computed_key_order.js` | Converts the key, then evaluates the value | The reverse, against the specification |
+| `constructor_keys.js` | Built-in constructors list all their static properties before `prototype` | Adds some after it, such as `Array.fromAsync` and `RegExp.escape`; also has different statics on `Set`, `Promise` and `Error` |
 | `promise-keyed.js` | `Promise.allKeyed` and `Promise.allSettledKeyed` produce objects with null prototypes | Has neither method |
 | `promise-try-order.js` | `Promise.try` calls the callback before construction and reuses a promise with a matching constructor | Constructs first and wraps the returned promise |
 | `proxy_for_in.js` | Checks each key again before visiting it | Checks once, and also reads the prototype |
@@ -95,6 +97,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `generator_messages.js` | A primitive delegated `return` result gives `iterator must return an object`; `new f()` with a name getter gives `not a constructor` | `not an object` and `f is not a constructor` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
 | `iterator_prototype.js`, `iterator_receivers.js` | A reentrant `length` getter leaves the outer call able to read index 0 | The outer call throws `TypeError`; the read-only error also differs |
+| `json_parse.js` | Syntax errors carry file, line and column properties and an input frame | Puts positions in the error message instead |
 | `locale_compare.js` | Returns the difference between the first unequal NFC code points, e.g. 64157 for `ﬃ` vs `ffi` | Returns the sign of the difference, here 1 |
 | `loop_iterators.js` | Skips the deleted `b` in `for-in` | Visits `b` from the prototype |
 | `math_sum_precise.js` | Returns positive infinity when adding 125 ones to `-Number.MAX_VALUE` | Correctly rounds to `-Number.MAX_VALUE` |
@@ -110,7 +113,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 
 `cases/scope/parameter-defaults.js` leaves out three such points as well. The pins lose an assignment that a later default makes to an earlier plain parameter, as in `(a, b = (a = 8)) => a`. A computed key that reads a later parameter, as in `({ [b]: a, b }) => a`, and a `catch` pattern's default that reads a later name both get `undefined` there. The specification keeps the assignment and throws `ReferenceError` for both reads, and so does hemobyte.
 
-Both pins also leave the specification in these programs, and hemobyte follows it. `spec/scope_rules.js` and `spec/arguments_block_function.js` hold all but the last:
+Both pins also leave the specification in these programs, and hemobyte follows it. `cases/scope/qjs_differs_from_spec.js`, `cases/scope/arguments-block-function.js` and `cases/eval/qjs_differs_from_spec.js` keep those differences visible in the default run:
 
 | Program | Both pins | hemobyte |
 | --- | --- | --- |
@@ -124,6 +127,11 @@ Both pins also leave the specification in these programs, and hemobyte follows i
 | Assigning to a function's `const` before its declaration | `TypeError` | `ReferenceError` |
 | `function arguments() {}` in a block | Leaves the arguments object alone | Replaces it once the block has run |
 | `f(...a)++` and `eval(s) = 1` in sloppy code | `SyntaxError` | Calls the function, then throws `ReferenceError`, as `qjs` does for `f()++` |
+| `eval("var arguments = 2")` in a function with implicit arguments | Leaves the object alone | Replaces it with 2 |
+| `let f; eval("{ function f() {} }")` | `SyntaxError` | Keeps `f` inside its block |
+| `eval("function f() {} var f")` or `eval("var f")` after `eval("var f = 5")` | Resets `f` to undefined | Keeps the value |
+| A block function in an eval inside `with (o)` or `catch (f)` | Sets `o.f` or the catch parameter | Sets the function's variable |
+| `eval("var f")` inside `catch (f)` | Creates no variable outside | Creates it and rejects a conflicting `let f` |
 
 `cases/number` leaves out three inputs where both pins agree and hemobyte prints what Node prints instead. For some powers of two the pins give more digits than the specification allows: `2 ** -24` is `5.9604644775390625e-8` there and `5.960464477539063e-8` in hemobyte. The other two need more than 20 significant digits, where the specification permits either result and hemobyte rounds exactly. `Number("9007199254740993.0000000000000000000000000000001")` gives `9007199254740992` in the pins and `9007199254740994` in hemobyte, and `parseFloat` of 2 to the 1024 minus 2 to the 970 gives `Number.MAX_VALUE` and `Infinity`. `cases/full/numbers.js` still mismatches on six `Math.cbrt` results, which are one bit off in the pins and correctly rounded in hemobyte.
 

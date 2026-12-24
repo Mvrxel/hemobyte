@@ -1,0 +1,90 @@
+namespace nested_script_tests
+
+priv layer Nested: hb.Host {
+    fn write(_stream: u8, _bytes: [u8]) { assert false }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id == 2 { vm.collect(); return hb.UNDEF }
+        let text = vm.arg(c, 0)
+        assert text.is_str()
+        let src = std.bytes.Bytes.new()
+        vm.text(text).push_utf8(mut src)
+        provide { Nested } { vm.eval_nested_script(std.bytes.Bytes.into_vec(move src), "nested.js")? }
+    }
+}
+
+test "nested script support does not grant embedded VMs shell bindings or modules" {
+    provide { Nested } {
+        let vm = hb.Vm.new(hb.Limits {})
+        vm.host_fn("load", 1, 1)?
+        let src = r#"load(`['std','gc','puts','exit','loadScript','loadFile'].every(k => !(k in globalThis))`)"#
+        assert vm.eval(std.bytes.of_str(src), "outer.js", false)? == hb.TRUE
+        assert (try vm.eval(b"import 'std'", "main.mjs", true)) is .Err(.Thrown(_))
+    }
+}
+
+test "nested scripts run as globals and preserve active frames, closures and both source files" {
+    provide { Nested } {
+        for stress in [false, true] {
+            let vm = hb.Vm.new(hb.Limits { gc_stress: stress })
+            vm.host_fn("load", 1, 1)?
+            vm.host_fn("collect", 0, 2)?
+            let src = r#"
+                let count = 10;
+                function old(x) { return count + x }
+                function outer() {
+                    let count = 100, local = {n: 7};
+                    const f = load(`'use strict'; let delta = 3; var saved = old;
+                        function inner() { return saved(++delta) }
+                        collect(); load('count += 1'); inner`);
+                    collect();
+                    return f() + count + local.n;
+                }
+                outer();
+            "#
+            assert vm.eval(std.bytes.of_str(src), "outer.js", false)? == hb.Value.int(122)
+            vm.collect()
+            let _ = vm.eval(b"load('1'); load('2'); collect()", "reuse.js", false)?
+            let check = r#"
+                inner() === 16 && delta === 5 && globalThis.saved === old &&
+                saved.toString() === 'function old(x) { return count + x }' &&
+                inner.toString() === 'function inner() { return saved(++delta) }'
+            "#
+            assert vm.eval(std.bytes.of_str(check), "check.js", false)? == hb.TRUE
+        }
+    }
+}
+
+test "nested failures unwind just the loaded script and preserve guest error identity" {
+    provide { Nested } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        vm.host_fn("load", 1, 1)?
+        let src = r#"
+            const token = {}, seen = [];
+            try { load('throw token') } catch(e) { seen.push(e === token) }
+            try { load('var =') } catch(e) { seen.push(e instanceof SyntaxError && e.stack.includes('nested.js:1:')) }
+            try { load('throw Error("bad")') } catch(e) { seen.push(e.stack.includes('nested.js:1:') && e.stack.includes('parent.js:')) }
+            seen.join() === 'true,true,true' && load('40+2') === 42;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "parent.js", false)? == hb.TRUE
+        assert vm.depth == 0 && vm.top == 0 && vm.frames.is_empty() && vm.roots.is_empty()
+    }
+}
+
+test "only outer eval renews execution and compile budgets" {
+    provide { Nested } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000 })
+        vm.host_fn("load", 1, 1)?
+        let loops = "load('var n = 0; while (n < 600) n++; n')"
+        let compile = "load(' '.repeat(38400) + '600')"
+        for part in [loops, compile] {
+            assert vm.eval(std.bytes.of_str(part), "one.js", false)? == hb.Value.int(600)
+            let twice = "try { $part; $part } catch(e) { 123 }"
+            assert (try vm.eval(std.bytes.of_str(twice), "two.js", false)) is .Err(.Halted(.Steps))
+            assert vm.depth == 0 && vm.top == 0 && vm.frames.is_empty() && vm.roots.is_empty()
+        }
+        assert vm.eval(b"load('6*7')", "again.js", false)? == hb.Value.int(42)
+    }
+}

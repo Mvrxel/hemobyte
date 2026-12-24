@@ -16,8 +16,28 @@ fn Tree.moves_out(t: Tree, b: u32) -> bool {
     t.eval && bind.scope == 0u32 && (bind.kind is .Var | .Func) && (t.funs[0u64].flags & CF_STRICT) == 0u32
 }
 
-/// Put the names around an eval in scopes outside its own. Each scope but the outermost ends with a function's added
-/// variables, because those hide everything further out. `this` and its like come from outside, as in an arrow function.
+/// Where a sloppy eval's var or function goes: the variable that the innermost function around it already has, the object
+/// for that function's added variables, or NO_ID for the global object. A lexical binding on the way is a conflict.
+/// The objects of `with` and a catch clause's plain parameter are not on the way.
+fn Tree.outside(t: Tree, name: u32) -> u32 {
+    let s = t.scopes[0u64].parent
+    while s != NO_ID {
+        let x = t.scopes[s.to_u64()]
+        let b = x.first
+        while b != NO_ID {
+            let bind = t.binds[b.to_u64()]
+            if bind.name == name && bind.kind != .CatchParam { return b }
+            b = bind.next
+        }
+        if x.vars != NO_ID && t.binds[x.vars.to_u64()].kind != .With { return x.vars }
+        s = x.parent
+    }
+    NO_ID
+}
+
+/// Put the names around an eval in scopes outside its own. A scope ends with a function's added variables, because those
+/// hide everything further out, and before a name that it already has: a catch clause's parameter hides that one.
+/// `this` and its like come from outside, as in an arrow function.
 fn Parser.surround(mut p: Parser, env: Env) fails { Diag } {
     p.tree.eval = true
     p.strict = env.strict
@@ -34,11 +54,11 @@ fn Parser.surround(mut p: Parser, env: Env) fails { Diag } {
     while i > 0u64 {
         i -= 1u64
         let v = env.names[i].is
-        if scope == NO_ID || (v.kind is .Vars | .With) {
+        let name = if v.name < NAME_THIS { p.lex.intern(env.names[i].text.clone())? } else { v.name }
+        if scope == NO_ID || (v.kind is .Vars | .With) || p.lookup(scope, name) != NO_ID {
             p.tree.scopes.push(Scope { kind: .Env, parent: scope, func: 1u32, first: NO_ID, count: 0u32, bloom: 0u64, hoist_first: NO_ID, hoist_last: NO_ID })
             scope = (p.tree.scopes.len() - 1u64).to_u32()
         }
-        let name = if v.name < NAME_THIS { p.lex.intern(env.names[i].text.clone())? } else { v.name }
         if v.name < NAME_THIS && env.names[i].text[0u64] == '#' { p.class_depth = 1u32 }
         // Whether a lexical name is initialized only shows when the code runs.
         let b = p.add_bind(scope, name, v.kind, if is_lexical(v.kind) { NO_ID } else { 0u32 })
@@ -122,16 +142,19 @@ fn Emitter.eval_site(mut e: Emitter, n: Node, args: u32) -> u8 fails { Diag } {
     let s = n.d
     while s != NO_ID {
         let x = e.tree.scopes[s.to_u64()]
-        // QuickJS adds the implicit names after the object, so a var of the same name in an eval makes a new variable.
+        // The implicit names come after the object, so a var of the same name in an eval makes a new variable.
         for implicit in [false, true] {
             let b = x.first
             while b != NO_ID {
                 let bind = e.tree.binds[b.to_u64()]
-                let after = x.kind != .Env && s != params && (bind.kind is .Own | .This | .NewTarget | .Home || bind.kind == .Args && bind.at == 0u32)
+                let after = x.kind != .Env && s != params && (bind.kind is .Own | .This | .NewTarget | .Home)
                 if after == implicit && !(bind.kind is .Passed | .Vars | .With) && !(seen.lookup(bind.name) is .Some(_)) {
                     if e.visible(b, fields) is .Some(v) {
-                        let kind: Bk = if s == params && bind.kind == .Args || bind.kind == .Param && (s == params || bind.tdz) { .Let } else { v.kind }
-                        seen.insert(bind.name, true)
+                        // A block's function is lexical, unlike a function's own.
+                        let lexical = bind.kind == .Args && s == params || bind.kind == .Param && (s == params || bind.tdz) || bind.kind == .Func && !(x.kind is .Function | .Env)
+                        let kind: Bk = if lexical { .Let } else { v.kind }
+                        // A catch parameter does not stop a var of the same name, which then needs the binding behind it.
+                        if bind.kind != .CatchParam { seen.insert(bind.name, true) }
                         names.push(Visible { kind, ..v })
                     }
                 }
@@ -186,8 +209,8 @@ fn Emitter.added(mut e: Emitter, n: Node, use: Op, r: u8) -> Vec<u32> fails { Di
     if n.b != NO_ID {
         let bind = e.tree.binds[n.b.to_u64()]
         home = bind.scope
-        // In a function's own code these two come first.
-        if bind.kind == .Own || bind.kind == .Args && bind.at == 0u32 { own = e.tree.scopes[home.to_u64()].func }
+        // As in QuickJS, a function expression's own name comes first in the function's own code.
+        if bind.kind == .Own { own = e.tree.scopes[home.to_u64()].func }
     }
     let s = n.c
     while s != NO_ID && s != home {
@@ -248,37 +271,21 @@ fn Emitter.eval_program(mut e: Emitter, f: Fun) fails { Diag } {
     for i in 0u64..names.len() { e.check_outside(names[names.len() - 1u64 - i]) }
     for i in 0u64..names.len() {
         let bind = e.tree.binds[names[names.len() - 1u64 - i].to_u64()]
-        let to = e.outside(bind.name)
+        let to = e.tree.outside(bind.name)
         e.at = bind.at
-        if to == NO_ID { let s = e.site(bind.name); let _ = e.op(.DeclareVar, 0u8, 1u8, 0u8, s) }
-        else { e.reset_added(bind.name, to)? }
+        if to == NO_ID { let s = e.site(bind.name); let _ = e.op(.DeclareVar, 0u8, if bind.tdz { 3u8 } else { 1u8 }, 0u8, s) }
+        else if e.tree.binds[to.to_u64()].kind == .Vars { e.add_absent(bind.name, to)? }
     }
     e.implicit_names(f, 0u8)?
     e.enter(f.scope)?
-    for i in names { let bind = e.tree.binds[i.to_u64()]; if bind.tdz { e.reset_added(bind.name, e.outside(bind.name))? } }
     e.statements(f.body, f.body_count)?
     e.op1(.Return, r, 0i32)
 }
-/// Where a sloppy eval's var or function goes: the binding that the innermost function around it already has, the object
-/// for that function's added variables, or NO_ID for the global object.
-fn Emitter.outside(e: Emitter, name: u32) -> u32 {
-    let s = e.tree.scopes[0u64].parent
-    while s != NO_ID {
-        let x = e.tree.scopes[s.to_u64()]
-        let b = x.first
-        while b != NO_ID {
-            if e.tree.binds[b.to_u64()].name == name { return b }
-            b = e.tree.binds[b.to_u64()].next
-        }
-        if x.vars == NO_ID || e.tree.binds[x.vars.to_u64()].kind != .With { return x.vars }
-        s = x.parent
-    }
-    NO_ID
-}
 fn Emitter.check_outside(mut e: Emitter, b: u32) {
     let bind = e.tree.binds[b.to_u64()]
-    let to = e.outside(bind.name)
+    let to = e.tree.outside(bind.name)
     e.at = bind.at
+    if to == NO_ID && bind.tdz { return }
     if to == NO_ID { let s = e.site(bind.name); let _ = e.op(if bind.kind == .Func { .DeclareFunc } else { .DeclareVar }, 0u8, 2u8, 0u8, s); return }
     let old = e.tree.binds[to.to_u64()]
     if !is_lexical(old.kind) { return }
@@ -288,13 +295,19 @@ fn Emitter.check_outside(mut e: Emitter, b: u32) {
     m.push_str("'")
     e.throw_error(.Syntax, std.text.from_utf8_lossy(m.view_of()))
 }
-/// As in QuickJS, each var declaration makes an added variable undefined again.
-fn Emitter.reset_added(mut e: Emitter, name: u32, to: u32) fails { Diag } {
-    if to == NO_ID || e.tree.binds[to.to_u64()].kind != .Vars { return }
+/// Add an undefined variable, unless an earlier eval has added it.
+fn Emitter.add_absent(mut e: Emitter, name: u32, to: u32) fails { Diag } {
     let mark = e.f.top
     let v = e.alloc()?
+    e.load_vars(to, v)
+    let found = e.alloc()?
+    let c = e.text(name)
+    e.op1(.LoadConst, found, c)
+    e.op3(.In, found, found, v)
+    let skip = e.op(.JumpTrue, found, 0u8, 0u8, 0i32)
     e.misc(v, M_UNDEF)
     e.add_variable(name, to, v)?
+    e.patch(skip)
     e.f.top = mark
 }
 fn Emitter.add_variable(mut e: Emitter, name: u32, to: u32, v: u8) fails { Diag } {
@@ -303,15 +316,24 @@ fn Emitter.add_variable(mut e: Emitter, name: u32, to: u32, v: u8) fails { Diag 
     let s = e.site(name)
     let _ = e.op(.DefField, vars, v, 0u8, s)
 }
-/// Declare a sloppy eval's top-level function, whose closure is in r[f].
-fn Emitter.function_outside(mut e: Emitter, name: u32, f: u8) fails { Diag } {
-    let to = e.outside(name)
-    if to == NO_ID { let s = e.site(name); let _ = e.op(.DeclareFunc, f, 1u8, 0u8, s) }
+/// Declare a sloppy eval's top-level function, whose closure is in r[f], or give a var the block function that ran.
+fn Emitter.function_outside(mut e: Emitter, name: u32, f: u8, block: bool) fails { Diag } {
+    let to = e.tree.outside(name)
+    if to == NO_ID { let s = e.site(name); let _ = e.op(.DeclareFunc, f, if block { 3u8 } else { 1u8 }, 0u8, s) }
     else if e.tree.binds[to.to_u64()].kind == .Vars { e.add_variable(name, to, f)? }
     else { let loc = e.locate(to); e.put(loc, f) }
 }
 
 // Running
+
+/// Run a global script from a host callback, sharing the caller's execution and compilation
+/// budgets. As with Vm.call, root any live values before reentry and propagate halts.
+pub fn Vm.eval_nested_script(mut vm: Vm, move src: Vec<u8>, name: str) -> Value needs { hb.Host } fails { Stop } {
+    vm.poll()?
+    let script = Script { name: name.clone(), src: src.clone() }
+    let entry = vm.compile_program(move src, move script, NO_ID, .None)?
+    vm.run_program(entry, UNDEF)?
+}
 
 /// Compile source text that a script supplies while it runs. The program's code lives only until the next collection
 /// unless a frame or closure uses it. Compiling a byte takes about as long as a few steps. Precondition: a safe point.
@@ -321,7 +343,13 @@ fn Vm.compile_text(mut vm: Vm, move src: Vec<u8>, params_end: u32, move env: Opt
         vm.collect()
         if !vm.heap.fits(src.len()) { fail vm.full() }
     }
-    let script = Script { name: "<input>", src: src.clone() }
+    // Generated source has its own line numbers but imports relative to the caller.
+    let name = if vm.frames.is_empty() { "<input>" } else { vm.scripts[vm.calling_script()].name.clone() }
+    let script = Script { name: move name, src: src.clone(), generated: true }
+    vm.compile_program(move src, move script, params_end, move env)?
+}
+
+priv fn Vm.compile_program(mut vm: Vm, move src: Vec<u8>, move script: Script, params_end: u32, move env: Option<Env>) -> u32 fails { Stop } {
     let (loaded, _) = vm.compile(move src, script, false, params_end, env) catch { d => {
         fail match d.kind {
             .Syntax => vm.syntax_error(script, d)

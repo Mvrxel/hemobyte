@@ -16,10 +16,17 @@ priv layer Sources: hb.Host {
             "invalid.json" => .Some(b"globalThis.before++;")
             "bad-encoding" => .Some([34, 255, 34])
             "raw" => .Some([239, 187, 191, 0, 13, 10, 237, 160, 128, 226, 130, 88])
+            "byte-relay" => .Some(b"export {default as bytes} from 'raw' with {type:'bytes'};")
+            "large-a" | "large-b" => {
+                let bytes: Vec<u8> = Vec.with_capacity(2_100_000)
+                bytes.push(255)
+                .Some(move bytes)
+            }
             "pkg/lazy-relay" => .Some(b"import defer * as ns from './counter'; export {ns};")
             "thenable" => .Some(b"before++; export function then(){throw 1} let n=1; export {n as '2', n as '10'};")
             "back" => .Some(b"import 'before'; import 'cycle'; export const value = 42;")
             "broken-link" => .Some(b"import {missing} from 'before';")
+            "broken-load" => .Some(b"import 'absent';")
             "bad-attribute" => .Some(b"export {x} from 'absent' with {other:''};")
             "two-awaits" => .Some(b"import {answer} from 'pause'; import 'other-pause'; ran = true; export {answer};")
             "other-pause" => .Some(b"runs++; await new Promise(r => {globalThis.otherWake = r});")
@@ -139,6 +146,49 @@ test "text imports preserve source units and share a cache distinct from scripts
     }
 }
 
+test "byte imports preserve invalid UTF-8 and share one intrinsic view across jobs, relays and failed graphs" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let start = r#"
+            var U8 = Uint8Array, AB = ArrayBuffer, eager, lazy;
+            Uint8Array = ArrayBuffer = function () { throw 1 };
+            import('raw', {with:{type:'bytes'}}).then(ns => eager = ns);
+            import.defer('raw', {with:{type:'bytes'}}).then(ns => lazy = ns);
+        "#
+        let _ = vm.eval(std.bytes.of_str(start), "script", false)?
+        vm.run_jobs()?
+        for src in ["import {missing} from 'raw' with {type:'bytes'};", "import 'raw' with {type:'json'};",
+                    "import 'raw' with {type:'bytes'}; import 'bad';"] {
+            let r = try vm.eval(std.bytes.of_str(src), "root", true)
+            assert r is .Err(e) && vm.describe(e).starts_with("SyntaxError:")
+        }
+        let check = r#"
+            import {bytes} from 'byte-relay';
+            import * as ns from 'raw' with {type:'bytes'};
+            import defer * as d from 'raw' with {type:'bytes'};
+            ns === eager && d === lazy && ns !== d && ns.default === bytes && d.default === bytes &&
+            bytes instanceof U8 && bytes.buffer instanceof AB && bytes.buffer.immutable &&
+            bytes.join() === '239,187,191,0,13,10,237,160,128,226,130,88'
+        "#
+        assert vm.eval(std.bytes.of_str(check), "root", true)? == hb.TRUE
+    }
+}
+
+test "byte modules charge retained host capacity once and release it after graph rollback" {
+    provide { Sources } {
+        // Either source fits alone, but keeping both vectors exceeds the limit even though each has just one byte.
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true, memory_bytes: 4_000_000 })
+        let bad = try vm.eval(b"import 'large-a' with {type:'bytes'}; import 'bad';", "main", true)
+        assert bad is .Err(e) && vm.describe(e).starts_with("SyntaxError:")
+        let first = vm.eval(b"import x from 'large-b' with {type:'bytes'}; x.length === 1 && x[0] === 255", "main", true)?
+        assert first == hb.TRUE
+        let full = try vm.eval(b"import 'large-a' with {type:'bytes'};", "retry", true)
+        assert full is .Err(e) && vm.describe(e).starts_with("InternalError: out of memory")
+        let again = vm.eval(b"import x from 'large-b' with {type:'bytes'}; x[0]", "retry", true)?
+        assert again == hb.Value.int(255)
+    }
+}
+
 test "an earlier link error takes precedence over an unsupported attribute without running bodies" {
     provide { Sources } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })
@@ -157,6 +207,57 @@ test "an earlier link error takes precedence over an unsupported attribute witho
         }
         assert vm.eval(b"before", "script", false)? == hb.Value.int(0)
         assert vm.eval(b"import 'before'; before", "root", true)? == hb.Value.int(1)
+    }
+}
+
+test "source phase loads one module and fails linking before any body runs" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var before = 0, runs = 0;", "script", false)?
+        for src in ["import 'before'; import source x from './counter'; export {x};", "import source x from 'broken-load';",
+            "import source x from 'pause';", "import source x from './main';"] {
+            let r = try vm.eval(std.bytes.of_str(src), "pkg/main", true)
+            assert r is .Err(.Thrown(v)) && vm.describe(.Thrown(v)).starts_with("SyntaxError:")
+        }
+        for src in ["import source x from 'absent';", "import source x from 'before'; import 'absent';",
+            "import source x from 'broken-load'; import 'broken-load';"] {
+            let r = try vm.eval(std.bytes.of_str(src), "pkg/main", true)
+            assert r is .Err(e) && vm.describe(e).starts_with("ReferenceError:")
+        }
+        assert vm.eval(b"before === 0 && runs === 0", "script", false)? == hb.TRUE
+        assert vm.eval(b"import source from './counter'; runs === 1 && source() === 6", "pkg/main", true)? == hb.TRUE
+    }
+}
+
+test "source phase evaluates the argument before creating a promise and rejects coercion failures" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let immediate = vm.eval(b"var token = {}, log = '', rejected; try { import.source(({get x(){throw token}}).x) } catch(e) { if (e === token) log += 'get' } var p = import.source({toString(){log += 'string'; throw token}}); p.catch(e => rejected = e); log === 'getstring' && p instanceof Promise && !rejected", "script", false)?
+        assert immediate == hb.TRUE
+        vm.run_jobs()?
+        assert vm.eval(b"rejected === token", "script", false)? == hb.TRUE
+    }
+}
+
+test "source phase rejects fresh and cached modules without replaying evaluation" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var runs = 0, a, b, c, d, e, old; import.source('./counter').catch(x => a=x); import.source('broken-load').catch(x => b=x); import.source('absent').catch(x => c=x); import('throws').catch(x => old=x);", "pkg/script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"a instanceof SyntaxError && b instanceof SyntaxError && a !== b && c instanceof ReferenceError && old.reason === 'once' && runs === 0", "script", false)? == hb.TRUE
+        let _ = vm.eval(b"import './counter'; import.source('./counter').catch(x => d=x); import.source('throws').catch(x => e=x);", "pkg/main", true)?
+        vm.run_jobs()?
+        assert vm.eval(b"runs === 1 && d instanceof SyntaxError && e instanceof SyntaxError && e !== old", "script", false)? == hb.TRUE
+    }
+}
+
+test "source phase and ordinary imports in generated code keep the original referrer" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var runs = 0, a, b, c, n; var load = eval(\"() => import.source('./counter')\"); var f = Function(\"return import.source('./counter')\"); eval(\"import('./counter')\").then(x => n=x.n); (0,eval)(\"import.source('./counter')\").catch(e => a=e);", "pkg/script", false)?
+        let _ = vm.eval(b"load().catch(e => b=e); f().catch(e => c=e);", "elsewhere/script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"runs === 1 && n === 5 && a instanceof SyntaxError && b instanceof SyntaxError && c instanceof SyntaxError", "script", false)? == hb.TRUE
     }
 }
 

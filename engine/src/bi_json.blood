@@ -4,7 +4,8 @@ namespace hb
 /// Keep nesting bounded even when a reviver or replacer keeps producing new objects.
 priv const JSON_MAX_DEPTH: u64 = 4096
 
-priv enum JsonError { Syntax(str), Internal(str), Cancelled }
+// Syntax positions are offsets into the original JS string, in UTF-16 units.
+priv enum JsonError { Syntax(str, u64), Internal(str), Cancelled }
 
 /// A single value can contain a long string or a large amount of whitespace.
 priv fn json_bulk(mut vm: Vm, units: u64) needs { hb.Host } fails { Stop } {
@@ -18,6 +19,54 @@ priv const JSON_CHUNK: u64 = (POLL_MASK + 1) * 64
     if i < next { return }
     if cancelled() { fail JsonError.Cancelled }
     next = i + JSON_CHUNK
+}
+
+// Like line_col, count code points and advance the line only on LF. Scan the
+// prefix only on failure, without transcoding the input or retaining it in e.
+@cold
+priv fn json_position(t: Text, at: u64, cancelled: () -> bool) -> (i32, i32) fails { JsonError } {
+    let line = 1i32
+    let column = 1i32
+    let next = JSON_CHUNK
+    let i = 0u64
+    while i < at {
+        json_check(i, mut next, cancelled)?
+        let c = t.unit(i)
+        i += 1
+        if c == 10 { line += 1; column = 1; continue }
+        if std.utf16.is_high_surrogate(c) && i < at && std.utf16.is_low_surrogate(t.unit(i)) { i += 1 }
+        column += 1
+    }
+    (line, column)
+}
+
+// The source location precedes the native parse frame and the JS callers.
+// A JSON module has a filename but no native callee.
+@cold
+priv fn json_syntax(mut vm: Vm, src: Value, file: str, callee: Value, msg: str, at: u64) -> Value needs { hb.Host } fails { Stop } {
+    let enabled = vm.limits.interruptible
+    let (line, column) = json_position(vm.text(src), at) { enabled && Host.cancelled() } catch { _ => fail vm.cancel_turn() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("    at $file:$line:$column\n")
+    if callee.is_obj() {
+        let name = show_data(mut vm.heap, vm.codes, callee.id().to_u64(), "name", 2)
+        out.push_str("    at ")
+        let start = out.len()
+        if name.is_str() { show_label_text(vm.text(name), mut out) }
+        if out.len() == start { out.push_str("<anonymous>") }
+        out.push_str(" (native)\n")
+    }
+    let message = Text.from_utf8(std.bytes.of_str(msg)) catch { _ => fail Stop.Halt(.Internal) }
+    let e = vm.new_error(vm.protos.errors[ErrKind.Syntax.code().to_u64()], .Some(move message))?
+    let filename = vm.new_text(Text.from_utf8(std.bytes.of_str(file)) catch { _ => fail Stop.Halt(.Internal) })?
+    vm.constant(e, "fileName", filename, PF_METHOD)?
+    vm.constant(e, "lineNumber", Value.int(line), PF_METHOD)?
+    vm.constant(e, "columnNumber", Value.int(column), PF_METHOD)?
+    let id = e.id().to_u64()
+    let prefix = vm.new_text(source_text(out.view_of()) catch { _ => fail Stop.Halt(.Internal) })?
+    let stack = vm.heap.join(prefix, vm.heap.error_stack(id)) catch { _ => fail vm.full() }
+    vm.heap.objs[id].data = stack.id()
+    e
 }
 
 /// Keep temporary storage in the budget even across callbacks and collections. The native
@@ -124,13 +173,13 @@ priv fn json_escape(t: Text, mut i: u64) -> u16 fails { JsonError } {
         'u' => {
             let u: u16 = 0
             for j in i..i + 4 {
-                let .Some(d) = std.enc.hex_nibble(json_ascii(t, j)) else { fail JsonError.Syntax("Bad Unicode escape") }
+                let .Some(d) = std.enc.hex_nibble(json_ascii(t, j)) else { fail JsonError.Syntax("Bad Unicode escape", j) }
                 u = u * 16 + d.to_u16()
             }
             i += 4
             u
         }
-        _ => fail JsonError.Syntax("Bad escaped character")
+        _ => fail JsonError.Syntax("Bad escaped character", i - 1)
     }
 }
 
@@ -150,8 +199,9 @@ priv fn json_string(t: Text, mut i: u64, limit: u64, decode: bool, cancelled: ()
             if escaped { return json_finish(move out) }
             return t.slice(start, i - 1)
         }
-        if c < 32 { fail JsonError.Syntax("Bad control character in string literal") }
+        if c < 32 { fail JsonError.Syntax("Bad control character in string literal", i - 1) }
         if c == 92 {
+            if i == t.len() { break }
             if !decode { let _ = json_escape(t, mut i)?; continue }
             if !escaped {
                 let copy_next = start + JSON_CHUNK
@@ -164,29 +214,38 @@ priv fn json_string(t: Text, mut i: u64, limit: u64, decode: bool, cancelled: ()
             out.put(json_escape(t, mut i)?)?
         } else if escaped { out.put(c)? }
     }
-    fail JsonError.Syntax("Unexpected end of JSON input")
+    // QuickJS reports an unterminated string at its opening quote.
+    fail JsonError.Syntax("Unexpected end of JSON input", start - 1)
 }
 
 priv fn json_digits(t: Text, mut i: u64, cancelled: () -> bool) fails { JsonError } {
-    let start = i
     let next = i + JSON_CHUNK
     while std.text.is_ascii_digit(json_ascii(t, i)) {
         json_check(i, mut next, cancelled)?
         i += 1
     }
-    if i == start { fail JsonError.Syntax("expecting a digit") }
 }
 
 priv fn json_scan_number(t: Text, mut i: u64, cancelled: () -> bool) fails { JsonError } {
     if json_ascii(t, i) == '-' { i += 1 }
-    if json_ascii(t, i) == '0' {
+    let first = json_ascii(t, i)
+    if !std.text.is_ascii_digit(first) {
+        // The reference writes one UTF-8 byte with %c, including a NUL at EOF.
+        if i == t.len() || t.unit(i) == 0 { fail JsonError.Syntax("Unexpected token '", i) }
+        let c = if first == 0 { "�" } else { std.text.from_utf8_lossy([first]) }
+        fail JsonError.Syntax("Unexpected token '$c'", i)
+    }
+    if first == '0' && std.text.is_ascii_digit(json_ascii(t, i + 1)) { fail JsonError.Syntax("Unexpected number", i) }
+    json_digits(t, mut i, cancelled)?
+    if json_ascii(t, i) == '.' {
         i += 1
-        if std.text.is_ascii_digit(json_ascii(t, i)) { fail JsonError.Syntax("Unexpected number") }
-    } else { json_digits(t, mut i, cancelled)? }
-    if json_ascii(t, i) == '.' { i += 1; json_digits(t, mut i, cancelled)? }
+        if !std.text.is_ascii_digit(json_ascii(t, i)) { fail JsonError.Syntax("Unterminated fractional number", i) }
+        json_digits(t, mut i, cancelled)?
+    }
     if json_ascii(t, i) == 'e' || json_ascii(t, i) == 'E' {
         i += 1
         if json_ascii(t, i) == '+' || json_ascii(t, i) == '-' { i += 1 }
+        if !std.text.is_ascii_digit(json_ascii(t, i)) { fail JsonError.Syntax("Exponent part is missing a number", i) }
         json_digits(t, mut i, cancelled)?
     }
 }
@@ -204,16 +263,54 @@ priv fn json_number(t: Text, mut i: u64, cancelled: () -> bool) -> Value fails {
         }
         std.num.parse_f64_bytes(digits) ?? std.f64.NAN
     }
-    if x.is_nan() { fail JsonError.Syntax("invalid JSON number") }
+    if x.is_nan() { fail JsonError.Syntax("invalid JSON number", start) }
     Value.num(x)
 }
 
+priv fn json_ident(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '$'
+}
+
+// JSON identifiers are ASCII. JS_ThrowError2 truncates the diagnostic to 255 bytes.
+@cold
+priv fn json_unexpected(t: Text, at: u64) -> JsonError {
+    if at == t.len() { return JsonError.Syntax("Unexpected end of JSON input", at) }
+    if t.unit(at) >= 128 { return JsonError.Syntax("unexpected character", at) }
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("unexpected token: '")
+    let first = json_ascii(t, at)
+    if first != 0 { msg.push_byte(first) }
+    if json_ident(first) {
+        let i = at + 1
+        while msg.len() < 255 && json_ident(json_ascii(t, i)) {
+            msg.push_byte(json_ascii(t, i))
+            i += 1
+        }
+    }
+    if msg.len() < 255 { msg.push_byte('\'') }
+    JsonError.Syntax(std.text.from_utf8_lossy(msg.view_of()), at)
+}
+
 priv fn json_literal(t: Text, mut i: u64, name: str, v: Value) -> Value fails { JsonError } {
+    let start = i
     for j in 0..name.len() {
-        if json_ascii(t, i) != name.byte(j) { fail JsonError.Syntax("unexpected token") }
+        if json_ascii(t, i) != name.byte(j) { fail json_unexpected(t, start) }
         i += 1
     }
+    if json_ident(json_ascii(t, i)) { fail json_unexpected(t, start) }
     v
+}
+
+// QuickJS scans one token ahead. A malformed token takes precedence over a
+// missing delimiter or trailing data; valid input never needs this second scan.
+@cold
+priv fn json_expected(t: Text, at: u64, message: str, cancelled: () -> bool) fails { JsonError } {
+    let i = at
+    let c = json_ascii(t, i)
+    if c == '"' { let _ = json_string(t, mut i, 0, false, cancelled)? }
+    else if c == '-' || std.text.is_ascii_digit(c) { json_scan_number(t, mut i, cancelled)? }
+    else if at < t.len() && t.unit(at) >= 128 { fail JsonError.Syntax("unexpected character", at) }
+    fail JsonError.Syntax(message.clone(), at)
 }
 
 /// Exactly one primitive token: no containers, surrounding whitespace or trailing data.
@@ -232,7 +329,7 @@ priv fn json_raw_token(t: Text, cancelled: () -> bool) -> bool fails { JsonError
 priv fn json_raw(mut vm: Vm, input: Value, cancelled: () -> bool) -> Value needs { hb.Host } fails { Stop, JsonError } {
     let text = vm.to_string(input)?
     json_bulk(mut vm, vm.heap.text_len(text))?
-    let valid = json_raw_token(vm.text(text), cancelled) catch { JsonError.Syntax(_) => false, _ => ? }
+    let valid = json_raw_token(vm.text(text), cancelled) catch { JsonError.Syntax(_, _) => false, _ => ? }
     if !valid { fail vm.error(.Syntax, "invalid rawJSON string") }
     let o = vm.new_object(.RawJSON, NULL)?
     vm.constant(o, "rawJSON", text, PF_ENUM)?
@@ -271,11 +368,11 @@ priv struct JsonSource { value: Value, start: u32, end: u32 }
 priv fn json_slot(obj: Value, key: Key) -> u64 { (obj.id().to_u64() << 32u64) | key.raw.to_u64() }
 
 /// Attach each child immediately. The rooted result keeps all open containers live without an AST.
-priv fn json_parse(mut vm: Vm, input: Value, reviver: Value, cancelled: () -> bool) -> Value needs { hb.Host } fails { Stop, JsonError } {
-    let src = vm.to_string(input)?
+priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool) -> Value needs { hb.Host } fails { Stop, JsonError } {
     vm.root(src)
     json_bulk(mut vm, vm.heap.text_len(src))?
     let limit = vm.heap.limit
+    defer { vm.heap.limit = limit }
     let track = vm.is_callable(reviver)
     let records: Map<u64, JsonSource> = Map.new()
     let duplicates: Vec<(u64, JsonSource)> = []
@@ -311,16 +408,16 @@ priv fn json_parse(mut vm: Vm, input: Value, reviver: Value, cancelled: () -> bo
                 continue
             }
             if p.count != 0 {
-                if c != ',' { fail JsonError.Syntax("expecting ',' or end of container") }
+                if c != ',' { json_expected(vm.text(src), i, if p.array { "expecting ']'" } else { "expecting '}'" }, cancelled)? }
                 i += 1
                 c = json_space(vm.text(src), mut i, cancelled)?
             }
             holder = p.obj
             if p.array { key = vm.array_index_key(p.count)? }
             else {
-                if c != '"' { fail JsonError.Syntax("expecting property name") }
+                if c != '"' { json_expected(vm.text(src), i, "expecting property name", cancelled)? }
                 let name = json_string(vm.text(src), mut i, limit, true, cancelled)?
-                if json_space(vm.text(src), mut i, cancelled)? != ':' { fail JsonError.Syntax("expecting ':'") }
+                if json_space(vm.text(src), mut i, cancelled)? != ':' { json_expected(vm.text(src), i, "expecting ':'", cancelled)? }
                 i += 1
                 key = vm.key_of_text(move name)?
                 if track && p.count < 8 {
@@ -347,10 +444,7 @@ priv fn json_parse(mut vm: Vm, input: Value, reviver: Value, cancelled: () -> bo
             't' => json_literal(vm.text(src), mut i, "true", TRUE)?
             'f' => json_literal(vm.text(src), mut i, "false", FALSE)?
             _ if c == '-' || std.text.is_ascii_digit(c) => json_number(vm.text(src), mut i, cancelled)?
-            _ => {
-                if i == vm.text(src).len() { fail JsonError.Syntax("Unexpected end of JSON input") }
-                fail JsonError.Syntax("unexpected token")
-            }
+            _ => fail json_unexpected(vm.text(src), i)
         }
         json_root(mut vm, v)
         if holder != UNDEF {
@@ -374,7 +468,7 @@ priv fn json_parse(mut vm: Vm, input: Value, reviver: Value, cancelled: () -> bo
         }
     }
     let _ = json_space(vm.text(src), mut i, cancelled)?
-    if i != vm.text(src).len() { fail JsonError.Syntax("unexpected data at the end") }
+    if i != vm.text(src).len() { json_expected(vm.text(src), i, "unexpected data at the end", cancelled)? }
     if !track { return result }
     json_revive(mut vm, root, reviver, src, records)?
 }
@@ -701,6 +795,7 @@ pub fn json_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
     let limit = vm.heap.limit
     defer { vm.heap.limit = limit }
     let value = vm.arg(c, 0)
+    if index == 0 { value = vm.to_string(value)? }
     let callback = vm.arg(c, 1)
     let space = vm.arg(c, 2)
     let enabled = vm.limits.interruptible
@@ -713,7 +808,7 @@ pub fn json_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
             _ => fail vm.unsupported("JSON")
         }
     } catch {
-        JsonError.Syntax(msg) => fail vm.error(.Syntax, msg)
+        JsonError.Syntax(msg, at) => fail Stop.Throw(json_syntax(mut vm, value, "<input>", c.callee, msg, at)?)
         JsonError.Internal(msg) => fail vm.error(.Internal, msg)
         JsonError.Cancelled => fail vm.cancel_turn()
         _ => ?

@@ -15,7 +15,8 @@ print((function (arguments = 1) { var arguments; return arguments; })());
 print((function (a = 1) { { var arguments; } return arguments.length; })(1, 2));
 print((function (a = arguments) { var arguments = 2; return typeof a + arguments; })());
 
-// An eval's var assigns only to a variable that the function declares. An assignment always reaches it.
+// In both QuickJS pins, an eval's var assigns only to a variable that the function declares. The specification has it always
+// assign, so a conforming engine prints number first. An assignment always reaches the variable.
 print((function () { eval("var arguments = 2"); return typeof arguments; })());
 print((function () { var arguments; eval("var arguments = 2"); return typeof arguments; })());
 print((function () { var arguments; (() => { eval("var arguments = 2"); })(); return typeof arguments; })());
