@@ -391,6 +391,20 @@ fn Vm.get_known(mut vm: Vm, o: Value, first: u64) -> Value needs { hb.Host } fai
     v
 }
 
+/// Where a store to k in objects of this shape is remembered for every SetField.
+@inline fn stored_site(shape: u32, k: Key) -> u64 { seen_site(shape, k) + SEEN }
+
+/// Give object id the new property that site remembers. False when there is no memory for it.
+@inline fn Vm.add_known(mut vm: Vm, id: u32, site: Site, v: Value) -> bool {
+    let i = id.to_u64()
+    let room = try Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.objs[i].slots, 1u64)
+    if room is .Err(_) { return false }
+    vm.heap.objs[i].slots.push(v)
+    vm.heap.objs[i].shape = site.next_shape
+    vm.heap.touch(id)
+    true
+}
+
 /// r[a].S = v
 fn Vm.store_field(mut vm: Vm, o: Value, s: u64, v: Value, strict: bool) needs { hb.Host } fails { Stop } {
     let site = vm.sites[s]
@@ -400,10 +414,7 @@ fn Vm.store_field(mut vm: Vm, o: Value, s: u64, v: Value, strict: bool) needs { 
     let before = vm.heap.objs[i].shape
     if site.shape == before && site.next_shape != NO_ID && site.epoch == vm.heap.proto_epoch {
         // The property is new, as it was last time, and nothing on the prototype chain has changed since.
-        Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.objs[i].slots, 1u64) catch { _ => fail vm.full() }
-        vm.heap.objs[i].slots.push(v)
-        vm.heap.objs[i].shape = site.next_shape
-        vm.heap.touch(o.id())
+        if !vm.add_known(o.id(), site, v) { fail vm.full() }
         return
     }
     let count = vm.heap.objs[i].slots.len()
@@ -413,11 +424,25 @@ fn Vm.store_field(mut vm: Vm, o: Value, s: u64, v: Value, strict: bool) needs { 
     let slot = vm.heap.shapes[after.to_u64()].slot(site.key)
     if slot == NO_ID || vm.heap.shapes[after.to_u64()].flags[slot.to_u64()] & (PF_WRITE | PF_ACCESSOR) != PF_WRITE { return }
     if vm.heap.objs[i].class == .Array && site.key == K_LENGTH { return }
-    if after == before && vm.heap.objs[i].slots.len() == count {
-        vm.sites[s] = Site { key: site.key, shape: after, slot, holder: NO_ID, epoch: 0u32, next_shape: NO_ID }
-    } else if shared && !vm.heap.shapes[after.to_u64()].dictionary && vm.heap.objs[i].slots.len() == count + 1u64 && slot.to_u64() == count {
-        vm.sites[s] = Site { key: site.key, shape: before, slot, holder: NO_ID, epoch: vm.heap.proto_epoch, next_shape: after }
+    let now = Site { key: site.key, shape: before, slot, holder: NO_ID, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
+    if after != before || vm.heap.objs[i].slots.len() != count {
+        if !shared || vm.heap.shapes[after.to_u64()].dictionary || vm.heap.objs[i].slots.len() != count + 1u64 || slot.to_u64() != count { return }
+        now.next_shape = after
     }
+    if vm.sites[s].shape != NO_ID { vm.sites[stored_site(before, site.key)] = now }
+    vm.sites[s] = now
+}
+
+/// Define r[a].S = v in an object literal. What the site remembers says nothing about setters that a store would meet.
+fn Vm.define_field(mut vm: Vm, o: Value, s: u64, v: Value) needs { hb.Host } fails { Stop } {
+    let i = o.id().to_u64()
+    let k = vm.sites[s].key
+    let before = vm.heap.objs[i].shape
+    let count = vm.heap.objs[i].slots.len()
+    let _ = vm.define(o, k, v, PF_DATA)?
+    let after = vm.heap.objs[i].shape
+    if vm.heap.objs[i].class != .Object || after == before || vm.heap.shapes[after.to_u64()].dictionary || vm.heap.objs[i].slots.len() != count + 1u64 { return }
+    vm.sites[s] = Site { key: k, shape: before, slot: count.to_u32(), holder: NO_ID, epoch: 0u32, next_shape: after }
 }
 
 // Script-level names
