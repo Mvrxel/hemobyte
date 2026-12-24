@@ -1,0 +1,147 @@
+/// Insertion-ordered storage shared by Map and Set. A Set stores its member in key alone.
+namespace hb
+
+/// next links entries with the same bucket. A deleted entry retains only its position and serial.
+@derive(Copy)
+pub struct CollectionEntry { key: Value, value: Value, serial: u64, hash: u32, next: u32 }
+
+/// Insertion serials survive clear and compaction, so an iterator can recover its position after either.
+pub struct Collection { entries: Vec<CollectionEntry>, index: Vec<u32>, size: u32, serial: u64 }
+
+pub fn Collection.new() -> Collection { Collection { entries: [], index: [], size: 0u32, serial: 0u64 } }
+
+pub fn Collection.heap_bytes(c: Collection) -> u64 {
+    std.mem.size_of<Collection>() + c.entries.cap() * std.mem.size_of<CollectionEntry>() + c.index.cap() * std.mem.size_of<u32>()
+}
+
+/// SameValueZero also determines which representation of zero a callback or iterator sees.
+pub fn collection_key(k: Value) -> Value {
+    if !k.is_double() { return k }
+    let x = k.as_num()
+    if x == 0.0 { Value.int(0) } else { Value.num(x) }
+}
+
+/// Hash contents without interning strings: dropping the key must let the string die.
+priv fn Heap.collection_hash(mut h: Heap, k: Value) -> u32 {
+    if k.is_str() { return h.text(k).hash() }
+    let bits = if k.is_big() { h.big(k).hash() } else { k.raw }
+    let x = (bits ^ (bits >> 32)).to_u32()
+    let y = (x ^ (x >> 16)).wrapping_mul(0x9e37_79b1u32)
+    y ^ (y >> 16)
+}
+
+@inline priv fn Collection.bucket(c: Collection, hash: u32) -> u64 { hash.to_u64() & (c.index.len() - 1) }
+
+/// Slot and predecessor within its chain. d is the collection's Obj.data throughout.
+priv fn Heap.collection_find(mut h: Heap, d: u64, k: Value, hash: u32) -> (u32, u32) {
+    if h.collections[d].size == 0 { return (NO_ID, NO_ID) }
+    let prev = NO_ID
+    let slot = h.collections[d].index[h.collections[d].bucket(hash)]
+    while slot != NO_ID {
+        let e = h.collections[d].entries[slot.to_u64()]
+        if e.hash == hash && h.same(e.key, k) { return (slot, prev) }
+        prev = slot
+        slot = e.next
+    }
+    (NO_ID, NO_ID)
+}
+
+/// A stored undefined and an absent key must be distinguishable even in a Set.
+pub fn Heap.collection_get(mut h: Heap, d: u64, key: Value) -> Option<Value> {
+    let k = collection_key(key)
+    let (slot, _) = h.collection_find(d, k, h.collection_hash(k))
+    if slot == NO_ID { .None } else { .Some(h.collections[d].entries[slot.to_u64()].value) }
+}
+
+priv fn Collection.link(mut c: Collection, at: u64) {
+    let bucket = c.bucket(c.entries[at].hash)
+    c.entries[at].next = c.index[bucket]
+    c.index[bucket] = at.to_u32()
+}
+
+/// At least a quarter dead: reuse storage. Otherwise double both buffers with one charge, so a
+/// refused growth leaves the original table and its iteration order intact.
+priv fn Heap.collection_room(mut h: Heap, d: u64) fails { Full } {
+    let cap = h.collections[d].entries.cap()
+    if h.collections[d].entries.len() < cap { return }
+    if cap == 0 || h.collections[d].size.to_u64() * 4 > cap * 3 {
+        let n = std.num.max(4u64, cap * 2)
+        if n > NO_ID.to_u64() { fail Full {} }
+        h.charge((n - cap) * (std.mem.size_of<CollectionEntry>() + std.mem.size_of<u32>()))?
+        h.collections[d].entries.reserve(n - cap)
+        h.collections[d].index = Vec.filled(n, NO_ID)
+    } else {
+        for i in 0..cap { h.collections[d].index[i] = NO_ID }
+    }
+    let dst: u64 = 0
+    for i in 0..cap {
+        let e = h.collections[d].entries[i]
+        if e.key == HOLE { continue }
+        h.collections[d].entries[dst] = e
+        h.collections[d].link(dst)
+        dst += 1
+    }
+    h.collections[d].entries.truncate(dst)
+}
+
+pub fn Heap.collection_put(mut h: Heap, d: u64, key: Value, value: Value) fails { Full } {
+    let k = collection_key(key)
+    let hash = h.collection_hash(k)
+    let (slot, _) = h.collection_find(d, k, hash)
+    if slot != NO_ID {
+        h.collections[d].entries[slot.to_u64()].value = value
+        return
+    }
+    h.collection_room(d)?
+    let at = h.collections[d].entries.len()
+    h.collections[d].serial += 1
+    h.collections[d].entries.push(CollectionEntry { key: k, value, serial: h.collections[d].serial, hash, next: NO_ID })
+    h.collections[d].link(at)
+    h.collections[d].size += 1
+}
+
+pub fn Heap.collection_delete(mut h: Heap, d: u64, key: Value) -> bool {
+    let k = collection_key(key)
+    let hash = h.collection_hash(k)
+    let (slot, prev) = h.collection_find(d, k, hash)
+    if slot == NO_ID { return false }
+    let next = h.collections[d].entries[slot.to_u64()].next
+    if prev == NO_ID { h.collections[d].index[h.collections[d].bucket(hash)] = next }
+    else { h.collections[d].entries[prev.to_u64()].next = next }
+    h.collections[d].entries[slot.to_u64()].key = HOLE
+    h.collections[d].entries[slot.to_u64()].value = UNDEF
+    h.collections[d].size -= 1
+    true
+}
+
+pub fn Collection.clear(mut c: Collection) {
+    c.entries = []
+    c.index = []
+    c.size = 0
+}
+
+/// A cursor holds no references into either buffer. Usually the next slot is still correct. After
+/// compaction or clear, find the first surviving insertion later than the last one returned.
+pub fn Collection.next(c: Collection, mut it: Iter) -> Option<CollectionEntry> {
+    if it.target == UNDEF { return .None }
+    let n = c.entries.len()
+    let i = it.index
+    if i > n || (i != 0 && c.entries[i - 1].serial != it.serial) {
+        i = 0
+        let end = n
+        while i < end {
+            let mid = (i + end) / 2
+            if c.entries[mid].serial <= it.serial { i = mid + 1 } else { end = mid }
+        }
+    }
+    while i < n {
+        let e = c.entries[i]
+        i += 1
+        if e.key == HOLE { continue }
+        it.serial = e.serial
+        it.index = i
+        return .Some(e)
+    }
+    it.target = UNDEF
+    .None
+}

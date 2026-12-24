@@ -1,0 +1,125 @@
+namespace hb
+
+priv fn cursor(target: Value) -> Iter { Iter { target, serial: 0, index: 0, kind: 16 } }
+
+test "collections: SameValueZero normalizes only numeric keys" {
+    let h = Heap.new(0)
+    let map = h.add_collection(.Map, NULL)?
+    let d = h.objs[map.id().to_u64()].data.to_u64()
+    let pos = Value { raw: 0x7ff8_0000_0000_0000 }
+    let neg = Value { raw: 0xfff8_0000_0000_0000 }
+    h.collection_put(d, Value.f64(-0.0), Value.f64(-0.0))?
+    h.collection_put(d, Value.int(1), FALSE)?
+    h.collection_put(d, Value.f64(1.0), TRUE)?
+    h.collection_put(d, pos, NULL)?
+    h.collection_put(d, neg, UNDEF)?
+    h.collection_put(d, UNDEF, pos)?
+    assert h.collections[d].size == 4
+    assert h.collection_get(d, Value.int(0)) is .Some(z) && z == Value.f64(-0.0)
+    assert h.collection_get(d, Value.int(1)) is .Some(one) && one == TRUE
+    assert h.collection_get(d, pos) is .Some(n) && n == UNDEF
+    assert h.collection_get(d, UNDEF) is .Some(v) && v == pos
+    assert h.collection_get(d, TRUE).is_none() && h.collection_get(d, NULL).is_none()
+    let it = cursor(map)
+    assert h.collections[d].next(mut it) is .Some(first) && first.key == Value.int(0)
+    assert h.collection_delete(d, Value.f64(0.0)) && !h.collection_delete(d, Value.f64(-0.0))
+    assert h.collection_delete(d, pos) && h.collection_get(d, neg).is_none()
+}
+
+test "collections: equal ropes match, distinct equal-hash strings and objects do not" {
+    let h = Heap.new(0)
+    let set = h.add_collection(.Set, NULL)?
+    let d = h.objs[set.id().to_u64()].data.to_u64()
+    let part = h.add_text(move Text.Latin1(Vec.filled(65, 'x')))?
+    let rope = h.join(part, part)?
+    let flat = h.add_text(move Text.Latin1(Vec.filled(130, 'x')))?
+    let a = h.add_text(move Text.Utf16([257, 264]))?
+    let b = h.add_text(move Text.Utf16([258, 1]))?
+    let c = h.add_text(move Text.Utf16([256, 527]))?
+    assert h.flat(a).hash() == h.flat(b).hash() && h.flat(c).hash() == h.flat(a).hash()
+    let x = h.add_object(.Object, NULL, NO_ID)?
+    let y = h.add_object(.Object, NULL, NO_ID)?
+    for k in [rope, flat, a, b, c, x, y] { h.collection_put(d, k, UNDEF)? }
+    assert h.collections[d].size == 6
+    assert h.collection_delete(d, flat) && h.collection_get(d, rope).is_none()
+    assert h.collection_delete(d, b) && h.collection_get(d, a).is_some() && h.collection_get(d, c).is_some()
+    assert h.collection_delete(d, c) && h.collection_get(d, a).is_some()
+    assert h.collection_delete(d, x) && h.collection_get(d, y).is_some()
+}
+
+test "collections: paused cursors survive compaction, reinsertion, clear and exhaustion" {
+    let h = Heap.new(0)
+    let map = h.add_collection(.Map, NULL)?
+    let d = h.objs[map.id().to_u64()].data.to_u64()
+    for i in 0i32..8i32 { h.collection_put(d, Value.int(i), NULL)? }
+    let a = cursor(map)
+    let b = cursor(map)
+    for i in 0i32..4i32 { assert h.collections[d].next(mut a) is .Some(e) && e.key == Value.int(i) }
+    assert h.collections[d].next(mut b).is_some()
+    for i in [0i32, 1i32, 4i32, 7i32] { assert h.collection_delete(d, Value.int(i)) }
+    h.collection_put(d, Value.int(5), TRUE)?
+    h.collection_put(d, Value.int(0), FALSE)?
+    assert h.collections[d].entries.len() == 5
+    assert h.collections[d].next(mut b) is .Some(two) && two.key == Value.int(2)
+    assert h.collections[d].next(mut a) is .Some(five) && five.key == Value.int(5) && five.value == TRUE
+    for i in [6i32, 0i32] { assert h.collections[d].next(mut a) is .Some(e) && e.key == Value.int(i) }
+    assert h.collections[d].next(mut a).is_none() && a.target == UNDEF
+    h.collections[d].clear()
+    for i in 10i32..15i32 { h.collection_put(d, Value.int(i), UNDEF)? }
+    assert h.collections[d].next(mut a).is_none()
+    for i in 10i32..15i32 { assert h.collections[d].next(mut b) is .Some(e) && e.key == Value.int(i) }
+    h.collections[d].clear()
+    assert h.collections[d].next(mut b).is_none() && b.target == UNDEF
+}
+
+test "collections: capacity is charged before growth, not on overwrite or compaction" {
+    let h = Heap.new(0)
+    let set = h.add_collection(.Set, NULL)?
+    let d = h.objs[set.id().to_u64()].data.to_u64()
+    let base = h.bytes
+    let empty = h.collections[d].heap_bytes()
+    assert empty == std.mem.size_of<Collection>()
+    for i in 0i32..1024i32 {
+        h.collection_put(d, Value.int(i), UNDEF)?
+        assert h.bytes - base == h.collections[d].heap_bytes() - empty
+    }
+    let used = h.bytes
+    h.limit = used
+    assert (try h.collection_put(d, TRUE, UNDEF)).is_err()
+    assert h.collections[d].size == 1024 && h.collection_get(d, TRUE).is_none() && h.bytes == used
+    for i in 0i32..1024i32 { h.collection_put(d, Value.int(i), UNDEF)? }
+    for i in 0i32..512i32 { assert h.collection_delete(d, Value.int(i)) }
+    for i in 0i32..10000i32 {
+        let k = Value.int(-1 - i)
+        h.collection_put(d, k, UNDEF)?
+        assert h.collection_delete(d, k)
+    }
+    assert h.bytes == used && h.collections[d].size == 512
+    for i in 512i32..1024i32 { assert h.collection_get(d, Value.int(i)).is_some() }
+}
+
+test "collections: an iterator keeps live keys and values, not removed keys or an exhausted target" {
+    let h = Heap.new(0)
+    let map = h.add_collection(.Map, NULL)?
+    let d = h.objs[map.id().to_u64()].data.to_u64()
+    let it = h.add_iter(NULL, cursor(map))?
+    let i = h.objs[it.id().to_u64()].data.to_u64()
+    let key = h.add_text(move Text.Latin1(std.bytes.of_str("temporary")))?
+    let value = h.add_array(NULL, [map])?
+    let a = h.add_big(move std.bigint.BigInt.from_i64(-42))?
+    let b = h.add_big(move std.bigint.BigInt.from_i64(-42))?
+    h.collection_put(d, key, value)?
+    h.collection_put(d, a, FALSE)?
+    h.collection_put(d, b, TRUE)?
+    assert a != b && h.collections[d].size == 2 && h.collection_get(d, a) is .Some(v) && v == TRUE
+    assert h.collection_get(d, Value.int(-42)).is_none()
+    h.begin(); h.mark(it); h.finish()
+    assert h.is_live(map) && h.is_live(key) && h.is_live(value) && h.is_live(a) && !h.is_live(b)
+    assert h.collection_delete(d, key)
+    h.begin(); h.mark(it); h.finish()
+    assert !h.is_live(key) && !h.is_live(value) && h.is_live(a)
+    assert h.collections[d].next(mut h.iters[i]) is .Some(e) && e.key == a
+    assert h.collections[d].next(mut h.iters[i]).is_none()
+    h.begin(); h.mark(it); h.finish()
+    assert h.is_live(it) && !h.is_live(map) && !h.is_live(a)
+}
