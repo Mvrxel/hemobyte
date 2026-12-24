@@ -1,5 +1,22 @@
 # Performance history
 
+## Round 2: reclaiming scripts and temporary roots
+
+Accepted `a837705` over `4e9ee40`. The VM now retains a script only while a live function or frame can reach it, and discards temporary operands on a throw. Repeated evaluation took 24.8% less wall time across the two workloads (speedup 1.329×, 95% interval 1.305–1.407×). A getter throwing during spread no longer pinned hundreds of thousands of temporary objects. All 258 differential observations were unchanged, as were all 2,078 smoke outcomes and all five agent traces.
+
+| Engine | 20k small evals, ms | 128 large evals, ms | Reuse peak MiB | Throwing spread, ms | Spread peak MiB | Addition without throws, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| First `87adcad` | 99.93 | 177.49 | 132.9 | 278.64 | 160.4 | Unsupported |
+| Previous `4e9ee40` | 114.76 | 181.64 | 134.9 | 287.22 | 162.4 | 418.55 |
+| `a837705` | 98.77 | 119.40 | 10.0 | 151.46 | 5.5 | 401.12 |
+| QuickJS | 78.28 | 185.00 | 4.5 | 122.33 | 4.1 | 188.67 |
+| QuickJS-NG | 70.97 | 100.35 | 4.8 | 260.19 | 3.2 | 171.85 |
+| PsychoScript (adapted) | unavailable | unavailable | unavailable | 261.68 | 116.4 | 351.22 |
+
+The [reuse run](round02-reuse.json.gz) uses 15 interleaved trials and fresh copies of a short script, with a 1 MiB comment in the large version. See [build commands](../docs/benchmark.md#reuse-one-context-across-evaluations). The [exception and interpreter run](round02-roots.json.gz) uses 12 trials, plus three memory runs and two warmups in both sets. The five interpreter controls together were unchanged (0.930× to 0.931× QuickJS). Calls took 1.7% longer and arrays 3.0% longer, both within noise. Next: bypass ordinary array prototype searches only when a guard proves they are unnecessary.
+
+Use the harness at `0c24d78` and each report's command. `previous` and `current` are the revisions above; `code` is `4e9ee40` plus [code reclamation only](round02-code.patch.gz). All used `--release`. **Exclude `first` on `throw-add` and any averages containing it**: the original script counted a TypeError from missing `repeat` as the expected throw. The getter in `throw-spread` did execute. Subsequent scripts check the thrown value too.
+
 ## Round 1: sliding calls win, floating-point arithmetic regresses
 
 Two Opus interpreter loops competed on `7f7bb72`. Both stayed inside the interpreter for ordinary calls. The sliding window also handled object receivers in the loop. It cut call time by 34.3% versus full LTO alone, but took 14.2% longer on floats and 4.4% longer on integers. The fixed window regressed 17.8% on floats. Neither change landed. Next: reduce register pressure and retest on the expanded language implementation.
