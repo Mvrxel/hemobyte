@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Fetch the pinned reference sources and build the reference engines. See docs/references.md.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+[[ $# -gt 0 ]] || set -- quickjs quickjs-ng test262 psychoscript
+for target; do
+    case $target in
+        quickjs|quickjs-ng|test262|psychoscript) ;;
+        *) echo "usage: $0 [quickjs] [quickjs-ng] [test262] [psychoscript]" >&2; exit 2 ;;
+    esac
+done
+
+# Upstream build systems read these, which would make the binaries differ from the recorded flags.
+unset CFLAGS CPPFLAGS LDFLAGS EXTRA_LIBS CROSS_PREFIX MAKEFLAGS "${!CONFIG_@}" "${!QJS_@}"
+unset BLOOD_CPU BLOOD_LTO BLOOD_NO_LTO BLOOD_TOOLCHAIN
+# A damaged checkout must fail instead of resolving to the hemobyte repository above it.
+export GIT_CEILING_DIRECTORIES=$PWD/.deps
+mkdir -p .deps build
+clang_version=$(clang-19 --version | head -n 1)
+
+checkout() {
+    local dir=.deps/$target
+    repository=https://github.com/$1 revision=$2
+    [[ -d $dir/.git ]] || git init -q "$dir"
+    if [[ $(git -C "$dir" rev-parse -q --verify HEAD) != "$revision" ]]; then
+        git -C "$dir" fetch -q --depth 1 "$repository" "$revision"
+        git -C "$dir" checkout -q --detach "$revision"
+    fi
+    if [[ -n $(git -C "$dir" status --porcelain --untracked-files=no) ]]; then
+        echo "$dir has local changes" >&2
+        exit 1
+    fi
+}
+
+publish() {
+    cmp -s "$1" "$2" || install -m 755 "$1" "$2"
+}
+
+program='let sum = 0
+for (let i = 0; i < 1000; i++) sum += (i % 7) * 0.5
+const keys = [...new Map([["b", 2], ["a", 1]]).keys()].sort().join("")
+console.log(keys + " " + sum + " " + "x1y22".replace(/\d+/g, (d) => d * 2) + " " + 2n ** 64n)'
+
+smoke() {
+    if [[ $1 != 'ab 1498.5 x2y44 18446744073709551616' ]]; then
+        echo "$target smoke test printed: $1" >&2
+        exit 1
+    fi
+}
+
+# Arguments are key=value pairs. Other targets' records survive only while the machine is the same.
+record() {
+    python3 - "$target" "repository=$repository" "revision=$revision" "$@" <<'EOF'
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+path = Path('build/references.json')
+machine = json.loads(subprocess.check_output([sys.executable, 'tools/machine.py']))
+old = json.loads(path.read_text()) if path.exists() else {}
+references = old['references'] if old.get('machine') == machine else {}
+entry = dict(pair.split('=', 1) for pair in sys.argv[2:])
+if 'binary' in entry:
+    entry['sha256'] = hashlib.sha256(Path(entry['binary']).read_bytes()).hexdigest()
+references[sys.argv[1]] = entry
+temporary = path.with_suffix('.tmp')
+temporary.write_text(json.dumps({'machine': machine, 'references': references}, indent=2, sort_keys=True) + '\n')
+temporary.replace(path)
+EOF
+}
+
+for target; do
+    start=$SECONDS
+    case $target in
+        quickjs)
+            checkout bellard/quickjs 6daaa0f12ac4614ffe81376f6f86cc962d4693e7
+            make=(make -C .deps/quickjs CONFIG_CLANG=y CC=clang-19 HOST_CC=clang-19 AR=llvm-ar-19)
+            "${make[@]}" -s -j"$(nproc)" qjs
+            publish .deps/quickjs/qjs build/qjs
+            smoke "$(build/qjs -e "$program")"
+            commands=$("${make[@]}" -Bn qjs)
+            record binary=build/qjs "version=$(< .deps/quickjs/VERSION)" "compiler=$clang_version" \
+                "build=${make[*]} qjs" \
+                "compile=$(grep -F -- ' -o .obj/quickjs.o ' <<< "$commands")" \
+                "link=$(grep -F -- ' -o qjs ' <<< "$commands")"
+            ;;
+        quickjs-ng)
+            checkout quickjs-ng/quickjs 1be9d97be830a174ac53ff64fa3d819d264c62df
+            configure=(cmake -S .deps/quickjs-ng -B build/quickjs-ng -G Ninja
+                -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-19)
+            "${configure[@]}" --log-level=WARNING
+            ninja -C build/quickjs-ng --quiet qjs_exe
+            publish build/quickjs-ng/qjs build/qjs-ng
+            smoke "$(build/qjs-ng -e "$program")"
+            commands=$(ninja -C build/quickjs-ng -t commands qjs_exe)
+            record binary=build/qjs-ng "version=$(build/qjs-ng --version)" "compiler=$clang_version" \
+                "build=${configure[*]} && ninja -C build/quickjs-ng qjs_exe" \
+                "compile=$(grep -F -- ' -o CMakeFiles/qjs.dir/quickjs.c.o ' <<< "$commands")" \
+                "link=$(grep -F -- ' -o qjs ' <<< "$commands")"
+            ;;
+        test262)
+            checkout tc39/test262 3bdf15a6e251c469fea90cc613486b84272785a7
+            tests=$(git -C .deps/test262 ls-files 'test/*.js' | grep -cv _FIXTURE)
+            record "tests=$tests"
+            ;;
+        psychoscript)
+            checkout anomalyco/psychoscript 430022e57b26604c9ea329e3c05abd0f8b3e83ba
+            # The CLI steps of upstream's blood/build.sh, without its C shared library.
+            build=(blood build --release ps_cli.main -o bin/psychoscript-blood)
+            (
+                cd .deps/psychoscript/blood
+                mkdir -p bin
+                ./psychoscript/deps.sh
+                blood load --stage-only .
+                "${build[@]}"
+            )
+            publish .deps/psychoscript/blood/bin/psychoscript-blood build/psychoscript-blood
+            smoke "$(build/psychoscript-blood --eval "$program" |
+                python3 -c 'import json, sys; print(*json.load(sys.stdin)["logs"], sep="\n")')"
+            record binary=build/psychoscript-blood "compiler=$(blood --version)" "build=${build[*]}" \
+                "regex_revision=$(sed -n 's/^pin=//p' .deps/psychoscript/blood/psychoscript/deps.sh)"
+            ;;
+    esac
+    echo "$target ready in $((SECONDS - start))s"
+done
