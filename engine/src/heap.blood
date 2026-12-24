@@ -8,6 +8,7 @@ pub struct Full {}
 /// Field names and types of Obj and Shape are frozen: the interpreter reads them inline.
 /// data indexes one arena, chosen by class. NO_ID: the object wraps or owns nothing.
 ///   arrays: Array, Arguments, and private values of Promise, Generator and AsyncGenerator. Use add_array then change the class.
+///           A WeakRef holds just its weak target here. registries: FinalizationRegistry.
 ///   funcs: Function. iters: Iterator. collections: Map, Set, WeakMap and WeakSet. regexps: RegExp.
 ///   buffers: ArrayBuffer. views: TypedArray and DataView.
 ///   temporals: Temporal. The payload kind distinguishes the eight brands.
@@ -53,6 +54,7 @@ pub struct Heap {
     funcs: Vec<Func>, pairs: Vec<(Value, Value)>
     bigs: Vec<std.bigint.BigInt>, iters: Vec<Iter>, collections: Vec<Collection>, regexps: Vec<RegexpData>
     matchers: Vec<Regexp>      // compiled patterns, immutable, shared by RegExp objects and the literals that make them
+    registries: Vec<Registry> = [], free_registries: Vec<u32> = []
     buffers: Vec<Buffer>, views: Vec<View>
     temporals: Vec<TemporalData> = [], free_temporals: Vec<u32> = []
     strs: Vec<Str>             // parallel to texts
@@ -79,6 +81,7 @@ struct Slots { state: Vec<u8>, free: Vec<u32> }
 /// Kept apart from the arenas so a payload can be read while colours are written.
 struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, bigs: Slots, matchers: Slots, atoms: Slots, gray: Vec<u64>, color: u8
     weak: Vec<u32> = []    // each WeakMap and WeakSet this collection reached, as its Obj.data
+    refs: Vec<u32> = [], registries: Vec<u32> = [], cleanups: Vec<u32> = []
 }
 
 /// The values of WeakMap entries whose key is not reached yet. heads[object id] starts the list for that key. Atom ids
@@ -602,6 +605,7 @@ pub fn Heap.finish(mut h: Heap) {
     }
     for d in h.marks.weak { bytes += h.drop_dead(d.to_u64()) }
     h.marks.weak.clear()
+    h.clear_weak_refs()
     h.sweep()
     bytes += (h.proto_shapes.len() + h.transitions.len() + h.symbols.text.len() + h.symbols.registry.len()) * MAP_BYTES
     h.bytes = bytes
@@ -728,6 +732,14 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
         }
         // finish looks at the entries and counts the bytes.
         .WeakMap | .WeakSet => { h.marks.weak.push(d.to_u32()); 0u64 }
+        .WeakRef => { h.marks.refs.push(d.to_u32()); array_bytes(h.arrays[d]) }
+        .FinalizationRegistry => {
+            h.marks.registries.push(d.to_u32())
+            h.marks.value(h.registries[d].job)
+            if h.registries[d].cells.len() == 0 { h.registries[d].cells = [] }
+            for cell in h.registries[d].cells { h.marks.value(cell.held) }
+            h.registries[d].heap_bytes()
+        }
         .Iterator => { h.marks.value(h.iters[d].target); std.mem.size_of<Iter>() }
         .RegExp => { h.marks.value(h.regexps[d].pattern); h.marks.value(h.regexps[d].matcher); std.mem.size_of<RegexpData>() }
         .Temporal => { h.marks.value(h.temporals[d].zone); std.mem.size_of<TemporalData>() }
@@ -753,7 +765,11 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
 fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
     match class {
         .Object => {}
-        .Array | .Arguments | .Promise | .Generator | .AsyncGenerator => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
+        .Array | .Arguments | .Promise | .Generator | .AsyncGenerator | .WeakRef => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
+        .FinalizationRegistry => {
+            h.registries[d.to_u64()] = Registry {}
+            if !h.stress { h.free_registries.push(d) }
+        }
         .Function => {
             h.funcs[d.to_u64()].cells = []
             h.funcs[d.to_u64()].bound = []

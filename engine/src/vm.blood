@@ -33,6 +33,7 @@ pub struct Protos {
     async_generator: Value = UNDEF, async_generator_function: Value = UNDEF
     map: Value = UNDEF, set: Value = UNDEF, map_iterator: Value = UNDEF, set_iterator: Value = UNDEF
     weak_map: Value = UNDEF, weak_set: Value = UNDEF
+    weak_ref: Value = UNDEF, finalization_registry: Value = UNDEF
     regexp: Value = UNDEF, regexp_ctor: Value = UNDEF, regexp_iterator: Value = UNDEF
     array_buffer: Value = UNDEF, array_buffer_ctor: Value = UNDEF, data_view: Value = UNDEF
     eval: Value = UNDEF     // the original eval, which makes a call to that name a direct one
@@ -70,6 +71,7 @@ pub struct Vm {
     depth: u32         // nested interpreter entries, native calls and bound calls on the Blood stack
     random_state: u64 = 0
     jobs: Jobs = Jobs {}
+    kept: Value = UNDEF     // WeakRef targets until the script and its queued jobs finish
     call_budget: CallBudget = .Unlimited
     line: std.bytes.Bytes
 }
@@ -228,7 +230,12 @@ fn Vm.begin_eval(mut vm: Vm) needs { hb.Host } fails { EvalError } {
 }
 fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value fails { EvalError } {
     if result is .Err(.Halted(_)) { vm.cancel_pending() }
+    vm.clear_kept_if_idle()
     result?
+}
+
+fn Vm.clear_kept_if_idle(mut vm: Vm) {
+    if vm.kept != UNDEF && vm.top == 0 && !vm.jobs.running && vm.jobs.head == UNDEF { vm.kept = UNDEF }
 }
 
 /// Scripts run each time. A module name identifies one instance and outcome in this Vm.
@@ -574,8 +581,7 @@ fn Vm.poll(mut vm: Vm) needs { hb.Host } fails { Stop } {
     // No callbacks from the cancelled turn may run on the next eval. Unlink rejected
     // promises too: a subsequent script can still hold and handle one of them.
     vm.cancel_pending()
-    vm.jobs.head = UNDEF
-    vm.jobs.tail = UNDEF
+    vm.discard_jobs()
     while vm.jobs.rejected != UNDEF {
         let rejected = vm.jobs.rejected
         vm.promise_handled(rejected)
@@ -720,7 +726,7 @@ fn Vm.collect(mut vm: Vm) {
     vm.heap.mark(p.generator_function)
     vm.heap.mark(p.async_generator)
     vm.heap.mark(p.async_generator_function)
-    for v in [p.weak_map, p.weak_set] { vm.heap.mark(v) }
+    for v in [p.weak_map, p.weak_set, p.weak_ref, p.finalization_registry, vm.kept] { vm.heap.mark(v) }
     for v in [p.regexp, p.regexp_ctor, p.regexp_iterator] { vm.heap.mark(v) }
     for v in [p.array_buffer, p.array_buffer_ctor, p.data_view, p.eval] { vm.heap.mark(v) }
     for v in [p.shared_array_buffer, p.shared_array_buffer_ctor] { vm.heap.mark(v) }
@@ -748,6 +754,13 @@ fn Vm.collect(mut vm: Vm) {
     }
     for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }
     vm.heap.finish()
+    for i in 0u64..vm.heap.marks.cleanups.len() {
+        let d = vm.heap.marks.cleanups[i].to_u64()
+        let job = vm.heap.registries[d].job
+        vm.heap.registries[d].queued = true
+        vm.append_jobs(job, job)
+    }
+    vm.heap.marks.cleanups.clear()
     vm.heap.bytes += module_bytes
     vm.drop_code()
     // Shape ids can be reused, so no cache may outlive a collection.

@@ -1,0 +1,71 @@
+/// Native families 36 (WeakRef) and 37 (FinalizationRegistry).
+namespace hb
+
+priv const WEAK_REF: u16 = 36u16 << 8
+priv const FINALIZATION_REGISTRY: u16 = 37u16 << 8
+
+fn weak_install(mut vm: Vm) fails { Stop } {
+    let ref = vm.new_object(.Object, vm.protos.object)?
+    vm.protos.weak_ref = ref
+    vm.native(ref, "deref", 0, WEAK_REF | 1)?
+    let _ = vm.constructor("WeakRef", 1, WEAK_REF, ref)?
+    vm.tag(ref, "WeakRef")?
+
+    let registry = vm.new_object(.Object, vm.protos.object)?
+    vm.protos.finalization_registry = registry
+    vm.native(registry, "register", 2, FINALIZATION_REGISTRY | 1)?
+    vm.native(registry, "unregister", 1, FINALIZATION_REGISTRY | 2)?
+    let _ = vm.constructor("FinalizationRegistry", 1, FINALIZATION_REGISTRY, registry)?
+    vm.tag(registry, "FinalizationRegistry")?
+}
+
+/// A private Set keeps repeated derefs of the same target bounded, including after its WeakRef dies.
+priv fn Vm.keep_target(mut vm: Vm, target: Value) fails { Stop } {
+    if vm.kept == UNDEF { vm.kept = vm.heap.add_collection(.Set, NULL) catch { _ => fail vm.full() } }
+    let d = vm.heap.objs[vm.kept.id().to_u64()].data.to_u64()
+    vm.heap.collection_put(d, target, UNDEF) catch { _ => fail vm.full() }
+}
+
+fn weak_ref_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 {
+        if c.new_target == UNDEF { fail vm.error(.Type, "constructor requires 'new'") }
+        let target = vm.arg(c, 0)
+        if !vm.is_weak_key(target) { fail vm.error(.Type, "invalid target") }
+        let fallback = vm.protos.weak_ref
+        let proto = vm.new_proto(c.new_target, fallback)?
+        let ref = vm.heap.add_array(proto, [target]) catch { _ => fail vm.full() }
+        vm.heap.objs[ref.id().to_u64()].class = .WeakRef
+        vm.keep_target(target)?
+        return ref
+    }
+    if vm.class_of(c.this) != .WeakRef { fail vm.error(.Type, "WeakRef object expected") }
+    let target = vm.heap.arrays[vm.job_data(c.this)][0]
+    if target != UNDEF { vm.keep_target(target)? }
+    target
+}
+
+fn registry_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    if index == 0 {
+        if c.new_target == UNDEF { fail vm.error(.Type, "constructor requires 'new'") }
+        if !vm.is_callable(arg) { fail vm.error(.Type, "argument must be a function") }
+        let fallback = vm.protos.finalization_registry
+        let proto = vm.new_proto(c.new_target, fallback)?
+        return vm.heap.add_registry(proto, arg) catch { _ => fail vm.full() }
+    }
+    if vm.class_of(c.this) != .FinalizationRegistry { fail vm.error(.Type, "FinalizationRegistry object expected") }
+    let d = vm.heap.objs[c.this.id().to_u64()].data.to_u64()
+    if index == 2 {
+        if !vm.is_weak_key(arg) { fail vm.error(.Type, "invalid unregister token") }
+        vm.poll_steps(vm.heap.registries[d].cells.len())?
+        return Value.bool(vm.heap.registries[d].unregister(arg))
+    }
+    let held = vm.arg(c, 1)
+    let token = vm.arg(c, 2)
+    if !vm.is_weak_key(arg) { fail vm.error(.Type, "invalid target") }
+    if arg == held { fail vm.error(.Type, "held value cannot be the target") }
+    if token != UNDEF && !vm.is_weak_key(token) { fail vm.error(.Type, "invalid unregister token") }
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.registries[d].cells, 1) catch { _ => fail vm.full() }
+    vm.heap.registries[d].cells.push(Registration { target: arg, held, token })
+    UNDEF
+}

@@ -1,0 +1,214 @@
+namespace hb
+
+priv fn Vm.weak_eval(mut vm: Vm, src: str) -> Value needs { hb.Host } fails { EvalError } {
+    vm.eval(std.bytes.of_str(src), "weak.js", false)?
+}
+
+test "WeakRef: construction and deref keep targets through queued reactions and pump slices, not the next turn" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let _ = vm.weak_eval(r#"
+            let strong = { x: 3 }, seen = 0;
+            const first = new WeakRef({ x: 7 }), second = new WeakRef(strong);
+            Promise.resolve().then(() => { seen = first.deref().x; }).then(() => { seen += first.deref().x; });
+        "#)?
+        vm.collect()
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: true }
+        vm.collect()
+        vm.run_jobs()?
+        vm.collect()
+        assert vm.weak_eval("seen === 14 && first.deref() === undefined")? == TRUE
+        let _ = vm.weak_eval(r#"
+            second.deref(); strong = null;
+            Promise.resolve().then(() => { seen += second.deref().x; });
+        "#)?
+        vm.collect()
+        vm.run_jobs()?
+        vm.collect()
+        assert vm.weak_eval("seen === 17 && second.deref() === undefined")? == TRUE
+    }
+}
+
+test "WeakRef: a WeakMap chain keeps the target and token until its last strong key dies" {
+    provide { hb.JobTestHost } {
+        for stress in [false, true] {
+            let vm = Vm.new(Limits { gc_stress: stress })
+            let _ = vm.weak_eval(r#"
+                let key = {}, hits = 0;
+                const map = new WeakMap(), reg = new FinalizationRegistry(n => { hits += n; });
+                const w = (() => {
+                    const middle = {}, target = { x: 41 }, token = {};
+                    map.set(key, middle); map.set(middle, { target, token });
+                    reg.register(target, 1, token); reg.register(target, 10);
+                    return new WeakRef(target);
+                })();
+            "#)?
+            vm.collect()
+            assert vm.jobs.head == UNDEF
+            assert vm.weak_eval("w.deref().x === 41 && reg.unregister(map.get(map.get(key)).token)")? == TRUE
+            let _ = vm.weak_eval("key = null")?
+            vm.collect()
+            vm.collect()
+            assert vm.weak_eval("hits === 0 && w.deref() === undefined")? == TRUE
+            assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: false }
+            assert vm.weak_eval("hits === 10")? == TRUE
+        }
+    }
+}
+
+test "FinalizationRegistry: dead registries vanish, pending holdings survive GC and can still be unregistered" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let _ = vm.weak_eval(r#"
+            let hits = 0, target = {}, token = {}, other = {};
+            const reg = new FinalizationRegistry(function(h) {
+                'use strict'; if (this !== undefined || arguments.length !== 1) throw 'callback';
+                hits += h.n;
+            });
+            new FinalizationRegistry(() => { hits += 1000; }).register(target, 'orphan');
+            reg.register(target, {n:1}, token); reg.register(target, {n:2}, token);
+            reg.register(target, {n:4}, {}); reg.register(other, {n:8});
+            target = null;
+        "#)?
+        vm.collect()
+        assert vm.jobs.head != UNDEF && vm.jobs.head == vm.jobs.tail
+        assert vm.weak_eval("hits === 0 && reg.unregister(token) && !reg.unregister(token)")? == TRUE
+        vm.collect()
+        vm.run_jobs()?
+        assert vm.weak_eval("other = null; hits === 4")? == TRUE
+        vm.collect()
+        vm.run_jobs()?
+        assert vm.weak_eval("hits === 12")? == TRUE
+    }
+}
+
+test "FinalizationRegistry: queued registries survive loss of their last binding and token ids can be reused" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits {})
+        let _ = vm.weak_eval(r#"
+            let sum = 0, reg = new FinalizationRegistry(h => { sum += h.n; });
+            let target = {}, token = {};
+            const w = new WeakRef(target);
+            for (let i = 1; i <= 32; i++) reg.register(target, {n:i}, token);
+            target = token = null;
+        "#)?
+        vm.collect()
+        assert vm.weak_eval(r#"
+            let removed = false;
+            for (let i = 0; i < 64; ++i) removed ||= reg.unregister({});
+            reg = null; !removed && w.deref() === undefined
+        "#)? == TRUE
+        for i in 0u32..32u32 {
+            vm.collect()
+            assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: i < 31 }
+        }
+        vm.collect()
+        assert vm.weak_eval("sum === 528")? == TRUE
+    }
+}
+
+test "FinalizationRegistry: reentrant unregister and throws cannot deliver a cell twice" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let _ = vm.weak_eval(r#"
+            const token = {}; let calls = 0, target = {};
+            const reg = new FinalizationRegistry(() => {
+                calls++; if (!reg.unregister(token)) throw 0;
+                reg.register(reg, 0, token); throw 9;
+            });
+            reg.register(target, 1, token); reg.register(target, 2, token); target = null;
+        "#)?
+        vm.collect()
+        assert (try vm.pump_jobs(1)) is .Err(.Thrown(v)) && v == Value.int(9)
+        vm.collect()
+        vm.run_jobs()?
+        assert vm.weak_eval("calls === 1 && reg.unregister(token) && !reg.unregister(token)")? == TRUE
+    }
+}
+
+test "FinalizationRegistry: cancellation drops scheduled callbacks, leaves the registry reusable" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let _ = vm.weak_eval("let n = 0; const reg = new FinalizationRegistry(x => { n += x; }); reg.register({}, 1)")?
+        vm.collect()
+        assert vm.jobs.head != UNDEF
+        let _ = vm.weak_eval("Promise.resolve().then(() => { n += 2; })")?
+        let _ = vm.cancel_turn()
+        vm.collect()
+        assert vm.jobs.head == UNDEF
+        let _ = vm.weak_eval("reg.register({}, 4)")?
+        vm.collect()
+        vm.run_jobs()?
+        assert vm.weak_eval("n === 4")? == TRUE
+    }
+}
+
+test "WeakRef: cleared symbol targets and tokens never alias a new symbol with the same id" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits {})
+        let reg = vm.weak_eval(r#"
+            let hits = 0;
+            const reg = new FinalizationRegistry(h => { if (h.description === 'held') ++hits; });
+            const w = (() => {
+                const s = Symbol('target'), t = Symbol('token');
+                reg.register(s, Symbol('held'), t);
+                return new WeakRef(s);
+            })();
+            reg
+        "#)?
+        let d = vm.job_data(reg)
+        let old = vm.heap.registries[d].cells[0]
+        vm.collect()
+        assert vm.heap.registries[d].cells[0].target == UNDEF
+        assert vm.heap.registries[d].cells[0].token == UNDEF
+        let a = vm.heap.add_symbol(UNDEF)?
+        let b = vm.heap.add_symbol(UNDEF)?
+        assert a == old.token && b == old.target
+        let k = vm.key_of("unregister")?
+        let f = vm.get(reg, k)?
+        assert vm.call(f, reg, [a])? == FALSE
+        assert vm.weak_eval("w.deref() === undefined && hits === 0")? == TRUE
+        vm.collect()
+        vm.run_jobs()?
+        assert vm.weak_eval("hits === 1")? == TRUE
+    }
+}
+
+test "WeakRef: a symbol stays alive through a reaction but not a second turn" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let _ = vm.weak_eval(r#"
+            let hits = 0;
+            const w = new WeakRef(Symbol('test'));
+            const reg = new FinalizationRegistry(n => { hits += n; });
+            reg.register(w.deref(), 100, Symbol('token'));
+            Promise.resolve().then(() => { if (w.deref().description === 'test') hits++; });
+        "#)?
+        vm.collect()
+        vm.run_jobs()?
+        vm.collect()
+        assert vm.weak_eval("hits === 1 && w.deref() === undefined && !reg.unregister(Symbol('token'))")? == TRUE
+        vm.run_jobs()?
+        assert vm.weak_eval("hits === 101")? == TRUE
+    }
+}
+
+test "FinalizationRegistry: a cleanup callback can collect a fresh unregistered symbol during its own call" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let _ = vm.weak_eval(r#"
+            let seen = 0;
+            const another = new FinalizationRegistry(n => { seen += n; });
+            const reg = new FinalizationRegistry(n => {
+                another.register(Symbol(), 2);
+                for (let i = 0; i < 8; ++i) Symbol();
+                seen += n;
+            });
+            reg.register({}, 1);
+        "#)?
+        vm.collect()
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: true }
+        vm.run_jobs()?
+        assert vm.weak_eval("seen === 3")? == TRUE
+    }
+}

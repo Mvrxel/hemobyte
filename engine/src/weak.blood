@@ -1,0 +1,103 @@
+/// WeakRef and FinalizationRegistry share the weak collections' liveness test. Only the VM runs callbacks.
+namespace hb
+
+@derive(Copy)
+struct Registration { target: Value, held: Value, token: Value }
+
+/// The first ready cells have lost their targets. They can still be unregistered until delivery.
+/// The private, preallocated FIFO node holds both the registry and its callback. Neither is a root until queued.
+struct Registry { job: Value = UNDEF, cells: Vec<Registration> = [], ready: u64 = 0, queued: bool = false }
+
+fn Registry.heap_bytes(r: Registry) -> u64 { std.mem.size_of<Registry>() + vec_bytes(r.cells) }
+
+fn Heap.add_registry(mut h: Heap, proto: Value, callback: Value) -> Value fails { Full } {
+    let job = h.add_array(NULL, [UNDEF, Value.int(JOB_FINALIZE), UNDEF, callback])?
+    let r = Registry { job }
+    let v = h.place(.FinalizationRegistry, proto, next_data(h.registries, h.free_registries), 0, r.heap_bytes())?
+    put_data(mut h.registries, mut h.free_registries, move r)
+    h.arrays[h.objs[job.id().to_u64()].data.to_u64()][2] = v
+    v
+}
+
+fn Registry.unregister(mut r: Registry, token: Value) -> bool {
+    let dst = 0u64
+    for i in 0u64..r.cells.len() {
+        let c = r.cells[i]
+        if c.token == token {
+            if c.target == UNDEF { r.ready -= 1 }
+            continue
+        }
+        r.cells[dst] = c
+        dst += 1
+    }
+    let removed = dst != r.cells.len()
+    r.cells.truncate(dst)
+    removed
+}
+
+/// Only after the ephemeron fixpoint: a WeakMap value may reach the last reference to a target or token.
+fn Heap.clear_weak_refs(mut h: Heap) {
+    for id in h.marks.refs {
+        let d = id.to_u64()
+        if h.marks.is_dead(h.arrays[d][0]) { h.arrays[d][0] = UNDEF }
+    }
+    h.marks.refs.clear()
+    h.marks.cleanups.clear()
+    for id in h.marks.registries {
+        let d = id.to_u64()
+        for i in 0u64..h.registries[d].cells.len() {
+            let c = h.registries[d].cells[i]
+            if h.marks.is_dead(c.token) { c.token = UNDEF }
+            if h.marks.is_dead(c.target) {
+                c.target = UNDEF
+                let at = h.registries[d].ready
+                h.registries[d].cells[i] = h.registries[d].cells[at]
+                h.registries[d].cells[at] = c
+                h.registries[d].ready += 1
+            } else { h.registries[d].cells[i] = c }
+        }
+        if h.registries[d].ready != 0 && !h.registries[d].queued {
+            h.marks.cleanups.push(id)
+        }
+    }
+    h.marks.registries.clear()
+}
+
+/// Consume a cleared cell in constant time, filling its place with the last live cell if there is one.
+priv fn Registry.take_ready(mut r: Registry) -> Value {
+    r.ready -= 1
+    let held = r.cells[r.ready].held
+    let last = r.cells.len() - 1
+    r.cells[r.ready] = r.cells[last]
+    r.cells.truncate(last)
+    held
+}
+
+/// At most one callback per pump step. Relink first: the callback can throw, unregister, or trigger another GC.
+fn Vm.finalize_job(mut vm: Vm, job: Value, node: u64) needs { hb.Host } fails { Stop } {
+    let d = vm.job_data(vm.heap.arrays[node][2])
+    vm.heap.registries[d].queued = false
+    if vm.heap.registries[d].ready == 0 { return }
+    let held = vm.heap.registries[d].take_ready()
+    if vm.heap.registries[d].ready != 0 {
+        vm.heap.registries[d].queued = true
+        vm.append_jobs(job, job)
+    }
+    let callback = vm.heap.arrays[node][3]
+    let _ = vm.enter(callback, UNDEF, [held])?
+}
+
+/// A reusable cleanup node must not keep the rest of an abandoned queue alive through its registry.
+fn Vm.discard_jobs(mut vm: Vm) {
+    vm.kept = UNDEF
+    if vm.jobs.head == UNDEF { return }
+    vm.jobs.head = UNDEF
+    vm.jobs.tail = UNDEF
+    for d in 0u64..vm.heap.registries.len() {
+        if !vm.heap.registries[d].queued { continue }
+        let node = vm.job_data(vm.heap.registries[d].job)
+        vm.heap.arrays[node][0] = UNDEF
+        vm.heap.registries[d].queued = false
+        while vm.heap.registries[d].ready != 0 { let _ = vm.heap.registries[d].take_ready() }
+    }
+}
