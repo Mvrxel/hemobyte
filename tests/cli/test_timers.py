@@ -49,6 +49,13 @@ class Timers(unittest.TestCase):
             print('done');
         ''', ['1', 'wake undefined', 'resume', 'timer', 'done', 'after entry'])
 
+    def test_callbacks_can_free_symbols_and_names(self):
+        self.check('''
+            import { gc } from 'std';
+            const refs = [() => ({}), () => Symbol('unused')].map(make => new WeakRef(make()));
+            setTimeout(() => { gc(); print(...refs.map(ref => ref.deref())); }, 0);
+        ''', ['undefined undefined'])
+
     def test_atomic_deadline_wakes_an_active_loop(self):
         self.check('''
             const view = new Int32Array(new SharedArrayBuffer(4));
