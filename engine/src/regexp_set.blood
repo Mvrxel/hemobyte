@@ -122,6 +122,157 @@ fn in_ranges(ranges: [u32], c: u32) -> bool {
     lo * 2 < ranges.len && ranges[lo * 2] <= c
 }
 
+priv fn varint(bytes: [u8], mut at: u64) -> u32 {
+    let n: u32 = 0
+    let shift: u32 = 0
+    while bytes[at] > 127 {
+        n |= (bytes[at] & 127).to_u32() << shift
+        shift += 7
+        at += 1
+    }
+    at += 1
+    n | (bytes[at - 1].to_u32() << shift)
+}
+
+/// The edges of a set are where membership changes. An even number of copies cancels out.
+priv fn push_edges(set: u64, mut out: Vec<u32>) {
+    let at = UNICODE_SET_AT[set].to_u64()
+    let end = UNICODE_SET_AT[set + 1].to_u64()
+    for _ in 0..varint(UNICODE_SETS, mut at) { push_edges(varint(UNICODE_SETS, mut at).to_u64(), mut out) }
+    let edge: u32 = 0
+    while at < end {
+        edge += varint(UNICODE_SETS, mut at)
+        out.push(edge)
+    }
+}
+
+/// A set of UNICODE_SETS.
+fn CharSet.unicode(set: u64) -> CharSet {
+    let edges: Vec<u32> = []
+    push_edges(set, mut edges)
+    edges.sort()
+    let out = CharSet.new()
+    let from: Option<u32> = .None
+    let i: u64 = 0
+    while i < edges.len() {
+        if i + 1 < edges.len() && edges[i] == edges[i + 1] { i += 2; continue }
+        if from is .Some(lo) {
+            out.add(lo, edges[i] - 1)
+            from = .None
+        } else { from = .Some(edges[i]) }
+        i += 1
+    }
+    if from is .Some(lo) { out.add(lo, CHAR_MAX) }
+    out
+}
+
+/// The line of `lines` that has `name` among its words.
+priv fn line_with(lines: str, name: str) -> Option<u64> {
+    let i: u64 = 0
+    for line in lines.lines() {
+        if line.split(" ").contains(name) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// What a class matches: characters, and with v also strings of any other length.
+struct ClassSet {
+    chars: CharSet
+    strings: Vec<Vec<u32>> = []
+    may_hold_strings: bool = false  // by its syntax, even if no string is left
+}
+
+/// \p{name}, or \p{name=value} unless `value` is None.
+fn ClassSet.property(name: str, value: Option<str>) -> Option<ClassSet> {
+    let scripts = UNICODE_CATEGORIES_LEN + UNICODE_BINARY_LEN
+    let set: Option<u64> = if value is .Some(of) {
+        if name == "General_Category" || name == "gc" { line_with(UNICODE_CATEGORIES, of) } else if name == "Script" || name == "sc" {
+            if line_with(UNICODE_SCRIPTS, of) is .Some(i) { .Some(scripts + i) } else { .None }
+        } else if name == "Script_Extensions" || name == "scx" {
+            if line_with(UNICODE_SCRIPTS, of) is .Some(i) { .Some(scripts + UNICODE_SCRIPTS_LEN + i) } else { .None }
+        } else { .None }
+    } else if line_with(UNICODE_CATEGORIES, name) is .Some(i) { .Some(i) } else if line_with(UNICODE_BINARY, name) is .Some(i) {
+        .Some(UNICODE_CATEGORIES_LEN + i)
+    } else { .None }
+    if set is .Some(i) { .Some(ClassSet { chars: CharSet.unicode(i) }) } else { .None }
+}
+
+/// A property of strings, which only v has.
+fn ClassSet.string_property(name: str) -> Option<ClassSet> {
+    let (from, to): (u32, u32) = if name == "RGI_Emoji" { (0, UNICODE_STRINGS.len.to_u32()) } else if line_with(UNICODE_STRING_NAMES, name) is .Some(i) {
+        (UNICODE_STRING_AT[i], UNICODE_STRING_AT[i + 1])
+    } else { return .None }
+    let out = ClassSet { chars: CharSet.new(), may_hold_strings: true }
+    let at = from.to_u64()
+    while at < to.to_u64() {
+        let end = at + 1 + UNICODE_STRINGS[at].to_u64()
+        let strings: Vec<Vec<u32>> = [[]]
+        for cell in at + 1..end {
+            let x = UNICODE_STRINGS[cell] / 2
+            let choices = if UNICODE_STRINGS[cell] % 2 == 1 { CharSet.unicode(x.to_u64()) } else { CharSet { spans: [Span { lo: x, hi: x }] } }
+            let longer: Vec<Vec<u32>> = []
+            for s in strings {
+                for span in choices.spans {
+                    for c in span.lo..=span.hi {
+                        let next = s.clone()
+                        next.push(c)
+                        longer.push(move next)
+                    }
+                }
+            }
+            strings = move longer
+        }
+        for s in move strings { out.add_string(move s) }
+        at = end
+    }
+    .Some(move out)
+}
+
+fn ClassSet.add_string(mut s: ClassSet, move string: Vec<u32>) {
+    if string.len() == 1 { s.chars.add(string[0], string[0]) } else {
+        s.strings.push(move string)
+        s.may_hold_strings = true
+    }
+}
+
+fn ClassSet.add_set(mut s: ClassSet, other: ClassSet) {
+    s.chars.add_set(other.chars)
+    for x in other.strings { s.strings.push(x.clone()) }
+    s.may_hold_strings = s.may_hold_strings || other.may_hold_strings
+}
+
+/// Sorts and removes duplicates. With `icase`, chars also gain every character equal to one of them
+/// when case is ignored, and strings become canonical, so that set operations ignore case too.
+fn ClassSet.normalize(mut s: ClassSet, icase: bool, unicode: bool) {
+    s.chars.normalize()
+    if icase { s.chars = s.chars.close_case(unicode) }
+    let sorted = std.mem.take(mut s.strings)
+    if icase {
+        for x in mut sorted {
+            for i in 0..x.len() { x[i] = canonicalize(x[i], unicode) }
+        }
+    }
+    sorted.sort()
+    for x in move sorted {
+        if s.strings.is_empty() || s.strings[s.strings.len() - 1] != x { s.strings.push(move x) }
+    }
+}
+
+/// Keeps what is also in `other`, or with `common` false what is not. Needs normalized sets.
+fn ClassSet.keep(mut s: ClassSet, other: ClassSet, common: bool) {
+    let gone = s.chars.inverted()
+    if common { gone.add_set(other.chars.inverted()) } else { gone.add_set(other.chars) }
+    gone.normalize()
+    s.chars = gone.inverted()
+    let theirs: Set<Vec<u32>> = Set.new()
+    for x in other.strings { let _ = theirs.insert(x.clone()) }
+    for x in move std.mem.take(mut s.strings) {
+        if theirs.contains(x) == common { s.strings.push(move x) }
+    }
+    if common { s.may_hold_strings = s.may_hold_strings && other.may_hold_strings }
+}
+
 fn CharSet.digits() -> CharSet { CharSet { spans: [Span { lo: '0', hi: '9' }] } }
 
 /// With both i and u, two characters outside ASCII fold to word characters.

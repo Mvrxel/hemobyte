@@ -28,15 +28,17 @@ struct ReTurn { disjunction: u32, alternative: u32 }
 struct ReNamed { path: Vec<ReTurn>, name: Text, group: u32 }
 struct ReRef { node: u32, name: Text, icase: bool, at: u64 }
 
-priv enum ReAtom { One(u32), Many(CharSet) }
+priv enum ReAtom { One(u32), Many(ClassSet) }
 
 struct ReParser {
-    src: Vec<u32>      // code points with u, else code units
+    src: Vec<u32>      // code points with u or v, else code units
     at: u64
-    unicode: bool
+    unicode: bool      // u or v
+    sets_mode: bool    // v
     icase: bool
     multiline: bool
     dotall: bool
+    back: bool = false // inside a lookbehind
     has_names: bool    // anywhere in the pattern: \k is then always a reference
     total: u32         // capture count of the whole pattern, including group 0
     groups: u32 = 1    // groups opened so far, including group 0
@@ -66,7 +68,7 @@ priv fn ReParser.eat(mut p: ReParser, c: u32) -> bool {
     true
 }
 
-/// Offsets count code units, but `src` holds code points with u.
+/// Offsets count code units, but `src` may hold code points.
 priv fn ReParser.diag(p: ReParser, kind: DiagKind, msg: str, at: u64) -> Diag {
     let units = std.num.min(at, p.src.len())
     for i in 0..units {
@@ -151,12 +153,12 @@ priv fn ReParser.term(mut p: ReParser, depth: u32) -> u32 fails { Diag } {
         body = p.group(depth)?
         if fixed { return body }
     } else if c == '\\' {
-        body = p.atom_escape()?
+        body = p.atom_escape(depth)?
         if p.nodes[body.to_u64()] is .At(_) { return body }
     } else if c == '[' {
         p.at += 1
-        let s = p.class()?
-        body = p.set_node(move s)
+        let s = if p.sets_mode { p.class_v(depth)? } else { p.class()? }
+        body = p.class_node(move s, depth)?
     } else if c == '.' {
         p.at += 1
         body = p.set_node((if p.dotall { CharSet.new() } else { CharSet.line_ends() }).inverted())
@@ -242,7 +244,10 @@ priv fn ReParser.group(mut p: ReParser, depth: u32) -> u32 fails { Diag } {
         if !ahead { p.at += 1 }
         let negative = p.peek(0) == '!'
         p.at += 1
+        let back = p.back
+        p.back = !ahead
         let body = p.disjunction(depth + 1)?
+        p.back = back
         p.close(start)?
         return p.node(.Look { ahead, negative, body })
     }
@@ -339,7 +344,7 @@ priv fn push_point(mut units: Vec<u16>, c: u32) {
 }
 
 /// An escape outside a class: assertions and references, then what classes share.
-priv fn ReParser.atom_escape(mut p: ReParser) -> u32 fails { Diag } {
+priv fn ReParser.atom_escape(mut p: ReParser, depth: u32) -> u32 fails { Diag } {
     let start = p.at
     p.at += 1
     let c = p.peek(0)
@@ -366,7 +371,11 @@ priv fn ReParser.atom_escape(mut p: ReParser) -> u32 fails { Diag } {
     }
     match p.escape(false)? {
         .One(x) => p.char_node(x)
-        .Many(s) => p.set_node(if p.icase { s.close_case(p.unicode) } else { s.clone() })
+        .Many(s) => {
+            let set = s.clone()
+            set.normalize(p.icase, p.unicode)
+            p.class_node(move set, depth)?
+        }
     }
 }
 
@@ -375,12 +384,12 @@ priv fn ReParser.escape(mut p: ReParser, in_class: bool) -> ReAtom fails { Diag 
     let c = p.peek(0)
     if c == RE_EOF { fail p.syntax("unexpected end") }
     p.at += 1
-    if c == 'd' { return .Many(CharSet.digits()) }
-    if c == 'D' { return .Many(CharSet.digits().inverted()) }
-    if c == 's' { return .Many(CharSet.spaces()) }
-    if c == 'S' { return .Many(CharSet.spaces().inverted()) }
-    if c == 'w' { return .Many(CharSet.words(p.unicode && p.icase)) }
-    if c == 'W' { return .Many(CharSet.words(p.unicode && p.icase).inverted()) }
+    if c == 'd' { return .Many(ClassSet { chars: CharSet.digits() }) }
+    if c == 'D' { return .Many(ClassSet { chars: CharSet.digits().inverted() }) }
+    if c == 's' { return .Many(ClassSet { chars: CharSet.spaces() }) }
+    if c == 'S' { return .Many(ClassSet { chars: CharSet.spaces().inverted() }) }
+    if c == 'w' { return .Many(ClassSet { chars: CharSet.words(p.unicode && p.icase) }) }
+    if c == 'W' { return .Many(ClassSet { chars: CharSet.words(p.unicode && p.icase).inverted() }) }
     if c == 't' { return .One(9) }
     if c == 'n' { return .One(10) }
     if c == 'v' { return .One(11) }
@@ -412,10 +421,8 @@ priv fn ReParser.escape(mut p: ReParser, in_class: bool) -> ReAtom fails { Diag 
         if p.unicode_escape(p.unicode) is .Some(x) { return .One(x) }
     }
     if p.unicode {
-        if c == 'p' || c == 'P' {
-            fail p.diag(.Unsupported, "Unicode property escapes are not implemented", p.at - 2)
-        }
-        if is_syntax_character(c) || (in_class && c == '-') { return .One(c) }
+        if c == 'p' || c == 'P' { return .Many(p.property(c == 'P')?) }
+        if is_syntax_character(c) || (in_class && (c == '-' || p.sets_mode && is_class_punctuator(c))) { return .One(c) }
         if c == '0' { fail p.diag(.Syntax, "invalid decimal escape in regular expression", p.at - 2) }
         fail p.diag(.Syntax, "invalid escape sequence in regular expression", p.at - 2)
     }
@@ -475,10 +482,10 @@ priv fn ReParser.hex4(p: ReParser, ahead: u64) -> u32 {
     x
 }
 
-/// The rest of [...].
-priv fn ReParser.class(mut p: ReParser) -> CharSet fails { Diag } {
+/// The rest of [...] without v.
+priv fn ReParser.class(mut p: ReParser) -> ClassSet fails { Diag } {
     let invert = p.eat('^')
-    let out = CharSet.new()
+    let out = ClassSet { chars: CharSet.new() }
     while !p.eat(']') {
         let start = p.at
         let a = p.class_atom()?
@@ -490,17 +497,17 @@ priv fn ReParser.class(mut p: ReParser) -> CharSet fails { Diag } {
         let b = p.class_atom()?
         if a is .One(lo) && b is .One(hi) {
             if lo > hi { fail p.diag(.Syntax, "invalid class range", start) }
-            out.add(lo, hi)
+            out.chars.add(lo, hi)
         } else {
             if p.unicode { fail p.diag(.Syntax, "invalid class range", start) }
             out.add_atom(a)
-            out.add('-', '-')
+            out.chars.add('-', '-')
             out.add_atom(b)
         }
     }
-    out.normalize()
-    if p.icase { out = out.close_case(p.unicode) }
-    if invert { out.inverted() } else { out }
+    out.normalize(p.icase, p.unicode)
+    if invert { out.chars = out.chars.inverted() }
+    out
 }
 
 priv fn ReParser.class_atom(mut p: ReParser) -> ReAtom fails { Diag } {
@@ -510,8 +517,193 @@ priv fn ReParser.class_atom(mut p: ReParser) -> ReAtom fails { Diag } {
     if c == '\\' { p.escape(true)? } else { .One(c) }
 }
 
-priv fn CharSet.add_atom(mut s: CharSet, a: ReAtom) {
-    match a { .One(c) => s.add(c, c), .Many(set) => s.add_set(set) }
+priv fn ClassSet.add_atom(mut s: ClassSet, a: ReAtom) {
+    match a { .One(c) => s.chars.add(c, c), .Many(set) => s.add_set(set) }
+}
+
+/// The rest of [...] with v: a union, or operands joined by && or by --. The result is normalized.
+priv fn ReParser.class_v(mut p: ReParser, depth: u32) -> ClassSet fails { Diag } {
+    if depth > RE_DEPTH_MAX { fail p.diag(.Limit, "regular expression nested too deeply", p.at) }
+    let start = p.at - 1
+    let invert = p.eat('^')
+    let out = ClassSet { chars: CharSet.new() }
+    let first = true
+    while !p.eat(']') {
+        let at = p.at
+        let a = p.operand(depth)?
+        let op = p.peek(0)
+        if first && (op == '&' || op == '-') && p.peek(1) == op {
+            out.add_atom(a)
+            out.normalize(p.icase, true)
+            while !p.eat(']') {
+                if !p.eat(op) || !p.eat(op) || p.peek(0) == '&' && op == '&' { fail p.syntax("invalid operation in regular expression") }
+                let b = ClassSet { chars: CharSet.new() }
+                b.add_atom(p.operand(depth)?)
+                b.normalize(p.icase, true)
+                out.keep(b, op == '&')
+            }
+            break
+        }
+        first = false
+        if op == '-' {
+            p.at += 1
+            let b = p.operand(depth)?
+            if a is .One(lo) && b is .One(hi) && lo <= hi { out.chars.add(lo, hi) } else { fail p.diag(.Syntax, "invalid class range", at) }
+        } else { out.add_atom(a) }
+    }
+    out.normalize(p.icase, true)
+    if invert {
+        if out.may_hold_strings { fail p.diag(.Syntax, "negated character class with strings in regular expression", start) }
+        out.chars = out.chars.inverted()
+    }
+    out
+}
+
+/// One operand of a class with v: a nested class, \q{...}, an escape or a character.
+priv fn ReParser.operand(mut p: ReParser, depth: u32) -> ReAtom fails { Diag } {
+    if p.eat('[') { return .Many(p.class_v(depth + 1)?) }
+    if p.peek(0) != '\\' || p.peek(1) != 'q' { return p.class_v_atom()? }
+    p.at += 2
+    if !p.eat('{') { fail p.syntax("expecting '{' after \\q") }
+    let out = ClassSet { chars: CharSet.new() }
+    let string: Vec<u32> = []
+    while true {
+        let end = p.eat('}')
+        if end || p.eat('|') {
+            out.add_string(std.mem.take(mut string))
+            if end { return .Many(move out) }
+            continue
+        }
+        let at = p.at
+        if p.class_v_atom()? is .One(c) { string.push(c) } else { fail p.diag(.Syntax, "invalid escape sequence in regular expression", at) }
+    }
+    .Many(move out)
+}
+
+/// Syntax characters and doubled punctuators are reserved in classes with v.
+priv fn ReParser.class_v_atom(mut p: ReParser) -> ReAtom fails { Diag } {
+    let c = p.peek(0)
+    let syntax = c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '-' || c == '|'
+    let doubled = p.peek(1) == c && (is_class_punctuator(c) || c == '$' || c == '*' || c == '+' || c == '.' || c == '?' || c == '^')
+    if syntax || doubled { fail p.syntax("invalid class set character") }
+    p.class_atom()?
+}
+
+/// The punctuators that only classes with v may escape, and that they may not double.
+priv fn is_class_punctuator(c: u32) -> bool {
+    c == '&' || c == '!' || c == '#' || c == '%' || c == ',' || (c >= ':' && c <= '>') || c == '@' || c == '`' || c == '~'
+}
+
+/// The rest of \p{...} or \P{...}.
+priv fn ReParser.property(mut p: ReParser, negated: bool) -> ClassSet fails { Diag } {
+    let start = p.at - 2
+    if !p.eat('{') { fail p.syntax("expecting '{' after \\p") }
+    let name = p.property_word()
+    let value: Option<str> = if p.eat('=') { .Some(p.property_word()) } else { .None }
+    if !p.eat('}') { fail p.syntax("expecting '}'") }
+    if ClassSet.property(name, value) is .Some(found) {
+        let set = found.clone()
+        // With v, case is ignored before the complement is taken, and without v after it.
+        if p.sets_mode { set.normalize(p.icase, true) }
+        if negated { set.chars = set.chars.inverted() }
+        return set
+    }
+    if p.sets_mode && value is .None && ClassSet.string_property(name) is .Some(found) {
+        if negated { fail p.diag(.Syntax, "negated property of strings in regular expression", start) }
+        return found.clone()
+    }
+    fail p.diag(.Syntax, "unknown unicode property", start)
+}
+
+priv fn ReParser.property_word(mut p: ReParser) -> str {
+    let out = ""
+    while p.peek(0) < 128 {
+        let b = (p.peek(0) & 127).to_u8()
+        if !std.text.is_ascii_alnum(b) && b != '_' { break }
+        out.push_byte(b)
+        p.at += 1
+    }
+    out
+}
+
+/// Longer strings come first, as the specification orders them.
+priv fn ReParser.class_node(mut p: ReParser, move c: ClassSet, depth: u32) -> u32 fails { Diag } {
+    let ClassSet { chars, strings, .. } = move c
+    if strings.is_empty() { return p.set_node(move chars) }
+    let has_empty = false
+    let long: Vec<Vec<u32>> = []
+    for s in move strings {
+        if s.is_empty() { has_empty = true; continue }
+        if p.back { s = reversed(s) }
+        long.push(move s)
+    }
+    long.sort()
+    let alternatives: Vec<u32> = []
+    if !long.is_empty() { alternatives.push(p.string_node(long, 0, depth)?) }
+    if !chars.spans.is_empty() { alternatives.push(p.set_node(move chars)) }
+    if has_empty { alternatives.push(p.list([], false)) }
+    p.list(alternatives, true)
+}
+
+priv fn reversed(s: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len)
+    for i in 0..s.len { out.push(s[s.len - 1 - i]) }
+    out
+}
+
+/// Strings from..to continue alike after any of `chars`.
+priv struct ReBranch { from: u64, to: u64, chars: CharSet }
+
+/// Matches the rest of sorted strings that agree before `at`. All strings that match at one place
+/// begin the longest of them, so going on before stopping tries longer ones first.
+priv fn ReParser.string_node(mut p: ReParser, strings: [Vec<u32>], at: u64, depth: u32) -> u32 fails { Diag } {
+    if depth > RE_DEPTH_MAX { fail p.diag(.Limit, "regular expression nested too deeply", p.at) }
+    let parts: Vec<u32> = []
+    let next = at
+    while next < strings[0].len() && strings[0][next] == strings[strings.len - 1][next] {
+        parts.push(p.char_node(strings[0][next]))
+        next += 1
+    }
+    if strings.len > 1 {
+        let branches: Vec<ReBranch> = []
+        let stops = strings[0].len() == next
+        let i: u64 = if stops { 1 } else { 0 }
+        while i < strings.len {
+            let c = strings[i][next]
+            let end = i + 1
+            while end < strings.len && strings[end][next] == c { end += 1 }
+            let known = for b in mut branches {
+                if have_same_tails(strings[b.from..b.to], strings[i..end], next + 1) {
+                    b.chars.add(c, c)
+                    break true
+                }
+            } else { false }
+            if !known { branches.push(ReBranch { from: i, to: end, chars: CharSet { spans: [Span { lo: c, hi: c }] } }) }
+            i = end
+        }
+        let alternatives: Vec<u32> = []
+        for b in branches {
+            let chars = b.chars.clone()
+            chars.normalize()
+            if p.icase { chars = chars.close_case(true) }
+            let head = p.set_node(move chars)
+            let tail = p.string_node(strings[b.from..b.to], next + 1, depth + 1)?
+            alternatives.push(p.list(if p.back { [tail, head] } else { [head, tail] }, false))
+        }
+        if stops { alternatives.push(p.list([], false)) }
+        parts.push(p.list(alternatives, true))
+    }
+    if p.back { parts = reversed(parts) }
+    p.list(parts, false)
+}
+
+priv fn have_same_tails(a: [Vec<u32>], b: [Vec<u32>], at: u64) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i].len() != b[i].len() { return false }
+        for j in at..a[i].len() { if a[i][j] != b[i][j] { return false } }
+    }
+    true
 }
 
 /// References may precede their groups. At most one group of a shared name participates, and the
