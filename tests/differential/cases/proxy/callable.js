@@ -14,3 +14,18 @@ delete h.construct; print(new p(8, 9).ctor === p, new bound(3).sum);
 h.construct = () => 1; check(() => new p()); check(() => new (new Proxy(() => 0, h))());
 var r = Proxy.revocable(F, {}); r.revoke(); print(typeof r.proxy);
 check(() => r.proxy()); check(() => new r.proxy());
+
+// Only a non-object prototype requires looking through the newTarget's wrappers for its realm.
+let calls = 0, reads = 0;
+function Base() { calls++; }
+const direct = Proxy.revocable(Base, { get() { direct.revoke(); } });
+check(() => new direct.proxy());
+function wrapped(proto) {
+    const inner = Proxy.revocable(Base, {});
+    return new Proxy(inner.proxy.bind(null), { get() { reads++; inner.revoke(); return proto; } });
+}
+for (const ctor of [Base, Object, Boolean, Number, String, Date, Error, RegExp]) {
+    check(() => typeof Reflect.construct(ctor, [], wrapped(null)));
+}
+const custom = {};
+print(Object.getPrototypeOf(Reflect.construct(Base, [], wrapped(custom))) === custom, calls, reads);
