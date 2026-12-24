@@ -217,8 +217,12 @@ def compare(reference, other):
     if reference["status"] != "exited":
         # Agreeing with a crashed or killed reference is not evidence of correct behavior.
         outcome, reason = "inconclusive", "reference " + reference["status"]
+    elif reference["exit"] == 101:
+        outcome, reason = "inconclusive", "reference trapped"
     elif other["status"] != "exited":
         outcome = {"signaled": "crash"}.get(other["status"], other["status"])
+    elif other["exit"] == 101:
+        outcome, reason = "crash", "Blood trap (exit 101)"
     elif is_unsupported(other):
         outcome, reason = "unsupported", other["error"]["message"]
     result = {"outcome": outcome, "differences": found, "notes": notes}

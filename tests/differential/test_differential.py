@@ -18,9 +18,13 @@ NG = ROOT / "build/qjs-ng"
 
 # What differs between the pinned references. docs/differential.md explains each one.
 UPSTREAM = {
+    "06_length.js": ["stdout"],
+    "09_mutation.js": ["stdout"],
+    "11_proxy_chain.js": ["exit", "stdout", "error"],
     "bigint_fraction_order.js": ["stdout"],
     "computed_key_order.js": ["stdout"],
     "cyclic_labels.js": ["exit", "stdout", "error"],
+    "default-arrow-template.js": ["exit", "stdout", "error"],
     "error_messages.js": ["stdout"],
     "host_globals.js": ["stdout"],
     "print_values.js": ["stdout"],
@@ -129,6 +133,7 @@ class DifferentialTest(unittest.TestCase):
              "mismatch", ["error_phase"]),
             ('print("a");', 'touch leaked; exec $qjs "$@"', "mismatch", ["files"]),
             ('print("a");', '$qjs "$@"; kill -SEGV $$', "crash", ["status", "exit", "signal"]),
+            ('print("a");', '$qjs "$@"; exit 101', "crash", ["exit"]),
             ('print("a");', '$qjs "$@"; sleep 60', "timeout", ["status", "exit"]),
             ('print("a");', 'yes', "output_limit", ["status", "exit", "stdout"]),
             ('print("a");', unsupported.format("classes", 2), "unsupported",

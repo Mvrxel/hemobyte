@@ -43,7 +43,7 @@ To tell an early error from a silent runtime error, the runner repeats a failed 
 | `match` | No failing difference. |
 | `mismatch` | At least one difference from the table above. |
 | `unsupported` | The engine declined the program. |
-| `crash` | A signal ended the engine. |
+| `crash` | A signal ended the engine, or Blood trapped (exit 101). |
 | `timeout`, `output_limit` | The runner stopped the engine at the time limit or after 8 MiB on one stream. |
 | `inconclusive` | The reference crashed, was stopped, or gave two different answers. Nothing was verified. |
 
@@ -61,6 +61,10 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 
 | Case | qjs | quickjs-ng |
 | --- | --- | --- |
+| `06_length.js` | Bad length on a read-only array length throws `TypeError` | `RangeError` |
+| `09_mutation.js` | Sort writes back `1,2,3` after truncation in its callback | `1,,3` |
+| `11_proxy_chain.js` | Push through a forwarding proxy succeeds | `TypeError: proxy: inconsistent defineProperty` |
+| `default-arrow-template.js` | Rejects a regexp in a template in an arrow parameter default | Prints `[)]` |
 | `cyclic_labels.js` | Runs | Rejects the program: `InternalError: invalid opcode` |
 | `string_spread.js` | `{..."ab"}` copies the characters | Gives `{}` |
 | `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
@@ -71,6 +75,8 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `error_messages.js` | `'missing' is not defined` | `missing is not defined` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
 | `system_modules.mjs` | `std` | `qjs:std` |
+
+Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding, and a block function named `arguments` need not replace the arguments object. Report these separately from agreement with `qjs`.
 
 quickjs-ng also runs any plain file that parses as a module in module mode, which makes sloppy scripts strict. The runner detects this and passes `--script`; the report records it as `script_arguments`.
 
