@@ -1,5 +1,20 @@
 # Performance history
 
+## Round 17: reuse a prepared program across isolated requests
+
+Keep `AgentProgram` and recycle the storage of completed runs. Across five native tasks on `0c5e916`, a prepared program is 5.015× as fast as a fresh VM. Recycling brings this to 8.504× (95% interval 8.086–8.884×), with 0.14 MiB more peak RSS. This saves 64.5% against the round 16 candidate, which creates fresh VMs on an older engine. The expanded runtime costs 6.6% in elapsed time and 4.71 MiB peak RSS versus the pre-Intl reuse build. This comparison includes all intervening changes, not just locale data.
+
+| Median ms per 500 | Lookup | Invoices | Quotes | Retry | Triage | Peak MiB | Speed vs fresh |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fresh | 322.23 | 347.38 | 336.16 | 326.27 | 365.08 | 10.16 | 1.000× |
+| Round 16 | 97.93 | 121.96 | 116.88 | 106.33 | 119.82 | 4.70 | 3.022× |
+| Prepared | 60.30 | 70.72 | 73.10 | 67.63 | 67.05 | 10.24 | 5.015× |
+| Prepared + reuse | 35.00 | 41.87 | 44.30 | 38.87 | 39.95 | 10.30 | 8.504× |
+| Pre-Intl fresh | 303.38 | 320.31 | 313.37 | 305.03 | 320.88 | 5.54 | 1.085× |
+| Pre-Intl reuse | 32.09 | 39.15 | 42.42 | 35.50 | 38.59 | 5.59 | 9.070× |
+
+Run `bench/repeat/build.sh fresh . fresh`, `bench/repeat/build.sh prepared . prepared` and `bench/repeat/build.sh current . reuse` on `0c5e916`. For the last two rows use `50ea8c2` with the [program port](round17-pre-intl.patch.gz) and the same `bench/repeat` directory, naming the executables `pre-fresh` and `pre-reuse`. `previous` uses the final build from round 16. The [raw report](round17.json.gz) includes the command, two warmups, 15 interleaved samples and three memory readings. Each batch checks all 500 independent event traces. The first engine, QuickJS, QuickJS-NG and PsychoScript lack this native adapter.
+
 ## Round 16: halve fresh agent latency
 
 Select all three changes for the port to the full engine. Building a VM creates fewer temporary strings and shapes, restores cached lookups for inherited methods, and stores native function names and lengths only when observed. The last step saved 14.3% over the preceding version. Creating an entirely fresh VM per request now takes 51.9% less time across the five tasks (2.080×, 95% interval 2.048–2.105×). Restoring the inherited lookup alone took 5.7% longer on invoices, within noise. No final workload regressed.
