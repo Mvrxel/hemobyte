@@ -17,45 +17,51 @@ fn install_pipes(mut vm: hb.Vm, exports: hb.Value) fails { hb.Stop } {
     }
 }
 
-priv const CAPACITY: u64 = 8192
+const PIPE_CAPACITY: u64 = 8192
 priv const MAX_PAIRS: u64 = 512
-priv struct End { fd: i32, handler: Option<hb.Handle> = .None, order: u64 = 0 }
+priv struct End { fd: i32, handler: Option<hb.Handle> = .None, order: u64 = 0, wrapped: bool = false }
 priv struct Pipe {
     reader: End, writer: End
     bytes: Vec<u8> = [], head: u64 = 0, used: u64 = 0
 }
-priv struct PipeState { pairs: Vec<Pipe> = [], next: i32 = 3, order: u64 = 0 }
+// Keep virtual endpoints distinct from the small native numbers exposed by file.fileno().
+priv struct PipeState { pairs: Vec<Pipe> = [], next: i32 = 0x40000000, order: u64 = 0 }
+
+priv fn pipe_write(mut p: Pipe, bytes: [u8]) -> i32 {
+    if bytes.is_empty() { return 0 }
+    if p.reader.fd == 0 { return -std.os.EPIPE }
+    if p.used == PIPE_CAPACITY { return -std.os.EAGAIN }
+    if p.bytes.is_empty() { p.bytes = Vec.filled(PIPE_CAPACITY, 0u8) }
+    let n = std.num.min(bytes.len(), PIPE_CAPACITY - p.used)
+    let tail = (p.head + p.used) % PIPE_CAPACITY
+    let first = std.num.min(n, PIPE_CAPACITY - tail)
+    p.bytes.copy_from_slice(tail, bytes, 0, first)
+    p.bytes.copy_from_slice(0, bytes, first, n - first)
+    p.used += n
+    n.to_i32()
+}
 
 // A blocking read could wait forever for a writer running on this same event loop.
-priv fn pipe_transfer(mut p: Pipe, write: bool, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
+priv fn pipe_read(mut p: Pipe, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
     if len == 0 { return 0 }
-    if write {
-        if p.reader.fd == 0 { return -std.os.EPIPE }
-        if p.used == CAPACITY { return -std.os.EAGAIN }
-        if p.bytes.is_empty() { p.bytes = Vec.filled(CAPACITY, 0u8) }
-        let n = std.num.min(len, CAPACITY - p.used)
-        let tail = (p.head + p.used) % CAPACITY
-        let first = std.num.min(n, CAPACITY - tail)
-        p.bytes.copy_from_slice(tail, bytes, pos, first)
-        p.bytes.copy_from_slice(0, bytes, pos + first, n - first)
-        p.used += n
-        return n.to_i32()
-    }
     if p.used == 0 { return if p.writer.fd == 0 { 0 } else { -std.os.EAGAIN } }
     let n = std.num.min(len, p.used)
-    let first = std.num.min(n, CAPACITY - p.head)
+    let first = std.num.min(n, PIPE_CAPACITY - p.head)
     bytes.copy_from_slice(pos, p.bytes, p.head, first)
     bytes.copy_from_slice(pos + first, p.bytes, 0, n - first)
-    p.head = (p.head + n) % CAPACITY
+    p.head = (p.head + n) % PIPE_CAPACITY
     p.used -= n
     n.to_i32()
 }
 
 service Pipes {
     fn open() -> Option<i32>
+    fn claim(fd: i32, mode: str) -> i32
     fn close(fd: i32) -> (i32, Option<hb.Handle>)
     fn watch(fd: i32, write: bool, handler: Option<hb.Handle>) -> Option<hb.Handle>
-    fn io(fd: i32, write: bool, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32
+    fn write(fd: i32, bytes: [u8]) -> i32
+    fn read(fd: i32, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32
+    fn read_chunk(fd: i32, mut into: std.bytes.Bytes, limit: u64, line: bool) -> i32
     fn ready() -> Option<hb.Handle>
 }
 
@@ -74,6 +80,26 @@ layer PipeTable: Pipes {
             t.next += 2
             t.pairs.push(Pipe { reader: End { fd }, writer: End { fd: fd + 1 } })
             .Some(fd)
+        }
+    }
+    fn claim(fd: i32, mode: str) -> i32 {
+        if fd < 3 { return std.os.EBADF }
+        state.with { mut t =>
+            for i in 0..t.pairs.len() {
+                if t.pairs[i].reader.fd == fd {
+                    if mode != "r" { return std.os.EINVAL }
+                    if t.pairs[i].reader.wrapped { return std.os.EBUSY }
+                    t.pairs[i].reader.wrapped = true
+                    return 0
+                }
+                if t.pairs[i].writer.fd == fd {
+                    if mode != "w" && mode != "a" { return std.os.EINVAL }
+                    if t.pairs[i].writer.wrapped { return std.os.EBUSY }
+                    t.pairs[i].writer.wrapped = true
+                    return 0
+                }
+            }
+            std.os.EBADF
         }
     }
     fn close(fd: i32) -> (i32, Option<hb.Handle>) {
@@ -103,13 +129,37 @@ layer PipeTable: Pipes {
             handler.clone()
         }
     }
-    fn io(fd: i32, write: bool, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
+    fn write(fd: i32, bytes: [u8]) -> i32 {
         if fd < 3 { return -std.os.EBADF }
         state.with { mut t =>
             for i in 0..t.pairs.len() {
-                if (if write { t.pairs[i].writer.fd } else { t.pairs[i].reader.fd }) == fd {
-                    return pipe_transfer(mut t.pairs[i], write, mut bytes, pos, len)
-                }
+                if t.pairs[i].writer.fd == fd { return pipe_write(mut t.pairs[i], bytes) }
+            }
+            -std.os.EBADF
+        }
+    }
+    fn read(fd: i32, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
+        if fd < 3 { return -std.os.EBADF }
+        state.with { mut t =>
+            for i in 0..t.pairs.len() {
+                if t.pairs[i].reader.fd == fd { return pipe_read(mut t.pairs[i], mut bytes, pos, len) }
+            }
+            -std.os.EBADF
+        }
+    }
+    // Consume one contiguous span, stopping at LF so even a raw os.read sees the next line.
+    fn read_chunk(fd: i32, mut into: std.bytes.Bytes, limit: u64, line: bool) -> i32 {
+        state.with { mut t =>
+            for i in 0..t.pairs.len() {
+                if t.pairs[i].reader.fd != fd { continue }
+                let start = t.pairs[i].head
+                let end = std.num.min(PIPE_CAPACITY, start + std.num.min(t.pairs[i].used, limit))
+                if end == start { return if t.pairs[i].writer.fd == 0 { 0 } else { -std.os.EAGAIN } }
+                if line { end = std.num.min(end, std.bytes.find_byte(t.pairs[i].bytes, start, end, '\n') + 1) }
+                into.push_bytes(t.pairs[i].bytes[start..end])
+                t.pairs[i].head = end % PIPE_CAPACITY
+                t.pairs[i].used -= end - start
+                return (end - start).to_i32()
             }
             -std.os.EBADF
         }
@@ -123,7 +173,7 @@ layer PipeTable: Pipes {
                     best = p.reader.order
                     found = .Some(h.clone())
                 }
-                if p.writer.order < best && (p.used < CAPACITY || p.reader.fd == 0) && p.writer.handler is .Some(h) {
+                if p.writer.order < best && (p.used < PIPE_CAPACITY || p.reader.fd == 0) && p.writer.handler is .Some(h) {
                     best = p.writer.order
                     found = .Some(h.clone())
                 }
@@ -153,13 +203,15 @@ fn pipe_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Pi
         if id == PIPE_READ && vm.heap.buffers[d].immutable { fail vm.error(.Type, "ArrayBuffer is immutable") }
         if vm.heap.buffers[d].backing.is_some() {
             // Stage at most one pipe's worth of bytes. Never nest the two locks.
-            let n = std.num.min(CAPACITY, len)
-            let bytes = if id == PIPE_WRITE { vm.heap.buffers[d].read_bytes(pos, pos + n)? } else { Vec.filled(n, 0u8) }
-            let done = Pipes.io(fd, id == PIPE_WRITE, mut bytes, 0, n)
-            if id == PIPE_READ && done > 0 { vm.heap.buffers[d].write_bytes(pos, bytes[0..done.to_u64()])? }
+            let n = std.num.min(PIPE_CAPACITY, len)
+            if id == PIPE_WRITE { return hb.Value.int(Pipes.write(fd, vm.heap.buffers[d].read_bytes(pos, pos + n)?)) }
+            let bytes = Vec.filled(n, 0u8)
+            let done = Pipes.read(fd, mut bytes, 0, n)
+            if done > 0 { vm.heap.buffers[d].write_bytes(pos, bytes[0..done.to_u64()])? }
             return hb.Value.int(done)
         }
-        return hb.Value.int(Pipes.io(fd, id == PIPE_WRITE, mut vm.heap.buffers[d].bytes, pos, len))
+        if id == PIPE_WRITE { return hb.Value.int(Pipes.write(fd, vm.heap.buffers[d].bytes[pos..pos + len])) }
+        return hb.Value.int(Pipes.read(fd, mut vm.heap.buffers[d].bytes, pos, len))
     }
     let (result, old) = if id == PIPE_CLOSE {
         let (status, removed) = Pipes.close(fd)

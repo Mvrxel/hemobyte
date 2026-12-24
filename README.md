@@ -47,9 +47,13 @@ echo 'import { sleepAsync } from "os"; import { puts } from "std"; await sleepAs
 
 `std.tmpfile()` opens a private read/write file and unlinks it before returning. `std.open(path, 'r')` opens a regular file relative to the calling script. Only `build/hemobyte --allow-write -m FILE` or another shell invocation with `--allow-write` before the entry point permits named writes (`w`, `a` and `+` modes). This grants access to paths containing `..` too. Failed opens return `null` and set `errno` on an optional error object. Use `getline()`, `readAsString()`, byte methods or `read` and `write` with an `ArrayBuffer`.
 
+`os.remove(path)` also requires `--allow-write`. It removes a file, symbolic link or empty directory relative to the calling script and returns zero or a negative error number. It never recursively deletes a directory. The write grant does not allow running commands.
+
 Call `close()` to release a file immediately. Each VM allows up to 256 open files. The shell closes abandoned files after garbage collection and collects before refusing an open at that limit. It closes any remaining files when the VM exits. Workers have their own file handles and do not inherit `--allow-write`.
 
 `std.parseExtJSON` reads QuickJS's extended JSON dialect without evaluating JavaScript. Ordinary `JSON.parse` stays strict. `os.pipe()` creates two private endpoints for nonblocking byte transfers. `os.setReadHandler` and `os.setWriteHandler` register callbacks. These endpoints are local to this shell and cannot access inherited system descriptors.
+
+For `const [r, w] = os.pipe()`, wrap either end once with `std.fdopen(r, 'r')` or `std.fdopen(w, 'w')`. Closing the stream closes that endpoint and removes its handler. The stream stays nonblocking: an empty pipe with a live writer sets `error()`, not `eof()`. Call `clearerr()` and retry when readable. Only endpoints from this VM's `os.pipe()` work with `fdopen`.
 
 Use `import { Worker } from 'os'` and `new Worker('./child.mjs')` to run another module in a separate VM. Send data with `worker.postMessage(value)` and reply from the child with `Worker.parent.postMessage(value)`. Read `event.data` in `onmessage` and set the handler to `null` when finished. The [example](tests/cli/worker.mjs) sends cycles, shared references and typed views. Normal buffers are copied. The shell permits up to eight children and no nested workers. A child gets its own timers, pipes and file handles. It cannot open named files for writing, even when the parent has `--allow-write`.
 

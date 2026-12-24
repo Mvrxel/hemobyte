@@ -220,10 +220,14 @@ class Worker(unittest.TestCase):
             import * as os from 'os';
             import * as std from 'std';
             Worker.parent.onmessage = ({data}) => {
-                const isolated = os.close(data) < 0 && std.open('parent.txt', 'w') === null;
+                const isolated = std.fdopen(data, 'r') === null && os.close(data) < 0 &&
+                    std.open('parent.txt', 'w') === null && os.remove('parent.txt') === -13;
                 const f = std.tmpfile();
                 f.puts('child'); f.seek(0, std.SEEK_SET);
-                Worker.parent.postMessage(isolated && f.readAsString());
+                const [r, w] = os.pipe(), input = std.fdopen(r, 'r'), output = std.fdopen(w, 'w');
+                output.puts(f.readAsString()); output.close();
+                Worker.parent.postMessage(isolated && input.getline());
+                input.close();
             };
         ''', ['child 0 0 parent'], args=('--allow-write',))
 
@@ -408,11 +412,13 @@ class Worker(unittest.TestCase):
                 file.close();
                 const [r, w] = os.pipe();
                 counts.push(os.write(w, b, 6, 3), os.read(r, b, 10, 8989));
-                os.close(r); os.close(w);
+                const input = std.fdopen(r, 'r'), output = std.fdopen(w, 'w');
+                counts.push(output.write(b, 1, 8999), output.error(), input.read(b, 14, 8192));
+                input.close(); output.close();
                 Worker.parent.postMessage(counts.join(','));
                 Worker.parent.onmessage = null;
             };
-        ''', ['4,4,3,3 99,7,3,1,5,7,3,1,5,99,3,1,5,99'])
+        ''', ['4,4,3,3,8192,true,8192 99,7,3,1,5,7,3,1,5,99,3,1,5,99'])
 
     def test_workers_have_private_files_without_the_parents_write_rights(self):
         self.check('''

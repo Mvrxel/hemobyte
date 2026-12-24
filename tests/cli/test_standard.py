@@ -40,7 +40,7 @@ class StandardModule(unittest.TestCase):
         self.check('-e', '''
             globalThis.__shellStd = { puts() { print('wrong') } };
             import('std').then(m => m.puts(Object.keys(m).sort().join(',')));
-        ''', out='SEEK_CUR,SEEK_END,SEEK_SET,exit,gc,loadFile,loadScript,open,parseExtJSON,printf,puts,sprintf,tmpfile')
+        ''', out='SEEK_CUR,SEEK_END,SEEK_SET,exit,fdopen,gc,loadFile,loadScript,open,parseExtJSON,printf,puts,sprintf,tmpfile')
 
     def test_parse_ext_json(self):
         (self.cwd / 'main.js').write_text(r'''
@@ -328,6 +328,98 @@ class StandardModule(unittest.TestCase):
         for options in [('--allow-write', '--steps', '5000'), ('--steps', '5000', '--allow-write')]:
             self.check(*options, '-m', 'sub/write.js', str(sub / 'data'), out='one\no!etwo\nnull null\n')
             self.assertEqual((sub / 'data').read_bytes(), b'o!etwo')
+
+    def test_remove_needs_write_access_and_never_removes_a_tree(self):
+        sub = self.cwd / 'sub'
+        sub.mkdir()
+        (sub / 'full').mkdir()
+        (sub / 'empty').mkdir()
+        (sub / 'full/data').write_text('keep')
+        (sub / 'link').symlink_to('full/data')
+        (sub / 'data').write_text('delete')
+        (self.cwd / 'data').write_text('keep')
+        (sub / 'remove.js').write_text(r'''
+            import * as std from 'std'; import * as os from 'os';
+            print(os.remove.length, typeof std.popen, typeof os.exec);
+            for (const path of [scriptArgs[1], 'file://data', 'data\0tail', 'missing/../data', 'data/',
+                                'full', 'link', 'empty', 'data', 'data']) print(os.remove(path));
+        ''')
+        args = ('-m', 'sub/remove.js', str(self.cwd / 'data'))
+        header = '1 undefined undefined\n'
+        self.check(*args, '--allow-write', out=header + '-13\n' * 10)
+        self.assertTrue((sub / 'link').is_symlink())
+        self.assertTrue((sub / 'empty').is_dir())
+        self.assertEqual((sub / 'data').read_text(), 'delete')
+        self.check('--allow-write', *args, out=header + '-13\n-13\n-13\n-2\n-20\n-39\n0\n0\n0\n-2\n')
+        self.assertFalse((sub / 'link').is_symlink())
+        self.assertFalse((sub / 'empty').exists())
+        self.assertFalse((sub / 'data').exists())
+        self.assertEqual((sub / 'full/data').read_text(), 'keep')
+        self.assertEqual((self.cwd / 'data').read_text(), 'keep')
+
+    def test_fdopen_pipe_streams(self):
+        (self.cwd / 'main.js').write_text(r'''
+            import * as std from 'std'; import * as os from 'os';
+            const [r, w] = os.pipe(), e = {};
+            for (const [fd, mode] of [[r, 'w'], [w, 'r'], [r, 'r+']]) print(std.fdopen(fd, mode, e), e.errno);
+            try { std.fdopen(r, 'rb') } catch (e) { print(e.name, e.message) }
+            const a = std.fdopen(r, 'r', e), b = std.fdopen(w, 'w');
+            print(std.fdopen.length, e.errno, a.fileno() === r, b.fileno() === w);
+            print(a.seek(0, 0), a.tell(), b.tello() === -1n, a.error());
+            b.puts('π\n\n'); b.printf('x%d', 42); b.putByte(0); b.puts('tail'); print(b.close());
+            const buf = new Uint8Array(6);
+            print(a.getline(), a.getline() === '', a.readAsString(1), a.read(buf.buffer, 2, 3), buf.join());
+            print(a.eof(), a.getline(), a.eof(), a.getline(), a.close(), os.close(r));
+        ''')
+        self.check('-m', 'main.js', engines=(HB, QJS), out='null 22\n' * 3 +
+                   'TypeError invalid file mode\n2 0 true true\n-29 -1 true false\n0\n'
+                   'π true x 3 0,0,52,50,0,0\nfalse tail true null 0 -9\n')
+
+    def test_fdopen_rejects_native_handles_and_stale_or_duplicate_owners(self):
+        (self.cwd / 'data').write_text('original')
+        (self.cwd / 'main.js').write_text('''
+            import * as std from 'std'; import * as os from 'os';
+            const [r, w] = os.pipe(), e = {}, file = std.open('data', 'r');
+            for (const fd of [-1, 0, 1, 2, file.fileno()]) print(std.fdopen(fd, 'w', e), e.errno);
+            const f = std.fdopen(r, 'r', {set errno(n) { std.gc(); print(n, std.fdopen(r, 'r', e), e.errno) }});
+            print(std.fdopen(w, {toString(){ os.close(w); return 'w' }}, e), e.errno);
+            print(f.getline(), f.eof(), f.close(), std.fdopen(r, 'r', e), e.errno);
+            print(file.readAsString(), file.close());
+        ''')
+        self.check('-m', 'main.js', out='null 9\n' * 5 + '0 null 16\nnull 9\nnull true 0 null 9\noriginal 0\n')
+        self.assertEqual((self.cwd / 'data').read_text(), 'original')
+
+    def test_fdopen_nonblocking_wraparound_and_mixed_io(self):
+        (self.cwd / 'main.js').write_text(r'''
+            import * as std from 'std'; import * as os from 'os';
+            const [r, w] = os.pipe(), a = std.fdopen(r, 'r'), b = std.fdopen(w, 'a');
+            const x = new Uint8Array(8200); x.fill(65);
+            print(a.getByte(), a.eof(), a.error(), a.clearerr());
+            print(b.write(x.buffer, 1, 8199), b.error(), b.clearerr(), os.read(r, x.buffer, 0, 8190));
+            b.puts('B\nXY');
+            print(a.getline(), os.read(r, x.buffer, 1, 1), x[1], a.getByte(), a.error(), a.eof());
+            print(a.close(), b.putByte(1), b.error(), b.close());
+        ''')
+        self.check('-m', 'main.js', out='-1 false true undefined\n8192 true undefined 8190\n'
+                   'AAB 1 88 89 false false\n0 -1 true 0\n')
+
+    def test_fdopen_releases_handlers_and_endpoints_on_gc_and_exception(self):
+        (self.cwd / 'main.js').write_text('''
+            import * as std from 'std'; import * as os from 'os';
+            const [r, w] = os.pipe();
+            let f = std.fdopen(w, 'w');
+            f.cycle = f;
+            os.setWriteHandler(w, () => { os.close(w); print('stale') });
+            f = null;
+            std.gc();
+            print(os.read(r, new ArrayBuffer(1), 0, 1), os.close(r));
+            for (let i = 0; i < 600; ++i) {
+                const [rd, wr] = os.pipe();
+                try { std.fdopen(rd, 'r', {set errno(n) { throw 42 }}) } catch(e) { if (e !== 42) throw e }
+                if (os.write(wr, new ArrayBuffer(1), 0, 1) !== -32 || os.close(wr)) throw Error('leak');
+            }
+        ''')
+        self.check('-m', 'main.js', out='0 0\n')
 
     def test_file_reentry_does_not_reuse_receiver_or_buffer(self):
         (self.cwd / 'bytes').write_bytes(b'abc')
