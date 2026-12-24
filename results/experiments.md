@@ -1,0 +1,34 @@
+# Experiment log
+
+One line per experiment: the idea, the measured result, and the commit or the reason it was dropped. Read it before proposing one. An idea listed as dropped needs a new reason to be tried again. [Speed phase](../docs/speed.md) has the rules.
+
+## Speed phase, from `4a4e3c1`
+
+| # | Idea | Result | Outcome |
+|---|---|---|---|
+
+## What the last phase dropped or held
+
+The measurements are in [Performance history](README.md) under the same round number.
+
+| Round | Idea | Result | Why it did not land |
+|---|---|---|---|
+| 1 | Fixed register window for JS calls | 1.313× QuickJS over eight workloads | Floats 17.8% slower |
+| 1 | Sliding register window for JS calls | Calls −34.3% | Floats 14.2% and integers 4.4% slower. A later form landed after round 19 |
+| 3 | Array append as an arm of the main loop | Arrays −53.7% | Properties 5.9% slower from extra register spills. Landed outside the loop in round 5 |
+| 9 | Single interpreter loop | Calls −42.9%, closures −31.8% | Agent 3.1% slower from entry cost. Landed after cheaper entry in round 15 |
+| 14 | Global lexical stores in the main loop | — | Integers 9.6% slower |
+| 14 | String length and inherited string methods in the main loop | Strings −30.1%, agent −12.2% | Integers 13.5% slower with the change above |
+| 18 | Skip unobserved `exec` results, remember named-capture keys | RegExp log −10.4% | Strings 4.0% slower, overall 1.003× |
+| 20–21 | Less initialization work in a fresh realm | Startup faster | Generators 8.8% slower. Revised forms landed in round 26 |
+| 22 | First generator shortcut | — | Replaced by direct generator steps in round 23 |
+| 23 | Forced inlining in the interpreter | — | Calls 7.1% slower |
+| 24 | Lazy native metadata | Startup −8.4% to −21.3% | Generators 1.0% to 3.6% slower. A revised form landed in round 26 |
+| — | Out-of-line bytecode loop | Properties 0.88× | Rejected before a full round |
+| — | Heap tables passed to the loop as slices | Integers 0.86× | Rejected before a full round |
+| — | Direct path from built-ins into callbacks | Sort 0.2% | Too small |
+
+## Open questions from the last phase
+
+- `5ee2352` made the interpreter workload 4.2% slower. Its five commits, `ae76a31`, `6b2b5f8`, `87c00ee`, `9a307fa` and `5ee2352`, were never timed one by one. `6b2b5f8` is the one that changes the main loop.
+- The round 25 build ran classes 6.4% and the interpreter workload 5.8% faster than `1523f9a`. The cause is unknown.

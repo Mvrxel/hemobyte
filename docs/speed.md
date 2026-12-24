@@ -1,0 +1,78 @@
+# Speed phase
+
+The last phase made hemobyte correct. This phase makes it several times faster than QuickJS and QuickJS-NG. It starts from `4a4e3c1`. The [experiment log](../results/experiments.md) says what has been tried, and [Performance history](../results/README.md) holds the measured rounds.
+
+## The target
+
+The speedup of a workload is the reference time divided by hemobyte's time. The reference time is the faster of QuickJS and QuickJS-NG on that workload. The headline is the geometric mean of the speedups over the tuning set.
+
+All of these must hold on the benchmark machine:
+
+- The headline is at least 3.0×.
+- The held-out geometric mean is within 15% of the headline.
+- No workload is slower than the reference.
+- The geometric mean of peak memory is at most 1.5× the reference.
+- Every conformance, differential and agent-task test that passes at `4a4e3c1` still passes.
+
+After that the work continues toward 5×. It stops when the target is met, three rounds in a row each gain under 2%, and the experiment log holds no untried idea with an expected gain.
+
+## The suite is frozen before any optimization lands
+
+`bench/workloads.json` marks each workload `tuning` or `held-out`. Nobody profiles, trains or tunes against the held-out set. It runs only at milestones: 1.0×, 1.5×, 2×, 3× and 5×. If it trails the headline by more than 15%, find out why before going on.
+
+Workloads may be added after the freeze. None may be edited or removed. A timing counts only when hemobyte prints the same bytes as QuickJS.
+
+Both references are built with the pinned Clang in their fastest release configuration, and get every build option hemobyte gets.
+
+## One machine measures
+
+One orb is the benchmark machine. It runs one measurement at a time and nothing else, and only its numbers count. Timings from any other orb are hints.
+
+- Use two warmups, 15 interleaved timings and three memory readings per verified pair. Report the median and its 95% interval.
+- Rebuild every control and reference on the benchmark machine, and build control and candidate with the same flags.
+- A difference inside the interval is no difference.
+- Use instruction counts as the second signal: Callgrind, and `blood profile --save TAG` with `--compare TAG`. The orbs have no hardware counters.
+- For interpreter changes, compare full-LTO builds in several layouts. `results/round09-permute.py.gz` shuffles the match arms. Layout alone has moved `int` and `float` by 15 ms.
+- Screen a candidate on the workloads it targets, then run the whole tuning set before it lands.
+
+## An engine change lands only through the gate
+
+1. Every variant builds.
+2. The conformance, differential and agent-task runs lose no passing test.
+3. The headline or at least one workload improves by more than its interval.
+4. No workload gets more than 5% slower.
+
+A change with no speed gain lands only if it deletes code or a named next experiment needs it. Every other candidate is dropped and gets a line in the experiment log.
+
+When two rounds in a row gain under 2% and the target is not met, stop tuning. Replace the largest structural limit in the profile: value representation, bytecode format, object model, call convention, memory management, or a native code tier. Build the replacement beside the current part as a build variant. When it wins, make it the default and delete the old part in the same round.
+
+## Rules for every change
+
+- The engine never looks at which program it is running. Every optimization is general.
+- Numbers stay IEEE-754 doubles with exact JavaScript semantics.
+- Tests are never weakened, skipped or reclassified to improve a number.
+- Compare each fast path with the generic path it replaces on generated operands, using `blood test --fuzz`. A specialized instruction lands only with that test.
+- Code taken or translated from QuickJS keeps its MIT notice.
+- The CLI, the Blood, C and Python embedding APIs and the agent-task harness keep working.
+- Prefer removing work to speeding it up.
+
+## Who does what
+
+The coordinator owns the architecture and the shared interfaces, integrates every patch and is the only one who pushes. Work happens on `main`, with no feature branches or pull requests. Every accepted commit goes to both remotes, `origin` (Amp) and `github` (Mvrxel/hemobyte).
+
+Each worker has its own orb and owns the files its assignment names. A worker returns a patch made with `git diff --binary BASE` against the commit it started from, before and after numbers, and a few lines on what it learned, failures included. Workers start no schedules and no workers of their own.
+
+## Commands
+
+```sh
+tools/references.sh quickjs quickjs-ng test262
+blood build --release --lto full shell.main -o build/hemobyte
+blood test --release --guard --timeout 90
+python3 tools/conformance.py --engine build/hemobyte
+python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262
+python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream --json build/all.json
+python3 tools/agents.py compare qjs hemobyte
+python3 -m unittest discover -s tests/cli
+```
+
+At `4a4e3c1` these give 710 passing engine tests; 2,073 pass, 3 fail and 2 unsupported in the smoke suite; 103,956 of 103,970 test262 modes; 410 matches and 26 known differences; five of five agent workflows; and 89 CLI tests. A nonzero exit can mean only the known differences, so compare the results by test name.
