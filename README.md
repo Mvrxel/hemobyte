@@ -24,3 +24,11 @@ Setup creates a temporary package with `blood new`, runs `blood test` and `blood
 The engine is a Blood package with no host capabilities. Run `blood test --release` inside `engine/` to exercise its current components. The parser and interpreter are in development. There is no runnable CLI on this revision yet.
 
 Run `tools/references.sh` to build [the reference engines](docs/references.md). The [conformance runner](docs/conformance.md), [differential checks](docs/differential.md) and [benchmark harness](docs/benchmark.md) take an executable path, so the same workloads can target a candidate or a saved build. See [measured results](results/README.md) for the first baseline.
+
+The [agent harness](docs/agents.md) runs five JavaScript workflows and checks every tool call, argument, write and final answer. After building the references, try:
+
+```sh
+python3 tools/agents.py list
+python3 tools/agents.py run qjs --task quotes
+python3 tools/agents.py compare qjs qjs-ng psychoscript --json build/agents.json
+```

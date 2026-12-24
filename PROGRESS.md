@@ -26,7 +26,9 @@ Phase 1 cleared at `0782971`. The common smoke suite ran 2,074 modes: QuickJS 2,
 
 ## Phase 2: first execution
 
-At 15:49 UTC, 7 h 26 min remain, 0/30 rounds. `f747978` joined the independent GitHub and Amp main histories. The coordinator pushes verified commits to both `origin` (Amp) and `github` (Mvrxel/hemobyte). Recheck their heads before resuming. The value, text and numeric package passes 13 tests. No working VM yet. No performance experiments accepted or rejected.
+At 15:59 UTC, 7 h 16 min remain, 0/30 rounds. `f747978` joined the independent GitHub and Amp main histories. The coordinator pushes verified commits to both `origin` (Amp) and `github` (Mvrxel/hemobyte). Recheck their heads before resuming. `6ffc8a1` passes 87 component tests in release, guarded and UBSan builds. No working VM yet. No performance experiments accepted or rejected.
+
+`80f2a93` expanded the smoke suite to 2,078 modes. QuickJS passes 2,047 and NG passes 2,040 with 7 failures. Each has 31 unsupported and no crashes or timeouts. All three references completed all five [mock agent tasks](docs/agents.md); no native tool calls were tested. Known gaps include finite powers differing by one ULP, shortest decimal and radix spelling differences on some powers of two, no collection of interned property names and ISO-only date parsing in UTC.
 
 The first target is running arithmetic, variables, loops, functions, output and errors in a register interpreter. The coordinator owns the CLI and integration. Use `blood build --release shell.main -o build/hemobyte` when the VM and CLI land. Run the full supported checks before timing. First measure startup, loop, int, float and call with the same flags as the reference baseline. Profile the dominant paths before choosing dispatch experiments.
 
@@ -39,14 +41,19 @@ The first target is running arithmetic, variables, loops, functions, output and 
 | `T-01a2a8af-5940-74b6-b8a5-b317423d9b9c` | Heap, atoms, ropes, memory accounting and collection. |
 | `T-01a2a8af-61c3-7046-a3ce-d38b257fd5ae` | Shapes, dense and sparse elements and property rules over the heap. |
 | `T-01a2a8b6-0b64-75af-8f50-1e19c3eee29f` | Lexer; parser supplies expression and module context. |
-| `T-01a2a8b6-18f3-7324-ab27-00df7ee98b39` | UTF-16 strings and Latin-1 storage delivered. |
-| `T-01a2a8b6-21e8-7516-a0f8-7c8d803f12d4` | Numeric input, coercions and special values. |
+| `T-01a2a8b6-18f3-7324-ab27-00df7ee98b39` | Text delivered. String methods, family 4. |
+| `T-01a2a8b6-21e8-7516-a0f8-7c8d803f12d4` | Numeric input delivered. Number and Boolean, family 5, including global parse and numeric checks. |
 | `T-01a2a8b6-2f89-737a-81f7-30da422251d4` | Numeric output, including decimal, radix and precision. |
 | `T-01a2a8b6-3715-70b0-9506-bb3a59ddb732` | QuickJS value inspection over heap and text primitives. |
-| `T-01a2a8af-7cd7-70af-b670-b8e054d8cb38` | Scope cases delivered. Next: UTC date operations. |
-| `T-01a2a8af-6c19-7004-a617-0c7eda4fb98e` | Promise fixtures delivered. Next: agent-task harness. |
-| `T-01a2a8af-4165-74f9-afaa-8490c36241ba` | Synchronous typed host prototype. |
-| `T-01a2a8af-49e3-7522-aac1-7407e351799d` | Resumable host prototype. Next: URI operations. |
+| `T-01a2a8af-7cd7-70af-b670-b8e054d8cb38` | Scope cases and UTC date operations delivered. |
+| `T-01a2a8af-6c19-7004-a617-0c7eda4fb98e` | Promise fixtures and agent-task harness delivered. |
+| `T-01a2a8af-4165-74f9-afaa-8490c36241ba` | Synchronous typed host prototype and first embedding example. |
+| `T-01a2a8af-49e3-7522-aac1-7407e351799d` | Resumable host prototype and URI operations delivered. |
+| `T-01a2a8c2-d013-7329-91eb-a3d5b2a8b3b2` | Object methods, family 1. |
+| `T-01a2a8c2-d8e8-73a9-9c55-b69a517e0510` | Function methods, family 2. |
+| `T-01a2a8c2-b738-7464-8a10-1e4b0bb64bf5` | Array methods, family 3. |
+| `T-01a2a8c2-bf03-7076-b4c6-9f39ae8661a4` | Math functions, family 6. |
+| `T-01a2a8c2-c5f8-76f3-819b-99deaa107fce` | JSON, family 7. |
 | `T-01a2a8af-7408-71c9-b729-870f20c4033c` | Milestone evaluation: retain handles and code explicitly; bound async work. |
 
 Both embedding prototypes passed host-only tests. Prefer a typed host for synchronous calls, with a bounded job pump and single-use pending tickets for asynchronous work. Validate with live JavaScript before committing to a public API. Keep independent comparison separate from optimization and published results.
