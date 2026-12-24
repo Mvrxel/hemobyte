@@ -17,11 +17,19 @@ STYLES = ('full', 'long', 'medium', 'short')
 WIDTHS = ('abbreviated', 'wide', 'narrow')
 SKELETONS = ('yMd', 'yMMMd', 'yMEd', 'yMMMEd', 'Md', 'MMMd', 'MEd', 'MMMEd',
              'yM', 'yMMM', 'y', 'M', 'MMM', 'd', 'Ed', 'E', 'Gy', 'GyMd', 'GyMMMd',
-             'H', 'Hm', 'Hms', 'h', 'hm', 'hms', 'ms', 'Bh', 'Bhm', 'Bhms')
+             'H', 'Hm', 'Hms', 'h', 'hm', 'hms', 'ms', 'Bh', 'Bhm', 'Bhms',
+             'yMMMM', 'MMMMd', 'MMMMEd', 'GyMMM', 'GyMMMM', 'GyMMMMd')
 
 
 def read(path):
     return json.loads(path.read_text(encoding='utf-8'))
+
+
+def pattern(formats, key):
+    """'' when the locale has no pattern, or its long-month pattern only widens the month of the short one."""
+    value = formats.get(key, '')
+    short = formats.get(key.replace('MMMM', 'MMM'), '')
+    return '' if 'MMMM' in key and value.replace('MMMM', 'MMM') == short else value
 
 
 def data(locale, rules):
@@ -47,7 +55,7 @@ def data(locale, rules):
         row.extend(cal['days']['format'][width][day] for day in ('sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'))
         era = cal['eras'][dict(abbreviated='eraAbbr', wide='eraNames', narrow='eraNarrow')[width]]
         row.extend([era['0'], era['1']])
-    row.extend(formats['availableFormats'].get(key, '') for key in SKELETONS)
+    row.extend(pattern(formats['availableFormats'], key) for key in SKELETONS)
     # A rule may span midnight. Store the index of the localized label for
     # each half-hour, plus exact noon. Midnight uses the ordinary night label.
     rule = rules.get(locale, rules.get(locale.split('-')[0], {}))
@@ -67,6 +75,11 @@ def data(locale, rules):
     row.extend([''.join(mapping), str(len(keys))])
     for width in WIDTHS:
         row.extend(periods[width].get(key, periods['wide'].get(key, '')) for key in keys)
+    # Month names without a day, where they differ: Russian декабрь, but 5 декабря.
+    for width in WIDTHS:
+        alone = cal['months']['stand-alone'][width]
+        row.append('' if alone == cal['months']['format'][width] else ';'.join(alone[str(i)] for i in range(1, 13)))
+        assert row[-1].count(';') in (0, 11), locale
     row = [v['_value'] if isinstance(v, dict) else v for v in row]
     assert all('|' not in value and '"#' not in value and '\n' not in value for value in row), locale
     return '|'.join(row)
