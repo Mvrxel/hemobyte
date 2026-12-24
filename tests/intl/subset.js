@@ -27,6 +27,9 @@ equal(Intl.supportedValuesOf('collation').includes('searchjl'), false);
 equal(new Intl.Locale('ko').getCollations().join(), 'emoji,eor');
 equal(new Intl.NumberFormat('zh-TW', {notation: 'compact'}).format(1234567), '123萬');
 equal(new Intl.NumberFormat('zh', {notation: 'compact'}).format(1234567), '123万');
+// Installed through zh-Hant, but with data and a clock of its own.
+equal(new Intl.NumberFormat('zh-HK', {notation: 'compact'}).format(1234567), '1.2M');
+equal(new Intl.DateTimeFormat('fr-CA', {timeStyle: 'short', timeZone: 'UTC'}).format(54240000).replace(/\s/g, ' '), '15 h 04');
 equal(new Intl.DateTimeFormat('fr-CA', {calendar: 'hebrew', month: 'long', timeZone: 'America/Toronto',
     timeZoneName: 'long'}).format(0), 'téveth, heure normale de l’Est');
 equal(new Intl.ListFormat('fr').format(['a', 'b', 'c']), 'a, b et c');

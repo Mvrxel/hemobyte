@@ -8,6 +8,7 @@ python3 tools/intl_datetime.py
 No network or system locale is consulted by the generator or the VM.
 """
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,7 +31,9 @@ def data(locale, rules):
     periods = cal['dayPeriods']['format']
     utc = names['zone']['Etc']['UTC']
     formats = cal['dateTimeFormats']
-    row = ['h12' if 'h' in cal['timeFormats']['short'] else 'h23',
+    # The clock of the style patterns. A quoted h is text, as in fr-CA's HH 'h' mm.
+    clock = re.sub("'[^']*'", '', cal['timeFormats']['short'])
+    row = ['h12' if 'h' in clock else 'h23',
            names['gmtFormat'], names['gmtZeroFormat'], utc['short']['standard'],
            utc.get('long', utc['short'])['standard'],
            formats['intervalFormats']['intervalFormatFallback'], periods['wide']['am'], periods['wide']['pm']]

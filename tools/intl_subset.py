@@ -109,7 +109,7 @@ def locales(requested):
     for short, script in regions.items():
         if script in available and short not in stock:
             available.add(short)
-            keep.add(short)
+            keep.update([short, likely[short]])
     return available, keep
 
 
