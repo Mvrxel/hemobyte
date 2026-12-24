@@ -199,7 +199,7 @@ At 22:31 UTC the user limited all work to Claude Opus 5.6. The Astra workers get
 
 ## State at the stop
 
-`d5ccf74` [passed 103,956 test262 modes](results/test262-d5ccf74.json.gz) and failed 14, with three gains, no lost passes and no unsupported modes, crashes or timeouts. The pinned QuickJS fails the same 14: 13 Mozilla staging modes, mostly about `caller` and `arguments` on functions, and `assign-to-global-undefined.js` in strict mode. All 710 guarded tests passed in dev and release on the same engine source. One memory test was then corrected and passed with the other ShadowRealm tests in release. All 89 shell checks, 31 stream checks, the C session and interruption checks and all five native and mock tasks passed. Smoke: 2,073 pass, three fail, two unsupported. Differential: 407 match, 27 differ. The new difference is `super[key]` when evaluating `key` replaces the prototype, where hemobyte follows the specification.
+`d5ccf74` [passed 103,956 test262 modes](results/test262-d5ccf74.json.gz) and failed 14, with three gains, no lost passes and no unsupported modes, crashes or timeouts. The pinned QuickJS fails the same 14: 13 Mozilla staging modes, mostly about `caller` and `arguments` on functions, and `assign-to-global-undefined.js` in strict mode. All 710 guarded tests passed in dev and release on the same engine source. One memory test was then corrected and passed with the other ShadowRealm tests in release. All 89 shell checks, 31 stream checks, the C session and interruption checks and all five native and mock tasks passed. Smoke: 2,073 pass, three fail, two unsupported. Differential: 410 match, 26 differ, the same 26 cases as `1523f9a`. When evaluating `key` in `super[key]` replaces the prototype, hemobyte now follows the specification instead of the pins.
 
 Open work, in order of expected value:
 
@@ -208,4 +208,4 @@ Open work, in order of expected value:
 - [Shell file names](results/pending-file-names.patch.gz) shows paths as the user typed them. It is on `525a19b` and conflicts with `--memory-limit` in three files.
 - [Null `super` base](results/pending-super-null-base.patch.gz) follows the specification where both pins differ from it. Undecided.
 - A script that nearly fills its heap and then drops data can still run out before the next collection.
-- Seven differential cases were too slow to finish under forced collection.
+- Forced collection at every safe point passed 1,085 realm and import modes on `1523f9a` plus realm collection, but was not run together with string memory accounting. Seven differential cases were too slow to finish under it.
