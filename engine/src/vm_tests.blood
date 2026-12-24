@@ -1,0 +1,65 @@
+/// The embedding interface: results, captured output, limits and collection. Language behavior is compared with
+/// QuickJS in tests/differential instead.
+namespace vm_tests
+
+priv shareable service Captured { fn take() -> Vec<u8>; }
+
+priv layer Recorder: hb.Host, Captured {
+    let out: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex<Vec<u8>>([])
+    fn write(_stream: u8, bytes: [u8]) {
+        let copy: Vec<u8> = bytes.to_vec()
+        std.sync.Shared.with_mutex<Vec<u8>, ()>(out, |mut st: Vec<u8>| { st.append_copy(copy) })
+    }
+    fn take() -> Vec<u8> {
+        std.sync.Shared.with_mutex<Vec<u8>, Vec<u8>>(out, |mut st: Vec<u8>| -> Vec<u8> { std.mem.take(mut st) })
+    }
+}
+
+/// The error text of a script that must fail.
+fn failure(mut vm: hb.Vm, src: str) -> str needs { hb.Host } {
+    match try vm.eval(std.bytes.of_str(src), "t.js", false) { .Ok(_) => "no error", .Err(e) => vm.describe(e) }
+}
+
+test "scripts share globals, and an error leaves the Vm usable" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str("let total = 40; function add(n) { return total += n }"), "a.js", false)?
+        assert failure(mut vm, "add(1); throw 'stop'") == "\"stop\""
+        assert failure(mut vm, "let total = 1").starts_with("SyntaxError: redeclaration of 'total'\n")
+        assert vm.eval(std.bytes.of_str("add(1)"), "b.js", false)? == hb.Value.int(42i32)
+        let _ = vm.eval(std.bytes.of_str("print('total', total)"), "c.js", false)?
+        assert Captured.take() == std.bytes.of_str("total 42\n")
+    }
+}
+
+test "a step limit stops code that catches everything, and each eval gets a new budget" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000 })
+        assert failure(mut vm, "for (;;) { try { while (true) {} } catch (e) {} finally { continue } }") == "InternalError: interrupted"
+        assert failure(mut vm, "function f() { for (;;) f }; f()") == "InternalError: interrupted"
+        assert vm.eval(std.bytes.of_str("var n = 0; while (n < 900) n++; n"), "b.js", false)? == hb.Value.int(900i32)
+    }
+}
+
+test "memory and stack limits are catchable errors" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { memory_bytes: 4000000, stack_slots: 20000 })
+        let _ = vm.eval(std.bytes.of_str("function t(f) { try { f() } catch (e) { return e.name + ': ' + e.message } } function deep() { return deep() + 1 }"), "a.js", false)?
+        let _ = vm.eval(std.bytes.of_str("print(t(() => { let a = null; for (;;) a = { a } })); print(t(deep)); print(t(() => { let s = 'ab'; for (;;) s += s }))"), "b.js", false)?
+        assert Captured.take() == std.bytes.of_str("InternalError: out of memory\nInternalError: stack overflow\nInternalError: out of memory\n")
+    }
+}
+
+test "values reachable only from closures, frames and handlers survive a collection at every safe point" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            function counter(name) { let n = 0; return { next: () => name + ++n, set value(v) { n = v } } }
+            let c = counter("k" + 1), log = "";
+            for (let i = 0; i < 3; i++) { let f = () => "i" + i; try { throw { text: f() + c.next() } } catch (e) { log += e.text } finally { log += ";" } }
+            c.value = 9; print(log + c.next() + [1, "a" + 2].length + { toString() { return "t" + 3 } });
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        assert Captured.take() == std.bytes.of_str("i0k11;i1k12;i2k13;k1102t3\n")
+    }
+}

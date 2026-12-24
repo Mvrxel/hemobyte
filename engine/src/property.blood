@@ -1,0 +1,321 @@
+/// Property access with getters, setters and primitives, and the caches in front of it.
+namespace hb
+
+/// Store a closure's length, name and prototype, which most closures never need.
+fn Vm.settle(mut vm: Vm, id: u32) fails { Stop } {
+    let i = id.to_u64()
+    if vm.heap.objs[i].flags & OF_LAZY == 0u8 { return }
+    vm.heap.objs[i].flags = vm.heap.objs[i].flags & ~OF_LAZY
+    let f = Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }
+    let code = vm.closure_code(f).to_u64()
+    vm.put(f, K_LENGTH, Value.int(vm.codes[code].length.to_i32()), PF_CONFIG)?
+    vm.put(f, K_NAME, vm.codes[code].name, PF_CONFIG)?
+    if vm.is_constructor(f) {
+        let p = vm.plain(.Object, vm.protos.object)?
+        vm.put(p, K_CONSTRUCTOR, f, PF_METHOD)?
+        vm.put(f, K_PROTOTYPE, p, PF_WRITE)?
+    }
+}
+/// An own property. String indexes are made on demand.
+fn Vm.own(mut vm: Vm, id: u32, k: Key) -> Option<Prop> fails { Stop } {
+    if vm.heap.objs[id.to_u64()].flags & OF_LAZY != 0u8 && (k == K_LENGTH || k == K_NAME || k == K_PROTOTYPE) { vm.settle(id)? }
+    vm.heap.get_own(id, k) catch { _ => fail vm.full() }
+}
+@inline pub fn Vm.proto_of(vm: Vm, id: u32) -> Value { vm.heap.shapes[vm.heap.objs[id.to_u64()].shape.to_u64()].proto }
+
+/// The object whose properties a primitive has. Precondition: not an object, undefined or null.
+fn Vm.primitive_proto(vm: Vm, v: Value) -> Value {
+    if v.is_str() { return vm.protos.string }
+    if v.is_num() { return vm.protos.number }
+    match v.raw >> 48u64 { TAG_SYM => vm.protos.symbol, TAG_BIG => vm.protos.bigint, _ => vm.protos.boolean }
+}
+
+/// "cannot read property 'x' of null"
+@cold
+fn Vm.no_property(mut vm: Vm, verb: str, k: Key, v: Value) -> Stop {
+    let out = std.bytes.Bytes.new()
+    out.push_str("cannot ${verb} property ")
+    let name = vm.heap.key_value(k) catch { _ => return vm.full() }
+    if name.is_str() { out.push_str("'"); vm.heap.text(name).push_utf8(mut out); out.push_str("' ") }
+    out.push_str(if v == NULL { "of null" } else { "of undefined" })
+    vm.error(.Type, std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn Vm.get(mut vm: Vm, o: Value, k: Key) -> Value needs { hb.Host } fails { Stop } {
+    if !o.is_obj() {
+        if o == UNDEF || o == NULL { fail vm.no_property("read", k, o) }
+        if o.is_str() {
+            if k == K_LENGTH { return Value.int(vm.heap.text_len(o).to_i32()) }
+            if k.raw >= INDEX_BIT && (k.raw - INDEX_BIT).to_u64() < vm.heap.text_len(o) { return vm.char_at(o, (k.raw - INDEX_BIT).to_u64())? }
+        }
+        return vm.get_from(vm.primitive_proto(o), k, o)?
+    }
+    vm.get_from(o, k, o)?
+}
+fn Vm.char_at(mut vm: Vm, s: Value, i: u64) -> Value fails { Stop } {
+    let unit = vm.heap.text(s).slice(i, i + 1u64)
+    vm.new_text(move unit)?
+}
+/// Look k up from object o. Getters see `receiver` as this.
+pub fn Vm.get_from(mut vm: Vm, o: Value, k: Key, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    let at = o
+    while at.is_obj() {
+        if vm.own(at.id(), k)? is .Some(p) {
+            if p.flags & PF_ACCESSOR == 0u8 { return p.value }
+            let getter = vm.heap.pairs[p.value.id().to_u64()].0
+            return if getter == UNDEF { UNDEF } else { vm.call(getter, receiver, [])? }
+        }
+        at = vm.proto_of(at.id())
+    }
+    vm.absent(o, k)?
+}
+/// The result of a lookup that found nothing: undefined, unless this build lacks a standard property of that name.
+fn Vm.absent(mut vm: Vm, o: Value, k: Key) -> Value fails { Stop } {
+    if !vm.maybe_missing(k) { return UNDEF }
+    let at = o
+    while at.is_obj() {
+        if vm.missing.lookup((at.id().to_u64() << 32u64) | k.raw.to_u64()) is .Some(_) {
+            let out = std.bytes.Bytes.new()
+            vm.heap.text(vm.heap.atoms[k.raw.to_u64()]).push_utf8(mut out)
+            fail vm.unsupported("built-in ${std.text.from_utf8_lossy(out.view_of())}")
+        }
+        at = vm.proto_of(at.id())
+    }
+    UNDEF
+}
+
+/// Why an assignment did not happen, for strict code.
+@derive(Copy, Eq)
+enum Refusal { None, ReadOnly, Fixed, NoSetter }
+
+/// Assign with `receiver` as the object that gains the property. False when refused.
+pub fn Vm.set_to(mut vm: Vm, o: Value, k: Key, v: Value, receiver: Value) -> bool needs { hb.Host } fails { Stop } { vm.assign(o, k, v, receiver)? == .None }
+
+fn Vm.assign(mut vm: Vm, o: Value, k: Key, v: Value, receiver: Value) -> Refusal needs { hb.Host } fails { Stop } {
+    let at = o
+    while at.is_obj() {
+        if vm.own(at.id(), k)? is .Some(p) {
+            if p.flags & PF_ACCESSOR != 0u8 {
+                let setter = vm.heap.pairs[p.value.id().to_u64()].1
+                if setter == UNDEF { return .NoSetter }
+                let _ = vm.call(setter, receiver, [v])?
+                return .None
+            }
+            if p.flags & PF_WRITE == 0u8 { return .ReadOnly }
+            break
+        }
+        at = vm.proto_of(at.id())
+    }
+    if !receiver.is_obj() { return .Fixed }
+    let id = receiver.id()
+    let flags = PF_DATA
+    let present = false
+    if at.is_obj() && at == receiver { if vm.own(id, k)? is .Some(p) { flags = p.flags; present = true } }
+    else if vm.own(id, k)? is .Some(p) {
+        if p.flags & PF_ACCESSOR != 0u8 || p.flags & PF_WRITE == 0u8 { return .ReadOnly }
+        flags = p.flags
+        present = true
+    }
+    let value = v
+    if k == K_LENGTH && vm.heap.objs[id.to_u64()].class == .Array { value = vm.array_length(v)? }
+    let done = vm.heap.put_own(id, k, value, flags) catch { _ => fail vm.full() }
+    if done { .None } else if present { .ReadOnly } else { .Fixed }
+}
+/// A valid array length as a number. The conversion can run code.
+fn Vm.array_length(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    if v.is_int() && v.as_int() >= 0i32 { return v }
+    let x = vm.to_number(v)?
+    if x < 0.0 || x > 4294967295.0 || x != x.trunc() { fail vm.error(.Range, "invalid array length") }
+    Value.num(x)
+}
+
+/// Assignment. strict: a refused write throws TypeError.
+pub fn Vm.set(mut vm: Vm, o: Value, k: Key, v: Value, strict: bool) needs { hb.Host } fails { Stop } {
+    let from = o
+    if !o.is_obj() {
+        if o == UNDEF || o == NULL { fail vm.no_property("set", k, o) }
+        from = vm.primitive_proto(o)
+    }
+    let r = vm.assign(from, k, v, o)?
+    if r == .None || !strict { return }
+    if !o.is_obj() && r == .Fixed { fail vm.error(.Type, "not an object") }
+    vm.refuse(r, k)?
+}
+fn Vm.refuse(mut vm: Vm, r: Refusal, k: Key) fails { Stop } {
+    match r {
+        .Fixed => { fail vm.error(.Type, "object is not extensible") }
+        .NoSetter => { fail vm.error(.Type, "no setter for property") }
+        _ => {
+            let out = std.bytes.Bytes.new()
+            let name = vm.key_value(k)?
+            if name.is_str() { vm.heap.text(name).push_utf8(mut out) }
+            fail vm.error(.Type, "'${std.text.from_utf8_lossy(out.view_of())}' is read-only")
+        }
+    }
+}
+
+/// Define an own data property. False when refused.
+pub fn Vm.define(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) -> bool needs { hb.Host } fails { Stop } {
+    vm.settle(o.id())?
+    vm.heap.put_own(o.id(), k, v, flags) catch { _ => fail vm.full() }
+}
+pub fn Vm.has(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
+    let at = o
+    while at.is_obj() {
+        if vm.own(at.id(), k)? is .Some(_) { return true }
+        at = vm.proto_of(at.id())
+    }
+    false
+}
+pub fn Vm.delete(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
+    vm.settle(o.id())?
+    vm.heap.delete_own(o.id(), k) catch { _ => fail vm.full() }
+}
+/// Own keys in spec order. which: 1 strings, 2 symbols, 4 enumerable only.
+pub fn Vm.own_keys(mut vm: Vm, o: Value, which: u8) -> Vec<Key> needs { hb.Host } fails { Stop } {
+    vm.settle(o.id())?
+    vm.heap.own_keys(o.id(), which)
+}
+
+// Cached access. The window handles hits, so these run when a site is empty or saw another shape.
+
+/// r[b].S
+fn Vm.load_field(mut vm: Vm, o: Value, s: u64) -> Value needs { hb.Host } fails { Stop } {
+    let k = vm.sites[s].key
+    if !o.is_obj() { return vm.get(o, k)? }
+    let at = o
+    while at.is_obj() {
+        if vm.own(at.id(), k)? is .Some(p) {
+            if p.flags & PF_ACCESSOR != 0u8 { return vm.get_from(at, k, o)? }
+            let shape = vm.heap.objs[o.id().to_u64()].shape
+            // A dictionary can gain the property itself without a new shape, so only its own slots are cached.
+            let own = at == o
+            if p.slot != NO_ID && (own || !vm.heap.shapes[shape.to_u64()].dictionary) {
+                vm.sites[s] = Site { key: k, shape, slot: p.slot, holder: if own { NO_ID } else { at.id() }, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
+            }
+            return p.value
+        }
+        at = vm.proto_of(at.id())
+    }
+    vm.absent(o, k)?
+}
+
+/// r[a].S = v
+fn Vm.store_field(mut vm: Vm, o: Value, s: u64, v: Value, strict: bool) needs { hb.Host } fails { Stop } {
+    let site = vm.sites[s]
+    if !o.is_obj() { return vm.set(o, site.key, v, strict)? }
+    let i = o.id().to_u64()
+    let before = vm.heap.objs[i].shape
+    if site.shape == before && site.next_shape != NO_ID && site.epoch == vm.heap.proto_epoch {
+        // The property is new, as it was last time, and nothing on the prototype chain has changed since.
+        Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.objs[i].slots, 1u64) catch { _ => fail vm.full() }
+        vm.heap.objs[i].slots.push(v)
+        vm.heap.objs[i].shape = site.next_shape
+        vm.heap.touch(o.id())
+        return
+    }
+    let count = vm.heap.objs[i].slots.len()
+    let shared = !vm.heap.shapes[before.to_u64()].dictionary
+    vm.set(o, site.key, v, strict)?
+    let after = vm.heap.objs[i].shape
+    let slot = vm.heap.shapes[after.to_u64()].slot(site.key)
+    if slot == NO_ID || vm.heap.shapes[after.to_u64()].flags[slot.to_u64()] & (PF_WRITE | PF_ACCESSOR) != PF_WRITE { return }
+    if vm.heap.objs[i].class == .Array && site.key == K_LENGTH { return }
+    if after == before && vm.heap.objs[i].slots.len() == count {
+        vm.sites[s] = Site { key: site.key, shape: after, slot, holder: NO_ID, epoch: 0u32, next_shape: NO_ID }
+    } else if shared && !vm.heap.shapes[after.to_u64()].dictionary && vm.heap.objs[i].slots.len() == count + 1u64 && slot.to_u64() == count {
+        vm.sites[s] = Site { key: site.key, shape: before, slot, holder: NO_ID, epoch: vm.heap.proto_epoch, next_shape: after }
+    }
+}
+
+// Script-level names
+
+@cold
+fn Vm.not_defined(mut vm: Vm, k: Key) -> Stop {
+    let out = std.bytes.Bytes.new()
+    vm.heap.text(vm.heap.atoms[k.raw.to_u64()]).push_utf8(mut out)
+    vm.error(.Reference, "'${std.text.from_utf8_lossy(out.view_of())}' is not defined")
+}
+@cold
+fn Vm.not_ready(mut vm: Vm, name: Value) -> Stop {
+    let out = std.bytes.Bytes.new()
+    vm.heap.text(name).push_utf8(mut out)
+    vm.error(.Reference, "${std.text.from_utf8_lossy(out.view_of())} is not initialized")
+}
+/// Point the site at a script's own let, const or class. .None when no script declared the name.
+fn Vm.lexical(mut vm: Vm, s: u64) -> Option<Lexical> {
+    let l = vm.lexicals.lookup(vm.sites[s].key.raw)
+    if l is .Some(x) { vm.sites[s].shape = SCRIPT_CELL; vm.sites[s].slot = x.cell }
+    l
+}
+
+fn Vm.load_global(mut vm: Vm, s: u64, or_undefined: bool) -> Value needs { hb.Host } fails { Stop } {
+    let k = vm.sites[s].key
+    if vm.lexical(s) is .Some(l) {
+        let v = vm.heap.cells[l.cell.to_u64()]
+        if v == UNINIT { fail vm.not_ready(vm.key_text(k)) }
+        return v
+    }
+    let g = vm.global_object
+    if !vm.has(g, k)? {
+        if or_undefined { return UNDEF }
+        let _ = vm.absent(g, k)?
+        fail vm.not_defined(k)
+    }
+    let v = vm.load_field(g, s)?
+    // The window reads the global object's own slots only.
+    if vm.sites[s].holder != NO_ID { vm.sites[s].shape = NO_ID }
+    v
+}
+fn Vm.store_global(mut vm: Vm, s: u64, v: Value, strict: bool) needs { hb.Host } fails { Stop } {
+    let k = vm.sites[s].key
+    if vm.lexicals.lookup(k.raw) is .Some(l) {
+        if vm.heap.cells[l.cell.to_u64()] == UNINIT { fail vm.not_ready(vm.key_text(k)) }
+        if l.constant { vm.refuse(.ReadOnly, k)? }
+        vm.heap.cells[l.cell.to_u64()] = v
+        return
+    }
+    let g = vm.global_object
+    if strict && !vm.has(g, k)? { fail vm.not_defined(k) }
+    vm.set(g, k, v, strict)?
+    // Reads and writes of a global share one rule: an own, writable data slot.
+    if vm.own(g.id(), k)? is .Some(p) {
+        if p.slot != NO_ID && p.flags & (PF_WRITE | PF_ACCESSOR) == PF_WRITE {
+            vm.sites[s] = Site { key: k, shape: vm.heap.objs[g.id().to_u64()].shape, slot: p.slot, holder: NO_ID, epoch: 0u32, next_shape: NO_ID }
+        }
+    }
+}
+
+/// GlobalDeclarationInstantiation, one name at a time.
+fn Vm.declare(mut vm: Vm, op: Op, s: u64, v: Value, constant: bool) needs { hb.Host } fails { Stop } {
+    let k = vm.sites[s].key
+    let g = vm.global_object
+    let known = vm.lexicals.lookup(k.raw) is .Some(_)
+    let own = vm.own(g.id(), k)?
+    if op == .DeclareLex {
+        let blocked = match own { .Some(p) => p.flags & PF_CONFIG == 0u8, .None => false }
+        if known || blocked { fail vm.redeclared(k) }
+        let c = vm.heap.add_cell(UNINIT) catch { _ => fail vm.full() }
+        vm.lexicals.insert(k.raw, Lexical { cell: c.id(), constant })
+        return
+    }
+    if known { fail vm.redeclared(k) }
+    if op == .DeclareVar {
+        if own is .None { if !vm.define(g, k, UNDEF, PF_WRITE | PF_ENUM)? { fail vm.redeclared(k) } }
+        return
+    }
+    let flags = PF_WRITE | PF_ENUM
+    if own is .Some(p) {
+        if p.flags & PF_CONFIG == 0u8 {
+            if p.flags & (PF_WRITE | PF_ENUM | PF_ACCESSOR) != PF_WRITE | PF_ENUM { fail vm.error(.Type, "cannot define variable") }
+            flags = p.flags
+        }
+    }
+    let _ = vm.define(g, k, v, flags)?
+}
+@cold
+fn Vm.redeclared(mut vm: Vm, k: Key) -> Stop {
+    let out = std.bytes.Bytes.new()
+    vm.heap.text(vm.heap.atoms[k.raw.to_u64()]).push_utf8(mut out)
+    vm.error(.Syntax, "redeclaration of '${std.text.from_utf8_lossy(out.view_of())}'")
+}

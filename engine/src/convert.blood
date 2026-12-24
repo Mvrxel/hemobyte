@@ -1,0 +1,169 @@
+/// Conversions and comparisons that may call JavaScript.
+namespace hb
+
+/// hint: 0 default, 1 number, 2 string.
+pub fn Vm.to_primitive(mut vm: Vm, v: Value, hint: u8) -> Value needs { hb.Host } fails { Stop } {
+    if !v.is_obj() { return v }
+    let order: [Key; 2] = if hint == 2u8 { [K_TO_STRING, K_VALUE_OF] } else { [K_VALUE_OF, K_TO_STRING] }
+    for k in order {
+        let f = vm.get(v, k)?
+        if !vm.is_callable(f) { continue }
+        let r = vm.call(f, v, [])?
+        if !r.is_obj() { return r }
+    }
+    fail vm.error(.Type, "toPrimitive")
+}
+pub fn Vm.to_number(mut vm: Vm, v: Value) -> f64 needs { hb.Host } fails { Stop } {
+    if v.is_num() { return v.as_num() }
+    let p = vm.to_primitive(v, 1u8)?
+    if p.is_num() { return p.as_num() }
+    if p.is_str() { return text_to_num(vm.heap.text(p)) }
+    if p == UNDEF { return std.f64.NAN }
+    if p == TRUE { return 1.0 }
+    if p.raw >> 48u64 == TAG_SYM { fail vm.error(.Type, "cannot convert symbol to number") }
+    if p.raw >> 48u64 == TAG_BIG { fail vm.error(.Type, "cannot convert bigint to number") }
+    0.0
+}
+/// ToIntegerOrInfinity.
+pub fn Vm.to_integer(mut vm: Vm, v: Value) -> f64 needs { hb.Host } fails { Stop } {
+    let x = vm.to_number(v)?
+    if x != x { 0.0 } else { x.trunc() + 0.0 }
+}
+/// ToString. The result is a string Value.
+pub fn Vm.to_string(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    let p = vm.to_primitive(v, 2u8)?
+    vm.primitive_text(p)?
+}
+fn Vm.primitive_text(mut vm: Vm, p: Value) -> Value fails { Stop } {
+    if p.is_str() { return p }
+    if p.is_num() { return vm.new_text(num_to_text(p.as_num()))? }
+    if p.raw >> 48u64 == TAG_SYM { fail vm.error(.Type, "cannot convert symbol to string") }
+    let name = if p == UNDEF { "undefined" } else if p == NULL { "null" } else if p == TRUE { "true" } else if p == FALSE { "false" } else { fail vm.unsupported("BigInt") }
+    let k = vm.key_of(name)?
+    vm.key_text(k)
+}
+pub fn Vm.to_key(mut vm: Vm, v: Value) -> Key needs { hb.Host } fails { Stop } {
+    if v.is_int() && v.as_int() >= 0i32 { return Key { raw: INDEX_BIT | v.as_int().to_u32() } }
+    let p = vm.to_primitive(v, 2u8)?
+    if p.raw >> 48u64 == TAG_SYM { return vm.string_key(p)? }
+    vm.string_key(vm.primitive_text(p)?)?
+}
+pub fn Vm.to_object(mut vm: Vm, v: Value) -> Value fails { Stop } {
+    if v.is_obj() { return v }
+    if v == UNDEF || v == NULL { fail vm.error(.Type, "cannot convert to object") }
+    let class: Class = if v.is_str() { .String } else if v.is_num() { .Number } else { match v.raw >> 48u64 { TAG_SYM => .Symbol, TAG_BIG => .BigInt, _ => .Boolean } }
+    vm.box_value(class, vm.primitive_proto(v), v)?
+}
+pub fn Vm.truthy(vm: Vm, v: Value) -> bool {
+    match quick_truth(v) { 0u8 => false, 1u8 => true, _ => !v.is_str() || vm.heap.text_len(v) > 0u64 }
+}
+fn Vm.same_text(mut vm: Vm, a: Value, b: Value) -> bool {
+    if a == b { return true }
+    if vm.heap.text_len(a) != vm.heap.text_len(b) { return false }
+    let _ = vm.heap.text(a).len()
+    let _ = vm.heap.text(b).len()
+    vm.heap.flat(a).eq(vm.heap.flat(b))
+}
+pub fn Vm.strict_eq(mut vm: Vm, a: Value, b: Value) -> bool {
+    match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => a.is_str() && vm.same_text(a, b) }
+}
+pub fn Vm.loose_eq(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fails { Stop } {
+    let x = a
+    let y = b
+    loop {
+        if x.is_num() && y.is_num() || x.raw >> 48u64 == y.raw >> 48u64 && !(x.raw >> 48u64 == TAG_MISC) { return vm.strict_eq(x, y) }
+        let empty = (x == UNDEF || x == NULL, y == UNDEF || y == NULL)
+        if empty.0 || empty.1 { return empty.0 && empty.1 }
+        if x == y { return true }
+        if x == TRUE || x == FALSE { x = Value.int(if x == TRUE { 1i32 } else { 0i32 }); continue }
+        if y == TRUE || y == FALSE { y = Value.int(if y == TRUE { 1i32 } else { 0i32 }); continue }
+        if x.is_obj() { x = vm.to_primitive(x, 0u8)?; continue }
+        if y.is_obj() { y = vm.to_primitive(y, 0u8)?; continue }
+        if x.is_num() && y.is_str() { return x.as_num() == text_to_num(vm.heap.text(y)) }
+        if x.is_str() && y.is_num() { return text_to_num(vm.heap.text(x)) == y.as_num() }
+        return false
+    }
+}
+/// a < b, or a <= b when or_equal. The left operand converts first.
+fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> bool needs { hb.Host } fails { Stop } {
+    // `a > b` is `b < a`, but a still converts first.
+    let mark = vm.roots.len()
+    let first = vm.to_primitive(if swapped { b } else { a }, 1u8)?
+    vm.root(first)
+    let second = vm.to_primitive(if swapped { a } else { b }, 1u8)?
+    vm.roots.truncate(mark)
+    let x = if swapped { second } else { first }
+    let y = if swapped { first } else { second }
+    if x.is_str() && y.is_str() {
+        let _ = vm.heap.text(x).len()
+        let _ = vm.heap.text(y).len()
+        let order = vm.heap.flat(x).cmp(vm.heap.flat(y))
+        return if or_equal { order <= 0i32 } else { order < 0i32 }
+    }
+    let m = vm.to_number(first)?
+    let n = vm.to_number(second)?
+    let p = if swapped { n } else { m }
+    let q = if swapped { m } else { n }
+    if or_equal { p <= q } else { p < q }
+}
+fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { hb.Host } fails { Stop } {
+    if a.is_str() && b.is_str() { return vm.join(a, b)? }
+    let mark = vm.roots.len()
+    let x = vm.to_primitive(a, 0u8)?
+    vm.root(x)
+    let y = vm.to_primitive(b, 0u8)?
+    vm.roots.truncate(mark)
+    if x.is_str() || y.is_str() {
+        let s = vm.primitive_text(x)?
+        return vm.join(s, vm.primitive_text(y)?)?
+    }
+    let p = vm.to_number(x)?
+    Value.num(p + vm.to_number(y)?)
+}
+fn Vm.join(mut vm: Vm, a: Value, b: Value) -> Value fails { Stop } {
+    if vm.heap.text_len(a) + vm.heap.text_len(b) > MAX_TEXT { fail vm.error(.Internal, "string too long") }
+    vm.heap.join(a, b) catch { _ => fail vm.full() }
+}
+fn Vm.arithmetic(mut vm: Vm, op: Op, a: Value, b: Value) -> Value needs { hb.Host } fails { Stop } {
+    let x = vm.to_number(a)?
+    let y = vm.to_number(b)?
+    match op {
+        .Sub => Value.num(x - y)
+        .Mul => Value.num(x * y)
+        .Div => Value.num(x / y)
+        .Rem => Value.num(num_rem(x, y))
+        .Pow => Value.num(num_pow(x, y))
+        .And => Value.int(to_int32(x) & to_int32(y))
+        .Or => Value.int(to_int32(x) | to_int32(y))
+        .Xor => Value.int(to_int32(x) ^ to_int32(y))
+        .Shl => Value.int((to_uint32(x) << (to_uint32(y) & 31u32)).to_i32())
+        .Sar => Value.int(to_int32(x) >> (to_uint32(y) & 31u32).to_i32())
+        _ => Value.num((to_uint32(x) >> (to_uint32(y) & 31u32)).to_f64())
+    }
+}
+fn Vm.type_of(vm: Vm, v: Value) -> Value {
+    vm.key_text(
+        if v.is_num() { K_NUMBER }
+        else if v.is_str() { K_STRING }
+        else if v.is_obj() { if vm.is_callable(v) { K_FUNCTION } else { K_OBJECT } }
+        else if v == UNDEF { K_UNDEFINED }
+        else if v == NULL { K_OBJECT }
+        else if v == TRUE || v == FALSE { K_BOOLEAN }
+        else if v.raw >> 48u64 == TAG_SYM { K_SYMBOL }
+        else { K_BIGINT }
+    )
+}
+fn Vm.instance_of(mut vm: Vm, v: Value, f: Value) -> bool needs { hb.Host } fails { Stop } {
+    if !vm.is_callable(f) { fail vm.error(.Type, "invalid 'instanceof' right operand") }
+    if !v.is_obj() { return false }
+    let data = vm.heap.objs[f.id().to_u64()].data
+    if vm.class_of(f) == .Function && vm.heap.funcs[data.to_u64()].target.is_obj() { return vm.instance_of(v, vm.heap.funcs[data.to_u64()].target)? }
+    let proto = vm.get(f, K_PROTOTYPE)?
+    if !proto.is_obj() { fail vm.error(.Type, "operand 'prototype' property is not an object") }
+    let at = vm.proto_of(v.id())
+    while at.is_obj() {
+        if at == proto { return true }
+        at = vm.proto_of(at.id())
+    }
+    false
+}

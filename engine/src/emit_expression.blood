@@ -6,15 +6,29 @@ fn Emitter.value(mut e: Emitter, id: u32) -> u8 fails { Diag } {
     let n = e.get(id)
     if n.kind is .Ident | .This | .NewTarget {
         if e.locate(n.b) is .Reg(r) {
-            if (n.flags & NF_TDZ) != 0u16 { e.at = n.at; e.check_init(r, n.a) }
+            e.at = n.at
+            if !e.too_early(n) && (n.flags & NF_TDZ) != 0u16 { e.check_init(r, n.a) }
             return r
         }
     }
     let target = if n.kind == .Assign || n.kind == .Update && (n.flags & NF_PREFIX) != 0u16 { e.direct(e.get(n.a)) } else { NO_ID }
     if target != NO_ID { e.discard(id)?; return target.to_u8() }
+    e.fresh(id)?
+}
+/// The value in a new register.
+fn Emitter.fresh(mut e: Emitter, id: u32) -> u8 fails { Diag } {
     let t = e.alloc()?
-    e.into(id, t)?
+    e.into_free(id, t, t)?
+    e.f.top = t.to_u32() + 1u32
     t
+}
+/// Like into, for a dst nobody reads yet. Registers from `free` up may hold the operands, dst among them, so a long
+/// chain of calls or members needs no more registers than one.
+fn Emitter.into_free(mut e: Emitter, id: u32, dst: u8, free: u8) fails { Diag } {
+    let top = e.f.top
+    if e.writes_last(id) { e.f.top = free.to_u32() }
+    e.into(id, dst)?
+    e.f.top = top
 }
 
 /// Like value, but safe to keep while a later operand assigns to a local.
@@ -38,6 +52,17 @@ fn small_int(x: f64) -> Option<i32> {
 }
 
 fn Emitter.into(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
+    e.deeper()?
+    e.expression(id, dst)?
+    e.depth -= 1u32
+}
+/// Long chains such as a.b.b.b nest in the tree without nesting in the source, so the parser's limit misses them.
+fn Emitter.deeper(mut e: Emitter) fails { Diag } {
+    e.depth += 1u32
+    if e.depth > 2000u32 { fail Diag { kind: .Limit, msg: "stack overflow", at: e.at } }
+}
+
+fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
     let n = e.get(id)
     let mark = e.f.top
     match n.kind {
@@ -186,8 +211,20 @@ fn binary_op(k: Tok) -> Op {
     }
 }
 
+/// Works along the left operands without recursion, so `a + b + c + ...` needs one temporary however long it is.
 fn Emitter.binary(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
-    let l = e.operand(n.a, (n.flags & NF_LATER) != 0u16)?
+    let spine: Vec<Node> = [n]
+    while e.get(spine[spine.len() - 1u64].a).kind == .Binary { spine.push(e.get(spine[spine.len() - 1u64].a)) }
+    let i = spine.len() - 1u64
+    let part = if i > 0u64 { e.alloc()? } else { dst }
+    let l = e.operand(spine[i].a, (spine[i].flags & NF_LATER) != 0u16)?
+    while i > 0u64 {
+        let mark = e.f.top
+        e.apply(spine[i], l, spine[i].b, part)?
+        e.f.top = mark
+        l = part
+        i -= 1u64
+    }
     e.apply(n, l, n.b, dst)?
 }
 /// dst = r[l] op the expression `right`.
@@ -268,6 +305,11 @@ fn Emitter.delete(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
 
 /// Jump, adding to `out`, when the truth of an expression equals `sense`. Otherwise fall through.
 fn Emitter.branch(mut e: Emitter, id: u32, sense: bool, mut out: Vec<u32>) fails { Diag } {
+    e.deeper()?
+    e.test_of(id, sense, mut out)?
+    e.depth -= 1u32
+}
+fn Emitter.test_of(mut e: Emitter, id: u32, sense: bool, mut out: Vec<u32>) fails { Diag } {
     let n = e.get(id)
     let mark = e.f.top
     match n.kind {
@@ -354,7 +396,7 @@ fn Emitter.get_index(mut e: Emitter, n: Node, dst: u8, o: u8) fails { Diag } {
 /// Arguments in the registers after the ones just allocated. Returns how many.
 fn Emitter.arguments(mut e: Emitter, n: Node) -> u8 fails { Diag } {
     if (n.flags & NF_SPREAD) != 0u16 { fail e.unsupported(n.at, "spread arguments") }
-    for i in 0u32..n.c { let r = e.alloc()?; e.into(e.item(n.b, i), r)? }
+    for i in 0u32..n.c { let _ = e.fresh(e.item(n.b, i))? }
     n.c.to_u8()
 }
 
@@ -364,7 +406,7 @@ fn Emitter.callee(mut e: Emitter, id: u32, base: u8) fails { Diag } {
     let mark = e.f.top
     if c.kind is .Member | .Index {
         if e.get(c.a).kind == .Super { fail e.unsupported(c.at, "super") }
-        e.into(c.a, base + 1u8)?
+        e.into_free(c.a, base + 1u8, base)?
         e.link(c, base + 1u8)
         e.at = c.at
         if c.kind == .Member { e.get_field(base, base + 1u8, c.b) } else { e.get_index(c, base, base + 1u8)? }
@@ -378,7 +420,7 @@ fn Emitter.callee(mut e: Emitter, id: u32, base: u8) fails { Diag } {
         e.patch(end)
     } else {
         if c.kind == .Super { fail e.unsupported(c.at, "super") }
-        e.into(id, base)?
+        e.into_free(id, base, base)?
         e.misc(base + 1u8, M_UNDEF)
     }
     e.f.top = mark

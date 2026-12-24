@@ -1,0 +1,390 @@
+/// One JavaScript realm: its state, the embedding interface, errors and collection.
+namespace hb
+
+/// In the order of ERR_KINDS.
+const ERROR_NAMES: [str; 8] = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "InternalError"]
+
+/// A property name with a cache for the last shape seen.
+/// holder NO_ID: slots[slot] of the object itself, or of the object after it changes to next_shape.
+/// Otherwise slots[slot] of that prototype, while Heap.proto_epoch still equals epoch.
+/// shape SCRIPT_CELL: the name is a script's let, const or class, in cells[slot].
+@derive(Copy)
+pub struct Site { key: Key, shape: u32, slot: u32, holder: u32, epoch: u32, next_shape: u32 }
+const SCRIPT_CELL: u32 = 0xffff_fffeu32
+
+/// func is the running closure's object id, or NO_ID. pc is the current instruction, dst an absolute stack slot.
+@derive(Copy)
+pub struct Frame { code: u32, func: u32, base: u32, pc: u32, dst: u32, flags: u32, new_target: Value }
+const FF_NEW: u32 = 1u32        // construct: the result is an object
+const FF_ENTRY: u32 = 2u32      // called from Blood, which wants the result
+
+pub struct Protos {
+    object: Value, function: Value, array: Value, string: Value, number: Value, boolean: Value, symbol: Value, bigint: Value
+    error: Value, errors: Vec<Value>
+}
+
+@derive(Copy)
+struct Lexical { cell: u32, constant: bool }
+struct Script { name: str, src: Vec<u8> }
+
+/// Fields belong to the core. Built-in files use only the functions below.
+pub struct Vm {
+    stack: Vec<Value>, frames: Vec<Frame>, sites: Vec<Site>, codes: Vec<Code>, roots: Vec<Value>
+    features: Vec<str>, heap: Heap, limits: Limits
+    protos: Protos, global_object: Value
+    lexicals: Map<u32, Lexical>, scripts: Vec<Script>
+    missing: Map<u64, bool>, missing_keys: Vec<bool>   // standard names this build lacks: (object << 32 | key), and which keys occur
+    top: u64           // first stack slot no frame uses
+    high: u64          // highest top since the last collection; slots from there on are UNDEF
+    fuel: u64          // steps left in this eval
+    depth: u32         // Blood calls into the interpreter
+    line: std.bytes.Bytes
+}
+
+/// Everything outside the engine. An embedder provides one layer.
+pub service Host {
+    fn write(stream: u8, bytes: [u8])      // 1 stdout, 2 stderr
+}
+
+pub enum EvalError { Compile(Diag), Thrown(Value), Halted(Halt) }
+
+/// Names the core itself uses, in the order of their K_ constants. Heap already holds "length" as key 1.
+const CORE_NAMES: [str; 22] = [
+    "prototype", "constructor", "name", "message", "stack", "toString", "valueOf", "undefined", "object", "function"
+    "number", "string", "boolean", "symbol", "bigint", "get", "set", "value", "writable", "enumerable", "configurable", ""
+]
+pub const K_PROTOTYPE: Key = Key { raw: 2u32 }
+pub const K_CONSTRUCTOR: Key = Key { raw: 3u32 }
+pub const K_NAME: Key = Key { raw: 4u32 }
+pub const K_MESSAGE: Key = Key { raw: 5u32 }
+pub const K_STACK: Key = Key { raw: 6u32 }
+pub const K_TO_STRING: Key = Key { raw: 7u32 }
+pub const K_VALUE_OF: Key = Key { raw: 8u32 }
+const K_UNDEFINED: Key = Key { raw: 9u32 }
+const K_OBJECT: Key = Key { raw: 10u32 }
+const K_FUNCTION: Key = Key { raw: 11u32 }
+const K_NUMBER: Key = Key { raw: 12u32 }
+const K_STRING: Key = Key { raw: 13u32 }
+const K_BOOLEAN: Key = Key { raw: 14u32 }
+const K_SYMBOL: Key = Key { raw: 15u32 }
+const K_BIGINT: Key = Key { raw: 16u32 }
+const K_EMPTY: Key = Key { raw: 23u32 }
+
+const WINDOW: u64 = 256u64
+
+// Embedding
+
+pub fn Vm.new(limits: Limits) -> Vm {
+    let vm = Vm {
+        stack: Vec.filled(1024u64, UNDEF), frames: [], sites: [], codes: [], roots: [], features: []
+        heap: Heap.new(0u64), limits
+        protos: Protos { object: NULL, function: NULL, array: NULL, string: NULL, number: NULL, boolean: NULL, symbol: NULL, bigint: NULL, error: NULL, errors: [] }
+        global_object: UNDEF, lexicals: Map.new(), scripts: [], missing: Map.new(), missing_keys: []
+        top: 0u64, high: 0u64, fuel: 0u64, depth: 0u32, line: std.bytes.Bytes.new()
+    }
+    // The realm is built before the limits apply, so nothing here can fail.
+    let _ = try vm.build()
+    if limits.memory_bytes != 0u64 { vm.heap.limit = limits.memory_bytes }
+    vm.heap.stress = limits.gc_stress
+    vm
+}
+
+fn Vm.build(mut vm: Vm) fails { Stop } {
+    for name in CORE_NAMES { let _ = vm.key_of(name)? }
+    assert vm.key_of("")? == K_EMPTY
+    vm.protos.object = vm.plain(.Object, NULL)?
+    vm.protos.function = vm.plain(.Object, vm.protos.object)?
+    vm.protos.array = vm.new_array_with(vm.protos.object, [])?
+    for name in ["string", "number", "boolean", "symbol", "bigint"] {
+        let v = vm.plain(.Object, vm.protos.object)?
+        match name { "string" => { vm.protos.string = v }, "number" => { vm.protos.number = v }, "boolean" => { vm.protos.boolean = v }, "symbol" => { vm.protos.symbol = v }, _ => { vm.protos.bigint = v } }
+    }
+    vm.global_object = vm.plain(.Object, vm.protos.object)?
+    for i in 0u64..ERROR_NAMES.len() {
+        let proto = if i == 0u64 { vm.protos.object } else { vm.protos.error }
+        let e = vm.plain(.Object, proto)?
+        if i == 0u64 { vm.protos.error = e }
+        vm.protos.errors.push(e)
+        let name = vm.new_text(Text.Latin1(std.bytes.of_str(ERROR_NAMES[i])))?
+        vm.constant(e, "name", name, PF_METHOD)?
+        vm.constant(e, "message", vm.key_text(K_EMPTY), PF_METHOD)?
+    }
+    vm.global("globalThis", vm.global_object)?
+    vm.constant(vm.global_object, "undefined", UNDEF, 0u8)?
+    vm.constant(vm.global_object, "NaN", Value.num(std.f64.NAN), 0u8)?
+    vm.constant(vm.global_object, "Infinity", Value.num(std.f64.INFINITY), 0u8)?
+    vm.install_all()?
+}
+
+/// Compile and run one script. The value of a final expression statement is the result.
+pub fn Vm.eval(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> Value needs { hb.Host } fails { EvalError } {
+    vm.scripts.push(move Script { name: name.clone(), src: src.clone() })
+    let entry = vm.compile(move src, module) catch { d => fail EvalError.Compile(move d) }
+    vm.fuel = if vm.limits.steps == 0u64 { std.u64.MAX } else { vm.limits.steps }
+    match try vm.run_script(entry, module) {
+        .Ok(v) => v
+        .Err(.Throw(v)) => { fail EvalError.Thrown(v) }
+        .Err(.Halt(h)) => { fail EvalError.Halted(h) }
+    }
+}
+fn Vm.run_script(mut vm: Vm, entry: u32, module: bool) -> Value needs { hb.Host } fails { Stop } {
+    let floor = vm.frames.len()
+    vm.push_frame(entry, NO_ID, vm.top, 0u32, 0u32, FF_ENTRY, UNDEF)?
+    vm.stack[vm.frames[floor].base.to_u64()] = if module { UNDEF } else { vm.global_object }
+    vm.run(floor)?
+}
+
+/// The complete stderr text for a failed eval, without a final newline.
+pub fn Vm.describe(mut vm: Vm, e: EvalError) -> str {
+    let out = std.bytes.Bytes.new()
+    match e {
+        .Compile(d) => {
+            out.push_str(match d.kind { .Syntax => "SyntaxError: ", .Unsupported => "UnsupportedError: ", .Limit => "InternalError: " })
+            out.push_str(d.msg)
+            out.push_str("\n    at ")
+            vm.push_place(mut out, (vm.scripts.len() - 1u64).to_u32(), d.at)
+        }
+        .Thrown(v) => {
+            show(mut vm.heap, v, true, mut out)
+            while out.len() > 0u64 && out.view_of()[out.len() - 1u64] == '\n' { out.truncate(out.len() - 1u64) }
+        }
+        .Halted(h) => match h {
+            .Steps => out.push_str("InternalError: interrupted")
+            .Unsupported { id } => { out.push_str("UnsupportedError: "); out.push_str(vm.features[id.to_u64()]) }
+            .Internal => out.push_str("InternalError: engine error")
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+pub fn EvalError.is_unsupported(e: EvalError) -> bool {
+    match e { .Compile(d) => d.kind == .Unsupported, .Thrown(_) => false, .Halted(h) => h is .Unsupported { .. } }
+}
+fn Vm.push_place(vm: Vm, mut out: std.bytes.Bytes, script: u32, at: u32) {
+    let (line, col) = line_col(vm.scripts[script.to_u64()].src, at)
+    out.push_str(vm.scripts[script.to_u64()].name)
+    out.push_str(":")
+    out.push_u64(line.to_u64())
+    out.push_str(":")
+    out.push_u64(col.to_u64())
+}
+
+// Compilation
+
+/// Parse, resolve, emit and verify. Returns the program's code id.
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool) -> u32 fails { Diag } {
+    let tree = parse(move src, module)?
+    let (after, protos) = emit(move tree, module)?
+    let ids: Vec<u32> = []
+    let strings: Vec<Value> = Vec.filled(after.texts.len(), UNDEF)
+    for p in move protos {
+        let id = vm.load_code(move p, ids, after.texts, mut strings) catch { _ => fail Diag { kind: .Limit, msg: "out of memory", at: 0u32 } }
+        if id == NO_ID { fail Diag { kind: .Unsupported, msg: "internal: refused by the bytecode verifier", at: 0u32 } }
+        ids.push(id)
+    }
+    ids[ids.len() - 1u64]
+}
+
+/// Move one function into the Vm: strings and keys become heap values, sites and children get their final ids.
+fn Vm.load_code(mut vm: Vm, move p: Proto, ids: [u32], texts: [Text], mut strings: Vec<Value>) -> u32 fails { Full } {
+    let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags } = move p
+    let first = vm.sites.len()
+    for s in sites {
+        let v = vm.source_text(texts, mut strings, s)?
+        let key = vm.heap.key(v)?
+        vm.sites.push(Site { key, shape: NO_ID, slot: 0u32, holder: NO_ID, epoch: 0u32, next_shape: NO_ID })
+    }
+    if vm.sites.len() > 2147483647u64 { fail Full {} }
+    for i in 0u64..ins.len() { if ins[i].op.operands().imm == .Site { ins[i].imm += first.to_i32() } }
+    for i in 0u64..consts.len() { if consts[i].is_str() { let v = vm.source_text(texts, mut strings, consts[i].id())?; consts[i] = v } }
+    for i in 0u64..children.len() { children[i] = ids[children[i].to_u64()] }
+    let shown = if name == NO_ID { vm.key_text(K_EMPTY) } else { vm.source_text(texts, mut strings, name)? }
+    vm.heap.charge((ins.len() * 8u64) + (consts.len() * 8u64) + (lines.len() * 8u64) + 200u64)?
+    let code = Code {
+        ins: move ins, consts: move consts, children: move children, captures: move captures, handlers: move handlers, lines: move lines
+        name: shown, script: (vm.scripts.len() - 1u64).to_u32(), regs, params, length, flags
+    }
+    if !code.verify(vm.sites.len()) { return NO_ID }
+    vm.codes.push(move code)
+    (vm.codes.len() - 1u64).to_u32()
+}
+fn Vm.source_text(mut vm: Vm, texts: [Text], mut strings: Vec<Value>, id: u32) -> Value fails { Full } {
+    let i = id.to_u64()
+    if strings[i] == UNDEF { strings[i] = vm.heap.add_text(texts[i].clone())? }
+    strings[i]
+}
+
+// Errors
+
+/// `fail vm.error(.Type, "not a function")`
+@cold
+pub fn Vm.error(mut vm: Vm, kind: ErrKind, msg: str) -> Stop {
+    let text = Text.from_utf8(std.bytes.of_str(msg)) catch { _ => Text.Latin1([]) }
+    // Reporting that memory ran out needs a little more of it.
+    let limit = std.mem.replace(mut vm.heap.limit, std.u64.MAX)
+    let e = try vm.new_error(vm.protos.errors[kind.code().to_u64()], .Some(move text))
+    vm.heap.limit = limit
+    match e { .Ok(v) => Stop.Throw(v), .Err(s) => s }
+}
+/// An Error object with `message`, when there is one, and `stack`.
+pub fn Vm.new_error(mut vm: Vm, proto: Value, move message: Option<Text>) -> Value fails { Stop } {
+    let e = vm.plain(.Error, proto)?
+    if message is .Some(t) { let m = vm.new_text(t.clone())?; vm.constant(e, "message", m, PF_METHOD)? }
+    let trace = vm.backtrace()
+    let s = vm.new_text(move trace)?
+    vm.constant(e, "stack", s, PF_METHOD)?
+    e
+}
+/// One line per running function, innermost first.
+fn Vm.backtrace(mut vm: Vm) -> Text {
+    let out = std.bytes.Bytes.new()
+    let i = vm.frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        let f = vm.frames[i]
+        out.push_str("    at ")
+        let code = f.code.to_u64()
+        let name = vm.codes[code].name
+        if f.func == NO_ID { out.push_str("<eval>") }
+        else if vm.heap.text_len(name) == 0u64 { out.push_str("<anonymous>") }
+        else { vm.heap.text(name).push_utf8(mut out) }
+        out.push_str(" (")
+        vm.push_place(mut out, vm.codes[code].script, vm.codes[code].place(f.pc))
+        out.push_str(")\n")
+    }
+    Text.from_utf8(out.view_of()) catch { _ => Text.Latin1([]) }
+}
+/// The source offset an instruction came from.
+fn Code.place(code: Code, pc: u32) -> u32 {
+    let lo: u64 = 0u64
+    let hi = code.lines.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if code.lines[mid].0 <= pc { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { 0u32 } else { code.lines[lo - 1u64].1 }
+}
+
+/// `fail vm.unsupported("RegExp lookbehind")`. JS cannot catch it.
+@cold
+pub fn Vm.unsupported(mut vm: Vm, feature: str) -> Stop {
+    vm.features.push(feature.clone())
+    Stop.Halt(Halt.Unsupported { id: (vm.features.len() - 1u64).to_u32() })
+}
+/// Memory ran out. The handler that catches this should find the garbage gone, so collect at the next safe point.
+@cold
+fn Vm.full(mut vm: Vm) -> Stop { vm.heap.next_collect = 0u64; vm.error(.Internal, "out of memory") }
+
+// For built-ins. A function that `needs Host` can run JS and therefore collect.
+
+@inline pub fn Vm.arg(vm: Vm, c: Call, i: u32) -> Value { if i < c.argc { vm.stack[(c.base + i).to_u64()] } else { UNDEF } }
+/// Keep v alive across calls that can run JS. The core cuts roots back to the native's entry mark.
+pub fn Vm.root(mut vm: Vm, v: Value) { vm.roots.push(v) }
+/// Charge n bytes of native payload. Past the limit: `InternalError: out of memory`.
+pub fn Vm.charge(mut vm: Vm, n: u64) fails { Stop } { vm.heap.charge(n) catch { _ => fail vm.full() } }
+/// Charge one step, for work a script can repeat without calling or looping, such as running queued jobs.
+pub fn Vm.tick(mut vm: Vm) fails { Stop } {
+    if vm.fuel == 0u64 { fail Stop.Halt(.Steps) }
+    vm.fuel -= 1u64
+}
+pub fn Vm.new_text(mut vm: Vm, move t: Text) -> Value fails { Stop } {
+    if t.len() > MAX_TEXT { fail vm.error(.Internal, "string too long") }
+    vm.heap.add_text(move t) catch { _ => fail vm.full() }
+}
+/// Precondition: is_str. Flattens a rope first.
+pub fn Vm.text(mut vm: Vm, v: Value) -> view Text { vm.heap.text(v) }
+fn Vm.plain(mut vm: Vm, class: Class, proto: Value) -> Value fails { Stop } { vm.heap.add_object(class, proto, NO_ID) catch { _ => fail vm.full() } }
+pub fn Vm.new_object(mut vm: Vm, class: Class, proto: Value) -> Value fails { Stop } { vm.plain(class, proto)? }
+fn Vm.new_array_with(mut vm: Vm, proto: Value, move items: Vec<Value>) -> Value fails { Stop } { vm.heap.add_array(proto, move items) catch { _ => fail vm.full() } }
+pub fn Vm.new_array(mut vm: Vm, move items: Vec<Value>) -> Value fails { Stop } { vm.new_array_with(vm.protos.array, move items)? }
+pub fn Vm.box_value(mut vm: Vm, class: Class, proto: Value, v: Value) -> Value fails { Stop } { vm.heap.add_box(class, proto, v) catch { _ => fail vm.full() } }
+/// The primitive inside a box, or UNDEF when o is not a box.
+pub fn Vm.unbox(vm: Vm, o: Value) -> Value {
+    if !o.is_obj() { return UNDEF }
+    let i = o.id().to_u64()
+    if !(vm.heap.objs[i].class is .Boolean | .Number | .String | .Symbol | .BigInt | .Date) || vm.heap.objs[i].data == NO_ID { return UNDEF }
+    vm.heap.cells[vm.heap.objs[i].data.to_u64()]
+}
+/// Host for anything that is not an object.
+@inline pub fn Vm.class_of(vm: Vm, v: Value) -> Class { if v.is_obj() { vm.heap.objs[v.id().to_u64()].class } else { .Host } }
+@inline pub fn Vm.is_callable(vm: Vm, v: Value) -> bool { v.is_obj() && vm.heap.objs[v.id().to_u64()].flags & OF_CALLABLE != 0u8 }
+
+pub fn Vm.key_of_text(mut vm: Vm, move t: Text) -> Key fails { Stop } { let v = vm.new_text(move t)?; vm.string_key(v)? }
+fn Vm.string_key(mut vm: Vm, v: Value) -> Key fails { Stop } { vm.heap.key(v) catch { _ => fail vm.full() } }
+fn Vm.key_of(mut vm: Vm, name: str) -> Key fails { Stop } {
+    let t = Text.from_utf8(std.bytes.of_str(name)) catch { _ => Text.Latin1([]) }
+    vm.key_of_text(move t)?
+}
+pub fn Vm.key_value(mut vm: Vm, k: Key) -> Value fails { Stop } { vm.heap.key_value(k) catch { _ => fail vm.full() } }
+/// The string of one of the K_ constants.
+@inline fn Vm.key_text(vm: Vm, k: Key) -> Value { vm.heap.atoms[k.raw.to_u64()] }
+
+// Installing built-ins
+
+/// Install native `id` (family << 8 | index) as method `name` on o.
+pub fn Vm.native(mut vm: Vm, o: Value, name: str, length: u32, id: u16) fails { Stop } {
+    let f = vm.native_value(name, length, id)?
+    vm.constant(o, name, f, PF_METHOD)?
+}
+pub fn Vm.native_value(mut vm: Vm, name: str, length: u32, id: u16) -> Value fails { Stop } {
+    let f = Func { code: NO_ID, native: id, cells: [], this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
+    let v = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail vm.full() }
+    vm.constant(v, "length", Value.int(length.to_i32()), PF_CONFIG)?
+    let k = vm.key_of(name)?
+    vm.put(v, K_NAME, vm.key_text(k), PF_CONFIG)?
+    v
+}
+/// Define global `name` as a constructor, linked with `proto` both ways.
+pub fn Vm.constructor(mut vm: Vm, name: str, length: u32, id: u16, proto: Value) -> Value fails { Stop } {
+    let f = vm.native_value(name, length, id)?
+    let i = f.id().to_u64()
+    vm.heap.objs[i].flags = vm.heap.objs[i].flags | OF_CTOR
+    vm.put(f, K_PROTOTYPE, proto, 0u8)?
+    vm.put(proto, K_CONSTRUCTOR, f, PF_METHOD)?
+    vm.global(name, f)?
+    f
+}
+pub fn Vm.global(mut vm: Vm, name: str, v: Value) fails { Stop } { vm.constant(vm.global_object, name, v, PF_METHOD)? }
+/// Define a data property during installation. flags is a PF_* set, 0 for values such as Math.PI.
+pub fn Vm.constant(mut vm: Vm, o: Value, name: str, v: Value, flags: u8) fails { Stop } { let k = vm.key_of(name)?; vm.put(o, k, v, flags)? }
+pub fn Vm.accessor(mut vm: Vm, o: Value, name: str, getter: u16, setter: Option<u16>) fails { Stop } {
+    let k = vm.key_of(name)?
+    let g = vm.native_value("get ${name}", 0u32, getter)?
+    let s = match setter { .Some(id) => vm.native_value("set ${name}", 1u32, id)?, .None => UNDEF }
+    let _ = vm.heap.put_accessor(o.id(), k, g, s, PF_CONFIG) catch { _ => fail vm.full() }
+}
+fn Vm.put(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) fails { Stop } { let _ = vm.heap.put_own(o.id(), k, v, flags) catch { _ => fail vm.full() } }
+/// Standard names this build lacks on o. A read that misses on one halts as Unsupported, not undefined.
+pub fn Vm.missing(mut vm: Vm, o: Value, names: Vec<str>) fails { Stop } {
+    for name in names {
+        let k = vm.key_of(name)?
+        while vm.missing_keys.len() <= k.raw { vm.missing_keys.push(false) }
+        vm.missing_keys[k.raw.to_u64()] = true
+        vm.missing.insert((o.id().to_u64() << 32u64) | k.raw.to_u64(), true)
+    }
+}
+@inline fn Vm.maybe_missing(vm: Vm, k: Key) -> bool { k.raw.to_u64() < vm.missing_keys.len() && vm.missing_keys[k.raw.to_u64()] }
+
+// Collection
+
+/// Precondition: every live value is on the stack below top, in roots, or reachable from the realm.
+@cold
+fn Vm.collect(mut vm: Vm) {
+    let end = std.num.min(std.num.max(vm.high, vm.top), vm.stack.len())
+    for i in vm.top..end { vm.stack[i] = UNDEF }
+    vm.high = vm.top
+    vm.heap.begin()
+    vm.heap.mark_all(vm.stack[0u64..vm.top])
+    vm.heap.mark_all(vm.roots)
+    for f in vm.frames {
+        if f.func != NO_ID { vm.heap.mark(Value { raw: (TAG_OBJ << 48u64) | f.func.to_u64() }) }
+        vm.heap.mark(f.new_target)
+    }
+    let p = vm.protos
+    for v in [p.object, p.function, p.array, p.string, p.number, p.boolean, p.symbol, p.bigint, vm.global_object] { vm.heap.mark(v) }
+    vm.heap.mark_all(vm.protos.errors)
+    for l in vm.lexicals.values_view() { vm.heap.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
+    for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }
+    vm.heap.finish()
+    // Shape ids can be reused, so no cache may outlive a collection.
+    for i in 0u64..vm.sites.len() { if vm.sites[i].shape != SCRIPT_CELL { vm.sites[i].shape = NO_ID } }
+}

@@ -28,7 +28,7 @@ struct Fn {
     const_ids: Map<u64, u32>, at: u32
 }
 
-pub struct Emitter { tree: Tree, f: Fn, outer: Vec<Fn>, done: Vec<Proto>, at: u32, module: bool, result: u32 }
+pub struct Emitter { tree: Tree, f: Fn, outer: Vec<Fn>, done: Vec<Proto>, at: u32, module: bool, depth: u32 }
 
 /// Where a name lives. Script-level names are looked up by name while running.
 @derive(Copy)
@@ -51,7 +51,7 @@ fn Fn.new(fun: u32, name: u32, flags: u32) -> Fn {
 /// All functions of the program, children before parents. The last one is the program itself.
 pub fn emit(move tree: Tree, module: bool) -> (Tree, Vec<Proto>) fails { Diag } {
     let flags = tree.funs[0u64].flags
-    let e = Emitter { tree: move tree, f: Fn.new(0u32, NO_ID, flags), outer: [], done: [], at: 0u32, module, result: NO_ID }
+    let e = Emitter { tree: move tree, f: Fn.new(0u32, NO_ID, flags), outer: [], done: [], at: 0u32, module, depth: 0u32 }
     e.program()?
     let Emitter { tree, f, done, .. } = move e
     let Fn { out, .. } = move f
@@ -114,6 +114,12 @@ fn Emitter.throw_error(mut e: Emitter, kind: ErrKind, msg: str) {
     let c = e.text((e.tree.texts.len() - 1u64).to_u32())
     let _ = e.op(.ThrowError, 0u8, kind.code(), 0u8, c)
 }
+fn Emitter.throw_uninitialized(mut e: Emitter, name: u32) {
+    let b = std.bytes.Bytes.new()
+    e.tree.texts[name.to_u64()].push_utf8(mut b)
+    b.push_str(" is not initialized")
+    e.throw_error(.Reference, std.text.from_utf8_lossy(b.view_of()))
+}
 /// A TypeError about the variable `name`, quoted as QuickJS does.
 fn Emitter.throw_named(mut e: Emitter, kind: ErrKind, name: u32, rest: str) {
     let b = std.bytes.Bytes.new()
@@ -169,9 +175,16 @@ fn Emitter.check_init(mut e: Emitter, r: u8, name: u32) {
     e.op1(.CheckInit, r, c)
 }
 
+/// A default that reads or assigns a later parameter always throws.
+fn Emitter.too_early(mut e: Emitter, n: Node) -> bool {
+    if (n.flags & NF_TDZ) == 0u16 || n.b == NO_ID || e.tree.binds[n.b.to_u64()].kind != .Param { return false }
+    e.throw_uninitialized(n.a)
+    true
+}
 /// Read a resolved name into dst. n is an Ident, This, NewTarget or Super node.
 fn Emitter.load_name(mut e: Emitter, n: Node, dst: u8) {
     e.at = n.at
+    if e.too_early(n) { return }
     match e.locate(n.b) {
         .Reg(r) => {
             if (n.flags & NF_TDZ) != 0u16 { e.check_init(r, n.a) }
@@ -188,6 +201,7 @@ fn Emitter.load_name(mut e: Emitter, n: Node, dst: u8) {
 /// Assign register v to a resolved Ident.
 fn Emitter.store_name(mut e: Emitter, n: Node, v: u8) fails { Diag } {
     e.at = n.at
+    if e.too_early(n) { return }
     let loc = e.locate(n.b)
     if loc is .Global && (n.b == NO_ID || !(e.tree.binds[n.b.to_u64()].kind == .Const)) {
         let s = e.site(n.a)
@@ -365,6 +379,30 @@ fn Emitter.prologue(mut e: Emitter, f: Fun) fails { Diag } {
     }
     for i in 0u32..f.param_count { e.parameter(e.get(e.item(f.params, i)), (params + i).to_u8())? }
     e.hoist(f.scope)?
+    if f.body_scope != NO_ID { e.body_names(f)? }
+}
+
+/// The body's scope after parameters with defaults or patterns. A var that repeats a parameter's name starts as a copy.
+fn Emitter.body_names(mut e: Emitter, f: Fun) fails { Diag } {
+    let b = e.tree.scopes[f.body_scope.to_u64()].first
+    while b != NO_ID {
+        let bind = e.tree.binds[b.to_u64()]
+        if bind.kind != .Passed { e.place(b)? }
+        let p = e.tree.scopes[f.scope.to_u64()].first
+        while p != NO_ID {
+            let param = e.tree.binds[p.to_u64()]
+            if param.name == bind.name && (bind.kind is .Var | .Func) {
+                let mark = e.f.top
+                let t = e.alloc()?
+                if param.captured { e.op3(.CellGet, t, param.slot.to_u8(), 0u8) } else { e.op3(.Move, t, param.slot.to_u8(), 0u8) }
+                e.put(e.locate(b), t)
+                e.f.top = mark
+            }
+            p = param.next
+        }
+        b = bind.next
+    }
+    e.hoist(f.body_scope)?
 }
 
 /// Apply a parameter's default and take its pattern apart. r holds the argument, or the argument's cell.

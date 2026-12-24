@@ -1,0 +1,185 @@
+/// Every instruction's full behavior, for the cases the window leaves.
+namespace hb
+
+/// Finish instruction i of the frame at `base`. True when it jumps to its target. Every operand stays in a register
+/// until the end, so a collection inside sees it.
+@inline(never)
+fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
+    let a = base + i.a.to_u64()
+    let b = base + i.b.to_u64()
+    let c = base + i.c.to_u64()
+    let s = i.imm.to_u32().to_u64()
+    match i.op {
+        .NewCell => { let v = vm.heap.add_cell(vm.stack[b]) catch { _ => fail vm.full() }; vm.stack[a] = v }
+        .Fill => { for r in a..a + i.b.to_u64() { vm.stack[r] = Value { raw: (TAG_MISC << 48u64) | s } } }
+        .CheckInit => { let name = vm.constant_of(s); fail vm.not_ready(name) }
+        .GlobalGet => { let v = vm.load_global(s, false)?; vm.stack[a] = v }
+        .GlobalTypeof => { let v = vm.load_global(s, true)?; vm.stack[a] = vm.type_of(v) }
+        .GlobalSet => vm.store_global(s, vm.stack[a], i.b != 0u8)?
+        .DeclareVar | .DeclareLex => vm.declare(i.op, s, UNDEF, i.b != 0u8)?
+        .DeclareFunc => vm.declare(i.op, s, vm.stack[a], false)?
+        .InitLex => { if vm.lexical(s) is .Some(l) { vm.heap.cells[l.cell.to_u64()] = vm.stack[a] } }
+        .Add => { let v = vm.add(vm.stack[b], vm.stack[c])?; vm.stack[a] = v }
+        .AddInt => { let v = vm.add(vm.stack[b], Value.int(i.imm))?; vm.stack[a] = v }
+        .Sub | .Mul | .Div | .Rem | .Pow | .And | .Or | .Xor | .Shl | .Sar | .Shr => { let v = vm.arithmetic(i.op, vm.stack[b], vm.stack[c])?; vm.stack[a] = v }
+        .SubInt => { let v = vm.arithmetic(.Sub, vm.stack[b], Value.int(i.imm))?; vm.stack[a] = v }
+        .Inc => { let x = vm.to_number(vm.stack[b])?; vm.stack[a] = Value.num(x + i.imm.to_f64()) }
+        .Neg => { let x = vm.to_number(vm.stack[b])?; vm.stack[a] = Value.num(-x) }
+        .BitNot => { let x = vm.to_number(vm.stack[b])?; vm.stack[a] = Value.int(~to_int32(x)) }
+        .Not => { vm.stack[a] = Value.bool(!vm.truthy(vm.stack[b])) }
+        .TypeOf => { vm.stack[a] = vm.type_of(vm.stack[b]) }
+        .ToNumber | .ToNumeric => { let x = vm.to_number(vm.stack[b])?; vm.stack[a] = Value.num(x) }
+        .ToStr => { let v = vm.to_string(vm.stack[b])?; vm.stack[a] = v }
+        .ToKey => {
+            if vm.stack[b] == UNDEF || !vm.stack[b].is_obj() { vm.stack[a] = vm.stack[b]; return false }
+            let v = vm.to_primitive(vm.stack[b], 2u8)?
+            vm.stack[a] = v
+        }
+        .Lt => { let r = vm.compare(vm.stack[b], vm.stack[c], false, false)?; vm.stack[a] = Value.bool(r) }
+        .Le => { let r = vm.compare(vm.stack[b], vm.stack[c], true, false)?; vm.stack[a] = Value.bool(r) }
+        .Gt => { let r = vm.compare(vm.stack[c], vm.stack[b], false, true)?; vm.stack[a] = Value.bool(r) }
+        .Ge => { let r = vm.compare(vm.stack[c], vm.stack[b], true, true)?; vm.stack[a] = Value.bool(r) }
+        .Eq => { let r = vm.loose_eq(vm.stack[b], vm.stack[c])?; vm.stack[a] = Value.bool(r) }
+        .Ne => { let r = vm.loose_eq(vm.stack[b], vm.stack[c])?; vm.stack[a] = Value.bool(!r) }
+        .SEq => { vm.stack[a] = Value.bool(vm.strict_eq(vm.stack[b], vm.stack[c])) }
+        .SNe => { vm.stack[a] = Value.bool(!vm.strict_eq(vm.stack[b], vm.stack[c])) }
+        .InstanceOf => { let r = vm.instance_of(vm.stack[b], vm.stack[c])?; vm.stack[a] = Value.bool(r) }
+        .In => {
+            if !vm.stack[c].is_obj() { fail vm.error(.Type, "invalid 'in' operand") }
+            let k = vm.to_key(vm.stack[b])?
+            let r = vm.has(vm.stack[c], k)?
+            vm.stack[a] = Value.bool(r)
+        }
+        .JumpTrue => { return vm.truthy(vm.stack[a]) }
+        .JumpFalse => { return !vm.truthy(vm.stack[a]) }
+        .JumpLt => { return vm.compare(vm.stack[a], vm.stack[b], false, false)? == (i.c != 0u8) }
+        .JumpLe => { return vm.compare(vm.stack[a], vm.stack[b], true, false)? == (i.c != 0u8) }
+        .JumpGt => { return vm.compare(vm.stack[b], vm.stack[a], false, true)? == (i.c != 0u8) }
+        .JumpGe => { return vm.compare(vm.stack[b], vm.stack[a], true, true)? == (i.c != 0u8) }
+        .JumpEq => { return vm.loose_eq(vm.stack[a], vm.stack[b])? == (i.c != 0u8) }
+        .JumpSEq => { return vm.strict_eq(vm.stack[a], vm.stack[b]) == (i.c != 0u8) }
+        .Poll => { fail Stop.Halt(.Steps) }
+        .GetField | .GetLength => { let v = vm.load_field(vm.stack[b], s)?; vm.stack[a] = v }
+        .SetField => vm.store_field(vm.stack[a], s, vm.stack[b], vm.is_strict())?
+        .DefField => { let _ = vm.define(vm.stack[a], vm.sites[s].key, vm.stack[b], PF_DATA)? }
+        .DelField => { let r = vm.remove(vm.stack[b], vm.sites[s].key)?; vm.stack[a] = Value.bool(r) }
+        .GetElem => { let v = vm.load_element(vm.stack[b], vm.stack[c])?; vm.stack[a] = v }
+        .SetElem => {
+            let o = vm.stack[a]
+            if o == UNDEF || o == NULL { let k = vm.shown_key(vm.stack[b])?; fail vm.no_property("set", k, o) }
+            let k = vm.to_key(vm.stack[b])?
+            vm.set(o, k, vm.stack[c], vm.is_strict())?
+        }
+        .DefElem => { let k = vm.to_key(vm.stack[b])?; let _ = vm.define(vm.stack[a], k, vm.stack[c], PF_DATA)? }
+        .DelElem => { let k = vm.to_key(vm.stack[c])?; let r = vm.remove(vm.stack[b], k)?; vm.stack[a] = Value.bool(r) }
+        .DefAccessor => vm.define_accessor(vm.stack[a], vm.stack[b], vm.stack[c], i.imm)?
+        .SetProto => {
+            let p = vm.stack[b]
+            if p.is_obj() || p == NULL { let _ = vm.heap.set_proto(vm.stack[a].id(), p) catch { _ => fail vm.full() } }
+        }
+        .CopyProps => vm.copy_props(vm.stack[a], vm.stack[b])?
+        .NewObject => { let o = vm.plain(.Object, vm.protos.object)?; vm.stack[a] = o }
+        .NewArray => { let items = vm.stack[b..b + i.c.to_u64()].to_vec(); let v = vm.new_array(move items)?; vm.stack[a] = v }
+        .ArrayPush => {
+            let data = vm.heap.objs[vm.stack[a].id().to_u64()].data.to_u64()
+            Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[data], i.c.to_u64()) catch { _ => fail vm.full() }
+            for r in b..b + i.c.to_u64() { vm.heap.arrays[data].push(vm.stack[r]) }
+        }
+        .NewFunc => { let f = vm.new_closure(s, base)?; vm.stack[a] = f }
+        .New => {
+            let f = vm.stack[b]
+            if !vm.is_constructor(f) { fail vm.error(.Type, if vm.is_callable(f) { "not a constructor" } else { "not a function" }) }
+            let v = vm.construct_at(b, i.c.to_u32(), f)?
+            vm.stack[a] = v
+        }
+        .Throw => { fail Stop.Throw(vm.stack[a]) }
+        .ThrowError => {
+            let out = std.bytes.Bytes.new()
+            let message = vm.constant_of(s)
+            vm.heap.text(message).push_utf8(mut out)
+            fail vm.error(ERR_KINDS[i.b.to_u64()], std.text.from_utf8_lossy(out.view_of()))
+        }
+        .BindThis => {
+            let v = vm.stack[base]
+            if v == UNDEF || v == NULL { vm.stack[base] = vm.global_object } else if !v.is_obj() { let o = vm.to_object(v)?; vm.stack[base] = o }
+        }
+        .Callee => { vm.stack[a] = vm.stack[base - 1u64] }
+        .NewTarget => { vm.stack[a] = vm.frames[vm.frames.len() - 1u64].new_target }
+        .Rest => {
+            let data = vm.heap.objs[vm.stack[b].id().to_u64()].data.to_u64()
+            let from = std.num.min(s, vm.heap.arrays[data].len())
+            let items = vm.heap.arrays[data][from..].to_vec()
+            let v = vm.new_array(move items)?
+            vm.stack[a] = v
+        }
+        .Arguments => { fail vm.unsupported("the arguments object") }
+        // The window never leaves the rest, and drive handles calls and returns.
+        _ => { fail Stop.Halt(.Internal) }
+    }
+    false
+}
+
+@inline fn Vm.constant_of(vm: Vm, i: u64) -> Value { vm.codes[vm.frames[vm.frames.len() - 1u64].code.to_u64()].consts[i] }
+@inline fn Vm.is_strict(vm: Vm) -> bool { vm.codes[vm.frames[vm.frames.len() - 1u64].code.to_u64()].flags & CF_STRICT != 0u32 }
+
+/// The key to name in a message about a bad base object. Unlike to_key it runs no code: an object has no name here.
+fn Vm.shown_key(mut vm: Vm, v: Value) -> Key fails { Stop } {
+    if v.is_obj() { return K_EMPTY }
+    if v.is_int() && v.as_int() >= 0i32 { return Key { raw: INDEX_BIT | v.as_int().to_u32() } }
+    if v.raw >> 48u64 == TAG_SYM { return vm.string_key(v)? }
+    vm.string_key(vm.primitive_text(v)?)?
+}
+fn Vm.load_element(mut vm: Vm, o: Value, key: Value) -> Value needs { hb.Host } fails { Stop } {
+    if o == UNDEF || o == NULL { let k = vm.shown_key(key)?; fail vm.no_property("read", k, o) }
+    let k = vm.to_key(key)?
+    vm.get(o, k)?
+}
+fn Vm.remove(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
+    let from = vm.to_object(o)?
+    let r = vm.delete(from, k)?
+    if !r && vm.is_strict() { fail vm.error(.Type, "could not delete property") }
+    r
+}
+fn Vm.define_accessor(mut vm: Vm, o: Value, key: Value, f: Value, imm: i32) needs { hb.Host } fails { Stop } {
+    let k = vm.to_key(key)?
+    let getter = UNDEF
+    let setter = UNDEF
+    if vm.own(o.id(), k)? is .Some(p) {
+        if p.flags & PF_ACCESSOR != 0u8 { let pair = vm.heap.pairs[p.value.id().to_u64()]; getter = pair.0; setter = pair.1 }
+    }
+    if imm & 1i32 != 0i32 { getter = f } else { setter = f }
+    let flags = PF_CONFIG | (if imm & 4i32 != 0i32 { PF_ENUM } else { 0u8 })
+    let _ = vm.heap.put_accessor(o.id(), k, getter, setter, flags) catch { _ => fail vm.full() }
+}
+/// `{...from}`
+fn Vm.copy_props(mut vm: Vm, to: Value, from: Value) needs { hb.Host } fails { Stop } {
+    if from == UNDEF || from == NULL { return }
+    let mark = vm.roots.len()
+    let o = vm.to_object(from)?
+    vm.root(o)
+    for k in vm.own_keys(o, 3u8 | 4u8)? {
+        // A getter may have removed a later property.
+        if vm.own(o.id(), k)? is .Some(p) {
+            if p.flags & PF_ENUM == 0u8 { continue }
+            let v = vm.get_from(o, k, o)?
+            let _ = vm.define(to, k, v, PF_DATA)?
+        }
+    }
+    vm.roots.truncate(mark)
+}
+
+fn Vm.new_closure(mut vm: Vm, child: u64, base: u64) -> Value fails { Stop } {
+    let frame = vm.frames[vm.frames.len() - 1u64]
+    let code = vm.codes[frame.code.to_u64()].children[child]
+    let n = vm.codes[code.to_u64()].captures.len()
+    let cells: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let c = vm.codes[code.to_u64()].captures[i]
+        cells.push(if c.from_register { vm.stack[base + c.index.to_u64()].id() } else { vm.heap.funcs[vm.func_data(frame.func)].cells[c.index.to_u64()] })
+    }
+    let f = Func { code, native: 0u16, cells: move cells, this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
+    let v = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail vm.full() }
+    let id = v.id().to_u64()
+    vm.heap.objs[id].flags = vm.heap.objs[id].flags | OF_LAZY
+    v
+}

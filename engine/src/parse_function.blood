@@ -6,7 +6,7 @@ fn Parser.begin_function(mut p: Parser, flags: u32, name: u32, at: u32) -> u32 {
     let strict = if p.strict { CF_STRICT } else { 0u32 }
     p.tree.funs.push(Fun {
         flags: flags | strict, name, parent: p.fun, scope: 0u32, at, end: 0u32, params: 0u32, param_count: 0u32
-        body: 0u32, body_count: 0u32, length: 0u16, simple: true, declared: false, script: false, args: false
+        body: 0u32, body_count: 0u32, body_scope: NO_ID, length: 0u16, simple: true, declared: false, script: false, args: false
     })
     p.fun = f
     let s = p.open(.Function)
@@ -25,6 +25,7 @@ fn Parser.function(mut p: Parser, flags: u32, name: u32, at: u32) -> u32 fails {
     let first = p.tree.binds.len()
     while !p.at(.RParen) {
         let start = p.tok.start
+        let names = p.tree.binds.len()
         if p.accept(.Ellipsis)? {
             let t = p.binding(.Param)?
             let r = p.node(.Rest, start, t, NO_ID)
@@ -34,16 +35,31 @@ fn Parser.function(mut p: Parser, flags: u32, name: u32, at: u32) -> u32 fails {
         }
         let e = p.binding_default(.Param)?
         p.stack.push(e)
+        p.initialize_params(names, p.prev_end)
         if !p.at(.RParen) { p.expect(.Comma, ",")? }
     }
     p.advance()?
     let duplicate = p.finish_params(f, mark, first)?
+    let own_scope = p.open_body(f)
     p.function_body(f, name, duplicate)?
+    if own_scope { p.close() }
     p.close()
     p.fun = outer
     p.strict = outer_strict
     p.depth -= 1u32
     f
+}
+
+/// Set where the parameters added since `first` become usable by the defaults of later ones.
+fn Parser.initialize_params(mut p: Parser, first: u64, at: u32) {
+    for i in first..p.tree.binds.len() { if p.tree.binds[i].kind == .Param && p.tree.binds[i].scope == p.scope { p.tree.binds[i].at = at } }
+}
+/// Defaults and patterns must not see the body's variables, so the body gets its own scope after them.
+fn Parser.open_body(mut p: Parser, f: u32) -> bool {
+    if p.tree.funs[f.to_u64()].simple { return false }
+    let s = p.open(.Function)
+    p.tree.funs[f.to_u64()].body_scope = s
+    true
 }
 
 /// Record stack[mark..] as f's parameters. Returns whether a name appears twice.
@@ -209,10 +225,16 @@ fn Parser.arrow(mut p: Parser, at: u32, m: Mark, is_async: bool) -> u32 fails { 
     }
     for i in m.funs..last_fun { if p.tree.funs[i].parent == outer { p.tree.funs[i].parent = f } }
     let first = p.tree.binds.len()
-    for i in m.stack..p.stack.len() { p.declare_target(p.stack[i])? }
+    for i in m.stack..p.stack.len() {
+        let names = p.tree.binds.len()
+        p.declare_target(p.stack[i])?
+        p.initialize_params(names, if i + 1u64 < p.stack.len() { p.get(p.stack[i + 1u64]).at } else { p.tok.start })
+    }
     let _ = p.finish_params(f, m.stack, first)?
+    let own_scope = p.open_body(f)
     p.advance()?
     if p.at(.LBrace) { p.function_body(f, NO_ID, false)? } else { p.expression_body(f, p.tok.start)? }
+    if own_scope { p.close() }
     p.close()
     p.fun = outer
     p.strict = outer_strict
