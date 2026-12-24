@@ -557,3 +557,50 @@ test "private class async methods keep the receiver and pending accessor write a
         assert Captured.take() == b"32\n"
     }
 }
+
+// Not in tests/differential, because quickjs-ng appends past the setter.
+test "an append in a warm loop still obeys setters and read-only elements its prototypes gain" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let src = "function fill(n) { var a = []; for (var i = 0; i < n; i++) a[i] = i; return a }
+            var set = '', at = { configurable: true, set: function (v) { set += v } };
+            print(fill(9).length);
+            Object.defineProperty(Object.prototype, 4, at);
+            print(fill(5).length, fill(6).hasOwnProperty(4), set);
+            var hole = [0, 1, 2, 3, , 5]; hole[4] = 'h'; print(hole.hasOwnProperty(4), set);
+            Object.defineProperty(Object.prototype, 4, { configurable: true, value: 0, writable: false });
+            print(fill(5).length); delete Object.prototype[4];
+            print(fill(9).length);
+            var last = Object.preventExtensions(fill(5)); last[5] = 5; print(last.length)"
+        let _ = vm.eval(std.bytes.of_str(src), "t.js", false)?
+        assert std.text.from_utf8_lossy(Captured.take()) == "9\n4 false 44\nfalse 44h\n4\n9\n5\n"
+    }
+}
+
+test "appends survive collections that free code, reuse its sites and follow prototype changes" {
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { gc_stress })
+            // Neither this script nor fill names a property or global, so after a collection no live code has a site.
+            let local = "(function () { var a = []; for (var i = 0; i < 9; i++) a[i] = i; return a[8] })()"
+            let _ = vm.eval(std.bytes.of_str("function fill(n) { var a = []; for (var i = 0; i < n; i++) a[i] = i; return a }"), "fill.js", false)?
+            for i in 0..3 {
+                vm.collect()
+                assert vm.eval(std.bytes.of_str(local), "local$i.js", false)? == hb.Value.int(8i32)
+                // A function with one site takes the first free one. An append must not write its shape there, or tag would
+                // find a slot in an array that has none.
+                let _ = vm.eval(std.bytes.of_str("var tag = a => a.tag"), "tag$i.js", false)?
+                vm.collect()
+                let _ = vm.eval(std.bytes.of_str("print(tag(fill(9)), tag({ tag: 't' }), tag([]), fill(9).length)"), "use$i.js", false)?
+                // The setter arrives while appends take the shortcut, and leaves again after a collection.
+                let _ = vm.eval(std.bytes.of_str("Object.defineProperty(Object.prototype, 4, { configurable: true, set(v) { print('set', v) } })"), "on$i.js", false)?
+                let _ = vm.eval(std.bytes.of_str("print(fill(6).hasOwnProperty(4))"), "off$i.js", false)?
+                vm.collect()
+                let _ = vm.eval(std.bytes.of_str("print(fill(6).hasOwnProperty(4)); delete Object.prototype[4]"), "off$i.js", false)?
+                let _ = vm.eval(std.bytes.of_str("print(fill(6).hasOwnProperty(4))"), "own$i.js", false)?
+            }
+            let round = "undefined t undefined 9\nset 4\nfalse\nset 4\nfalse\ntrue\n"
+            assert std.text.from_utf8_lossy(Captured.take()) == "$round$round$round"
+        }
+    }
+}
