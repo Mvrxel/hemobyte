@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source /etc/os-release
+if [[ $ID:$VERSION_ID:$(uname -m) != debian:13:x86_64 ]]; then
+    echo 'Expected a Debian 13 x86-64 orb' >&2
+    exit 1
+fi
+
+echo 'Checking build and measurement tools'
+mapfile -t packages < tools/debian.lock
+for spec in "${packages[@]}"; do
+    if [[ $(dpkg-query -W -f='${db:Status-Status}=${Version}' "${spec%=*}" 2>/dev/null) != installed="${spec#*=}" ]]; then
+        sudo -n apt-get update -qq
+        sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y "${packages[@]}"
+        break
+    fi
+done
+
+echo "[${SECONDS}s] Checking Blood"
+version=0.0.22
+digest=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+toolchain="$HOME/.blood/toolchains/v$version"
+mkdir -p build "$HOME/.local/bin"
+tmp=$(mktemp -d "$PWD/build/setup.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+if [[ ! -x $toolchain/blood || ! -s $toolchain/std-store/sysroot.k2 ]]; then
+    url=https://raw.githubusercontent.com/anomalyco/blood/0d07ddcf89721ce27cff19f8a346029fc0f28937
+    curl --compressed -fsSL --retry 3 "$url/tools/install/install.sh" -o "$tmp/install.sh"
+    echo "1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd  $tmp/install.sh" | sha256sum -c -
+    archive="blood-$version-linux-x86_64.tar.gz"
+    curl --compressed -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$tmp/$archive"
+    echo "$digest  $archive" > "$tmp/SHA256SUMS.txt"
+    sh "$tmp/install.sh" --version "$version" --archive "$tmp/$archive" --checksums "$tmp/SHA256SUMS.txt"
+fi
+grep -Fxq "$digest" "$toolchain/.archive-sha256"
+if [[ ! -e $HOME/.local/bin/blood ]]; then
+    ln -s "$toolchain/blood" "$HOME/.local/bin/blood"
+fi
+export PATH="$HOME/.local/bin:$PATH"
+blood --version | grep -F "blood $version"
+
+echo "[${SECONDS}s] Testing native compilation and tools"
+(
+    cd "$tmp"
+    blood new smoke
+    cd smoke
+    blood test
+    blood run
+)
+printf 'int main(void){return 0;}\n' | clang-19 -O3 -x c - -o "$tmp/smoke-c"
+valgrind --quiet --error-exitcode=1 "$tmp/smoke-c"
+llvm-config-19 --version
+perf --version
+hyperfine --version
+python3 -c 'import yaml; assert yaml.safe_load("ok: true")["ok"]'
+.agents/resume
+echo "[${SECONDS}s] Ready"
