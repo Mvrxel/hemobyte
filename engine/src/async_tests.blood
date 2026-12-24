@@ -94,3 +94,61 @@ test "async: a long await loop fits bounded stack and heap space" {
         assert vm.frames.is_empty() && vm.top == 0 && vm.roots.len() == 1
     }
 }
+
+test "async: for await accepts only of and requires an async context" {
+    for src in ["for await (x of []) {}", "async function f(){ for await (x in {}) {} }", "async () => { for await (;;) {} }"] {
+        let result = try parse(std.bytes.of_str(src), false)
+        assert result is .Err(d) && d.kind == .Syntax
+    }
+}
+
+test "async: a sync step and its early close each unwrap before resuming the loop" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            (async () => {
+                const iterator = {
+                    [Symbol.iterator]() { return this; },
+                    next() { return {get value() { return Promise.resolve({n: 42}); }}; },
+                    return() { return {done: true, value: Promise.resolve(1)}; }
+                };
+                for await (const x of iterator) return () => x.n;
+            })()
+        "#
+        let p = vm.eval(std.bytes.of_str(src), "iter.js", false)?
+        vm.root(p)
+        for _ in 0..3 {
+            vm.collect()
+            assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: true }
+            assert vm.promise_status(p) == UNDEF && vm.frames.is_empty() && vm.top == 0
+        }
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: false }
+        assert vm.promise_status(p) == TRUE && vm.roots.len() == 1
+        let read = vm.promise_result(p)
+        assert vm.call(read, UNDEF, [])? == Value.int(42)
+    }
+}
+
+test "async: rejected close overrides break, but a failed next never closes" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            (async () => {
+                let count = 0;
+                const iterator = {
+                    [Symbol.asyncIterator]() { return this; },
+                    next() { if (count) throw 20; return Promise.resolve({value: 8}); },
+                    return() { count++; return Promise.reject({n: 21}); }
+                };
+                let n = 0;
+                try { for await (const x of iterator) break; } catch (e) { n = e.n; }
+                try { for await (const x of iterator) break; } catch (e) { n += e; }
+                return count + n;
+            })()
+        "#
+        let p = vm.eval(std.bytes.of_str(src), "close.js", false)?
+        vm.root(p)
+        vm.run_jobs()?
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == Value.int(42)
+    }
+}

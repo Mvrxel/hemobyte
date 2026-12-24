@@ -22,6 +22,60 @@ test "Function.prototype is callable, its methods require a callable receiver" {
     }
 }
 
+test "a closure keeps its original source across eval and collection" {
+    provide { FunctionTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = std.bytes.of_str("let saved = (function () { return x => /*")
+        src.append_copy([0xed, 0xa0, 0x80]) // raw, unpaired UTF-16 surrogate
+        src.append_copy(b"*/\r\n (x + 1) /* outside */; })();")
+        let _ = vm.eval(move src, "same.js", false)?
+        vm.collect()
+        let _ = vm.eval(b"(() => 99)();", "same.js", false)?
+        vm.collect()
+        let check = std.bytes.of_str("saved.toString() === 'x => /*\\ud800*/\\r\\n (x + 1)'")
+        assert vm.eval(move check, "check.js", false)? == TRUE
+    }
+}
+
+test "dynamic functions cannot change their syntax boundaries or install caller bindings" {
+    provide { FunctionTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            let called = 0, anonymous = 42;
+            function build(anonymous) {
+                'use strict';
+                return Function('return this === globalThis && anonymous');
+            }
+            let saved = build(0);
+            for (const args of [
+                ['x/*', '*/){return 7'], ['x = `', '`){return 7'],
+                ['x) { return 1; } /*', '*/'], ['}), (called++), ({'], ['}); called++; ({']
+            ]) {
+                try { Function(...args); throw 'accepted' }
+                catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+            }
+            called === 0 && saved() === 42 && anonymous === 42;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "global.js", false)? == TRUE
+        vm.collect()
+        assert vm.eval(b"saved()", "later.js", false)? == Value.int(42)
+    }
+}
+
+test "dynamic source shares execution and allocation limits with its caller" {
+    provide { FunctionTestHost } {
+        let vm = Vm.new(Limits { steps: 50 })
+        let interrupted = try vm.eval(b"try { Function(' '.repeat(8192)) } catch (e) {}", "steps.js", false)
+        assert interrupted is .Err(.Halted(.Steps))
+        let looped = try vm.eval(b"for (;;) Function('return 1');", "loop.js", false)
+        assert looped is .Err(.Halted(.Steps))
+        let small = Vm.new(Limits { memory_bytes: 4000000, gc_stress: true })
+        let limited = "let p = ' '.repeat(1500000), oom = false; try { Function(p,p,p) } catch(e) { oom = e.name === 'InternalError' } oom"
+        assert small.eval(std.bytes.of_str(limited), "memory.js", false)? == TRUE
+        assert small.eval(b"Function('return 42')()", "ok.js", false)? == Value.int(42)
+    }
+}
+
 test "call and bind skip the receiver and copy only the current frame's arguments" {
     let vm = Vm.new(Limits {})
     vm.stack = [TRUE, NULL, Value.int(41), FALSE, UNDEF]

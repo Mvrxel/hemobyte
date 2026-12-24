@@ -1,8 +1,9 @@
-/// Emitter: synchronous for-of and for-in.
+/// Emitter: for-of, for await-of and for-in.
 namespace hb
 
 fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
-    if (n.flags & NF_ASYNC) != 0u16 { fail e.unsupported(n.at, "for await-of loops") }
+    let is_async = (n.flags & NF_ASYNC) != 0u16
+    if is_async && e.f.fun == 0 { e.f.out.flags = e.f.out.flags | CF_ASYNC }
     let close = n.kind == .ForOf
     let head = e.get(n.a)
     let target = n.a
@@ -19,7 +20,7 @@ fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
     e.enter(scope)?
     let source = e.value(n.b)?
     e.at = n.at
-    e.op3(.IterOpen, iter, source, if close { 0u8 } else { 1u8 })
+    e.op3(if is_async { .AsyncIterOpen } else { .IterOpen }, iter, source, if close { 0u8 } else { 1u8 })
     e.leave(scope)
     e.f.top = mark
 
@@ -30,7 +31,11 @@ fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
     e.push_loop()
     let top = e.here()
     let _ = e.op(.Poll, 0u8, 0u8, 0u8, 0i32)
-    e.op3(.IterNext, value, iter, k)
+    if is_async {
+        e.op3(.AsyncIterCall, value, iter, k)
+        e.op3(.Await, value, value, e.f.top.to_u8())
+        e.op3(.IterUnpack, value, value, k)
+    } else { e.op3(.IterNext, value, iter, k) }
     let exhausted = e.op(.JumpTrue, k, 0u8, 0u8, 0i32)
 
     // A failed step does not close the iterator. Binding the value can itself throw.
@@ -46,7 +51,7 @@ fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
 
     if close {
         e.handler(start, e.here(), value)
-        e.op3(.IterClose, iter, 1u8, 0u8)
+        if is_async { e.close_async(iter, true)? } else { e.op3(.IterClose, iter, 1u8, 0u8) }
         e.op1(.Throw, value, 0i32)
     }
     // Same-loop continue goes straight to the next step. Break falls into close;
@@ -58,8 +63,24 @@ fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
             e.op1(.LoadInt, k, C_NORMAL)
             e.patch_all(c.entries, e.here())
         }
-        e.op3(.IterClose, iter, 0u8, 0u8)
+        if is_async { e.close_async(iter, false)? } else { e.op3(.IterClose, iter, 0u8, 0u8) }
         e.resume_exits(c)?
     }
     e.patch(exhausted)
+}
+
+fn Emitter.close_async(mut e: Emitter, iter: u8, throwing: bool) fails { Diag } {
+    let mark = e.f.top
+    let present = e.alloc()?
+    let start = e.op(.AsyncIterCall, iter, iter, present, C_RETURN)
+    e.f.top = mark
+    if throwing {
+        // QuickJS unwinds an exception with IteratorClose, preserving the original
+        // throw and not awaiting the return result. Normal exits await the close.
+        e.handler(start, e.here(), present)
+    } else {
+        let absent = e.op(.JumpFalse, present, 0, 0, 0)
+        e.op3(.Await, iter, iter, e.f.top.to_u8())
+        e.patch(absent)
+    }
 }

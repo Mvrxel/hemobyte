@@ -32,11 +32,15 @@ pub enum Op {
     Call, New                                   // callee r[b], this r[b + 1], c arguments from r[b + 2], result r[a]
     CallSpread, NewSpread                       // same, but r[b + 2] is an array holding the arguments
     Return, ReturnUndef, Throw, ThrowError      // r[a] | | r[a] | ErrKind b, message consts[imm]
+    Import, ImportMeta                          // r[a] = import(r[b], r[c]) | import.meta
     BindThis, Callee, NewTarget                 // coerce r0 as sloppy code sees it | r[a] = running function | r[a] = new.target
     Arguments, Rest                             // r[a] from the argument array: r[imm] for Arguments, r[b] from item imm for Rest
     IterOpen                                    // r[a] = iterator record for r[b]. c: 0 sync iterator, 1 for-in keys
     IterNext                                    // step r[b]; r[a] = value or undefined, r[c] = done
     IterClose                                   // close r[a] unless done. b: 1 preserves a pending throw over JS close errors
+    AsyncIterOpen                               // r[a] = async iterator record for r[b], with sync fallback
+    AsyncIterCall                               // r[a] = next (imm 0) or return (imm 2) of r[b]; r[c] = method present
+    IterUnpack                                  // r[a] = r[b].value, r[c] = Boolean(r[b].done), reading done first
     InitClass                                   // set up ctor r[a] with heritage r[b] (CF_DERIVED); its home and r[c] = prototype
     DefMethod                                   // set closure r[c]'s name and home r[a] under key r[b]. imm: 0 method, 1 get, 2 set, +4 enumerable
     SuperBase                                   // r[a] = prototype of closure r[b]'s home (imm 0) or of the closure itself (imm 1)
@@ -46,6 +50,10 @@ pub enum Op {
     SetHome, SetName                            // set closure r[a]'s home or inferred name from r[b]
     DefClassField                               // define own data property r[a][r[b]] = r[c], throwing on failure
     Await                                       // r[a] = await r[b], save registers below c
+    GeneratorStart                              // suspend after parameter initialization with imm live registers
+    Yield                                       // yield r[a] (imm: 1 raw result); save registers below b, resume with r[b] value, r[c] kind
+    Delegate                                    // step r[b] with r[a], r[c]; return value and completion kind (undefined to yield again)
+    AsyncDelegate                               // send r[a] to r[b] with kind r[c]; r[c] = method present, r[a] = result if present
 }
 
 /// 8 bytes.
@@ -78,6 +86,7 @@ pub struct Code {
     ins: Vec<Ins>, consts: Vec<Value>, children: Vec<u32>, captures: Vec<Capture>, handlers: Vec<Handler>
     lines: Vec<(u32, u32)>   // (first instruction, source offset), ascending
     name: Value, script: u32, regs: u32, params: u32, length: u32, flags: u32
+    source_at: u32 = 0u32, source_end: u32 = 0u32
     first_site: u32 = 0u32, site_count: u32 = 0u32   // its range of Vm.sites
     bytes: u64 = 0u64                                // what it charges, 0 once it is freed
 }
@@ -100,8 +109,8 @@ fn Op.operands(op: Op) -> Shape8 {
     match op {
         .Move | .NewCell | .CellGet | .CellSet | .Neg | .BitNot | .Not | .TypeOf | .ToNumber | .ToNumeric | .ToStr | .ToKey => regs2(.Plain)
         .AddInt | .SubInt | .Inc | .SetProto | .CopyProps | .Rest => regs2(.Plain)
-        .IterOpen => regs2(.Plain)
-        .IterNext => regs3(.Plain)
+        .IterOpen | .AsyncIterOpen => regs2(.Plain)
+        .IterNext | .AsyncIterCall | .IterUnpack | .Yield | .Delegate | .AsyncDelegate => regs3(.Plain)
         .IterClose => regs1(.Plain)
         .LoadInt | .LoadMisc | .Fill | .Return | .Throw | .Callee | .NewTarget | .NewObject | .Arguments | .CheckCoercible => regs1(.Plain)
         .LoadConst | .CheckInit => regs1(.Const)
@@ -109,6 +118,8 @@ fn Op.operands(op: Op) -> Shape8 {
         .CapGet | .CapSet => regs1(.Capture)
         .GlobalGet | .GlobalSet | .GlobalTypeof | .DeclareFunc | .InitLex => regs1(.Site)
         .DeclareVar | .DeclareLex => regs0(.Site)
+        .Import => regs3(.Plain)
+        .ImportMeta => regs1(.Plain)
         .Add | .Sub | .Mul | .Div | .Rem | .Pow | .And | .Or | .Xor | .Shl | .Sar | .Shr => regs3(.Plain)
         .Lt | .Le | .Gt | .Ge | .Eq | .Ne | .SEq | .SNe | .InstanceOf | .In => regs3(.Plain)
         .GetElem | .SetElem | .DefElem | .DelElem | .DefAccessor => regs3(.Plain)
@@ -122,7 +133,7 @@ fn Op.operands(op: Op) -> Shape8 {
         .SuperBase | .SuperCall | .SetHome | .SetName => regs2(.Plain)
         .CheckThis => regs1(.Plain)
         .ThrowError => regs0(.Const)
-        .Poll | .ReturnUndef | .BindThis => regs0(.Plain)
+        .Poll | .ReturnUndef | .BindThis | .GeneratorStart => regs0(.Plain)
     }
 }
 
@@ -156,6 +167,9 @@ pub fn Code.verify(code: Code, sites: u64) -> bool {
             .CopyProps => i.a.to_u32() + 1u32 + i.c.to_u32()
             .Fill => i.a.to_u32() + i.b.to_u32()
             .Await => { if code.flags & CF_ASYNC == 0 { return false }; i.c.to_u32() }
+            .GeneratorStart => { if code.flags & CF_GENERATOR == 0 { return false }; i.imm.to_u32() }
+            .Yield | .Delegate => { if code.flags & CF_GENERATOR == 0 { return false }; 0u32 }
+            .AsyncDelegate => { if code.flags & (CF_ASYNC | CF_GENERATOR) != (CF_ASYNC | CF_GENERATOR) { return false }; 0u32 }
             .Arguments => { if i.imm < 0i32 { return false }; i.imm.to_u32() + 1u32 }
             _ => 0u32
         }

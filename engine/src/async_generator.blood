@@ -1,0 +1,132 @@
+/// An async generator owns [head, tail, started, wrapper, pc, ...live registers].
+/// Only head and tail survive completion. A request stays at the head across
+/// Await and guest re-entry, so a nested next/return/throw can only append.
+namespace hb
+
+fn Vm.generator_request(mut vm: Vm, c: Call, index: u8) -> Value needs { hb.Host } fails { Stop } {
+    let p = vm.promise_new()?
+    vm.root(p)
+    if vm.class_of(c.this) != .AsyncGenerator {
+        let e = vm.error(.Type, "not an AsyncGenerator object")
+        vm.promise_failure(p, e)?
+        return p
+    }
+    let kind = match index { 2 => C_RETURN, 3 => C_THROW, _ => C_NORMAL }
+    let request = vm.job_node([UNDEF, p, Value.int(kind), vm.arg(c, 0)])?
+    let d = vm.job_data(c.this)
+    let tail = vm.heap.arrays[d][1]
+    vm.heap.arrays[d][1] = request
+    if tail == UNDEF {
+        vm.heap.arrays[d][0] = request
+        vm.generator_drain(c.this, UNDEF)?
+    } else {
+        let t = vm.job_data(tail)
+        vm.heap.arrays[t][0] = request
+    }
+    p
+}
+
+/// A reaction supplies the settled source for the first request only. Subsequent
+/// requests run immediately up to the next await, without recursively calling JS.
+fn Vm.generator_drain(mut vm: Vm, g: Value, source: Value) needs { hb.Host } fails { Stop } {
+    let d = vm.job_data(g)
+    let resume = source
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    errdefer { vm.heap.arrays[d] = [UNDEF, UNDEF] }
+    loop {
+        let q = vm.job_data(vm.heap.arrays[d][0])
+        let promise = vm.heap.arrays[q][1]
+        match try vm.generator_step(g, q, resume) {
+            .Ok(.None) => return
+            .Ok(.Some(result)) => vm.promise_resolve(promise, result)?
+            .Err(e) => { vm.heap.arrays[d].truncate(2); vm.promise_failure(promise, e)? }
+        }
+        let next = vm.heap.arrays[q][0]
+        vm.heap.arrays[d][0] = next
+        if next == UNDEF {
+            vm.heap.arrays[d][1] = UNDEF
+            if vm.heap.arrays[d].len() == 2 { vm.heap.arrays[d] = [UNDEF, UNDEF] }
+            return
+        }
+        resume = UNDEF
+        vm.roots.truncate(mark)
+        vm.tick()?
+    }
+}
+
+priv fn Vm.generator_wait(mut vm: Vm, g: Value, value: Value) needs { hb.Host } fails { Stop } {
+    vm.tick()?
+    if vm.heap.wants_collect() { vm.collect() }
+    let ctor = vm.jobs.ctor
+    let source = vm.promise_from(ctor, value)?
+    let node = vm.job_node([UNDEF, Value.int(JOB_ASYNC_GENERATOR), source, g])?
+    vm.promise_attach(source, node)
+}
+
+priv fn Vm.generator_step(mut vm: Vm, g: Value, q: u64, source: Value) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let d = vm.job_data(g)
+    let kind = vm.heap.arrays[q][2]
+    let sent = vm.heap.arrays[q][3]
+    if vm.heap.arrays[d].len() == 2 || (kind != Value.int(C_NORMAL) && vm.heap.arrays[d][2] == FALSE) {
+        vm.heap.arrays[d].truncate(2)
+        if kind == Value.int(C_THROW) { fail Stop.Throw(sent) }
+        if kind == Value.int(C_NORMAL) { return .Some(vm.iter_result(UNDEF, true)?) }
+        // A return on a closed or never-started generator still awaits its argument.
+        if source == UNDEF { vm.generator_wait(g, sent)?; return .None }
+        let result = vm.promise_result(source)
+        if vm.promise_status(source) == FALSE { fail Stop.Throw(result) }
+        return .Some(vm.iter_result(result, true)?)
+    }
+    let floor = vm.frames.len()
+    let top = vm.top
+    defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
+    let ins = vm.restore_frame(d, 3)?
+    vm.heap.arrays[d].truncate(3)
+    let base = vm.frames[floor].base.to_u64()
+    if ins.op == .Yield {
+        vm.stack[base + ins.b.to_u64()] = sent
+        vm.stack[base + ins.c.to_u64()] = kind
+    } else if ins.op == .Await {
+        let value = vm.promise_result(source)
+        if vm.promise_status(source) == TRUE { vm.stack[base + ins.a.to_u64()] = value }
+        else if !vm.unwind(Stop.Throw(value), floor) { fail Stop.Throw(value) }
+    }
+    loop {
+        let result = vm.run(floor)?
+        if vm.frames.len() == floor {
+            vm.heap.arrays[d].truncate(2)
+            return .Some(vm.iter_result(result, true)?)
+        }
+        let frame = vm.frames[floor]
+        let at = vm.codes[frame.code.to_u64()].ins[frame.pc.to_u64()]
+        if at.op == .Await {
+            // PromiseResolve itself can throw, e.g. from a constructor getter.
+            if (try vm.generator_wait(g, result)) is .Err(e) {
+                if vm.unwind(e, floor) { continue }
+                fail e
+            }
+        }
+        let items = std.mem.take(mut vm.heap.arrays[d])
+        items[2] = TRUE
+        vm.save_frame(floor, if at.op == .Await { at.c.to_u64() } else { at.b.to_u64() }, mut items)
+        vm.heap.arrays[d] = move items
+        if at.op == .Await { return .None }
+        return .Some(vm.iter_result(result, false)?)
+    }
+}
+
+fn Vm.async_dispose(mut vm: Vm, iterator: Value) -> Value needs { hb.Host } fails { Stop } {
+    let result = vm.iter_return(iterator) catch { e => {
+        let p = vm.promise_new()?
+        vm.promise_failure(p, e)?
+        return p
+    } }
+    let ctor = vm.jobs.ctor
+    let .Some(value) = result else { return vm.promise_from(ctor, UNDEF)? }
+    vm.root(value)
+    let p = vm.promise_from(ctor, value)?
+    let discard = vm.native_value("", 0, GENERATOR_WRAPPER | 7)?
+    vm.root(discard)
+    vm.invoke_then(p, [discard])?
+}

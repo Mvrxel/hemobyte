@@ -21,6 +21,8 @@ pub struct Protos {
     iterator: Value = UNDEF, iterator_ctor: Value = UNDEF, array_ctor: Value = UNDEF
     array_iterator: Value = UNDEF, string_iterator: Value = UNDEF
     array_values: Value = UNDEF     // the original Array.prototype.values, which arguments objects iterate with
+    generator: Value = UNDEF, generator_function: Value = UNDEF
+    async_generator: Value = UNDEF, async_generator_function: Value = UNDEF
     map: Value = UNDEF, set: Value = UNDEF, map_iterator: Value = UNDEF, set_iterator: Value = UNDEF
     regexp: Value = UNDEF, regexp_ctor: Value = UNDEF, regexp_iterator: Value = UNDEF
     array_buffer: Value = UNDEF, array_buffer_ctor: Value = UNDEF, data_view: Value = UNDEF
@@ -42,6 +44,7 @@ pub struct Vm {
     thrower: Value     // the getter and setter of `callee` on a strict arguments object
     lexicals: Map<u32, Lexical>, scripts: Vec<Script>
     modules: Vec<Module> = [], module_ids: Map<str, u32> = Map.new()
+    module_order: u64 = 0
     // Ids to use again, and unused (start, count) ranges of sites. Vm.drop_code finds them.
     free_codes: Vec<u32> = [], free_scripts: Vec<u32> = [], free_sites: Vec<(u32, u32)> = []
     missing: Map<u64, bool>, missing_keys: Vec<bool>   // standard names this build lacks: (object << 32 | key), and which keys occur
@@ -51,6 +54,7 @@ pub struct Vm {
     depth: u32         // nested interpreter entries, native calls and bound calls on the Blood stack
     random_state: u64 = 0
     jobs: Jobs = Jobs {}
+    call_budget: CallBudget = .Unlimited
     line: std.bytes.Bytes
 }
 
@@ -199,7 +203,7 @@ fn Script.push_place(s: Script, mut out: std.bytes.Bytes, at: u32) {
 
 fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> (u32, ModulePlan) fails { EvalError } {
     let script = Script { name: name.clone(), src: src.clone() }
-    let (loaded, plan) = vm.compile(move src, module, script.heap_bytes()) catch { d => {
+    let (loaded, plan) = vm.compile(move src, module, script.heap_bytes(), NO_ID) catch { d => {
         let place = std.bytes.Bytes.new()
         script.push_place(mut place, d.at)
         fail EvalError.Compile(move d, std.text.from_utf8_lossy(place.view_of()))
@@ -210,8 +214,8 @@ fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> 
 
 /// Parse, resolve, emit and verify. The last function is the program. Precondition: a safe point.
 /// A refusal leaves only unreachable strings and atoms, never partial code or sites.
-fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool, script_bytes: u64) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
-    let tree = parse(move src, module)?
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool, script_bytes: u64, params_end: u32) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
+    let tree = parse_program(move src, module, params_end)?
     let (after, protos) = emit(move tree, module)?
     let need = script_bytes + load_bytes(protos, after.texts)
     if !vm.heap.fits(need) {
@@ -269,7 +273,7 @@ fn Proto.heap_bytes(p: Proto) -> u64 {
 /// Prepare one function: its strings and keys become heap values.
 fn Vm.load_code(mut vm: Vm, move p: Proto, texts: [Text], mut strings: Vec<Value>) -> Loaded fails { Full } {
     let bytes = p.heap_bytes()
-    let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags } = move p
+    let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags, source_at, source_end } = move p
     let own: Vec<Site> = Vec.with_capacity(sites.len())
     for s in sites {
         let v = vm.source_text(texts, mut strings, s)?
@@ -287,7 +291,7 @@ fn Vm.load_code(mut vm: Vm, move p: Proto, texts: [Text], mut strings: Vec<Value
     let shown = if name == NO_ID { vm.key_text(K_EMPTY) } else { vm.source_text(texts, mut strings, name)? }
     let code = Code {
         ins: move ins, consts: move consts, children: move children, captures: move captures, handlers: move handlers, lines: move lines
-        name: shown, script: 0u32, regs, params, length, flags, site_count: own.len().to_u32(), bytes
+        name: shown, script: 0u32, regs, params, length, flags, source_at, source_end, site_count: own.len().to_u32(), bytes
     }
     Loaded { code: move code, sites: move own }
 }
@@ -421,6 +425,14 @@ pub fn Vm.new_text(mut vm: Vm, move t: Text) -> Value fails { Stop } {
     if t.len() > MAX_TEXT { fail vm.error(.Internal, "string too long") }
     vm.heap.add_text(move t) catch { _ => fail vm.full() }
 }
+/// A live closure keeps its script alive. Decode just its syntax, including raw surrogate units accepted by the lexer.
+fn Vm.function_source(vm: Vm, id: u32) -> Text fails { Stop } {
+    let i = id.to_u64()
+    let script = vm.codes[i].script.to_u64()
+    let start = vm.codes[i].source_at.to_u64()
+    let end = vm.codes[i].source_end.to_u64()
+    source_text(vm.scripts[script].src[start..end]) catch { _ => fail Stop.Halt(.Internal) }
+}
 /// Precondition: is_str. Flattens a rope first.
 pub fn Vm.text(mut vm: Vm, v: Value) -> view Text { vm.heap.text(v) }
 fn Vm.plain(mut vm: Vm, class: Class, proto: Value) -> Value fails { Stop } { vm.heap.add_object(class, proto, NO_ID) catch { _ => fail vm.full() } }
@@ -514,6 +526,10 @@ fn Vm.collect(mut vm: Vm) {
     let p = vm.protos
     for v in [p.object, p.function, p.array, p.string, p.number, p.boolean, p.symbol, p.bigint, p.date, vm.global_object, vm.thrower] { vm.heap.mark(v) }
     for v in [p.iterator, p.iterator_ctor, p.array_ctor, p.array_iterator, p.array_values, p.string_iterator, p.map, p.set, p.map_iterator, p.set_iterator] { vm.heap.mark(v) }
+    vm.heap.mark(p.generator)
+    vm.heap.mark(p.generator_function)
+    vm.heap.mark(p.async_generator)
+    vm.heap.mark(p.async_generator_function)
     for v in [p.regexp, p.regexp_ctor, p.regexp_iterator] { vm.heap.mark(v) }
     for v in [p.array_buffer, p.array_buffer_ctor, p.data_view] { vm.heap.mark(v) }
     vm.heap.mark_all(p.typed)
@@ -526,6 +542,8 @@ fn Vm.collect(mut vm: Vm) {
         vm.heap.mark(m.entry)
         vm.heap.mark(m.space)
         vm.heap.mark(m.result)
+        vm.heap.mark(m.meta)
+        vm.heap.mark(m.completion)
         module_bytes += m.heap_bytes()
     }
     for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }

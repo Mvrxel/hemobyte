@@ -15,7 +15,7 @@ pub fn function_install(mut vm: Vm) fails { Stop } {
 }
 
 pub fn function_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
-    if index == 0 { fail vm.unsupported("Function constructor") }
+    if index == 0 { return dynamic_function(mut vm, c, 0u32)? }
     if index == 5 { return UNDEF } // Function.prototype itself is callable.
     if index == 6 { return Value.bool(vm.has_instance(c.this, vm.arg(c, 0))?) }
     if !vm.is_callable(c.this) { fail vm.error(.Type, "not a function") }
@@ -29,6 +29,61 @@ pub fn function_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } 
         4 => function_to_string(mut vm, c.this)?
         _ => { fail vm.unsupported("Function.prototype") }
     }
+}
+
+/// Copy each argument before the next ToString can re-enter JS. The added newlines terminate line comments.
+priv fn dynamic_source(mut vm: Vm, c: Call, flags: u32) -> (Vec<u8>, u32) needs { hb.Host } fails { Stop } {
+    let src = std.bytes.Bytes.new()
+    if flags & CF_ASYNC != 0 { src.push_str("async ") }
+    src.push_str(if flags & CF_GENERATOR != 0 { "function* anonymous(" } else { "function anonymous(" })
+    let params = if c.argc == 0 { 0u32 } else { c.argc - 1u32 }
+    let units = src.len() + 7u64 + (if params == 0 { 0u64 } else { params.to_u64() - 1u64 })
+    let end = 0u32
+    for i in 0u32..=params {
+        if i == params {
+            end = (src.len() + 1u64).to_u32()
+            src.push_str("\n) {\n")
+            if c.argc == 0 { break }
+        } else if i != 0 { src.push_byte(',') }
+        let v = vm.to_string(vm.arg(c, i))?
+        let n = vm.heap.text_len(v)
+        units += n
+        if units > MAX_TEXT { fail vm.error(.Internal, "string too long") }
+        if src.len() + n > vm.heap.limit { fail vm.full() }
+        let steps = 1u64 + n / 64u64
+        if steps > vm.fuel { fail Stop.Halt(.Steps) }
+        vm.fuel -= steps
+        vm.text(v).push_utf8(mut src)
+    }
+    src.push_str("\n}")
+    (std.bytes.Bytes.into_vec(move src), end)
+}
+
+fn dynamic_function(mut vm: Vm, c: Call, flags: u32) -> Value needs { hb.Host } fails { Stop } {
+    let (src, params_end) = dynamic_source(mut vm, c, flags)?
+    if !vm.heap.fits(src.len()) {
+        vm.collect()
+        if !vm.heap.fits(src.len()) { fail vm.full() }
+    }
+    let script = Script { name: "<input>", src: src.clone() }
+    let (loaded, _) = vm.compile(move src, false, script.heap_bytes(), params_end) catch { d => {
+        fail match d.kind {
+            .Syntax => vm.error(.Syntax, d.msg)
+            .Limit => vm.error(.Internal, d.msg)
+            .Unsupported => vm.unsupported(d.msg)
+        }
+    } }
+    let entry = vm.add_script(move script, move loaded)
+    // The only child has global scope. No caller frame, script execution or reset of the eval budget.
+    let code = vm.codes[entry.to_u64()].children[0]
+    let f = vm.new_closure(code, NO_ID, 0)?
+    if c.new_target.is_obj() {
+        vm.root(f)
+        let initial = vm.proto_of(f.id())
+        let proto = vm.new_proto(c.new_target, initial)?
+        if proto != initial { let _ = vm.heap.set_proto(f.id(), proto) catch { _ => fail vm.full() } }
+    }
+    f
 }
 
 // A stack view cannot survive re-entry into the VM. The original slots remain rooted.
@@ -86,17 +141,22 @@ priv fn function_bind(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
 }
 
 priv fn function_to_string(mut vm: Vm, target: Value) -> Value needs { hb.Host } fails { Stop } {
-    let class = vm.class_of(target)
-    if class == .Function {
-        let data = vm.heap.objs[target.id().to_u64()].data
-        if vm.heap.funcs[data.to_u64()].code != NO_ID || vm.heap.funcs[data.to_u64()].native == ASYNC_CALL {
-            fail vm.unsupported("Function source text")
+    let code = vm.closure_code(target)
+    if code == NO_ID && vm.class_of(target) == .Function {
+        let data = vm.func_data(target.id())
+        let native = vm.heap.funcs[data].native
+        if native == ASYNC_CALL || native == GENERATOR_WRAPPER || native == ASYNC_GENERATOR_WRAPPER {
+            code = vm.closure_code(vm.heap.funcs[data].this)
         }
     }
+    if code != NO_ID {
+        let text = vm.function_source(code)?
+        return vm.new_text(move text)?
+    }
+    // QuickJS reads the current name for native and bound functions, but never invokes a proxy trap.
     let prefix = Text.Latin1(std.bytes.of_str("function "))
-    if class != .Proxy {
-        let key = vm.key_of_text(.Latin1(std.bytes.of_str("name")))?
-        let name = vm.get(target, key)?
+    if vm.class_of(target) != .Proxy {
+        let name = vm.get(target, K_NAME)?
         if name != UNDEF {
             vm.root(name)
             let value = vm.to_string(name)?

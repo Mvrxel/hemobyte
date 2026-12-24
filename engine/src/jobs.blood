@@ -27,6 +27,8 @@ priv const JOB_CALL: i32 = 0
 const JOB_REACTION: i32 = 1
 const JOB_THENABLE: i32 = 2
 const JOB_ASYNC: i32 = 3
+const JOB_SYNC_STEP: i32 = 4
+const JOB_ASYNC_GENERATOR: i32 = 5
 
 @inline fn Vm.job_data(vm: Vm, v: Value) -> u64 { vm.heap.objs[v.id().to_u64()].data.to_u64() }
 
@@ -58,12 +60,18 @@ priv fn Vm.run_job(mut vm: Vm) needs { hb.Host } fails { Stop } {
     vm.jobs.head = vm.heap.arrays[d][0]
     if vm.jobs.head == UNDEF { vm.jobs.tail = UNDEF }
     vm.heap.arrays[d][0] = UNDEF
+    if vm.heap.arrays[d][1] == Value.int(JOB_MODULE) { return vm.module_job(d)? }
+    if vm.heap.arrays[d][1] == Value.int(JOB_IMPORT) { return vm.import_job(job)? }
     if vm.heap.arrays[d][1] == Value.int(JOB_CALL) {
         let f = vm.heap.arrays[d][2]
         let args = vm.heap.arrays[d][3u64..vm.heap.arrays[d].len()].to_vec()
         let _ = vm.call(f, UNDEF, args)?
     } else if vm.heap.arrays[d][1] == Value.int(JOB_ASYNC) {
         vm.async_resume(d)?
+    } else if vm.heap.arrays[d][1] == Value.int(JOB_SYNC_STEP) {
+        vm.sync_step_job(d)?
+    } else if vm.heap.arrays[d][1] == Value.int(JOB_ASYNC_GENERATOR) {
+        vm.generator_drain(vm.heap.arrays[d][3], vm.heap.arrays[d][2])?
     } else {
         vm.promise_job(d)?
     }
@@ -92,8 +100,28 @@ pub fn Vm.pump_jobs(mut vm: Vm, max_jobs: u32) -> JobSlice needs { hb.Host } fai
 }
 
 /// The CLI has no scheduler to yield to. Bound the entire turn even with unlimited VM steps.
-pub fn Vm.run_jobs(mut vm: Vm) needs { hb.Host } fails { EvalError } {
-    let slice = vm.pump_jobs(1_000_000u32)?
+const TURN_LIMIT: u32 = 1_000_000
+pub fn Vm.run_jobs(mut vm: Vm) needs { hb.Host } fails { EvalError } { vm.drain_jobs(TURN_LIMIT)? }
+
+/// Stop at a failed entry module rather than running unrelated jobs after its error.
+pub fn Vm.run_module_jobs(mut vm: Vm, name: str) needs { hb.Host } fails { EvalError } {
+    let .Some(index) = vm.module_ids.lookup(std.path.normalize(name)) else { fail EvalError.Halted(.Internal) }
+    let i = vm.modules[index.to_u64()].cycle.to_u64()
+    let remaining = TURN_LIMIT
+    while vm.modules[i].state is .Waiting && remaining > 0 && vm.jobs.head != UNDEF {
+        let _ = vm.pump_jobs(1)?
+        remaining -= 1
+    }
+    if vm.modules[i].state is .Thrown {
+        let p = vm.modules[i].completion
+        if p != UNDEF { vm.promise_handled(p) }
+        fail EvalError.Thrown(vm.modules[i].result)
+    }
+    vm.drain_jobs(remaining)?
+}
+
+priv fn Vm.drain_jobs(mut vm: Vm, remaining: u32) needs { hb.Host } fails { EvalError } {
+    let slice = vm.pump_jobs(remaining)?
     if slice.more { vm.cancel_pending(); fail EvalError.Halted(.Steps) }
     if vm.jobs.rejected != UNDEF {
         let p = vm.jobs.rejected

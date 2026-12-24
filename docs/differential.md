@@ -57,10 +57,11 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 
 ## Real differences between the references
 
-`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree, and hemobyte should match `qjs` there too. Running that directory against `qjs-ng` is a permanent demonstration that mismatches exit nonzero.
+`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree. Hemobyte follows `qjs` there too, except for `async-generator-drain.js`: it follows [AsyncGeneratorDrainQueue](https://tc39.es/ecma262/#sec-asyncgeneratordrainqueue) and [AsyncGeneratorAwaitReturn](https://tc39.es/ecma262/#sec-asyncgeneratorawaitreturn) so callers never wait indefinitely for a queued request after completion. Running that directory against `qjs-ng` demonstrates that mismatches exit nonzero.
 
 | Case | qjs | quickjs-ng |
 | --- | --- | --- |
+| `async-generator-drain.js` | Leaves requests pending after the first extra `next` on completion and after an awaited `return` | Settles all seven requests in order within each generator |
 | `06_length.js` | Bad length on a read-only array length throws `TypeError` | `RangeError` |
 | `09_mutation.js` | Sort writes back `1,2,3` after truncation in its callback | `1,,3` |
 | `11_proxy_chain.js` | Push through a forwarding proxy succeeds | `TypeError: proxy: inconsistent defineProperty` |
@@ -68,6 +69,7 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `cyclic_labels.js` | Runs | Rejects the program: `InternalError: invalid opcode` |
 | `string_spread.js` | `{..."ab"}` copies the characters | Gives `{}` |
 | `spread_failed_step.js` | A failing iterator step ends the spread | Also calls the iterator's `return` |
+| `for-await-errors.js` | Does not close on a failed step; closes on a rejected sync value or binding error | Also closes on a failed step |
 | `array_from_iterator.js` | Reads the iterator once and does not close after `next` throws | Reads it twice and closes it |
 | `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
 | `bigint_messages.js` | Has its own `BigInt.prototype.toLocaleString` | Inherits it from `Object.prototype`, and words four of these error messages differently |
@@ -78,7 +80,9 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `stack_overflow.js` | `InternalError` | `RangeError` |
 | `spread_failed_step.js` | A failing iterator step ends spread without calling `return` | Calls `return` |
 | `print_values.js` | `print(-0)` gives `-0`, `print(1n)` gives `1n`, objects are inspected | Uses `ToString`, and stops at a NUL |
+| `dynamic-error-order.js` | Missing, invalid and unlinked imports reject between two chained promise callbacks | The second callback runs before all three rejection handlers |
 | `error_messages.js` | `'missing' is not defined` | `missing is not defined` |
+| `generator_messages.js` | A primitive delegated `return` result gives `iterator must return an object`; `new f()` with a name getter gives `not a constructor` | `not an object` and `f is not a constructor` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
 | `iterator_prototype.js`, `iterator_receivers.js` | A reentrant `length` getter leaves the outer call able to read index 0 | The outer call throws `TypeError`; the read-only error also differs |
 | `locale_compare.js` | Returns the difference between the first unequal NFC code points, e.g. 64157 for `ﬃ` vs `ffi` | Returns the sign of the difference, here 1 |
@@ -89,6 +93,8 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `typed_index_immutable.js` | A typed array on an immutable buffer has read-only elements, and strict writes throw before the value converts | Elements look writable, and strict writes convert the value and are ignored |
 | `typed_index_messages.js` | `NaN` is a numeric name of a typed array, so assigning to it stores nothing; `for-in` lists an inherited index out of range | Stores a property named `NaN`; skips that index. Words several of these errors differently |
 | `view_out_of_bounds.js` | A `DataView` outside its buffer reports length and offset 0, and every stored NaN has the same bits | The getters throw `TypeError`, and a NaN keeps its sign and payload |
+
+`cases/jobs/async-generator-errors.js` also records a shared quirk. When `await` encounters a native promise whose `constructor` getter throws, both pins and hemobyte reject the ordinary async function's outer promise without running its surrounding `catch` or `finally`. In an async generator they throw at the suspension point, so `catch` and `finally` run.
 
 Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding, and a block function named `arguments` need not replace the arguments object. Report these separately from agreement with `qjs`.
 

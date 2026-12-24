@@ -1,0 +1,109 @@
+/// import() captures the calling script's name, never a code index that may expire before its job.
+namespace hb
+
+const JOB_IMPORT: i32 = 6
+
+priv fn Vm.calling_script(vm: Vm) -> u64 {
+    let code = vm.frames[vm.frames.len() - 1].code
+    vm.codes[code.to_u64()].script.to_u64()
+}
+
+fn Vm.import_meta(mut vm: Vm) -> Value fails { Stop } {
+    let script = vm.calling_script()
+    let .Some(index) = vm.module_ids.lookup(vm.scripts[script].name) else { fail Stop.Halt(.Internal) }
+    let i = index.to_u64()
+    if vm.modules[i].meta != UNDEF { return vm.modules[i].meta }
+    let id = vm.modules[i].id
+    let url = if id.contains(":") { id.clone() } else { "file://${id}" }
+    let text = vm.new_text(Text.from_utf8(url) ?? .Latin1([]))?
+    let meta = vm.plain(.Object, NULL)?
+    vm.constant(meta, "url", text, PF_DATA)?
+    vm.constant(meta, "main", Value.bool(vm.modules[i].main), PF_DATA)?
+    vm.modules[i].meta = meta
+    meta
+}
+
+fn Vm.dynamic_import(mut vm: Vm, spec: Value, options: Value) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    let p = vm.promise_new()?
+    vm.root(p)
+    if (try vm.prepare_import(p, spec, options)) is .Err(s) { vm.promise_failure(p, s)? }
+    p
+}
+
+/// Coercion and option getters run now; loading and evaluation wait for the next job.
+priv fn Vm.prepare_import(mut vm: Vm, p: Value, spec: Value, options: Value) needs { hb.Host } fails { Stop } {
+    let name = vm.to_string(spec)?
+    vm.root(name)
+    if options != UNDEF {
+        if !options.is_obj() { fail vm.error(.Type, "options must be an object") }
+        let key = vm.key_of("with")?
+        let attrs = vm.get(options, key)?
+        if attrs != UNDEF {
+            if !attrs.is_obj() { fail vm.error(.Type, "options.with must be an object") }
+            vm.root(attrs)
+            let keys = vm.own_keys(attrs, 5)?
+            for k in keys {
+                let v = vm.get(attrs, k)?
+                if !v.is_str() { fail vm.error(.Type, "module attribute values must be strings") }
+            }
+            // Host.load supplies JavaScript only. Never execute a data module as code.
+            if !keys.is_empty() { fail vm.error(.Type, "import attributes are not supported") }
+        }
+    }
+    let script = vm.calling_script()
+    let referrer = vm.new_text(Text.from_utf8(vm.scripts[script].name) ?? .Latin1([]))?
+    let job = vm.job_node([UNDEF, Value.int(JOB_IMPORT), p, name, referrer])?
+    vm.append_jobs(job, job)
+}
+
+priv fn Vm.import_name(mut vm: Vm, v: Value) -> str fails { Stop } {
+    let b = std.bytes.Bytes.new()
+    vm.text(v).push_utf8(mut b)
+    let s = std.text.from_utf8_slice(b.view_of()) catch { _ => fail vm.error(.Type, "invalid module specifier") }
+    s.clone()
+}
+
+priv fn Vm.import_graph(mut vm: Vm, name: Value, base: Value) -> u32 needs { hb.Host } fails { Stop } {
+    let spec = vm.import_name(name)?
+    let referrer = vm.import_name(base)?
+    let id = module_id(spec, referrer)
+    if vm.module_ids.lookup(id) is .Some(index) { return index }
+    let .Some(bytes) = Host.load(spec, referrer) else { fail vm.error(.Reference, "could not load module filename '${id}'") }
+    vm.register_graph(move bytes, move id) catch {
+        EvalError.Thrown(v) => fail Stop.Throw(v)
+        EvalError.Halted(h) => fail Stop.Halt(h)
+        EvalError.Compile(d, _) => match d.kind {
+            .Syntax => { fail vm.error(.Syntax, d.msg) }
+            .Unsupported => { fail vm.unsupported(d.msg) }
+            .Limit => { fail vm.error(.Internal, d.msg) }
+        }
+    }
+}
+
+/// Reuse the node as the evaluation reaction. A load failure rejects in the first
+/// job; successful linking adds a turn even for a cached module or a body throw.
+fn Vm.import_job(mut vm: Vm, job: Value) needs { hb.Host } fails { Stop } {
+    let d = vm.job_data(job)
+    let p = vm.heap.arrays[d][2]
+    let name = vm.heap.arrays[d][3]
+    if name.is_str() {
+        let index = vm.import_graph(name, vm.heap.arrays[d][4]) catch { s => { vm.promise_failure(p, s)?; return } }
+        if (try vm.evaluate_graph(index)) is .Err(.Halt(h)) { fail Stop.Halt(h) }
+        vm.heap.arrays[d][3] = Value.int(index.to_i32())
+        vm.heap.arrays[d][4] = UNDEF
+        let root = vm.modules[index.to_u64()].cycle.to_u64()
+        if vm.modules[root].state is .Waiting {
+            let source = vm.evaluation_promise(index) catch { s => { vm.promise_failure(p, s)?; return } }
+            vm.promise_attach(source, job)
+        } else { vm.append_jobs(job, job) }
+        return
+    }
+    let i = name.as_int().to_u64()
+    let root = vm.modules[i].cycle.to_u64()
+    if vm.modules[root].state is .Halted(h) { fail Stop.Halt(h) }
+    if vm.modules[root].state is .Thrown { vm.promise_settle(p, false, vm.modules[root].result); return }
+    if (try vm.module_namespace(i)) is .Err(s) { return vm.promise_failure(p, s)? }
+    vm.promise_resolve(p, vm.heap.cells[vm.modules[i].space.id().to_u64()])?
+}

@@ -13,6 +13,8 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
         .NewCell => { let v = vm.heap.add_cell(vm.stack[b]) catch { _ => fail vm.full() }; vm.stack[a] = v }
         .Fill => { for r in a..a + i.b.to_u64() { vm.stack[r] = Value { raw: (TAG_MISC << 48u64) | s } } }
         .CheckInit => { let name = vm.constant_of(s); fail vm.not_ready(name) }
+        .Import => { let v = vm.dynamic_import(vm.stack[b], vm.stack[c])?; vm.stack[a] = v }
+        .ImportMeta => { let v = vm.import_meta()?; vm.stack[a] = v }
         .GlobalGet => { let v = vm.load_global(s, false)?; vm.stack[a] = v }
         .GlobalTypeof => { let v = vm.load_global(s, true)?; vm.stack[a] = vm.type_of(v) }
         .GlobalSet => vm.store_global(s, vm.stack[a], i.b != 0u8)?
@@ -108,7 +110,8 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
         .SetHome | .SetName | .DefClassField => vm.class_instruction(i, a, b, c)?
         .New | .NewSpread => {
             let f = vm.stack[b]
-            if !vm.is_constructor(f) { fail vm.error(.Type, if vm.is_callable(f) { "not a constructor" } else { "not a function" }) }
+            if !f.is_obj() { fail vm.error(.Type, "not a function") }
+            if !vm.is_constructor(f) { fail vm.not_constructor(f) }
             // The constructor's return leaves top at its own slot, below this frame's registers.
             let top = vm.top
             let argc = if i.op == .New { i.c.to_u32() } else { vm.spread_out(b)? }
@@ -144,6 +147,23 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
             vm.stack[c] = Value.bool(next.is_none())
         }
         .IterClose => vm.loop_close(vm.stack[a], i.b != 0u8)?
+        .Delegate => {
+            let (value, kind) = vm.delegate(vm.stack[b], vm.stack[a], vm.stack[c])?
+            vm.stack[a] = value
+            vm.stack[c] = kind
+        }
+        .AsyncIterOpen => { let record = vm.async_iter_open(vm.stack[b])?; vm.stack[a] = record }
+        .AsyncIterCall | .AsyncDelegate => {
+            let result = if i.op == .AsyncDelegate { vm.async_iter_call(vm.stack[b], vm.stack[c].as_int(), .Some(vm.stack[a]))? }
+                else { vm.async_iter_call(vm.stack[b], i.imm, .None)? }
+            if result is .Some(value) { vm.stack[a] = value }
+            vm.stack[c] = Value.bool(!result.is_none())
+        }
+        .IterUnpack => {
+            let (value, done) = vm.iter_unpack(vm.stack[b])?
+            vm.stack[a] = value
+            vm.stack[c] = Value.bool(done)
+        }
         // The window never leaves the rest, and drive handles calls and returns.
         _ => { fail Stop.Halt(.Internal) }
     }
@@ -247,6 +267,7 @@ fn Vm.new_closure(mut vm: Vm, code: u32, parent: u32, base: u64) -> Value fails 
     let id = v.id().to_u64()
     vm.heap.objs[id].flags = vm.heap.objs[id].flags | OF_LAZY
     // Module hoists create closures here without executing a NewFunc instruction.
+    if vm.codes[code.to_u64()].flags & CF_GENERATOR != 0 { return vm.generator_closure(v)? }
     if vm.codes[code.to_u64()].flags & CF_ASYNC != 0 { return vm.async_closure(v)? }
     v
 }

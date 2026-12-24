@@ -1,0 +1,85 @@
+namespace hb
+
+test "generator defaults reject yield, including cover grammar arrows, without crossing a function boundary" {
+    for src in ["function* f(x = yield 2) {}", "function* f() { (x = yield 1) => x; }",
+        "function* f() { yiel\\u0064 3; }", "function* f() { yield in o; }"] {
+        let parsed = try parse(std.bytes.of_str(src), false)
+        assert parsed is .Err(d) && d.kind == .Syntax
+    }
+    let _ = parse(b"function* f() { yield (x = function* () { yield 1; }) => x; }", false)?
+}
+
+test "generator keeps closures and live registers through collection and releases them on completion" {
+    provide { IterTestHost } {
+        for op in ["next", "return", "throw"] {
+            let vm = Vm.new(Limits { gc_stress: true })
+            let factory = vm.eval(b"(function (x) { return (function* () { yield 1; return x; })(); })", "factory", false)?
+            let held = vm.new_object(.Object, NULL)?
+            let g = vm.call(factory, UNDEF, [held])?
+            vm.root(g)
+            vm.collect()
+            assert !vm.heap.is_live(factory) && vm.heap.is_live(held)
+            let next = vm.get(g, K_NEXT)?
+            let first = vm.call(next, g, [])?
+            assert vm.get(first, K_VALUE)? == Value.int(1)
+            vm.collect()
+            assert vm.heap.is_live(held)
+            let key = vm.key_of(op)?
+            let method = vm.get(g, key)?
+            if op == "throw" {
+                assert (try vm.call(method, g, [TRUE])) is .Err(.Throw(v)) && v == TRUE
+            } else {
+                let last = vm.call(method, g, [FALSE])?
+                assert vm.get(last, K_DONE)? == TRUE
+                assert vm.get(last, K_VALUE)? == (if op == "next" { held } else { FALSE })
+            }
+            vm.collect()
+            assert !vm.heap.is_live(held)
+            let ended = vm.call(next, g, [])?
+            assert vm.get(ended, K_DONE)? == TRUE && vm.get(ended, K_VALUE)? == UNDEF
+            assert vm.frames.is_empty() && vm.top == 0 && vm.roots.len() == 1
+        }
+    }
+}
+
+test "generator delegation roots getters, pending returns and nested finally on every resumption" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let source = r#"
+            function* outer() {
+                try {
+                    yield* {
+                        [Symbol.iterator]() { return this; },
+                        get next() { return function () { return {get done() { return false; }, value: 5}; }; },
+                        get return() {
+                            return function (v) {
+                                return { get done() { return true; }, get value() { return {x: v.x + 1}; } };
+                            };
+                        }
+                    };
+                } finally { yield* (function* () { yield 7; })(); }
+            }
+            const g = outer();
+            g.next().value === 5 && g.return({x: 41}).value === 7
+        "#
+        assert vm.eval(std.bytes.of_str(source), "suspend", false)? == TRUE
+        vm.collect()
+        assert vm.eval(b"g.next().value.x === 42 && g.next().done", "resume", false)? == TRUE
+    }
+}
+
+test "generator interruption unwinds nested frames without running guest cleanup or stranding a running iterator" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { steps: 100, gc_stress: true })
+        let source = r#"
+            let closed = false;
+            function* inner() { try { for (;;) {} } finally { closed = true; } }
+            const it = inner(), g = (function* () { yield* it; })();
+            g.next();
+        "#
+        let result = try vm.eval(std.bytes.of_str(source), "limit", false)
+        assert result is .Err(.Halted(.Steps))
+        assert vm.frames.is_empty() && vm.top == 0 && vm.roots.is_empty()
+        assert vm.eval(b"!closed && g.next().done && it.next().done", "after", false)? == TRUE
+    }
+}

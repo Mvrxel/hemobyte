@@ -1,0 +1,142 @@
+/// Family 22. Only generator closures take the native path; ordinary calls stay in the interpreter.
+namespace hb
+
+const GENERATOR_WRAPPER: u16 = 22u16 << 8u16
+const ASYNC_GENERATOR_WRAPPER: u16 = GENERATOR_WRAPPER | 8
+
+fn generator_install(mut vm: Vm) fails { Stop } {
+    vm.install_generator(vm.protos.iterator, GENERATOR_WRAPPER, "Generator", "GeneratorFunction")?
+    let iter = vm.new_object(.Object, vm.protos.object)?
+    let _ = vm.symbol_method(iter, K_ASYNC_ITERATOR, 0, GENERATOR_WRAPPER | 5)?
+    let _ = vm.symbol_method(iter, K_ASYNC_DISPOSE, 0, GENERATOR_WRAPPER | 6)?
+    vm.install_generator(iter, ASYNC_GENERATOR_WRAPPER, "AsyncGenerator", "AsyncGeneratorFunction")?
+}
+
+priv fn Vm.install_generator(mut vm: Vm, parent: Value, base: u16, tag: str, name: str) fails { Stop } {
+    let proto = vm.new_object(.Object, parent)?
+    let functions = vm.new_object(.Object, vm.protos.function)?
+    if base == GENERATOR_WRAPPER {
+        vm.protos.generator = proto
+        vm.protos.generator_function = functions
+    } else {
+        vm.protos.async_generator = proto
+        vm.protos.async_generator_function = functions
+    }
+    let ctor = vm.native_value(name, 1, base | 4)?
+    let id = ctor.id().to_u64()
+    vm.heap.objs[id].flags = vm.heap.objs[id].flags | OF_CTOR
+    if vm.heap.find_own(vm.protos.function.id(), K_CONSTRUCTOR) is .Some(parent_ctor) {
+        let _ = vm.heap.set_proto(ctor.id(), parent_ctor.value) catch { _ => fail vm.full() }
+    }
+    vm.put(ctor, K_PROTOTYPE, functions, 0)?
+    vm.put(functions, K_CONSTRUCTOR, ctor, PF_CONFIG)?
+    vm.put(functions, K_PROTOTYPE, proto, PF_CONFIG)?
+    vm.tag(functions, name)?
+    vm.native(proto, "next", 1, base | 1)?
+    vm.native(proto, "return", 1, base | 2)?
+    vm.native(proto, "throw", 1, base | 3)?
+    vm.put(proto, K_CONSTRUCTOR, functions, PF_CONFIG)?
+    vm.tag(proto, tag)?
+}
+
+fn Vm.generator_closure(mut vm: Vm, body: Value) -> Value fails { Stop } {
+    let code = vm.closure_code(body).to_u64()
+    let is_async = vm.codes[code].flags & CF_ASYNC != 0
+    let native = if is_async { ASYNC_GENERATOR_WRAPPER } else { GENERATOR_WRAPPER }
+    let parent = if is_async { vm.protos.async_generator_function } else { vm.protos.generator_function }
+    let f = Func { code: NO_ID, native, cells: [], this: body, target: UNDEF, bound: [], home: UNDEF }
+    let wrapper = vm.heap.add_func(parent, move f) catch { _ => fail vm.full() }
+    vm.put(wrapper, K_LENGTH, Value.int(vm.codes[code].length.to_i32()), PF_CONFIG)?
+    vm.put(wrapper, K_NAME, vm.codes[code].name, PF_CONFIG)?
+    let proto = vm.new_object(.Object, if is_async { vm.protos.async_generator } else { vm.protos.generator })?
+    vm.put(wrapper, K_PROTOTYPE, proto, PF_WRITE)?
+    wrapper
+}
+
+/// A suspended generator owns [started, wrapper, pc, ...live registers]. While running
+/// only the marker remains; the interpreter roots the frame. Completion drops the vector.
+fn generator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 4 { return dynamic_function(mut vm, c, CF_GENERATOR)? }
+    if index == 5 { return c.this }
+    if index == 6 { return vm.async_dispose(c.this)? }
+    if index == 7 { return UNDEF }
+    if index == 12 { return dynamic_function(mut vm, c, CF_ASYNC | CF_GENERATOR)? }
+    if index > 8 { return vm.generator_request(c, index - 8)? }
+    let floor = vm.frames.len()
+    let top = vm.top
+    defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
+    if index == 0 || index == 8 {
+        // Defaults run at call time and can even replace the function's prototype.
+        vm.start_frame(c)?
+        let _ = vm.run(floor)?
+        let fallback = if index == 8 { vm.protos.async_generator } else { vm.protos.generator }
+        let proto = vm.new_proto(c.callee, fallback)?
+        let frame = vm.frames[floor]
+        let code = frame.code.to_u64()
+        let live = vm.codes[code].ins[frame.pc.to_u64()].imm.to_u64()
+        let items: Vec<Value> = Vec.with_capacity(vm.codes[code].regs.to_u64() + (if index == 8 { 5 } else { 3 }))
+        if index == 8 { items.append_copy([UNDEF, UNDEF]) }
+        items.push(FALSE)
+        vm.save_frame(floor, live, mut items)
+        let g = vm.new_array_with(proto, move items)?
+        vm.heap.objs[g.id().to_u64()].class = if index == 8 { .AsyncGenerator } else { .Generator }
+        return g
+    }
+    if vm.class_of(c.this) != .Generator { fail vm.error(.Type, "not a generator") }
+    let d = vm.heap.objs[c.this.id().to_u64()].data.to_u64()
+    let len = vm.heap.arrays[d].len()
+    if len == 1 { fail vm.error(.Type, "cannot invoke a running generator") }
+    let sent = vm.arg(c, 0)
+    if len == 0 || (index != 1 && vm.heap.arrays[d][0] == FALSE) {
+        vm.heap.arrays[d] = []
+        if index == 3 { fail Stop.Throw(sent) }
+        return vm.iter_result(if index == 2 { sent } else { UNDEF }, true)?
+    }
+    errdefer { vm.heap.arrays[d] = [] }
+    let ins = vm.restore_frame(d, 1)?
+    vm.heap.arrays[d].truncate(1)
+    if ins.op == .Yield {
+        let base = vm.frames[floor].base.to_u64()
+        vm.stack[base + ins.b.to_u64()] = sent
+        vm.stack[base + ins.c.to_u64()] = Value.int(match index { 2 => C_RETURN, 3 => C_THROW, _ => C_NORMAL })
+    }
+    let result = vm.run(floor)?
+    if vm.frames.len() == floor {
+        vm.heap.arrays[d] = []
+        return vm.iter_result(result, true)?
+    }
+    let frame = vm.frames[floor]
+    let at = vm.codes[frame.code.to_u64()].ins[frame.pc.to_u64()]
+    let items = std.mem.take(mut vm.heap.arrays[d])
+    items[0] = TRUE
+    vm.save_frame(floor, at.b.to_u64(), mut items)
+    vm.heap.arrays[d] = move items
+    if at.imm != 0 { return result }
+    vm.iter_result(result, false)?
+}
+
+/// `yield*` forwards a non-final result by identity, without touching its value.
+/// The loop record caches next, whereas return and throw are looked up on demand.
+fn Vm.delegate(mut vm: Vm, record: Value, sent: Value, kind: Value) -> (Value, Value) needs { hb.Host } fails { Stop } {
+    let d = vm.heap.objs[record.id().to_u64()].data.to_u64()
+    let iterator = vm.heap.arrays[d][0]
+    let method = vm.heap.arrays[d][1]
+    if kind != Value.int(C_NORMAL) {
+        let key = if kind == Value.int(C_RETURN) { K_RETURN } else { vm.key_of("throw")? }
+        method = vm.get(iterator, key)?
+        if method == UNDEF || method == NULL {
+            if key == K_RETURN { return (sent, kind) }
+            let _ = vm.iter_return(iterator)?
+            fail vm.error(.Type, "iterator does not have a throw method")
+        }
+    }
+    let result = vm.call(method, iterator, [sent])?
+    if !result.is_obj() { fail vm.error(.Type, "iterator must return an object") }
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    vm.root(result)
+    let done = vm.get(result, K_DONE)?
+    if !vm.truthy(done) { return (result, UNDEF) }
+    let value = vm.get(result, K_VALUE)?
+    (value, if kind == Value.int(C_RETURN) { kind } else { Value.int(C_NORMAL) })
+}

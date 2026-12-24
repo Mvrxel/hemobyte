@@ -1,0 +1,102 @@
+namespace hb
+
+test "async generator: queued requests and their arguments survive host suspension, then release" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let factory = vm.eval(b"(async function* (p, held) { await p; const arg = yield held; return arg })", "create.js", false)?
+        let (p, ticket) = vm.host_pending()?
+        let held = vm.new_object(.Object, NULL)?
+        let g = vm.call(factory, UNDEF, [p, held])?
+        vm.root(g)
+        let next = vm.get(g, K_NEXT)?
+        let first = vm.call(next, g, [])?
+        let arg = vm.new_object(.Object, NULL)?
+        let second = vm.call(next, g, [arg])?
+        vm.collect()
+        assert vm.heap.is_live(first) && vm.heap.is_live(second) && vm.heap.is_live(held) && vm.heap.is_live(arg)
+        assert !vm.pump_jobs(1)?.more && vm.promise_status(first) == UNDEF
+        vm.host_settle(ticket, .Resolve(UNDEF))?
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: true }
+        assert vm.promise_status(first) == UNDEF
+        vm.collect()
+        // The first promise leaves the queue before the second request suspends.
+        vm.root(first)
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: true }
+        let one = vm.promise_result(first)
+        assert vm.get(one, K_VALUE)? == held && vm.get(one, K_DONE)? == FALSE && vm.promise_status(second) == UNDEF
+        vm.roots.truncate(1)
+        vm.collect()
+        assert !vm.heap.is_live(first) && vm.heap.is_live(second)
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: false }
+        let two = vm.promise_result(second)
+        assert vm.get(two, K_VALUE)? == arg && vm.get(two, K_DONE)? == TRUE
+        vm.collect()
+        assert !vm.heap.is_live(held) && !vm.heap.is_live(arg) && !vm.heap.is_live(second) && !vm.heap.is_live(factory)
+        assert vm.frames.is_empty() && vm.top == 0 && vm.roots.len() == 1
+    }
+}
+
+test "async generator: reentrant next during resolution queues behind the active request" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            let trace = 0;
+            const g = (async function* () {
+                const sent = yield {get then() {
+                    g.next({n: 4}).then(r => trace = trace * 10 + r.value);
+                    return resolve => resolve(2);
+                }};
+                trace = sent.n;
+                return 7;
+            })();
+            g.next().then(r => trace = trace * 10 + r.value);
+            trace
+        "#
+        assert vm.eval(std.bytes.of_str(src), "enter.js", false)? == Value.int(0)
+        vm.run_jobs()?
+        assert vm.eval(b"trace", "trace.js", false)? == Value.int(427)
+        assert vm.frames.is_empty() && vm.top == 0 && vm.roots.is_empty()
+    }
+}
+
+test "async generator: a halt in resumed code bypasses catch and clears the running state" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(100)?
+        let src = r#"
+            let caught = false;
+            const g = (async function* () { try { await 0; for (;;) {} } catch (e) { caught = true; } })();
+            g.next()
+        "#
+        let pending = vm.eval(std.bytes.of_str(src), "halt.js", false)?
+        vm.root(pending)
+        assert (try vm.pump_jobs(1)) is .Err(.Halted(.Steps))
+        assert vm.promise_status(pending) == UNDEF && vm.frames.is_empty() && vm.top == 0 && vm.roots.len() == 1
+        let next = vm.eval(b"!caught && g.next()", "reuse.js", false)?
+        assert vm.class_of(next) == .Promise && vm.promise_status(next) == TRUE
+        let end = vm.promise_result(next)
+        assert vm.get(end, K_DONE)? == TRUE && vm.get(end, K_VALUE)? == UNDEF
+    }
+}
+
+test "async generator: drain all requests after completion or an awaited return" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            let trace = 0;
+            const g = (async function* () { yield 1; })();
+            function mark(n) { trace = trace * 10 + n; }
+            g.next().then(r => mark(r.value));
+            g.next().then(r => mark(r.done ? 2 : 0));
+            g.next().then(r => mark(r.done ? 3 : 0));
+            g.throw(4).catch(mark);
+            g.return(5).then(r => mark(r.value));
+            g.next().then(r => mark(r.done ? 6 : 0));
+            g.return({then(_, reject) { reject(7); }}).catch(mark);
+            g.throw(8).catch(mark);
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "drain.js", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"trace", "trace.js", false)? == Value.int(12345678)
+        assert vm.frames.is_empty() && vm.top == 0 && vm.roots.is_empty()
+    }
+}

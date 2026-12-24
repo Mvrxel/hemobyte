@@ -25,21 +25,25 @@ pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Ra
 
 priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64) -> u8 needs { hb.Host, std.sys.Stdio } {
     let vm = hb.Vm.new(hb.Limits { steps })
-    match try vm.eval(move source, name, module) {
-        .Ok(_) => match try vm.run_jobs() {
-            .Ok(_) => 0,
-            .Err(e) => {
-                let reason = vm.describe(e)
-                if e is .Thrown(_) { std.sys.Stdio.eprintln("Possibly unhandled promise rejection: $reason") }
-                else { std.sys.Stdio.eprintln(reason) }
-                if e.is_unsupported() { 2 } else { 1 }
-            }
-        },
-        .Err(e) => {
-            std.sys.Stdio.eprintln(vm.describe(e))
-            if e.is_unsupported() { 2 } else { 1 }
+    if (try vm.eval(move source, name, module)) is .Err(e) {
+        std.sys.Stdio.eprintln(vm.describe(e))
+        return if e.is_unsupported() { 2 } else { 1 }
+    }
+    let jobs = if module { try vm.run_module_jobs(name) } else { try vm.run_jobs() }
+    if module && !(jobs is .Err(.Halted(_))) {
+        match try vm.module_result(name) {
+            .Err(e) => { std.sys.Stdio.eprintln(vm.describe(e)); return 1 }
+            .Ok(.None) => { return error("unsettled top-level await") }
+            .Ok(.Some(_)) => {}
         }
     }
+    if jobs is .Err(e) {
+        let reason = vm.describe(e)
+        if e is .Thrown(_) { std.sys.Stdio.eprintln("Possibly unhandled promise rejection: $reason") }
+        else { std.sys.Stdio.eprintln(reason) }
+        return if e.is_unsupported() { 2 } else { 1 }
+    }
+    0
 }
 
 const USAGE: str = "usage: hemobyte [--steps N] (FILE | - | -e CODE | -m FILE)"
@@ -78,7 +82,10 @@ pub fn main() -> u8 {
         } else {
             if !module && path.starts_with("-") { return error(USAGE) }
             match try std.sys.Fs.read(path) {
-                .Ok(data) => run(move data, path, module, steps),
+                .Ok(data) => {
+                    let name = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+                    run(move data, name, module, steps)
+                },
                 .Err(_) => error("cannot read ${path}")
             }
         }

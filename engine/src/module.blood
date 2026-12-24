@@ -72,33 +72,61 @@ fn Vm.module_plan(mut vm: Vm, move tree: Tree, mut strings: Vec<Value>) -> Modul
 }
 
 @derive(Copy)
-enum ModuleState { Ready, Running(u32), Done, Thrown, Halted(Halt) }
+enum ModuleState { Ready, Running(u32), Waiting, Done, Thrown, Halted(Halt) }
 
 /// entry owns the code and its captured cells. space is a cell too: re-exporting
 /// a namespace by several paths must resolve to the same binding.
 struct Module {
     id: str, entry: Value, space: Value, deps: Vec<u32>, bindings: Map<u32, u32> = Map.new()
     state: ModuleState = .Ready, result: Value = UNDEF
+    main: bool = false, meta: Value = UNDEF
+    cycle: u32, order: u64 = 0, waiting: u32 = 0, parents: Vec<u32> = [], completion: Value = UNDEF
 }
 fn Module.heap_bytes(m: Module) -> u64 {
-    std.mem.size_of<Module>() + 2 * m.id.len() + 4 * m.deps.cap() + (m.bindings.len() + 1) * MAP_BYTES
+    std.mem.size_of<Module>() + 2 * m.id.len() + 4 * (m.deps.cap() + m.parents.cap()) + (m.bindings.len() + 1) * MAP_BYTES
 }
 
 fn Vm.eval_module(mut vm: Vm, move src: Vec<u8>, name: str) -> Value needs { hb.Host } fails { EvalError } {
     let id = std.path.normalize(name)
-    let first = vm.modules.len()
-    let root = first.to_u32()
-    if vm.module_ids.lookup(id) is .Some(i) { root = i }
-    else {
-        let loaded = try vm.load_graph(move src, move id, first)
-        if loaded is .Err(_) {
-            // No body has run. A corrected graph may be tried with the same names.
-            for i in first..vm.modules.len() { let _ = vm.module_ids.remove(vm.modules[i].id) }
-            vm.modules.truncate(first)
+    let root = match vm.module_ids.lookup(id) {
+        .Some(existing) => existing
+        .None => {
+            let index = vm.register_graph(move src, move id)?
+            vm.modules[index.to_u64()].main = true
+            index
         }
-        loaded?
     }
     vm.evaluate_graph(root) catch { s => fail eval_stop(s) }
+    if vm.module_outcome(root)? is .Some(v) { return v }
+    vm.evaluation_promise(root) catch { s => fail eval_stop(s) }
+}
+
+/// Poll after pumping jobs. Absent and still-evaluating modules have no result yet.
+pub fn Vm.module_result(vm: Vm, name: str) -> Option<Value> fails { EvalError } {
+    let .Some(root) = vm.module_ids.lookup(std.path.normalize(name)) else { return .None }
+    vm.module_outcome(root)?
+}
+
+fn Vm.module_outcome(vm: Vm, root: u32) -> Option<Value> fails { EvalError } {
+    let i = vm.modules[root.to_u64()].cycle.to_u64()
+    match vm.modules[i].state {
+        .Done => .Some(vm.modules[root.to_u64()].result)
+        .Thrown => { fail EvalError.Thrown(vm.modules[i].result) }
+        .Halted(h) => { fail EvalError.Halted(h) }
+        _ => .None
+    }
+}
+
+fn Vm.register_graph(mut vm: Vm, move src: Vec<u8>, move id: str) -> u32 needs { hb.Host } fails { EvalError } {
+    let first = vm.modules.len()
+    let loaded = try vm.load_graph(move src, move id, first)
+    if loaded is .Err(_) {
+        // No body has run. A corrected graph may be tried with the same names.
+        for i in first..vm.modules.len() { let _ = vm.module_ids.remove(vm.modules[i].id) }
+        vm.modules.truncate(first)
+    }
+    loaded?
+    first.to_u32()
 }
 
 fn Vm.add_module(mut vm: Vm, move src: Vec<u8>, move id: str) -> ModulePlan fails { EvalError } {
@@ -111,7 +139,7 @@ fn Vm.add_module(mut vm: Vm, move src: Vec<u8>, move id: str) -> ModulePlan fail
     let f = Func { code, native: 0, cells: move cells, this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
     let entry = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail eval_stop(vm.full()) }
     let space = vm.heap.add_cell(UNINIT) catch { _ => fail eval_stop(vm.full()) }
-    let m = Module { id: move id, entry, space, deps: Vec.with_capacity(plan.requests.len()) }
+    let m = Module { id: move id, entry, space, deps: Vec.with_capacity(plan.requests.len()), cycle: vm.modules.len().to_u32() }
     vm.heap.charge(m.heap_bytes()) catch { _ => fail eval_stop(vm.full()) }
     vm.module_ids.insert(m.id.clone(), vm.modules.len().to_u32())
     vm.modules.push(move m)
@@ -294,7 +322,8 @@ fn Vm.module_namespace(mut vm: Vm, i: u64) fails { Stop } {
 @derive(Copy)
 struct Visit { index: u32, next: u64 = 0, start: u32, low: u32 }
 
-fn Vm.evaluate_graph(mut vm: Vm, root: u32) -> Value needs { hb.Host } fails { Stop } {
+fn Vm.evaluate_graph(mut vm: Vm, root: u32) needs { hb.Host } fails { Stop } {
+    if !(vm.modules[root.to_u64()].state is .Ready) { return }
     let active: Vec<u32> = []
     let pending: Vec<Visit> = []
     let next = root
@@ -309,31 +338,39 @@ fn Vm.evaluate_graph(mut vm: Vm, root: u32) -> Value needs { hb.Host } fails { S
                     pending.push(Visit { index: next, start, low: start })
                 }
                 .Running(start) => {
-                    if pending.is_empty() { return UNDEF }
                     let top = pending.len() - 1
                     pending[top].low = std.num.min(pending[top].low, start)
                 }
-                .Done => {}
-                .Thrown => { fail vm.fail_modules(active, .Throw(vm.modules[i].result)) }
-                .Halted(h) => { fail vm.fail_modules(active, .Halt(h)) }
+                _ => {}
             }
             next = NO_ID
         }
-        if pending.is_empty() { return vm.modules[root.to_u64()].result }
+        if pending.is_empty() { return }
         let top = pending.len() - 1
         let v = pending[top]
         let i = v.index.to_u64()
+        if v.next > 0 {
+            let child = vm.modules[i].deps[v.next - 1]
+            vm.module_dependency(v.index, child) catch { s => fail vm.fail_modules(active, s) }
+        }
         if v.next < vm.modules[i].deps.len() {
             next = vm.modules[i].deps[v.next]
             pending[top].next += 1
             continue
         }
-        let value = vm.call(vm.modules[i].entry, UNDEF, []) catch { s => fail vm.fail_modules(active, s) }
-        vm.modules[i].result = value
+        if vm.modules[i].waiting != 0 || vm.has_tla(i) {
+            vm.module_order += 1
+            vm.modules[i].order = vm.module_order
+        }
+        if vm.modules[i].waiting == 0 { vm.execute_module(v.index) catch { s => fail vm.fail_modules(active, s) } }
         pending.truncate(top)
-        // Commit a strongly connected component only after its last body returns.
+        // Outside this component every member waits for its cycle root.
         if v.low == v.start {
-            for j in v.start.to_u64()..active.len() { vm.modules[active[j].to_u64()].state = .Done }
+            for j in v.start.to_u64()..active.len() {
+                let member = active[j].to_u64()
+                vm.modules[member].cycle = v.index
+                vm.modules[member].state = if vm.modules[member].order == 0 { .Done } else { .Waiting }
+            }
             active.truncate(v.start.to_u64())
         } else { pending[top - 1].low = std.num.min(pending[top - 1].low, v.low) }
     }

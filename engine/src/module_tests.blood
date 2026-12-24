@@ -14,6 +14,11 @@ priv layer Sources: hb.Host {
             "before" => .Some(b"globalThis.before++; export const ok = true;")
             "later" => .Some(b"globalThis.later++;")
             "bad" => .Some(b"export const x = ;")
+            "throws" => .Some(b"throw {reason: 'once'};")
+            "pkg/dir/from" => .Some(b"export const load = () => import('../counter'); export function meta(){ return import.meta }")
+            "pause" => .Some(b"runs++; export const answer = await new Promise(r => {globalThis.wake = r});")
+            "reject" => .Some(b"await 0; throw {reason:'rejected'};")
+            "blocked" | "second" => .Some(b"import 'reject'; ran = true;")
             _ => .None
         }
     }
@@ -64,12 +69,79 @@ test "module link and parse failures run no bodies and leave the graph retryable
     }
 }
 
-test "modules refuse import attributes, dynamic import and top-level await before evaluation" {
+test "modules refuse static import attributes before evaluation" {
     provide { Sources } {
         let vm = hb.Vm.new(hb.Limits {})
-        for src in ["import 'before' with {type:'json'};", "import('before');", "await 1;"] {
-            let r = try vm.eval(std.bytes.of_str(src), "entry", true)
-            assert r is .Err(e) && e.is_unsupported()
-        }
+        let r = try vm.eval(b"import 'before' with {type:'json'};", "entry", true)
+        assert r is .Err(e) && e.is_unsupported()
+    }
+}
+
+test "module import jobs preserve the referrer and reuse static cells across collections" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var runs = 0, a, b, m; import('./counter').then(x => a = x);", "pkg/script", false)?
+        assert vm.eval(b"runs === 0 && !a", "other", false)? == hb.TRUE
+        assert vm.pump_jobs(1)?.more
+        assert vm.eval(b"runs === 1 && !a", "other", false)? == hb.TRUE
+        let _ = vm.eval(b"import * as ns from './counter'; import {load, meta} from './dir/from'; m = meta; ns.default(); load().then(x => b = x === ns);", "pkg/entry", true)?
+        vm.run_jobs()?
+        assert vm.eval(b"runs === 1 && a.n === 6 && b && !m().main && m().url === 'file://pkg/dir/from'", "other", false)? == hb.TRUE
+        let _ = vm.eval(b"m().note = 7;", "other", false)?
+        assert vm.eval(b"m().note", "other", false)? == hb.Value.int(7)
+    }
+}
+
+test "module import rejects missing files, syntax errors and cached body exceptions" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var a, b, c, d; import('missing').catch(e => a = e); import('bad').catch(e => b = e); import('throws').catch(e => c = e); import('throws').catch(e => d = e);", "script", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"a instanceof ReferenceError && b instanceof SyntaxError && c.reason === 'once' && d === c", "script", false)? == hb.TRUE
+    }
+}
+
+test "module importers share suspended evaluation and resume across host turns" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var runs = 0, log = '', ns;", "script", false)?
+        let p = vm.eval(b"import * as x from 'pause'; ns = x; log += 'a'; x.answer", "a", true)?
+        assert vm.class_of(p) == .Promise
+        assert vm.eval(b"throw 'repeated';", "a", true)? == p
+        let _ = vm.eval(b"import {answer} from 'pause'; log += 'b'; answer + 1", "other", true)?
+        let _ = vm.eval(b"import('pause').then(x => {log += x === ns ? 'c' : 'wrong'});", "script", false)?
+        vm.run_jobs()?
+        assert vm.module_result("a")?.is_none()
+        assert vm.eval(b"runs === 1 && !log", "script", false)? == hb.TRUE
+        let _ = vm.eval(b"wake(42);", "script", false)?
+        assert vm.pump_jobs(1)?.more
+        assert vm.module_result("a")?.is_none()
+        vm.run_jobs()?
+        assert vm.module_result("a")? is .Some(v) && v == hb.Value.int(42)
+        assert vm.module_result("other")? is .Some(v) && v == hb.Value.int(43)
+        assert vm.eval(b"runs === 1 && log === 'abc'", "script", false)? == hb.TRUE
+    }
+}
+
+test "module rejection skips dependent bodies and preserves identity across later imports" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var ran = false, a, b, log = ''; import('blocked').catch(e => {a = e; log += 'a'}); import('second').catch(e => log += 'b'); import('reject').catch(e => {b = e; log += 'r'});", "script", false)?
+        vm.run_jobs()?
+        let .Err(.Thrown(reason)) = try vm.module_result("blocked") else { assert false; return }
+        let r = try vm.eval(b"import 'blocked'; ran = true", "later-parent", true)
+        assert r is .Err(.Thrown(v)) && v == reason
+        assert vm.eval(b"a === b && a.reason === 'rejected' && !ran && log === 'rab'", "script", false)? == hb.TRUE
+    }
+}
+
+test "module for await suspends without a separate await expression" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"globalThis.total = 0; for await (const n of [Promise.resolve(20), 22]) total += n;", "loop", true)?
+        assert vm.module_result("loop")?.is_none()
+        vm.run_jobs()?
+        assert vm.module_result("loop")? is .Some(v) && v == hb.UNDEF
+        assert vm.eval(b"total", "script", false)? == hb.Value.int(42)
     }
 }

@@ -1,0 +1,113 @@
+/// Top-level await uses the same saved frames as async functions. Only a graph
+/// observed by an embedder or import() needs a separate completion promise.
+namespace hb
+
+const JOB_MODULE: i32 = 7
+
+fn Vm.evaluation_promise(mut vm: Vm, index: u32) -> Value fails { Stop } {
+    let i = vm.modules[index.to_u64()].cycle.to_u64()
+    if vm.modules[i].completion == UNDEF {
+        let p = vm.promise_new()?
+        vm.modules[i].completion = p
+    }
+    vm.modules[i].completion
+}
+
+fn Vm.has_tla(vm: Vm, i: u64) -> bool {
+    let code = vm.closure_code(vm.modules[i].entry)
+    vm.codes[code.to_u64()].flags & CF_ASYNC != 0
+}
+
+/// During DFS a back edge points at an entry that has not started yet. It must
+/// not block the cycle. An already suspended child, even in this cycle, must.
+fn Vm.module_dependency(mut vm: Vm, parent: u32, child: u32) fails { Stop } {
+    let i = vm.modules[child.to_u64()].cycle.to_u64()
+    match vm.modules[i].state {
+        .Thrown => { fail Stop.Throw(vm.modules[i].result) }
+        .Halted(h) => { fail Stop.Halt(h) }
+        .Running(_) => { if vm.modules[i].order == 0 { return } }
+        .Waiting => {}
+        _ => return
+    }
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.modules[i].parents, 1u64) catch { _ => fail vm.full() }
+    vm.modules[i].parents.push(parent)
+    vm.modules[parent.to_u64()].waiting += 1
+}
+
+fn Vm.execute_module(mut vm: Vm, index: u32) needs { hb.Host } fails { Stop } {
+    let i = index.to_u64()
+    let entry = vm.modules[i].entry
+    if !vm.has_tla(i) {
+        let v = vm.call(entry, UNDEF, [])?
+        vm.modules[i].result = v
+        return
+    }
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    let job = vm.job_node([UNDEF, Value.int(JOB_MODULE), UNDEF, Value.int(index.to_i32())])?
+    vm.root(job)
+    let wrapper = vm.async_closure(entry)?
+    let source = vm.call(wrapper, UNDEF, [])?
+    let d = vm.job_data(job)
+    vm.heap.arrays[d][2] = source
+    vm.promise_attach(source, job)
+}
+
+priv fn Vm.module_done(mut vm: Vm, i: u64) {
+    vm.modules[i].state = .Done
+    let p = vm.modules[i].completion
+    if p != UNDEF { vm.promise_settle(p, true, UNDEF) }
+}
+
+/// A rejection stops importers, not independent siblings. Repeated paths to an
+/// importer and late rejections from another child preserve the first reason.
+priv fn Vm.module_rejected(mut vm: Vm, index: u32, reason: Value) {
+    let todo: Vec<u32> = [index]
+    while (try todo.pop()) is .Ok(id) {
+        let i = id.to_u64()
+        if !(vm.modules[i].state is .Waiting) { continue }
+        vm.modules[i].state = .Thrown
+        vm.modules[i].result = reason
+        let p = vm.modules[i].completion
+        if p != UNDEF { vm.promise_settle(p, false, reason) }
+        // The stack must visit sibling importers in registration order.
+        let n = vm.modules[i].parents.len()
+        for j in 0u64..n { todo.push(vm.modules[i].parents[n - 1 - j]) }
+    }
+}
+
+fn Vm.module_job(mut vm: Vm, d: u64) needs { hb.Host } fails { Stop } {
+    let source = vm.heap.arrays[d][2]
+    let index = vm.heap.arrays[d][3].as_int().to_u32()
+    if !(vm.modules[index.to_u64()].state is .Waiting) { return }
+    if vm.promise_status(source) == FALSE {
+        vm.module_rejected(index, vm.promise_result(source))
+        return
+    }
+    vm.module_done(index.to_u64())
+
+    // Gather through synchronous ancestors, then run in original DFS completion
+    // order in this very job. One promise per edge would add observable turns.
+    let todo: Vec<u32> = [index]
+    let ready: Vec<u32> = []
+    while (try todo.pop()) is .Ok(id) {
+        for parent in vm.modules[id.to_u64()].parents {
+            let i = parent.to_u64()
+            if !(vm.modules[i].state is .Waiting) { continue }
+            vm.modules[i].waiting -= 1
+            if vm.modules[i].waiting != 0 { continue }
+            ready.push(parent)
+            if !vm.has_tla(i) { todo.push(parent) }
+        }
+    }
+    ready.sort_by_key { id => vm.modules[id.to_u64()].order }
+    for parent in ready {
+        let i = parent.to_u64()
+        if !(vm.modules[i].state is .Waiting) { continue }
+        match try vm.execute_module(parent) {
+            .Ok(_) => { if !vm.has_tla(i) { vm.module_done(i) } }
+            .Err(.Throw(v)) => vm.module_rejected(parent, v)
+            .Err(.Halt(h)) => { fail Stop.Halt(h) }
+        }
+    }
+}
