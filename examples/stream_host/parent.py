@@ -19,18 +19,20 @@ def encode(frame):
     return line
 
 
-async def answer(writer, number, tool, args):
+async def answer(writer, number, tool, args, clock_ms=None):
     try:
         response = ['resolve', number, await tool(*args)]
     except Reject as e:
         response = ['reject', number, e.args[0]]
+    if clock_ms is not None:
+        response.append(clock_ms())
     # One write before yielding. Another promise may have won a race and ended the run.
     with suppress(BrokenPipeError, ConnectionResetError):
         writer.write(encode(response))
         await writer.drain()
 
 
-async def exchange(worker, grants, max_calls=DEFAULT_CALLS):
+async def exchange(worker, grants, max_calls=DEFAULT_CALLS, clock_ms=None):
     tasks = []
     async with asyncio.TaskGroup() as group:
         while True:
@@ -41,7 +43,7 @@ async def exchange(worker, grants, max_calls=DEFAULT_CALLS):
                 case ['call', number, str(name), list(args)] if (
                     type(number) is int and number == len(tasks) + 1 <= max_calls and name in grants
                 ):
-                    tasks.append(group.create_task(answer(worker.stdin, number, grants[name], args)))
+                    tasks.append(group.create_task(answer(worker.stdin, number, grants[name], args, clock_ms)))
                 case ['done' | 'error' as outcome, value]:
                     for task in tasks:
                         task.cancel()
@@ -58,10 +60,11 @@ async def exchange(worker, grants, max_calls=DEFAULT_CALLS):
     return value
 
 
-async def run(executable, source, input_data, grants, *, timeout=5, policy=None):
-    """The trusted parent sets policy and grants. A module map can only declare minima."""
+async def run(executable, source, input_data, grants, *, timeout=5, policy=None, clock_ms=None, seed=None):
+    """Sample clock_ms() at start and on replies. Seed Math.random once for this run."""
     grants = dict(grants)
-    return await _request(executable, ['run', list(grants), source, input_data], grants, policy, timeout)
+    frame = ['run', list(grants), source, input_data]
+    return await _request(executable, frame, grants, policy, timeout, clock_ms, seed)
 
 
 async def effective_limits(executable, *, policy=None, timeout=5):
@@ -69,20 +72,29 @@ async def effective_limits(executable, *, policy=None, timeout=5):
     return await _request(executable, ['limits'], {}, {} if policy is None else policy, timeout)
 
 
-async def _request(executable, frame, grants, policy, timeout):
+async def _request(executable, frame, grants, policy, timeout, clock_ms=None, seed=None):
     max_calls = DEFAULT_CALLS
     if policy is not None:
         if not isinstance(policy, dict):
             raise TypeError('policy must be a dictionary')
         frame.append(policy)
         max_calls = policy.get('max_calls', DEFAULT_CALLS)
+    if clock_ms is not None or seed is not None:
+        if policy is None:
+            frame.append({})
+        runtime = {}
+        if clock_ms is not None:
+            runtime['epoch_ms'] = clock_ms()
+        if seed is not None:
+            runtime['seed'] = seed
+        frame.append(runtime)
     start = encode(frame)
     async with asyncio.timeout(timeout):
         worker = await asyncio.create_subprocess_exec(executable, stdin=PIPE, stdout=PIPE, env={}, limit=LINE)
         try:
             worker.stdin.write(start)
             await worker.stdin.drain()
-            return await exchange(worker, grants, max_calls)
+            return await exchange(worker, grants, max_calls, clock_ms)
         finally:
             worker.stdin.close()
             if worker.returncode is None:

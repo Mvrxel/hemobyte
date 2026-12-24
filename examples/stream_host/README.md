@@ -40,6 +40,21 @@ worker  ["done",42]
 
 Python raises `RuntimeError(reason)` for an error frame. The worker maps typed run failures to `step limit`, `call limit`, `stalled`, `cancelled` or `guest failed`. The last covers all other run failures, including unsupported features and data limits. The worker never forwards the guest's message. Throwing `"cancelled"` or rejecting a tool with that string still gives `guest failed`.
 
+## Supply time and replay random draws
+
+By default, each run sees the Unix epoch and starts `Math.random()` with seed 1. Python can supply either value independently. The worker still has no system clock or entropy source.
+
+```python
+import time
+
+result = await run(executable, source, input_data, grants,
+                   clock_ms=lambda: time.time_ns() // 1_000_000, seed=42)
+```
+
+Python calls `clock_ms()` once before starting the worker and once as each tool resolves or rejects. Return integer Unix milliseconds in ±8,640,000,000,000,000. `Date` and `Temporal.Now` share that snapshot until the next accepted reply. Wall time can go backwards and does not drive timers. `seed` accepts integers from 0 to 2⁶⁴ − 1. Zero acts like 1. Replies never restart the random sequence. Do not use `Math.random()` for secrets.
+
+The original frames stay unchanged when you omit both options. Otherwise the sixth run item is an object with optional `epoch_ms` and `seed` fields. Use `{}` for the fifth item if you have no policy. A fourth item on `resolve` or `reject` supplies the new epoch in milliseconds. Omitted timestamps and duplicate replies leave the clock alone. Replay the same frames in the same order to reproduce the run without consulting a clock or repeating any tools.
+
 ## Limits and tradeoffs
 
 The parent can pass `policy={"max_calls": 17}` to `run` or inspect all nine limits with `await effective_limits(executable, policy=policy)`. Only the parent chooses this optional fifth run-frame item. The query sends `["limits", policy]` without a task and receives `["done", limits]`.

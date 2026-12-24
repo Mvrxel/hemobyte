@@ -25,6 +25,48 @@ class Wire(unittest.TestCase):
         wire += encode(['resolve', 2, 42]) + encode(['resolve', 2, 100])
         self.assertEqual(self.frames(wire), [['call', 1, 'get', [1]], ['call', 2, 'get', [8]], ['done', 42]])
 
+    def test_reply_clock_precedes_then_and_ignores_duplicates(self):
+        limit = 8_640_000_000_000_000
+        src = '''export async function run() {
+            let seen;
+            Object.defineProperty(Array.prototype, 'then', {get() { seen = Date.now() }});
+            const a = get(Date.now()), b = get(2);
+            await b;
+            const during = seen;
+            await a;
+            return [during, new Date().getTime()];
+        }'''
+        wire = encode(['run', ['get'], src, None, {}, {'epoch_ms': -limit}])
+        wire += encode(['resolve', 2, [], limit]) + encode(['reject', 2, 'late', -1])
+        wire += encode(['resolve', 1, 42])  # An old-format reply keeps the last snapshot.
+        self.assertEqual(self.frames(wire), [
+            ['call', 1, 'get', [-limit]], ['call', 2, 'get', [2]], ['done', [limit, limit]],
+        ])
+
+    def test_wall_clock_refresh_does_not_drive_monotonic_waits(self):
+        src = '''export async function run() {
+            const a = new Int32Array(new SharedArrayBuffer(4));
+            const p = Atomics.waitAsync(a, 0, 0, 1).value;
+            await get();
+            return [Atomics.notify(a, 0), await p];
+        }'''
+        wire = encode(['run', ['get'], src, None, {}, {'epoch_ms': -1}]) + encode(['resolve', 1, 0, 5000])
+        self.assertEqual(self.frames(wire), [['call', 1, 'get', []], ['done', [1, 'ok']]])
+
+    def test_invalid_runtime_stops_before_dispatch_or_resume(self):
+        src = 'await get(); export function run(){return get()}'
+        frame = ['run', ['get'], src, None, {}]
+        for bad in (None, [], {'extra': 1}, {'seed': -1}, {'seed': 2**64}, {'seed': 1.0}, {'seed': True},
+                    {'epoch_ms': '1'}, {'epoch_ms': None}, {'epoch_ms': -8_640_000_000_000_001}):
+            with self.subTest(runtime=bad):
+                [error] = self.frames(encode(frame + [bad]), 1)
+                self.assertEqual(error[0], 'error')
+        duplicate = encode(frame + [{'seed': 1}]).replace(b'"seed":1', b'"seed":1,"seed":2')
+        self.assertEqual(self.frames(duplicate, 1), [['error', 'invalid runtime']])
+        for bad in (True, 1.5, 8_640_000_000_000_001, {'seed': 42}):
+            wire = encode(frame) + encode(['resolve', 1, None, bad])
+            self.assertEqual(self.frames(wire, 1), [['call', 1, 'get', []], ['error', 'invalid epoch_ms']])
+
     def test_module_graph_survives_tool_reply(self):
         task = {'entry': 'app/main.mjs', 'export': 'quote', 'modules': {
             'app/main.mjs': '''import {price} from '../lib/price.mjs';
@@ -170,6 +212,38 @@ class Wire(unittest.TestCase):
 
 
 class Parent(unittest.IsolatedAsyncioTestCase):
+    async def test_replay_clock_and_seed_through_resolve_and_reject(self):
+        src = '''const init = [Date.now(), Math.random()];
+            await get(1);
+            export async function run() {
+                const entry = [new Date().getTime(), Math.random()];
+                try { await get(2) } catch (e) { await Promise.resolve() }
+                return [init, entry, [Temporal.Now.instant().epochMilliseconds, Math.random()]];
+            }'''
+        task = {'entry': 'a', 'export': 'run', 'modules': {'a': src}}
+
+        async def get(n):
+            if n == 2:
+                raise Reject('denied')
+
+        # Bellard QuickJS xorshift64* draws for UINT64_MAX. No reseed between turns.
+        expected = [[-7, 0.9733396707506472], [42, 0.5623248128659903], [5, 0.20478188693453925]]
+        for _ in range(2):
+            samples = iter([-7, 42, 5])
+            result = await run(WORKER, task, None, {'get': get}, policy={'exact_integers': True},
+                               clock_ms=lambda: next(samples), seed=2**64 - 1)
+            self.assertEqual(result, expected)
+            self.assertEqual(list(samples), [])
+
+    async def test_clock_and_seed_are_independent_host_inputs(self):
+        src = 'export function run(){return [Date.now(),Math.random()]}'
+        data = {'epoch_ms': 99, 'seed': 42}
+        default = [0, 0.28083505005035936]
+        self.assertEqual(await run(WORKER, src, data, {}), default)
+        self.assertEqual(await run(WORKER, src, data, {}, seed=0), default)
+        self.assertEqual(await run(WORKER, src, data, {}, clock_ms=lambda: 13), [13, default[1]])
+        self.assertEqual(await run(WORKER, src, data, {}, seed=2**64 - 2), [0, 0.9837019883229232])
+
     async def test_missing_tool_blocks_dependency_writes_but_grants_still_require_authorization(self):
         writes = []
 

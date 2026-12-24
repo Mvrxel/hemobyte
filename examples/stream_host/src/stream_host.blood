@@ -49,14 +49,41 @@ priv fn grants(value: std.json.Value) -> Vec<hb.AgentTool> fails { Failure } {
     move tools
 }
 
-priv struct Request { tool: u32, ticket: hb.HostTicket, args: str }
-priv service Outbox { fn take() -> Vec<Request> }
+priv fn epoch_ms(value: std.json.Value) -> i64 fails { Failure } {
+    let ms = value.as_i64() ?? fail Failure.Error("invalid epoch_ms")
+    if ms < -hb.T_LIMIT_MS || ms > hb.T_LIMIT_MS { fail Failure.Error("invalid epoch_ms") }
+    ms
+}
 
-priv layer Remote(task: taskmap.Task, data: hb.DataLimits): hb.Host, Outbox {
+// Host metadata is separate from the policy and never crosses the JS data boundary.
+priv struct Runtime { epoch_ms: i64 = 0, seed: u64 = 1 }
+priv fn Runtime.parse(value: std.json.Value) -> Runtime fails { Failure } {
+    if !value.is_object() { fail Failure.Error("invalid runtime") }
+    let runtime = Runtime {}
+    let fields = 0u64
+    if value.get_view("epoch_ms") is .Some(ms) { runtime.epoch_ms = epoch_ms(ms)?; fields += 1 }
+    if value.get_view("seed") is .Some(seed) {
+        runtime.seed = seed.as_u64() ?? fail Failure.Error("invalid seed")
+        fields += 1
+    }
+    if fields != value.len() { fail Failure.Error("invalid runtime") }
+    move runtime
+}
+
+priv struct Request { tool: u32, ticket: hb.HostTicket, args: str }
+priv service Session {
+    fn take() -> Vec<Request>
+    fn refresh(ms: i64)
+}
+
+priv layer Remote(task: taskmap.Task, data: hb.DataLimits, run_seed: u64): hb.Host, Session {
     let queue: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new(Vec.new<Request>())
+    let epoch: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
     fn take() -> Vec<Request> { queue.with { mut q => std.mem.take(mut q) } }
-    fn now_ms() -> f64 { 0.0 }
-    fn seed() -> u64 { 1 }
+    fn refresh(ms: i64) { epoch.store(ms, .Relaxed) }
+    fn now_ms() -> f64 { epoch.load(.Relaxed).to_f64() }
+    fn monotonic_ms() -> u64 { 0 }   // A wall-clock update does not drive timers.
+    fn seed() -> u64 { run_seed }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { task.load(specifier, referrer) }
     fn write(_stream: u8, _bytes: [u8]) {}   // Guest print cannot forge a protocol line.
 
@@ -72,30 +99,32 @@ priv fn serve() needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     let .List { items } = receive(mut buf)? else { fail Failure.Error("expected run") }
     let query = items.len() == 2 && items.get(0).as_str() == .Some("limits")
-    if !query && ((items.len() != 4 && items.len() != 5) || items.get(0).as_str() != .Some("run")) {
+    if !query && (items.len() < 4 || items.len() > 6 || items.get(0).as_str() != .Some("run")) {
         fail Failure.Error("expected run")
     }
     let host = taskmap.CEILING
     host.max_calls = 16
     host.pending_calls = 4
     let options = if items.len() == 4 { taskmap.RunOptions { limits: move host } } else {
-        host.options(items.get(items.len() - 1)) ?? fail Failure.Error("invalid policy")
+        host.options(items.get(if query { 1 } else { 4 })) ?? fail Failure.Error("invalid policy")
     }
     let policy = options.limits.effective() ?? fail Failure.Error("invalid policy")
     if query { send("[\"done\",${std.json.encode(policy)}]")?; return }
+    let runtime = if items.len() == 6 { Runtime.parse(items.get(5))? } else { Runtime {} }
     let tools = grants(items.get(1))?
     let task = match items.get(2).as_str() {
         .Some(src) => taskmap.Task.single(std.bytes.of_str(src), "guest.mjs", "run")
         .None => taskmap.Task.parse(items.get(2)) ?? fail Failure.Error("invalid module map")
     }
     let data = policy.data(options.exact_integers)
-    provide { Remote(task, data) } {
+    provide { Remote(task, data, runtime.seed) } {
+        Session.refresh(runtime.epoch_ms)
         let run = task.start(policy, tools, items.get(3), options.exact_integers) ?? fail Failure.Error("requirements")
         drive(move run, tools, data, mut buf)?
     }
 }
 
-priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits, mut buf: std.bytes.Bytes) needs { std.sys.Stdio, hb.Host, Outbox } fails { Failure, std.sys.IoError } {
+priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits, mut buf: std.bytes.Bytes) needs { std.sys.Stdio, hb.Host, Session } fails { Failure, std.sys.IoError } {
     let live: Map<u64, hb.HostTicket> = Map.new()
     let issued = 0u64
     let replies = 0u32
@@ -116,7 +145,7 @@ priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits,
             }
             .Waiting(_) => {
                 // Publish all new requests before blocking. Never expose a VM ticket to the parent.
-                for req in Outbox.take() {
+                for req in Session.take() {
                     issued += 1
                     live.insert(issued, req.ticket)
                     let name = tools[req.tool.to_u64()].name
@@ -126,7 +155,7 @@ priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits,
                 replies += 1
                 let .List { items: fields } = receive(mut buf, data.exact_integers)? else { fail Failure.Error("expected reply") }
                 if fields.len() == 1 && fields.get(0).as_str() == .Some("cancel") { run.abort(); continue }
-                if fields.len() != 3 { fail Failure.Error("expected reply") }
+                if fields.len() != 3 && fields.len() != 4 { fail Failure.Error("expected reply") }
                 let reject = match fields.get(0).as_str() {
                     .Some("resolve") => false
                     .Some("reject") => true
@@ -136,8 +165,11 @@ priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits,
                 if id == 0 || id > issued { fail Failure.Error("unknown id") }
                 // Ignore an already answered ID even if the VM has since reused its ticket slot.
                 let .Some(ticket) = live.remove(id) else { continue }
+                let refresh: Option<i64> = if fields.len() == 4 { .Some(epoch_ms(fields.get(3))?) } else { .None }
                 let result = try run.settle(ticket) { mut vm => try {
                     let v = vm.import_data(fields.get(2), data)?
+                    // Resolving an array can invoke a guest `then` getter before the next pump.
+                    if refresh is .Some(ms) { Session.refresh(ms) }
                     if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
                 } }
                 if result.is_err() { fail Failure.Error("invalid ticket") }
