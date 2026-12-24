@@ -7,7 +7,7 @@ priv const POST: u32 = 41
 priv const WORKER_GET: u32 = 42
 const WORKER_SET: u32 = 43
 priv const MAX_WORKERS: u64 = 8
-priv const MAIL_BYTES: u64 = 32 * 1024 * 1024
+const MAIL_BYTES: u64 = 32 * 1024 * 1024
 
 // Packets contain no heap ids. Record the node index before following an
 // object so cycles and shared references survive, without recursive calls.
@@ -104,6 +104,20 @@ priv fn Writer.part(mut w: Writer, mut vm: hb.Vm, v: hb.Value) -> Part fails { h
     }
 }
 
+// Both postMessage and Test262 broadcast publish the very same backing.
+fn publish_shared(mut vm: hb.Vm, buffer: hb.Value) -> (u64, u64) needs { hb.Host, SharedArena } fails { hb.Stop } {
+    let d = vm.heap.buffer_id(buffer)
+    if vm.heap.buffers[d].backing.is_none() {
+        let len = vm.heap.buffers[d].bytes.len()
+        let .Some(id) = SharedArena.promote(mut vm.heap.buffers[d].bytes) else { fail vm.error(.Range, "shared buffer budget exhausted") }
+        vm.heap.buffers[d].backing = .Some(id)
+        vm.heap.buffers[d].shared_len = len
+        vm.share_waiters(buffer, id)?
+    }
+    let .Some(id) = vm.heap.buffers[d].backing else { fail hb.Stop.Halt(.Internal) }
+    (id, vm.heap.buffers[d].shared_len)
+}
+
 priv fn snapshot(mut vm: hb.Vm, v: hb.Value) -> Message needs { hb.Host, SharedArena } fails { hb.Stop } {
     let w = Writer {}
     let _ = w.add(mut vm, v)?
@@ -116,17 +130,8 @@ priv fn snapshot(mut vm: hb.Vm, v: hb.Value) -> Message needs { hb.Host, SharedA
     // replies use the same arena ID, even when the original VM has exited.
     for i in 0..parts.len() {
         if !(parts[i] is .Shared(_, _)) { continue }
-        let buffer = w.todo[i]
-        let d = vm.heap.objs[buffer.id().to_u64()].data.to_u64()
-        if vm.heap.buffers[d].backing.is_none() {
-            let len = vm.heap.buffers[d].bytes.len()
-            let .Some(id) = SharedArena.promote(mut vm.heap.buffers[d].bytes) else { fail vm.error(.Range, "shared buffer budget exhausted") }
-            vm.heap.buffers[d].backing = .Some(id)
-            vm.heap.buffers[d].shared_len = len
-            vm.share_waiters(buffer, id)?
-        }
-        let .Some(id) = vm.heap.buffers[d].backing else { fail hb.Stop.Halt(.Internal) }
-        parts[i] = .Shared(id, vm.heap.buffers[d].shared_len)
+        let (id, len) = publish_shared(mut vm, w.todo[i])?
+        parts[i] = .Shared(id, len)
     }
     Message { parts: move parts, bytes: w.bytes }
 }
@@ -249,7 +254,8 @@ priv struct Hub {
 }
 
 shareable service Workers {
-    fn open(name: str) -> Option<u64>
+    // Test262 agents take a bus slot but launch immediately, without a module.
+    fn open(name: Option<str>) -> Option<u64>
     fn pending() -> bool
     fn start() -> Option<Launch>
     fn post(move letter: Envelope) -> bool
@@ -272,11 +278,11 @@ layer WorkerBus: Workers {
     let hub: std.sync.Mutex<Hub> = std.sync.Mutex.new(Hub {})
     let wake: Vec<std.sync.Semaphore> = bells()
     let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    fn open(name: str) -> Option<u64> {
+    fn open(name: Option<str>) -> Option<u64> {
         hub.with { mut h =>
             if h.count == MAX_WORKERS { return .None }
             h.count += 1
-            h.starts.push(Launch { id: h.count, name: name.clone() })
+            if name is .Some(path) { h.starts.push(Launch { id: h.count, name: path.clone() }) }
             .Some(h.count)
         }
     }
@@ -388,7 +394,7 @@ fn worker_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, 
         let proto = vm.new_proto(c.new_target, fallback)?
         let object = vm.new_object(.Host, proto)?
         let handle = retain(mut vm, object)?
-        let .Some(peer) = Workers.open(hb.module_id(spec, base)) else {
+        let .Some(peer) = Workers.open(.Some(hb.module_id(spec, base))) else {
             vm.heap.release_handle(move handle) catch { _ => fail hb.Stop.Halt(.Internal) }
             fail vm.error(.Range, "too many workers")
         }
@@ -444,7 +450,7 @@ fn worker_event(mut vm: hb.Vm, timer: Poll) -> bool needs { hb.Host, Ports, Work
 }
 
 priv fn child(work: Launch, pid: u32, steps: u64, directory: str) needs { Workers, SharedArena, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
-    provide { AgentPorts(work.id), TimerQueue, PipeTable, ShellExit, CurrentProcess(pid), ShellFiles(directory.clone()), shell.Output } {
+    provide { AgentPorts(work.id), TimerQueue, PipeTable, ShellExit, CurrentProcess(pid), ShellFiles(directory.clone()), AgentGroup, shell.Output } {
         let result = child_module(work.name, steps)
         SharedArena.cancel_waits(work.id)
         Workers.done(work.id, result)

@@ -2,12 +2,13 @@ namespace shell
 
 const NOW: u32 = 1
 
-pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Timers, Pipes, ExitStatus, ProcessId, Files, Ports, Workers, SharedArena } {
+pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Timers, Pipes, ExitStatus, ProcessId, Files, Ports, Workers, SharedArena, Agents } {
     fn shared_block(id: u64) -> Option<std.sync.Shared<std.sync.Mutex<hb.SharedBlock>>> { SharedArena.block(id) }
     fn cancelled() -> bool { Workers.stopping() }
     fn now_ms() -> f64 { (std.sys.Clock.wall().ns / 1000000i64).to_f64() }
     fn monotonic_ms() -> u64 { clock_ms() }
     fn worker_id() -> u64 { Ports.id() }
+    fn main_can_block() -> bool { Agents.can_block() }
     fn park_worker(ms: u64) { Workers.wait(Ports.id(), ms) }
     fn signal_worker(id: u64) { Workers.signal(id) }
     fn seed() -> u64 {
@@ -32,6 +33,7 @@ pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Ra
         if (id >= GC && id <= SPRINTF) || id == PARSE_EXT_JSON { provide { shell.Output } { return standard_call(mut vm, id, c)? } }
         if id >= FILE_OPEN && id <= FILE_LAST { provide { shell.Output } { return file_call(mut vm, id, c)? } }
         if id >= CREATE_REALM && id <= DETACH { provide { shell.Output } { return test262_call(mut vm, id, c)? } }
+        if id >= AGENT_START && id <= AGENT_LAST { provide { shell.Output } { return agent_call(mut vm, id, c)? } }
         fail vm.unsupported("host function")
     }
     fn write(stream: u8, bytes: [u8]) {
@@ -75,18 +77,34 @@ fn shell_init(mut vm: hb.Vm, args: [str], test262: bool = false) -> bool needs {
     true
 }
 
-priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, test262: bool, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio, Timers, Pipes, std.sys.Clock, ExitStatus, Ports, Workers, SharedArena, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files } {
+priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, test262: bool, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio, Timers, Pipes, std.sys.Clock, ExitStatus, Ports, Workers, SharedArena, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files, Agents } {
     // The shell uses tickets only for sleepAsync. Leave the embedding default intact.
     let vm = hb.Vm.new(hb.Limits { pending_calls: std.u32.MAX })
     defer { vm.heap.retire_resources(); drain_files(mut vm) }
     if !shell_init(mut vm, args, test262) { return 1 }
     vm.limits.steps = steps
+    if !test262 { return execute(mut vm, move source, name, module) }
+    vm.limits.interruptible = true
+    scope {
+        let pool = fork { serve_agents(steps) }
+        let result = execute(mut vm, move source, name, module)
+        Workers.stop()
+        Agents.close()
+        std.tasks.Task.join_ok(move pool)
+        let failure = Agents.failure()
+        if failure != 0 { failure } else { result }
+    }
+}
+
+priv fn execute(mut vm: hb.Vm, move source: Vec<u8>, name: str, module: bool) -> u8 needs { hb.Host, std.sys.Stdio, Timers, Pipes, std.sys.Clock, ExitStatus, Ports, Workers, SharedArena, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files, Agents } {
     if (try vm.eval(move source, name, module)) is .Err(e) {
+        if Agents.failure() != 0 { return Agents.failure() }
         if ExitStatus.get() is .Some(code) { return code }
         std.sys.Stdio.eprintln(vm.describe(e))
         return if e.is_unsupported() { 2 } else { 1 }
     }
     let jobs = try run_parent(mut vm, name, module)
+    if Agents.failure() != 0 { return Agents.failure() }
     if ExitStatus.get() is .Some(code) { return code }
     if module && !(jobs is .Err(.Halted(_))) {
         match try vm.module_result(name) {
@@ -104,7 +122,7 @@ priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, test262: 
     0
 }
 
-const USAGE: str = "usage: hemobyte [--steps N] [--allow-write] [--test262] (FILE | - | -e CODE | -m FILE | --script FILE) [ARG ...]"
+const USAGE: str = "usage: hemobyte [--steps N] [--allow-write] [--test262 [--can-block]] (FILE | - | -e CODE | -m FILE | --script FILE) [ARG ...]"
 
 priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("hemobyte: ${message}")
@@ -115,7 +133,7 @@ pub fn main() -> u8 {
     let pid = std.os.current_pid()
     let directory = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
-              TimerQueue, PipeTable, ShellExit, CurrentProcess(pid), ShellFiles(move directory), SharedStore, WorkerBus, AgentPorts(0), shell.Output } {
+              TimerQueue, PipeTable, ShellExit, CurrentProcess(pid), ShellFiles(move directory), SharedStore, WorkerBus, AgentGroup, AgentPorts(0), shell.Output } {
         let args = std.os.args()
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
             let _ = try std.sys.Stdio.write_out("${USAGE}\n")
@@ -130,6 +148,9 @@ pub fn main() -> u8 {
                 first += 1
             } else if args[first] == "--test262" {
                 test262 = true
+                first += 1
+            } else if args[first] == "--can-block" && test262 {
+                Agents.allow_blocking()
                 first += 1
             } else if args[first] == "--steps" && first + 1 < args.len() && steps == 0 {
                 steps = std.num.parse_u64(args[first + 1]) ?? 0
