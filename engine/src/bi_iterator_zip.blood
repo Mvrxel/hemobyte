@@ -1,0 +1,151 @@
+/// Iterator.zip and zipKeyed. Each column in the helper's private array stores
+/// [iterator, next, padding, Key.raw]. A cleared iterator is no longer open.
+namespace hb
+
+priv const COLUMN: u64 = 4
+priv const SHORTEST: u64 = 0
+priv const LONGEST: u64 = 1
+priv const STRICT: u64 = 2
+
+priv fn Vm.zip_options(mut vm: Vm, options: Value) -> (u64, Value) needs { hb.Host } fails { Stop } {
+    if options == UNDEF { return (SHORTEST, UNDEF) }
+    if !options.is_obj() { fail vm.error(.Type, "options must be an object") }
+    let mode = vm.get(options, vm.key_of("mode")?)?
+    if mode == UNDEF { return (SHORTEST, UNDEF) }
+    if !mode.is_str() { fail vm.error(.Type, "invalid mode") }
+    if vm.text(mode).eq(.Latin1(std.bytes.of_str("shortest"))) { return (SHORTEST, UNDEF) }
+    if vm.text(mode).eq(.Latin1(std.bytes.of_str("strict"))) { return (STRICT, UNDEF) }
+    if !vm.text(mode).eq(.Latin1(std.bytes.of_str("longest"))) { fail vm.error(.Type, "invalid mode") }
+    let padding = vm.get(options, vm.key_of("padding")?)?
+    if padding != UNDEF && !padding.is_obj() { fail vm.error(.Type, "padding must be an object") }
+    (LONGEST, padding)
+}
+
+fn Vm.iterator_zip(mut vm: Vm, kind: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let source = vm.arg(c, 0)
+    if !source.is_obj() { fail vm.error(.Type, "not an object") }
+    let (mode, padding) = vm.zip_options(vm.arg(c, 1))?
+    vm.root(padding)
+    let helper = vm.make_helper(kind, mode, [])?
+    vm.root(helper)
+    let d = vm.heap.objs[helper.id().to_u64()].data.to_u64()
+    let target = vm.heap.iters[d].target
+    let slots = vm.heap.objs[target.id().to_u64()].data.to_u64()
+    if kind == I_ZIP_KEYED {
+        vm.zip_keys(slots, source) catch { e => fail vm.zip_close_all(slots, .Some(e)) ?? e }
+    } else {
+        let input = vm.iter_open_entries(source)?
+        loop {
+            vm.tick()?
+            let item = vm.iter_next(input) catch { e => fail vm.zip_close_all(slots, .Some(e)) ?? e }
+            let .Some(value) = item else { break }
+            // Only a failure processing a yielded item also closes the input,
+            // after closing all the columns that opened successfully.
+            vm.zip_append(slots, value, K_EMPTY) catch { e => {
+                let first = vm.zip_close_all(slots, .Some(e)) ?? e
+                fail vm.iter_close_throw(input, first)
+            } }
+        }
+    }
+    if padding != UNDEF {
+        vm.zip_padding(slots, padding, kind == I_ZIP_KEYED) catch { e => fail vm.zip_close_all(slots, .Some(e)) ?? e }
+    }
+    helper
+}
+
+priv fn Vm.zip_keys(mut vm: Vm, slots: u64, source: Value) needs { hb.Host } fails { Stop } {
+    let keys = vm.own_keys(source, 3)?
+    for k in keys {
+        vm.tick()?
+        // Snapshot keys, but recheck descriptors in between getters.
+        if object_flags(mut vm, source, k)? is .Some(flags) && flags & PF_ENUM == 0 { continue }
+        let value = vm.get(source, k)?
+        if value != UNDEF { vm.zip_append(slots, value, k)? }
+    }
+}
+
+priv fn Vm.zip_append(mut vm: Vm, slots: u64, value: Value, key: Key) needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    let it = vm.iter_flatten(value, false)?
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[slots], COLUMN) catch { _ => fail vm.full() }
+    vm.heap.arrays[slots].push(it.iterator)
+    vm.heap.arrays[slots].push(it.next)
+    vm.heap.arrays[slots].push(UNDEF)
+    vm.heap.arrays[slots].push(Value.num(key.raw.to_f64()))
+}
+
+priv fn Vm.zip_key(vm: Vm, slots: u64, pos: u64) -> Key {
+    Key { raw: vm.heap.arrays[slots][pos + 3].as_num().to_u32() }
+}
+
+priv fn Vm.zip_padding(mut vm: Vm, slots: u64, padding: Value, keyed: bool) needs { hb.Host } fails { Stop } {
+    let n = vm.heap.arrays[slots].len() / COLUMN
+    if keyed {
+        for i in 0u64..n {
+            let pos = i * COLUMN
+            let value = vm.get(padding, vm.zip_key(slots, pos))?
+            vm.heap.arrays[slots][pos + 2] = value
+        }
+    } else {
+        let it = vm.iter_open(padding)?
+        for i in 0u64..n {
+            let .Some(value) = vm.iter_next(it)? else { return }
+            vm.heap.arrays[slots][i * COLUMN + 2] = value
+        }
+        vm.iter_close(it)?
+    }
+}
+
+/// IteratorCloseAll runs in reverse order. A throw replaces normal completion
+/// only once. A halt stops cleanup without entering any more guest code.
+fn Vm.zip_close_all(mut vm: Vm, slots: u64, pending: Option<Stop>) -> Option<Stop> needs { hb.Host } {
+    let error = pending
+    let pos = vm.heap.arrays[slots].len()
+    while pos != 0 {
+        if error is .Some(.Halt(_)) { break }
+        pos -= COLUMN
+        let it = vm.helper_record(slots, pos)
+        if it.iterator == UNDEF { continue }
+        if error is .Some(e) { error = .Some(vm.iter_close_throw(it, e)) }
+        else if (try vm.iter_close(it)) is .Err(e) { error = .Some(e) }
+        vm.heap.arrays[slots][pos] = UNDEF
+        vm.heap.arrays[slots][pos + 1] = UNDEF
+    }
+    error
+}
+
+fn Vm.zip_next(mut vm: Vm, slots: u64, mode: u64, keyed: bool) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let n = vm.heap.arrays[slots].len() / COLUMN
+    if n == 0 { return .None }
+    let row = if keyed { vm.new_object(.Object, NULL)? } else { vm.new_array([])? }
+    vm.root(row)
+    let any = false
+    for i in 0u64..n {
+        vm.tick()?
+        let pos = i * COLUMN
+        let it = vm.helper_record(slots, pos)
+        let value = vm.heap.arrays[slots][pos + 2]
+        if it.iterator != UNDEF {
+            // Neither an exhausted nor a throwing column participates in close.
+            let step = try vm.iter_next(it)
+            if step is .Ok(.Some(v)) {
+                if mode == STRICT && i > 0 && !any { fail vm.error(.Type, "iterators have different lengths") }
+                any = true
+                value = v
+            } else {
+                vm.heap.arrays[slots][pos] = UNDEF
+                vm.heap.arrays[slots][pos + 1] = UNDEF
+                if step is .Err(e) { fail e }
+                if mode == SHORTEST {
+                    if vm.zip_close_all(slots, .None) is .Some(e) { fail e }
+                    return .None
+                }
+                if mode == STRICT && any { fail vm.error(.Type, "iterators have different lengths") }
+            }
+        }
+        let key = if keyed { vm.zip_key(slots, pos) } else { vm.array_index_key(i)? }
+        vm.put(row, key, value, PF_DATA)?
+    }
+    if any { .Some(row) } else { .None }
+}

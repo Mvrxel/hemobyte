@@ -1,0 +1,107 @@
+namespace hb
+
+test "iterator helpers cache next, skip dropped value getters and release captured records after return" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            (function (held) {
+                let i = 0;
+                const source = {
+                    get next() {
+                        delete this.next;
+                        return () => ++i === 1 ? {get value() { throw 1; }} : {value: held};
+                    }
+                };
+                return Iterator.from(source).drop(1).filter(x => true)
+                    .flatMap((x, index) => [index, x]);
+            })
+        "#
+        let factory = vm.eval(std.bytes.of_str(src), "factory", false)?
+        let held = vm.new_object(.Object, NULL)?
+        let helper = vm.call(factory, UNDEF, [held])?
+        vm.root(helper)
+        let it = vm.iter_open(helper)?
+        assert vm.iter_next(it)? is .Some(zero) && zero == Value.int(0)
+        vm.collect()
+        assert vm.heap.is_live(held)
+        assert vm.iter_next(it)? is .Some(item) && item == held
+        vm.iter_close(it)?
+        vm.collect()
+        assert !vm.heap.is_live(held)
+        assert vm.iter_next(it)? is .None
+        assert vm.frames.is_empty() && vm.top == 0 && vm.roots.len() == 3
+    }
+}
+
+test "iterator helpers hold an ephemeral value when the predicate overwrites its argument" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const source = {next() { return {value: {n: 42}}; }};
+            const h = Iterator.prototype.filter.call(source, x => { x = null; return Boolean(1); });
+            h.next().value.n === 42
+        "#
+        assert vm.eval(std.bytes.of_str(src), "filter", false)? == TRUE
+    }
+}
+
+test "iterator helpers close inside out and preserve the original throw through collecting return getters" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            let log = '';
+            function source(name) {
+                return { next() { return {value: {name}}; }, get return() {
+                    log += name;
+                    return () => { throw {name}; };
+                } };
+            }
+            let h = Iterator.from(source('o')).flatMap(() => source('i'));
+            const first = h.next().value;
+            try { h.return(); } catch (e) { log += e.name; }
+            let second = Iterator.zip([source('a'), source('b')]);
+            try { second.map(() => { throw {name: 'x'}; }).next(); } catch (e) { log += e.name; }
+            first.name === 'i' && log === 'ioibax' && h.next().done && second.next().done
+        "#
+        assert vm.eval(std.bytes.of_str(src), "close", false)? == TRUE
+        assert vm.roots.is_empty()
+    }
+}
+
+test "iterator helpers retain partial windows, cached callbacks and zip padding across collection" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const key = Symbol('column');
+            const h = Iterator.zipKeyed({[key]: Iterator.concat([{v:1}], [{v:2}, {v:3}])
+                .map((x, i) => ({n: x.v + i})).windows(2), tag: ['first']},
+                {mode: 'longest', get padding() { return {get tag() { return {n: 9}; }}; }});
+            const row = h.next().value;
+            row[key][1] = null;
+            Object.getPrototypeOf(row) === null && row.tag === 'first' && row[key][0].n === 1
+        "#
+        assert vm.eval(std.bytes.of_str(src), "first", false)? == TRUE
+        vm.collect()
+        let more = r#"
+            const last = h.next().value;
+            last[key][0].n === 3 && last[key][1].n === 5 && last.tag.n === 9 && h.next().done
+        "#
+        assert vm.eval(std.bytes.of_str(more), "last", false)? == TRUE
+    }
+}
+
+test "iterator helpers complete on VM halt without running guest cleanup" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { steps: 300, gc_stress: true })
+        let src = r#"
+            let closed = false;
+            const h = Iterator.from({next() { return {value: 1}; }, return() { closed = true; return {}; }})
+                .filter(() => false);
+            h.next();
+        "#
+        let result = try vm.eval(std.bytes.of_str(src), "limit", false)
+        assert result is .Err(.Halted(.Steps))
+        assert vm.frames.is_empty() && vm.top == 0 && vm.roots.is_empty()
+        assert vm.eval(b"!closed && h.next().done && h.return().done", "after", false)? == TRUE
+    }
+}

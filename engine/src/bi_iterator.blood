@@ -7,19 +7,63 @@ priv const ITER_VALUES: u8 = 1
 priv const ITER_ENTRIES: u8 = 2
 priv const ITER_STRING: u8 = 3
 
+// The static and lazy methods also use their native index as the heap iterator kind.
+priv const I_CONCAT: u8 = 40
+priv const I_FROM: u8 = 41
+const I_ZIP: u8 = 42
+const I_ZIP_KEYED: u8 = 43
+priv const I_CHUNKS: u8 = 44
+priv const I_DROP: u8 = 45
+priv const I_FILTER: u8 = 46
+priv const I_FLAT_MAP: u8 = 47
+priv const I_MAP: u8 = 48
+priv const I_TAKE: u8 = 49
+priv const I_WINDOWS: u8 = 50
+priv const I_EVERY: u8 = 51
+priv const I_FIND: u8 = 52
+priv const I_FOR_EACH: u8 = 53
+priv const I_SOME: u8 = 54
+priv const I_INCLUDES: u8 = 55
+priv const I_JOIN: u8 = 56
+priv const I_REDUCE: u8 = 57
+priv const I_TO_ARRAY: u8 = 58
+
 pub fn iterator_install(mut vm: Vm) fails { Stop } {
     let proto = vm.protos.iterator
-    let ctor = vm.constructor("Iterator", 0, ITER_BASE + 7, proto)?
+    // As in QuickJS, the statics precede prototype, and constructor is an accessor.
+    let ctor = vm.native_value("Iterator", 0, ITER_BASE + 7)?
+    let id = ctor.id().to_u64()
+    vm.heap.objs[id].flags = vm.heap.objs[id].flags | OF_CTOR
     vm.protos.iterator_ctor = ctor
-    vm.missing(ctor, ["concat", "from", "zip", "zipKeyed"])?
+    vm.native(ctor, "concat", 0, ITER_BASE + I_CONCAT.to_u16())?
+    vm.native(ctor, "from", 1, ITER_BASE + I_FROM.to_u16())?
+    vm.native(ctor, "zip", 1, ITER_BASE + I_ZIP.to_u16())?
+    vm.native(ctor, "zipKeyed", 1, ITER_BASE + I_ZIP_KEYED.to_u16())?
+    vm.put(ctor, K_PROTOTYPE, proto, 0)?
+    vm.global("Iterator", ctor)?
+    vm.native(proto, "chunks", 1, ITER_BASE + I_CHUNKS.to_u16())?
     vm.accessor(proto, "constructor", ITER_BASE + 8, .Some(ITER_BASE + 9))?
+    for (name, op) in [("drop", I_DROP), ("filter", I_FILTER), ("flatMap", I_FLAT_MAP), ("map", I_MAP),
+        ("take", I_TAKE), ("windows", I_WINDOWS), ("every", I_EVERY), ("find", I_FIND), ("forEach", I_FOR_EACH),
+        ("some", I_SOME), ("includes", I_INCLUDES), ("join", I_JOIN), ("reduce", I_REDUCE)] {
+        vm.native(proto, name, 1, ITER_BASE + op.to_u16())?
+    }
+    vm.native(proto, "toArray", 0, ITER_BASE + I_TO_ARRAY.to_u16())?
     let _ = vm.symbol_method(proto, K_DISPOSE, 0, ITER_BASE + 12)?
     let _ = vm.symbol_method(proto, K_ITERATOR, 0, ITER_BASE + 4)?
     let get_tag = vm.native_value("get [Symbol.toStringTag]", 0, ITER_BASE + 10)?
     let set_tag = vm.native_value("set [Symbol.toStringTag]", 1, ITER_BASE + 11)?
     let _ = vm.heap.put_accessor(proto.id(), K_TO_STRING_TAG, get_tag, set_tag, PF_CONFIG) catch { _ => fail vm.full() }
-    vm.missing(proto, ["chunks", "drop", "filter", "flatMap", "map", "take", "windows", "every", "find",
-        "forEach", "some", "includes", "join", "reduce", "toArray"])?
+
+    let wrap = vm.new_object(.Object, proto)?
+    vm.protos.iterator_wrap = wrap
+    vm.native(wrap, "next", 0, ITER_BASE + 13)?
+    vm.native(wrap, "return", 0, ITER_BASE + 14)?
+    let helper = vm.new_object(.Object, proto)?
+    vm.protos.iterator_helper = helper
+    vm.native(helper, "next", 0, ITER_BASE + 15)?
+    vm.native(helper, "return", 0, ITER_BASE + 16)?
+    vm.tag(helper, "Iterator Helper")?
 
     let array = vm.new_object(.Object, proto)?
     vm.protos.array_iterator = array
@@ -67,6 +111,16 @@ pub fn iterator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } 
         }
         10 => vm.new_text(.Latin1(std.bytes.of_str("Iterator")))?
         12 => vm.iter_return(c.this)? ?? UNDEF
+        13 | 14 => vm.wrap_next(c.this, index == 14)?
+        15 | 16 => vm.helper_next(c.this, index == 16)?
+        I_CONCAT => vm.iterator_concat(c)?
+        I_FROM => vm.iterator_from(vm.arg(c, 0))?
+        I_ZIP | I_ZIP_KEYED => vm.iterator_zip(index, c)?
+        I_CHUNKS | I_DROP | I_FILTER | I_FLAT_MAP | I_MAP | I_TAKE | I_WINDOWS => {
+            if !c.this.is_obj() { fail vm.error(.Type, "not an object") }
+            vm.new_helper(index, c) catch { e => fail vm.iter_close_throw(IterRecord { iterator: c.this, next: UNDEF }, e) }
+        }
+        I_EVERY | I_FIND | I_FOR_EACH | I_SOME | I_INCLUDES | I_JOIN | I_REDUCE | I_TO_ARRAY => vm.consume(index, c)?
         _ => fail vm.unsupported("Iterator")
     }
 }
@@ -128,4 +182,343 @@ priv fn Vm.builtin_next(mut vm: Vm, receiver: Value, string: bool) -> Value need
     if it.kind == ITER_VALUES { return vm.iter_result(value, false)? }
     let pair = vm.new_array([key, value])?
     vm.iter_result(pair, false)?
+}
+
+/// GetIteratorFlattenable. Only Iterator.from admits primitive strings. Without
+/// @@iterator, use the object itself and defer checking next until it is called.
+fn Vm.iter_flatten(mut vm: Vm, obj: Value, strings: bool) -> IterRecord needs { hb.Host } fails { Stop } {
+    if !obj.is_obj() && !(strings && obj.is_str()) { fail vm.error(.Type, "not an object") }
+    vm.root(obj)
+    let method = vm.get(obj, K_ITERATOR)?
+    if method != UNDEF && method != NULL { return vm.iter_open_with(obj, method)? }
+    let next = vm.get(obj, K_NEXT)?
+    vm.root(next)
+    IterRecord { iterator: obj, next }
+}
+
+/// The iterator owns a private dense array so the collector traces suspended
+/// records and callbacks. Keep its index, never a borrowed slice, across JS calls.
+fn Vm.make_helper(mut vm: Vm, kind: u8, index: u64, move slots: Vec<Value>) -> Value fails { Stop } {
+    let target = vm.new_array_with(NULL, move slots)?
+    let proto = if kind == I_FROM { vm.protos.iterator_wrap } else { vm.protos.iterator_helper }
+    vm.heap.add_iter(proto, Iter { target, index, serial: 0, kind }) catch { _ => fail vm.full() }
+}
+
+priv fn Vm.iterator_from(mut vm: Vm, obj: Value) -> Value needs { hb.Host } fails { Stop } {
+    let it = vm.iter_flatten(obj, true)?
+    let ctor = vm.protos.iterator_ctor
+    if vm.has_instance(ctor, it.iterator)? { return it.iterator }
+    vm.make_helper(I_FROM, 0, [it.iterator, it.next])?
+}
+
+priv fn Vm.iterator_data(vm: Vm, receiver: Value) -> u64 {
+    if vm.class_of(receiver) == .Iterator { vm.heap.objs[receiver.id().to_u64()].data.to_u64() } else { NO_ID.to_u64() }
+}
+
+fn Vm.helper_record(vm: Vm, slots: u64, pos: u64) -> IterRecord {
+    IterRecord { iterator: vm.heap.arrays[slots][pos], next: vm.heap.arrays[slots][pos + 1] }
+}
+
+priv fn Vm.wrap_next(mut vm: Vm, receiver: Value, close: bool) -> Value needs { hb.Host } fails { Stop } {
+    let d = vm.iterator_data(receiver)
+    if d == NO_ID.to_u64() || vm.heap.iters[d].kind != I_FROM { fail vm.error(.Type, "Iterator Wrap object expected") }
+    let obj = vm.heap.iters[d].target
+    let it = vm.helper_record(vm.heap.objs[obj.id().to_u64()].data.to_u64(), 0)
+    if !close { return vm.call(it.next, it.iterator, [])? }
+    if vm.iter_return(it.iterator)? is .Some(value) { return value }
+    vm.iter_result(UNDEF, true)?
+}
+
+priv fn Vm.iterator_concat(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    // Cache every method now, but open only one iterable at a time, on demand.
+    let slots: Vec<Value> = [UNDEF, UNDEF]
+    for i in 0u32..c.argc {
+        let obj = vm.arg(c, i)
+        if !obj.is_obj() { fail vm.error(.Type, "not an object") }
+        let method = vm.get(obj, K_ITERATOR)?
+        if !vm.is_callable(method) { fail vm.error(.Type, "not a function") }
+        vm.root(method)
+        slots.push(obj)
+        slots.push(method)
+    }
+    vm.make_helper(I_CONCAT, 2, move slots)?
+}
+
+priv fn Vm.concat_next(mut vm: Vm, d: u64, slots: u64) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let pos = vm.heap.iters[d].index
+    while pos < vm.heap.arrays[slots].len() {
+        vm.tick()?
+        if vm.heap.arrays[slots][0] == UNDEF {
+            let mark = vm.roots.len()
+            let source = vm.helper_record(slots, pos)
+            let it = vm.iter_open_with(source.iterator, source.next)?
+            vm.heap.arrays[slots][0] = it.iterator
+            vm.heap.arrays[slots][1] = it.next
+            vm.heap.arrays[slots][pos] = UNDEF
+            vm.heap.arrays[slots][pos + 1] = UNDEF
+            vm.roots.truncate(mark)
+        }
+        if vm.iter_next(vm.helper_record(slots, 0))? is .Some(v) { return .Some(v) }
+        vm.heap.arrays[slots][0] = UNDEF
+        vm.heap.arrays[slots][1] = UNDEF
+        pos += 2
+        vm.heap.iters[d].index = pos
+    }
+    .None
+}
+
+/// QuickJS saturates positive infinity, but rejects finite counts above 2^53-1.
+priv fn Vm.iter_count(mut vm: Vm, n: f64) -> u64 fails { Stop } {
+    if n != n || n < 0.0 || (n.is_finite() && n > 9007199254740991.0) { fail vm.error(.Range, "must be positive") }
+    if n.is_finite() { n.to_u64() } else { 9007199254740991u64 }
+}
+
+priv fn Vm.new_helper(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    let count = 0u64
+    let callback = UNDEF
+    match op {
+        I_DROP | I_TAKE => {
+            let n = vm.to_number(arg)?
+            count = vm.iter_count(n.trunc())?
+        }
+        I_CHUNKS | I_WINDOWS => {
+            let name = if op == I_CHUNKS { "chunkSize" } else { "windowSize" }
+            if !arg.is_num() || !arg.as_num().is_finite() || arg.as_num().trunc() != arg.as_num() {
+                fail vm.error(.Type, "$name is not an integral number")
+            }
+            if arg.as_num() < 1.0 || arg.as_num() > 4294967295.0 { fail vm.error(.Range, "$name out of range") }
+            count = arg.as_num().to_u64()
+            let option = vm.arg(c, 1)
+            if op == I_WINDOWS && option != UNDEF {
+                if option.is_str() && vm.text(option).eq(.Latin1(std.bytes.of_str("allow-partial"))) { callback = TRUE }
+                else if !option.is_str() || !vm.text(option).eq(.Latin1(std.bytes.of_str("only-full"))) {
+                    fail vm.error(.Type, "bad undersized option")
+                }
+            }
+        }
+        _ => {
+            if !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+            callback = arg
+        }
+    }
+    let next = vm.get(c.this, K_NEXT)?
+    // Slots 3 and 4 hold flatMap's inner record, or the private sliding window.
+    vm.make_helper(op, count, [c.this, next, callback, UNDEF, UNDEF])?
+}
+
+priv const HELPER_START: u64 = 0
+priv const HELPER_YIELDED: u64 = 1
+priv const HELPER_RUNNING: u64 = 2
+
+priv fn Vm.helper_next(mut vm: Vm, receiver: Value, close: bool) -> Value needs { hb.Host } fails { Stop } {
+    if !receiver.is_obj() { fail vm.error(.Type, "not an object") }
+    let d = vm.iterator_data(receiver)
+    if d == NO_ID.to_u64() { fail vm.error(.Type, "Iterator Helper object expected") }
+    let it = vm.heap.iters[d]
+    if it.kind != I_CONCAT && (it.kind < I_ZIP || it.kind > I_WINDOWS) { fail vm.error(.Type, "Iterator Helper object expected") }
+    if it.target == UNDEF { return vm.iter_result(UNDEF, true)? }
+    if it.serial == HELPER_RUNNING {
+        if it.kind == I_CONCAT { fail vm.error(.Type, "already running") }
+        fail vm.error(.Type, "cannot invoke a running iterator")
+    }
+    let slots = vm.heap.objs[it.target.id().to_u64()].data.to_u64()
+    vm.heap.iters[d].serial = HELPER_RUNNING
+    errdefer { vm.heap.iters[d].target = UNDEF }
+    if close {
+        // Closing before the first next is already complete during a reentrant
+        // return; closing after a yield runs with the ordinary reentry guard.
+        if it.serial == HELPER_START {
+            vm.root(it.target)
+            vm.heap.iters[d].target = UNDEF
+        }
+        if it.kind == I_ZIP || it.kind == I_ZIP_KEYED {
+            if vm.zip_close_all(slots, .None) is .Some(e) { fail e }
+        } else {
+            let outer = vm.helper_record(slots, 0)
+            if it.kind == I_FLAT_MAP && vm.heap.arrays[slots][3] != UNDEF {
+                vm.iter_close(vm.helper_record(slots, 3)) catch { e => fail vm.iter_close_throw(outer, e) }
+            }
+            if outer.iterator != UNDEF { vm.iter_close(outer)? }
+        }
+        vm.heap.iters[d].target = UNDEF
+        return vm.iter_result(UNDEF, true)?
+    }
+    let result = match it.kind {
+        I_CONCAT => vm.concat_next(d, slots)?
+        I_ZIP | I_ZIP_KEYED => vm.zip_next(slots, it.index, it.kind == I_ZIP_KEYED) catch { e => fail vm.zip_close_all(slots, .Some(e)) ?? e }
+        I_WINDOWS | I_CHUNKS => vm.buffer_next(d, slots)?
+        _ => vm.pipeline_next(d, slots)?
+    }
+    if result is .Some(value) {
+        vm.heap.iters[d].serial = HELPER_YIELDED
+        return vm.iter_result(value, false)?
+    }
+    vm.heap.iters[d].target = UNDEF
+    vm.iter_result(UNDEF, true)?
+}
+
+priv fn Vm.pipeline_next(mut vm: Vm, d: u64, slots: u64) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let it = vm.heap.iters[d]
+    let outer = vm.helper_record(slots, 0)
+    if it.kind == I_DROP {
+        for _skip in 0u64..it.index {
+            vm.tick()?
+            if vm.iter_step(outer, false)? is .None { return .None }
+        }
+        vm.heap.iters[d].index = 0
+        return vm.iter_next(outer)?
+    }
+    if it.kind == I_TAKE {
+        if it.index == 0 { vm.iter_close(outer)?; return .None }
+        vm.heap.iters[d].index -= 1
+        return vm.iter_next(outer)?
+    }
+    let callback = vm.heap.arrays[slots][2]
+    let mark = vm.roots.len()
+    loop {
+        vm.tick()?
+        vm.roots.truncate(mark)
+        if vm.heap.arrays[slots][3] != UNDEF {
+            let inner = vm.helper_record(slots, 3)
+            let item = vm.iter_next(inner) catch { e => fail vm.iter_close_throw(outer, e) }
+            if item is .Some(_) { return item }
+            vm.heap.arrays[slots][3] = UNDEF
+            vm.heap.arrays[slots][4] = UNDEF
+        }
+        let .Some(v) = vm.iter_next(outer)? else { return .None }
+        let i = vm.heap.iters[d].index
+        vm.heap.iters[d].index += 1
+        // The predicate can overwrite its own parameter before triggering GC.
+        if it.kind == I_FILTER { vm.root(v) }
+        let mapped = vm.call(callback, UNDEF, [v, Value.num(i.to_f64())]) catch { e => fail vm.iter_close_throw(outer, e) }
+        if it.kind == I_MAP { return .Some(mapped) }
+        if it.kind == I_FILTER {
+            if vm.truthy(mapped) { return .Some(v) }
+            continue
+        }
+        let inner = vm.iter_flatten(mapped, false) catch { e => fail vm.iter_close_throw(outer, e) }
+        vm.heap.arrays[slots][3] = inner.iterator
+        vm.heap.arrays[slots][4] = inner.next
+    }
+}
+
+priv fn Vm.buffer_next(mut vm: Vm, d: u64, slots: u64) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let it = vm.heap.iters[d]
+    let outer = vm.helper_record(slots, 0)
+    let window = it.kind == I_WINDOWS
+    let buf = vm.heap.arrays[slots][3]
+    if buf == UNDEF {
+        buf = vm.new_array([])?
+        vm.heap.arrays[slots][3] = buf
+    }
+    let b = vm.heap.objs[buf.id().to_u64()].data.to_u64()
+    let n = vm.heap.arrays[b].len()
+    loop {
+        vm.tick()?
+        let .Some(value) = vm.iter_next(outer)? else {
+            vm.heap.iters[d].target = UNDEF
+            if n == 0 || n == it.index || (window && vm.heap.arrays[slots][2] != TRUE) { return .None }
+            return .Some(buf)
+        }
+        if n == it.index {
+            for i in 1u64..n { vm.heap.arrays[b][i - 1] = vm.heap.arrays[b][i] }
+            vm.heap.arrays[b][n - 1] = value
+        } else {
+            vm.put(buf, vm.array_index_key(n)?, value, PF_DATA)?
+            n += 1
+        }
+        if n == it.index {
+            if window {
+                let copy = vm.heap.arrays[b].clone()
+                return .Some(vm.new_array(move copy)?)
+            }
+            vm.heap.arrays[slots][3] = UNDEF
+            return .Some(buf)
+        }
+    }
+}
+
+/// Validate before fetching next. Unlike drop, includes never coerces its skip count.
+priv fn Vm.consumer_arg(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    match op {
+        I_JOIN => if arg == UNDEF { vm.new_text(.Latin1([',']))? } else { vm.to_string(arg)? }
+        I_INCLUDES => {
+            let skip = vm.arg(c, 1)
+            if skip == UNDEF { return Value.int(0) }
+            if !skip.is_num() { fail vm.error(.Type, "not a number") }
+            let n = skip.as_num()
+            if n != n.trunc() { fail vm.error(.Type, "not an integral number") }
+            Value.num(vm.iter_count(n)?.to_f64())
+        }
+        I_TO_ARRAY => UNDEF
+        _ => {
+            if !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+            arg
+        }
+    }
+}
+
+priv fn Vm.consume(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if !c.this.is_obj() { fail vm.error(.Type, "not an object") }
+    let it = IterRecord { iterator: c.this, next: UNDEF }
+    let arg = vm.consumer_arg(op, c) catch { e => fail vm.iter_close_throw(it, e) }
+    vm.root(arg)
+    it.next = vm.get(c.this, K_NEXT) catch { e => {
+        if op == I_REDUCE { fail vm.iter_close_throw(it, e) }
+        fail e
+    } }
+    vm.root(it.next)
+    let acc = match op {
+        I_TO_ARRAY => vm.new_array([])?
+        I_JOIN => vm.key_text(K_EMPTY)
+        I_REDUCE => vm.arg(c, 1)
+        I_EVERY => TRUE
+        I_SOME | I_INCLUDES => FALSE
+        _ => UNDEF
+    }
+    let i = 0u64
+    if op == I_REDUCE && c.argc < 2 {
+        let .Some(first) = vm.iter_next(it)? else { fail vm.error(.Type, "empty iterator") }
+        acc = first
+        i = 1
+    }
+    let mark = vm.roots.len()
+    loop {
+        vm.tick()?
+        vm.roots.truncate(mark)
+        vm.root(acc)
+        let .Some(v) = vm.iter_next(it)? else { return acc }
+        vm.root(v)
+        match op {
+            I_TO_ARRAY => vm.put(acc, vm.array_index_key(i)?, v, PF_DATA)?
+            I_JOIN => {
+                let text = if v == NULL || v == UNDEF { vm.key_text(K_EMPTY) } else {
+                    vm.to_string(v) catch { e => fail vm.iter_close_throw(it, e) }
+                }
+                if i != 0 { acc = vm.join(acc, arg)? }
+                acc = vm.join(acc, text)?
+            }
+            I_REDUCE => {
+                acc = vm.call(arg, UNDEF, [acc, v, Value.num(i.to_f64())]) catch { e => fail vm.iter_close_throw(it, e) }
+            }
+            I_INCLUDES => {
+                let needle = vm.arg(c, 0)
+                if i >= arg.as_num().to_u64() && (vm.strict_eq(v, needle) ||
+                    (v.is_num() && needle.is_num() && num_same(v.as_num(), needle.as_num(), true))) {
+                    vm.iter_close(it)?
+                    return TRUE
+                }
+            }
+            _ => {
+                let r = vm.call(arg, UNDEF, [v, Value.num(i.to_f64())]) catch { e => fail vm.iter_close_throw(it, e) }
+                if op != I_FOR_EACH && vm.truthy(r) != (op == I_EVERY) {
+                    vm.iter_close(it)?
+                    return if op == I_FIND { v } else { Value.bool(op == I_SOME) }
+                }
+            }
+        }
+        i += 1
+    }
 }
