@@ -688,3 +688,64 @@ test "collections: keys and values live with their Map or Set, in cycles too, an
         assert h.objs[new.id().to_u64()].data != h.objs[new2.id().to_u64()].data && h.collections.len() == 2u64
     }
 }
+
+priv fn compiled(pattern: str) -> Regexp fails { Diag } {
+    Regexp.compile(Text.from_utf8(pattern) ?? .Latin1([]), .Latin1([]))?
+}
+priv fn finds(h: Heap, v: Value, input: str) -> bool {
+    let work = RegexpWork.new()
+    let steps: u64 = 0u64
+    h.regexps[h.objs[v.id().to_u64()].data.to_u64()].re.exec(Text.from_utf8(input) ?? .Latin1([]), 0u64, mut work, mut steps) is .Match
+}
+
+test "regexps: the pattern and matcher live and die with their object" {
+    for stress in [false, true] {
+        let h = Heap.new(0u64)
+        h.stress = stress
+        let _ = h.add_regexp(NULL, UNDEF, compiled("garbage")?)?       // garbage at 0
+        let pattern = text(mut h, "(?<name>[α-ω]+)b")?
+        let v = h.add_regexp(NULL, pattern, compiled("(?<name>[α-ω]+)b")?)?
+        let plain = h.add_object(.RegExp, NULL, NO_ID)?                 // owns no matcher
+        let data = h.objs[v.id().to_u64()].data.to_u64()
+        let charged = h.bytes
+        collect(mut h, [v, plain])
+        assert charged > h.bytes && h.is_live(pattern) && h.is_live(plain) && h.regexps[data].pattern == pattern
+        assert finds(h, v, "xαβb") && !finds(h, v, "xb")
+        collect(mut h, [])
+        assert !h.is_live(v) && !h.is_live(pattern) && h.bytes == base()
+        assert h.regexps[data].re.ops.cap() == 0u64 && h.regexps[data].re.names.cap() == 0u64
+        let one = h.add_regexp(NULL, UNDEF, compiled("one")?)?
+        let two = h.add_regexp(NULL, UNDEF, compiled("two")?)?
+        assert finds(h, one, "one") && !finds(h, one, "two") && finds(h, two, "two")
+        assert h.regexps.len() == if stress { 4u64 } else { 2u64 }
+        charged = h.bytes
+        collect(mut h, [one, two])
+        assert h.bytes == charged
+    }
+}
+
+test "regexps: replacing one keeps the object, lets the old pattern go and never counts too few bytes" {
+    let h = Heap.new(0u64)
+    let old = text(mut h, "a")?
+    let v = h.add_regexp(NULL, old, compiled("a")?)?
+    let other = h.add_regexp(NULL, UNDEF, compiled("other")?)?
+    let long = "(?<first>[α-ω]+)(?<second>[а-я]{2,9}|long enough to need more room than before)"
+    let new = text(mut h, long)?
+    h.replace_regexp(v, new, compiled(long)?)?
+    let charged = h.bytes
+    collect(mut h, [v, other, old])
+    assert h.bytes == charged && h.is_live(new)
+    collect(mut h, [v, other])
+    assert !h.is_live(old) && finds(h, v, "αжж") && !finds(h, v, "a") && finds(h, other, "other")
+    let short = text(mut h, "b")?
+    h.replace_regexp(v, short, compiled("b")?)?
+    charged = h.bytes
+    collect(mut h, [v, other, new])
+    assert h.bytes < charged && finds(h, v, "b") && !finds(h, v, "αжж")
+    // Refused: the object still matches as before.
+    h.limit = h.bytes + 10u64
+    charged = h.bytes
+    assert (try h.replace_regexp(v, new, compiled(long)?)).is_err() && (try h.add_regexp(NULL, new, compiled("c")?)).is_err()
+    assert h.bytes == charged && finds(h, v, "b") && h.regexps.len() == 2u64
+    assert h.regexps[h.objs[v.id().to_u64()].data.to_u64()].pattern == short
+}
