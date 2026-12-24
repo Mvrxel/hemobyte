@@ -1,5 +1,18 @@
 # Performance history
 
+## Round 16: halve fresh agent latency
+
+Select all three changes for the port to the full engine. Building a VM creates fewer temporary strings and shapes, restores cached lookups for inherited methods, and stores native function names and lengths only when observed. The last step saved 14.3% over the preceding version. Creating an entirely fresh VM per request now takes 51.9% less time across the five tasks (2.080×, 95% interval 2.048–2.105×). Restoring the inherited lookup alone took 5.7% longer on invoices, within noise. No final workload regressed.
+
+| Median ms per 500 | Lookup | Invoices | Quotes | Retry | Triage | Peak MiB | Speed vs fresh |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `27a2580` | 198.04 | 225.96 | 221.58 | 212.95 | 224.60 | 5.06 | 1.000× |
+| Fewer allocations | 109.26 | 129.41 | 125.11 | 116.28 | 128.15 | 4.71 | 1.782× |
+| Plus inherited reads | 105.42 | 136.73 | 123.73 | 116.56 | 126.76 | 4.66 | 1.783× |
+| Plus lazy metadata | 90.45 | 113.55 | 106.45 | 100.16 | 111.25 | 4.70 | 2.080× |
+
+Add the [host](round16-fresh.blood.gz) as `examples/agent_host/src/fresh.blood` on `27a2580`. Build `blood build --release fresh.main` at each level, applying [initialization](round16-realm-garbage.patch.gz), [lookup](round16-realm-inherited-reads.patch.gz) and [metadata](round16-lazy-native-metadata.patch.gz) cumulatively. Use the round 13 program tree's `tools/reuse.py --tasks` with the four executables as in the [raw report](round16.json.gz). All 500 traces per process must agree with each other and the expected events. First hemobyte and the reference adapters cannot run this native host. [Worker instruction counts](round16-worker.txt.gz) are separate from coordinator timings. No other builds ran during measurement.
+
 ## Round 15: cheaper entry makes the single loop competitive
 
 Port this version to the current runtime. On `27a2580` it reduces call time 47.0%, closure time 31.1% and property time 41.8%. Across ten workloads, the three layout pairs reach 1.301×, 1.306× and 1.320× their respective controls. The first pair's 95% interval is 1.291–1.326×. The agent task's 6.6% saving on that pair is uncertain. This older branch lacks the iterator and RegExp gains on main: it takes 24.3% longer on that task than the round 14 candidate despite a 25.9% overall saving.
