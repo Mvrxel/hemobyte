@@ -1,5 +1,22 @@
 # Performance history
 
+## Round 7: compile character sets and reuse RegExp literals
+
+Keep both changes. Matching a literal now shares an immutable program, while `lastIndex` and other mutable state belong to each object. Constructors that receive new pattern text still benefit from merging ordered ranges and filling bitmaps directly. On `c900296`, compilation alone improved the nine-workload geometric mean by 1.241×, sharing alone by 1.242×, and both by 1.348×. Sharing alone made dynamic patterns 3.8% slower, within noise.
+
+| Median ms | Cleanup | Log | Dynamic | Agent | Peak MiB | 9 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|
+| Previous round build | 725.92 | 611.87 | 1221.62 | 211.01 | 24.93 | 0.472× |
+| Matched `cc17170` | 737.40 | 620.07 | 1245.16 | 218.94 | 25.16 | 0.452× |
+| Both `6b0d6c6` | 270.25 | 270.79 | 613.19 | 205.53 | 25.09 | 0.604× |
+| QuickJS | 97.01 | 79.70 | 344.32 | 68.23 | 5.96 | 1.000× |
+| QuickJS-NG | 115.99 | 103.06 | 353.65 | 70.18 | 5.36 | 0.924× |
+| PsychoScript (adapted) | — | 156.06 | — | 179.07 | 46.73 | — |
+
+The combined port ran 1.336× as fast as `cc17170` (95% interval 1.273–1.383×), with cleanup p95 falling from 800.90 to 342.76 ms. Against the previous round build, startup rose 10.6% and the compiler workload 15.3%. The corresponding changes against the matched control were +1.8% and −1.5%, neither conclusive. All five mock tasks and all smoke and differential classifications were unchanged. The guard suite passed 427 tests.
+
+The [raw run](round07.json.gz) records the command, samples and limits. Use the `9256ad1` harness and ordinary release builds. `control`, `compiler`, `literal` and `both` are `c900296` with neither, [compilation](round07-compile.patch.gz), [sharing](round07-literals.patch.gz) or both. `previous` is round 6's `current`. `accepted` and `current` are `cc17170` without and with both changes. The initial load average was 1.56 after correctness checks, with no concurrent builds. The first engine verified only startup, integer and property. The adapted host failed four output or execution checks and has no cross-host speedup.
+
 ## Round 6: integer checks and loop literals
 
 Test integer pairs once in bit operations, then keep loop literals in registers when space permits. On `9bb9556` the first change alone was inconclusive, 1.012× (0.962–1.039×), with a 5.3% longer float median. Together the changes ran 1.061× as fast as the unmodified release (1.004–1.112×). Integer p95 fell from 65.16 to 50.77 ms. Short loops took 0.1% longer and the compiler workload took 1.4% longer, both within noise. Keep the combination. Each build preserved the same 366 differential observations, 2,078 smoke classifications and five agent outcomes.
