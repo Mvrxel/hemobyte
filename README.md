@@ -21,7 +21,7 @@ Setup creates a temporary package with `blood new`, runs `blood test` and `blood
 
 ## Check the engine
 
-The engine is a Blood package with no host capabilities. Run `blood test --release` inside `engine/` to exercise its current components. The parser and interpreter are in development. There is no runnable CLI on this revision yet.
+The engine is a Blood package with no host capabilities. Run `blood test --release` inside `engine/` to exercise the parser, register bytecode compiler, heap, property model and primitive operations. There is no runnable CLI on this revision yet. `tools/unicode.py` regenerates the regexp case tables from the pinned Unicode 17.0 files ([license](docs/unicode-license.txt)).
 
 Run `tools/references.sh` to build [the reference engines](docs/references.md). The [conformance runner](docs/conformance.md), [differential checks](docs/differential.md) and [benchmark harness](docs/benchmark.md) take an executable path, so the same workloads can target a candidate or a saved build. See [measured results](results/README.md) for the first baseline.
 
