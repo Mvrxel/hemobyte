@@ -7,14 +7,16 @@ priv fn units(mut h: Heap, v: Value) -> Vec<u16> {
     let t = h.text(v)
     [t.unit(i) for i in 0u64..t.len()]
 }
+/// What an empty heap already holds: its fixed atoms.
+priv fn base() -> u64 { Heap.new(0u64).bytes }
 priv fn plain(cells: Vec<u32>) -> Func { Func { code: 3u32, native: 0u16, cells: cells.clone(), this: UNDEF, target: UNDEF, bound: [], home: UNDEF } }
 
 test "charge accepts the last byte, refuses the next and changes nothing" {
-    let h = Heap.new(100u64)
+    let h = Heap.new(base() + 100u64)
     h.charge(60u64)?
-    assert (try h.charge(41u64)).is_err() && h.bytes == 60u64
+    assert (try h.charge(41u64)).is_err() && h.bytes == base() + 60u64
     h.charge(40u64)?
-    assert (try h.charge(1u64)).is_err() && h.bytes == 100u64
+    assert (try h.charge(1u64)).is_err() && h.bytes == base() + 100u64
     assert (try h.charge(std.u64.MAX)).is_err()
     let open = Heap.new(0u64)
     open.charge(1u64 << 40u64)?
@@ -114,9 +116,10 @@ test "keys: thousands of atoms stay distinct and stable while the index grows" {
     for i in 0u32..5000u32 { keys.push(h.key(text(mut h, "name${i * 7u32}")?)?) }
     for i in 0u32..5000u32 {
         assert h.key(text(mut h, "name${i * 7u32}")?)? == keys[i.to_u64()]
-        assert i == 0u32 || keys[i.to_u64()] != keys[(i - 1u32).to_u64()]
     }
-    assert h.atoms.len() == 5001u64
+    let distinct: Set<u32> = Set.new()
+    for k in keys { let _ = distinct.insert(k.raw) }
+    assert distinct.len() == 5000u64 && !distinct.contains(K_LENGTH.raw)
 }
 
 test "objects share the empty shape of their prototype, which is marked" {
@@ -147,7 +150,7 @@ test "arrays, functions and cells point at their own storage" {
 
 test "a refused allocation leaves every table paired up" {
     // Walk the limit upward so each charge in each constructor is the one that fails at some point.
-    for limit in 1u64..1200u64 {
+    for limit in base()..base() + 1200u64 {
         let h = Heap.new(limit)
         let _ = try h.add_array(NULL, [UNDEF, UNDEF])
         let _ = try h.add_func(NULL, plain([1u32]))
@@ -161,5 +164,355 @@ test "a refused allocation leaves every table paired up" {
         let owned: u64 = 0u64
         for o in h.objs { if o.data != NO_ID { owned += 1u64 } }
         assert owned == h.arrays.len() + h.funcs.len()
+    }
+}
+
+// Collection
+
+priv fn transition(from: u32, flags: u64) -> u64 { (from.to_u64() << 36u64) | (flags << 32u64) | K_LENGTH.raw.to_u64() }
+
+priv fn collect(mut h: Heap, roots: Vec<Value>) { h.begin(); h.mark_all(roots); h.finish() }
+priv fn link(mut h: Heap, from: Value, to: Value) { h.objs[from.id().to_u64()].slots.push(to) }
+
+/// One object that reaches a string, a rope, an array, a function, a cell and an accessor pair, and is reached back from each.
+priv fn web(mut h: Heap) -> (Value, Vec<Value>) fails { Full } {
+    let proto = h.add_object(.Object, NULL, NO_ID)?
+    let o = h.add_object(.Object, proto, NO_ID)?
+    let s = text(mut h, "leaf leaf leaf leaf leaf leaf leaf leaf")?
+    let rope = h.join(s, s)?
+    let cell = h.add_cell(o)?
+    let arr = h.add_array(proto, [o, HOLE, rope])?
+    let bound = h.add_array(NULL, [])?
+    let home = h.add_object(.Object, NULL, NO_ID)?
+    let this = h.add_object(.Object, NULL, NO_ID)?
+    let target = h.add_object(.Object, NULL, NO_ID)?
+    let f = h.add_func(proto, move Func { code: NO_ID, native: 0u16, cells: [cell.id()], this, target, bound: [bound], home })?
+    let getter = h.add_func(NULL, plain([]))?
+    let setter = h.add_func(NULL, plain([]))?
+    let pair = h.add_pair(getter, setter)?
+    for v in [arr, f, pair] { link(mut h, o, v) }
+    link(mut h, proto, o)
+    (o, [proto, o, s, rope, cell, arr, bound, home, this, target, f, getter, setter, pair])
+}
+
+test "collect: every kind of edge keeps its target, and a cyclic web dies whole" {
+    let h = Heap.new(0u64)
+    let (o, all) = web(mut h)?
+    collect(mut h, [o])
+    for v in all { assert h.is_live(v) }
+    assert h.pairs[all[13u64].id().to_u64()].0 == all[11u64] && h.pairs[all[13u64].id().to_u64()].1 == all[12u64]
+    collect(mut h, [])
+    for v in all { assert !h.is_live(v) }
+    assert h.bytes == base()
+}
+
+test "collect: bytes afterwards equal what the survivors alone cost" {
+    let clean = Heap.new(0u64)
+    let (only, _) = web(mut clean)?
+    let _ = clean.key(text(mut clean, "name")?)?
+    collect(mut clean, [only])
+    let h = Heap.new(0u64)
+    for _ in 0u32..5u32 { let _ = web(mut h)? }
+    let (o, _) = web(mut h)?
+    let _ = h.key(text(mut h, "name")?)?
+    for _ in 0u32..5u32 { let _ = web(mut h)? }
+    collect(mut h, [o])
+    assert h.bytes == clean.bytes && h.bytes > 0u64
+}
+
+test "collect: when nothing dies, the recomputed bytes equal the charged bytes" {
+    let h = Heap.new(0u64)
+    let a = h.add_array(NULL, [UNDEF, UNDEF, UNDEF])?
+    let f = h.add_func(a, plain([]))?
+    let t = text(mut h, "some text that is long enough to need its own block")?
+    let rope = h.join(t, t)?
+    let c = h.add_cell(rope)?
+    let p = h.add_pair(c, f)?
+    let _ = h.key(t)?
+    let o = h.add_object(.Object, NULL, NO_ID)?
+    for _ in 0u32..20u32 { link(mut h, o, c) }
+    h.charge(h.objs[o.id().to_u64()].slots.cap() * 8u64)?
+    let _k = h.retain(p)?
+    let _k2 = h.retain(o)?
+    let charged = h.bytes
+    collect(mut h, [])
+    assert h.bytes == charged
+    let _ = h.text(rope)
+    assert h.bytes >= charged + 102u64
+    charged = h.bytes
+    collect(mut h, [])
+    assert h.bytes == charged
+}
+
+test "collect: freed ids are reused with nothing left over from the old owner" {
+    let h = Heap.new(0u64)
+    let old = text(mut h, "7")?
+    assert h.key(old)?.raw == 0x8000_0007u32
+    let dead = h.add_array(NULL, [TRUE])?
+    link(mut h, dead, TRUE)
+    h.objs[dead.id().to_u64()].flags = OF_FIXED
+    let fdead = h.add_func(NULL, plain([]))?
+    collect(mut h, [])
+    let new = text(mut h, "8")?
+    assert new == old && h.key(new)?.raw == 0x8000_0008u32
+    let f = h.add_func(NULL, plain([]))?
+    let a = h.add_array(NULL, [FALSE])?
+    assert (f == dead || f == fdead) && (a == dead || a == fdead) && a != f
+    assert h.objs[a.id().to_u64()].slots.len() == 0u64 && h.objs[a.id().to_u64()].flags == 0u8
+    assert h.arrays[h.objs[a.id().to_u64()].data.to_u64()] == [FALSE] && h.arrays.len() == 1u64 && h.funcs.len() == 1u64
+}
+
+test "collect: a new object on a dead prototype's id does not inherit its shape" {
+    let h = Heap.new(0u64)
+    let p = h.add_object(.Object, NULL, NO_ID)?
+    let _ = h.add_object(.Object, p, NO_ID)?
+    let keep = h.add_cell(UNDEF)?
+    collect(mut h, [keep])
+    let q = h.add_object(.Object, NULL, NO_ID)?
+    let q2 = h.add_object(.Object, NULL, NO_ID)?
+    let same = if q == p { q } else { q2 }
+    assert same == p && h.objs[same.id().to_u64()].flags & OF_PROTO == 0u8
+    let child = h.add_object(.Object, same, NO_ID)?
+    let shape = h.objs[child.id().to_u64()].shape
+    assert h.shapes[shape.to_u64()].proto == same && h.marks.shapes.state[shape.to_u64()] != 0u8
+    assert h.objs[same.id().to_u64()].flags & OF_PROTO != 0u8
+    collect(mut h, [child])
+    assert h.is_live(same)
+}
+
+test "collect: atoms and their keys outlive every reference to the string" {
+    let h = Heap.new(0u64)
+    let k = h.key(text(mut h, "width")?)?
+    collect(mut h, [])
+    for i in 0u32..50u32 { let _ = text(mut h, "filler$i")? }
+    assert h.key(text(mut h, "width")?)? == k && units(mut h, h.key_value(k)?).len() == 5u64
+    assert h.key(text(mut h, "length")?)? == K_LENGTH && units(mut h, h.key_value(K_LENGTH)?).len() == 6u64
+}
+
+test "collect: a rope holds its pieces until it is flat" {
+    let h = Heap.new(0u64)
+    let a = text(mut h, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    let b = text(mut h, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+    let r = h.join(a, b)?
+    collect(mut h, [r])
+    assert h.is_live(a) && h.is_live(b)
+    let _ = h.text(r)
+    collect(mut h, [r])
+    assert !h.is_live(a) && !h.is_live(b) && units(mut h, r).len() == 80u64 && units(mut h, r)[40u64] == 'b'
+}
+
+test "collect: random graphs keep exactly what a separate search reaches" {
+    let seed: u32 = 12345u32
+    for round in 0u32..60u32 {
+        let h = Heap.new(0u64)
+        h.stress = round % 2u32 == 0u32
+        let n: u64 = 40u64
+        let nodes: Vec<Value> = []
+        let edges: Vec<Vec<u64>> = []
+        for i in 0u64..n {
+            nodes.push(if i % 3u64 == 0u64 { h.add_array(NULL, [])? } else if i % 3u64 == 1u64 { h.add_object(.Object, NULL, NO_ID)? } else { h.add_func(NULL, plain([]))? })
+            edges.push([])
+        }
+        for _ in 0u32..45u32 {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            let from = (seed >> 8u32).to_u64() % n
+            let to = (seed >> 20u32).to_u64() % n
+            edges[from].push(to)
+            let d = h.objs[nodes[from].id().to_u64()].data
+            if from % 3u64 == 0u64 { h.arrays[d.to_u64()].push(nodes[to]) }
+            else if from % 3u64 == 1u64 { link(mut h, nodes[from], nodes[to]) }
+            else { let c = h.add_cell(nodes[to])?; h.funcs[d.to_u64()].cells.push(c.id()) }
+        }
+        let want: Vec<bool> = Vec.filled(n, false)
+        let todo: Vec<u64> = [round.to_u64() % n, (round.to_u64() * 7u64) % n]
+        let roots: Vec<Value> = [nodes[todo[0u64]], nodes[todo[1u64]]]
+        while todo.len() > 0u64 {
+            let at = todo[todo.len() - 1u64]
+            todo.truncate(todo.len() - 1u64)
+            if want[at] { continue }
+            want[at] = true
+            for e in edges[at] { todo.push(e) }
+        }
+        collect(mut h, roots)
+        for i in 0u64..n { assert h.is_live(nodes[i]) == want[i] }
+        collect(mut h, roots)
+        for i in 0u64..n { assert h.is_live(nodes[i]) == want[i] }
+    }
+}
+
+test "collect: a million-object chain needs no native recursion" {
+    let h = Heap.new(0u64)
+    let head = NULL
+    for _ in 0u32..1_000_000u32 { head = h.add_cell(head)? }
+    collect(mut h, [head])
+    assert h.is_live(head) && h.is_live(h.cells[head.id().to_u64()])
+    collect(mut h, [])
+    assert h.bytes == base()
+}
+
+test "stress never hands out an id twice" {
+    let h = Heap.new(0u64)
+    h.stress = true
+    assert h.wants_collect()
+    let seen: Vec<Value> = []
+    for _ in 0u32..20u32 {
+        for v in [h.add_array(NULL, [])?, h.add_func(NULL, plain([]))?, h.add_cell(NULL)?, h.add_pair(NULL, NULL)?, text(mut h, "t")?] {
+            assert !seen.contains(v)
+            seen.push(v)
+        }
+        collect(mut h, [])
+        for v in seen { assert !h.is_live(v) }
+    }
+}
+
+test "a script that only makes garbage never runs out, and one that keeps everything does" {
+    let h = Heap.new(4_000_000u64)
+    let held = UNDEF
+    let runs: u64 = 0u64
+    for i in 0u32..200_000u32 {
+        if h.wants_collect() { collect(mut h, [held]); runs += 1u64 }
+        held = h.add_array(NULL, [Value.int(i.to_i32()), held])?
+        h.arrays[h.objs[held.id().to_u64()].data.to_u64()][1u64] = NULL
+    }
+    assert runs > 2u64 && runs < 200u64
+    let refused = false
+    runs = 0u64
+    for _ in 0u32..200_000u32 {
+        if h.wants_collect() { collect(mut h, [held]); runs += 1u64 }
+        match try h.add_array(NULL, [held]) { .Ok(v) => { held = v }, .Err(_) => { refused = true; break } }
+    }
+    assert refused && runs < 60u64 && h.bytes <= 4_000_000u64
+    collect(mut h, [])
+    let _ = h.add_array(NULL, [])?
+}
+
+test "a nearly full heap gives up instead of collecting for every few allocations" {
+    for (percent, survives) in [(90u64, true), (98u64, false)] {
+        let h = Heap.new(4_000_000u64)
+        let held: Vec<Value> = []
+        while h.bytes < 40_000u64 * percent { held.push(h.add_array(NULL, [])?) }
+        let runs: u64 = 0u64
+        let gave_up = false
+        for _ in 0u32..100_000u32 {
+            if h.wants_collect() { collect(mut h, held); runs += 1u64 }
+            if (try h.add_array(NULL, [])).is_ok() { continue }
+            collect(mut h, held)                      // what the core does on Full
+            runs += 1u64
+            if !h.has_room() { gave_up = true; break }
+            let _ = h.add_array(NULL, [])?
+        }
+        assert gave_up != survives && runs < 100u64
+    }
+}
+
+test "handles keep a value, refuse use after release, and refuse another heap" {
+    let h = Heap.new(0u64)
+    let v = h.add_cell(NULL)?
+    let k = h.retain(v)?
+    let copy = k.clone()
+    collect(mut h, [])
+    assert h.held(k)? == v && h.is_live(v)
+    let other = Heap.new(0u64)
+    let _k = other.retain(TRUE)?
+    assert (try other.held(k)).err() is .Some(.WrongVm)
+    h.release_handle(move k)?
+    collect(mut h, [])
+    assert !h.is_live(v) && (try h.held(copy)).err() is .Some(.Released)
+    let again = h.retain(TRUE)?
+    assert h.held(again)? == TRUE && (try h.held(copy)).err() is .Some(.Released)
+    assert (try h.release_handle(move copy)).err() is .Some(.Released) && h.held(again)? == TRUE
+}
+
+test "transitions go when either end dies and stay while both live" {
+    let h = Heap.new(0u64)
+    let a = h.add_object(.Object, NULL, NO_ID)?
+    let b = h.add_object(.Object, NULL, NO_ID)?
+    let c = h.add_object(.Object, NULL, NO_ID)?
+    let parent = h.objs[a.id().to_u64()].shape
+    let kept = h.add_shape(move Shape { proto: NULL, keys: [K_LENGTH], flags: [7u8], dictionary: false })?
+    let gone = h.add_shape(move Shape { proto: NULL, keys: [K_LENGTH], flags: [5u8], dictionary: false })?
+    h.objs[b.id().to_u64()].shape = kept
+    h.objs[c.id().to_u64()].shape = gone
+    h.transitions.insert(transition(parent, 7u64), kept)
+    h.transitions.insert(transition(parent, 5u64), gone)
+    h.transitions.insert(transition(gone, 7u64), kept)
+    h.bytes += 3u64 * MAP_BYTES
+    let charged = h.bytes
+    collect(mut h, [a, b, c])
+    assert h.transitions.len() == 3u64 && h.bytes == charged
+    collect(mut h, [a, b])
+    assert h.transitions.len() == 1u64 && h.transitions.lookup(transition(parent, 7u64)) is .Some(_)
+    collect(mut h, [b])
+    assert h.transitions.len() == 0u64 && h.is_live(b)
+}
+
+test "code marks name exactly the codes of live functions" {
+    let h = Heap.new(0u64)
+    let live: Vec<Value> = []
+    for code in [2u32, 5u32, 9u32, NO_ID] {
+        let f = plain([])
+        f.code = code
+        let v = h.add_func(NULL, move f)?
+        if code != 9u32 { live.push(v) }
+    }
+    collect(mut h, live)
+    for code in 0u32..12u32 { assert h.code_live(code) == (code == 2u32 || code == 5u32) }
+    collect(mut h, [live[1u64]])
+    for code in 0u32..12u32 { assert h.code_live(code) == (code == 5u32) }
+}
+
+priv const BOXES: [Class; 6] = [.Boolean, .Number, .String, .Symbol, .BigInt, .Date]
+
+test "boxes: the wrapped primitive lives and dies with its object" {
+    for class in BOXES {
+        let h = Heap.new(0u64)
+        let _ = h.add_cell(TRUE)?                       // garbage, so the box does not sit on cell 0
+        let inner = text(mut h, "wrapped")?
+        let cell = h.add_cell(inner)?
+        let box = h.add_object(class, NULL, cell.id())?
+        collect(mut h, [box])
+        assert h.is_live(box) && h.is_live(cell) && h.is_live(inner)
+        assert h.objs[box.id().to_u64()].data == cell.id() && h.cells[cell.id().to_u64()] == inner
+        let kept = h.bytes
+        collect(mut h, [box])
+        assert h.bytes == kept
+        h.cells[cell.id().to_u64()] = Value.int(5i32)   // as Date.prototype.setTime does
+        collect(mut h, [box])
+        assert !h.is_live(inner) && h.cells[cell.id().to_u64()] == Value.int(5i32)
+        collect(mut h, [])
+        assert !h.is_live(box) && !h.is_live(cell) && h.bytes == base()
+    }
+}
+
+test "boxes: a freed cell is handed out once, and charged bytes match recounted bytes" {
+    for class in BOXES {
+        let h = Heap.new(0u64)
+        let c = h.add_cell(TRUE)?
+        let _ = h.add_object(class, NULL, c.id())?
+        collect(mut h, [])
+        let roots: Vec<Value> = []
+        for i in 0i32..3i32 {
+            let cell = h.add_cell(Value.int(i))?
+            roots.push(h.add_object(class, NULL, cell.id())?)
+        }
+        let charged = h.bytes
+        collect(mut h, roots)
+        assert h.bytes == charged && h.cells.len() == 3u64
+        for i in 0i32..3i32 {
+            assert h.cells[h.objs[roots[i.to_u64()].id().to_u64()].data.to_u64()] == Value.int(i)
+        }
+    }
+}
+
+test "boxes: an object of the same class without a primitive owns no cell" {
+    for class in BOXES {
+        let h = Heap.new(0u64)
+        let other = h.add_cell(TRUE)?
+        let bare = h.add_object(class, NULL, NO_ID)?
+        collect(mut h, [bare])
+        assert h.is_live(bare) && !h.is_live(other) && h.objs[bare.id().to_u64()].data == NO_ID
+        let kept = h.add_cell(FALSE)?
+        collect(mut h, [kept])
+        assert !h.is_live(bare) && h.is_live(kept) && h.cells[kept.id().to_u64()] == FALSE
     }
 }

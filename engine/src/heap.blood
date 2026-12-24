@@ -6,13 +6,18 @@ namespace hb
 pub struct Full {}
 
 /// Field names and types of Obj and Shape are frozen: the interpreter reads them inline.
+/// data indexes arrays for Class.Array and funcs for Class.Function. For Boolean, Number, String, Symbol, BigInt and
+/// Date it indexes cells, where the wrapped primitive is kept. NO_ID: the object wraps or owns nothing.
 pub struct Obj { shape: u32, data: u32, class: Class, flags: u8, slots: Vec<Value> }
 pub const OF_FIXED: u8 = 1u8      // not extensible
 pub const OF_PROTO: u8 = 2u8      // used as a prototype: a change must bump Heap.proto_epoch
 pub const OF_CALLABLE: u8 = 4u8
+pub const OF_SLOW: u8 = 8u8       // an array whose elements live in its own dictionary shape; its entry in arrays is empty
 
-/// keys[i] lives in slots[i] with attributes flags[i]. An accessor slot holds a cell pair id in Heap.pairs.
-pub struct Shape { proto: Value, keys: Vec<Key>, flags: Vec<u8>, dictionary: bool }
+/// keys[i] lives in slots[i] with attributes flags[i]. An accessor slot holds the value Heap.add_pair returned.
+/// A deleted entry keeps its slot, with key 0 and the slot UNDEF; dead counts them.
+/// index hashes slot numbers for a long key list. object.blood maintains it.
+pub struct Shape { proto: Value, keys: Vec<Key>, flags: Vec<u8>, dictionary: bool, index: Vec<u32> = [], dead: u32 = 0u32 }
 
 /// Obj.data of a Class.Function. code NO_ID: native `native`, or a bound function when target is an object.
 pub struct Func { code: u32, native: u16, cells: Vec<u32>, this: Value, target: Value, bound: Vec<Value>, home: Value }
@@ -32,23 +37,89 @@ pub struct Heap {
     atom_hash: Vec<u32>        // parallel to atoms
     atom_index: Vec<u32>       // open addressing, power of two, 0 is empty
     proto_shapes: Map<u64, u32>  // prototype Value.raw to the shape of an object with no properties
-    proto_epoch: u32, bytes: u64, limit: u64
+    /// (parent shape << 36) | (flags << 32) | Key.raw to the child shape. Weak. object.blood adds entries and charges MAP_BYTES.
+    transitions: Map<u64, u32>
+    code_marks: Vec<bool>      // set for each Func.code the last collection reached; may be shorter than Vm.codes
+    marks: Marks, handles: Vec<Held>, free_arrays: Vec<u32>, free_funcs: Vec<u32>, free_handles: Vec<u32>, serial: u64
+    proto_epoch: u32, bytes: u64, limit: u64, next_collect: u64
+    stress: bool               // collect at every safe point and never reuse an id, so a missing root is caught
 }
+
+/// Which slots of one arena are in use. state[i]: 0 free, else the colour of the last collection that kept it.
+struct Slots { state: Vec<u8>, free: Vec<u32> }
+
+/// Kept apart from the arenas so a payload can be read while colours are written.
+struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, gray: Vec<u64>, color: u8 }
+
+/// One slot of the handle table. gen counts how often the slot was released.
+@derive(Copy)
+struct Held { v: Value, gen: u32, used: bool }
+
+/// Keeps a value alive between calls into the VM. Only this file can make one.
+pub struct Handle { priv vm: u64, priv slot: u32, priv gen: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum HandleError { WrongVm, Released }
 
 /// QuickJS's longest string. The core reports a longer one as `string too long` before calling join.
 pub const MAX_TEXT: u64 = 1073741823u64
 /// Joins up to this many units copy; longer ones make a rope. A starting point, not a measured one.
 const FLAT_JOIN: u64 = 64u64
 const INDEX_BIT: u32 = 0x8000_0000u32
+/// Bytes to allocate before the first collection and at least between later ones. With few survivors, 1 MiB beat
+/// 8 and 32 MiB in a synthetic loop on a CPU with 1.3 MiB of L2 cache. Provisional until measured in the whole VM.
+const MIN_GROWTH: u64 = 1048576u64
+/// Set in the payload of a TAG_CELL value that indexes pairs rather than cells.
+const PAIR_BIT: u64 = 0x1_0000_0000u64
+pub const MAP_BYTES: u64 = 32u64    // one entry of proto_shapes or transitions
+pub const K_LENGTH: Key = Key { raw: 1u32 }
+const ATOM_BYTES: u64 = 20u64   // one atom, its hash and two index entries
+const GRAY_OBJ: u64 = 0u64
+const GRAY_STR: u64 = 1u64
+const GRAY_CELL: u64 = 2u64
+const GRAY_SHAPE: u64 = 3u64
+const GRAY_PAIR: u64 = 4u64
 const STR_BYTES: u64 = std.mem.size_of<Text>() + std.mem.size_of<Str>()
 
 /// memory_bytes 0 means unlimited.
 pub fn Heap.new(memory_bytes: u64) -> Heap {
-    Heap {
+    let limit = if memory_bytes == 0u64 { std.u64.MAX } else { memory_bytes }
+    let h = Heap {
         objs: [], shapes: [], cells: [], texts: [], arrays: [], funcs: [], pairs: []
-        strs: [], atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(256u64, 0u32), proto_shapes: Map.new()
-        proto_epoch: 0u32, bytes: 0u64, limit: if memory_bytes == 0u64 { std.u64.MAX } else { memory_bytes }
+        strs: [], atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(256u64, 0u32), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
+        marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), gray: [], color: 1u8 }
+        handles: [], free_arrays: [], free_funcs: [], free_handles: [], serial: std.sync.next_unique_id()
+        proto_epoch: 0u32, bytes: 0u64, limit: std.u64.MAX, next_collect: std.num.min(MIN_GROWTH, limit / 2u64), stress: false
     }
+    let _ = try h.add_fixed_atoms()   // cannot fail: the limit applies only from here on
+    h.limit = limit
+    h
+}
+
+/// In the order of the K_ constants.
+fn Heap.add_fixed_atoms(mut h: Heap) fails { Full } {
+    for name in ["length"] {
+        let v = h.add_text(move Text.Latin1(std.bytes.of_str(name)))?
+        let _ = h.key(v)?
+    }
+}
+
+fn Slots.new() -> Slots { Slots { state: [], free: [] } }
+
+/// Store x in a free slot, or in a new one at the end.
+@inline
+fn Slots.put<T: std.Storable>(mut s: Slots, mut items: Vec<T>, color: u8, move x: T) -> u32 {
+    let n = s.free.len()
+    if n == 0u64 {
+        items.push(move x)
+        s.state.push(color)
+        return (items.len() - 1u64).to_u32()
+    }
+    let id = s.free[n - 1u64]
+    s.free.truncate(n - 1u64)
+    items[id.to_u64()] = move x
+    s.state[id.to_u64()] = color
+    id
 }
 
 /// Account for n bytes. Fails past the limit and changes nothing.
@@ -65,9 +136,13 @@ pub fn Heap.add_text(mut h: Heap, move t: Text) -> Value fails { Full } {
     let len = t.len()
     if len > MAX_TEXT { fail Full {} }
     h.charge(STR_BYTES + t.heap_bytes())?
-    h.texts.push(move t)
-    h.strs.push(Str { len: len.to_u32(), left: NO_ID, right: NO_ID, key: 0u32 })
-    Value { raw: (TAG_STR << 48u64) | (h.strs.len() - 1u64) }
+    h.put_str(move t, Str { len: len.to_u32(), left: NO_ID, right: NO_ID, key: 0u32 })
+}
+
+fn Heap.put_str(mut h: Heap, move t: Text, s: Str) -> Value {
+    let id = h.marks.strs.put(mut h.texts, h.marks.color, move t)
+    if id.to_u64() == h.strs.len() { h.strs.push(s) } else { h.strs[id.to_u64()] = s }
+    Value { raw: (TAG_STR << 48u64) | id.to_u64() }
 }
 
 /// Length without flattening.
@@ -87,9 +162,7 @@ pub fn Heap.join(mut h: Heap, a: Value, b: Value) -> Value fails { Full } {
     // Only the node is charged now, but a string that could never be flattened within the limit is refused.
     if h.bytes > h.limit || n > h.limit - h.bytes { fail Full {} }
     h.charge(STR_BYTES)?
-    h.texts.push(Text.Latin1([]))
-    h.strs.push(Str { len: n.to_u32(), left: a.id(), right: b.id(), key: 0u32 })
-    Value { raw: (TAG_STR << 48u64) | (h.strs.len() - 1u64) }
+    h.put_str(Text.Latin1([]), Str { len: n.to_u32(), left: a.id(), right: b.id(), key: 0u32 })
 }
 
 /// Precondition: is_str. Flattens a rope first. To read two strings at once, call this on each and then use Heap.flat.
@@ -167,7 +240,7 @@ fn Heap.atom(mut h: Heap, v: Value) -> u32 fails { Full } {
         if h.atom_hash[a.to_u64()] == hash && h.texts[h.atoms[a.to_u64()].id().to_u64()].eq(h.texts[v.id().to_u64()]) { return a }
         at = (at + 1u64) & mask
     }
-    h.charge(20u64)?   // one atom, its hash and two index entries
+    h.charge(ATOM_BYTES)?
     let a = h.atoms.len().to_u32()
     h.atoms.push(v)
     h.atom_hash.push(hash)
@@ -199,17 +272,32 @@ pub fn Heap.key_value(mut h: Heap, k: Key) -> Value fails { Full } {
 
 pub fn Heap.add_cell(mut h: Heap, v: Value) -> Value fails { Full } {
     h.charge(8u64)?
-    h.cells.push(v)
-    Value { raw: (TAG_CELL << 48u64) | (h.cells.len() - 1u64) }
+    let id = h.marks.cells.put(mut h.cells, h.marks.color, v)
+    Value { raw: (TAG_CELL << 48u64) | id.to_u64() }
+}
+
+/// The slot value of an accessor property. Its getter and setter are h.pairs[value.id()]; UNDEF where absent.
+pub fn Heap.add_pair(mut h: Heap, getter: Value, setter: Value) -> Value fails { Full } {
+    h.charge(16u64)?
+    let id = h.marks.pairs.put(mut h.pairs, h.marks.color, (getter, setter))
+    Value { raw: (TAG_CELL << 48u64) | PAIR_BIT | id.to_u64() }
+}
+
+fn Shape.heap_bytes(s: Shape) -> u64 { std.mem.size_of<Shape>() + (s.keys.cap() * 4u64) + s.flags.cap() + (s.index.cap() * 4u64) }
+
+/// Every shape is created here, so a freed id can be reused.
+pub fn Heap.add_shape(mut h: Heap, move s: Shape) -> u32 fails { Full } {
+    h.charge(s.heap_bytes())?
+    h.marks.shapes.put(mut h.shapes, h.marks.color, move s)
 }
 
 /// The shape of an object with this prototype and no properties. Marks the prototype OF_PROTO.
 pub fn Heap.proto_shape(mut h: Heap, proto: Value) -> u32 fails { Full } {
     if h.proto_shapes.lookup(proto.raw) is .Some(s) { return s }
-    h.charge(std.mem.size_of<Shape>() + 32u64)?
+    let shape = Shape { proto, keys: [], flags: [], dictionary: false }
+    h.charge(shape.heap_bytes() + MAP_BYTES)?
+    let s = h.marks.shapes.put(mut h.shapes, h.marks.color, move shape)
     if proto.is_obj() { h.objs[proto.id().to_u64()].flags = h.objs[proto.id().to_u64()].flags | OF_PROTO }
-    let s = h.shapes.len().to_u32()
-    h.shapes.push(Shape { proto, keys: [], flags: [], dictionary: false })
     h.proto_shapes.insert(proto.raw, s)
     s
 }
@@ -223,19 +311,251 @@ pub fn Heap.add_object(mut h: Heap, class: Class, proto: Value, data: u32) -> Va
 fn Heap.place(mut h: Heap, class: Class, proto: Value, data: u32, flags: u8, extra: u64) -> Value fails { Full } {
     let shape = h.proto_shape(proto)?
     h.charge(std.mem.size_of<Obj>() + extra)?
-    h.objs.push(Obj { shape, data, class, flags, slots: [] })
-    Value { raw: (TAG_OBJ << 48u64) | (h.objs.len() - 1u64) }
+    let id = h.marks.objs.put(mut h.objs, h.marks.color, move Obj { shape, data, class, flags, slots: [] })
+    Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }
 }
 
+fn array_bytes(items: Vec<Value>) -> u64 { 24u64 + (items.cap() * 8u64) }
+fn Func.heap_bytes(f: Func) -> u64 { std.mem.size_of<Func>() + (f.cells.cap() * 4u64) + (f.bound.cap() * 8u64) }
+
 pub fn Heap.add_array(mut h: Heap, proto: Value, move items: Vec<Value>) -> Value fails { Full } {
-    let v = h.place(.Array, proto, h.arrays.len().to_u32(), 0u8, 24u64 + (items.cap() * 8u64))?
-    h.arrays.push(move items)
+    let reused = h.free_arrays.len() > 0u64
+    let data = if reused { h.free_arrays[h.free_arrays.len() - 1u64] } else { h.arrays.len().to_u32() }
+    let v = h.place(.Array, proto, data, 0u8, array_bytes(items))?
+    if reused {
+        h.free_arrays.truncate(h.free_arrays.len() - 1u64)
+        h.arrays[data.to_u64()] = move items
+    } else {
+        h.arrays.push(move items)
+    }
     v
 }
 
 pub fn Heap.add_func(mut h: Heap, proto: Value, move f: Func) -> Value fails { Full } {
-    let extra = std.mem.size_of<Func>() + (f.cells.cap() * 4u64) + (f.bound.cap() * 8u64)
-    let v = h.place(.Function, proto, h.funcs.len().to_u32(), OF_CALLABLE, extra)?
-    h.funcs.push(move f)
+    let reused = h.free_funcs.len() > 0u64
+    let data = if reused { h.free_funcs[h.free_funcs.len() - 1u64] } else { h.funcs.len().to_u32() }
+    let v = h.place(.Function, proto, data, OF_CALLABLE, f.heap_bytes())?
+    if reused {
+        h.free_funcs.truncate(h.free_funcs.len() - 1u64)
+        h.funcs[data.to_u64()] = move f
+    } else {
+        h.funcs.push(move f)
+    }
     v
+}
+
+// Handles
+
+pub fn Heap.retain(mut h: Heap, v: Value) -> Handle fails { Full } {
+    if h.free_handles.len() > 0u64 {
+        let slot = h.free_handles[h.free_handles.len() - 1u64]
+        h.free_handles.truncate(h.free_handles.len() - 1u64)
+        let gen = h.handles[slot.to_u64()].gen
+        h.handles[slot.to_u64()] = Held { v, gen, used: true }
+        return Handle { vm: h.serial, slot, gen }
+    }
+    h.charge(std.mem.size_of<Held>())?
+    h.handles.push(Held { v, gen: 0u32, used: true })
+    Handle { vm: h.serial, slot: (h.handles.len() - 1u64).to_u32(), gen: 0u32 }
+}
+
+pub fn Heap.held(h: Heap, k: Handle) -> Value fails { HandleError } {
+    if k.vm != h.serial { fail HandleError.WrongVm }
+    let s = h.handles[k.slot.to_u64()]
+    if !s.used || s.gen != k.gen { fail HandleError.Released }
+    s.v
+}
+
+/// A cloned handle is refused after this, even once the slot is used again.
+pub fn Heap.release_handle(mut h: Heap, move k: Handle) fails { HandleError } {
+    let _ = h.held(k)?
+    // A slot at the last generation is retired rather than wrapped, so no old handle can match it.
+    let last = k.gen == std.u32.MAX
+    h.handles[k.slot.to_u64()] = Held { v: UNDEF, gen: if last { k.gen } else { k.gen + 1u32 }, used: false }
+    if !last { h.free_handles.push(k.slot) }
+}
+
+// Collection. The core calls begin, marks every root, then calls finish. Nothing else frees anything.
+
+@inline pub fn Heap.wants_collect(h: Heap) -> bool { h.bytes >= h.next_collect || h.stress }
+
+/// After a collection forced by Full: is it worth retrying? Not past 31/32 of the limit, so a nearly full heap runs
+/// out of memory instead of collecting for every few allocations.
+pub fn Heap.has_room(h: Heap) -> bool { h.bytes <= h.limit - (h.limit / 32u64) }
+
+/// For tests and stress assertions: does v name a slot still in use? True for a value that is not a reference.
+pub fn Heap.is_live(h: Heap, v: Value) -> bool {
+    let i = v.id().to_u64()
+    if v.is_obj() { return h.marks.objs.state[i] != 0u8 }
+    if v.is_str() { return h.marks.strs.state[i] != 0u8 }
+    if v.raw >> 48u64 != TAG_CELL { return true }
+    if v.raw & PAIR_BIT != 0u64 { h.marks.pairs.state[i] != 0u8 } else { h.marks.cells.state[i] != 0u8 }
+}
+
+pub fn Heap.begin(mut h: Heap) {
+    h.marks.color = 3u8 - h.marks.color
+    h.code_marks.clear()
+    // Atoms are never freed in this version.
+    for a in h.atoms { h.marks.value(a) }
+    for s in h.handles { h.marks.value(s.v) }
+}
+
+@inline pub fn Heap.mark(mut h: Heap, v: Value) { h.marks.value(v) }
+pub fn Heap.mark_key(mut h: Heap, k: Key) { if k.raw < INDEX_BIT { h.marks.value(h.atoms[k.raw.to_u64()]) } }
+/// After finish: did a live function use this code? The caller must also keep the children of every code it keeps.
+pub fn Heap.code_live(h: Heap, code: u32) -> bool { code.to_u64() < h.code_marks.len() && h.code_marks[code.to_u64()] }
+pub fn Heap.mark_all(mut h: Heap, vs: [Value]) { for v in vs { h.marks.value(v) } }
+
+/// Colours the slot and queues it once. A free slot here means a root or an edge was missed earlier: stop at once.
+@inline
+fn Marks.id(mut s: Slots, mut gray: Vec<u64>, color: u8, kind: u64, id: u32) {
+    let old = s.state[id.to_u64()]
+    if old == color { return }
+    assert old != 0u8
+    s.state[id.to_u64()] = color
+    gray.push((kind << 32u64) | id.to_u64())
+}
+
+@inline
+fn Marks.value(mut m: Marks, v: Value) {
+    let tag = v.raw >> 48u64
+    if tag < TAG_CELL { return }
+    if tag == TAG_OBJ { Marks.id(mut m.objs, mut m.gray, m.color, GRAY_OBJ, v.id()) }
+    else if tag == TAG_STR { Marks.id(mut m.strs, mut m.gray, m.color, GRAY_STR, v.id()) }
+    else if tag == TAG_CELL {
+        if v.raw & PAIR_BIT != 0u64 { Marks.id(mut m.pairs, mut m.gray, m.color, GRAY_PAIR, v.id()) }
+        else { Marks.id(mut m.cells, mut m.gray, m.color, GRAY_CELL, v.id()) }
+    }
+}
+
+/// Traces from the marked roots, frees the rest and recomputes bytes from what is left, so nothing ever subtracts.
+pub fn Heap.finish(mut h: Heap) {
+    let bytes: u64 = ((h.atoms.len() - 1u64) * ATOM_BYTES) + (h.handles.len() * std.mem.size_of<Held>())
+    while h.marks.gray.len() > 0u64 {
+        let g = h.marks.gray[h.marks.gray.len() - 1u64]
+        h.marks.gray.truncate(h.marks.gray.len() - 1u64)
+        let i = g & 0xffff_ffffu64
+        let kind = g >> 32u64
+        if kind == GRAY_OBJ {
+            bytes += std.mem.size_of<Obj>() + (h.objs[i].slots.cap() * 8u64)
+            Marks.id(mut h.marks.shapes, mut h.marks.gray, h.marks.color, GRAY_SHAPE, h.objs[i].shape)
+            for v in h.objs[i].slots { h.marks.value(v) }
+            if h.objs[i].data != NO_ID { bytes += h.trace_data(h.objs[i].class, h.objs[i].data.to_u64()) }
+        } else if kind == GRAY_STR {
+            bytes += STR_BYTES + h.texts[i].heap_bytes()
+            let s = h.strs[i]
+            if s.left != NO_ID {
+                Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, s.left)
+                Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, s.right)
+            }
+        } else if kind == GRAY_CELL {
+            bytes += 8u64
+            h.marks.value(h.cells[i])
+        } else if kind == GRAY_SHAPE {
+            bytes += h.shapes[i].heap_bytes()
+            h.marks.value(h.shapes[i].proto)
+        } else {
+            bytes += 16u64
+            h.marks.value(h.pairs[i].0)
+            h.marks.value(h.pairs[i].1)
+        }
+    }
+    h.sweep()
+    bytes += (h.proto_shapes.len() + h.transitions.len()) * MAP_BYTES
+    h.bytes = bytes
+    // Collect again once the heap doubles, but before half the remaining room is used, and never for less than 1/32
+    // of the limit. See has_room.
+    let room = std.num.max((h.limit - std.num.min(bytes, h.limit)) / 2u64, h.limit / 32u64)
+    h.next_collect = bytes + std.num.min(std.num.max(bytes, MIN_GROWTH), room)
+}
+
+/// An array or a function entry belongs to one object, so it has no colour of its own and free_data frees it.
+/// A class that starts using data must be added here and in free_data; until then it stops here.
+fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
+    match class {
+        .Array => {
+            for v in h.arrays[d] { h.marks.value(v) }
+            array_bytes(h.arrays[d])
+        }
+        .Function => {
+            for c in h.funcs[d].cells { Marks.id(mut h.marks.cells, mut h.marks.gray, h.marks.color, GRAY_CELL, c) }
+            for v in h.funcs[d].bound { h.marks.value(v) }
+            h.marks.value(h.funcs[d].this)
+            h.marks.value(h.funcs[d].target)
+            h.marks.value(h.funcs[d].home)
+            let code = h.funcs[d].code
+            if code != NO_ID {
+                while h.code_marks.len() <= code { h.code_marks.push(false) }
+                h.code_marks[code.to_u64()] = true
+            }
+            h.funcs[d].heap_bytes()
+        }
+        .Boolean | .Number | .String | .Symbol | .BigInt | .Date => {
+            // The cell is counted and traced when it leaves the gray list.
+            Marks.id(mut h.marks.cells, mut h.marks.gray, h.marks.color, GRAY_CELL, d.to_u32())
+            0u64
+        }
+        _ => { assert false; 0u64 }
+    }
+}
+
+fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
+    match class {
+        .Array => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
+        .Function => {
+            h.funcs[d.to_u64()].cells = []
+            h.funcs[d.to_u64()].bound = []
+            if !h.stress { h.free_funcs.push(d) }
+        }
+        // Cells have a colour, so sweep frees this one. Freeing it here too would hand its id out twice.
+        .Boolean | .Number | .String | .Symbol | .BigInt | .Date => {}
+        _ => { assert false }
+    }
+}
+
+/// True when slot i was in use and the last trace did not reach it. It is free afterwards.
+@inline
+fn Slots.reap(mut s: Slots, i: u64, color: u8, keep_id: bool) -> bool {
+    if s.state[i] == color || s.state[i] == 0u8 { return false }
+    s.state[i] = 0u8
+    if !keep_id { s.free.push(i.to_u32()) }
+    true
+}
+
+fn Heap.sweep(mut h: Heap) {
+    let color = h.marks.color
+    let stress = h.stress
+    for i in 0u64..h.objs.len() {
+        if h.marks.objs.reap(i, color, stress) {
+            if h.objs[i].data != NO_ID { h.free_data(h.objs[i].class, h.objs[i].data) }
+            // The dead shape id makes any later inline use of this object trap.
+            h.objs[i] = move Obj { shape: NO_ID, data: NO_ID, class: .Object, flags: 0u8, slots: [] }
+        }
+    }
+    for i in 0u64..h.strs.len() { if h.marks.strs.reap(i, color, stress) { h.texts[i] = Text.Latin1([]) } }
+    for i in 0u64..h.cells.len() { let _ = h.marks.cells.reap(i, color, stress) }
+    for i in 0u64..h.pairs.len() { let _ = h.marks.pairs.reap(i, color, stress) }
+    let shapes_died = false
+    for i in 0u64..h.shapes.len() {
+        if h.marks.shapes.reap(i, color, stress) {
+            shapes_died = true
+            h.shapes[i] = move Shape { proto: NULL, keys: [], flags: [], dictionary: false }
+        }
+    }
+    if shapes_died {
+        // A live shape keeps its prototype alive, so dropping dead shapes also drops every dead prototype id.
+        let protos: Map<u64, u32> = Map.new()
+        for i in 0u64..h.proto_shapes.len() {
+            let s = h.proto_shapes.values_view()[i]
+            if h.marks.shapes.state[s.to_u64()] == color { protos.insert(h.proto_shapes.keys_view()[i], s) }
+        }
+        h.proto_shapes = move protos
+        let moves: Map<u64, u32> = Map.new()
+        for i in 0u64..h.transitions.len() {
+            let from = h.transitions.keys_view()[i]
+            let to = h.transitions.values_view()[i]
+            if h.marks.shapes.state[from >> 36u64] == color && h.marks.shapes.state[to.to_u64()] == color { moves.insert(from, to) }
+        }
+        h.transitions = move moves
+    }
 }
