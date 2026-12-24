@@ -32,6 +32,7 @@ UPSTREAM = {
     "default-arrow-template.js": ["exit", "stdout", "error"],
     "dynamic-error-order.js": ["stdout"],
     "error_messages.js": ["stdout"],
+    "eval_completion.js": ["stdout"],
     "for-await-errors.js": ["stdout"],
     "generator_messages.js": ["stdout"],
     "host_globals.js": ["stdout"],

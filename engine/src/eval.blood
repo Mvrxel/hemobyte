@@ -1,0 +1,401 @@
+/// eval. Its code is compiled as a function inside the caller: the caller's variables are its captures. In sloppy code
+/// it can also add variables to the function around it. Such a function keeps an object for them, and names that are
+/// looked up across that function try the object first.
+namespace hb
+
+struct EnvName { is: Visible, text: Vec<u8> }
+
+/// The code around an eval, innermost name first. An indirect eval sees only the global scope.
+struct Env { names: Vec<EnvName> = [], owner: u32 = 0u32, script: bool = true, strict: bool = false, direct: bool = false }
+
+// Parsing
+
+/// In a sloppy eval, top-level var and function declarations belong to the code around it. No name resolves to them here.
+fn Tree.moves_out(t: Tree, b: u32) -> bool {
+    let bind = t.binds[b.to_u64()]
+    t.eval && bind.scope == 0u32 && (bind.kind is .Var | .Func) && (t.funs[0u64].flags & CF_STRICT) == 0u32
+}
+
+/// Put the names around an eval in scopes outside its own. Each scope but the outermost ends with a function's added
+/// variables, because those hide everything further out. `this` and its like come from outside, as in an arrow function.
+fn Parser.surround(mut p: Parser, env: Env) fails { Diag } {
+    p.tree.eval = true
+    p.strict = env.strict
+    p.tree.funs[0u64].name = p.lex.intern(std.bytes.of_str("<eval>"))?
+    if !env.direct { return }
+    p.tree.funs[0u64].flags = CF_ARROW
+    p.tree.funs[0u64].parent = 1u32
+    p.tree.funs.push(Fun {
+        flags: env.owner, name: NO_ID, parent: NO_ID, scope: 0u32, at: 0u32, end: 0u32, params: 0u32, param_count: 0u32, body: 0u32, body_count: 0u32
+        body_scope: NO_ID, length: 0u16, simple: true, declared: false, script: env.script, args: false, shares: false
+    })
+    let scope = NO_ID
+    let i = env.names.len()
+    while i > 0u64 {
+        i -= 1u64
+        let v = env.names[i].is
+        if scope == NO_ID || (v.kind is .Vars | .With) {
+            p.tree.scopes.push(Scope { kind: .Env, parent: scope, func: 1u32, first: NO_ID, count: 0u32, bloom: 0u64, hoist_first: NO_ID, hoist_last: NO_ID })
+            scope = (p.tree.scopes.len() - 1u64).to_u32()
+        }
+        let name = if v.name < NAME_THIS { p.lex.intern(env.names[i].text.clone())? } else { v.name }
+        if v.name < NAME_THIS && env.names[i].text[0u64] == '#' { p.class_depth = 1u32 }
+        // Whether a lexical name is initialized only shows when the code runs.
+        let b = p.add_bind(scope, name, v.kind, NO_ID)
+        p.tree.binds[b.to_u64()].captured = true
+        p.tree.binds[b.to_u64()].tdz = v.early
+        p.tree.binds[b.to_u64()].slot = p.tree.env.len().to_u32()
+        p.tree.env.push(v.at)
+        if v.kind is .Vars | .With { p.tree.scopes[scope.to_u64()].vars = b; p.adds_vars = true }
+    }
+    p.tree.scopes[0u64].parent = scope
+    p.tree.funs[1u64].scope = scope
+}
+
+/// Find the private names that an eval uses outside any class of its own.
+fn Parser.resolve_outer_private(mut p: Parser) fails { Diag } {
+    let s = p.tree.scopes[0u64].parent
+    while s != NO_ID {
+        p.scope = s
+        s = p.tree.scopes[s.to_u64()].parent
+        if s == NO_ID { p.class_depth = 0u32 }
+        p.resolve_private(0u64)?
+    }
+    p.scope = 0u32
+}
+
+/// Let a direct eval use every name around it. Each needs a cell, and the implicit ones a binding.
+fn Parser.expose(mut p: Parser, r: Ref) {
+    p.tree.nodes[r.node.to_u64()].d = r.scope
+    let s = r.scope
+    while p.tree.scopes[s.to_u64()].kind != .Function { s = p.tree.scopes[s.to_u64()].parent }
+    let f = p.tree.scopes[s.to_u64()].func
+    let fun = p.tree.funs[f.to_u64()]
+    if !fun.script && (fun.flags & CF_STRICT) == 0u32 && p.tree.scopes[s.to_u64()].vars == NO_ID {
+        p.tree.scopes[s.to_u64()].vars = p.add_bind(s, NAME_VARS, .Vars, 0u32)
+        p.adds_vars = true
+    }
+    let owner = p.tree.funs[p.tree.owner(f).to_u64()]
+    let _ = p.find_binding(s, NAME_THIS)
+    if !owner.script { let _ = p.find_binding(s, NAME_NEW_TARGET) }
+    if (owner.flags & (CF_METHOD | CF_CTOR | CF_GETTER | CF_SETTER)) != 0u32 { let _ = p.find_binding(s, NAME_HOME) }
+    if (owner.flags & CF_FIELDS) == 0u32 {
+        let b = p.find_binding(s, T_ARGUMENTS)
+        if b != NO_ID && p.tree.binds[b.to_u64()].kind == .Args { p.tree.funs[p.tree.scopes[p.tree.binds[b.to_u64()].scope.to_u64()].func.to_u64()].shares = true }
+    }
+    s = r.scope
+    while s != NO_ID {
+        let b = p.tree.scopes[s.to_u64()].first
+        while b != NO_ID {
+            if p.tree.binds[b.to_u64()].kind != .Passed { p.tree.binds[b.to_u64()].captured = true }
+            b = p.tree.binds[b.to_u64()].next
+        }
+        s = p.tree.scopes[s.to_u64()].parent
+    }
+}
+/// The function that `this` means in function f.
+fn Tree.owner(t: Tree, f: u32) -> u32 {
+    let i = f
+    while (t.funs[i.to_u64()].flags & CF_ARROW) != 0u32 { i = t.funs[i.to_u64()].parent }
+    i
+}
+
+// Calls
+
+/// Each direct eval site can expose every local name. Bound the work even without a memory limit.
+const MAX_EXPOSED: u64 = 0x10_0000u64
+
+/// Describe the code around the direct eval at node n, and return the description's index.
+fn Emitter.eval_site(mut e: Emitter, n: Node, args: u32) -> u8 fails { Diag } {
+    if e.f.out.evals.len() == 256u64 { fail e.unsupported(n.at, "function with more than 256 direct evals") }
+    // An eval among parameters that have their own scope cannot redeclare them.
+    let params = n.d
+    while e.tree.scopes[params.to_u64()].kind != .Function { params = e.tree.scopes[params.to_u64()].parent }
+    let f = e.tree.funs[e.f.fun.to_u64()]
+    if f.body_scope == NO_ID || f.scope != params { params = NO_ID }
+    let owner = e.tree.funs[e.tree.owner(e.f.fun).to_u64()]
+    let fields = if (owner.flags & CF_DERIVED) != 0u32 { e.fields_around(owner.scope) } else { NO_ID }
+    let names: Vec<Visible> = []
+    let seen: Map<u32, bool> = Map.new()
+    let s = n.d
+    while s != NO_ID {
+        let x = e.tree.scopes[s.to_u64()]
+        // QuickJS adds the implicit names after the object, so a var of the same name in an eval makes a new variable.
+        for implicit in [false, true] {
+            let b = x.first
+            while b != NO_ID {
+                let bind = e.tree.binds[b.to_u64()]
+                let after = x.kind != .Env && s != params && (bind.kind is .Args | .Own | .This | .NewTarget | .Home)
+                if after == implicit && !(bind.kind is .Passed | .Vars | .With) && !(seen.lookup(bind.name) is .Some(_)) {
+                    let early = bind.kind == .Param && (if x.kind == .Env { bind.tdz } else { s == params && n.at < bind.at })
+                    if early && x.kind == .Env && e.f.fun != 0u32 { fail e.unsupported(n.at, "eval closure over a later parameter") }
+                    if e.visible(b, fields) is .Some(v) {
+                        let kind: Bk = if s == params && !early && (bind.kind is .Param | .Args) { .Let } else { v.kind }
+                        seen.insert(bind.name, true)
+                        names.push(Visible { kind, early, ..v })
+                    }
+                }
+                b = bind.next
+            }
+            if !implicit && x.vars != NO_ID { if e.visible(x.vars, NO_ID) is .Some(v) { names.push(v) } }
+        }
+        s = x.parent
+    }
+    e.exposed += names.len()
+    e.bytes += std.mem.size_of<EvalSite>() + names.cap() * std.mem.size_of<Visible>()
+    if e.exposed > MAX_EXPOSED || e.bytes > e.tree.room { fail out_of_memory() }
+    e.f.out.evals.push(EvalSite { names: move names, args, owner: owner.flags, script: owner.script })
+    (e.f.out.evals.len() - 1u64).to_u8()
+}
+/// Binding b as an eval sees it. .None for a script's own names, which are looked up while running, and hidden ones.
+fn Emitter.visible(mut e: Emitter, b: u32, fields: u32) -> Option<Visible> {
+    let bind = e.tree.binds[b.to_u64()]
+    if e.tree.moves_out(b) || bind.name == NAME_FIELDS && b != fields { return .None }
+    if bind.name < NAME_THIS && e.tree.texts[bind.name.to_u64()].len() == 0u64 { return .None }
+    let at = match e.locate(b) {
+        .Cell(r) => Capture { from_register: true, index: r.to_u32() }
+        .Cap(i) => Capture { from_register: false, index: i }
+        _ => return .None
+    }
+    let name = if bind.name < NAME_THIS { e.text(bind.name).to_u32() } else { bind.name }
+    .Some(Visible { name, kind: bind.kind, at })
+}
+/// The field initializer that super() runs for the constructor whose names are in ctor_scope.
+fn Emitter.fields_around(e: Emitter, ctor_scope: u32) -> u32 {
+    let scope = e.tree.scopes[ctor_scope.to_u64()]
+    if scope.kind != .Env { return e.fields_binding(scope.parent) }
+    // The names around an eval include no other class's.
+    let s = e.tree.scopes[0u64].parent
+    while s != NO_ID {
+        let b = e.fields_binding(s)
+        if b != NO_ID { return b }
+        s = e.tree.scopes[s.to_u64()].parent
+    }
+    NO_ID
+}
+
+// Names
+
+/// Try eval and `with` objects between name n and its binding, innermost first. WithRef retains the matching object
+/// in r for a call or assignment. All other uses do the operation now and jump past the ordinary code.
+fn Emitter.added(mut e: Emitter, n: Node, use: Op, r: u8) -> Vec<u32> fails { Diag } {
+    let done: Vec<u32> = []
+    if n.c == NO_ID || !(n.kind is .Ident | .WithName) { return done }
+    let home = NO_ID
+    let own = NO_ID
+    if n.b != NO_ID {
+        let bind = e.tree.binds[n.b.to_u64()]
+        home = bind.scope
+        // In a function's own code these two come first.
+        if bind.kind is .Args | .Own { own = e.tree.scopes[home.to_u64()].func }
+    }
+    let s = n.c
+    while s != NO_ID && s != home {
+        let x = e.tree.scopes[s.to_u64()]
+        s = x.parent
+        if x.vars == NO_ID { continue }
+        let object = e.tree.binds[x.vars.to_u64()].kind == .With
+        if !object && x.kind != .Env && x.func == own { continue }
+        let mark = e.f.top
+        let vars = if use == .WithRef { r } else { e.alloc()? }
+        e.at = n.at
+        e.load_vars(x.vars, vars)
+        let site = e.site(n.a)
+        let next = if object {
+            e.op1(.WithRef, vars, site)
+            e.op(.JumpNullish, vars, 0u8, 0u8, 0i32)
+        } else {
+            let found = e.alloc()?
+            let name = e.text(n.a)
+            e.op1(.LoadConst, found, name)
+            e.op3(.In, found, found, vars)
+            e.op(.JumpFalse, found, 0u8, 0u8, 0i32)
+        }
+        let _ = match use {
+            .WithRef => NO_ID
+            .SetField => e.op(if object { .WithSet } else { .SetField }, vars, r, 0u8, site)
+            .DelField => e.op(.DelField, r, vars, 0u8, site)
+            _ => e.op(if object { .WithGet } else { .GetField }, r, vars, 0u8, site)
+        }
+        if use == .TypeOf { e.op3(.TypeOf, r, r, 0u8) }
+        let j = e.jump()
+        done.push(j)
+        e.patch(next)
+        e.f.top = mark
+    }
+    done
+}
+/// Captured object environments live in cells. An uncaptured `with` only needs a register.
+fn Emitter.load_vars(mut e: Emitter, b: u32, dst: u8) {
+    match e.locate(b) {
+        .Reg(r) => e.move_to(dst, r)
+        .Cell(r) => e.op3(.CellGet, dst, r, 0u8)
+        .Cap(i) => e.op1(.CapGet, dst, i.to_i32())
+        _ => {}
+    }
+}
+
+// The program
+
+fn Emitter.eval_program(mut e: Emitter, f: Fun) fails { Diag } {
+    let r = e.alloc()?
+    e.f.result = r.to_u32()
+    e.misc(r, M_UNDEF)
+    let names: Vec<u32> = []
+    let b = e.tree.scopes[0u64].first
+    while b != NO_ID { if e.tree.moves_out(b) { names.push(b) }; b = e.tree.binds[b.to_u64()].next }
+    // Check every name before creating any.
+    for i in 0u64..names.len() { e.check_outside(names[names.len() - 1u64 - i]) }
+    for i in 0u64..names.len() {
+        let bind = e.tree.binds[names[names.len() - 1u64 - i].to_u64()]
+        let to = e.outside(bind.name)
+        e.at = bind.at
+        if to == NO_ID { let s = e.site(bind.name); let _ = e.op(.DeclareVar, 0u8, 1u8, 0u8, s) }
+        else { e.reset_added(bind.name, to)? }
+    }
+    e.implicit_names(f, 0u8)?
+    e.enter(f.scope)?
+    for i in names { let bind = e.tree.binds[i.to_u64()]; if bind.tdz { e.reset_added(bind.name, e.outside(bind.name))? } }
+    e.statements(f.body, f.body_count)?
+    e.op1(.Return, r, 0i32)
+}
+/// Where a sloppy eval's var or function goes: the binding that the innermost function around it already has, the object
+/// for that function's added variables, or NO_ID for the global object.
+fn Emitter.outside(e: Emitter, name: u32) -> u32 {
+    let s = e.tree.scopes[0u64].parent
+    while s != NO_ID {
+        let x = e.tree.scopes[s.to_u64()]
+        let b = x.first
+        while b != NO_ID {
+            if e.tree.binds[b.to_u64()].name == name { return b }
+            b = e.tree.binds[b.to_u64()].next
+        }
+        if x.vars == NO_ID || e.tree.binds[x.vars.to_u64()].kind != .With { return x.vars }
+        s = x.parent
+    }
+    NO_ID
+}
+fn Emitter.check_outside(mut e: Emitter, b: u32) {
+    let bind = e.tree.binds[b.to_u64()]
+    let to = e.outside(bind.name)
+    e.at = bind.at
+    if to == NO_ID { let s = e.site(bind.name); let _ = e.op(if bind.kind == .Func { .DeclareFunc } else { .DeclareVar }, 0u8, 2u8, 0u8, s); return }
+    let old = e.tree.binds[to.to_u64()]
+    if !is_lexical(old.kind) && !(old.kind == .Param && old.tdz) { return }
+    let m = std.bytes.Bytes.new()
+    m.push_str("redeclaration of '")
+    e.tree.texts[bind.name.to_u64()].push_utf8(mut m)
+    m.push_str("'")
+    e.throw_error(.Syntax, std.text.from_utf8_lossy(m.view_of()))
+}
+/// As in QuickJS, each var declaration makes an added variable undefined again.
+fn Emitter.reset_added(mut e: Emitter, name: u32, to: u32) fails { Diag } {
+    if to == NO_ID || e.tree.binds[to.to_u64()].kind != .Vars { return }
+    let mark = e.f.top
+    let v = e.alloc()?
+    e.misc(v, M_UNDEF)
+    e.add_variable(name, to, v)?
+    e.f.top = mark
+}
+fn Emitter.add_variable(mut e: Emitter, name: u32, to: u32, v: u8) fails { Diag } {
+    let vars = e.alloc()?
+    e.load_vars(to, vars)
+    let s = e.site(name)
+    let _ = e.op(.DefField, vars, v, 0u8, s)
+}
+/// Declare a sloppy eval's top-level function, whose closure is in r[f].
+fn Emitter.function_outside(mut e: Emitter, name: u32, f: u8) fails { Diag } {
+    let to = e.outside(name)
+    if to == NO_ID { let s = e.site(name); let _ = e.op(.DeclareFunc, f, 1u8, 0u8, s) }
+    else if e.tree.binds[to.to_u64()].kind == .Vars { e.add_variable(name, to, f)? }
+    else { let loc = e.locate(to); e.put(loc, f) }
+}
+
+// Running
+
+/// Compile source text that a script supplies while it runs. The program's code lives only until the next collection
+/// unless a frame or closure uses it. Compiling a byte takes about as long as a few steps. Precondition: a safe point.
+fn Vm.compile_text(mut vm: Vm, move src: Vec<u8>, params_end: u32, move env: Option<Env>) -> u32 needs { hb.Host } fails { Stop } {
+    vm.poll_steps(32u64 + src.len())?
+    if !vm.heap.fits(src.len()) {
+        vm.collect()
+        if !vm.heap.fits(src.len()) { fail vm.full() }
+    }
+    let script = Script { name: "<input>", src: src.clone() }
+    let (loaded, _) = vm.compile(move src, script, false, params_end, env) catch { d => {
+        fail match d.kind {
+            .Syntax => vm.syntax_error(script, d)
+            .Limit => vm.error(.Internal, d.msg)
+            .Unsupported => vm.unsupported(d.msg)
+            .Steps => Stop.Halt(.Steps)
+        }
+    } }
+    vm.add_script(move script, move loaded)
+}
+/// The error's stack starts with the place in the source text.
+@cold
+fn Vm.syntax_error(mut vm: Vm, script: Script, d: Diag) -> Stop {
+    let stop = vm.error(.Syntax, d.msg)
+    let .Throw(e) = stop else { return stop }
+    let id = e.id().to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_str("    at ")
+    script.push_place(mut out, d.at)
+    out.push_str("\n")
+    vm.heap.text(vm.heap.error_stack(id)).push_utf8(mut out)
+    let text = Text.from_utf8(out.view_of()) catch { _ => return stop }
+    let s = vm.heap.add_text(move text) catch { _ => return vm.full() }
+    vm.heap.objs[id].data = s.id()
+    stop
+}
+/// A copy of the source in string x. A rope can be much longer than the memory it takes.
+fn Vm.eval_source(mut vm: Vm, x: Value) -> Vec<u8> needs { hb.Host } fails { Stop } {
+    let n = vm.heap.text_len(x)
+    if n > vm.heap.limit { fail vm.full() }
+    vm.poll_steps(n / 64u64)?
+    let src = std.bytes.Bytes.new()
+    vm.text(x).push_utf8(mut src)
+    std.bytes.Bytes.into_vec(move src)
+}
+fn Vm.indirect_eval(mut vm: Vm, x: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !x.is_str() { return x }
+    let src = vm.eval_source(x)?
+    let entry = vm.compile_text(move src, NO_ID, .Some(Env {}))?
+    vm.run_program(entry, UNDEF)?
+}
+/// The callee of instruction i is the intrinsic eval. The caller's frame is the innermost one, with registers at base.
+fn Vm.direct_eval(mut vm: Vm, i: Ins, base: u64) -> Value needs { hb.Host } fails { Stop } {
+    let frame = vm.frames[vm.frames.len() - 1u64]
+    let code = frame.code.to_u64()
+    let site = i.c.to_u64()
+    let args = vm.codes[code].evals[site].args
+    let x = if args == 0u32 { UNDEF } else { vm.stack[base + i.b.to_u64() + 2u64] }
+    if args == NO_ID {
+        let data = vm.heap.objs[x.id().to_u64()].data.to_u64()
+        x = if vm.heap.arrays[data].len() == 0u64 { UNDEF } else { vm.heap.arrays[data][0u64] }
+    }
+    if !x.is_str() { return x }
+    let src = vm.eval_source(x)?
+    vm.poll_steps(vm.codes[code].evals[site].names.len())?
+    let env = Env { owner: vm.codes[code].evals[site].owner, script: vm.codes[code].evals[site].script, strict: vm.is_strict(), direct: true }
+    for j in 0u64..vm.codes[code].evals[site].names.len() {
+        let is = vm.codes[code].evals[site].names[j]
+        let text = std.bytes.Bytes.new()
+        if is.name < NAME_THIS { vm.heap.text(vm.codes[code].consts[is.name.to_u64()]).push_utf8(mut text) }
+        env.names.push(EnvName { is, text: std.bytes.Bytes.into_vec(move text) })
+    }
+    let entry = vm.compile_text(move src, NO_ID, .Some(move env))?
+    let f = vm.new_closure(entry, frame.func, base)?
+    vm.run_program(entry, f)?
+}
+/// Run a program above every live slot. f is its closure, or UNDEF when it captures nothing.
+fn Vm.run_program(mut vm: Vm, entry: u32, f: Value) -> Value needs { hb.Host } fails { Stop } {
+    let floor = vm.frames.len()
+    let top = vm.top
+    vm.push_frame(entry, if f == UNDEF { NO_ID } else { f.id() }, top, 0u32, 0u32, FF_ENTRY, UNDEF)?
+    vm.stack[top] = f
+    vm.stack[top + 1u64] = vm.global_object
+    let r = try vm.run(floor)
+    vm.top = top
+    r?
+}

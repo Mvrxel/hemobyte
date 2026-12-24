@@ -1,0 +1,78 @@
+namespace hb
+
+test "with and eval closures keep object environments in order after returning" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            function make(o) {
+                let x = 1;
+                with (o) with ({x: 8, [Symbol.unscopables]: {x: true}}) {
+                    eval('var read = () => eval("++x")');
+                }
+                return read;
+            }
+            const outer = {x: 3}, read = make(outer);
+            read() === 4 && outer.x === 4 && delete outer.x && read() === 2
+        "#
+        assert vm.eval(std.bytes.of_str(src), "with.js", false)? == TRUE
+        assert vm.roots.len() == 0
+    }
+}
+
+test "with checks a proxy again for each read and write but resolves the assignment only once" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const log = [], obj = { x: 2 };
+            const p = new Proxy(obj, {
+                has(o, k) { log.push('has ' + k); return k in o },
+                get(o, k) {
+                    if (k === Symbol.unscopables) {
+                        log.push('mask');
+                        return { get x() { log.push('test'); return false } };
+                    }
+                    log.push('get ' + k); return o[k];
+                },
+                set(o, k, v) { log.push('set ' + k); o[k] = v; return true }
+            });
+            function rhs() { delete obj.x; return 3 }
+            with (p) { x += rhs() }
+            obj.x === 5 && log.join() === 'has x,mask,test,has x,get x,has rhs,has x,set x'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "with.js", false)? == TRUE
+        assert vm.roots.len() == 0
+    }
+}
+
+test "with captures a fresh object per entry and keeps it across exceptions" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            let x = 7, saved = [];
+            for (let i = 0; i < 2; ++i) {
+                try { with ({x: i, f() { return this.x }}) { throw () => [++x, f?.()] } }
+                catch (read) { saved.push(read) }
+            }
+            saved[1]().join() === '2,2' && saved[0]().join() === '1,1' && x === 7
+        "#
+        assert vm.eval(std.bytes.of_str(src), "with.js", false)? == TRUE
+    }
+}
+
+test "with preserves lexical shadowing and strict writes when the selected property vanishes" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            function test() {
+                const o = { x: 1, get [Symbol.unscopables]() { delete this.x } };
+                with (o) {
+                    { let x = 2; if (++x !== 3 || !('x' in o)) return false }
+                    try { (function () { 'use strict'; x = 4 })() }
+                    catch (e) { return e instanceof ReferenceError && !('x' in o) }
+                }
+            }
+            test()
+        "#
+        assert vm.eval(std.bytes.of_str(src), "with.js", false)? == TRUE
+    }
+}

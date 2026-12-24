@@ -15,9 +15,32 @@ struct RequestName { request: u32, name: u32 }
 @derive(Copy)
 enum ExportTarget { Slot(u32), From(RequestName) }
 
+// Only requests go through format selection. An entry passed to eval is always source code.
+@derive(Copy, Eq)
+enum ModuleFormat { Script, JsonBySuffix, Json }
+
+fn attribute_spelling(t: Text) -> str {
+    let b = std.bytes.Bytes.new()
+    t.push_utf8(mut b)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn Vm.unknown_attribute(mut vm: Vm, name: str) -> Stop {
+    vm.error(.Type, "import attribute '${name}' is not supported")
+}
+
+fn Vm.import_format(mut vm: Vm, id: str, kind: Option<str>) -> ModuleFormat fails { Stop } {
+    if kind is .Some(name) {
+        if name == "json" { return .Json }
+        fail vm.error(.Type, "unsupported module type: '${name}'")
+    }
+    if id.ends_with(".json") { .JsonBySuffix } else { .Script }
+}
+
 /// Used only during linking. No tree, source slices or heap references survive here.
 struct ModulePlan {
-    requests: Vec<str> = [], imports: Vec<(u32, RequestName)> = [], stars: Vec<u32> = []
+    requests: Vec<(str, Option<str>)> = [], unknown_key: Option<str> = .None
+    imports: Vec<(u32, RequestName)> = [], stars: Vec<u32> = []
     exports: Map<u32, ExportTarget> = Map.new(), initial: Vec<Value> = [], hoists: Vec<(u32, u32)> = []
 }
 
@@ -33,11 +56,19 @@ fn Vm.module_plan(mut vm: Vm, move tree: Tree, mut strings: Vec<Value>) -> Modul
     let ModuleInfo { initial, hoists, default_slot, requests, imports, exports, .. } = move links
     let plan = ModulePlan { initial: move initial, hoists: move hoists }
     for r in requests {
-        if !r.attributes.is_empty() { fail Diag { kind: .Unsupported, msg: "import attributes", at: r.at } }
+        let kind: Option<str> = .None
+        for (key, value) in r.attributes {
+            if !text_is(texts[key.to_u64()], "type") {
+                // Raise a TypeError after compilation, before loading any dependency.
+                plan.unknown_key = .Some(attribute_spelling(texts[key.to_u64()]))
+                return move plan
+            }
+            kind = .Some(attribute_spelling(texts[value.to_u64()]))
+        }
         let b = std.bytes.Bytes.new()
         texts[r.specifier.to_u64()].push_utf8(mut b)
         let s = std.text.from_utf8_slice(b.view_of()) catch { _ => fail Diag { kind: .Syntax, msg: "invalid module specifier", at: r.at } }
-        plan.requests.push(s.clone())
+        plan.requests.push((s.clone(), move kind))
     }
     let aliases: Map<u32, RequestName> = Map.new()
     for i in imports {
@@ -74,10 +105,10 @@ fn Vm.module_plan(mut vm: Vm, move tree: Tree, mut strings: Vec<Value>) -> Modul
 @derive(Copy)
 enum ModuleState { Ready, Running(u32), Waiting, Done, Thrown, Halted(Halt) }
 
-/// entry owns the code and its captured cells. space is a cell too: re-exporting
+/// entry owns the code and its captured cells, or the JSON default cell. space is a cell too: re-exporting
 /// a namespace by several paths must resolve to the same binding.
 struct Module {
-    id: str, entry: Value, space: Value, deps: Vec<u32>, bindings: Map<u32, u32> = Map.new()
+    id: str, format: ModuleFormat, entry: Value, space: Value, deps: Vec<u32>, bindings: Map<u32, u32> = Map.new()
     state: ModuleState = .Ready, result: Value = UNDEF
     main: bool = false, meta: Value = UNDEF
     cycle: u32, order: u64 = 0, waiting: u32 = 0, parents: Vec<u32> = [], completion: Value = UNDEF
@@ -88,10 +119,10 @@ fn Module.heap_bytes(m: Module) -> u64 {
 
 fn Vm.eval_module(mut vm: Vm, move src: Vec<u8>, name: str) -> Value needs { hb.Host } fails { EvalError } {
     let id = std.path.normalize(name)
-    let root = match vm.module_ids.lookup(id) {
+    let root = match vm.module_ids.lookup((id.clone(), false)) {
         .Some(existing) => existing
         .None => {
-            let index = vm.register_graph(move src, move id)?
+            let index = vm.register_graph(move src, move id, .Script)?
             vm.modules[index.to_u64()].main = true
             index
         }
@@ -103,7 +134,7 @@ fn Vm.eval_module(mut vm: Vm, move src: Vec<u8>, name: str) -> Value needs { hb.
 
 /// Poll after pumping jobs. Absent and still-evaluating modules have no result yet.
 pub fn Vm.module_result(vm: Vm, name: str) -> Option<Value> fails { EvalError } {
-    let .Some(root) = vm.module_ids.lookup(std.path.normalize(name)) else { return .None }
+    let .Some(root) = vm.module_ids.lookup((std.path.normalize(name), false)) else { return .None }
     vm.module_outcome(root)?
 }
 
@@ -117,20 +148,23 @@ fn Vm.module_outcome(vm: Vm, root: u32) -> Option<Value> fails { EvalError } {
     }
 }
 
-fn Vm.register_graph(mut vm: Vm, move src: Vec<u8>, move id: str) -> u32 needs { hb.Host } fails { EvalError } {
+fn Vm.register_graph(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleFormat) -> u32 needs { hb.Host } fails { EvalError } {
     let first = vm.modules.len()
-    let loaded = try vm.load_graph(move src, move id, first)
+    let loaded = try vm.load_graph(move src, move id, format, first)
     if loaded is .Err(_) {
         // No body has run. A corrected graph may be tried with the same names.
-        for i in first..vm.modules.len() { let _ = vm.module_ids.remove(vm.modules[i].id) }
+        for i in first..vm.modules.len() {
+            let _ = vm.module_ids.remove((vm.modules[i].id.clone(), vm.modules[i].format == .Json))
+        }
         vm.modules.truncate(first)
     }
     loaded?
     first.to_u32()
 }
 
-fn Vm.add_module(mut vm: Vm, move src: Vec<u8>, move id: str) -> ModulePlan fails { EvalError } {
+fn Vm.script_entry(mut vm: Vm, move src: Vec<u8>, id: str) -> (Value, ModulePlan) fails { EvalError } {
     let (code, plan) = vm.compile_source(move src, id, true)?
+    if plan.unknown_key is .Some(key) { fail eval_stop(vm.unknown_attribute(key)) }
     let cells: Vec<u32> = Vec.with_capacity(plan.initial.len())
     for initial in plan.initial {
         let cell = vm.heap.add_cell(initial) catch { _ => fail eval_stop(vm.full()) }
@@ -138,32 +172,60 @@ fn Vm.add_module(mut vm: Vm, move src: Vec<u8>, move id: str) -> ModulePlan fail
     }
     let f = Func { code, native: 0, cells: move cells, this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
     let entry = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail eval_stop(vm.full()) }
+    (entry, move plan)
+}
+
+/// Parse as data, never generated JavaScript. The intrinsic reader owns temporary
+/// roots and heap reservations normally released at the end of JSON.parse.
+fn Vm.json_entry(mut vm: Vm, src: [u8]) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    let limit = vm.heap.limit
+    defer { vm.roots.truncate(mark); vm.heap.limit = limit }
+    let text = Text.from_utf8(src) catch { _ => fail vm.error(.Syntax, "invalid UTF-8 in JSON module") }
+    let input = vm.new_text(move text)?
+    let enabled = vm.limits.interruptible
+    let value = json_parse(mut vm, input, UNDEF) { enabled && Host.cancelled() } catch {
+        JsonError.Syntax(msg) => fail vm.error(.Syntax, msg)
+        JsonError.Internal(msg) => fail vm.error(.Internal, msg)
+        JsonError.Cancelled => fail vm.cancel_turn()
+        _ => ?
+    }
+    vm.heap.add_cell(value) catch { _ => fail vm.full() }
+}
+
+fn Vm.add_module(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleFormat) -> ModulePlan needs { hb.Host } fails { EvalError } {
+    let (entry, plan) = if format == .Script { vm.script_entry(move src, id)? } else {
+        let cell = vm.json_entry(src) catch { s => fail eval_stop(s) }
+        (cell, ModulePlan {})
+    }
     let space = vm.heap.add_cell(UNINIT) catch { _ => fail eval_stop(vm.full()) }
-    let m = Module { id: move id, entry, space, deps: Vec.with_capacity(plan.requests.len()), cycle: vm.modules.len().to_u32() }
+    let m = Module { id: move id, format, entry, space, deps: Vec.with_capacity(plan.requests.len()), cycle: vm.modules.len().to_u32() }
+    if format != .Script { m.state = .Done }
     vm.heap.charge(m.heap_bytes()) catch { _ => fail eval_stop(vm.full()) }
-    vm.module_ids.insert(m.id.clone(), vm.modules.len().to_u32())
+    vm.module_ids.insert((m.id.clone(), format == .Json), vm.modules.len().to_u32())
     vm.modules.push(move m)
     plan
 }
 
 /// Each module is registered and rooted before compiling any of its dependencies.
-fn Vm.load_graph(mut vm: Vm, move src: Vec<u8>, move id: str, first: u64) needs { hb.Host } fails { EvalError } {
+fn Vm.load_graph(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleFormat, first: u64) needs { hb.Host } fails { EvalError } {
     let plans: Vec<ModulePlan> = []
-    let root = vm.add_module(move src, move id)?
+    let root = vm.add_module(move src, move id, format)?
     plans.push(move root)
     let i = first
     while i < vm.modules.len() {
         for j in 0..plans[i - first].requests.len() {
             vm.poll_tick() catch { s => fail eval_stop(s) }
-            let spec = plans[i - first].requests[j].clone()
+            let spec = plans[i - first].requests[j].0.clone()
             let dep = module_id(spec, vm.modules[i].id)
+            let fmt = vm.import_format(dep, plans[i - first].requests[j].1) catch { s => fail eval_stop(s) }
             let index = vm.modules.len().to_u32()
-            if vm.module_ids.lookup(dep) is .Some(existing) { index = existing }
+            if vm.module_ids.lookup((dep.clone(), fmt == .Json)) is .Some(existing) { index = existing }
             else {
                 let .Some(bytes) = Host.load(spec, vm.modules[i].id) else {
                     fail eval_stop(vm.error(.Reference, "could not load module filename '${dep}'"))
                 }
-                let plan = vm.add_module(move bytes, move dep)?
+                let plan = vm.add_module(move bytes, move dep, fmt)?
                 plans.push(move plan)
             }
             vm.modules[i].deps.push(index)
@@ -198,6 +260,10 @@ fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan]) fails { Stop } {
     let edges: Map<u64, Vec<(u32, u32)>> = Map.new()
     let spaces: Set<u32> = Set.new()
     for i in first..vm.modules.len() {
+        if vm.modules[i].format != .Script {
+            vm.publish_binding(mut queue, i.to_u32(), K_DEFAULT.raw, vm.modules[i].entry.id())?
+            continue
+        }
         let plan = plans[i - first]
         let data = vm.func_data(vm.modules[i].entry.id())
         for j in 0..plan.exports.len() {
@@ -249,6 +315,7 @@ fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan]) fails { Stop } {
         }
     }
     for i in first..vm.modules.len() {
+        if vm.modules[i].format != .Script { continue }
         let plan = plans[i - first]
         let entry = vm.modules[i].entry
         let data = vm.func_data(entry.id())

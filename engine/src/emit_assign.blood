@@ -16,7 +16,7 @@ fn Emitter.assign(mut e: Emitter, n: Node, dst: u32) fails { Diag } {
                 e.store_name(t, v)?
             } else if logical {
                 let v = if dst == NO_ID { e.alloc()? } else { dst.to_u8() }
-                e.load_name(t, v)
+                e.load_name(t, v)?
                 let skip = e.unless(n.op, v)
                 e.into(n.b, v)?
                 e.store_name(t, v)?
@@ -29,20 +29,20 @@ fn Emitter.assign(mut e: Emitter, n: Node, dst: u32) fails { Diag } {
                 if dst != NO_ID { e.move_to(dst.to_u8(), v) }
             }
         }
-        .Member | .Index | .Private => {
+        .Member | .Index | .Private | .WithName => {
             let prop = e.property_ref(t, n.op, later)?
             if n.op == .Assign {
                 let v = e.result(n.b, dst)?
                 e.at = t.at
-                e.set_property(prop, v)
+                e.set_property(t, prop, v)?
             } else {
                 let v = e.alloc()?
                 e.at = t.at
-                e.read_property(prop, v)
+                e.read_target(t, prop, v)?
                 let skip = if logical { e.unless(n.op, v) } else { NO_ID }
                 if logical { e.into(n.b, v)? } else { e.apply(n, v, n.b, v)? }
                 e.at = t.at
-                e.set_property(prop, v)
+                e.set_property(t, prop, v)?
                 if skip != NO_ID { e.patch(skip) }
                 if dst != NO_ID { e.move_to(dst.to_u8(), v) }
             }
@@ -85,6 +85,11 @@ fn Emitter.property_ref(mut e: Emitter, t: Node, op: Tok, later: bool) -> PropRe
         let key = e.value(t.b)?
         return PropRef { base, key, name: NO_ID, is_super: false, is_private: true }
     }
+    if t.kind == .WithName {
+        let base = e.alloc()?
+        e.with_base(t, base)?
+        return PropRef { base, key: 0u8, name: t.a, is_super: false }
+    }
     let p = if e.get(t.a).kind == .Super { e.super_ref(t)? } else {
         let base = e.operand(t.a, later || (t.flags & NF_LATER) != 0u16)?
         let name = if t.kind == .Member { t.b } else { e.literal_name(t.b) }
@@ -108,7 +113,12 @@ fn Emitter.read_property(mut e: Emitter, p: PropRef, v: u8) {
     else { e.get_field(v, p.base, p.name) }
 }
 
-fn Emitter.set_property(mut e: Emitter, p: PropRef, v: u8) {
+fn Emitter.read_target(mut e: Emitter, t: Node, p: PropRef, v: u8) fails { Diag } {
+    if t.kind == .WithName { e.with_access(t, .WithGet, p.base, v)? } else { e.read_property(p, v) }
+}
+
+fn Emitter.set_property(mut e: Emitter, t: Node, p: PropRef, v: u8) fails { Diag } {
+    if t.kind == .WithName { return e.with_access(t, .WithSet, p.base, v)? }
     if p.is_super { e.op3(.SetSuper, v, p.base, p.key); return }
     if p.is_private { e.op3(.SetPrivate, v, p.base, p.key); return }
     if p.name == NO_ID { e.op3(.SetElem, p.base, p.key, v); return }
@@ -133,23 +143,23 @@ fn Emitter.update(mut e: Emitter, n: Node, dst: u32) fails { Diag } {
         }
         let v = e.alloc()?
         let old = e.alloc()?
-        e.load_name(t, old)
+        e.load_name(t, old)?
         e.at = n.at
         if postfix { e.op3(.ToNumeric, old, old, 0u8) }
         let _ = e.op(.Inc, v, old, 0u8, step)
         e.store_name(t, v)?
         if dst != NO_ID { e.move_to(dst.to_u8(), if postfix { old } else { v }) }
-    } else if t.kind is .Member | .Index | .Private {
+    } else if t.kind is .Member | .Index | .Private | .WithName {
         let prop = e.property_ref(t, n.op, false)?
         let old = e.alloc()?
         let v = e.alloc()?
         e.at = t.at
-        e.read_property(prop, old)
+        e.read_target(t, prop, old)?
         e.at = n.at
         if postfix { e.op3(.ToNumeric, old, old, 0u8) }
         let _ = e.op(.Inc, v, old, 0u8, step)
         e.at = t.at
-        e.set_property(prop, v)
+        e.set_property(t, prop, v)?
         if dst != NO_ID { e.move_to(dst.to_u8(), if postfix { old } else { v }) }
     } else { fail e.unsupported(t.at, "this assignment") }
     e.f.top = mark

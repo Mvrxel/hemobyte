@@ -1,0 +1,92 @@
+namespace hb
+
+test "Atomics: compare the narrowed operands against the bytes after conversion" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const bytes = Int8Array.of(-1);
+            const old = Atomics.compareExchange(bytes, 0, 511, 128);
+            const a = new BigUint64Array(3), v = a.subarray(1);
+            let log = '';
+            const stored = Atomics.store(v, 1, { valueOf() { log += 's'; return 2n ** 65n + 3n; } });
+            const found = Atomics.compareExchange(v, { valueOf() { log += 'i'; return 1; } },
+                { valueOf() { log += 'e'; return 2n ** 64n + 9n; } },
+                { valueOf() { log += 'r'; Atomics.add(v, 1, 6n); return -1n; } });
+            const max = Atomics.add(v, 1, 1n);
+            old === -1 && bytes[0] === -128 && stored === 36893488147419103235n &&
+                log === 'sier' && found === 9n && max === 18446744073709551615n && a.join() === '0,0,0'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "atomics.js", false)? == TRUE
+    }
+}
+
+test "Atomics: validate the original length and recheck the live range after all conversions" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const b = new ArrayBuffer(4, { maxByteLength: 8 });
+            const tracking = new Int16Array(b), fixed = new Int16Array(b, 0, 2);
+            let log = '';
+            function check(f) { try { f(); } catch (e) { log += e.name + ' '; } }
+            const resize = n => ({ valueOf() { b.resize(n); return 2; } });
+            check(() => Atomics.store(tracking, resize(8), { valueOf() { throw 'early'; } }));
+            const restored = Atomics.store(tracking, resize(0), resize(8));
+            if (restored !== 2 || tracking[2] !== 2) throw 'missed regrowth';
+            check(() => Atomics.add(tracking, 1, resize(3)));
+            b.resize(4);
+            check(() => Atomics.compareExchange(fixed, 0, 123, resize(3)));
+            b.resize(4);
+            check(() => Atomics.load(fixed, { valueOf() { b.transfer(); return 0; } }));
+            log === 'RangeError RangeError TypeError TypeError '
+        "#
+        assert vm.eval(std.bytes.of_str(src), "resize.js", false)? == TRUE
+    }
+}
+
+test "Atomics: invalid views and immutable writes reject before coercion; notify only uses the snapshot" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const a = Int32Array.of(42), immutable = new Int32Array(a.buffer.sliceToImmutable());
+            const bad = { valueOf() { throw 'unexpected'; } };
+            const invalid = [new Float64Array(1), new Uint8ClampedArray(1), new Proxy(a, {}), immutable];
+            let errors = 0;
+            for (const view of invalid) {
+                try { Atomics.exchange(view, bad, bad); } catch (e) { if (e instanceof TypeError) errors++; }
+            }
+            for (const f of [Atomics.wait, Atomics.waitAsync]) {
+                try { f(a, bad, bad, bad); } catch (e) { if (e instanceof TypeError) errors++; }
+            }
+            let counted = false;
+            const n = Atomics.notify(a, { valueOf() { a.buffer.transfer(); return 0; } },
+                { valueOf() { counted = true; return 1; } });
+            errors === 6 && n === 0 && counted && Atomics.load(immutable, 0) === 42
+        "#
+        assert vm.eval(std.bytes.of_str(src), "validate.js", false)? == TRUE
+    }
+}
+
+test "Atomics: shared views see growth and only immediate waitAsync results are supported" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const b = new SharedArrayBuffer(16, { maxByteLength: 32 });
+            const view = new BigInt64Array(b, 8);
+            let log = '';
+            try { Atomics.add(view, { valueOf() { b.grow(24); return 1; } }, 5n); }
+            catch (e) { log += e.name; }
+            const mismatch = Atomics.waitAsync(view, 1, 0n, {
+                valueOf() { b.grow(32); Atomics.store(view, 1, -1n); return 0; }
+            });
+            const timeout = Atomics.waitAsync(view, 1, 2n ** 64n - 1n, -1);
+            try { Atomics.wait(view, 0, 1n, { valueOf() { log += ':'; return 0; } }); }
+            catch (e) { log += e.name; }
+            log === 'RangeError:TypeError' && new BigUint64Array(b)[2] === 18446744073709551615n &&
+                mismatch.async === false && mismatch.value === 'not-equal' &&
+                timeout.async === false && timeout.value === 'timed-out' && Atomics.notify(view, 1) === 0
+        "#
+        assert vm.eval(std.bytes.of_str(src), "shared.js", false)? == TRUE
+        let pending = "try { Atomics.waitAsync(view, 1, -1n); } catch (e) { false; }"
+        assert (try vm.eval(std.bytes.of_str(pending), "pending.js", false)) is .Err(.Halted(.Unsupported { .. }))
+    }
+}

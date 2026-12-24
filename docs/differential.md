@@ -88,6 +88,7 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `spread_failed_step.js` | A failing iterator step ends spread without calling `return` | Calls `return` |
 | `print_values.js` | `print(-0)` gives `-0`, `print(1n)` gives `1n`, objects are inspected | Uses `ToString`, and stops at a NUL |
 | `dynamic-error-order.js` | Missing, invalid and unlinked imports reject between two chained promise callbacks | The second callback runs before all three rejection handlers |
+| `eval_completion.js` | An empty `catch` block completes an eval's `try` statement with `undefined`, as the specification says | Keeps the value from the `try` block |
 | `error_messages.js` | `'missing' is not defined` | `missing is not defined` |
 | `generator_messages.js` | A primitive delegated `return` result gives `iterator must return an object`; `new f()` with a name getter gives `not a constructor` | `not an object` and `f is not a constructor` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
@@ -101,6 +102,8 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `typed_index_immutable.js` | A typed array on an immutable buffer has read-only elements, and strict writes throw before the value converts | Elements look writable, and strict writes convert the value and are ignored |
 | `typed_index_messages.js` | `NaN` is a numeric name of a typed array, so assigning to it stores nothing; `for-in` lists an inherited index out of range | Stores a property named `NaN`; skips that index. Words several of these errors differently |
 | `view_out_of_bounds.js` | A `DataView` outside its buffer reports length and offset 0, and every stored NaN has the same bits | The getters throw `TypeError`, and a NaN keeps its sign and payload |
+
+`cases/eval` leaves out two points where both pins agree and hemobyte follows the specification instead. In a sloppy function that repeats a parameter name, `eval("a")` reads the last `a`, like the function's own code. The pins read the first. When a parameter has a default, the pins also give the body its own copy of the parameters, so an assignment made by an eval in one place does not show in the other.
 
 `cases/jobs/async-generator-errors.js` also records a shared quirk. When `await` encounters a native promise whose `constructor` getter throws, both pins and hemobyte reject the ordinary async function's outer promise without running its surrounding `catch` or `finally`. In an async generator they throw at the suspension point, so `catch` and `finally` run.
 

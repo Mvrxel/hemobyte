@@ -5,11 +5,12 @@ fn Emitter.statement(mut e: Emitter, id: u32) fails { Diag } {
     let n = e.get(id)
     let mark = e.f.top
     e.at = n.at
+    if n.kind is .If | .While | .Scoped | .Switch | .Try | .With { e.reset_result() }
     match n.kind {
         .Empty => {}
-        .Expr => e.discard(n.a)?
+        .Expr => { if e.f.result == NO_ID { e.discard(n.a)? } else { let v = e.value(n.a)?; e.move_to(e.f.result.to_u8(), v) } }
         .Var => { for i in 0u32..n.b { e.declarator(e.get(e.item(n.a, i)), n.op)? }; return }
-        .ClassDecl => { let v = e.value(n.b)?; e.init_name(e.get(n.a), v) }
+        .ClassDecl => { let v = e.value(n.b)?; e.init_name(e.get(n.a), v)? }
         .Field => e.class_field(n)?
         .FuncDecl => {
             // Annex B: running the declaration copies the block's function to the enclosing function's var.
@@ -19,6 +20,18 @@ fn Emitter.statement(mut e: Emitter, id: u32) fails { Diag } {
             e.push_labels()
             e.enter(n.c)?
             e.statements(n.a, n.b)?
+            e.leave(n.c)
+            e.pop_labels()
+        }
+        .With => {
+            e.push_labels()
+            let o = e.fresh(n.a)?
+            e.at = n.at
+            e.op3(.ToObject, o, o, 0u8)
+            let b = e.tree.scopes[n.c.to_u64()].vars
+            e.tree.binds[b.to_u64()].slot = o.to_u32()
+            if e.tree.binds[b.to_u64()].captured { e.op3(.NewCell, o, o, 0u8) }
+            e.statement(n.b)?
             e.leave(n.c)
             e.pop_labels()
         }
@@ -41,6 +54,7 @@ fn Emitter.statement(mut e: Emitter, id: u32) fails { Diag } {
             e.push_loop()
             let top = e.here()
             let _ = e.op(.Poll, 0u8, 0u8, 0u8, 0i32)
+            e.reset_result()
             e.statement(n.a)?
             let continues = e.here()
             let again: Vec<u32> = []
@@ -81,19 +95,28 @@ fn Emitter.statement(mut e: Emitter, id: u32) fails { Diag } {
     e.f.top = mark
 }
 
+/// The statements that QuickJS starts with an undefined completion value.
+fn Emitter.reset_result(mut e: Emitter) { if e.f.result != NO_ID { e.misc(e.f.result.to_u8(), M_UNDEF) } }
+
 fn Emitter.declarator(mut e: Emitter, d: Node, op: Tok) fails { Diag } {
     let t = e.get(d.a)
     let mark = e.f.top
-    if t.kind != .Ident {
+    if t.kind == .WithName {
+        if d.b == NO_ID { return }
+        let base = e.alloc()?
+        e.with_base(t, base)?
+        let v = e.value(d.b)?
+        e.with_access(t, .WithSet, base, v)?
+    } else if t.kind != .Ident {
         if d.b == NO_ID { return }
         let v = e.operand(d.b, e.pattern_assigns(d.a))?
         e.pattern(d.a, v, true)?
     } else if d.b == NO_ID {
-        if op != .KVar { let v = e.alloc()?; e.misc(v, M_UNDEF); e.init_name(t, v) }
+        if op != .KVar { let v = e.alloc()?; e.misc(v, M_UNDEF); e.init_name(t, v)? }
     } else {
         let local = if e.is_script_name(t.b) || !e.writes_last(d.b) { NO_ID }
             else { match e.locate(t.b) { .Reg(r) => r.to_u32(), _ => NO_ID } }
-        if local != NO_ID { e.into(d.b, local.to_u8())? } else { let v = e.value(d.b)?; e.init_name(t, v) }
+        if local != NO_ID { e.into(d.b, local.to_u8())? } else { let v = e.value(d.b)?; e.init_name(t, v)? }
     }
     e.f.top = mark
 }
@@ -264,7 +287,14 @@ fn Emitter.try_statement(mut e: Emitter, n: Node) fails { Diag } {
     let start = e.here()
     if n.b != NO_ID { e.try_catch(n)? } else { e.statement(n.a)? }
     let c = e.enter_finally(start, k)
-    e.statement(n.c)?
+    if e.f.result == NO_ID { e.statement(n.c)? } else {
+        // The block's own value counts only when it leaves the statement.
+        let kept = e.alloc()?
+        e.move_to(kept, e.f.result.to_u8())
+        e.reset_result()
+        e.statement(n.c)?
+        e.move_to(e.f.result.to_u8(), kept)
+    }
     e.when(k, C_THROW, k + 1u8)?
     e.resume_exits(c)?
 }
@@ -315,6 +345,7 @@ fn Emitter.try_catch(mut e: Emitter, n: Node) fails { Diag } {
     let mark = e.f.top
     e.enter(c.c)?
     if c.a != NO_ID { e.target(c.a, caught, true)? }
+    e.reset_result()
     e.statement(c.b)?
     e.leave(c.c)
     e.f.top = mark

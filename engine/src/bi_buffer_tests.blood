@@ -38,3 +38,38 @@ test "ArrayBuffer: memory past the limit is a catchable error and leaves the buf
         assert buffer_eval(mut vm, "var b = new ArrayBuffer(2, { maxByteLength: 9000000 }), n = 0; [() => new ArrayBuffer(9000000), () => b.resize(9000000), () => b.transfer(9000000)].forEach(f => { try { f() } catch (e) { if (e.message == 'out of memory') n++ } }); if (n != 3) throw n; b") == "[0, 0]"
     }
 }
+
+test "SharedArrayBuffer: growth and slice survive reentrant collection, rejected growth keeps the live bytes" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { memory_bytes: 4000000, gc_stress: true })
+        let src = r#"
+            const view = new Uint8Array(new SharedArrayBuffer(2, { maxByteLength: 9000000 }));
+            view[1] = 91;
+            try { view.buffer.grow(9000000); throw 'grew'; }
+            catch (e) { if (e.message !== 'out of memory' || view.length !== 2) throw e; }
+            view.buffer.constructor = { get [Symbol.species]() {
+                return function(n) { view.buffer.grow(6); return new SharedArrayBuffer(n + 1); };
+            }};
+            const copy = view.buffer.slice({ valueOf() { view.buffer.grow(4); return 1; } });
+            if (view.length !== 6 || view[1] !== 91 || view[5] !== 0 || copy.growable) throw 'views';
+            copy
+        "#
+        assert buffer_eval(mut vm, src) == "[91, 0]"
+    }
+}
+
+test "SharedArrayBuffer: grow checks the receiver before converting the new length" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        let src = r#"
+            const fixed = new SharedArrayBuffer(2), ordinary = new ArrayBuffer(2, { maxByteLength: 4 });
+            const bad = { valueOf() { throw 'converted'; } };
+            for (const b of [fixed, ordinary, Object.create(fixed)]) {
+                try { fixed.grow.call(b, bad); throw 'grew'; }
+                catch (e) { if (!(e instanceof TypeError)) throw e; }
+            }
+            true
+        "#
+        assert vm.eval(std.bytes.of_str(src), "grow.js", false)? == TRUE
+    }
+}

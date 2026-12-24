@@ -9,7 +9,7 @@ struct Label { name: u32, loop_label: bool }
 
 pub struct Parser {
     lex: Lexer, tok: Token, prev_end: u32, tree: Tree
-    refs: Vec<Ref>, stack: Vec<u32>, labels: Vec<Label>, index: Map<u64, u32>
+    refs: Vec<Ref>, evals: Vec<Ref> = [], stack: Vec<u32>, labels: Vec<Label>, index: Map<u64, u32>
     scope: u32, fun: u32
     assigns: u32               // assignments parsed so far; a change means the text between had one
     last_await: u32 = NO_ID     // in this function, including parameters before an arrow is recognized
@@ -23,6 +23,7 @@ pub struct Parser {
     start: u32                 // where the current assignment expression starts, the only place an arrow may
     hoists: Vec<Ref>           // this function's block functions that may also become a var
     later: Vec<Diag>           // the first construct that was checked but has no code generation
+    adds_vars: bool = false    // a direct eval or `with` can affect name lookup here
 }
 
 const MAX_NESTING: u32 = 600u32
@@ -180,6 +181,7 @@ fn Parser.declare(mut p: Parser, name: u32, kind: Bk, at: u32) -> u32 fails { Di
             let top = scope.kind == .Function
             if top && (was is .Var | .Func | .Param) {
                 if was == .Var { p.tree.binds[old.to_u64()].kind = .Func }
+                if p.tree.eval { p.tree.binds[old.to_u64()].tdz = false; p.tree.binds[old.to_u64()].at = at }
                 return old
             }
             if !top && was == .Func && !p.strict { return old }
@@ -206,12 +208,21 @@ fn Parser.declare_var(mut p: Parser, name: u32, at: u32) -> u32 fails { Diag } {
         if scope.kind == .Function {
             if old == NO_ID { return p.add_bind(s, name, .Var, at) }
             if is_lexical(was) { fail p.fail_at(at, CLASH) }
+            p.repeat_var(old, at)
+            // A var initializer can reach a mapped parameter, including on fallthrough from `with`.
+            if was == .Param { p.tree.binds[old.to_u64()].assigned = true }
             return old
         }
         if old == NO_ID { let _ = p.add_bind(s, name, .Passed, at) }
         else if !(was is .Passed | .CatchParam) { fail p.fail_at(at, CLASH) }
         s = scope.parent
     }
+}
+
+/// In QuickJS a var after a function of the same name resets what an eval adds. tdz marks that on the function.
+fn Parser.repeat_var(mut p: Parser, old: u32, at: u32) {
+    let bind = p.tree.binds[old.to_u64()]
+    if p.tree.eval && bind.kind == .Func && at > bind.at { p.tree.binds[old.to_u64()].tdz = true }
 }
 
 @inline fn Parser.refer(mut p: Parser, node: u32) { p.refs.push(Ref { node, scope: p.scope }) }
@@ -232,12 +243,12 @@ fn Parser.implicit(mut p: Parser, kind: Nk, name: u32, at: u32) -> u32 {
 // Program
 
 pub fn parse(move src: Vec<u8>, module: bool) -> Tree fails { Diag } {
-    parse_program(move src, module, NO_ID, std.u64.MAX)?
+    parse_program(move src, module, NO_ID, std.u64.MAX, .None)?
 }
 
 /// A Function constructor supplies the byte offset of its generated `)` instead of NO_ID.
 /// Fails before the tree, or later the code, takes much more than `room` bytes.
-fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64) -> Tree fails { Diag } {
+fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64, env: Option<Env>) -> Tree fails { Diag } {
     let lex = Lexer.new(move src)?
     lex.module = module
     let p = Parser {
@@ -253,6 +264,7 @@ fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64) ->
         params: 0u32, param_count: 0u32, body: 0u32, body_count: 0u32, body_scope: NO_ID, length: 0u16, simple: true, declared: false, script: true, args: false, shares: false
     })
     let _ = p.open(.Function)
+    if env is .Some(around) { p.surround(around)? }
     p.tok = p.scan()?
     let mark = p.stack.len()
     if params_end == NO_ID {
@@ -270,7 +282,8 @@ fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64) ->
     p.tree.funs[0u64].end = p.tok.start
     if p.strict { p.tree.funs[0u64].flags = p.tree.funs[0u64].flags | CF_STRICT }
     if p.tree.links.at != NO_ID { p.resolve_module()? }
-    p.resolve()
+    if p.class_depth != 0u32 { p.resolve_outer_private()? }
+    p.resolve()?
     let used = p.heap_bytes()
     p.tree.room -= std.num.min(used, room)
     let Parser { tree, lex, .. } = move p
@@ -547,10 +560,14 @@ fn Parser.statement_inner(mut p: Parser, listed: bool) -> u32 fails { Diag } {
         .KDebugger => { p.advance()?; p.semicolon()?; p.node(.Empty, at, NO_ID, NO_ID) }
         .KWith => {
             if p.strict { fail p.fail_at(at, "invalid keyword: with") }
-            p.defer(at, "with statement")
             p.advance()?
-            let _ = p.condition()?
-            p.sub_statement(false, false)?
+            let value = p.condition()?
+            let scope = p.open(.Block)
+            p.tree.scopes[scope.to_u64()].vars = p.add_bind(scope, NAME_WITH, .With, at)
+            p.adds_vars = true
+            let body = p.sub_statement(false, false)?
+            p.close()
+            p.full(.With, .KWith, 0u16, at, value, body, scope, NO_ID)
         }
         .KFunction => { fail p.fail_at(at, "function declarations can't appear in single-statement context") }
         .KClass => { fail p.fail_at(at, "class declarations can't appear in single-statement context") }
@@ -754,15 +771,21 @@ fn Parser.for_target(mut p: Parser, init: u32, declared: bool, is_of: bool) fail
 // Resolution
 
 /// Point every name at its binding (node.b), or NO_ID for a global, and note captures and early uses.
-fn Parser.resolve(mut p: Parser) {
+fn Parser.resolve(mut p: Parser) fails { Diag } {
+    for i in 0u64..p.evals.len() { p.expose(p.evals[i]) }
     for i in 0u64..p.refs.len() {
         let r = p.refs[i]
         let n = p.get(r.node)
         let from = p.tree.scopes[r.scope.to_u64()].func
         let found = p.find_binding(r.scope, n.a)
         p.tree.nodes[r.node.to_u64()].b = found
+        if p.adds_vars && n.kind == .Ident { p.dynamic_name(r, found, from) }
         if found == NO_ID { continue }
         let bind = p.tree.binds[found.to_u64()]
+        if bind.kind == .Param && bind.tdz {
+            if from != 0u32 { fail p.unsupported(n.at, "eval closure over a later parameter") }
+            p.tree.nodes[r.node.to_u64()].flags = n.flags | NF_TDZ
+        }
         if bind.kind == .Args && (n.flags & NF_FIELD) == 0u16 { p.tree.funs[p.tree.scopes[bind.scope.to_u64()].func.to_u64()].shares = true }
         let home = p.tree.scopes[bind.scope.to_u64()]
         if home.func != from { p.tree.binds[found.to_u64()].captured = true }
@@ -814,7 +837,7 @@ fn Parser.find_binding(mut p: Parser, scope: u32, name: u32) -> u32 {
     let s = scope
     while s != NO_ID {
         let b = p.lookup(s, name)
-        if b != NO_ID && p.tree.binds[b.to_u64()].kind != .Passed { return b }
+        if b != NO_ID && p.tree.binds[b.to_u64()].kind != .Passed && !p.tree.moves_out(b) { return b }
         let at = p.tree.scopes[s.to_u64()]
         if at.kind == .Function && p.tree.funs[at.func.to_u64()].scope == s {
             let f = p.tree.funs[at.func.to_u64()]

@@ -10,6 +10,11 @@ priv layer Sources: hb.Host {
         match hb.module_id(specifier, referrer) {
             "pkg/counter" => .Some(b"globalThis.runs++; export let n = 5; export default function () { return ++n }")
             "pkg/relay" => .Some(b"import {n} from './counter'; export {n as live}; export * from './counter'; export * as ns from './counter';")
+            "pkg/data.json" => .Some(b"{\"n\":42,\"list\":[null,true,\"ok\"]}")
+            "pkg/data-relay" => .Some(b"export {default as data} from './data.json' with {type:'json'}; export * as ns from './data.json' with {type:'json'};")
+            "pkg/array" => .Some(b"[1,2,3]")
+            "invalid.json" => .Some(b"globalThis.before++;")
+            "bad-encoding" => .Some([34, 255, 34])
             "b" => .Some(b"import './a'; globalThis.b++; export const item = 0;")
             "before" => .Some(b"globalThis.before++; export const ok = true;")
             "later" => .Some(b"globalThis.later++;")
@@ -70,11 +75,39 @@ test "module link and parse failures run no bodies and leave the graph retryable
     }
 }
 
-test "modules refuse static import attributes before evaluation" {
+test "JSON modules share one default cell across graphs, namespaces and import jobs" {
     provide { Sources } {
-        let vm = hb.Vm.new(hb.Limits {})
-        let r = try vm.eval(b"import 'before' with {type:'json'};", "entry", true)
-        assert r is .Err(e) && e.is_unsupported()
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var first, viaJob, again; JSON.parse = () => {throw 1};", "script", false)?
+        let result = vm.eval(b"import x, * as ns from './data.json' with {type:'json'}; first = ns; x.n++; x === ns.default && x.list[2] === 'ok'", "pkg/main", true)?
+        assert result == hb.TRUE
+        let _ = vm.eval(b"var opts = {with:{type:'json'}}; import('../data.json', opts).then(x => viaJob = x); opts.with.type = 'bogus';", "pkg/dir/script", false)?
+        let _ = vm.eval(b"import {data, ns} from './data-relay'; again = ns === first && data.n === 43;", "pkg/next", true)?
+        vm.run_jobs()?
+        assert vm.eval(b"again && viaJob === first && viaJob.default.n === 43", "script", false)? == hb.TRUE
+        let plain = vm.eval(b"import x from './data.json'; import y from './data.json' with {}; x === y && x !== first.default && x.n === 42", "pkg/plain", true)?
+        assert plain == hb.TRUE
+        let separate = vm.eval(b"import * as js from './array'; import data from './array' with {type:'json'}; !('default' in js) && data[1] === 2", "pkg/both", true)?
+        assert separate == hb.TRUE
+    }
+}
+
+test "JSON failures precede every module body and roll back only new cache entries" {
+    provide { Sources } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var before = 0, plain;", "script", false)?
+        let _ = vm.eval(b"import x from './data.json'; plain = x;", "pkg/plain", true)?
+        for src in ["import 'absent' with {other:'json'};", "import './data.json' with {type:'bogus'};"] {
+            let r = try vm.eval(std.bytes.of_str(src), "pkg/root", true)
+            assert r is .Err(e) && vm.describe(e).starts_with("TypeError:")
+        }
+        for src in ["import 'before'; import 'invalid.json';", "import 'before' with {type:'json'};",
+            "import 'bad-encoding' with {type:'json'};", "import {n} from './data.json' with {type:'json'};"] {
+            let r = try vm.eval(std.bytes.of_str(src), "pkg/root", true)
+            assert r is .Err(e) && vm.describe(e).starts_with("SyntaxError:")
+        }
+        let result = vm.eval(b"import x from './data.json'; import y from './data.json' with {type:'json'}; before === 0 && x === plain && y.n === 42", "pkg/root", true)?
+        assert result == hb.TRUE
     }
 }
 

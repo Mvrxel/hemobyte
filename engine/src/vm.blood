@@ -29,6 +29,8 @@ pub struct Protos {
     weak_map: Value = UNDEF, weak_set: Value = UNDEF
     regexp: Value = UNDEF, regexp_ctor: Value = UNDEF, regexp_iterator: Value = UNDEF
     array_buffer: Value = UNDEF, array_buffer_ctor: Value = UNDEF, data_view: Value = UNDEF
+    eval: Value = UNDEF     // the original eval, which makes a call to that name a direct one
+    shared_array_buffer: Value = UNDEF, shared_array_buffer_ctor: Value = UNDEF
     typed: [Value; 12] = [UNDEF; 12], typed_ctors: [Value; 12] = [UNDEF; 12]
     disposable_stack: Value = UNDEF, async_disposable_stack: Value = UNDEF
 }
@@ -47,7 +49,8 @@ pub struct Vm {
     protos: Protos, global_object: Value
     thrower: Value     // the getter and setter of `callee` on a strict arguments object
     lexicals: Map<u32, Lexical>, scripts: Vec<Script>
-    modules: Vec<Module> = [], module_ids: Map<str, u32> = Map.new()
+    // Empty attributes and no attributes share a module; explicit type: 'json' is distinct.
+    modules: Vec<Module> = [], module_ids: Map<(str, bool), u32> = Map.new()
     module_order: u64 = 0
     // Ids to use again, and unused (start, count) ranges of sites. Vm.drop_code finds them.
     free_codes: Vec<u32> = [], free_scripts: Vec<u32> = [], free_sites: Vec<(u32, u32)> = []
@@ -206,12 +209,7 @@ pub fn Vm.eval(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> Value 
 fn eval_stop(s: Stop) -> EvalError {
     match s { .Throw(v) => .Thrown(v), .Halt(h) => .Halted(h) }
 }
-fn Vm.run_script(mut vm: Vm, entry: u32) -> Value needs { hb.Host } fails { EvalError } {
-    let floor = vm.frames.len()
-    vm.push_frame(entry, NO_ID, vm.top, 0u32, 0u32, FF_ENTRY, UNDEF) catch { s => fail eval_stop(s) }
-    vm.stack[vm.frames[floor].base.to_u64()] = vm.global_object
-    vm.run(floor) catch { s => fail eval_stop(s) }
-}
+fn Vm.run_script(mut vm: Vm, entry: u32) -> Value needs { hb.Host } fails { EvalError } { vm.run_program(entry, UNDEF) catch { s => fail eval_stop(s) } }
 
 /// The complete stderr text for a failed eval, without a final newline.
 pub fn Vm.describe(mut vm: Vm, e: EvalError) -> str {
@@ -252,7 +250,7 @@ fn Script.push_place(s: Script, mut out: std.bytes.Bytes, at: u32) {
 fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> (u32, ModulePlan) fails { EvalError } {
     // Keep the exact-length copy, not the caller's spare capacity, for the lifetime of any closure.
     let script = Script { name: name.clone(), src: src.clone() }
-    let (loaded, plan) = vm.compile(move src, script, module, NO_ID) catch { d => {
+    let (loaded, plan) = vm.compile(move src, script, module, NO_ID, .None) catch { d => {
         if d.kind == .Steps { fail EvalError.Halted(.Steps) }
         let place = std.bytes.Bytes.new()
         script.push_place(mut place, d.at)
@@ -264,7 +262,7 @@ fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> 
 
 /// Parse, resolve, emit and verify. The last function is the program. Precondition: a safe point.
 /// A refusal leaves only unreachable strings and atoms, never partial code or sites.
-fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, module: bool, params_end: u32) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, module: bool, params_end: u32, env: Option<Env>) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
     // The work grows with the source, so its length pays for all of it at once, at the rate JSON.parse uses.
     let steps = script.src.len() / 64u64
     if steps > vm.compile_fuel { fail Diag { kind: .Steps, msg: "interrupted", at: 0u32 } }
@@ -274,10 +272,10 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, module: bool, param
     if vm.heap.stress || !vm.heap.fits(script_bytes + script.src.len() * 64u64) { vm.collect() }
     if !vm.heap.fits(script_bytes) { fail out_of_memory() }
     let room = vm.heap.limit - vm.heap.bytes - script_bytes
-    let tree = parse_program(move src, module, params_end, room)?
+    let tree = parse_program(move src, module, params_end, room, env)?
     let (after, protos) = emit(move tree, module) catch { d => {
         if d.msg != TOO_MANY_REGISTERS { fail d }
-        let tree = parse_program(script.src.clone(), module, params_end, room)?
+        let tree = parse_program(script.src.clone(), module, params_end, room, env)?
         emit(move tree, module, false)?
     } }
     let need = script_bytes + load_bytes(protos, after)
@@ -351,7 +349,9 @@ fn text_bytes(texts: [Text], mut seen: Vec<bool>, id: u32) -> u64 {
     STR_BYTES + texts[i].heap_bytes()
 }
 fn Proto.heap_bytes(p: Proto) -> u64 {
-    std.mem.size_of<Code>() + ((p.ins.cap() + p.consts.cap() + p.lines.cap() + p.captures.cap()) * 8u64) + (p.children.cap() * 4u64)
+    let evals: u64 = 0u64
+    for e in p.evals { evals += std.mem.size_of<EvalSite>() + e.names.cap() * std.mem.size_of<Visible>() }
+    evals + std.mem.size_of<Code>() + ((p.ins.cap() + p.consts.cap() + p.lines.cap() + p.captures.cap()) * 8u64) + (p.children.cap() * 4u64)
         + (p.handlers.cap() * std.mem.size_of<Handler>()) + (p.sites.len() * std.mem.size_of<Site>())
 }
 
@@ -359,7 +359,7 @@ fn Proto.heap_bytes(p: Proto) -> u64 {
 fn Vm.load_code(mut vm: Vm, move p: Proto, tree: Tree, mut strings: Vec<Value>) -> Loaded fails { Full } {
     let texts = tree.texts.view_of()
     let bytes = p.heap_bytes()
-    let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags, source_at, source_end } = move p
+    let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags, source_at, source_end, evals } = move p
     let own: Vec<Site> = Vec.with_capacity(sites.len())
     for s in sites {
         let v = vm.source_text(texts, mut strings, s)?
@@ -378,7 +378,7 @@ fn Vm.load_code(mut vm: Vm, move p: Proto, tree: Tree, mut strings: Vec<Value>) 
     let shown = if name == NO_ID { vm.key_text(K_EMPTY) } else { vm.source_text(texts, mut strings, name)? }
     let code = Code {
         ins: move ins, consts: move consts, children: move children, captures: move captures, handlers: move handlers, lines: move lines
-        name: shown, script: 0u32, regs, params, length, flags, source_at, source_end, site_count: own.len().to_u32(), bytes
+        name: shown, script: 0u32, regs, params, length, flags, source_at, source_end, site_count: own.len().to_u32(), bytes, evals: move evals
     }
     Loaded { code: move code, sites: move own }
 }
@@ -684,7 +684,8 @@ fn Vm.collect(mut vm: Vm) {
     vm.heap.mark(p.async_generator_function)
     for v in [p.weak_map, p.weak_set] { vm.heap.mark(v) }
     for v in [p.regexp, p.regexp_ctor, p.regexp_iterator] { vm.heap.mark(v) }
-    for v in [p.array_buffer, p.array_buffer_ctor, p.data_view] { vm.heap.mark(v) }
+    for v in [p.array_buffer, p.array_buffer_ctor, p.data_view, p.eval] { vm.heap.mark(v) }
+    for v in [p.shared_array_buffer, p.shared_array_buffer_ctor] { vm.heap.mark(v) }
     vm.heap.mark_all(p.typed)
     vm.heap.mark_all(p.typed_ctors)
     vm.heap.mark(p.disposable_stack)

@@ -1,0 +1,123 @@
+namespace hb
+
+priv layer EvalTestHost: hb.Host {
+    fn write(stream: u8, bytes: [u8]) { let _ = (stream, bytes.len()) }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 0 }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { let _ = (specifier.len(), referrer.len()); .None }
+    fn call(mut vm: Vm, id: u32, c: Call) -> Value fails { Stop } {
+        let _ = (id, c.argc)
+        fail vm.unsupported("unexpected host call")
+    }
+}
+
+test "eval's variables, closures and code survive a collection at every safe point" {
+    provide { EvalTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            class A { constructor(v) { this.v = v; } get up() { return "up"; } }
+            class B extends A {
+                #p = "private";
+                constructor() { eval("super('made')"); }
+                read() { return eval("(() => [this.#p, super.up, this.v].join())()"); }
+            }
+            function outer(a, b = eval("a + 1")) {
+                let kept = "x" + a;
+                eval("var added = [kept, b]; function inner() { return eval('added.concat(kept, arguments.length)'); }");
+                added.push("more");
+                return [() => inner(1, 2).join(), eval("() => { kept += '!'; return typeof added; }")];
+            }
+            var [first, second] = outer(1);
+            var results = [new B().read(), second(), first()];
+            results.join("|");
+        "#
+        let ok = "=== 'private,up,made|object|x1,2,more,x1!,2'"
+        let _ = vm.eval(std.bytes.of_str(src), "stress.js", false)?
+        assert vm.eval(std.bytes.of_str("results.join('|') ${ok}"), "same.js", false)? == TRUE
+        // Later scripts can take the place of the code that the closures came from.
+        vm.collect()
+        for _ in 0..20 { let _ = vm.eval(b"(0, eval)('let x = [1]; () => x')()", "other.js", false)? }
+        assert vm.eval(b"second() + first() === 'objectx1,2,more,x1!!,2'", "again.js", false)? == TRUE
+    }
+}
+
+test "eval pays for compiling from its caller's steps" {
+    provide { EvalTestHost } {
+        let vm = Vm.new(Limits { steps: 1000 })
+        for src in [
+            "try { eval(' '.repeat(2000)) } catch (e) {}", "try { (0, eval)(' '.repeat(2000)) } catch (e) {}"
+            "for (;;) try { eval('1') } catch (e) {}", "eval('for (;;);')", "(function f() { try { eval('f()') } finally { f() } })()"
+        ] {
+            let r = try vm.eval(std.bytes.of_str(src), "steps.js", false)
+            assert r is .Err(.Halted(.Steps))
+        }
+        assert vm.eval(b"eval('6 * 7')", "after.js", false)? == Value.int(42)
+    }
+}
+
+test "code from finished evals is freed" {
+    provide { EvalTestHost } {
+        let vm = Vm.new(Limits { memory_bytes: 3000000 })
+        let src = r#"
+            let sum = 0, kept = [];
+            function run(i) { const f = eval("(function f" + i + "() { return " + i + " + eval('i'); })"); if (i % 1000 === 0) kept.push(f); return f(); }
+            for (let i = 0; i < 8000; i++) sum += run(i);
+            sum === 7999 * 8000 && kept.reduce((s, f) => s + f(), 0) === 56000;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "freed.js", false)? == TRUE
+        assert vm.codes.len() < 8000u64
+    }
+}
+
+test "nested evals stop at the depth limit and leave the context usable" {
+    provide { EvalTestHost } {
+        let vm = Vm.new(Limits {})
+        let src = r#"
+            const nested = "(".repeat(500) + "0" + ")".repeat(500);
+            let depth = 0, caught = [];
+            function direct() { depth++; eval(nested); eval("direct()"); }
+            function mixed() { [2, 1].sort(() => eval("mixed()")); }
+            globalThis.indirect = () => (0, eval)("indirect()");
+            for (const f of [direct, mixed, indirect]) try { f(); } catch (e) { caught.push(e.message); }
+            depth > 50 && caught.join() === "stack overflow,stack overflow,stack overflow" && eval("caught.length") === 3;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "depth.js", false)? == TRUE
+        assert vm.depth == 0u32 && vm.frames.is_empty()
+    }
+}
+
+test "a syntax error's stack starts in the source text" {
+    provide { EvalTestHost } {
+        let vm = Vm.new(Limits {})
+        let src = r#"
+            function trace(f) { try { f(); } catch (e) { return e.stack.split("\n").slice(0, 2).map(l => l.trim()).join(); } }
+            const text = "(\n 1 1)";
+            [
+                trace(function direct() { eval(text); }) === "at <input>:2:4,at direct (stack.js:5:47)",
+                trace(function indirect() { (0, eval)(text); }) === "at <input>:2:4,at indirect (stack.js:6:54)",
+                trace(() => Function("a b")).startsWith("at <input>:3:3,at <anonymous> (stack.js:7:"),
+                trace(function thrower() { eval("\n  nosuch"); }) === "at <eval> (<input>:2:3),at thrower (stack.js:8:48)",
+            ].join();
+        "#
+        let r = vm.eval(std.bytes.of_str(src), "stack.js", false)?
+        let shown = std.bytes.Bytes.new()
+        vm.heap.text(r).push_utf8(mut shown)
+        assert std.text.from_utf8_lossy(shown.view_of()) == "true,true,true,true"
+    }
+}
+
+test "eval stays a direct call only through the original function" {
+    provide { EvalTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const original = eval;
+            let seen = [];
+            function probe(eval) { let hidden = "local"; return eval("typeof hidden"); }
+            seen.push(probe(original), probe(s => s), probe(original.bind(null)));
+            delete globalThis.eval;
+            seen.push(probe(original), typeof eval);
+            seen.join() === "string,typeof hidden,undefined,string,undefined";
+        "#
+        assert vm.eval(std.bytes.of_str(src), "alias.js", false)? == TRUE
+    }
+}

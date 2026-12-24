@@ -6,7 +6,7 @@ namespace hb
 pub struct Proto {
     ins: Vec<Ins>, consts: Vec<Value>, sites: Vec<u32>, children: Vec<u32>, captures: Vec<Capture>, handlers: Vec<Handler>
     lines: Vec<(u32, u32)>, name: u32, regs: u32, params: u32, length: u32, flags: u32
-    source_at: u32, source_end: u32
+    source_at: u32, source_end: u32, evals: Vec<EvalSite> = []
 }
 
 @derive(Copy, Eq)
@@ -29,12 +29,13 @@ struct Fn {
     captured: Vec<u32>             // the binding behind each entry of out.captures
     const_ids: Map<u64, u32>, at: u32
     held: Vec<HeldLiteral> = [], held_all: bool = false
+    result: u32 = NO_ID            // the register for an eval's completion value
 }
 /// Register r holds what the instruction (op, imm) loads.
 @derive(Copy)
 struct HeldLiteral { op: Op, imm: i32, r: u8 }
 
-pub struct Emitter { tree: Tree, f: Fn, outer: Vec<Fn>, done: Vec<Proto>, at: u32, module: bool, depth: u32, hold: bool, bytes: u64 = 0 }
+pub struct Emitter { tree: Tree, f: Fn, outer: Vec<Fn>, done: Vec<Proto>, at: u32, module: bool, depth: u32, hold: bool, bytes: u64 = 0, exposed: u64 = 0 }
 const TOO_MANY_REGISTERS: str = "function that needs more than 250 registers"
 
 /// Where a name lives. Script-level names are looked up by name while running.
@@ -154,7 +155,7 @@ fn Emitter.throw_named(mut e: Emitter, kind: ErrKind, name: u32, rest: str) {
 fn Emitter.is_script_name(e: Emitter, b: u32) -> bool {
     if b == NO_ID { return true }
     let bind = e.tree.binds[b.to_u64()]
-    !e.module && bind.scope == 0u32 && (bind.kind is .Var | .Func | .Let | .Const | .Class)
+    !e.module && !e.tree.eval && bind.scope == 0u32 && (bind.kind is .Var | .Func | .Let | .Const | .Class)
 }
 
 /// A module entry is itself a closure. Its cells must exist before any body runs.
@@ -187,7 +188,7 @@ fn Emitter.capture(mut e: Emitter, depth: u64, b: u32) -> u32 {
     if found != NO_ID { return found }
     let bind = e.tree.binds[b.to_u64()]
     let home = e.tree.scopes[bind.scope.to_u64()].func
-    let from = if e.outer[depth - 1u64].fun == home { Capture { from_register: !e.module_cell(bind), index: bind.slot } }
+    let from = if depth == 0u64 { e.tree.env[bind.slot.to_u64()] } else if e.outer[depth - 1u64].fun == home { Capture { from_register: !e.module_cell(bind), index: bind.slot } }
         else { let i = e.capture(depth - 1u64, b); Capture { from_register: false, index: i } }
     if current { e.f.add_capture(b, from) } else { e.outer[depth].add_capture(b, from) }
 }
@@ -204,7 +205,12 @@ fn Emitter.too_early(mut e: Emitter, n: Node) -> bool {
     true
 }
 /// Read a resolved name into dst. n is an Ident, This, NewTarget or Super node.
-fn Emitter.load_name(mut e: Emitter, n: Node, dst: u8) {
+fn Emitter.load_name(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
+    let done = e.added(n, .GetField, dst)?
+    e.load_bound(n, dst)
+    e.patch_all(done, e.here())
+}
+fn Emitter.load_bound(mut e: Emitter, n: Node, dst: u8) {
     e.at = n.at
     if e.too_early(n) { return }
     match e.locate(n.b) {
@@ -222,6 +228,11 @@ fn Emitter.load_name(mut e: Emitter, n: Node, dst: u8) {
 
 /// Assign register v to a resolved Ident.
 fn Emitter.store_name(mut e: Emitter, n: Node, v: u8) fails { Diag } {
+    let done = e.added(n, .SetField, v)?
+    e.store_bound(n, v)?
+    e.patch_all(done, e.here())
+}
+fn Emitter.store_bound(mut e: Emitter, n: Node, v: u8) fails { Diag } {
     e.at = n.at
     if e.too_early(n) { return }
     let loc = e.locate(n.b)
@@ -255,8 +266,10 @@ fn Emitter.put(mut e: Emitter, loc: Loc, v: u8) {
     }
 }
 /// Give a declared name its first value.
-fn Emitter.init_name(mut e: Emitter, n: Node, v: u8) {
+fn Emitter.init_name(mut e: Emitter, n: Node, v: u8) fails { Diag } {
     e.at = n.at
+    // A sloppy eval's var belongs to the code around it.
+    if n.b == NO_ID || e.tree.scopes[e.tree.binds[n.b.to_u64()].scope.to_u64()].kind == .Env { return e.store_name(n, v)? }
     // A colliding var declaration cannot initialize the imported cell.
     if e.module && n.b != NO_ID && e.tree.binds[n.b.to_u64()].at == NO_ID {
         e.throw_named(.Type, n.a, "is read-only")
@@ -286,7 +299,7 @@ fn Emitter.enter(mut e: Emitter, scope: u32) fails { Diag } {
     let b = e.tree.scopes[scope.to_u64()].first
     while b != NO_ID {
         let bind = e.tree.binds[b.to_u64()]
-        if bind.slot == NO_ID && bind.kind != .Passed && !e.is_script_name(b) { e.place(b)? }
+        if bind.slot == NO_ID && bind.kind != .Passed && !e.is_script_name(b) && !e.tree.moves_out(b) { e.place(b)? }
         b = bind.next
     }
     e.hoist(scope)?
@@ -306,6 +319,16 @@ fn Emitter.place(mut e: Emitter, b: u32) fails { Diag } {
     }
     let r = e.alloc()?
     e.tree.binds[b.to_u64()].slot = r.to_u32()
+    if bind.kind == .Vars {
+        // An object without a prototype, so that only what evals add is found in it.
+        e.op1(.NewObject, r, 0i32)
+        let none = e.alloc()?
+        e.misc(none, M_NULL)
+        e.op3(.SetProto, r, none, 0u8)
+        e.f.top = none.to_u32()
+        e.op3(.NewCell, r, r, 0u8)
+        return
+    }
     let lexical = is_lexical(bind.kind)
     if bind.captured || bind.tdz || !lexical { e.misc(r, if lexical { M_UNINIT } else { M_UNDEF }) }
     if bind.captured { e.op3(.NewCell, r, r, 0u8) }
@@ -335,7 +358,8 @@ fn Emitter.hoist(mut e: Emitter, scope: u32) fails { Diag } {
         let t = e.alloc()?
         e.closure(n.a, t)?
         e.at = n.at
-        if e.is_script_name(name.b) { let s = e.site(name.a); e.op1(.DeclareFunc, t, s) }
+        if e.tree.eval && scope == 0u32 && !e.strict() { e.function_outside(name.a, t)? }
+        else if e.is_script_name(name.b) { let s = e.site(name.a); e.op1(.DeclareFunc, t, s) }
         else { let loc = e.locate(name.b); e.put(loc, t) }
         e.f.top = mark
         d = n.c
@@ -515,6 +539,7 @@ fn Emitter.program(mut e: Emitter) fails { Diag } {
     // Module grammar allows await. Only an actual top-level suspension needs an async entry.
     e.f.out.flags = e.f.out.flags & ~CF_ASYNC
     let _ = e.alloc()?   // this
+    if e.tree.eval { return e.eval_program(f)? }
     if !e.module { e.declare_script()? }
     e.implicit_names(f, 0u8)?
     e.enter(f.scope)?

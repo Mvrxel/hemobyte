@@ -8,7 +8,7 @@ priv fn Vm.calling_script(vm: Vm) -> u64 {
 
 fn Vm.import_meta(mut vm: Vm) -> Value fails { Stop } {
     let script = vm.calling_script()
-    let .Some(index) = vm.module_ids.lookup(vm.scripts[script].name) else { fail Stop.Halt(.Internal) }
+    let .Some(index) = vm.module_ids.lookup((vm.scripts[script].name.clone(), false)) else { fail Stop.Halt(.Internal) }
     let i = index.to_u64()
     if vm.modules[i].meta != UNDEF { return vm.modules[i].meta }
     let id = vm.modules[i].id
@@ -34,6 +34,7 @@ fn Vm.dynamic_import(mut vm: Vm, spec: Value, options: Value) -> Value needs { h
 priv fn Vm.prepare_import(mut vm: Vm, p: Value, spec: Value, options: Value) needs { hb.Host } fails { Stop } {
     let name = vm.to_string(spec)?
     vm.root(name)
+    let kind = UNDEF
     if options != UNDEF {
         if !options.is_obj() { fail vm.error(.Type, "options must be an object") }
         let key = vm.key_of("with")?
@@ -42,17 +43,26 @@ priv fn Vm.prepare_import(mut vm: Vm, p: Value, spec: Value, options: Value) nee
             if !attrs.is_obj() { fail vm.error(.Type, "options.with must be an object") }
             vm.root(attrs)
             let keys = vm.own_keys(attrs, 5)?
+            let type_key = vm.key_of("type")?
+            let unknown: Option<Key> = .None
             for k in keys {
                 let v = vm.get(attrs, k)?
                 if !v.is_str() { fail vm.error(.Type, "module attribute values must be strings") }
+                if k == type_key { kind = v; vm.root(kind) }
+                else if unknown is .None { unknown = .Some(k) }
             }
-            // Host.load supplies JavaScript only. Never execute a data module as code.
-            if !keys.is_empty() { fail vm.error(.Type, "import attributes are not supported") }
+            // Getters can throw, even after an unsupported key. Validate keys only
+            // after snapshotting their values, and defer the type check to loading.
+            if unknown is .Some(k) {
+                let value = vm.key_value(k)?
+                let label = attribute_spelling(vm.text(value))
+                fail vm.unknown_attribute(label)
+            }
         }
     }
     let script = vm.calling_script()
     let referrer = vm.new_text(Text.from_utf8(vm.scripts[script].name) ?? .Latin1([]))?
-    let job = vm.job_node([UNDEF, Value.int(JOB_IMPORT), p, name, referrer])?
+    let job = vm.job_node([UNDEF, Value.int(JOB_IMPORT), p, name, referrer, kind])?
     vm.append_jobs(job, job)
 }
 
@@ -63,13 +73,15 @@ priv fn Vm.import_name(mut vm: Vm, v: Value) -> str fails { Stop } {
     s.clone()
 }
 
-priv fn Vm.import_graph(mut vm: Vm, name: Value, base: Value) -> u32 needs { hb.Host } fails { Stop } {
+priv fn Vm.import_graph(mut vm: Vm, name: Value, base: Value, attr: Value) -> u32 needs { hb.Host } fails { Stop } {
     let spec = vm.import_name(name)?
     let referrer = vm.import_name(base)?
     let id = module_id(spec, referrer)
-    if vm.module_ids.lookup(id) is .Some(index) { return index }
+    let kind: Option<str> = if attr == UNDEF { .None } else { .Some(attribute_spelling(vm.text(attr))) }
+    let format = vm.import_format(id, kind)?
+    if vm.module_ids.lookup((id.clone(), format == .Json)) is .Some(index) { return index }
     let .Some(bytes) = Host.load(spec, referrer) else { fail vm.error(.Reference, "could not load module filename '${id}'") }
-    vm.register_graph(move bytes, move id) catch {
+    vm.register_graph(move bytes, move id, format) catch {
         EvalError.Thrown(v) => fail Stop.Throw(v)
         EvalError.Halted(h) => fail Stop.Halt(h)
         EvalError.Compile(d, _) => match d.kind {
@@ -88,10 +100,11 @@ fn Vm.import_job(mut vm: Vm, job: Value) needs { hb.Host } fails { Stop } {
     let p = vm.heap.arrays[d][2]
     let name = vm.heap.arrays[d][3]
     if name.is_str() {
-        let index = vm.import_graph(name, vm.heap.arrays[d][4]) catch { s => { vm.promise_failure(p, s)?; return } }
+        let index = vm.import_graph(name, vm.heap.arrays[d][4], vm.heap.arrays[d][5]) catch { s => { vm.promise_failure(p, s)?; return } }
         if (try vm.evaluate_graph(index)) is .Err(.Halt(h)) { fail Stop.Halt(h) }
         vm.heap.arrays[d][3] = Value.int(index.to_i32())
         vm.heap.arrays[d][4] = UNDEF
+        vm.heap.arrays[d][5] = UNDEF
         let root = vm.modules[index.to_u64()].cycle.to_u64()
         if vm.modules[root].state is .Waiting {
             let source = vm.evaluation_promise(index) catch { s => { vm.promise_failure(p, s)?; return } }

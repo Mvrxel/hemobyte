@@ -85,8 +85,8 @@ fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
         .Null => e.misc(dst, M_NULL)
         .True => e.misc(dst, M_TRUE)
         .False => e.misc(dst, M_FALSE)
-        .Ident | .NewTarget => e.load_name(n, dst)
-        .This => { e.load_name(n, dst); e.check_receiver(n, dst) }
+        .Ident | .WithName | .NewTarget => e.load_name(n, dst)?
+        .This => { e.load_name(n, dst)?; e.check_receiver(n, dst) }
         .ImportMeta => { e.at = n.at; e.op1(.ImportMeta, dst, 0) }
         .Import => {
             let spec = e.operand(n.a, n.b != NO_ID)?
@@ -354,10 +354,12 @@ fn Emitter.unary(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
         .Plus => .ToNumber
         .Minus => .Neg
         .KTypeof => {
-            if a.kind == .Ident && e.is_script_name(a.b) {
+            if (a.kind is .Ident | .WithName) && e.is_script_name(a.b) {
                 e.at = a.at
+                let done = e.added(a, .TypeOf, dst)?
                 let s = e.site(a.a)
                 e.op1(.GlobalTypeof, dst, s)
+                e.patch_all(done, e.here())
                 return
             }
             .TypeOf
@@ -403,9 +405,11 @@ fn Emitter.delete(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
         e.op3(.DelElem, dst, o, k)
         return
     }
-    if a.kind == .Ident {
-        if !e.is_script_name(a.b) { e.misc(dst, M_FALSE); return }
-        fail e.unsupported(a.at, "delete of a global variable")
+    if a.kind is .Ident | .WithName {
+        let done = e.added(a, .DelField, dst)?
+        if e.is_script_name(a.b) { let s = e.site(a.a); e.op1(.GlobalDelete, dst, s) } else { e.misc(dst, M_FALSE) }
+        e.patch_all(done, e.here())
+        return
     }
     e.discard(n.a)?
     e.misc(dst, M_TRUE)
@@ -533,6 +537,9 @@ fn Emitter.callee(mut e: Emitter, id: u32, base: u8) fails { Diag } {
         e.link(c, base + 1u8)
         let key = e.value(c.b)?
         e.op3(.GetPrivate, base, base + 1u8, key)
+    } else if c.kind == .WithName {
+        e.with_base(c, base + 1u8)?
+        e.with_access(c, .WithGet, base + 1u8, base)?
     } else if c.kind is .Member | .Index {
         if e.get(c.a).kind == .Super {
             let prop = e.super_ref(c)?
@@ -565,8 +572,17 @@ fn Emitter.call(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
     e.callee(n.a, base)?
     e.link(n, base)
     let count = e.arguments(n)?
+    let spread = (n.flags & NF_SPREAD) != 0u16
     e.at = n.at
-    let _ = e.op(if (n.flags & NF_SPREAD) != 0u16 { .CallSpread } else { .Call }, dst, base, count, 0i32)
+    let direct = NO_ID
+    if n.d != NO_ID {
+        // QuickJS calls even a shadowed direct eval with undefined, unlike eval?.().
+        if e.get(n.a).kind == .WithName { e.misc(base + 1u8, M_UNDEF) }
+        let site = e.eval_site(n, if spread { NO_ID } else { count.to_u32() })?
+        direct = e.op(.Eval, dst, base, site, 0i32)
+    }
+    let _ = e.op(if spread { .CallSpread } else { .Call }, dst, base, count, 0i32)
+    if direct != NO_ID { e.patch(direct) }
 }
 
 // Literals

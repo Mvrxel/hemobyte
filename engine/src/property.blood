@@ -257,7 +257,11 @@ pub fn Vm.delete(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails {
 /// False for a typed array whose length can change: its elements would come and go.
 pub fn Vm.prevent_extensions(mut vm: Vm, o: Value) -> bool needs { hb.Host } fails { Stop } {
     if vm.class_of(o) == .Proxy { return vm.proxy_prevent_extensions(o)? }
-    if vm.class_of(o) == .TypedArray && vm.heap.buffers[vm.view_buffer(o)].max != NO_MAX { return false }
+    if vm.class_of(o) == .TypedArray {
+        let d = vm.view_buffer(o)
+        // Only a shared buffer guarantees that a fixed-length view will never go out of bounds.
+        if vm.heap.buffers[d].max != NO_MAX && (!vm.heap.buffers[d].shared || vm.typed_view(o)?.length == TRACKS) { return false }
+    }
     vm.settle(o.id())?
     vm.heap.prevent_extensions(o.id()) catch { _ => fail vm.full() }
     true
@@ -399,7 +403,7 @@ fn Vm.store_global(mut vm: Vm, s: u64, v: Value, strict: bool) needs { hb.Host }
 }
 
 /// GlobalDeclarationInstantiation, one name at a time.
-fn Vm.declare(mut vm: Vm, op: Op, s: u64, v: Value, constant: bool) needs { hb.Host } fails { Stop } {
+fn Vm.declare(mut vm: Vm, op: Op, s: u64, v: Value, b: u8) needs { hb.Host } fails { Stop } {
     let k = vm.sites[s].key
     let g = vm.global_object
     let known = vm.lexicals.lookup(k.raw) is .Some(_)
@@ -410,21 +414,22 @@ fn Vm.declare(mut vm: Vm, op: Op, s: u64, v: Value, constant: bool) needs { hb.H
         // A cached global slot must miss once a lexical shadows the property, even without a collection.
         if own is .Some(_) { let _ = vm.heap.own_shape(g.id()) catch { _ => fail vm.full() } }
         let c = vm.heap.add_cell(UNINIT) catch { _ => fail vm.full() }
-        vm.lexicals.insert(k.raw, Lexical { cell: c.id(), constant })
+        vm.lexicals.insert(k.raw, Lexical { cell: c.id(), constant: b != 0u8 })
         return
     }
     if known { fail vm.redeclared(k) }
-    if op == .DeclareVar {
-        if own is .None { if !vm.define(g, k, UNDEF, PF_WRITE | PF_ENUM)? { fail vm.redeclared(k) } }
-        return
+    let blocked = match own {
+        .Some(p) => op == .DeclareFunc && p.flags & PF_CONFIG == 0u8 && p.flags & (PF_WRITE | PF_ENUM | PF_ACCESSOR) != PF_WRITE | PF_ENUM
+        .None => vm.heap.objs[g.id().to_u64()].flags & OF_FIXED != 0u8
     }
-    let flags = PF_WRITE | PF_ENUM
-    if own is .Some(p) {
-        if p.flags & PF_CONFIG == 0u8 {
-            if p.flags & (PF_WRITE | PF_ENUM | PF_ACCESSOR) != PF_WRITE | PF_ENUM { fail vm.error(.Type, "cannot define variable") }
-            flags = p.flags
-        }
+    if blocked {
+        let out = std.bytes.Bytes.new()
+        vm.heap.text(vm.heap.atoms[k.raw.to_u64()]).push_utf8(mut out)
+        fail vm.error(.Type, "cannot define variable '${std.text.from_utf8_lossy(out.view_of())}'")
     }
+    if b == 2u8 || op == .DeclareVar && own is .Some(_) { return }
+    let flags = PF_WRITE | PF_ENUM | (if b == 1u8 { PF_CONFIG } else { 0u8 })
+    if own is .Some(p) && p.flags & PF_CONFIG == 0u8 { flags = p.flags }
     let _ = vm.define(g, k, v, flags)?
 }
 @cold
