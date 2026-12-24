@@ -140,10 +140,12 @@ fn Parser.finish_params(mut p: Parser, f: u32, mark: u64) -> bool fails { Diag }
     }
     // Declaring a parameter again returns the old binding, so a duplicate leaves fewer bindings than names.
     let duplicate = p.tree.scopes[fun.scope.to_u64()].count < names
-    if duplicate && (p.strict || !simple || (fun.flags & (CF_ARROW | CF_METHOD)) != 0u32) { fail p.fail_at(fun.at, "duplicate argument names not allowed in this context") }
     let setter = (fun.flags & CF_SETTER) != 0u32
-    if (fun.flags & CF_GETTER) != 0u32 && count != 0u32 || setter && count != 1u32 { fail p.fail_at(fun.at, "invalid number of arguments for getter or setter") }
-    if setter && p.get(p.tree.lists[list.to_u64()]).kind == .Rest { fail p.fail_at(fun.at, "invalid number of arguments for getter or setter") }
+    if (fun.flags & CF_GETTER) != 0u32 && count != 0u32 || setter && count != 1u32 { fail p.fail_at(p.prev_end - 1u32, "invalid number of arguments for getter or setter") }
+    if setter {
+        let first = p.get(p.tree.lists[list.to_u64()])
+        if first.kind == .Rest { fail p.fail_at(first.at, "invalid number of arguments for getter or setter") }
+    }
     duplicate
 }
 
@@ -172,7 +174,8 @@ fn Parser.function_body(mut p: Parser, f: u32, name: u32, duplicate: bool) fails
     p.in_switch = false
     p.no_in = false
     p.expect(.LBrace, "{")?
-    if p.directives()? { p.became_strict(f, name, duplicate)? }
+    let directive = p.directives()?
+    p.check_names(f, name, directive, duplicate)?
     let mark = p.stack.len()
     let hoists = p.hoists.len()
     while !p.at(.RBrace) {
@@ -194,18 +197,24 @@ fn Parser.function_body(mut p: Parser, f: u32, name: u32, duplicate: bool) fails
     p.advance()?
 }
 
-/// A "use strict" directive applies to the name and parameters that came before it.
-fn Parser.became_strict(mut p: Parser, f: u32, name: u32, duplicate: bool) fails { Diag } {
+/// Check the function's name and parameters at the first token of its body, which decides whether they are strict code.
+/// `became` says that a "use strict" directive starts the body.
+fn Parser.check_names(mut p: Parser, f: u32, name: u32, became: bool, duplicate: bool) fails { Diag } {
     let fun = p.tree.funs[f.to_u64()]
-    if !fun.simple { fail p.fail_at(fun.at, "\"use strict\" not allowed in function with default or destructuring parameter") }
-    let named = name != NO_ID && (fun.flags & (CF_METHOD | CF_GETTER | CF_SETTER)) == 0u32
-    if named && (name == T_EVAL || name == T_ARGUMENTS || p.strict_reserved(name)) { fail p.fail_at(fun.at, "invalid function name in strict code") }
-    if duplicate { fail p.fail_at(fun.at, "duplicate argument names not allowed in this context") }
+    if became && !fun.simple { fail p.fail_at(p.tok.start, "\"use strict\" not allowed in function with default or destructuring parameter") }
+    let named = name != NO_ID && (fun.flags & (CF_METHOD | CF_GETTER | CF_SETTER | CF_CTOR)) == 0u32
+    if p.strict && named && (name == T_EVAL || name == T_ARGUMENTS || p.strict_reserved(name)) { fail p.fail_at(p.tok.start, "invalid function name in strict code") }
+    if became { p.strict_params(fun)? }
+    // Only a plain sloppy function may repeat a parameter.
+    if duplicate && (p.strict || !fun.simple || (fun.flags & (CF_ARROW | CF_METHOD)) != 0u32) { fail p.fail_at(p.tok.start, "duplicate argument names not allowed in this context") }
+    if became { p.tree.funs[f.to_u64()].flags = fun.flags | CF_STRICT }
+}
+
+fn Parser.strict_params(p: Parser, fun: Fun) fails { Diag } {
     for i in 0u32..fun.param_count {
         let n = p.get(p.tree.lists[(fun.params + i).to_u64()])
-        if n.a == T_EVAL || n.a == T_ARGUMENTS || p.strict_reserved(n.a) { fail p.fail_at(n.at, "invalid argument name in strict code") }
+        if n.a == T_EVAL || n.a == T_ARGUMENTS || p.strict_reserved(n.a) { fail p.fail_at(p.tok.start, "invalid argument name in strict code") }
     }
-    p.tree.funs[f.to_u64()].flags = fun.flags | CF_STRICT
 }
 
 fn Parser.function_declaration(mut p: Parser, is_async: bool) -> u32 fails { Diag } {
@@ -218,7 +227,7 @@ fn Parser.function_declaration(mut p: Parser, is_async: bool) -> u32 fails { Dia
     let name = p.identifier()?
     let here = p.tree.scopes[p.scope.to_u64()]
     let plain = !is_async && !generator
-    if here.kind != .Function && p.lookup(p.scope, name) != NO_ID && !(plain && p.repeats_plain(here.hoist_first, name)) { fail p.fail_at(name_at, CLASH) }
+    if here.kind != .Function && p.lookup(p.scope, name) != NO_ID && !(plain && p.repeats_plain(here.hoist_first, name)) { fail p.fail_at(p.tok.start, CLASH) }
     let _ = p.declare(name, .Func, name_at)?
     let target = p.name_node(name, name_at)
     let flags = (if is_async { CF_ASYNC } else { 0u32 }) | (if generator { CF_GENERATOR } else { 0u32 })
@@ -298,7 +307,6 @@ fn Parser.function_expression(mut p: Parser, at: u32, flags: u32) -> u32 fails {
     let name = NO_ID
     if p.at(.Ident) {
         let t = p.tok
-        if p.strict && (t.val == T_EVAL || t.val == T_ARGUMENTS) { fail p.fail_at(t.start, "invalid function name in strict code") }
         if t.val == T_YIELD && (p.strict || (f & CF_GENERATOR) != 0u32) || t.val == T_AWAIT && (p.module || (f & CF_ASYNC) != 0u32) { fail p.fail_at(t.start, "function name expected") }
         if t.val != T_YIELD && t.val != T_AWAIT { p.check_reserved(t)? }
         name = t.val
@@ -350,10 +358,11 @@ fn Parser.arrow(mut p: Parser, at: u32, m: Mark, is_async: bool) -> u32 fails { 
         p.declare_target(p.stack[i])?
         p.initialize_param(p.stack[i], if i + 1u64 < p.stack.len() { p.get(p.stack[i + 1u64]).at } else { p.tok.start }, false)
     }
-    let _ = p.finish_params(f, m.stack)?
+    let duplicate = p.finish_params(f, m.stack)?
     let own_scope = p.open_body(f)
     p.advance()?
-    if p.at(.LBrace) { p.function_body(f, NO_ID, false)? } else { p.expression_body(f, p.tok.start)? }
+    if p.at(.LBrace) { p.function_body(f, NO_ID, duplicate)? }
+    else { p.check_names(f, NO_ID, false, duplicate)?; p.expression_body(f, p.tok.start)? }
     if own_scope { p.close() }
     p.close()
     p.fun = outer

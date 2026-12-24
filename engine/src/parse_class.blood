@@ -75,12 +75,12 @@ fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) ->
         if attrs != NO_ID { decorated = true }
         let f = if auto { 0u32 } else { p.method_flags()? }
         if p.at(.LBracket) { flags = flags | NF_COMPUTED }
-        let key = if p.at(.Private) { p.private_key(f, flags, mark)? } else { p.property_key()? }
+        let (key, repeated) = if p.at(.Private) { p.private_key(f, flags, mark)? } else { (p.property_key()?, false) }
         let text = p.key_text(key, flags)
         let constructor = text != NO_ID && text_is(p.lex.texts[text.to_u64()], "constructor")
         let prototype = text != NO_ID && text_is(p.lex.texts[text.to_u64()], "prototype")
         let is_static = (flags & NF_STATIC) != 0u16
-        if is_static && prototype || !is_static && constructor && f != 0u32 { fail p.fail_at(start, "invalid method name") }
+        if is_static && prototype || !is_static && constructor && f != 0u32 { fail p.fail_at(p.tok.start, "invalid method name") }
         let field = f == 0u32 && !p.at(.LParen)
         if auto && !field { fail p.fail_at(start, "accessor requires a field") }
         let brand = NO_ID
@@ -95,7 +95,7 @@ fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) ->
             brand = p.get(if is_static { static_brand } else { instance_brand }).c
         }
         if field {
-            if constructor { fail p.fail_at(start, "invalid field name") }
+            if constructor { fail p.fail_at(p.tok.start, "invalid field name") }
             if is_static { statics = p.class_field(statics, start, flags, key, text)? }
             else { instances = p.class_field(instances, start, flags, key, text)? }
             if attrs != NO_ID { p.wrap_element(attrs) }
@@ -103,11 +103,12 @@ fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) ->
         }
         if constructor && !is_static {
             if attrs != NO_ID { fail p.fail_at(start, "cannot decorate a constructor") }
-            if ctor != NO_ID { fail p.fail_at(start, "property constructor appears more than once") }
+            if ctor != NO_ID { fail p.fail_at(p.tok.start, "property constructor appears more than once") }
             ctor = p.function(ctor_flags, name, method_at)?
         } else {
             let kind = if (f & CF_GETTER) != 0u32 { NF_GET } else if (f & CF_SETTER) != 0u32 { NF_SET } else { NF_METHOD }
             let id = p.function(if f == 0u32 { CF_METHOD } else { f }, text, method_at)?
+            if repeated { fail p.fail_at(p.tok.start, "private class field is already defined") }
             let value = p.node(.Func, method_at, id, NO_ID)
             let prop = p.full(.Prop, .Eof, flags | kind, start, key, value, brand, NO_ID)
             p.stack.push(prop)
@@ -246,11 +247,13 @@ fn Parser.field_body(mut p: Parser, init: u32, mark: u64, brand: u32, is_static:
     p.tree.funs[init.to_u64()].end = p.tok.end
 }
 
-fn Parser.private_key(mut p: Parser, f: u32, flags: u16, mark: u64) -> u32 fails { Diag } {
+/// The key, and whether it repeats the name of a method, which QuickJS reports after the method.
+fn Parser.private_key(mut p: Parser, f: u32, flags: u16, mark: u64) -> (u32, bool) fails { Diag } {
     let t = p.tok
-    if text_is(p.lex.texts[t.val.to_u64()], "#constructor") { fail p.fail_at(t.start, "invalid method name") }
     p.advance()?
+    if text_is(p.lex.texts[t.val.to_u64()], "#constructor") { fail p.fail_at(p.tok.start, "invalid method name") }
     let b = p.lookup(p.scope, t.val)
+    let repeated = false
     if b == NO_ID {
         b = p.add_bind(p.scope, t.val, .Const, t.start)
         p.tree.binds[b.to_u64()].captured = true
@@ -265,9 +268,10 @@ fn Parser.private_key(mut p: Parser, f: u32, flags: u16, mark: u64) -> u32 fails
             if paired || n.flags != (flags | other) { paired = false; break }
             paired = true
         }
-        if !paired { fail p.fail_at(t.start, "private class field is already defined") }
+        repeated = !paired && p.at(.LParen) && f & (CF_GETTER | CF_SETTER) == 0u32
+        if !paired && !repeated { fail p.fail_at(p.tok.start, "private class field is already defined") }
     }
-    p.full(.Str, .Private, 0u16, t.start, t.val, b, NO_ID, NO_ID)
+    (p.full(.Str, .Private, 0u16, t.start, t.val, b, NO_ID, NO_ID), repeated)
 }
 
 fn Parser.private_name(mut p: Parser, t: Token) -> u32 {

@@ -14,7 +14,7 @@ pub struct Parser {
     assigns: u32               // assignments parsed so far; a change means the text between had one
     last_await: u32 = NO_ID     // in this function, including parameters before an arrow is recognized
     depth: u32, label_run: u64
-    cover: u32                 // where a pending object literal needs to become a pattern: at `=` in `{a = 1}`, or at `{` when it has two __proto__
+    cover: u32                 // where a pending object literal needs to become a pattern: at `=` in `{a = 1}`, or after the value of a second __proto__
     strict: bool, module: bool, no_in: bool, in_loop: bool, in_switch: bool
     class_depth: u32, private_refs: Vec<u32>
     // Where this function's latest yield or await expression is, and its latest use of `await` as a name.
@@ -163,17 +163,18 @@ fn Parser.add_bind(mut p: Parser, scope: u32, name: u32, kind: Bk, at: u32) -> u
 
 const CLASH: str = "invalid redefinition of lexical identifier"
 
-/// Declare `name` in the current scope, or in its function's scope for var. `at` is the name's position.
+/// Declare `name` in the current scope, or in its function's scope for var. `at` is the name's position. Like QuickJS,
+/// report a clash at the token after the name.
 fn Parser.declare(mut p: Parser, name: u32, kind: Bk, at: u32) -> u32 fails { Diag } {
-    // QuickJS permits classes named eval and arguments, even in strict code.
-    if p.strict && kind != .Class && (name == T_EVAL || name == T_ARGUMENTS) { fail p.fail_at(at, "invalid variable name in strict mode") }
+    // QuickJS permits classes named eval and arguments, even in strict code. check_names refuses functions.
+    if p.strict && !(kind is .Class | .Func) && (name == T_EVAL || name == T_ARGUMENTS) { fail p.fail_at(p.tok.start, "invalid variable name in strict mode") }
     if kind == .Var { return p.declare_var(name, at)? }
     let old = p.lookup(p.scope, name)
     let scope = p.tree.scopes[p.scope.to_u64()]
     if old != NO_ID {
         let was = p.tree.binds[old.to_u64()].kind
         if kind == .Func {
-            if p.module && p.scope == 0u32 { fail p.fail_at(at, "invalid redefinition of global identifier in module code") }
+            if p.module && p.scope == 0u32 { fail p.fail_at(p.tok.start, "invalid redefinition of global identifier in module code") }
             let top = scope.kind == .Function
             if top && (was is .Var | .Func | .Param) {
                 if was == .Var { p.tree.binds[old.to_u64()].kind = .Func }
@@ -184,15 +185,15 @@ fn Parser.declare(mut p: Parser, name: u32, kind: Bk, at: u32) -> u32 fails { Di
             if !top && was == .Func && !p.strict { return old }
         }
         if kind == .Param && was == .Param { return old }
-        fail p.fail_at(at, CLASH)
+        fail p.fail_at(p.tok.start, CLASH)
     }
     if is_lexical(kind) {
         let f = p.tree.funs[p.fun.to_u64()]
-        if f.body_scope == p.scope && p.lookup(f.scope, name) != NO_ID { fail p.fail_at(at, CLASH) }
+        if f.body_scope == p.scope && p.lookup(f.scope, name) != NO_ID { fail p.fail_at(p.tok.start, CLASH) }
         if name == T_LET { fail p.fail_at(at, "'let' is not a valid lexical identifier") }
     }
     // `catch (e) { let e }` is an error although the block has its own scope, and so is a function named e.
-    if scope.kind == .Block && p.tree.scopes[scope.parent.to_u64()].kind == .Catch && p.lookup(scope.parent, name) != NO_ID { fail p.fail_at(at, CLASH) }
+    if scope.kind == .Block && p.tree.scopes[scope.parent.to_u64()].kind == .Catch && p.lookup(scope.parent, name) != NO_ID { fail p.fail_at(p.tok.start, CLASH) }
     p.add_bind(p.scope, name, kind, at)
 }
 
@@ -210,13 +211,13 @@ fn Parser.declare_var(mut p: Parser, name: u32, at: u32) -> u32 fails { Diag } {
                 if p.tree.funs[scope.func.to_u64()].body_scope == NO_ID { return b }
             }
             if old == NO_ID { return p.add_bind(s, name, .Var, at) }
-            if is_lexical(was) { fail p.fail_at(at, CLASH) }
+            if is_lexical(was) { fail p.fail_at(p.tok.start, CLASH) }
             // A var initializer can reach a mapped parameter, including on fallthrough from `with`.
             if was == .Param { p.tree.binds[old.to_u64()].assigned = true }
             return old
         }
         if old == NO_ID { let _ = p.add_bind(s, name, .Passed, at) }
-        else if !(was is .Passed | .CatchParam) { fail p.fail_at(at, CLASH) }
+        else if !(was is .Passed | .CatchParam) { fail p.fail_at(p.tok.start, CLASH) }
         s = scope.parent
     }
 }
@@ -326,7 +327,7 @@ fn Parser.directives(mut p: Parser) -> bool fails { Diag } {
         if (t.flags & TF_ESCAPED) == 0u8 && t.end - t.start == 12u32 && p.lex.src[t.start.to_u64() + 1u64..t.end.to_u64() - 1u64] == b"use strict" { p.strict = true; found = true }
         if p.at(.Semi) { p.advance()? }
     }
-    if p.strict && octal != NO_ID { fail p.fail_at(octal, "octal escape sequences are not allowed in strict mode") }
+    if p.strict && octal != NO_ID { fail p.fail_at(bad_escape(p.lex.src, octal), "octal escape sequences are not allowed in strict mode") }
     p.tok = first
     p.prev_end = before
     p.lex.seek(first.end)
@@ -778,7 +779,7 @@ fn Parser.for_target(mut p: Parser, init: u32, declared: bool, is_of: bool) fail
         if p.is_call_target(p.get(init)) { return }
         if !(p.get(init).kind is .Ident | .Member | .Index | .Private | .Array | .Object | .ArrayPat | .ObjectPat) { fail p.fail_at(p.tok.start, bad) }
         p.cover = NO_ID
-        return p.to_target(init)?
+        return p.to_target(init, p.tok.start)?
     }
     let v = p.get(init)
     if v.b != 1u32 { fail p.fail_at(p.tok.start, bad) }

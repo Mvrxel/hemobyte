@@ -106,6 +106,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `restricted_writes.js` | Assigning to `caller` or `arguments` of a sloppy function throws `TypeError`, as the specification says | Ignores the write |
 | `shell-helpers.js` | `performance.now` is writable and configurable | The property is read-only and nonconfigurable |
 | `symbol-replace-limit.js` | Throws `RangeError` above 65,534 replacement callback arguments, including the position, input and optional groups | Calls the replacement with 65,535 arguments |
+| `syntax_error_positions.js` | A `SyntaxError` from `eval` or `Function` has its own `fileName`, `lineNumber` and `columnNumber` | Shows the place only in the stack |
 | `system_modules.mjs` | `std` | `qjs:std` |
 | `typed_index_immutable.js` | A typed array on an immutable buffer has read-only elements, and strict writes throw before the value converts | Elements look writable, and strict writes convert the value and are ignored |
 | `typed_index_messages.js` | `NaN` is a numeric name of a typed array, so assigning to it stores nothing; `for-in` lists an inherited index out of range | Stores a property named `NaN`; skips that index. Words several of these errors differently |
@@ -157,6 +158,8 @@ A RegExp also belongs to the realm that made it. When one realm's `exec` matches
 `cases/objects/23_restricted_functions.js` records another. The specification makes `f.caller` and `f.arguments` throw `TypeError` for every function. For a plain sloppy function both pins and hemobyte give `undefined`, so code that only reads them keeps running.
 
 `cases/function/bind-native.js` and `cases/function/source.js` print the source of bound functions. Both pins print names such as `function bound f()`, which the [NativeFunction grammar](https://tc39.es/ecma262/#sec-function.prototype.tostring) does not allow. Hemobyte keeps `bound f` as the function's `name` and prints anonymous native source. It still reads and converts a replacement name, as both pins do.
+
+`upstream/syntax_error_positions.js` covers the places where hemobyte and qjs report the same syntax error. qjs gives no place for an undefined private name or for `-a ** b`, and hemobyte does. Where the parsers give up at different points or word an error differently, the place can differ too: qjs reports a repeated class name after the class, for example, and hemobyte after the name.
 
 Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding. Report these separately from agreement with `qjs`.
 

@@ -352,21 +352,28 @@ priv fn Vm.compile_program(mut vm: Vm, move src: Vec<u8>, move script: Script, p
     } }
     vm.add_script(move script, move loaded)
 }
-/// The error's stack starts with the place in the source text.
 @cold
 fn Vm.syntax_error(mut vm: Vm, script: Script, d: Diag) -> Stop {
-    let stop = vm.error(.Syntax, d.msg)
-    let .Throw(e) = stop else { return stop }
+    let (line, column) = line_col(script.src, d.at)
+    match try vm.located_error(d.msg, script.shown_name(), line, column, []) { .Ok(e) => Stop.Throw(e), .Err(stop) => stop }
+}
+/// A SyntaxError whose own properties say where the source text is wrong. Its stack starts with that place and `frame`.
+@cold
+fn Vm.located_error(mut vm: Vm, msg: str, file: str, line: u32, column: u32, frame: [u8]) -> Value fails { Stop } {
+    let message = Text.from_utf8(std.bytes.of_str(msg)) catch { _ => fail Stop.Halt(.Internal) }
+    let e = vm.new_error(vm.protos.errors[ErrKind.Syntax.code().to_u64()], .Some(move message))?
+    let filename = vm.new_text(Text.from_utf8(std.bytes.of_str(file)) catch { _ => fail Stop.Halt(.Internal) })?
+    vm.constant(e, "fileName", filename, PF_METHOD)?
+    vm.constant(e, "lineNumber", Value.int(line.to_i32()), PF_METHOD)?
+    vm.constant(e, "columnNumber", Value.int(column.to_i32()), PF_METHOD)?
     let id = e.id().to_u64()
-    let out = std.bytes.Bytes.new()
-    out.push_str("    at ")
-    script.push_place(mut out, d.at)
-    out.push_str("\n")
-    vm.heap.text(vm.heap.error_stack(id)).push_utf8(mut out)
-    let text = Text.from_utf8(out.view_of()) catch { _ => return stop }
-    let s = vm.heap.add_text(move text) catch { _ => return vm.full() }
-    vm.heap.objs[id].data = s.id()
-    stop
+    let place = std.bytes.Bytes.new()
+    place.push_str("    at $file:$line:$column\n")
+    place.push_bytes(frame)
+    let prefix = vm.new_text(source_text(place.view_of()) catch { _ => fail Stop.Halt(.Internal) })?
+    let stack = vm.heap.join(prefix, vm.heap.error_stack(id)) catch { _ => fail vm.full() }
+    vm.heap.objs[id].data = stack.id()
+    e
 }
 /// Fail unless n more bytes fit, if need be after a collection. Precondition: a safe point.
 fn Vm.make_room(mut vm: Vm, n: u64) fails { Stop } {
