@@ -13,9 +13,15 @@ It needs Python 3.13, PyYAML and the reference checkouts in `.deps/quickjs` and 
 
 ## Full test262 baseline
 
-On `77d0430`, the [native release report](../results/test262-77d0430.json.gz) records 79,270 passes, 14,761 failures, 9,939 unsupported modes, zero crashes and zero timeouts. The 103,970 modes cover 54,111 files. This is a larger selection than the smoke suite, which also includes QuickJS-specific programs. Reproduce it with `python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262` after building that revision.
+Each full run covers the same 103,970 modes in 54,111 files. No run lost an earlier pass. This selection excludes the QuickJS-specific programs in the smoke suite. Reproduce it with `python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262` after building that revision.
 
-Temporal accounted for 9,256 failures. Another 2,471 modes explicitly reported a missing `eval`. This count misses tests that catch the error. The runner classified 6,872 Intl modes and 745 modes needing missing host hooks as unsupported. Changes since that baseline include Iterator helpers; do not add results from smaller runs to the full total.
+| Release report | Pass | Fail | Unsupported | Crash | Timeout |
+|---|---:|---:|---:|---:|---:|
+| [77d0430](../results/test262-77d0430.json.gz) | 79,270 | 14,761 | 9,939 | 0 | 0 |
+| [17fce1f](../results/test262-17fce1f.json.gz) | 95,298 | 649 | 8,023 | 0 | 0 |
+| [8f5c925](../results/test262-8f5c925.json.gz) | 102,590 | 273 | 1,107 | 0 | 0 |
+
+The largest missing hooks on `8f5c925` are `$262.createRealm` (543 modes) and `$262.agent.start` (218). Of the 273 failing modes, [the experimental QuickJS control](../results/qjs-on-8f5c925-failures.json.gz) failed 236 too. This targeted control says nothing about QuickJS's score on the whole suite. Do not add results from partial runs to the totals.
 
 ## Outcomes
 

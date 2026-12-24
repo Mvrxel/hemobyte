@@ -1,5 +1,39 @@
 # Performance history
 
+## Round 19: cheaper calls and direct string reads
+
+Select the three layers for a port to the expanded engine. On `50ea8c2` the single interpreter loop gives 1.194× the control's speed. Caching string method lookups and reading lengths directly brings it to 1.230×. A guarded flat-string `charCodeAt` shortcut brings it to 1.247× (95% interval 1.238–1.261×). That last step adds 6.9% to startup versus the intermediate build. Against control, startup is within noise and all 13 other workloads improve. Generator time remains 2.55× QuickJS's time.
+
+| Median ms | Calls | Strings | Agent | Generator | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|---:|
+| First | 50.82 | — | — | — | 10.38 | — |
+| Round 18 candidate | 56.92 | 237.58 | 161.45 | 338.11 | 30.56 | 0.683× |
+| `50ea8c2` | 54.73 | 211.09 | 140.64 | 285.35 | 26.01 | 0.760× |
+| Single loop | 29.85 | 190.69 | 131.68 | 268.19 | 25.99 | 0.908× |
+| + string lookup | 29.87 | 157.42 | 126.47 | 259.18 | 26.07 | 0.934× |
+| + code units | 30.08 | 127.19 | 121.36 | 258.95 | 26.02 | 0.947× |
+| QuickJS | 34.44 | 94.98 | 79.76 | 101.46 | 11.54 | 1.000× |
+| QuickJS-NG | 40.37 | 98.72 | 85.95 | 94.63 | 18.26 | 0.931× |
+| PsychoScript (adapted) | 77.30 | 394.20 | 238.63 | 222.27 | 191.96 | — |
+
+Use `blood build --release --lto full shell.main` on the control, then after applying each decompressed patch in order: [loop](round19-entry.patch.gz), [lookup](round19-strings.patch.gz), [code units](round19-units.patch.gz). All four builds matched on smoke (2,053/4/21), differential (400/20/1), inherited lookups and five mock tasks. [Raw measurements](round19.json.gz) include 15 interleaved samples after two warmups and three memory readings. The orb started at load 0.82 with no concurrent builds or tests. Peak memory is the maximum across verified tasks. Only complete sets have a 14-workload geometric mean. The first build verified seven and PsychoScript eleven. The 27.8% saving against round 18 includes a different engine revision and build flags. The 19.8% saving against control isolates these three changes.
+
+## Round 18: skip unused RegExp results, hold for string regressions
+
+Ignoring an unobserved `exec` result and remembering the property keys of named captures cut log time by 10.4%. String time rose 4.0%, and the seven-workload speed ratio against the matched control was 1.003× (95% interval 0.992–1.015×). Keep this out of main until the interpreter changes settle. The previous CLI candidate is the first layout from round 15. Rounds 16 and 17 used a native host and cannot serve as CLI baselines.
+
+| Median ms | Property | Agent | RegExp log | Dynamic | String | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First | 97.25 | — | — | — | — | 2.79 | — |
+| Round 15 | 57.68 | 169.74 | 303.39 | 728.43 | 183.55 | 25.23 | 0.593× |
+| `8f5c925` | 106.28 | 158.06 | 152.82 | 537.71 | 233.94 | 30.60 | 0.598× |
+| Candidate | 105.71 | 163.94 | 136.86 | 538.60 | 243.40 | 30.58 | 0.600× |
+| QuickJS | 93.00 | 80.09 | 102.45 | 411.14 | 96.47 | 5.90 | 1.000× |
+| QuickJS-NG | 115.47 | 87.06 | 130.41 | 477.86 | 99.90 | 5.45 | 0.902× |
+| PsychoScript (adapted) | — | 241.09 | 207.78 | — | 394.60 | 46.62 | — |
+
+Use `blood build --release shell.main` on `8f5c925` with and without the [patch](round18-captures.patch.gz). The collector must trace cached keys even after the match result dies. The focused guard checks passed. Smoke outcomes and differential results matched, and both ran all five mock tasks. [Raw measurements](round18.json.gz) include startup and cleanup. The first executable verified two programs and PsychoScript four. The starting load average was 2.63 after the builds finished. No build or test ran during timing.
+
 ## Round 17: reuse a prepared program across isolated requests
 
 Keep `AgentProgram` and recycle the storage of completed runs. Across five native tasks on `0c5e916`, a prepared program is 5.015× as fast as a fresh VM. Recycling brings this to 8.504× (95% interval 8.086–8.884×), with 0.14 MiB more peak RSS. This saves 64.5% against the round 16 candidate, which creates fresh VMs on an older engine. The expanded runtime costs 6.6% in elapsed time and 4.71 MiB peak RSS versus the pre-Intl reuse build. This comparison includes all intervening changes, not just locale data.
