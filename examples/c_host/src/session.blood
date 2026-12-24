@@ -21,13 +21,17 @@ priv layer Capture(files: taskmap.Task, data: hb.DataLimits): hb.Host, Outbox {
 }
 
 struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None }
+struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, policy: taskmap.RunPolicy }
 struct Session {
-    policy: taskmap.RunPolicy, tools: Vec<str>, active: Option<hb.AgentRun> = .None
+    active: Option<hb.AgentRun> = .None
     messages: std.VecDeque<Message> = std.VecDeque.new()
     tickets: Map<u32, hb.HostTicket> = Map.new(), delivered: u32 = 0
 }
 
-fn Session.start(files: taskmap.Task, input: std.json.Value, move tools: Vec<str>, policy: taskmap.RunPolicy) -> Option<Session> {
+fn Config.new(move files: taskmap.Task, grants: [u8], policy: taskmap.RunPolicy) -> Option<Config> {
+    if grants.len() > 8192 { return .None }
+    let limits = policy.effective()?
+    let tools = std.json.decode_bytes<Vec<str>>(grants) ?? return .None
     if tools.len() > 16 { return .None }
     let bindings: Vec<hb.AgentTool> = []
     for i in 0..tools.len() {
@@ -36,19 +40,50 @@ fn Session.start(files: taskmap.Task, input: std.json.Value, move tools: Vec<str
         for j in 0..i { if tools[j] == name { return .None } }
         bindings.push(hb.AgentTool { name: name.clone(), id: i.to_u32() })
     }
-    let s = Session { tools: move tools, policy: policy.clone() }
-    provide { Capture(files, policy.data()) } {
-        if files.start(policy, bindings, input) is .Some(task) { s.advance(move task) }
-        else { s.finish(failure("requirements")) }
-    }
-    .Some(move s)
+    .Some(Config { files: move files, tools: move bindings, policy: move limits })
 }
 
-fn Session.reply(mut s: Session, files: taskmap.Task, call: u32, reject: bool, value: std.json.Value) -> bool {
+fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> {
+    let .Some(limits) = c.files.limits(c.policy) else { return .Err(failure("requirements")) }
+    provide { Capture(c.files, c.policy.data()) } {
+        let image = hb.AgentProgram.prepare_module(limits, c.tools, c.files.source(), c.files.entry, c.files.export_name) catch {
+            hb.AgentFailure.Steps => return .Err(failure("steps"))
+            hb.AgentFailure.Script(text) => return .Err(failure("script", text))
+            _ => return .Err(failure("script", "failed to prepare module"))
+        }
+        .Ok(move image)
+    }
+}
+
+fn Session.start(c: Config, input: std.json.Value) -> Session {
+    let s = Session {}
+    provide { Capture(c.files, c.policy.data()) } {
+        if c.files.start(c.policy, c.tools, input) is .Some(task) { s.advance(c, move task, finish_once) }
+        else { s.finish(failure("requirements")) }
+    }
+    move s
+}
+
+fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: std.json.Value) -> Session {
+    let s = Session {}
+    let data = c.policy.data()
+    provide { Capture(c.files, data) } {
+        let task = image.start_module(c.policy.max_calls.to_u32(), input, data)
+        s.advance(c, move task) { move run, limits => recycle(mut image, move run, limits) }
+    }
+    move s
+}
+
+fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, call: u32, reject: bool, value: std.json.Value) -> bool {
+    s.reply(c, call, reject, value) { move run, limits => recycle(mut image, move run, limits) }
+}
+
+fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.json.Value,
+                 complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) -> bool {
     let .Some(ticket) = s.tickets.remove(call) else { return false }
     let .Some(task) = s.active.take() else { return false }
-    let data = s.policy.data()
-    provide { Capture(files, data) } {
+    let data = c.policy.data()
+    provide { Capture(c.files, data) } {
         let delivered = try task.settle(ticket) { mut vm => try {
             let v = vm.import_data(value, data)?
             if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
@@ -56,7 +91,7 @@ fn Session.reply(mut s: Session, files: taskmap.Task, call: u32, reject: bool, v
         if delivered.is_err() {
             task.abort()
             s.finish(failure("script", "invalid internal ticket"))
-        } else { s.advance(move task) }
+        } else { s.advance(c, move task, complete) }
     }
     true
 }
@@ -86,29 +121,38 @@ priv fn run_failure(task: hb.AgentRun) -> Message {
 }
 
 // Completion invalidates both dispatched tickets and any calls not yet pulled.
-priv fn Session.finish(mut s: Session, move message: Message) {
+fn Session.finish(mut s: Session, move message: Message) {
     s.tickets.clear()
     s.messages.clear()
     s.messages.push_back(move message)
 }
 
-priv fn Session.advance(mut s: Session, move task: hb.AgentRun) needs { hb.Host, Outbox } {
+priv fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun,
+                        complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) needs { hb.Host, Outbox } {
     while task.state() is .Ready { task.pump(16) }
     if task.state() is .Waiting(_) {
         for item in move Outbox.take() {
-            s.messages.push_back(Message { kind: .Call, name: s.tools[item.tool.to_u64()].clone(),
+            s.messages.push_back(Message { kind: .Call, name: c.tools[item.tool.to_u64()].name.clone(),
                                            data: move item.args, ticket: .Some(item.ticket) })
         }
         s.active = .Some(move task)
         return
     }
     if task.state() is .Failed(_) { s.finish(run_failure(task)); return }
-    let data = s.policy.data()
-    let answer = task.finish { (mut vm, value) -> Message =>
-        try { Message { kind: .Done, data: vm.snapshot_data(value, data)?.encode() } } catch {
-            hb.Stop.Throw(e) => failure("script", vm.describe(.Thrown(e)))
-            hb.Stop.Halt(h) => failure("script", vm.describe(.Halted(h)))
-        }
+    s.finish(complete(move task, c.policy.data()) ?? failure("script", "missing result"))
+}
+
+fn finish_once(move task: hb.AgentRun, data: hb.DataLimits) -> Option<Message> {
+    task.finish { mut vm, value => snapshot(mut vm, value, data) }
+}
+
+priv fn recycle(mut image: hb.AgentProgram, move task: hb.AgentRun, data: hb.DataLimits) -> Option<Message> {
+    image.finish(move task) { mut vm, value => snapshot(mut vm, value, data) }
+}
+
+priv fn snapshot(mut vm: hb.Vm, value: hb.Value, data: hb.DataLimits) -> Message {
+    try { Message { kind: .Done, data: vm.snapshot_data(value, data)?.encode() } } catch {
+        hb.Stop.Throw(e) => failure("script", vm.describe(.Thrown(e)))
+        hb.Stop.Halt(h) => failure("script", vm.describe(.Halted(h)))
     }
-    s.finish(answer ?? failure("script", "missing result"))
 }

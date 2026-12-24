@@ -1,4 +1,4 @@
-/// A handle is valid only on its creating thread, until hb_release.
+/// Program and run handles are distinct and confined to their creating thread.
 namespace hbc
 
 @repr(C, u32)
@@ -7,14 +7,30 @@ pub enum Kind { Invalid, Call, Done, Failed, Waiting, Closed }
 @repr(C)
 pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 = 0 }
 
-// The same immutable sources back both initial linking and later import() jobs.
-priv struct Run { files: taskmap.Task, session: Session }
+/// A link error is a normal run handle with one Failed event. Never own both.
+@repr(C)
+@derive(Copy)
+pub struct Preparation { program: u64 = 0, failure: u64 = 0 }
+
+// Prepared runs borrow their program's immutable files, grants and limits.
+// Keep it alive until the last run is released, including during late imports.
+priv struct Program { config: Config, image: hb.AgentProgram, runs: u64 = 0 }
+priv enum Owner { Single(Config), Prepared(u64) }
+priv struct Run { owner: Owner, session: Session }
 
 @export("hb_default_policy") pub fn default_policy() -> taskmap.RunPolicy { taskmap.CEILING }
 
 /// Query without consuming an event. An invalid handle returns all zeros.
 @export("hb_effective_limits") pub fn effective_limits(handle: u64) -> taskmap.RunPolicy {
-    let limits = std.hot.try_with_box<Run, taskmap.RunPolicy>(handle) { run => run.session.policy.clone() }
+    let limits = std.hot.try_with_box<Run, taskmap.RunPolicy>(handle) { run => match run.owner {
+        .Single(c) => c.policy.clone()
+        .Prepared(id) => program_limits(id)
+    } }
+    limits ?? program_limits(handle)
+}
+
+priv fn program_limits(id: u64) -> taskmap.RunPolicy {
+    let limits = std.hot.try_with_box<Program, taskmap.RunPolicy>(id) { p => p.config.policy.clone() }
     limits ?? taskmap.RunPolicy {}
 }
 
@@ -33,21 +49,65 @@ priv struct Run { files: taskmap.Task, session: Session }
 }
 
 @export("hb_start_task_with_policy") pub fn start_task_with_policy(manifest: [u8], input: [u8], tools: [u8], policy: taskmap.RunPolicy) -> u64 {
-    if manifest.len() > 65536 { return 0 }
-    let opts = std.json.ParseOptions { max_depth: 2, surrogates: .Reject }
-    let doc = std.json.Doc.parse_bytes_with(manifest, opts) ?? return 0
-    let .Some(files) = taskmap.Task.parse(doc.to_value()) else { return 0 }
+    let .Some(files) = parse_task(manifest) else { return 0 }
     begin(move files, input, tools, policy)
 }
 
+priv fn parse_task(manifest: [u8]) -> Option<taskmap.Task> {
+    if manifest.len() > 65536 { return .None }
+    let opts = std.json.ParseOptions { max_depth: 2, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(manifest, opts) ?? return .None
+    taskmap.Task.parse(doc.to_value())
+}
+
 priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], policy: taskmap.RunPolicy) -> u64 {
-    if input.len() > 65536 || tools.len() > 8192 { return 0 }
-    let .Some(limits) = policy.effective() else { return 0 }
+    if input.len() > 65536 { return 0 }
     let arg = std.json.Value.parse_bytes(input) ?? return 0
-    let names = std.json.decode_bytes<Vec<str>>(tools) ?? return 0
-    let .Some(session) = Session.start(files, arg, move names, limits) else { return 0 }
-    let .Ok(handle) = std.hot.try_box_new<Run>(Run { files: move files, session: move session }) else { return 0 }
+    let .Some(config) = Config.new(move files, tools, policy) else { return 0 }
+    let session = Session.start(config, arg)
+    register(.Single(move config), move session)
+}
+
+priv fn register(move owner: Owner, move session: Session) -> u64 {
+    let .Ok(handle) = std.hot.try_box_new<Run>(Run { owner: move owner, session: move session }) else { return 0 }
     handle
+}
+
+@export("hb_prepare_task") pub fn prepare_task(manifest: [u8], tools: [u8]) -> Preparation {
+    prepare_task_with_policy(manifest, tools, default_policy())
+}
+
+@export("hb_prepare_task_with_policy") pub fn prepare_task_with_policy(manifest: [u8], tools: [u8], policy: taskmap.RunPolicy) -> Preparation {
+    let .Some(files) = parse_task(manifest) else { return Preparation {} }
+    let .Some(config) = Config.new(move files, tools, policy) else { return Preparation {} }
+    match config.prepare() {
+        .Ok(image) => {
+            let .Ok(id) = std.hot.try_box_new<Program>(Program { config: move config, image: move image }) else { return Preparation {} }
+            Preparation { program: id }
+        }
+        .Err(message) => {
+            let s = Session {}
+            s.finish(move message)
+            Preparation { failure: register(.Single(move config), move s) }
+        }
+    }
+}
+
+@export("hb_start_prepared") pub fn start_prepared(program: u64, input: [u8]) -> u64 {
+    if input.len() > 65536 { return 0 }
+    let arg = std.json.Value.parse_bytes(input) ?? return 0
+    let handle = std.hot.try_with_box_mut<Program, u64>(program) { mut p =>
+        let session = Session.start_prepared(p.config, mut p.image, arg)
+        let id = register(.Prepared(program), move session)
+        if id != 0 { p.runs += 1 }
+        id
+    }
+    handle ?? 0
+}
+
+@export("hb_release_program") pub fn release_program(program: u64) -> bool {
+    let unused = std.hot.try_with_box<Program, bool>(program) { p => p.runs == 0 }
+    (unused ?? false) && std.hot.try_box_drop<Program>(program)
 }
 
 /// Short buffers report the required sizes without copying or consuming anything.
@@ -75,9 +135,21 @@ priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], policy: taskma
     if json.len() > 65536 { return false }
     let value = std.json.Value.parse_bytes(json) ?? return false
     let accepted = std.hot.try_with_box_mut<Run, bool>(handle) { mut run =>
-        run.session.reply(run.files, call, reject, value)
+        run.owner.reply(mut run.session, call, reject, value)
     }
     accepted ?? false
+}
+
+priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool, value: std.json.Value) -> bool {
+    match owner {
+        .Single(c) => session.reply(c, call, reject, value, finish_once)
+        .Prepared(id) => {
+            let ok = std.hot.try_with_box_mut<Program, bool>(id) { mut p =>
+                session.reply_prepared(p.config, mut p.image, call, reject, value)
+            }
+            ok ?? false
+        }
+    }
 }
 
 @export("hb_cancel") pub fn cancel(handle: u64) -> bool {
@@ -86,5 +158,9 @@ priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], policy: taskma
 }
 
 @export("hb_release") pub fn release(handle: u64) -> bool {
-    std.hot.try_box_drop<Run>(handle)
+    let .Some(run) = std.hot.try_box_into_inner<Run>(handle) else { return false }
+    if run.owner is .Prepared(id) {
+        let _ = std.hot.try_with_box_mut<Program, ()>(id) { mut p => p.runs -= 1 }
+    }
+    true
 }

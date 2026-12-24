@@ -32,6 +32,9 @@ static void *other_thread(void *p) {
     expect(h, hbc_Kind_Invalid, "", "");
     CHECK(!hb_cancel(h));
     CHECK(!hb_release(h));
+    CHECK(!hb_start_prepared(h, BYTES("0")));
+    CHECK(!hb_release_program(h));
+    CHECK(!hb_effective_limits(h).steps);
     blood_thread_leave();
     return NULL;
 }
@@ -205,6 +208,128 @@ static void policy(void) {
     CHECK(!hb_start_task_with_policy(BYTES(task), BYTES("0"), BYTES("[]"), &p));
 }
 
+static void preparation(void) {
+    const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"requires\":{\"max_calls\":1},\"modules\":{"
+        "\"a\":\"let n=0; export function run(x) { return [++n,x] }\"}}";
+    hbc_Preparation p = hb_prepare_task(BYTES("{}"), BYTES("[]"));
+    CHECK(!p.program && !p.failure);
+    p = hb_prepare_task(BYTES(task), BYTES("[\"ask\",\"ask\"]"));
+    CHECK(!p.program && !p.failure);
+    taskmap_RunPolicy limits = hb_default_policy();
+    limits.steps = 0;
+    p = hb_prepare_task_with_policy(BYTES(task), BYTES("[]"), &limits);
+    CHECK(!p.program && !p.failure);
+
+    limits = hb_default_policy();
+    limits.max_calls = 0;
+    p = hb_prepare_task_with_policy(BYTES(task), BYTES("[]"), &limits);
+    CHECK(!p.program && p.failure);
+    expect(p.failure, hbc_Kind_Failed, "requirements", "\"\"");
+    expect(p.failure, hbc_Kind_Closed, "", "");
+    CHECK(hb_release(p.failure));
+    p = hb_prepare_task(BYTES("{\"entry\":\"a\",\"export\":\"run\",\"modules\":{"
+                              "\"a\":\"import './missing'; export function run(){}\"}}"), BYTES("[]"));
+    CHECK(!p.program && p.failure);
+    expect(p.failure, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(p.failure));
+    p = hb_prepare_task(BYTES("{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"export const =\"}}"), BYTES("[]"));
+    CHECK(!p.program && p.failure);
+    expect(p.failure, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(p.failure));
+
+    p = hb_prepare_task(BYTES(task), BYTES("[]"));
+    CHECK(p.program && !p.failure);
+    uint64_t old = p.program;
+    CHECK(hb_release_program(old));
+    p = hb_prepare_task(BYTES(task), BYTES("[]"));
+    CHECK(p.program && p.program != old && !p.failure);
+    CHECK(!hb_start_prepared(old, BYTES("0")));
+    CHECK(!hb_release_program(old));
+    for (int i = 0; i < 3; ++i) {
+        uint64_t h = hb_start_prepared(p.program, BYTES("42"));
+        CHECK(h);
+        expect(h, hbc_Kind_Done, "", "[1,42]");
+        CHECK(!hb_release_program(p.program));
+        CHECK(hb_release(h));
+    }
+    CHECK(hb_release_program(p.program));
+}
+
+static void prepared_runs(void) {
+    char task[] = "{\"entry\":\"app\",\"export\":\"run\",\"modules\":{"
+        "\"init\":\"export const base = await ask('init')\","
+        "\"app\":\"import {base} from './init'; export async function run(x) {"
+        "if (Object.prototype.used) throw 'leak'; Object.prototype.used=true;"
+        "const y=await ask(x+base); if (x<0) return ask(); globalThis.ask=null;"
+        "return y * (await import('./rate')).default; }\",\"rate\":\"export default 7\"}}";
+    char grants[] = "[\"ask\"]", input[] = "2";
+    taskmap_RunPolicy limits = hb_default_policy();
+    limits.max_calls = 2;
+    hbc_Preparation p = hb_prepare_task_with_policy(BYTES(task), BYTES(grants), &limits);
+    CHECK(p.program && !p.failure);
+    memset(task, 0, sizeof task);
+    memset(grants, 0, sizeof grants);
+    limits.max_calls = 0;
+    CHECK(hb_effective_limits(p.program).pending_calls == 2);
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, other_thread, &p.program));
+    CHECK(!pthread_join(t, NULL));
+    expect(p.program, hbc_Kind_Invalid, "", "");
+    CHECK(!hb_release(p.program));
+    CHECK(!hb_start_prepared(p.program, BYTES("{")));
+
+    /* While serving the first call, reenter the same program and finish B first. */
+    uint64_t a = hb_start_prepared(p.program, BYTES(input));
+    CHECK(a && hb_effective_limits(a).max_calls == 2);
+    memset(input, 0, sizeof input);
+    CHECK(!hb_start_prepared(a, BYTES("0")));
+    CHECK(!hb_release_program(a));
+    uint32_t ca = expect(a, hbc_Kind_Call, "ask", "[\"init\"]");
+    uint64_t b = hb_start_prepared(p.program, BYTES("10"));
+    CHECK(b && b != a);
+    uint32_t cb = expect(b, hbc_Kind_Call, "ask", "[\"init\"]");
+    CHECK(ca == cb && !hb_release_program(p.program));
+    CHECK(hb_reply(b, cb, false, BYTES("4")));
+    cb = expect(b, hbc_Kind_Call, "ask", "[14]");
+    CHECK(hb_reply(b, cb, false, BYTES("9")));
+    expect(b, hbc_Kind_Done, "", "63");
+    CHECK(hb_release(b));
+    CHECK(!hb_release_program(p.program));
+    expect(a, hbc_Kind_Waiting, "", "");
+    CHECK(hb_reply(a, ca, false, BYTES("3")));
+    ca = expect(a, hbc_Kind_Call, "ask", "[5]");
+    CHECK(hb_reply(a, ca, false, BYTES("6")));
+    expect(a, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(a));
+
+    a = hb_start_prepared(p.program, BYTES("1"));
+    ca = expect(a, hbc_Kind_Call, "ask", "[\"init\"]");
+    CHECK(hb_cancel(a));
+    CHECK(!hb_reply(a, ca, false, BYTES("1")));
+    expect(a, hbc_Kind_Failed, "cancelled", "\"\"");
+    CHECK(hb_release(a));
+    b = hb_start_prepared(p.program, BYTES("2"));
+    CHECK(expect(b, hbc_Kind_Call, "ask", "[\"init\"]") == ca);
+    CHECK(!hb_reply(a, ca, false, BYTES("1")));
+    CHECK(hb_release(b));
+
+    /* Neither an exhausted budget nor a modified global survives a start. */
+    for (int i = 0; i < 2; ++i) {
+        a = i ? hb_start_prepared(p.program, BYTES("2")) : hb_start_prepared(p.program, BYTES("-1"));
+        ca = expect(a, hbc_Kind_Call, "ask", "[\"init\"]");
+        CHECK(hb_reply(a, ca, false, BYTES("3")));
+        ca = expect(a, hbc_Kind_Call, "ask", i ? "[5]" : "[2]");
+        CHECK(hb_reply(a, ca, false, BYTES("6")));
+        if (i) expect(a, hbc_Kind_Done, "", "42");
+        else expect(a, hbc_Kind_Failed, "call_limit", "\"\"");
+        CHECK(hb_release(a));
+    }
+    CHECK(hb_release_program(p.program));
+    CHECK(!hb_release_program(p.program));
+    CHECK(!hb_start_prepared(p.program, BYTES("0")));
+    CHECK(!hb_effective_limits(p.program).steps);
+}
+
 int main(void) {
     CHECK(blood_thread_enter() == 0);
     CHECK(!hb_start(BYTES(""), BYTES("x"), BYTES("[]")));
@@ -217,6 +342,8 @@ int main(void) {
     guest_diagnostics();
     modules();
     policy();
+    preparation();
+    prepared_runs();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));

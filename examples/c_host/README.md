@@ -28,6 +28,19 @@ On `Failed`, branch on the event name. The adapter maps typed run failures to `s
 
 Start and reply pump jobs synchronously. Cancellation works between calls. Use a separate process if you need fault isolation or a hard deadline.
 
+## Prepare once and run with different inputs
+
+```sh
+build/c-invoices --prepared < examples/task_map/invoices.json
+```
+
+The example links one program and runs it for November and December. The host authorizes each month separately. November saves two rows totaling 6,025 cents. December saves one totaling 850.
+
+1. `hb_prepare_task` takes the manifest and grants. `hb_prepare_task_with_policy` also takes `&p`. Both copy the sources, grants and effective policy and link the static imports without executing module bodies. Change any of these by preparing a new program.
+2. Check `hbc_Preparation`. A nonzero `program` is ready to use. A nonzero `failure` is a run handle: read its `Failed` event with `hb_next` and call `hb_release`. Two zeros mean the host request failed.
+3. `hb_start_prepared(program, input, len)` takes a fresh JSON input and returns a normal run handle or zero. Each run has its own globals, module state, budget and call IDs. You can start another run while one waits for a reply. Keep both on the program's thread. `hb_effective_limits` accepts either kind of handle.
+4. Call `hb_release` on every run, including completed and cancelled runs. Until then `hb_release_program(program)` returns false and keeps the program available for late imports. Release the program before leaving the thread.
+
 ## Set limits before starting
 
 `taskmap_RunPolicy p = hb_default_policy();` gives the C defaults and shared adapter ceilings. Lower fields such as `p.max_calls = 16; p.pending_calls = 4;` to match [Python's defaults](../stream_host/README.md#limits-and-tradeoffs). Pass `&p` as the last argument to `hb_start_with_policy` or `hb_start_task_with_policy`. The session copies the policy. `hb_effective_limits(handle)` reports the limits, including pending calls capped at total calls, without consuming an event. Invalid policies return a zero handle.
