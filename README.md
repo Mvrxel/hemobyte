@@ -45,7 +45,9 @@ The shell provides a subset of QuickJS's `std` and `os` modules. Use `std.puts` 
 echo 'import { sleepAsync } from "os"; import { puts } from "std"; await sleepAsync(1); puts("ready\n")' | build/hemobyte -m -
 ```
 
-`std.tmpfile()` opens a private read/write file and unlinks it before returning. `std.open(path, 'r')` opens a regular file relative to the calling script. Only `build/hemobyte --allow-write -m FILE` or another shell invocation with `--allow-write` before the entry point permits named writes (`w`, `a` and `+` modes). This grants access to paths containing `..` too. Failed opens return `null` and set `errno` on an optional error object. Use `getline()`, `readAsString()`, byte methods or `read` and `write` with an `ArrayBuffer`. Call `close()` when finished: the shell keeps up to 256 files open until explicitly closed or the shell exits.
+`std.tmpfile()` opens a private read/write file and unlinks it before returning. `std.open(path, 'r')` opens a regular file relative to the calling script. Only `build/hemobyte --allow-write -m FILE` or another shell invocation with `--allow-write` before the entry point permits named writes (`w`, `a` and `+` modes). This grants access to paths containing `..` too. Failed opens return `null` and set `errno` on an optional error object. Use `getline()`, `readAsString()`, byte methods or `read` and `write` with an `ArrayBuffer`.
+
+Call `close()` to release a file immediately. Each VM allows up to 256 open files. The shell closes abandoned files after garbage collection and collects before refusing an open at that limit. It closes any remaining files when the VM exits. Workers have their own file handles and do not inherit `--allow-write`.
 
 `std.parseExtJSON` reads QuickJS's extended JSON dialect without evaluating JavaScript. Ordinary `JSON.parse` stays strict. `os.pipe()` creates two private endpoints for nonblocking byte transfers. `os.setReadHandler` and `os.setWriteHandler` register callbacks. These endpoints are local to this shell and cannot access inherited system descriptors.
 

@@ -23,9 +23,8 @@ priv const PUT_BYTE: u32 = 138
 priv const READ_BUFFER: u32 = 139
 const FILE_LAST: u32 = READ_BUFFER
 
-// A retained receiver prevents reuse of its object id. No JS property can forge a descriptor.
-struct File { root: hb.Handle, raw: i32, mode: std.sys.OpenHow, at: u64 = 0, eof: bool = false, error: bool = false }
-priv struct Table { entries: Map<u64, File>, proto: Option<hb.Handle> = .None, writable: bool = false }
+struct File { key: hb.NativeResource, raw: i32, mode: std.sys.OpenHow, at: u64 = 0, eof: bool = false, error: bool = false }
+priv struct Table { entries: Map<hb.NativeResource, File>, proto: Option<hb.Handle> = .None, writable: bool = false }
 
 service Files {
     fn allow_write()
@@ -34,28 +33,29 @@ service Files {
     fn proto() -> Option<hb.Handle>
     fn set_proto(h: hb.Handle)
     fn full() -> bool
-    fn get(receiver: hb.Value) -> Option<File>
-    fn put(receiver: hb.Value, f: File)
-    fn remove(receiver: hb.Value)
-    fn close_all()
+    fn get(key: hb.NativeResource) -> Option<File>
+    fn put(f: File)
+    fn remove(key: hb.NativeResource) -> Option<File>
 }
 
-layer ShellFiles(move directory: str): Files needs { std.sys.Fs } {
-    let table: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { entries: Map.new<u64, File>() })
+layer ShellFiles(move directory: str): Files {
+    let table: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { entries: Map.new<hb.NativeResource, File>() })
     fn allow_write() { table.with { mut t => t.writable = true } }
     fn writable() -> bool { table.with { mut t => t.writable } }
     fn temp_dir() -> str { directory.clone() }
     fn proto() -> Option<hb.Handle> { table.with { mut t => t.proto.clone() } }
     fn set_proto(h: hb.Handle) { table.with { mut t => t.proto = .Some(h.clone()) } }
     fn full() -> bool { table.with { mut t => t.entries.len() >= 256 } }
-    fn get(receiver: hb.Value) -> Option<File> { table.with { mut t => t.entries.lookup(receiver.raw) } }
-    fn put(receiver: hb.Value, f: File) { table.with { mut t => t.entries.insert(receiver.raw, f.clone()) } }
-    fn remove(receiver: hb.Value) { table.with { mut t => let _ = t.entries.remove(receiver.raw) } }
-    fn close_all() {
-        table.with { mut t =>
-            for f in t.entries.values_view() { std.sys.Fs.close_quiet(std.os.from_raw(f.raw)) }
-            t.entries.clear()
-        }
+    fn get(key: hb.NativeResource) -> Option<File> { table.with { mut t => t.entries.lookup(key) } }
+    fn put(f: File) { table.with { mut t => t.entries.insert(f.key, f.clone()) } }
+    fn remove(key: hb.NativeResource) -> Option<File> { table.with { mut t => t.entries.remove(key) } }
+}
+
+// Neither the collector nor the file table lock performs I/O.
+fn drain_files(mut vm: hb.Vm) needs { Files, std.sys.Fs } {
+    while vm.heap.take_resource() is .Some(key) {
+        let .Some(f) = Files.remove(key) else { assert false; return }
+        std.sys.Fs.close_quiet(std.os.from_raw(f.raw))
     }
 }
 
@@ -149,7 +149,12 @@ priv fn open_file(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { Files,
             _ => fail vm.error(.Type, "invalid file mode")
         }
     }
-    if Files.full() { set_errno(mut vm, err, std.os.EMFILE)?; return hb.NULL }
+    drain_files(mut vm)
+    if Files.full() {
+        vm.collect()
+        drain_files(mut vm)
+        if Files.full() { set_errno(mut vm, err, std.os.EMFILE)?; return hb.NULL }
+    }
     let opened = if id == TMPFILE { try anonymous_file() } else { try named_file(vm, name, how) }
     let raw = match opened {
         .Ok(n) => n
@@ -157,22 +162,24 @@ priv fn open_file(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { Files,
     }
     errdefer std.sys.Fs.close_quiet(std.os.from_raw(raw))
     let proto = file_proto(mut vm)?
-    let receiver = vm.new_object(.Object, proto)?
-    let root = vm.heap.retain(receiver) catch { _ => fail vm.error(.Internal, "out of memory") }
+    let (receiver, key) = vm.heap.add_resource(proto) catch { _ => fail vm.error(.Internal, "out of memory") }
     let at = 0u64
     if how is .Append {
         let fd = std.os.from_raw(raw)
         at = std.sys.Fs.size(fd) catch { _ => 0u64 }
         let _ = std.os.into_raw(move fd)
     }
-    Files.put(receiver, File { root: root.clone(), raw, at, mode: how })
-    errdefer { Files.remove(receiver); let _ = try vm.heap.release_handle(move root) }
+    Files.put(File { key, raw, at, mode: how })
+    errdefer { let _ = try vm.heap.release_resource(key); let _ = Files.remove(key) }
+    // An errno setter can collect and even open more files before we return.
+    vm.root(receiver)
     set_errno(mut vm, err, 0)?
     receiver
 }
 
 priv fn active(mut vm: hb.Vm, receiver: hb.Value) -> File needs { Files } fails { hb.Stop } {
-    Files.get(receiver) ?? fail vm.error(.Type, "invalid file handle")
+    let key = vm.heap.resource(receiver) ?? fail vm.error(.Type, "invalid file handle")
+    Files.get(key) ?? fail vm.error(.Type, "invalid file handle")
 }
 
 // Neither a descriptor nor a buffer slice may be borrowed across JS argument coercion.
@@ -281,7 +288,7 @@ priv fn transfer(mut vm: hb.Vm, c: hb.Call, read: bool) -> hb.Value needs { File
             write_bytes(mut f, bytes)
         } else { write_bytes(mut f, vm.heap.buffers[d].bytes[pos..pos + len]) }
     }
-    Files.put(c.this, f)
+    Files.put(f)
     hb.Value.int(n.to_i32())
 }
 
@@ -289,14 +296,14 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
     if id == FILE_OPEN || id == TMPFILE { return open_file(mut vm, id, c)? }
     let f = active(mut vm, c.this)?
     if id == CLOSE {
-        Files.remove(c.this)
+        vm.heap.release_resource(f.key) catch { _ => fail hb.Stop.Halt(.Internal) }
+        let _ = Files.remove(f.key)
         let rc = match try std.sys.Fs.close(std.os.from_raw(f.raw)) { .Ok(_) => 0i32, .Err(e) => -errno(e) }
-        vm.heap.release_handle(move f.root) catch { _ => fail hb.Stop.Halt(.Internal) }
         return hb.Value.int(rc)
     }
     if id == EOF { return hb.Value.bool(f.eof) }
     if id == ERROR { return hb.Value.bool(f.error) }
-    if id == CLEARERR { f.eof = false; f.error = false; Files.put(c.this, f); return hb.UNDEF }
+    if id == CLEARERR { f.eof = false; f.error = false; Files.put(f); return hb.UNDEF }
     if id == FLUSH { return hb.UNDEF } // Writes are unbuffered.
     if id == TELL { return hb.Value.num(f.at.to_f64()) }
     if id == TELLO { return vm.new_big(std.bigint.BigInt.from_i64(f.at.to_i64()))? }
@@ -308,7 +315,7 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
         let whence = hb.to_int32(vm.to_number(vm.arg(c, 1))?)
         f = active(mut vm, c.this)?
         let rc = seek_file(mut f, offset, whence)
-        Files.put(c.this, f)
+        Files.put(f)
         return hb.Value.int(rc)
     }
     if id == FILE_PUTS {
@@ -316,7 +323,7 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
             let bytes = print_bytes(mut vm, vm.arg(c, i))?
             f = active(mut vm, c.this)?
             let _ = write_bytes(mut f, bytes)
-            Files.put(c.this, f)
+            Files.put(f)
         }
         return hb.UNDEF
     }
@@ -326,7 +333,7 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
         else if c.argc != 0 { print_format(mut vm, c, print_bytes(mut vm, arg)?, false, mut bytes)? }
         f = active(mut vm, c.this)?
         let n = write_bytes(mut f, bytes)
-        Files.put(c.this, f)
+        Files.put(f)
         if id == PUT_BYTE { return hb.Value.int(if n == 0 { -1 } else { bytes[0].to_i32() }) }
         return hb.Value.int(n.to_i32())
     }
@@ -334,7 +341,7 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
     f = active(mut vm, c.this)?
     let before = f.at
     let bytes = read_bytes(mut vm, mut f, limit, id == GETLINE)?
-    Files.put(c.this, f)
+    Files.put(f)
     if id == GET_BYTE { return hb.Value.int(if bytes.is_empty() { -1 } else { bytes[0].to_i32() }) }
     if id == GETLINE && before == f.at { return hb.NULL }
     if id == READ_BUFFER {

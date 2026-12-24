@@ -436,6 +436,72 @@ test "handles keep a value, refuse use after release, and refuse another heap" {
     assert (try h.release_handle(move copy)).err() is .Some(.Released) && h.held(again)? == TRUE
 }
 
+test "native resources reject foreign, closed and stale handles even after slot reuse" {
+    let h = Heap.new(0)
+    let other = Heap.new(0)
+    let (v, key) = h.add_resource(NULL)?
+    let (_, foreign) = other.add_resource(NULL)?
+    assert (try h.release_resource(foreign)).err() is .Some(.WrongVm)
+    let child = h.add_object(.Object, v, NO_ID)?
+    let port = h.add_object(.Host, v, NO_ID)?
+    assert h.resource(child).is_none() && h.resource(port).is_none() && h.resource(NULL).is_none()
+    assert h.resource(v) == .Some(key)
+    h.release_resource(key)?
+    assert h.resource(v).is_none()
+    let (fresh, replacement) = h.add_resource(NULL)?
+    assert key != replacement && (try h.release_resource(key)).err() is .Some(.Released)
+    collect(mut h, [fresh])
+    assert h.take_resource().is_none() && h.resource(fresh) == .Some(replacement)
+    h.retire_resources()
+    assert h.resource(fresh).is_none() && h.take_resource() == .Some(replacement)
+    h.retire_resources()
+    collect(mut h, [])
+    assert h.take_resource().is_none()
+}
+
+test "native resources queue once through cycles, repeated collections and object id reuse" {
+    let h = Heap.new(0)
+    let (v, key) = h.add_resource(NULL)?
+    h.add_slot(v.id(), K_VALUE, v, PF_DATA)?
+    let keep = h.retain(v)?
+    collect(mut h, [])
+    assert h.take_resource().is_none() && h.resource(v) == .Some(key)
+    h.release_handle(move keep)?
+    collect(mut h, [])
+    collect(mut h, [])
+    assert !h.is_live(v) && (try h.release_resource(key)).err() is .Some(.Released)
+    let (next, live) = h.add_resource(NULL)?
+    assert next == v && key != live
+    assert h.take_resource() == .Some(key) && h.take_resource().is_none()
+    let (_, abandoned) = h.add_resource(NULL)?
+    assert (try h.release_resource(key)).err() is .Some(.Released)
+    collect(mut h, [next])
+    assert h.resource(next) == .Some(live)
+    h.retire_resources()
+    h.retire_resources()
+    let a = h.take_resource()
+    let b = h.take_resource()
+    assert (a == .Some(live) && b == .Some(abandoned)) || (a == .Some(abandoned) && b == .Some(live))
+    assert h.take_resource().is_none()
+}
+
+test "native resource allocation failure publishes nothing and preserves the free list" {
+    let h = Heap.new(0)
+    let (v, key) = h.add_resource(NULL)?
+    h.release_resource(key)?
+    let limit = h.limit
+    h.limit = h.bytes
+    assert (try h.add_resource(NULL)).is_err()
+    h.limit = limit
+    let (next, live) = h.add_resource(NULL)?
+    assert h.resources.len() == 1 && h.resource(v).is_none() && h.resource(next) == .Some(live)
+    collect(mut h, [])
+    let bytes = h.bytes
+    assert h.take_resource() == .Some(live) && h.take_resource().is_none()
+    collect(mut h, [])
+    assert h.bytes == bytes && bytes == base() + vec_bytes(h.resources)
+}
+
 test "transitions go when either end dies and stay while both live" {
     let h = Heap.new(0u64)
     let a = h.add_object(.Object, NULL, NO_ID)?

@@ -414,6 +414,32 @@ class Worker(unittest.TestCase):
             };
         ''', ['4,4,3,3 99,7,3,1,5,7,3,1,5,99,3,1,5,99'])
 
+    def test_workers_have_private_files_without_the_parents_write_rights(self):
+        self.check('''
+            import * as std from 'std';
+            const f = std.open('shared', 'w+');
+            f.puts('parent');
+            const w = new Worker('./child.mjs');
+            for (const send of [() => w.postMessage({f}), () => f.close.call(w)]) {
+                try { send(); } catch (e) { print(e.name); }
+            }
+            w.onmessage = ({data}) => {
+                std.gc();
+                f.puts('!'); f.seek(0, 0);
+                print(data, f.readAsString(), f.close());
+                w.onmessage = null;
+            };
+        ''', '''
+            import * as std from 'std';
+            const err = {}, f = std.open('shared', 'r');
+            if (std.open('shared', 'w', err) !== null) throw Error('unexpected write');
+            for (let i = 0; i < 300; i++) {
+                if (!std.tmpfile()) throw Error('leaked file');
+                if (i % 10 === 0) std.gc();
+            }
+            Worker.parent.postMessage(err.errno + ':' + f.readAsString());
+        ''', ['TypeError', 'TypeError', '13:parent parent! 0'], args=('--allow-write',))
+
     def test_unsupported_shared_payloads(self):
         self.check('''
             const w = new Worker('./child.mjs');

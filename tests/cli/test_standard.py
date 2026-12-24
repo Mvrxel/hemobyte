@@ -358,16 +358,67 @@ class StandardModule(unittest.TestCase):
         self.check('-m', 'main.js', engines=(HB, QJS), out='4095 4096\n8192 last true\n')
         self.check('--steps', '120', '-m', 'main.js', code=1, out='4095 4096\n', err='InternalError: interrupted\n')
 
+    def test_abandoned_files_release_descriptors_without_closing_live_receivers(self):
+        (self.cwd / 'main.js').write_text('''
+            import * as std from 'std';
+            const keep = std.tmpfile();
+            keep.puts('abc');
+            function abandon() {
+                const f = std.tmpfile();
+                f.cycle = [f];
+                return f.fileno();
+            }
+            // A dead frame can still have values in the caller's scratch registers.
+            // Require bounded descriptor reuse, not an exact sweep on the first GC.
+            const seen = new Set();
+            for (let i = 0; i < 300; i++) {
+                seen.add(abandon());
+                std.gc(); std.gc();
+            }
+            const next = std.tmpfile({set errno(v) { std.gc(); }});
+            print(seen.size < 8, keep.tell(), next.tell());
+            keep.seek(0, 0);
+            print(keep.readAsString(), next.close(), keep.close());
+        ''')
+        self.check('-m', 'main.js', engines=(HB, QJS), out='true 3 0\nabc 0 0\n')
+
+    def test_file_pressure_preserves_live_files_and_rejects_stale_receivers(self):
+        (self.cwd / 'main.js').write_text('''
+            import * as std from 'std';
+            const err = {};
+            function fill() {
+                const files = Array.from({length: 256}, () => std.tmpfile());
+                print(files.every(Boolean), std.tmpfile(err), err.errno);
+                const stale = files.pop();
+                stale.close();
+                const fresh = std.tmpfile();
+                fresh.puts('ok');
+                std.gc();
+                for (const v of [stale, Object.create(fresh), new Proxy(fresh, {})]) {
+                    try { fresh.close.call(v); } catch (e) { print(e.name); }
+                }
+                print(files[0].tell(), fresh.tell());
+            }
+            fill();
+            print(std.tmpfile(err).close(), err.errno);
+        ''')
+        self.check('-m', 'main.js', out='true null 24\nTypeError\nTypeError\nTypeError\n0 2\n0 0\n')
+
     def test_throwing_errno_setter_does_not_leak_file_slots(self):
         (self.cwd / 'main.js').write_text('''
             import * as std from 'std';
-            const bad = { set errno(v) { std.gc(); throw 42 } };
+            const first = std.tmpfile(), fd = first.fileno();
+            first.close();
+            let nested;
+            const bad = { set errno(v) { std.gc(); nested = std.tmpfile(); throw 42 } };
             for (let i = 0; i < 300; i++) {
                 try { std.tmpfile(bad); throw Error('setter ignored') } catch(e) { if (e !== 42) throw e }
+                if (nested.putByte(42) !== 42 || nested.close() !== 0) throw Error('lost nested file');
             }
-            print(std.tmpfile().close());
+            const next = std.tmpfile();
+            print(next.fileno() === fd, next.close());
         ''')
-        self.check('-m', 'main.js', out='0\n')
+        self.check('-m', 'main.js', out='true 0\n')
 
 
 if __name__ == '__main__':

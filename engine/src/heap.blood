@@ -17,6 +17,7 @@ pub struct Full {}
 ///          DisposableStack and AsyncDisposableStack hold a private resource list or NULL once disposed.
 ///   strs: Error, the original trace. NO_ID until captured.
 ///   modules: a deferred namespace (Object) references a VM-owned module by index.
+///   resources: Host wrappers hold a native resource slot until closed.
 pub struct Obj { shape: u32, data: u32, class: Class, flags: u8, slots: Vec<Value> }
 pub const OF_FIXED: u8 = 1u8      // not extensible
 pub const OF_PROTO: u8 = 2u8      // used as a prototype: a change must bump Heap.proto_epoch
@@ -70,6 +71,7 @@ pub struct Heap {
     code_marks: Vec<bool>      // set for each Func.code the last collection reached; may be shorter than Vm.codes
     marks: Marks, handles: Vec<Held>, free_arrays: Vec<u32>, free_funcs: Vec<u32>, free_iters: Vec<u32>, free_collections: Vec<u32>, free_regexps: Vec<u32>, free_buffers: Vec<u32>, free_views: Vec<u32>, free_handles: Vec<u32>, serial: u64
     pending: Vec<PendingCall> = [], free_pending: u32 = NO_ID, pending_count: u32 = 0
+    resources: Vec<ResourceSlot> = [], free_resource: u32 = NO_ID, ready_resource: u32 = NO_ID
     waiters: AtomicWaiters = AtomicWaiters {}
     proto_epoch: u32, bytes: u64, limit: u64, next_collect: u64
     code_bytes: u64 = 0        // the part of bytes that belongs to loaded scripts, which the core frees
@@ -677,7 +679,7 @@ fn Marks.key(mut m: Marks, k: Key) { if k.raw != 0u32 && k.raw < INDEX_BIT { Mar
 /// Traces from the marked roots, frees the rest and recomputes bytes from what is left.
 pub fn Heap.finish(mut h: Heap) {
     let bytes: u64 = h.code_bytes + (h.handles.len() * std.mem.size_of<Held>())
-    bytes += vec_bytes(h.pending)
+    bytes += vec_bytes(h.pending) + vec_bytes(h.resources)
     let waits = Waits {}
     bytes += h.trace(waits)
     // Weak entries come only now, when most live keys are known. Their values can reach more weak collections.
@@ -819,7 +821,7 @@ fn Heap.drop_dead(mut h: Heap, d: u64) -> u64 {
 /// A class that starts using data must be added here and in free_data; until then it stops here.
 fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
     match class {
-        .Object => 0u64
+        .Object | .Host => 0u64
         .Array | .Arguments | .Promise | .Generator | .AsyncGenerator | .Intl => {
             for v in h.arrays[d] { h.marks.value(v) }
             array_bytes(h.arrays[d])
@@ -879,6 +881,7 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
 fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
     match class {
         .Object => {}
+        .Host => h.queue_resource(d)
         .Array | .Arguments | .Promise | .Generator | .AsyncGenerator | .WeakRef | .Intl => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
         .FinalizationRegistry => {
             h.registries[d.to_u64()] = Registry {}

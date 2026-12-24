@@ -1,0 +1,77 @@
+/// A host owns the payload. The VM owns its association with a JS receiver.
+/// Keep the token in a host table, never the receiver or an OS descriptor in JS.
+namespace hb
+
+@derive(Copy, Eq, Hash)
+pub struct NativeResource { priv vm: u64, priv slot: u32, priv gen: u32 }
+
+/// A live slot names its receiver without rooting it. After release the same
+/// storage links a pending cleanup or a free slot. Sweep never has to allocate.
+@derive(Copy)
+struct ResourceSlot { owner: u32 = NO_ID, gen: u32 = 0, next: u32 = NO_ID }
+
+pub fn Heap.add_resource(mut h: Heap, proto: Value) -> (Value, NativeResource) fails { Full } {
+    let slot = h.free_resource
+    if slot == NO_ID {
+        if h.resources.len() >= NO_ID.to_u64() { fail Full {} }
+        Heap.room(mut h.bytes, h.limit, mut h.resources, 1)?
+        slot = h.resources.len().to_u32()
+    }
+    let receiver = h.add_object(.Host, proto, slot)?
+    if h.free_resource == NO_ID { h.resources.push(ResourceSlot {}) }
+    else { h.free_resource = h.resources[slot.to_u64()].next }
+    h.resources[slot.to_u64()].owner = receiver.id()
+    (receiver, NativeResource { vm: h.serial, slot, gen: h.resources[slot.to_u64()].gen })
+}
+
+/// Only the original receiver is valid, even if its prototype or own properties change.
+pub fn Heap.resource(h: Heap, receiver: Value) -> Option<NativeResource> {
+    if !receiver.is_obj() { return .None }
+    let obj = h.objs[receiver.id().to_u64()]
+    if obj.class != .Host || obj.data == NO_ID { return .None }
+    .Some(NativeResource { vm: h.serial, slot: obj.data, gen: h.resources[obj.data.to_u64()].gen })
+}
+
+priv fn Heap.recycle_resource(mut h: Heap, slot: u32) {
+    let gen = h.resources[slot.to_u64()].gen
+    // Retire the last generation instead of making an old token valid again.
+    if gen == std.u32.MAX { h.resources[slot.to_u64()] = ResourceSlot { gen }; return }
+    h.resources[slot.to_u64()] = ResourceSlot { gen: gen + 1, next: h.free_resource }
+    h.free_resource = slot
+}
+
+/// Explicit close: invalidate first. The caller, not the drain, now owns cleanup.
+pub fn Heap.release_resource(mut h: Heap, key: NativeResource) fails { HandleError } {
+    if key.vm != h.serial { fail HandleError.WrongVm }
+    let s = h.resources[key.slot.to_u64()]
+    if s.owner == NO_ID || s.gen != key.gen { fail HandleError.Released }
+    h.objs[s.owner.to_u64()].data = NO_ID
+    h.recycle_resource(key.slot)
+}
+
+fn Heap.queue_resource(mut h: Heap, slot: u32) {
+    h.resources[slot.to_u64()].owner = NO_ID
+    h.resources[slot.to_u64()].next = h.ready_resource
+    h.ready_resource = slot
+}
+
+/// At teardown queue live receivers too, without collecting or running JS.
+pub fn Heap.retire_resources(mut h: Heap) {
+    for i in 0..h.resources.len() {
+        let owner = h.resources[i].owner
+        if owner == NO_ID { continue }
+        h.objs[owner.to_u64()].data = NO_ID
+        h.queue_resource(i.to_u32())
+    }
+}
+
+/// Drain at a safe host boundary after collection, and after retire_resources.
+/// Each returned token is already invalid and can be removed from the host table once.
+pub fn Heap.take_resource(mut h: Heap) -> Option<NativeResource> {
+    let slot = h.ready_resource
+    if slot == NO_ID { return .None }
+    let s = h.resources[slot.to_u64()]
+    h.ready_resource = s.next
+    h.recycle_resource(slot)
+    .Some(NativeResource { vm: h.serial, slot, gen: s.gen })
+}
