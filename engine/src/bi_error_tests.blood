@@ -1,0 +1,31 @@
+namespace hb
+
+test "errors keep the original trace but do not retain their scripts or run stack getters during describe" {
+    provide { hb.JobTestHost } {
+        for gc_stress in [false, true] {
+            let vm = Vm.new(Limits { gc_stress })
+            let src = r#"
+                let created = new RangeError('r'), native, lazy, reads = 0;
+                try { null.x } catch (e) { native = e; }
+                Promise.any([]).catch(function caught(e) {
+                    if (e.stack !== undefined) throw 'premature trace';
+                    try { throw e; } catch (x) { lazy = x; }
+                });
+            "#
+            let _ = vm.eval(std.bytes.of_str(src), "original.js", false)?
+            vm.run_jobs()?
+            vm.collect()
+            assert vm.heap.code_bytes == 0
+            let check = r#"
+                Object.defineProperty(created, 'stack', {get() { reads++; throw 1; }});
+                native.stack.includes('original.js:') && lazy.stack.includes('caught (original.js:') &&
+                    [created, native, lazy].every(e => !Object.keys(e).includes('stack'))
+            "#
+            assert vm.eval(std.bytes.of_str(check), "reused.js", false)? == TRUE
+            vm.collect()
+            let .Err(err) = try vm.eval(b"throw created", "rethrow.js", false) else { assert false; return }
+            assert vm.describe(err).starts_with("RangeError: r\n    at <eval> (original.js:")
+            assert vm.eval(b"reads", "after.js", false)? == Value.int(0)
+        }
+    }
+}

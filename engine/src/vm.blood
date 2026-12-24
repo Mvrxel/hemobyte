@@ -24,6 +24,7 @@ pub struct Protos {
     generator: Value = UNDEF, generator_function: Value = UNDEF
     async_generator: Value = UNDEF, async_generator_function: Value = UNDEF
     map: Value = UNDEF, set: Value = UNDEF, map_iterator: Value = UNDEF, set_iterator: Value = UNDEF
+    weak_map: Value = UNDEF, weak_set: Value = UNDEF
     regexp: Value = UNDEF, regexp_ctor: Value = UNDEF, regexp_iterator: Value = UNDEF
     array_buffer: Value = UNDEF, array_buffer_ctor: Value = UNDEF, data_view: Value = UNDEF
     typed: [Value; 12] = [UNDEF; 12], typed_ctors: [Value; 12] = [UNDEF; 12]
@@ -71,9 +72,9 @@ pub service Host {
 pub enum EvalError { Compile(Diag, str), Thrown(Value), Halted(Halt) }
 
 /// Names the core itself uses, in the order of their K_ constants. Heap already holds keys 1 to 20, "value" among them.
-const CORE_NAMES: [str; 22] = [
+const CORE_NAMES: [str; 23] = [
     "prototype", "constructor", "name", "message", "stack", "toString", "valueOf", "undefined", "object", "function"
-    "number", "string", "boolean", "symbol", "bigint", "get", "set", "writable", "enumerable", "configurable", "default", ""
+    "number", "string", "boolean", "symbol", "bigint", "get", "set", "writable", "enumerable", "configurable", "default", "", "raw"
 ]
 pub const K_PROTOTYPE: Key = Key { raw: 21u32 }
 pub const K_CONSTRUCTOR: Key = Key { raw: 22u32 }
@@ -92,6 +93,7 @@ const K_SYMBOL: Key = Key { raw: 34u32 }
 const K_BIGINT: Key = Key { raw: 35u32 }
 const K_DEFAULT: Key = Key { raw: 41u32 }
 const K_EMPTY: Key = Key { raw: 42u32 }
+const K_RAW: Key = Key { raw: 43u32 }
 
 const WINDOW: u64 = 256u64
 
@@ -118,7 +120,7 @@ pub fn Vm.new(limits: Limits) -> Vm {
 
 fn Vm.build(mut vm: Vm) fails { Stop } {
     for name in CORE_NAMES { let _ = vm.key_of(name)? }
-    assert vm.key_of("")? == K_EMPTY
+    assert vm.key_of("raw")? == K_RAW
     vm.protos.object = vm.plain(.Object, NULL)?
     vm.protos.function = vm.protos.object
     vm.protos.function = vm.native_value("", 0u32, FUNCTION_BASE | 5)?
@@ -217,7 +219,7 @@ fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> 
 fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool, script_bytes: u64, params_end: u32) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
     let tree = parse_program(move src, module, params_end)?
     let (after, protos) = emit(move tree, module)?
-    let need = script_bytes + load_bytes(protos, after.texts)
+    let need = script_bytes + load_bytes(protos, after)
     if !vm.heap.fits(need) {
         vm.collect()
         if !vm.heap.fits(need) { fail out_of_memory() }
@@ -227,7 +229,7 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool, script_bytes: u64, pa
     let sites = vm.sites.len()
     let retained = script_bytes
     for p in move protos {
-        let x = vm.load_code(move p, after.texts, mut strings) catch { _ => fail out_of_memory() }
+        let x = vm.load_code(move p, after, mut strings) catch { _ => fail out_of_memory() }
         if !x.code.verify(x.sites.len()) { fail Diag { kind: .Unsupported, msg: "internal: refused by the bytecode verifier", at: 0u32 } }
         sites += x.sites.len()
         retained += x.code.bytes
@@ -243,20 +245,42 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool, script_bytes: u64, pa
 fn out_of_memory() -> Diag { Diag { kind: .Limit, msg: "out of memory", at: 0u32 } }
 
 /// The most that loading these functions can charge. Atoms count as new.
-fn load_bytes(protos: Vec<Proto>, texts: [Text]) -> u64 {
+fn load_bytes(protos: Vec<Proto>, tree: Tree) -> u64 {
+    let texts = tree.texts.view_of()
     let n: u64 = 0u64
     let seen: Vec<bool> = Vec.filled(texts.len(), false)
+    let arrays = false
     for p in protos {
         n += p.heap_bytes() + (p.sites.len() * ATOM_BYTES)
         for t in p.sites { n += text_bytes(texts, mut seen, t) }
         for c in p.consts {
             if c.is_str() { n += text_bytes(texts, mut seen, c.id()) }
             else if c.is_big() { n += BIG_SLOT + 8u64 + texts[c.id().to_u64()].len() }
+            else if c.is_obj() {
+                arrays = true
+                let t = tree.nodes[c.id().to_u64()]
+                let count = t.b / 2u32 + 1u32
+                n += template_array_bytes(count.to_u64() + 1u64) + template_array_bytes(count.to_u64() + 2u64)
+                for i in 0u32..count {
+                    let chunk = tree.template_chunk(t, i)
+                    if chunk.flags & NF_OPT == 0u16 { n += text_bytes(texts, mut seen, chunk.a) }
+                    n += text_bytes(texts, mut seen, chunk.a + 1u32)
+                }
+            }
         }
         if p.name != NO_ID { n += text_bytes(texts, mut seen, p.name) }
     }
+    if arrays { n += std.mem.size_of<Shape>() + MAP_BYTES }  // first use of Array.prototype as a prototype
     n
 }
+/// One dictionary shape for locking the length and one for preventing extensions. Heap.room doubles
+/// the value, key and flags vectors, with allocator rounding. Reindex charges each successive table.
+fn template_array_bytes(slots: u64) -> u64 {
+    let vectors = (slots * 4u64 + 4u64) * 13u64
+    let indexes = if slots <= SCAN_KEYS { 0u64 } else { slots * 48u64 }
+    std.mem.size_of<Obj>() + array_bytes([]) + 2u64 * std.mem.size_of<Shape>() + vectors + indexes
+}
+fn Tree.template_chunk(tree: Tree, t: Node, i: u32) -> Node { tree.nodes[tree.lists[(t.a + i * 2u32).to_u64()].to_u64()] }
 fn text_bytes(texts: [Text], mut seen: Vec<bool>, id: u32) -> u64 {
     let i = id.to_u64()
     if seen[i] { return 0u64 }
@@ -271,7 +295,8 @@ fn Proto.heap_bytes(p: Proto) -> u64 {
 }
 
 /// Prepare one function: its strings and keys become heap values.
-fn Vm.load_code(mut vm: Vm, move p: Proto, texts: [Text], mut strings: Vec<Value>) -> Loaded fails { Full } {
+fn Vm.load_code(mut vm: Vm, move p: Proto, tree: Tree, mut strings: Vec<Value>) -> Loaded fails { Full } {
+    let texts = tree.texts.view_of()
     let bytes = p.heap_bytes()
     let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags, source_at, source_end } = move p
     let own: Vec<Site> = Vec.with_capacity(sites.len())
@@ -282,6 +307,7 @@ fn Vm.load_code(mut vm: Vm, move p: Proto, texts: [Text], mut strings: Vec<Value
     }
     for i in 0u64..consts.len() {
         if consts[i].is_str() { let v = vm.source_text(texts, mut strings, consts[i].id())?; consts[i] = v }
+        else if consts[i].is_obj() { consts[i] = vm.template_object(tree, mut strings, consts[i].id())? }
         else if consts[i].is_big() {
             // The lexer passed the digits, so only size can stop this.
             let x = big_parse(texts[consts[i].id().to_u64()]) catch { _ => fail Full {} }
@@ -342,6 +368,28 @@ fn Vm.source_text(mut vm: Vm, texts: [Text], mut strings: Vec<Value>, id: u32) -
     strings[i]
 }
 
+/// The owning Code's constant pool keeps this site alive across calls, including calls to different closures.
+/// Define the frozen descriptors directly, without invoking user code or depending on mutable built-ins.
+fn Vm.template_object(mut vm: Vm, tree: Tree, mut strings: Vec<Value>, id: u32) -> Value fails { Full } {
+    let t = tree.nodes[id.to_u64()]
+    let cooked = vm.heap.add_array(vm.protos.array, [])?
+    let raw = vm.heap.add_array(vm.protos.array, [])?
+    let count = t.b / 2u32 + 1u32
+    for array in [raw, cooked] { let _ = vm.heap.put_own(array.id(), K_LENGTH, Value.int(count.to_i32()), 0u8)? }
+    for i in 0u32..count {
+        let chunk = tree.template_chunk(t, i)
+        let k = Key { raw: INDEX_BIT | i }
+        let value = if chunk.flags & NF_OPT != 0u16 { UNDEF } else { vm.source_text(tree.texts, mut strings, chunk.a)? }
+        let spelling = vm.source_text(tree.texts, mut strings, chunk.a + 1u32)?
+        let _ = vm.heap.put_own(cooked.id(), k, value, PF_ENUM)?
+        let _ = vm.heap.put_own(raw.id(), k, spelling, PF_ENUM)?
+    }
+    let _ = vm.heap.put_own(cooked.id(), K_RAW, raw, 0u8)?
+    vm.heap.prevent_extensions(raw.id())?
+    vm.heap.prevent_extensions(cooked.id())?
+    cooked
+}
+
 // Errors
 
 /// `fail vm.error(.Type, "not a function")`
@@ -354,17 +402,18 @@ pub fn Vm.error(mut vm: Vm, kind: ErrKind, msg: str) -> Stop {
     vm.heap.limit = limit
     match e { .Ok(v) => Stop.Throw(v), .Err(s) => s }
 }
-/// An Error object with `message`, when there is one, and `stack`.
+/// An Error object with `message`, when there is one, and a captured trace.
 pub fn Vm.new_error(mut vm: Vm, proto: Value, move message: Option<Text>) -> Value fails { Stop } {
     let e = vm.plain(.Error, proto)?
     if message is .Some(t) { let m = vm.new_text(t.clone())?; vm.constant(e, "message", m, PF_METHOD)? }
-    vm.capture_stack(e)?
+    vm.capture_stack(e) catch { _ => fail vm.full() }
     e
 }
-fn Vm.capture_stack(mut vm: Vm, e: Value) fails { Stop } {
+/// Store text now: the frames' code and script ids can be reused before the first read.
+fn Vm.capture_stack(mut vm: Vm, e: Value) fails { Full } {
     let trace = vm.backtrace()
-    let s = vm.new_text(move trace)?
-    vm.constant(e, "stack", s, PF_METHOD)?
+    let s = vm.heap.add_text(move trace)?
+    vm.heap.objs[e.id().to_u64()].data = s.id()
 }
 /// Bound diagnostic work when reporting a stack overflow, innermost first.
 fn Vm.backtrace(mut vm: Vm) -> Text {
@@ -530,6 +579,7 @@ fn Vm.collect(mut vm: Vm) {
     vm.heap.mark(p.generator_function)
     vm.heap.mark(p.async_generator)
     vm.heap.mark(p.async_generator_function)
+    for v in [p.weak_map, p.weak_set] { vm.heap.mark(v) }
     for v in [p.regexp, p.regexp_ctor, p.regexp_iterator] { vm.heap.mark(v) }
     for v in [p.array_buffer, p.array_buffer_ctor, p.data_view] { vm.heap.mark(v) }
     vm.heap.mark_all(p.typed)

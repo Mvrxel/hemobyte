@@ -47,7 +47,7 @@ fn Emitter.writes_last(e: Emitter, id: u32) -> bool {
     let n = e.get(id)
     // Loading `this` in a derived constructor, or a name before its declaration, can fail its check after the load.
     if n.kind == .Ident { return (n.flags & NF_TDZ) == 0u16 }
-    n.kind is .Num | .Str | .BigInt | .Null | .True | .False | .Binary | .Member | .Index | .Call | .New | .Func
+    n.kind is .Num | .Str | .BigInt | .Null | .True | .False | .Binary | .Member | .Index | .Call | .Tagged | .New | .Func
 }
 
 fn small_int(x: f64) -> Option<i32> {
@@ -121,7 +121,7 @@ fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
             e.into(n.c, dst)?
             e.patch(end)
         }
-        .Call => e.call(n, dst)?
+        .Call | .Tagged => e.call(n, dst)?
         .New => {
             let base = e.alloc_many(2u32)?
             e.into(n.a, base)?
@@ -161,9 +161,16 @@ fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
             let _ = e.op(.NewRegExp, dst, dst, 0u8, flags)
         }
         .BigInt => { let c = e.constant(Value { raw: (TAG_BIG << 48u64) | n.a.to_u64() }); e.op1(.LoadConst, dst, c) }
-        .Tagged => { fail e.unsupported(n.at, "tagged templates") }
         .Super => { fail e.unsupported(n.at, "super") }
-        .Private | .PrivateIn => { fail e.unsupported(n.at, "private names") }
+        .Private => {
+            let prop = e.property_ref(n, .Assign, false)?
+            e.read_property(prop, dst)
+        }
+        .PrivateIn => {
+            let obj = e.value(n.b)?
+            let key = e.value(n.a)?
+            e.op3(.HasPrivate, dst, obj, key)
+        }
         .Yield | .YieldStar => e.yield_expression(n, dst)?
         .Await => {
             if e.f.fun == 0 { e.f.out.flags = e.f.out.flags | CF_ASYNC }
@@ -490,6 +497,15 @@ fn Emitter.get_index(mut e: Emitter, n: Node, dst: u8, o: u8) fails { Diag } {
 /// Arguments in the registers after the ones just allocated. Returns how many. With NF_SPREAD there is one array of
 /// them instead, for CallSpread or NewSpread, and the count is 0.
 fn Emitter.arguments(mut e: Emitter, n: Node) -> u8 fails { Diag } {
+    if n.kind == .Tagged {
+        // Key the first argument by syntax node, never by its text. Substitutions stay uncoerced.
+        let t = e.get(n.b)
+        let site = e.constant(Value { raw: (TAG_OBJ << 48u64) | n.b.to_u64() })
+        let r = e.alloc()?
+        e.op1(.LoadConst, r, site)
+        for i in 0u32..t.b / 2u32 { let _ = e.fresh(e.item(t.a, i * 2u32 + 1u32))? }
+        return (t.b / 2u32 + 1u32).to_u8()
+    }
     if (n.flags & NF_SPREAD) != 0u16 {
         let all = e.alloc()?
         e.at = n.at
@@ -501,10 +517,16 @@ fn Emitter.arguments(mut e: Emitter, n: Node) -> u8 fails { Diag } {
 }
 
 /// Put a callee and its `this` in r[base] and r[base + 1].
+/// QuickJS preserves the receiver of (o?.m)() but treats (o?.#m)() as a bare call.
 fn Emitter.callee(mut e: Emitter, id: u32, base: u8) fails { Diag } {
     let c = e.get(id)
     let mark = e.f.top
-    if c.kind is .Member | .Index {
+    if c.kind == .Private {
+        e.into_free(c.a, base + 1u8, base)?
+        e.link(c, base + 1u8)
+        let key = e.value(c.b)?
+        e.op3(.GetPrivate, base, base + 1u8, key)
+    } else if c.kind is .Member | .Index {
         if e.get(c.a).kind == .Super {
             let prop = e.super_ref(c)?
             e.read_property(prop, base)
@@ -515,7 +537,7 @@ fn Emitter.callee(mut e: Emitter, id: u32, base: u8) fails { Diag } {
             e.at = c.at
             if c.kind == .Member { e.get_field(base, base + 1u8, c.b) } else { e.get_index(c, base, base + 1u8)? }
         }
-    } else if c.kind == .Chain {
+    } else if c.kind == .Chain && e.get(c.a).kind != .Private {
         let outer = std.mem.take(mut e.f.chain)
         e.callee(c.a, base)?
         let end = e.jump()

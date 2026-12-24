@@ -761,3 +761,130 @@ test "regexps: replacing one keeps the object, lets the old pattern go and never
     assert h.bytes == charged && finds(h, v, "b") && h.regexps.len() == 2u64
     assert h.regexps[h.objs[v.id().to_u64()].data.to_u64()].pattern == short
 }
+
+priv fn plain_object(mut h: Heap) -> Value fails { Full } { h.add_object(.Object, NULL, NO_ID)? }
+/// Obj.data of a new WeakMap or WeakSet, with the object.
+priv fn weak_collection(mut h: Heap, class: Class) -> (Value, u64) fails { Full } {
+    let m = h.add_collection(class, NULL)?
+    (m, h.objs[m.id().to_u64()].data.to_u64())
+}
+
+test "weak: an entry lives as long as its key and keeps nothing alive for the key" {
+    for stress in [false, true] {
+        let h = Heap.new(0u64)
+        h.stress = stress
+        let (m, d) = weak_collection(mut h, .WeakMap)?
+        let (s, e) = weak_collection(mut h, .WeakSet)?
+        let keys = [plain_object(mut h)? for _ in 0u32..100u32]
+        let values: Vec<Value> = []
+        for i in 0u64..100u64 {
+            let v = h.add_array(NULL, [keys[i], m])?        // each value leads back to its key and to the map
+            values.push(v)
+            h.collection_put(d, keys[i], v)?
+            h.collection_put(e, keys[i], UNDEF)?
+        }
+        let symbol = h.add_symbol(UNDEF)?
+        let kept = text(mut h, "a value whose key is a symbol")?
+        h.collection_put(d, symbol, kept)?
+        let live: Vec<Value> = [m, s]
+        for i in 0u64..100u64 { if i % 3u64 == 0u64 { live.push(keys[i]) } }
+        collect(mut h, live)
+        for i in 0u64..100u64 {
+            let alive = i % 3u64 == 0u64
+            assert h.is_live(keys[i]) == alive && h.is_live(values[i]) == alive
+            if alive { assert h.collection_get(d, keys[i]) is .Some(v) && v == values[i] && h.collection_get(e, keys[i]).is_some() }
+        }
+        assert h.collections[d].size == 35u32 && h.collections[e].size == 34u32 && h.is_live(kept)
+        // New objects take over dead ids and must not find the old entries.
+        for _ in 0u32..100u32 {
+            let k = plain_object(mut h)?
+            assert h.collection_get(d, k) is .None && h.collection_get(e, k) is .None
+        }
+        let charged = h.bytes
+        collect(mut h, [m, s])
+        assert h.bytes < charged && h.collections[d].size == 1u32 && h.collections[e].size == 0u32 && h.collections[e].entries.cap() == 0u64
+        collect(mut h, [])
+        assert !h.is_live(m) && !h.is_live(kept) && h.collections[d].entries.cap() == 0u64
+    }
+}
+
+test "weak: values reach further keys and maps, in any order, without a pass per link" {
+    let h = Heap.new(0u64)
+    let n: u64 = 200000
+    let (m, d) = weak_collection(mut h, .WeakMap)?
+    let links = [plain_object(mut h)? for _ in 0u64..n]
+    // The last link comes first, so scanning the entries again after each find would take n passes.
+    for i in 1u64..n { h.collection_put(d, links[n - i - 1u64], links[n - i])? }
+    let before = h.bytes
+    collect(mut h, [m, links[0u64]])
+    assert h.is_live(links[n - 1u64]) && h.collections[d].size.to_u64() == n - 1u64 && h.bytes == before
+    // Cutting the chain drops what follows, although the rest still points at one another.
+    h.collection_put(d, links[n - 1u64], links[1u64])?
+    let _ = h.collection_delete(d, links[0u64])
+    collect(mut h, [m, links[0u64]])
+    assert !h.is_live(links[1u64]) && !h.is_live(links[n - 1u64]) && h.collections[d].size == 0u32
+
+    // Each map is found only through the value of the one before it.
+    let key = plain_object(mut h)?
+    let (first, at) = weak_collection(mut h, .WeakMap)?
+    let maps: Vec<Value> = [first]
+    for _ in 0u32..5000u32 {
+        let (next, place) = weak_collection(mut h, .WeakMap)?
+        h.collection_put(at, key, next)?
+        maps.push(next)
+        at = place
+    }
+    collect(mut h, [first, key])
+    for v in maps { assert h.is_live(v) }
+    collect(mut h, [first])
+    assert h.is_live(first) && !h.is_live(key) && !h.is_live(maps[1u64])
+}
+
+priv fn pick(mut r: u64, n: u64) -> u64 {
+    r = r ^ (r << 13u64)
+    r = r ^ (r >> 7u64)
+    r = r ^ (r << 17u64)
+    r % n
+}
+
+test "weak: random graphs keep exactly what a repeated search reaches" {
+    let r: u64 = 88172645463325252
+    for round in 0u32..300u32 {
+        let h = Heap.new(0u64)
+        h.stress = round % 2u32 == 0u32
+        let n = 4u64 + pick(mut r, 40u64)
+        let all: Vec<Value> = []
+        let edges: Vec<(u64, u64)> = []
+        let weak: Vec<(u64, u64, u64)> = []      // map, key, value
+        for i in 0u64..n { all.push(if i % 4u64 == 0u64 { h.add_collection(.WeakMap, NULL)? } else { plain_object(mut h)? }) }
+        for _ in 0u64..pick(mut r, n) {
+            let (a, b) = (pick(mut r, n), pick(mut r, n))
+            edges.push((a, b))
+            link(mut h, all[a], all[b])
+        }
+        for _ in 0u64..pick(mut r, n * 2u64) {
+            let (m, k, v) = (pick(mut r, n) / 4u64 * 4u64, pick(mut r, n), pick(mut r, n))
+            if h.collection_get(h.objs[all[m].id().to_u64()].data.to_u64(), all[k]).is_some() { continue }
+            weak.push((m, k, v))
+            h.collection_put(h.objs[all[m].id().to_u64()].data.to_u64(), all[k], all[v])?
+        }
+        let reached = Vec.filled(n, false)
+        let roots: Vec<Value> = []
+        for _ in 0u32..2u32 { let i = pick(mut r, n); reached[i] = true; roots.push(all[i]) }
+        let changed = true
+        while changed {
+            changed = false
+            for x in edges { if reached[x.0] && !reached[x.1] { reached[x.1] = true; changed = true } }
+            for w in weak { if reached[w.0] && reached[w.1] && !reached[w.2] { reached[w.2] = true; changed = true } }
+        }
+        for _ in 0u32..2u32 {
+            collect(mut h, roots)
+            for i in 0u64..n { assert h.is_live(all[i]) == reached[i] }
+            for w in weak {
+                if !reached[w.0] { continue }
+                let found = h.collection_get(h.objs[all[w.0].id().to_u64()].data.to_u64(), all[w.1])
+                assert if reached[w.1] { found is .Some(v) && v == all[w.2] } else { found is .None }
+            }
+        }
+    }
+}

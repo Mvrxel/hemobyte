@@ -2,11 +2,15 @@
 namespace hb
 
 priv const ERROR_BASE: u16 = 8u16 << 8u16
-priv const ERROR_STRING: u8 = 8u8
-priv const ERROR_IS_ERROR: u8 = 9u8
+priv const ERROR_SUPPRESSED: u8 = 8u8
+priv const ERROR_STRING: u8 = 9u8
+priv const ERROR_IS_ERROR: u8 = 10u8
+priv const ERROR_GET_STACK: u8 = 11u8
+priv const ERROR_SET_STACK: u8 = 12u8
 
 pub fn error_install(mut vm: Vm) fails { Stop } {
-    let names = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "InternalError"]
+    let names = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "InternalError", "SuppressedError"]
+    vm.protos.errors.push(NULL) // one more intrinsic than the VM's ErrKinds
     let base = vm.protos.error
     let ctor = UNDEF
     let empty = vm.new_text(move Text.Latin1([]))?
@@ -17,7 +21,9 @@ pub fn error_install(mut vm: Vm) fails { Stop } {
         let name = vm.new_text(move Text.Latin1(std.bytes.of_str(names[i])))?
         vm.constant(proto, "name", name, PF_METHOD)?
         vm.constant(proto, "message", empty, PF_METHOD)?
-        let f = vm.constructor(names[i], 1, ERROR_BASE | i.to_u16(), proto)?
+        if i == 0 { vm.accessor(base, "stack", ERROR_BASE | ERROR_GET_STACK.to_u16(), .Some(ERROR_BASE | ERROR_SET_STACK.to_u16()))? }
+        let length = if i == ERROR_SUPPRESSED.to_u64() { 3u32 } else { 1u32 }
+        let f = vm.constructor(names[i], length, ERROR_BASE | i.to_u16(), proto)?
         if i == 0 {
             ctor = f
             vm.native(f, "isError", 1, ERROR_BASE | ERROR_IS_ERROR.to_u16())?
@@ -40,12 +46,13 @@ priv fn error_construct(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host
     }
     let o = vm.new_object(.Error, proto)?
     vm.root(o)
-    let message = vm.arg(c, 0)
+    let first = if index == ERROR_SUPPRESSED { 2u32 } else { 0u32 }
+    let message = vm.arg(c, first)
     if message != UNDEF {
         let text = vm.to_string(message)?
         vm.constant(o, "message", text, PF_METHOD)?
     }
-    let options = vm.arg(c, 1)
+    let options = vm.arg(c, first + 1)
     if options.is_obj() {
         let key = vm.key_of_text(move Text.Latin1(b"cause"))?
         // An inherited or explicitly undefined cause counts; an absent one does not.
@@ -54,8 +61,31 @@ priv fn error_construct(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host
             vm.constant(o, "cause", cause, PF_METHOD)?
         }
     }
-    vm.capture_stack(o)?
+    if index == ERROR_SUPPRESSED { vm.suppressed_fields(o, vm.arg(c, 0), vm.arg(c, 1))? }
+    vm.capture_stack(o) catch { _ => fail vm.full() }
     o
+}
+
+priv fn Vm.suppressed_fields(mut vm: Vm, o: Value, error: Value, suppressed: Value) fails { Stop } {
+    vm.constant(o, "error", error, PF_METHOD)?
+    vm.constant(o, "suppressed", suppressed, PF_METHOD)?
+}
+
+/// Disposal uses the intrinsic even if the global binding or prototype.constructor changed.
+fn Vm.suppressed_error(mut vm: Vm, error: Value, suppressed: Value) -> Value fails { Stop } {
+    let o = vm.new_object(.Error, vm.protos.errors[ERROR_SUPPRESSED.to_u64()])?
+    vm.suppressed_fields(o, error, suppressed)?
+    vm.capture_stack(o) catch { _ => fail vm.full() }
+    o
+}
+
+/// Assignment shadows the accessor. Deleting that property exposes the original trace again.
+priv fn error_set_stack(mut vm: Vm, o: Value, v: Value) needs { hb.Host } fails { Stop } {
+    if !o.is_obj() { fail vm.error(.Type, "not an object") }
+    if !v.is_str() { fail vm.error(.Type, "Error.prototype.stack setter expects a string") }
+    if o == vm.protos.error { fail vm.error(.Type, "Error.prototype.stack setter called on the home object") }
+    if object_flags(mut vm, o, K_STACK)? is .Some(_) { vm.set(o, K_STACK, v, true)? }
+    else if !vm.define(o, K_STACK, v, PF_DATA)? { fail vm.error(.Type, "object is not extensible") }
 }
 
 priv fn error_field(mut vm: Vm, o: Value, field: str, fallback: str) -> Value needs { hb.Host } fails { Stop } {
@@ -94,6 +124,11 @@ pub fn error_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
             let v = vm.arg(c, 0)
             Value.bool(v.is_obj() && vm.class_of(v) == .Error)
         }
+        ERROR_GET_STACK => {
+            if !c.this.is_obj() { fail vm.error(.Type, "not an object") }
+            vm.heap.error_stack(c.this.id().to_u64())
+        }
+        ERROR_SET_STACK => { error_set_stack(mut vm, c.this, vm.arg(c, 0))?; UNDEF }
         _ => { fail vm.unsupported("Error") }
     }
 }

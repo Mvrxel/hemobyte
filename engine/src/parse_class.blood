@@ -36,10 +36,13 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     }
     p.expect(.LBrace, "{")?
     p.class_depth += 1u32
+    let refs = p.private_refs.len()
     let mark = p.stack.len()
     let ctor = NO_ID
     let instances = NO_ID
     let statics = NO_ID
+    let instance_brand = NO_ID
+    let static_brand = NO_ID
     while !p.at(.RBrace) {
         if p.accept(.Semi)? { continue }
         let start = p.tok.start
@@ -54,12 +57,8 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
         }
         let method_at = p.tok.start
         let f = p.method_flags()?
-        if p.at(.Private) {
-            if text_is(p.lex.texts[p.tok.val.to_u64()], "#constructor") { fail p.fail_at(p.tok.start, "invalid method name") }
-            fail p.unsupported(start, "private class members")
-        }
         if p.at(.LBracket) { flags = flags | NF_COMPUTED }
-        let key = p.property_key()?
+        let key = if p.at(.Private) { p.private_key(f, flags, mark)? } else { p.property_key()? }
         let text = p.key_text(key, flags)
         let constructor = text != NO_ID && text_is(p.lex.texts[text.to_u64()], "constructor")
         let prototype = text != NO_ID && text_is(p.lex.texts[text.to_u64()], "prototype")
@@ -78,20 +77,23 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
             let kind = if (f & CF_GETTER) != 0u32 { NF_GET } else if (f & CF_SETTER) != 0u32 { NF_SET } else { NF_METHOD }
             let id = p.function(if f == 0u32 { CF_METHOD } else { f }, text, method_at)?
             let value = p.node(.Func, method_at, id, NO_ID)
-            let prop = p.full(.Prop, .Eof, flags | kind, start, key, value, NO_ID, NO_ID)
+            let brand = NO_ID
+            if p.get(key).op == .Private {
+                if is_static && static_brand == NO_ID {
+                    static_brand = p.brand_field(statics, start, flags, key)
+                    statics = p.get(static_brand).d
+                } else if !is_static && instance_brand == NO_ID {
+                    instance_brand = p.brand_field(instances, start, flags, key)
+                    instances = p.get(instance_brand).d
+                }
+                brand = p.get(if is_static { static_brand } else { instance_brand }).c
+            }
+            let prop = p.full(.Prop, .Eof, flags | kind, start, key, value, brand, NO_ID)
             p.stack.push(prop)
         }
     }
     p.class_depth -= 1u32
-    // A class with a private declaration already failed as unsupported. Only the outermost
-    // class can rule out a private name declared later in an enclosing class.
-    if p.class_depth == 0u32 && !p.private_refs.is_empty() {
-        let (id, pos) = p.private_refs[0u64]
-        let b = std.bytes.Bytes.new()
-        p.lex.texts[id.to_u64()].push_utf8(mut b)
-        let s = std.text.from_utf8_lossy(b.view_of())
-        fail p.fail_at(pos, "undefined private field '${s}'")
-    }
+    p.resolve_private(refs)?
     if ctor == NO_ID {
         let enclosing = p.fun
         ctor = p.begin_function(ctor_flags, name, at)
@@ -104,9 +106,9 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     if instances != NO_ID {
         let b = p.add_bind(scope, NAME_FIELDS, .Const, at)
         p.tree.binds[b.to_u64()].captured = true
-        p.field_body(instances, mark)
+        p.field_body(instances, mark, instance_brand)
     }
-    if statics != NO_ID { p.field_body(statics, mark) }
+    if statics != NO_ID { p.field_body(statics, mark, static_brand) }
     if inner != NO_ID { p.tree.binds[inner.to_u64()].at = end }
     if outer != NO_ID { p.tree.binds[outer.to_u64()].at = end }
     p.close()
@@ -120,18 +122,37 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     if declaration { p.node(.ClassDecl, at, target, scoped) } else { scoped }
 }
 
+/// A fresh, uninterned name cannot be spelled by source code.
+fn Parser.hidden_cell(mut p: Parser, at: u32) -> u32 {
+    let id = p.lex.texts.len().to_u32()
+    p.lex.texts.push(.Latin1([]))
+    let saved = p.add_bind(p.scope, id, .Const, at)
+    p.tree.binds[saved.to_u64()].captured = true
+    saved
+}
+
+/// Each side needs just one hidden slot, even if many methods share the brand.
+fn Parser.brand_field(mut p: Parser, init: u32, at: u32, flags: u16, key: u32) -> u32 {
+    let f = init
+    if f == NO_ID {
+        let outer = p.fun
+        f = p.begin_function(CF_METHOD | CF_FIELDS, NO_ID, at)
+        p.close()
+        p.fun = outer
+    }
+    let brand = p.hidden_cell(at)
+    let field = p.full(.Field, .Eof, flags | NF_METHOD, at, key, NO_ID, brand, f)
+    p.stack.push(field)
+    field
+}
+
 /// Field(key, value, saved key binding, initializer function). The key is parsed in
 /// the enclosing code, the value in the class's instance or static initializer.
 /// A static block has no key and a nested function to keep its own var scope.
 fn Parser.class_field(mut p: Parser, init: u32, at: u32, flags: u16, key: u32, name: u32) -> u32 fails { Diag } {
     let saved = NO_ID
-    if flags & NF_COMPUTED != 0u16 {
-        // A fresh, uninterned name cannot be spelled by source code.
-        let id = p.lex.texts.len().to_u32()
-        p.lex.texts.push(.Latin1([]))
-        saved = p.add_bind(p.scope, id, .Const, at)
-        p.tree.binds[saved.to_u64()].captured = true
-    }
+    if key != NO_ID && p.get(key).op == .Private { saved = p.get(key).b }
+    else if flags & NF_COMPUTED != 0u16 { saved = p.hidden_cell(at) }
     let outer = p.fun
     let f = init
     if f == NO_ID { f = p.begin_function(CF_METHOD | CF_FIELDS, NO_ID, at) }
@@ -159,14 +180,64 @@ fn Parser.class_field(mut p: Parser, init: u32, at: u32, flags: u16, key: u32, n
     f
 }
 
-fn Parser.field_body(mut p: Parser, init: u32, mark: u64) {
+fn Parser.field_body(mut p: Parser, init: u32, mark: u64, brand: u32) {
     let start = p.tree.lists.len().to_u32()
+    // Even the first field may use a method declared after it.
+    if brand != NO_ID { p.tree.lists.push(brand) }
     for i in mark..p.stack.len() {
         let id = p.stack[i]
         let n = p.get(id)
-        if n.kind == .Field && n.d == init { p.tree.lists.push(id) }
+        if n.kind == .Field && n.d == init && id != brand { p.tree.lists.push(id) }
     }
     p.tree.funs[init.to_u64()].body = start
     p.tree.funs[init.to_u64()].body_count = p.tree.lists.len().to_u32() - start
     p.tree.funs[init.to_u64()].end = p.tok.end
+}
+
+fn Parser.private_key(mut p: Parser, f: u32, flags: u16, mark: u64) -> u32 fails { Diag } {
+    let t = p.tok
+    if text_is(p.lex.texts[t.val.to_u64()], "#constructor") { fail p.fail_at(t.start, "invalid method name") }
+    p.advance()?
+    let b = p.lookup(p.scope, t.val)
+    if b == NO_ID {
+        b = p.add_bind(p.scope, t.val, .Const, t.start)
+        p.tree.binds[b.to_u64()].captured = true
+    } else {
+        // Only one complementary accessor on the same side can share a name.
+        let other = if f == CF_GETTER { NF_SET } else if f == CF_SETTER { NF_GET } else { 0u16 }
+        let paired = false
+        for i in mark..p.stack.len() {
+            let n = p.get(p.stack[i])
+            if n.kind != .Prop || p.get(n.a).op != .Private || p.get(n.a).b != b { continue }
+            if paired || n.flags != (flags | other) { paired = false; break }
+            paired = true
+        }
+        if !paired { fail p.fail_at(t.start, "private class field is already defined") }
+    }
+    p.full(.Str, .Private, 0u16, t.start, t.val, b, NO_ID, NO_ID)
+}
+
+fn Parser.private_name(mut p: Parser, t: Token) -> u32 {
+    let id = p.node(.Ident, t.start, t.val, NO_ID)
+    p.private_refs.push(id)
+    id
+}
+
+/// A class body may refer to a later declaration, including one in an enclosing
+/// class. The heritage expression precedes this body's private environment.
+fn Parser.resolve_private(mut p: Parser, mark: u64) fails { Diag } {
+    let keep = mark
+    for i in mark..p.private_refs.len() {
+        let id = p.private_refs[i]
+        let n = p.get(id)
+        let b = p.lookup(p.scope, n.a)
+        if b != NO_ID { p.tree.nodes[id.to_u64()].b = b }
+        else if p.class_depth == 0u32 {
+            let buf = std.bytes.Bytes.new()
+            p.lex.texts[n.a.to_u64()].push_utf8(mut buf)
+            let name = std.text.from_utf8_lossy(buf.view_of())
+            fail p.fail_at(n.at, "undefined private field '${name}'")
+        } else { p.private_refs[keep] = id; keep += 1u64 }
+    }
+    p.private_refs.truncate(keep)
 }

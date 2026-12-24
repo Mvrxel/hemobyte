@@ -1,0 +1,93 @@
+namespace hb
+
+test "using: partial acquisition and disposal preserve the original thrown undefined" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            let log = '', caught, intrinsic = SuppressedError;
+            function resource(n) {
+                return { n, get [Symbol.dispose]() {
+                    log += this.n;
+                    if (this.n === 3) throw undefined;
+                    return function () { log += this.n; throw this.n; };
+                }};
+            }
+            intrinsic.prototype.constructor = SuppressedError = null;
+            try { using a = resource(1), b = resource(2), c = resource(3), d = resource(4); }
+            catch (e) { caught = e; }
+            log === '12321' && caught instanceof intrinsic && caught.error === 1 &&
+                caught.suppressed.error === 2 && caught.suppressed.suppressed === undefined
+        "#
+        assert vm.eval(std.bytes.of_str(src), "partial.js", false)? == TRUE
+    }
+}
+
+test "using: labeled continue disposes both scopes before the next step; a pending throw wins over close" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            let log = '', i = 0, caught, readers = [];
+            function item(n) { return { n, [Symbol.dispose]() { log += n; if (n === 2) throw 'dispose'; } }; }
+            const source = {
+                [Symbol.iterator]() { return this; },
+                next() { log += 'n'; return {value: item(++i), done: i > 2}; },
+                return() { log += 'c'; throw 'close'; }
+            };
+            try {
+                outer: for (using x of source) {
+                    readers.push(() => x.n);
+                    for (using y of [item('i')]) {
+                        if (x.n === 1) continue outer;
+                        throw 'body';
+                    }
+                }
+            } catch (e) { caught = e; }
+            log === 'ni1ni2c' && readers[0]() === 1 && readers[1]() === 2 &&
+                caught.error === 'dispose' && caught.suppressed === 'body'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "loop.js", false)? == TRUE
+    }
+}
+
+test "await using: suspended cleanup retains a return value, a cached method and earlier resources" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            var trace = '', wake;
+            (async function () {
+                using first = { [Symbol.dispose]() { trace += 's'; } };
+                await using second = { [Symbol.dispose]() { trace += 'f'; return { then() { throw 0; } }; } };
+                await using last = { [Symbol.asyncDispose]() {
+                    trace += 'a'; return new Promise(resolve => { wake = resolve; });
+                } };
+                delete second[Symbol.dispose];
+                return { n: 42 };
+            })().then(x => trace += x.n);
+            trace === 'a'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "suspend.js", false)? == TRUE
+        vm.collect()
+        let _ = vm.eval(b"wake()", "resume.js", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"trace === 'afs42'", "check.js", false)? == TRUE
+        assert vm.frames.is_empty() && vm.roots.is_empty() && vm.top == 0
+    }
+}
+
+test "await using: module evaluation waits for disposal even without an await expression" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            globalThis.trace = '';
+            await using resource = { async [Symbol.asyncDispose]() { await 0; trace += 'd'; } };
+            export { resource };
+            trace += 'b';
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "leaf", true)?
+        assert vm.module_result("leaf")?.is_none()
+        let _ = vm.eval(b"import {resource} from 'leaf'; if (resource) trace += 'i';", "parent", true)?
+        vm.run_jobs()?
+        assert vm.module_result("leaf")? is .Some(v) && v == UNDEF
+        assert vm.eval(b"trace === 'bdi'", "check.js", false)? == TRUE
+    }
+}

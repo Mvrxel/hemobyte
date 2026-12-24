@@ -7,11 +7,12 @@ pub struct Full {}
 
 /// Field names and types of Obj and Shape are frozen: the interpreter reads them inline.
 /// data indexes one arena, chosen by class. NO_ID: the object wraps or owns nothing.
-///   arrays: Array, Arguments, and the private values of Promise and Generator. Use add_array then change the class.
-///   funcs: Function. iters: Iterator. collections: Map and Set. regexps: RegExp.
+///   arrays: Array, Arguments, and private values of Promise, Generator and AsyncGenerator. Use add_array then change the class.
+///   funcs: Function. iters: Iterator. collections: Map, Set, WeakMap and WeakSet. regexps: RegExp.
 ///   buffers: ArrayBuffer. views: TypedArray and DataView.
 ///   pairs: Proxy (target, handler), both UNDEF after revocation.
 ///   cells: Boolean, Number, String, Symbol, BigInt and Date, where the wrapped primitive is kept.
+///   strs: Error, the original trace. NO_ID until captured.
 pub struct Obj { shape: u32, data: u32, class: Class, flags: u8, slots: Vec<Value> }
 pub const OF_FIXED: u8 = 1u8      // not extensible
 pub const OF_PROTO: u8 = 2u8      // used as a prototype: a change must bump Heap.proto_epoch
@@ -67,7 +68,15 @@ pub struct Heap {
 struct Slots { state: Vec<u8>, free: Vec<u32> }
 
 /// Kept apart from the arenas so a payload can be read while colours are written.
-struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, bigs: Slots, gray: Vec<u64>, color: u8 }
+struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, bigs: Slots, gray: Vec<u64>, color: u8
+    weak: Vec<u32> = []    // each WeakMap and WeakSet this collection reached, as its Obj.data
+}
+
+/// The values of WeakMap entries whose key is not reached yet. heads[object id] starts the list for that key.
+/// heads is empty until a collection finds the first such entry.
+struct Waits { heads: Vec<u32> = [], items: Vec<Wait> = [] }
+@derive(Copy)
+struct Wait { value: Value, next: u32 }
 
 /// One slot of the handle table. gen counts how often the slot was released.
 @derive(Copy)
@@ -180,6 +189,12 @@ fn Heap.put_str(mut h: Heap, move t: Text, s: Str) -> Value {
     let id = h.marks.strs.put(mut h.texts, h.marks.color, move t)
     if id.to_u64() == h.strs.len() { h.strs.push(s) } else { h.strs[id.to_u64()] = s }
     Value { raw: (TAG_STR << 48u64) | id.to_u64() }
+}
+
+/// Read the trace without looking up a property or invoking JS, even if `stack` is shadowed.
+fn Heap.error_stack(h: Heap, id: u64) -> Value {
+    if h.objs[id].class != .Error || h.objs[id].data == NO_ID { return UNDEF }
+    Value { raw: (TAG_STR << 48u64) | h.objs[id].data.to_u64() }
 }
 
 /// Length without flattening.
@@ -370,7 +385,7 @@ fn Heap.place(mut h: Heap, class: Class, proto: Value, data: u32, flags: u8, ext
     Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }
 }
 
-/// An empty Map or Set. Growing one is charged by its owner.
+/// An empty Map, Set, WeakMap or WeakSet. Growing one is charged by its owner.
 pub fn Heap.add_collection(mut h: Heap, class: Class, proto: Value) -> Value fails { Full } {
     let c = Collection.new()
     let v = h.place(class, proto, next_data(h.collections, h.free_collections), 0u8, c.heap_bytes())?
@@ -536,6 +551,33 @@ fn Marks.value(mut m: Marks, v: Value) {
 pub fn Heap.finish(mut h: Heap) {
     let bytes: u64 = h.code_bytes + ((h.atoms.len() - 1u64) * ATOM_BYTES) + (h.handles.len() * std.mem.size_of<Held>())
     bytes += vec_bytes(h.pending)
+    let waits = Waits {}
+    bytes += h.trace(waits)
+    // Weak entries come only now, when most live keys are known. Their values can reach more weak collections.
+    let seen: u64 = 0
+    while seen < h.marks.weak.len() {
+        h.trace_weak(h.marks.weak[seen].to_u64(), mut waits)
+        bytes += h.trace(waits)
+        seen += 1
+    }
+    for d in h.marks.weak { bytes += h.drop_dead(d.to_u64()) }
+    h.marks.weak.clear()
+    h.sweep()
+    bytes += (h.proto_shapes.len() + h.transitions.len() + h.symbols.text.len() + h.symbols.registry.len()) * MAP_BYTES
+    h.bytes = bytes
+    h.schedule()
+}
+
+/// Collect again once the heap doubles, but before half the remaining room is used, and never for less than 1/32
+/// of the limit. See has_room.
+fn Heap.schedule(mut h: Heap) {
+    let room = std.num.max((h.limit - std.num.min(h.bytes, h.limit)) / 2u64, h.limit / 32u64)
+    h.next_collect = h.bytes + std.num.min(std.num.max(h.bytes, MIN_GROWTH), room)
+}
+
+/// Traces everything the gray list leads to and returns its bytes, apart from the weak collections.
+fn Heap.trace(mut h: Heap, waits: Waits) -> u64 {
+    let bytes: u64 = 0
     while h.marks.gray.len() > 0u64 {
         let g = h.marks.gray[h.marks.gray.len() - 1u64]
         h.marks.gray.truncate(h.marks.gray.len() - 1u64)
@@ -546,6 +588,7 @@ pub fn Heap.finish(mut h: Heap) {
             Marks.id(mut h.marks.shapes, mut h.marks.gray, h.marks.color, GRAY_SHAPE, h.objs[i].shape)
             for v in h.objs[i].slots { h.marks.value(v) }
             if h.objs[i].data != NO_ID { bytes += h.trace_data(h.objs[i].class, h.objs[i].data.to_u64()) }
+            if waits.heads.len() > 0u64 { h.marks.wake(waits, i) }
         } else if kind == GRAY_STR {
             bytes += STR_BYTES + h.texts[i].heap_bytes()
             let s = h.strs[i]
@@ -567,20 +610,42 @@ pub fn Heap.finish(mut h: Heap) {
             bytes += BIG_SLOT + big_bytes(h.bigs[i])
         }
     }
-    h.sweep()
-    bytes += (h.proto_shapes.len() + h.transitions.len() + h.symbols.text.len() + h.symbols.registry.len()) * MAP_BYTES
-    h.bytes = bytes
-    h.schedule()
+    bytes
 }
 
-/// Collect again once the heap doubles, but before half the remaining room is used, and never for less than 1/32
-/// of the limit. See has_room.
-fn Heap.schedule(mut h: Heap) {
-    let room = std.num.max((h.limit - std.num.min(h.bytes, h.limit)) / 2u64, h.limit / 32u64)
-    h.next_collect = h.bytes + std.num.min(std.num.max(h.bytes, MIN_GROWTH), room)
+/// An entry keeps its value alive only while its key is alive for another reason, which may be a value kept this way.
+/// So a value waits until its key is reached. Each entry waits once, which keeps long chains linear.
+fn Heap.trace_weak(mut h: Heap, d: u64, mut waits: Waits) {
+    for e in h.collections[d].entries {
+        if e.value.raw >> 48u64 < TAG_CELL { continue }
+        if !h.marks.is_dead(e.key) { h.marks.value(e.value); continue }
+        if waits.heads.len() == 0u64 { waits.heads = Vec.filled(h.objs.len(), NO_ID) }
+        let k = e.key.id().to_u64()
+        waits.items.push(Wait { value: e.value, next: waits.heads[k] })
+        waits.heads[k] = (waits.items.len() - 1u64).to_u32()
+    }
+}
+fn Marks.wake(mut m: Marks, waits: Waits, id: u64) {
+    let at = waits.heads[id]
+    while at != NO_ID {
+        m.value(waits.items[at.to_u64()].value)
+        at = waits.items[at.to_u64()].next
+    }
+}
+/// Is k a key that nothing has reached? Only objects can be: symbols are never freed in this version.
+fn Marks.is_dead(m: Marks, k: Value) -> bool { k.is_obj() && m.objs.state[k.id().to_u64()] != m.color }
+
+/// After tracing: remove the entries of dead keys, before their ids can be reused. Returns the bytes of the collection.
+fn Heap.drop_dead(mut h: Heap, d: u64) -> u64 {
+    for i in 0u64..h.collections[d].entries.len() {
+        let k = h.collections[d].entries[i].key
+        if h.marks.is_dead(k) { let _ = h.collection_delete(d, k) }
+    }
+    if h.collections[d].size == 0u32 { h.collections[d].clear() }
+    h.collections[d].heap_bytes()
 }
 
-/// Except for cells and pairs, the entry belongs to this one object, so it has no colour of its own and free_data frees it.
+/// Except for cells, strings and pairs, the entry belongs to one object and free_data frees it.
 /// A class that starts using data must be added here and in free_data; until then it stops here.
 fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
     match class {
@@ -608,12 +673,18 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
             }
             h.collections[d].heap_bytes()
         }
+        // finish looks at the entries and counts the bytes.
+        .WeakMap | .WeakSet => { h.marks.weak.push(d.to_u32()); 0u64 }
         .Iterator => { h.marks.value(h.iters[d].target); std.mem.size_of<Iter>() }
         .RegExp => { h.marks.value(h.regexps[d].pattern); h.regexps[d].re.heap_bytes() }
         .ArrayBuffer => h.buffers[d].heap_bytes()
         .TypedArray | .DataView => { h.marks.value(h.views[d].buffer); std.mem.size_of<View>() }
         .Proxy => {
             Marks.id(mut h.marks.pairs, mut h.marks.gray, h.marks.color, GRAY_PAIR, d.to_u32())
+            0u64
+        }
+        .Error => {
+            Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, d.to_u32())
             0u64
         }
         .Boolean | .Number | .String | .Symbol | .BigInt | .Date => {
@@ -633,7 +704,7 @@ fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
             h.funcs[d.to_u64()].bound = []
             if !h.stress { h.free_funcs.push(d) }
         }
-        .Map | .Set => { h.collections[d.to_u64()] = Collection.new(); if !h.stress { h.free_collections.push(d) } }
+        .Map | .Set | .WeakMap | .WeakSet => { h.collections[d.to_u64()] = Collection.new(); if !h.stress { h.free_collections.push(d) } }
         .Iterator => { if !h.stress { h.free_iters.push(d) } }
         .RegExp => {
             h.regexps[d.to_u64()] = move RegexpData { pattern: UNDEF, re: Regexp.empty() }
@@ -641,8 +712,8 @@ fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
         }
         .ArrayBuffer => { h.buffers[d.to_u64()].bytes = []; if !h.stress { h.free_buffers.push(d) } }
         .TypedArray | .DataView => { if !h.stress { h.free_views.push(d) } }
-        // Cells and pairs have their own colours and are swept separately.
-        .Boolean | .Number | .String | .Symbol | .BigInt | .Date | .Proxy => {}
+        // Cells, strings and pairs have their own colours and are swept separately.
+        .Boolean | .Number | .String | .Symbol | .BigInt | .Date | .Proxy | .Error => {}
         _ => { assert false }
     }
 }

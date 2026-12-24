@@ -1,0 +1,66 @@
+/// A scope acquires one finally control at its first using declaration. The record
+/// lives below the completion registers, so unwinding to the handler preserves it.
+namespace hb
+
+@derive(Copy)
+struct Resources { start: u32 = NO_ID, record: u8 = 0, asynchronous: bool = false }
+
+fn Emitter.statements(mut e: Emitter, list: u32, count: u32) fails { Diag } {
+    let resources = Resources {}
+    for i in 0u32..count {
+        let id = e.item(list, i)
+        let n = e.get(id)
+        if n.kind == .Using { e.acquire(mut resources, n, 0u8)? }
+        else { e.statement(id)? }
+    }
+    e.dispose(resources)?
+}
+
+/// A for-of head receives the step value instead of evaluating an initializer.
+fn Emitter.acquire(mut e: Emitter, mut resources: Resources, n: Node, step: u8) fails { Diag } {
+    let awaited = (n.flags & NF_ASYNC) != 0
+    if awaited && e.f.fun == 0 { e.f.out.flags = e.f.out.flags | CF_ASYNC }
+    e.at = n.at
+    if resources.start == NO_ID {
+        resources.record = e.alloc_many(3)?
+        e.misc(resources.record, M_UNDEF)
+        e.push_ctl(.Finally, resources.record + 1)
+        resources.start = e.here()
+    }
+    if awaited { resources.asynchronous = true }
+    let mark = e.f.top
+    for i in 0u32..n.b {
+        let d = e.get(e.item(n.a, i))
+        let v = if d.b == NO_ID { step } else { e.value(d.b)? }
+        e.at = d.at
+        // A getter must see the binding still in its temporal dead zone.
+        e.op3(.Using, resources.record, v, if awaited { 1u8 } else { 0u8 })
+        e.init_name(e.get(d.a), v)
+        e.f.top = mark
+    }
+}
+
+fn Emitter.dispose(mut e: Emitter, resources: Resources) fails { Diag } {
+    if resources.start == NO_ID { return }
+    let k = resources.record + 1
+    let c = e.enter_finally(resources.start, k)
+    let result = e.alloc_many(2)?
+    let done = result + 1
+    let again = e.here()
+    e.op3(.Dispose, result, resources.record, done)
+    let finish = if resources.asynchronous {
+        let end = e.op(.JumpTrue, done, 0u8, 0u8, 0i32)
+        e.op3(.Await, result, result, e.f.top.to_u8())
+        e.jump_to(again)
+        end
+    } else { e.jump() }
+    // A failing call or rejected await replaces a return or jump, but suppresses
+    // an earlier throw. Either way, keep processing the rest of the record.
+    e.handler(again, e.here(), result)
+    e.op3(.Suppress, k, k + 1, result)
+    e.jump_to(again)
+    e.patch(finish)
+    e.f.top = result.to_u32()
+    e.when(k, C_THROW, k + 1)?
+    e.resume_exits(c)?
+}

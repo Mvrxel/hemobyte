@@ -1,0 +1,95 @@
+/// Private names live in lexical cells. A fresh atom per evaluation keeps two
+/// classes with the same spelling distinct. The high payload bit on the atom
+/// keeps it out of public key lists; its low 32 bits index the usual shape slots.
+namespace hb
+
+const PRIVATE_BIT: u64 = 0x1_0000_0000u64
+
+fn Vm.private_instruction(mut vm: Vm, i: Ins, a: u64, b: u64, c: u64) needs { hb.Host } fails { Stop } {
+    if i.op == .NewPrivate {
+        let symbol = vm.heap.add_symbol(vm.stack[b]) catch { _ => fail vm.full() }
+        vm.heap.atoms[symbol.id().to_u64()] = Value { raw: symbol.raw | PRIVATE_BIT }
+        vm.stack[a] = symbol
+        return
+    }
+    if i.op == .PrivateMethod {
+        let d = vm.private_descriptor(vm.stack[a], vm.stack[b], vm.stack[c], i.imm)?
+        vm.stack[a] = d
+        return
+    }
+    if i.op == .DefPrivate {
+        let id = vm.stack[a].id()
+        let name = vm.stack[b]
+        if vm.heap.objs[id.to_u64()].flags & OF_FIXED != 0u8 { fail vm.error(.Type, "object is not extensible") }
+        if vm.heap.find_own(id, name.sym_key()).is_some() {
+            if i.imm == 1i32 { fail vm.error(.Type, "private method is already present") }
+            fail vm.private_error(name, "already exists")
+        }
+        vm.heap.add_slot(id, name.sym_key(), vm.stack[c], PF_WRITE) catch { _ => fail vm.full() }
+        return
+    }
+    let obj = vm.stack[b]
+    let name = vm.stack[c]
+    if name.raw >> 48u64 == TAG_CELL { return vm.access_method(i.op, a, obj, name)? }
+    if i.op == .HasPrivate {
+        if !obj.is_obj() { fail vm.error(.Type, "invalid 'in' operand") }
+        vm.stack[a] = Value.bool(name.is_sym() && vm.heap.find_own(obj.id(), name.sym_key()).is_some())
+        return
+    }
+    if !obj.is_obj() { fail vm.error(.Type, "not an object") }
+    if !name.is_sym() { fail vm.error(.Type, "not a symbol") }
+    let .Some(p) = vm.heap.find_own(obj.id(), name.sym_key()) else { fail vm.private_error(name, "does not exist") }
+    if i.op == .GetPrivate { vm.stack[a] = p.value }
+    else { vm.heap.objs[obj.id().to_u64()].slots[p.slot.to_u64()] = vm.stack[a] }
+}
+
+/// A method cell holds (brand, closure), or (brand, (getter, setter)). Both
+/// layers use traced pairs, shared by every instance of this class evaluation.
+fn Vm.private_descriptor(mut vm: Vm, old: Value, brand: Value, f: Value, kind: i32) -> Value fails { Stop } {
+    let body = f
+    if kind != 0i32 {
+        if old == UNINIT { body = vm.heap.add_pair(UNDEF, UNDEF) catch { _ => fail vm.full() } }
+        else { body = vm.heap.pairs[old.id().to_u64()].1 }
+        if kind == 1i32 { vm.heap.pairs[body.id().to_u64()].0 = f }
+        else { vm.heap.pairs[body.id().to_u64()].1 = f }
+        if old != UNINIT { return old }
+    }
+    vm.heap.add_pair(brand, body) catch { _ => fail vm.full() }
+}
+
+fn Vm.access_method(mut vm: Vm, op: Op, a: u64, obj: Value, descriptor: Value) needs { hb.Host } fails { Stop } {
+    let d = vm.heap.pairs[descriptor.id().to_u64()]
+    let method = d.1.is_obj()
+    let access = if method { (d.1, UNDEF) } else { vm.heap.pairs[d.1.id().to_u64()] }
+    if op == .HasPrivate {
+        if !obj.is_obj() { fail vm.error(.Type, "invalid 'in' operand") }
+        // QuickJS tests the getter binding, which is absent for a lone setter.
+        vm.stack[a] = Value.bool(access.0 != UNDEF && vm.heap.find_own(obj.id(), d.0.sym_key()).is_some())
+        return
+    }
+    let f = if op == .GetPrivate { access.0 } else { access.1 }
+    if f == UNDEF {
+        let other = if op == .GetPrivate { access.1 } else { access.0 }
+        // The public name is configurable. Suspended methods keep the original
+        // name on their body closure, behind the wrapper used by start_frame.
+        let data = vm.func_data(other.id())
+        let code = vm.heap.funcs[data].code
+        if code == NO_ID { code = vm.closure_code(vm.heap.funcs[data].this) }
+        let name = vm.codes[code.to_u64()].name
+        let k = vm.string_key(name)?
+        return vm.refuse(.ReadOnly, k)?
+    }
+    if !obj.is_obj() { fail vm.error(.Type, "not an object") }
+    if !vm.heap.find_own(obj.id(), d.0.sym_key()).is_some() { fail vm.error(.Type, "invalid brand on object") }
+    if method { vm.stack[a] = f }
+    else if op == .GetPrivate { let v = vm.call(f, obj, [])?; vm.stack[a] = v }
+    else { let _ = vm.call(f, obj, [vm.stack[a]])? }
+}
+
+fn Vm.private_error(mut vm: Vm, name: Value, reason: str) -> Stop {
+    let description = vm.heap.description(name)
+    let buf = std.bytes.Bytes.new()
+    vm.text(description).push_utf8(mut buf)
+    let s = std.text.from_utf8_lossy(buf.view_of())
+    vm.error(.Type, "private class field '${s}' ${reason}")
+}

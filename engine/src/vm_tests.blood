@@ -176,6 +176,27 @@ test "values reachable only from closures, frames and handlers survive a collect
     }
 }
 
+test "a template site belongs to its code across calls, collections and separate compilations" {
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { gc_stress })
+            let src = r#"var site = t => t`\xZ${1}end`; site(s => s)"#
+            let first = vm.eval(std.bytes.of_str(src), "site.js", false)?
+            let raw = vm.get(first, hb.K_RAW)?
+            // The only reference left in the Vm is the function's constant.
+            vm.collect()
+            assert vm.eval(std.bytes.of_str("site(s => s)"), "again.js", false)? == first
+            let _ = vm.eval(std.bytes.of_str("print(site(String.raw))"), "raw.js", false)?
+            assert Captured.take() == std.bytes.of_str("\\xZ1end\n")
+            assert vm.eval(std.bytes.of_str(src), "site.js", false)? != first
+            // The first collection drops the original code, the next frees its constants.
+            vm.collect()
+            vm.collect()
+            assert vm.heap.marks.objs.state[first.id()] == 0 && vm.heap.marks.objs.state[raw.id()] == 0
+        }
+    }
+}
+
 test "iteration keeps the cached next, captured bindings and pending completions live during close" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })
@@ -329,4 +350,75 @@ test "typed array indexes reach the buffer as it is after each conversion, and n
 priv fn h_print(mut vm: hb.Vm, src: str) -> str needs { hb.Host, Captured } {
     let out = failure(mut vm, src)
     if out == "no error" { std.text.from_utf8_lossy(Captured.take()) } else { out }
+}
+
+test "private class fields trace values and retain separate identities across evaluations" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            function make(seed) {
+                return class {
+                    #data = { n: seed };
+                    next() { return ++this.#data.n; }
+                    static has(o) { return #data in o; }
+                };
+            }
+            let A = make(5), B = make(7), a = new A(), b = new B();
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        let _ = vm.eval(std.bytes.of_str("print(a.next(), b.next(), A.has(a), A.has(b), B.has(a), B.has(b))"), "b.js", false)?
+        assert Captured.take() == std.bytes.of_str("6 8 true false false true\n")
+    }
+}
+
+test "private class methods and accessors keep their homes, receivers and captured state through GC" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            function make(seed) {
+                class Base { get x() { return this.n; } }
+                return class extends Base {
+                    n = this.#start();
+                    static initial = this.#value();
+                    static #value() { return seed; }
+                    #start() { return this.constructor.initial; }
+                    set #step(v) { this.n = v; }
+                    get #step() { return super.x; }
+                    next() { return ++this.#step; }
+                    static has(o) { return #step in o && #start in o; }
+                };
+            }
+            let A = make(4), a = new A(), B = make(9);
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        let _ = vm.eval(std.bytes.of_str("print(a.next(), a.next(), new B().next(), A.has(a), B.has(a))"), "b.js", false)?
+        assert Captured.take() == std.bytes.of_str("5 6 10 true false\n")
+    }
+}
+
+test "private class async methods keep the receiver and pending accessor write across suspension" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            class Parent { add(n) { return this.offset + n; } }
+            class Child extends Parent {
+                offset = 20;
+                #n = 5;
+                get #step() { return this.#n; }
+                set #step(v) { this.#n = v; }
+                async #run(n) {
+                    this.#step += await n;
+                    return super.add(this.#n);
+                }
+                start() { return this.#run(7); }
+                replace() { this.#run = 0; }
+            }
+            new Child().start().then(n => print(n));
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        assert failure(mut vm, "new Child().replace()").starts_with("TypeError: '#run' is read-only")
+        assert vm.pump_jobs(1)?.more
+        assert !vm.pump_jobs(1)?.more
+        assert Captured.take() == b"32\n"
+    }
 }
