@@ -1190,3 +1190,53 @@ test "RegExp accessors describe the last match in their own Vm, however it was m
         }
     }
 }
+
+/// The smallest step budget with which src runs, or 100 if it needs more.
+priv fn cost(mut vm: hb.Vm, src: str) -> u64 needs { hb.Host } fails { hb.EvalError, hb.HandleError } {
+    let s = vm.prepare(std.bytes.of_str(src), "cost.js")?
+    defer vm.limits.steps = 0
+    for n in 1u64..100 {
+        vm.limits.steps = n
+        try { let _ = vm.run_prepared(s)?; return n } catch { hb.EvalError.Halted(.Steps) => {}, _ => ? }
+    }
+    100
+}
+
+test "every entry to JS code costs one step, whether a call instruction or a built-in makes it" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str(r#"
+            function f() { return 1 }
+            class A { constructor() {} } class B extends A { constructor() { super() } }
+            var bound = f.bind(null), callable = new Proxy(f, {}), trapped = new Proxy({}, { get() { return 1 }, has() { return true } });
+            var o = { get x() { return 1 }, set x(v) {}, valueOf() { return 1 } }, slow = new Proxy({}, { get: async () => 1 });
+            async function g() {} function* h() {}
+        "#), "setup.js", false)?
+        for (src, steps) in [
+            ("f()", 1u64), ("o.x", 1), ("o.x = 1", 1), ("+o", 1), ("trapped.x", 1), ("'x' in trapped", 1), ("new f", 1), ("new A", 1), ("new B", 2)
+            // An async function is entered once, too. Starting a generator is a step of its own.
+            ("g()", 1), ("slow.x", 1), ("h()", 2)
+            // These call a built-in, which enters f. A built-in that enters nothing costs only its call.
+            ("f.call()", 2), ("bound()", 2), ("callable()", 2), ("Reflect.construct(A, [])", 2), ("[1, 2, 3].forEach(f)", 4), ("[1, 2, 3].map(Math.abs)", 1)
+        ] { assert cost(mut vm, "$src; $src")? == steps * 2 }    // once could not tell 0 from 1
+        assert cost(mut vm, "for (var i = 0; i < 9; i++) o.x")? == cost(mut vm, "for (var i = 0; i < 9; i++) f()")?
+    }
+}
+
+test "recursion through accessors, conversions, traps and new cannot outrun the step limit" {
+    provide { Recorder } {
+        for (setup, enter) in [
+            ("function F() { run() }", "new F"), ("class A { constructor() { run() } } class B extends A {}", "new B"), ("var o = { get x() { run() } }", "o.x"), ("var o = { set x(v) { run() } }", "o.x = 1")
+            ("var o = { valueOf() { run(); return 1 } }", "+o"), ("var o = { toString() { run(); return '' } }", "o + ''"), ("var o = new Proxy({}, { get() { run() } })", "o.x")
+            ("var o = new Proxy({}, { get: async () => { run() } })", "o.x")
+        ] {
+            // run must not cost a step, or it would hide a missing one. So it is part of the text, not a function.
+            let twice = "if (n > 0) { n--; $enter; $enter; n++ }"
+            let vm = hb.Vm.new(hb.Limits { steps: 1000 })
+            assert failure(mut vm, "var n = 12; ${setup.replace("run()", twice)}; try { $enter } catch {}") == "InternalError: interrupted"
+            // One path down: the steps run out before the native depth of 200, whose error a script can catch.
+            let vm = hb.Vm.new(hb.Limits { steps: 50 })
+            assert failure(mut vm, "${setup.replace("run()", enter)}; try { $enter } catch {}") == "InternalError: interrupted"
+        }
+    }
+}

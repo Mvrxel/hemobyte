@@ -2,8 +2,9 @@
 namespace hb
 
 /// Call the function in stack[at] with `this` in stack[at + 1] and argc arguments after that.
-/// new_target is UNDEF for a plain call.
-fn Vm.call_other(mut vm: Vm, at: u64, argc: u32, new_target: Value) -> Value needs { hb.Host } fails { Stop } {
+/// new_target is UNDEF for a plain call. A call instruction has `paid` its step already. JS code that anything else enters,
+/// such as `new`, an accessor, a conversion, a proxy trap or a callback, costs its step here.
+fn Vm.call_other(mut vm: Vm, at: u64, argc: u32, new_target: Value, paid: bool) -> Value needs { hb.Host } fails { Stop } {
     let f = vm.stack[at]
     if vm.class_of(f) == .Proxy { return vm.proxy_invoke(f, at, argc, new_target)? }
     if vm.class_of(f) != .Function { fail vm.error(.Type, "not a function") }
@@ -13,11 +14,13 @@ fn Vm.call_other(mut vm: Vm, at: u64, argc: u32, new_target: Value) -> Value nee
         // A closure's return leaves top at its own slot, below the registers of a frame that called it.
         let top = vm.top
         let from = vm.switch_realm(vm.heap.funcs[data].realm)
-        let r = try vm.call_other(at, argc, new_target)
+        let r = try vm.call_other(at, argc, new_target, paid)
         let _ = vm.switch_realm(from)
         vm.top = top
         return r?
     }
+    // An async function is a native around its closure. A generator pays when it starts. The poll is left to run.
+    if !paid && (vm.heap.funcs[data].code != NO_ID || vm.heap.funcs[data].native == ASYNC_CALL) { vm.tick()? }
     if vm.heap.funcs[data].code != NO_ID {
         let floor = vm.frames.len()
         vm.push_frame(vm.heap.funcs[data].code, f.id(), at, argc, FF_ENTRY | (if new_target == UNDEF { 0u32 } else { FF_NEW }), new_target)?
@@ -69,7 +72,7 @@ pub fn Vm.call(mut vm: Vm, f: Value, this: Value, args: [Value]) -> Value needs 
 pub fn Vm.enter(mut vm: Vm, f: Value, this: Value, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
     let top = vm.top
     let at = vm.lay_out(f, this, args)?
-    let r = try vm.call_other(at, args.len().to_u32(), UNDEF)
+    let r = try vm.call_other(at, args.len().to_u32(), UNDEF, false)
     vm.top = top
     vm.clear_kept_if_idle()
     r?
@@ -127,7 +130,7 @@ fn Vm.construct_at(mut vm: Vm, at: u64, argc: u32, new_target: Value) -> Value n
         let proto = vm.new_proto(new_target, fallback)?
         vm.stack[at + 1u64] = vm.plain(.Object, proto)?
     }
-    let r = vm.call_other(at, argc, new_target)?
+    let r = vm.call_other(at, argc, new_target, false)?
     // This is the caller's check, so its errors belong to the caller's realm.
     if code == NO_ID || r.is_obj() { r } else { vm.constructor_result(vm.codes[code.to_u64()].flags, r, vm.stack[at + 1u64])? }
 }
