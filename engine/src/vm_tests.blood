@@ -596,6 +596,99 @@ test "class initializers keep computed keys and lexical captures alive across co
     }
 }
 
+test "super looks up its base after the key expression and before converting the key" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let log = [];
+            const P = { get p() { return 'P' }, set p(v) { log.push('P=' + v) }, m() { return 'Pm' } };
+            const Q = { get p() { return 'Q' }, set p(v) { log.push('Q=' + v) }, m() { return 'Qm' } };
+            const O = {
+                get(k) { return super[k()] }, set(k, v) { super[k()] = v() }, add(k, v) { super[k()] += v() },
+                inc(k) { super[k()]++ }, each(k) { for ([super[k()]] of [[7]]); }, call(k) { return super[k()]() },
+                drop(k) { delete super[k()] },
+                early() { class B extends Object { constructor() { super[log.push('key')] } } new B }
+            };
+            const to = (proto, v) => () => { Object.setPrototypeOf(O, proto); return v };
+            const late = f => ({ toString() { log.push('ToString'); f(); return 'p' } });
+            const value = () => { log.push('value'); return 1 };
+            const lost = () => to(null, late(() => {}))();
+            function run(name, ...args) {
+                Object.setPrototypeOf(O, P);
+                log = [];
+                let r;
+                try { r = O[name](...args) } catch (e) { r = e.name }
+                print(name, r, ...log);
+            }
+            run('get', to(Q, 'p')); run('get', () => late(to(Q)));
+            run('set', to(Q, 'p'), value); run('set', () => 'p', to(Q, 1)); run('set', () => late(to(Q)), value); run('set', lost, value);
+            run('add', to(Q, 'p'), value); run('add', () => late(to(Q)), value);
+            run('inc', to(Q, 'p')); run('each', to(Q, 'p')); run('call', to(Q, 'm'));
+            run('drop', () => late(value)); run('early');
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        let want = r#"get Q
+get P ToString
+set undefined value Q=1
+set undefined P=1
+set undefined value ToString P=1
+set TypeError value
+add undefined value Q=Q1
+add undefined ToString value P=P1
+inc undefined Q=NaN
+each undefined Q=7
+call Qm
+drop ReferenceError
+early ReferenceError
+"#
+        assert Captured.take() == std.bytes.of_str(want)
+    }
+}
+
+test "class heritage and computed keys are strict in sloppy code, and the code around them is not" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        // Each operation runs inside a class twice as a heritage and twice as a key, then before, between and after classes.
+        let src = r#"
+            const fixed = () => Object.freeze({ p: 1 });
+            const inside = [op => 'class A extends (' + op + ', Object) {}', op => '(class { static [(' + op + ', "m")] = 1 })',
+                op => 'class A extends (class {}, ' + op + ', Object) {}', op => 'class A { [(class { [1]() {} }, ' + op + ', "m")]() {} }'];
+            const outside = [op => op + '; class A {}', op => '[class extends Object {}, ' + op + ', class { [1]() {} }]', op => 'class A { [1]() {} } ' + op];
+            function outcome(op, make) {
+                delete globalThis.missing;
+                const body = 'me() { ' + make(op) + '; return "sloppy" }';
+                try {
+                    if (op === 'me = 4') return Function('return (function ' + body + ')()')();
+                    if (op === 'p = 4' || op === 'gone') return Function('o', 'with (o) { ' + make(op) + ' } return "sloppy"')(
+                        op === 'gone' ? { gone: 1, get [Symbol.unscopables]() { delete this.gone } } : fixed());
+                    return Function('fixed', 'return Object.freeze({ __proto__: { p: 1 }, ' + body + ' }).me()')(fixed);
+                } catch (e) { return e.name }
+            }
+            for (const op of ['fixed().p = 4', 'fixed()[0] = 4', 'fixed().p += 4', 'fixed().p++', '[fixed().p] = [4]', 'super.p = 4', 'super["p"]++',
+                'delete fixed().p', 'delete fixed()["p"]', 'missing = 4', 'me = 4', 'p = 4', 'gone', 'eval("fixed().p = 4")', 'eval("010")'])
+                print(op, [...new Set(inside.map(f => outcome(op, f)))].join(), [...new Set(outside.map(f => outcome(op, f)))].join());
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        let want = r#"fixed().p = 4 TypeError sloppy
+fixed()[0] = 4 TypeError sloppy
+fixed().p += 4 TypeError sloppy
+fixed().p++ TypeError sloppy
+[fixed().p] = [4] TypeError sloppy
+super.p = 4 TypeError sloppy
+super["p"]++ TypeError sloppy
+delete fixed().p TypeError sloppy
+delete fixed()["p"] TypeError sloppy
+missing = 4 ReferenceError sloppy
+me = 4 TypeError sloppy
+p = 4 TypeError sloppy
+gone ReferenceError sloppy
+eval("fixed().p = 4") TypeError sloppy
+eval("010") SyntaxError sloppy
+"#
+        assert Captured.take() == std.bytes.of_str(want)
+    }
+}
+
 test "spread arguments, rest objects and pattern temporaries survive a collection at every safe point" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })

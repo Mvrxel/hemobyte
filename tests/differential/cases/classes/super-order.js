@@ -13,7 +13,7 @@ class B extends A {
         super[key] += value();
         print(log);
         log = "";
-        super[(Object.setPrototypeOf(B.prototype, {}), key)]++;
+        super[key]++;
         print(log);
         try { delete super[value()]; } catch (e) { print(e.name, log); }
     }

@@ -141,6 +141,8 @@ Both pins also leave the specification in these programs, and hemobyte follows i
 | `f()` for an `f` that an eval added to a function inside `with` | The receiver is the engine's own object of added variables | No receiver |
 | `"a".anchor()`, or a null or undefined argument to `link`, `fontcolor` or `fontsize` | `TypeError` | Converts it to a string, as in `<a name="undefined">` |
 | `class C { prototype = 1 }` | `SyntaxError` | Defines the field. Only a static field may not have this name |
+| `super[key]` when evaluating `key` replaces the prototype | Reads the old prototype | Reads the new one |
+| A failed write or `delete`, or an undeclared assignment, in the heritage or a computed key of a class in sloppy code | Runs as sloppy code | Throws, because all of a class is strict code |
 
 Node agrees with the pins on such assignments. SpiderMonkey, JavaScriptCore and engine262 follow the specification. Both pins exclude the test262 cases for it (`S11.13.1_A6*` and `S11.13.2_A6*`) in `test262.conf`. They also exclude `assign-to-global-undefined.js`, where strict `x = (globalThis.x = 1)` must throw `ReferenceError`. Hemobyte assigns there, as the pins, V8, SpiderMonkey and JavaScriptCore do.
 
