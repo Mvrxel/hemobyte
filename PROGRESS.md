@@ -63,7 +63,7 @@ The [first measurements](results/README.md) put the engine at 1.172× QuickJS ov
 
 ## Live integration
 
-At 17:34 UTC, 5 h 41 min remain. Latest verified engine: `aeb27ac`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
+At 17:47 UTC, 5 h 28 min remain. Latest verified engine: `8684923`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
 
 | Revision | Smoke pass / fail / unsupported | New behavior |
 |---|---:|---|
@@ -74,6 +74,8 @@ At 17:34 UTC, 5 h 41 min remain. Latest verified engine: `aeb27ac`. Run `blood b
 | `f97f6c8` | 1668 / 184 / 226 | Async functions, module graphs, early errors and forwarding `super(...args)` |
 | `9e8d054` | 1786 / 56 / 236 | Reclaimable code, TypedArray, DataView and Proxy. Ten cases now reach the missing array buffer detachment hook. |
 | `aeb27ac` | 1958 / 78 / 42 | Generators, async generators, dynamic functions and imports, top-level await, built-in Proxy targets and native agent runs. No prior pass lost; many more modules now reach `eval`. |
+| `f09daeb` | 1970 / 78 / 30 | Weak collections, private classes, error stacks, tagged templates and resource disposal. The harness now supports buffer detachment. |
+| `8684923` | 1971 / 78 / 29 | Prepared scripts, Array.fromAsync, labeled breaks and object key ordering. |
 
 These smoke runs had zero crashes or timeouts. `9e8d054` passed 328 guarded tests. Differential including upstream: 269 matched, 12 differed, 10 unsupported. Known differences include prototype key order, math rounding and loop captures. Keep the current per-iteration captures: imitating the two pinned `continue` results would regress four test262 modes. All five mock agent workflows pass. The async embedding example used actual host calls, handled missing input and ignored a cancelled reply. The independent comparison stays separate from optimization and published results.
 
@@ -85,4 +87,8 @@ These smoke runs had zero crashes or timeouts. `9e8d054` passed 328 guarded test
 
 `aeb27ac` passed 355 guarded tests. Differential: 310 matched, 13 differed and 4 unsupported. The new difference drains all seven async generator requests, as NG does, while the Bellard pin strands three. All five tasks pass in both [native and mock modes](docs/agents.md). The native host tracks root settlement and total tool spending separately from simultaneous tickets.
 
-Current assignments: C handles eval, B arguments, heap name reclamation, Math disposable stacks, Object descriptor semantics, Function `with`, lexer iterator helpers, Display inspection, Promise Array.fromAsync. Integrate weak collections, private classes, error stacks, tagged templates and resource disposal next. At this milestone Astra identified repeated compilation on context reuse and the inability to cancel an active turn. The module owner is implementing releasable prepared scripts. The typed host owner is adding host-driven interruption.
+[Round 4 of 30](results/README.md): accepted prepared scripts. Preparing once reduces the small repeated script from 90.57 to 3.61 ms. Prepared QuickJS is faster on the large input, 3.43 vs 3.81 ms. This addresses the repeated compilation cost Astra identified. Its other finding, the inability to interrupt an active turn, is with the typed host owner.
+
+`8684923` passed 383 guarded tests and five mock tasks. Differential: 345 matched, 13 differed and 1 was unsupported. No smoke crashes or timeouts. With the buffer hook QuickJS passes 2,057 modes, NG passes 2,050 and fails 7, and each has 21 unsupported. Keep the spec-based close and disposal order even where a pin differs.
+
+Next: measure the lead's append outside the hot interpreter loop against the round 3 control. A and D own RegExp compilation and literal reuse, the sliding interpreter owner handles calls, and the lead handles integer operations. C handles eval, B arguments, heap name reclamation, Object constructor prototypes, Function `with`, lexer iterator helpers, and the Blood expert compiler budgets.
