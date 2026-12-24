@@ -419,8 +419,7 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 let at = base + i.b.to_u64()
                 let argc = if i.op == .Call { i.c.to_u32() } else { vm.spread_out(at)? }
                 let target = vm.closure_code(vm.stack[at])
-                // Only a same-realm closure can keep using the current globals and built-ins.
-                if target == NO_ID || vm.codes[target.to_u64()].flags & CF_REALM != vm.realm.to_u32() << 16u32 {
+                if !vm.runs_here(target) {
                     let unit = if argc == 1u32 && vm.stack[at + 1u64].is_str() { vm.read_unit(at) } else { UNDEF }
                     let v = if unit == UNDEF { vm.call_other(at, argc, UNDEF, true)? } else { unit }
                     vm.stack[base + i.a.to_u64()] = v
@@ -428,9 +427,11 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 else { vm.push_frame(target, vm.stack[at].id(), at, argc, 0u32, UNDEF)? }
                 continue
             }
-            // The window returns to JS callers itself, so this frame was called from Blood.
+            .New | .NewSpread | .SuperCall => { if vm.construct_here(i, base)? { continue } }
+            // The window returns from plain calls itself. This frame constructed something or was called from Blood.
             .Return | .ReturnUndef => {
                 let v = if i.op == .Return { vm.stack[base + i.a.to_u64()] } else { UNDEF }
+                if vm.frames[last].flags & FF_ENTRY == 0u32 { vm.end_construct(v)?; continue }
                 vm.frames.truncate(last)
                 vm.top = base - 1u64
                 return v
@@ -441,7 +442,7 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 return if i.op == .Yield { vm.stack[base + i.a.to_u64()] } else { UNDEF }
             }
             .SetElem => { if vm.append(i, base) { continue } }
-            .GetField | .GetLength => { if vm.read_again(i, base) { continue } }
+            .GetField | .GetLength => { if vm.read_again(i, base) || vm.getter_here(i, base)? { continue } }
             .SetField | .DefField => { if vm.write_again(i, base) { continue } }
             .GlobalSet => { if vm.store_script(i, base) { continue } }
             _ => {}
@@ -449,6 +450,18 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
         if vm.heap.wants_collect() { vm.collect() }
         if vm.finish(i, base)? { vm.frames[last].pc = i.imm.to_u32().wrapping_sub(1u32) }
     }
+}
+
+/// Pop the frame that construct_here pushed and give its result to the instruction it ran for. drive does not pass the
+/// frame, since then it would copy all of it each time around.
+@inline(never)
+fn Vm.end_construct(mut vm: Vm, v: Value) fails { Stop } {
+    let last = vm.frames.len() - 1u64
+    let f = vm.frames[last]
+    vm.frames.truncate(last)
+    let r = if v.is_obj() { v } else { vm.constructor_result(vm.codes[f.code.to_u64()].flags, v, vm.stack[f.base.to_u64()])? }
+    let to = vm.frames[last - 1u64]
+    vm.stack[to.base.to_u64() + vm.codes[to.code.to_u64()].ins[to.pc.to_u64()].a.to_u64()] = r
 }
 
 /// SetElem for an element the array lacks, unless that needs the general path. Not an arm of window: an append there
@@ -489,9 +502,30 @@ fn Vm.read_again(mut vm: Vm, i: Ins, base: u64) -> bool {
     if !o.is_obj() { return false }
     let shape = vm.heap.objs[o.id().to_u64()].shape
     let site = vm.sites[seen_site(shape, vm.sites[s].key)]
-    if site.shape != shape || site.key != vm.sites[s].key || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
+    if site.shape != shape || site.key != vm.sites[s].key || site.next_shape == GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
     vm.sites[s] = site
     vm.stack[a] = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
+    true
+}
+
+/// If the read finds a remembered getter written in JS, push its frame, which returns to r[a].
+@inline(never)
+fn Vm.getter_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
+    let o = vm.stack[base + i.b.to_u64()]
+    if !o.is_obj() { return false }
+    let shape = vm.heap.objs[o.id().to_u64()].shape
+    let k = vm.sites[i.imm.to_u32().to_u64()].key
+    let site = vm.sites[seen_site(shape, k)]
+    if site.shape != shape || site.key != k || site.next_shape != GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
+    let pair = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
+    let f = vm.heap.pairs[pair.id().to_u64()].0
+    let code = vm.closure_code(f)
+    if !vm.runs_here(code) { return false }
+    vm.poll_tick()?
+    let at = vm.top
+    vm.stack[at] = f
+    vm.stack[at + 1u64] = o
+    vm.push_frame(code, f.id(), at, 0u32, 0u32, UNDEF)?
     true
 }
 
@@ -548,6 +582,10 @@ fn Vm.read_unit(vm: Vm, at: u64) -> Value {
     if vm.heap.objs[i].class != .Function { return NO_ID }
     vm.heap.funcs[vm.heap.objs[i].data.to_u64()].code
 }
+
+/// Whether a frame of this code can join the running ones. Only a closure of the running realm can use its globals and
+/// built-ins. False for NO_ID.
+@inline fn Vm.runs_here(vm: Vm, code: u32) -> bool { code != NO_ID && vm.codes[code.to_u64()].flags & CF_REALM == vm.realm.to_u32() << 16u32 }
 
 /// Start a function whose callee is in stack[at], `this` in stack[at + 1] and arguments after that.
 fn Vm.push_frame(mut vm: Vm, code: u32, func: u32, at: u64, argc: u32, flags: u32, new_target: Value) fails { Stop } {
