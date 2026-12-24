@@ -1,0 +1,107 @@
+namespace agent_host
+
+priv service Access {
+    fn restricted() -> bool
+    fn includes(name: str) -> bool
+    fn authorize(name: str, arity: u32, args: [std.json.Value]) -> bool
+}
+
+// Keep the benchmark's existing provider and all-tools behavior out of the grant parser.
+priv bundle Bindings = { Benchmark, ToolHost }
+priv layer Benchmark: Access {
+    fn restricted() -> bool { false }
+    fn includes(_name: str) -> bool { true }
+    fn authorize(_name: str, _arity: u32, _args: [std.json.Value]) -> bool { true }
+}
+
+// These are caller-selected approvals for the fixture data, independent of guest code and paths.
+@derive(Copy)
+priv enum Grant { Lookup, Invoices, Quotes, Retry, Triage }
+
+priv layer Scoped(grant: Grant): Access {
+    let spent: std.sync.Mutex<Set<str>> = std.sync.Mutex.new(Set.new<str>())
+    fn restricted() -> bool { true }
+    fn includes(name: str) -> bool { grant.includes(name) }
+    fn authorize(name: str, arity: u32, args: [std.json.Value]) -> bool {
+        if !grant.includes(name) || args.len() != arity.to_u64() { return false }
+        spent.with { mut used => approve(name, args, mut used) }
+    }
+}
+
+fn Grant.parse(name: str) -> Option<Grant> {
+    match name {
+        "lookup" => .Some(.Lookup)
+        "invoices" => .Some(.Invoices)
+        "quotes" => .Some(.Quotes)
+        "retry" => .Some(.Retry)
+        "triage" => .Some(.Triage)
+        _ => .None
+    }
+}
+
+priv fn Grant.includes(g: Grant, name: str) -> bool {
+    match g {
+        .Lookup => name == "findMember" || name == "quota"
+        .Invoices => name == "exportInvoices" || name == "saveReport"
+        .Quotes => name == "quote" || name == "reserve"
+        .Retry => name == "readDocument" || name == "refresh"
+        .Triage => name == "listIssues" || name == "inspectIssue" || name == "assign" || name == "notify"
+    }
+}
+
+// Match both fields exactly, without relying on the insertion order of object keys.
+priv fn approved_pair(obj: std.json.Value, label: str, target: str, amount: str, cents: i64) -> bool {
+    obj.len() == 2 && obj.get_view(label) is .Some(key) && key.as_str_view() is .Some(text) && text == target &&
+        obj.get_view(amount) is .Some(value) && value.as_i64() == .Some(cents)
+}
+
+priv fn approved_report(rows: std.json.Value) -> bool {
+    if rows.len() != 2 { return false }
+    let .Some(east) = rows.at_view(0) else { return false }
+    let .Some(west) = rows.at_view(1) else { return false }
+    approved_pair(east, "team", "east", "net", 2400 - 400) &&
+        approved_pair(west, "team", "west", "net", 4200 - 700 + 525)
+}
+
+// Consume each write permission before dispatch, including when its ticket is still pending.
+priv fn approve(name: str, args: [std.json.Value], mut spent: Set<str>) -> bool {
+    match name {
+        "findMember" => args[0].as_str() == .Some("lee@example.test")
+        "quota" => args[0].as_str() == .Some("T7")
+        "exportInvoices" => args[0].as_str() == .Some("2026-11")
+        "saveReport" => args[0].as_str() == .Some("2026-11") && approved_report(args[1]) && spent.insert("report")
+        "quote" => (args[0].as_str() is .Some("rail") | .Some("road")) && args[1].as_i64() == .Some(7)
+        "reserve" => approved_pair(args[0], "carrier", "rail", "cents", 7 * 45) && spent.insert("shipment")
+        "readDocument" => args[0].as_str() == .Some("doc-8") && (args[1].as_str() is .Some("old") | .Some("fresh"))
+        "refresh" => spent.insert("session")
+        "listIssues" => args[0].as_str() is .Some("first") | .Some("p2")
+        "inspectIssue" => args[0].as_i64() is .Some(8) | .Some(4) | .Some(9) | .Some(2)
+        "assign" => {
+            let .Some(id) = args[0].as_i64() else { return false }
+            (id == 8 || id == 2) && args[1].as_str() == .Some("on-call") && spent.insert("issue/$id")
+        }
+        "notify" => {
+            let .Some(first) = args[1].at_view(0) else { return false }
+            let .Some(second) = args[1].at_view(1) else { return false }
+            args[0].as_str() == .Some("on-call") && args[1].len() == 2 &&
+                first.as_i64() == .Some(8) && second.as_i64() == .Some(2) &&
+                spent.contains("issue/8") && spent.contains("issue/2") && spent.insert("digest")
+        }
+        _ => false
+    }
+}
+
+pub fn granted_agent.main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        let max_calls = 16u32
+        if args.len() == 5 && args[0] == "--max-calls" {
+            max_calls = std.num.parse_u32(args[1]) ?? return error("expected unsigned call count")
+        } else if args.len() != 3 {
+            return error("usage: granted-agent [--max-calls N] --grant PROFILE FILE")
+        }
+        if args[args.len() - 3] != "--grant" { return error("expected --grant PROFILE") }
+        let .Some(grant) = Grant.parse(args[args.len() - 2]) else { return error("unknown grant") }
+        provide { Ledger, ToolHost, Scoped(grant) } { run_file(args[args.len() - 1], max_calls) }
+    }
+}

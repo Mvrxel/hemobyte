@@ -33,7 +33,9 @@ The first three examples print `42`, `42`, and the three counter results. The la
 
 Pass inputs as arguments instead of interpolating them into JavaScript. `build/hemobyte -e 'print(scriptArgs.join(" / "))' one 'two words'` prints `one / two words`. With a script or module file, `scriptArgs[0]` holds the path as typed and inputs start at index 1. The shell also exposes `performance.now()` in monotonic milliseconds. Neither helper is installed in embedded VMs.
 
-JSON modules export only `default`. `import data from './data.json' with { type: 'json' }` and `await import('./data.json', { with: { type: 'json' } })` share the same value. As in QuickJS, omitting the attribute on a `.json` file loads a separate JSON instance. Other module types and attribute keys raise `TypeError`.
+JSON and text modules export only `default`. `import data from './data.json' with { type: 'json' }` and `await import('./data.json', { with: { type: 'json' } })` share the same value. As in QuickJS, omitting the attribute on a `.json` file loads a separate JSON instance. `import raw from './data.json' with { type: 'text' }` gives the UTF-8 text without parsing it. Other types and attribute keys raise `TypeError`. Unlike both pinned engines, hemobyte reports an earlier missing export before a later unknown attribute, as test262 expects.
+
+`import defer * as ns from './dep.mjs'` and `await import.defer('./dep.mjs')` link the graph immediately and wait for dependencies with top-level `await`. Synchronous bodies run on the first export lookup or enumeration. Reading a symbol or `then` does not trigger evaluation. Neither pinned QuickJS engine accepts this syntax.
 
 The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. Some standard builtins and syntax are still missing. Do not use it as a security boundary for untrusted code.
 
@@ -48,6 +50,10 @@ If the same script runs against changing data, `blood run prepared.main` shows h
 Run `blood run async_host.main` to [chain two asynchronous tools](examples/async_host/README.md). `vm.host_pending()` returns a promise and a single-use ticket. Return the promise to the script, send the ticket and owned input to the worker, then call `vm.host_settle` on the VM when the worker finishes. `vm.pump_jobs` runs queued callbacks. An empty queue can still have outstanding tickets. `vm.cancel_pending()` invalidates them without running JavaScript; reject an individual ticket instead to notify its caller.
 
 To interrupt active code, set `hb.Limits { interruptible: true }` and implement `fn cancelled() -> bool` on the host. The VM checks at safe points, including during long loops and before entering a prepared script. Cancellation discards jobs and invalidates tickets. It does not undo writes. `AgentRun` reports `Cancelled`; a direct VM reports `Halted(.Steps)` with `vm.cancelled` set for that turn. Polling cannot preempt compilation, garbage collection, a blocking host call or all native routines. Use a separate process for hard deadlines.
+
+Run `blood run supervised.main` for [a host with worker deadlines](examples/supervised/README.md). It runs requests in separate processes so a blocked tool does not prevent other work from finishing. The host can stop a worker, but does not isolate the filesystem or roll back writes.
+
+`blood run module_agent.main` calls an exported async function with a structured order as its argument. `hb.AgentRun.start_module` links the export and copies the input before executing module code. It waits for top-level `await`, then calls the function once. Initialization and the call share the same tool and execution limits.
 
 For a single task, [the agent host](examples/agent_host/src/agent_host.blood) uses `hb.AgentRun` to limit total tool calls and wait for the final expression's promise. A pending answer with no jobs or tickets left is a stalled run. Try all five workflows with real Blood callbacks:
 

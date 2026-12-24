@@ -1,13 +1,17 @@
 namespace agent_host
 
-priv fn execute(move source: Vec<u8>, path: str, max_calls: u32) -> Result<str, str> needs { hb.Host, Requests, Effects } {
+priv fn execute(move source: Vec<u8>, path: str, max_calls: u32) -> Result<str, str> needs { hb.Host, Requests, Effects, Access } {
     let tools: Vec<hb.AgentTool> = []
-    for (name, length) in TOOLS {
-        let id = tools.len().to_u32()
-        tools.push(hb.AgentTool { name: name.clone(), length, id })
+    for i in 0u64..TOOLS.len() {
+        let (name, length) = TOOLS[i]
+        if Access.includes(name) { tools.push(hb.AgentTool { name: name.clone(), length, id: i.to_u32() }) }
     }
-    let limits = hb.Limits { memory_bytes: 16777216, steps: 100000, pending_calls: 2 }
+    let limits = hb.Limits { memory_bytes: 16777216, steps: 100000, pending_calls: 2, interruptible: Access.restricted() }
     let run = hb.AgentRun.start(limits, max_calls, tools, move source, path)
+    drive(move run)
+}
+
+priv fn drive(move run: hb.AgentRun) -> Result<str, str> needs { hb.Host, Requests, Effects } {
     loop {
         match run.state() {
             .Ready => run.pump(16)
@@ -18,7 +22,7 @@ priv fn execute(move source: Vec<u8>, path: str, max_calls: u32) -> Result<str, 
             }
             .Done(_) => break
             .Failed(reason) => return .Err(match reason {
-                .Cancelled => "cancelled"
+                .Cancelled => Requests.trace_error() ?? "cancelled"
                 .CallLimit => "tool call limit exceeded"
                 .Steps => "step limit exceeded"
                 .Stalled => "unresolved root promise"
@@ -42,6 +46,44 @@ priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
+/// blood run module_agent.main
+pub fn module_agent.main() -> u8 {
+    provide { std.sys.SystemStdio, Ledger, Bindings } {
+        let src = r#"
+            export async function book({carrier, weight}) {
+                const offer = await quote(carrier, weight);
+                const booked = await reserve(offer);
+                return {booked, cents: offer.cents};
+            }
+        "#
+        let order = std.json.object()
+        order.push("carrier", .Str { value: "rail" })
+        order.push("weight", std.json.Value.from_i64(7))
+        let tools: Vec<hb.AgentTool> = []
+        for i in 0..TOOLS.len() {
+            let (name, length) = TOOLS[i]
+            if name == "quote" || name == "reserve" { tools.push(hb.AgentTool { name: name.clone(), length, id: i.to_u32() }) }
+        }
+        let limits = hb.Limits { steps: 10000, pending_calls: 1 }
+        let run = hb.AgentRun.start_module(limits, 2, tools, std.bytes.of_str(src), "shipping.mjs", "book", std.json.ObjectBuilder.finish(move order))
+        match drive(move run) {
+            .Ok(answer) => if (try std.sys.Stdio.write_out("$answer\n")).is_ok() { 0u8 } else { 1u8 }
+            .Err(message) => error(message)
+        }
+    }
+}
+
+priv fn run_file(path: str, max_calls: u32) -> u8 needs { std.sys.Fs, std.sys.Stdio, hb.Host, Requests, Effects, Access } {
+    let source = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return error("cannot read $path") }
+    let result = execute(move source, path, max_calls)
+    // Preserve partial effects on failure. Only the host may write trace records.
+    if result is .Ok(answer) { Effects.emit("[\"done\",$answer]") }
+    if (try std.sys.Stdio.write_out(Effects.drain())).is_err() { return error("cannot write trace") }
+    if result is .Err(message) { return error(message) }
+    0
+}
+
+/// Deterministic benchmark driver, with all fixture tools. Use granted_agent.main for scoped runs.
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, Ledger, Bindings } {
         let args = std.os.args()
@@ -51,13 +93,6 @@ pub fn main() -> u8 {
         } else if args.len() != 1 {
             return error("usage: agent-host [--max-calls N] FILE")
         }
-        let path = args[args.len() - 1]
-        let source = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return error("cannot read $path") }
-        let result = execute(move source, path, max_calls)
-        // Preserve partial effects on failure. Only the host may write trace records.
-        if result is .Ok(answer) { Effects.emit("[\"done\",$answer]") }
-        if (try std.sys.Stdio.write_out(Effects.drain())).is_err() { return error("cannot write trace") }
-        if result is .Err(message) { return error(message) }
-        0
+        run_file(args[args.len() - 1], max_calls)
     }
 }

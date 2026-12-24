@@ -9,7 +9,13 @@ priv layer Tools: hb.Host, Trace {
     let count: std.sync.Mutex<u32> = std.sync.Mutex.new(0u32)
     fn now_ms() -> f64 { 0.0 }
     fn seed() -> u64 { 1 }
-    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> {
+        match hb.module_id(specifier, referrer) {
+            "pkg/lib" => .Some(b"export let f = () => save(-1); const n = await fetch(3); f = async x => ({value: x.n + await fetch(n)});")
+            "a" | "b" => .Some(b"export function run() {}")
+            _ => .None
+        }
+    }
     fn write(_stream: u8, _bytes: [u8]) {}
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         count.with { mut n => n += 1 }
@@ -25,15 +31,131 @@ priv layer Tools: hb.Host, Trace {
     fn calls() -> u32 { count.with { mut n => n } }
 }
 
+priv const TOOLS: [hb.AgentTool; 2] = [hb.AgentTool { name: "fetch", id: 1, length: 1 }, hb.AgentTool { name: "save", id: 2 }]
+
 priv fn start(src: str, budget: u32) -> hb.AgentRun needs { hb.Host } {
-    let tools = [hb.AgentTool { name: "fetch", id: 1, length: 1 }, hb.AgentTool { name: "save", id: 2 }]
     let limits = hb.Limits { steps: 1000, pending_calls: 2, gc_stress: true }
-    hb.AgentRun.start(limits, budget, tools, std.bytes.of_str(src), "task.js")
+    hb.AgentRun.start(limits, budget, TOOLS, std.bytes.of_str(src), "task.js")
+}
+
+priv fn module_run(src: str, budget: u32, steps: u64 = 1000) -> hb.AgentRun needs { hb.Host } {
+    let limits = hb.Limits { steps, pending_calls: 1, gc_stress: true }
+    hb.AgentRun.start_module(limits, budget, TOOLS, std.bytes.of_str(src), "task.mjs", "run", .Null)
 }
 
 priv fn refused(mut run: hb.AgentRun, t: hb.HostTicket, expected: hb.TicketError) needs { hb.Host } {
     let result = try run.settle(t) { mut _vm => assert false; .Ok(.Resolve(hb.UNDEF)) }
     assert result is .Err(e) && e == expected
+}
+
+test "agent module: wait for dependency and root, invoke the live re-export once and preserve both roots" {
+    provide { Tools } {
+        let limits = hb.Limits { steps: 1000, pending_calls: 1, gc_stress: true }
+        let data = std.json.Value.parse(r#"{"n":12}"#)?
+        let src: Vec<u8> = b"export {f as book} from './lib'; await 0; if (!import.meta.main) throw 'not main';"
+        let run = hb.AgentRun.start_module(limits, 2, TOOLS, move src, "pkg/./task.mjs", "book", data)
+        assert run.state() is .Waiting(1) && Trace.calls() == 1
+        let init = Trace.take()[0]
+        assert init.arg == 3
+        run.settle(init.ticket) { mut _vm => .Ok(.Resolve(hb.Value.int(8))) }?
+        run.pump(0)
+        assert run.state() is .Ready && Trace.calls() == 1
+        while run.state() is .Ready { run.pump(1) }
+        assert run.state() is .Waiting(1) && Trace.calls() == 2
+        let call = Trace.take()[0]
+        assert call.arg == 8
+        refused(mut run, init.ticket, .Stale)
+        run.settle(call.ticket) { mut _vm => .Ok(.Resolve(hb.Value.int(30))) }?
+        run.pump(100)
+        run.pump(100)
+        assert run.state() is .Done(_) && Trace.calls() == 2
+        let answer = run.finish { (mut vm, v) -> str =>
+            // Force a collection after settlement, before reading the answer.
+            let _ = vm.prepare(b"({value: 0})", "gc.js") catch { _ => return "failed" }
+            let tree = vm.snapshot_data(v, hb.DataLimits {}) catch { _ => return "invalid" }
+            tree.encode()
+        }
+        assert answer == .Some(r#"{"value":42}"#)
+    }
+}
+
+test "agent module: synchronous default ignores a stray promise and never injects input into globals" {
+    provide { Tools } {
+        let src = r#"
+            export default function (x) {
+                if (this !== undefined || 'input' in globalThis || Object.getPrototypeOf(x) !== null) throw 1;
+                return ++x.n;
+            }
+            Promise.resolve().then(() => save(99));
+            new Promise(() => {});
+        "#
+        let input = std.json.Value.parse(r#"{"n":41}"#)?
+        let run = hb.AgentRun.start_module(hb.Limits {}, 1, TOOLS, std.bytes.of_str(src), "m", "default", input)
+        run.pump(10)
+        assert run.state() is .Done(v) && v == hb.Value.int(42) && Trace.calls() == 0
+        assert input.encode() == r#"{"n":41}"#
+    }
+}
+
+test "agent module: link and input failures precede effects, body and handler failures keep their reasons" {
+    provide { Tools } {
+        for (src, reason) in [
+            ("save(1); export const f = 0", "Could not find export 'run'"),
+            ("save(1); export * from 'a'; export * from 'b'", "ambiguous"),
+            ("save(1); export const run = ;", "SyntaxError"),
+            ("export const run = 0", "TypeError"),
+            ("throw 'body'; export function run(){save(1)}", "body"),
+            ("await Promise.reject('init'); export function run(){save(1)}", "init"),
+            ("export function run(){throw 'handler'}", "handler"),
+            ("await 0; export async function run(){await 0; throw 'rejected'}", "rejected")
+        ] {
+            let run = module_run(src, 1)
+            while run.state() is .Ready { run.pump(1) }
+            assert run.state() is .Failed(.Script(msg)) && msg.contains(reason)
+        }
+        let invalid = hb.AgentRun.start_module(hb.Limits {}, 1, TOOLS, b"save(1); export function run(){}", "m", "run", .Str { value: "abc" }, hb.DataLimits { bytes: 2 })
+        assert invalid.state() is .Failed(.Script(msg)) && msg.contains("data too large")
+        assert Trace.calls() == 0
+    }
+}
+
+test "agent module: abort and stalls cannot advance either stage" {
+    provide { Tools } {
+        for src in ["await fetch(1); export function run(){ save(2) }", "export async function run(){ await fetch(1); save(2) }"] {
+            let run = module_run(src, 2)
+            assert run.state() is .Waiting(1)
+            let t = Trace.take()[0].ticket
+            run.abort()
+            run.pump(10)
+            refused(mut run, t, .Stale)
+            assert run.state() is .Failed(.Cancelled)
+        }
+        for src in ["await new Promise(()=>{}); export function run(){save(1)}", "export function run(){return new Promise(()=>{})}"] {
+            let run = module_run(src, 1)
+            assert run.state() is .Failed(.Stalled)
+        }
+        assert Trace.calls() == 2
+    }
+}
+
+test "agent module: both stages share tool, pending and execution limits without resetting compile fuel" {
+    provide { Tools } {
+        let calls = module_run("await save(0); export async function run(){try {save(1)} catch(e) {}}", 1)
+        while calls.state() is .Ready { calls.pump(8) }
+        assert calls.state() is .Failed(.CallLimit) && Trace.calls() == 1
+        let pending = module_run("fetch(1); export function run(){return fetch(2)}", 2)
+        assert pending.state() is .Failed(.Script(msg)) && msg.contains("too many pending")
+        refused(mut pending, Trace.take()[0].ticket, .Stale)
+        let work = "for(let i=0;i<60;i++) {}"
+        for src in ["$work export function run(){}", "export function run(){ $work }"] {
+            let single = module_run(src, 0, 100)
+            assert single.state() is .Done(_)
+        }
+        let both = module_run("$work export function run(){ $work }", 0, 100)
+        assert both.state() is .Failed(.Steps)
+        let long = module_run("export function run(){}${" ".repeat(512)}", 0, 4)
+        assert long.state() is .Failed(.Steps)
+    }
 }
 
 test "the root survives GC and waits between two host requests even when no job is ready" {

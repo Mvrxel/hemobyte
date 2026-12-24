@@ -7,6 +7,15 @@ blood build --release agent_host.main -o build/agent-host
 python3 tools/agents.py run --mode native
 ```
 
+The benchmark driver offers every fixture tool. To give a script a narrower set, choose a grant in the host before reading the script:
+
+```sh
+blood build --release granted_agent.main -o build/granted-agent
+build/granted-agent --grant quotes tasks/quotes.js
+```
+
+The `lookup`, `invoices`, `quotes`, `retry` and `triage` profiles each expose only their workflow's tools. The [sample policies](../examples/agent_host/src/grants.blood) check owned argument values against the approved targets and amounts, and spend each write grant before dispatch. Denial stops the run. Earlier writes remain in effect. A new run gets new grants, so the host still needs [retry handling](../examples/embed/README.md) across runs. These in-memory examples do not isolate guest code from the host process.
+
 For mock comparisons:
 
 ```sh

@@ -1,0 +1,46 @@
+namespace agent_host
+
+test "the caller chooses the grant, regardless of filename and guest source" {
+    assert Grant.parse("benchmark").is_none() && Grant.parse("").is_none()
+    provide { Ledger, ToolHost, Scoped(Grant.Lookup) } {
+        let result = execute(b"reserve({carrier:'rail', cents:315})", "quotes.js", 16)
+        assert result is .Err(reason) && reason.starts_with("ReferenceError:")
+        assert Effects.drain().is_empty()
+    }
+}
+
+test "denials stop before dispatch, even when JS catches the error and retries" {
+    for (grant, tool, source) in [
+        (Grant.Triage, "assign", "try { assign(9,'on-call') } catch(e) { assign(8,'on-call') }; 42"),
+        (Grant.Triage, "assign", "assign(8,'somebody-else')"),
+        (Grant.Invoices, "saveReport", "saveReport('2026-10',[{team:'east',net:2000},{team:'west',net:4025}])"),
+        (Grant.Invoices, "saveReport", "saveReport('2026-11',[{team:'east',net:2001},{team:'west',net:4024}])"),
+        (Grant.Quotes, "reserve", "reserve({carrier:'road',cents:315})"),
+        (Grant.Quotes, "reserve", "reserve({carrier:'rail',cents:316})"),
+        (Grant.Quotes, "reserve", "reserve({carrier:'rail',cents:315,extra:true})"),
+        (Grant.Retry, "readDocument", "readDocument('doc-9','fresh')")
+    ] {
+        provide { Ledger, ToolHost, Scoped(grant) } {
+            let result = execute(std.bytes.of_str(source), "task.js", 16)
+            assert result is .Err(reason) && reason == "grant denied: $tool"
+            assert Effects.drain().is_empty()
+        }
+    }
+}
+
+test "an in-flight write consumes the grant before a second ticket can be queued" {
+    provide { Ledger, ToolHost, Scoped(Grant.Quotes) } {
+        let result = execute(b"let x={carrier:'rail',cents:315}; Promise.all([reserve(x),reserve(x)])", "task.js", 16)
+        assert result is .Err("grant denied: reserve")
+        assert Effects.get("shipment").is_none()
+        assert std.text.from_utf8_lossy(Effects.drain()) == "[\"call\",\"reserve\",[{\"carrier\":\"rail\",\"cents\":315}]]\n"
+    }
+}
+
+test "a changed retry cannot replace the already approved owned snapshot" {
+    provide { Ledger, ToolHost, Scoped(Grant.Quotes) } {
+        let result = execute(b"let x={cents:315,carrier:'rail'}; let p=reserve(x); x.cents=1; p.then(()=>reserve(x))", "task.js", 16)
+        assert result is .Err("grant denied: reserve")
+        assert Effects.get("shipment") == .Some(std.json.Value.parse(r#"{"cents":315,"carrier":"rail"}"#)?)
+    }
+}

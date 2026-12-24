@@ -1,4 +1,4 @@
-/// One script, one root result and one private realm. No eval on a previous run's VM.
+/// One task, one root result and one private realm. No eval on a previous run's VM.
 namespace hb
 
 pub struct AgentTool { name: str, id: u32, length: u32 = 0 }
@@ -6,7 +6,12 @@ pub struct AgentTool { name: str, id: u32, length: u32 = 0 }
 pub enum AgentFailure { Cancelled, CallLimit, Steps, Stalled, Script(str) }
 /// Pump when Ready. Waiting counts outstanding tickets. A Done value belongs to this run.
 pub enum AgentState { Ready, Waiting(u32), Done(Value), Failed(AgentFailure) }
-pub struct AgentRun { priv realm: Option<Vm>, priv root: Value, priv state: AgentState }
+pub struct AgentRun {
+    priv realm: Option<Vm>, priv root: Value, priv state: AgentState
+    priv entry: Option<AgentEntry> = .None
+}
+@derive(Copy)
+priv struct AgentEntry { cell: u32, input_slot: u64 }
 
 /// A direct Vm never opts into this additional fuel counter. Use the existing uncatchable
 /// interrupt path and distinguish the exhausted counter at the run boundary.
@@ -21,19 +26,22 @@ fn Vm.charge_host_call(mut vm: Vm) fails { Stop } {
     }
 }
 
-/// The last expression is the answer, or a Promise for it. Every Host.call counts,
-/// even if the tool throws or rejects. Zero permits no calls. Built-ins are free.
-pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentRun needs { hb.Host } {
+priv fn AgentRun.create(limits: Limits, max_calls: u32, tools: [AgentTool]) -> AgentRun {
     let vm = Vm.new(limits)
     vm.call_budget = .Left(max_calls)
     let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
     for tool in tools {
-        match try vm.host_fn(tool.name, tool.length, tool.id) {
-            .Ok(_) => {}
-            .Err(.Throw(v)) => { run.error(mut vm, .Thrown(v)); return move run }
-            .Err(.Halt(h)) => { run.error(mut vm, .Halted(h)); return move run }
-        }
+        vm.host_fn(tool.name, tool.length, tool.id) catch { s => { run.error(mut vm, eval_stop(s)); return move run } }
     }
+    run.realm = .Some(move vm)
+    move run
+}
+
+/// The last expression is the answer, or a Promise for it. Every Host.call counts,
+/// even if the tool throws or rejects. Zero permits no calls. Built-ins are free.
+pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentRun needs { hb.Host } {
+    let run = AgentRun.create(limits, max_calls, tools)
+    let .Some(vm) = run.realm.take() else { return move run }
     match try vm.eval(move src, name, false) {
         .Err(e) => run.error(mut vm, e)
         .Ok(v) => {
@@ -42,6 +50,33 @@ pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move s
             run.update(move vm)
         }
     }
+    move run
+}
+
+/// Link the named export and copy input before running any module body. After top-level
+/// await, call the live binding once with undefined this. Both phases share the run limits.
+pub fn AgentRun.start_module(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str,
+                             export_name: str, input: std.json.Value, data_limits: DataLimits = DataLimits {}) -> AgentRun needs { hb.Host } {
+    let run = AgentRun.create(limits, max_calls, tools)
+    let .Some(vm) = run.realm.take() else { return move run }
+    try {
+        vm.begin_eval()?
+        let index = vm.register_graph(move src, std.path.normalize(name), .Script)?
+        vm.modules[index.to_u64()].main = true
+        let key = vm.key_of(export_name)?
+        let cell = vm.required_export(index, key.raw)?
+        let arg = vm.import_data(input, data_limits)?
+        run.entry = .Some(AgentEntry { cell, input_slot: vm.roots.len() })
+        vm.root(arg)
+        vm.evaluate_graph(index)?
+        // A synchronous module's last expression may itself be an unrelated promise.
+        if vm.module_outcome(index)?.is_none() { run.root = vm.evaluation_promise(index)? }
+    } catch {
+        Stop.Throw(v) => { run.error(mut vm, .Thrown(v)); return move run }
+        Stop.Halt(h) => { run.error(mut vm, .Halted(h)); return move run }
+        e => { run.error(mut vm, e); return move run }
+    }
+    run.update(move vm)
     move run
 }
 
@@ -56,7 +91,18 @@ priv fn AgentRun.error(mut run: AgentRun, mut vm: Vm, e: EvalError) {
 }
 
 /// Only the root decides success. Abandon unrelated work as soon as it settles.
-priv fn AgentRun.update(mut run: AgentRun, move vm: Vm) {
+priv fn AgentRun.update(mut run: AgentRun, move vm: Vm) needs { hb.Host } {
+    // The graph roots its own completion promise. Reuse the input root for the answer.
+    if run.entry is .Some(entry) && (run.root == UNDEF || vm.promise_status(run.root) == TRUE) {
+        run.entry = .None
+        let f = vm.heap.cells[entry.cell.to_u64()]
+        let input = vm.roots[entry.input_slot]
+        try {
+            vm.poll()?
+            run.root = vm.call(f, UNDEF, [input])?
+        } catch { s => { run.error(mut vm, eval_stop(s)); return } }
+        vm.roots[entry.input_slot] = run.root
+    }
     let answer = run.root
     if vm.class_of(answer) == .Promise {
         let status = vm.promise_status(answer)
