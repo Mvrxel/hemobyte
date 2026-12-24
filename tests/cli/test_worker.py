@@ -454,6 +454,15 @@ class Worker(unittest.TestCase):
             w.postMessage(new Uint8Array(new SharedArrayBuffer(4, {maxByteLength: 8})));
         ''', '', ['TypeError'], code=2, error='UnsupportedError: growable SharedArrayBuffer messaging')
 
+    def test_child_inherits_memory_budget(self):
+        self.check('''
+            const w = new Worker('./child.mjs');
+            w.onmessage = ({data}) => { print(data); w.onmessage = null; };
+        ''', '''
+            try { Worker.parent.postMessage(new ArrayBuffer(8388608).byteLength); }
+            catch (e) { Worker.parent.postMessage(e.message); }
+        ''', ['out of memory'], args=('--memory-limit', '4M'))
+
     def test_child_fuel_is_bounded(self):
         self.check('''
             const w = new Worker('./child.mjs');
