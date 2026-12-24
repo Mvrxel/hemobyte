@@ -84,6 +84,10 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `computed_key_order.js` | Converts the key, then evaluates the value | The reverse, against the specification |
 | `constructor_keys.js` | Built-in constructors list all their static properties before `prototype` | Adds some after it, such as `Array.fromAsync` and `RegExp.escape`; also has different statics on `Set`, `Promise` and `Error` |
 | `operator_positions.js` | Places an error in a binary, compound assignment or update operator at the operator | Places it at the right operand, or at the start of a store |
+| `array_ends.js` | `print` shows an array as `[ "setter x" ]` | Shows it as `setter x` |
+| `array_steps.js` | Recursion through iterators ends in `InternalError: stack overflow` | `RangeError: Maximum call stack size exceeded` |
+| `generator_steps.js` | `TypeError: iterator must return an object` | `TypeError: not an object` |
+| `nested_frames.js` | `TypeError:  is not a constructor` | `TypeError: not a constructor` |
 | `promise-keyed.js` | `Promise.allKeyed` and `Promise.allSettledKeyed` produce objects with null prototypes | Has neither method |
 | `promise-try-order.js` | `Promise.try` calls the callback before construction and reuses a promise with a matching constructor | Constructs first and wraps the returned promise |
 | `proxy_for_in.js` | Checks each key again before visiting it | Checks once, and also reads the prototype |
