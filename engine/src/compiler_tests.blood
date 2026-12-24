@@ -20,6 +20,69 @@ test "a closure can reach a mutable binding through an intermediate function" {
     assert funcs[1].captures[0].from_register && funcs[1].captures[0].index < funcs[2].regs
 }
 
+test "wide classes reuse scratch registers and capture one table of keys" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("function make() { return class { ")
+    for i in 0..300 { src.push_str("#x$i = $i; ") }
+    src.push_str(r#"
+        static #offset = 2;
+        ['key'] = this.#x299;
+        get #pair() { return this.#x0 + this.key; }
+        set #pair(v) { this.#x0 = v; }
+        read() { this.#pair = 7; return eval('this.#pair') + this.constructor.#offset; }
+        owns(o) { return #x150 in o; }
+    } }
+    let X = make(), x = new X();
+    x.owns(x) && !x.owns(new (make())()) && x.read() === 308
+    "#)
+    let (_, funcs) = emit(parse(src.view_of().to_vec(), false)?, false)?
+    let fields = false
+    for f in funcs {
+        assert f.regs < 20
+        if (f.flags & CF_FIELDS) != 0 && f.ins.len() > 300 {
+            assert f.captures.len() == 1
+            fields = true
+        }
+    }
+    assert fields
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        assert vm.eval(std.bytes.Bytes.into_vec(move src), "wide.js", false)? == TRUE
+    }
+}
+
+test "wide loop scopes retain separate cells through eval, continue and finally" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("let before, saved = [], trace = ''; outer: for (let i = 0, ")
+    for i in 0..256 { src.push_str("v$i = $i, ") }
+    src.push_str(r#"
+        seed = (before = () => v255); i < 4; i++) {
+        try {
+            eval('v255 += i');
+            saved.push(() => () => [i, ++v255, v0].join(':'));
+            if (i === 1) continue outer;
+            if (i === 2) break outer;
+        } finally { trace += i; }
+    }
+    trace === '012' && before() === 255 && saved.map(f => f()()).join() === '0:256:0,1:257:0,2:259:0'
+    "#)
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        assert vm.eval(std.bytes.Bytes.into_vec(move src), "wide-loop.js", false)? == TRUE
+    }
+}
+
+test "a single local still fits beside 248 parameters" {
+    let src = std.bytes.Bytes.new()
+    src.push_str("function f(a0")
+    for i in 1..248 { src.push_str(",a$i") }
+    src.push_str(") { let last = 42; return last; } f()")
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        assert vm.eval(std.bytes.Bytes.into_vec(move src), "parameters.js", false)? == Value.int(42)
+    }
+}
+
 test "a call must fit its receiver and every argument in the register window" {
     let invoke = Ins { op: .Call, a: 0, b: 1, c: 2, imm: 0 }
     let ret = Ins { op: .Return, a: 0, b: 0, c: 0, imm: 0 }
