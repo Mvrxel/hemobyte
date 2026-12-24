@@ -21,6 +21,8 @@ UPSTREAM = {
     "06_length.js": ["stdout"],
     "09_mutation.js": ["stdout"],
     "11_proxy_chain.js": ["exit", "stdout", "error"],
+    "array-from-async-close.js": ["stdout"],
+    "array-from-async-order.js": ["stdout"],
     "array_from_iterator.js": ["stdout"],
     "async-generator-drain.js": ["stdout"],
     "bigint_fraction_order.js": ["stdout"],

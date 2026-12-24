@@ -57,10 +57,15 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 
 ## Real differences between the references
 
-`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree. Hemobyte follows `qjs` there too, except for `async-generator-drain.js`: it follows [AsyncGeneratorDrainQueue](https://tc39.es/ecma262/#sec-asyncgeneratordrainqueue) and [AsyncGeneratorAwaitReturn](https://tc39.es/ecma262/#sec-asyncgeneratorawaitreturn) so callers never wait indefinitely for a queued request after completion. Running that directory against `qjs-ng` demonstrates that mismatches exit nonzero.
+`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree. Running that directory against `qjs-ng` demonstrates that mismatches exit nonzero. Hemobyte follows `qjs` there with two exceptions:
+
+- In `async-generator-drain.js`, it follows [AsyncGeneratorDrainQueue](https://tc39.es/ecma262/#sec-asyncgeneratordrainqueue) and [AsyncGeneratorAwaitReturn](https://tc39.es/ecma262/#sec-asyncgeneratorawaitreturn) so callers never wait indefinitely for a queued request after completion.
+- In `array-from-async-close.js`, the [async-from-sync adapter](https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation) already closed the iterator on a rejected yield. Calling `return` again could repeat an external side effect. Hemobyte calls it once and preserves the original rejection.
 
 | Case | qjs | quickjs-ng |
 | --- | --- | --- |
+| `array-from-async-close.js` | Calls the sync iterator's `return` twice on a rejected yield | Calls it once |
+| `array-from-async-order.js` | Caches `next` before construction, skips the final value and awaits close on error | Reads `next` on each pull after construction, reads the final value, closes on exhaustion and does not await close |
 | `async-generator-drain.js` | Leaves requests pending after the first extra `next` on completion and after an awaited `return` | Settles all seven requests in order within each generator |
 | `06_length.js` | Bad length on a read-only array length throws `TypeError` | `RangeError` |
 | `09_mutation.js` | Sort writes back `1,2,3` after truncation in its callback | `1,,3` |

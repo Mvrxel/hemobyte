@@ -36,3 +36,100 @@ test "Array species getters and callback results survive collection at every cal
         assert vm.eval(std.bytes.of_str(src), "species.js", false)? == TRUE
     }
 }
+
+test "Array.fromAsync: array-like reads and maps alternate across GC and FIFO slices" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            var trace = 0;
+            Array.fromAsync({
+                length: 2,
+                get 0() { trace = 1; return { n: 5 }; },
+                get 1() { trace = trace * 10 + 3; return { n: 6 }; }
+            }, function (v, i) {
+                trace = trace * 10 + 2 + 2 * i;
+                return Promise.resolve({ n: this.offset + v.n + i });
+            }, { offset: 15 }).then(a => a[0].n + a[1].n)
+        "#
+        let p = vm.eval(std.bytes.of_str(src), "items.js", false)?
+        vm.root(p)
+        for expected in [1i32, 12, 123, 1234] {
+            assert vm.eval(b"trace", "read.js", false)? == Value.int(expected)
+            vm.collect()
+            assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: true }
+            assert vm.promise_status(p) == UNDEF && vm.roots.len() == 1
+        }
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: false }
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == Value.int(42)
+    }
+}
+
+test "Array.fromAsync: wait for return and preserve a thrown object across close rejection" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            var finish;
+            Array.fromAsync({
+                [Symbol.asyncIterator]() { return this; },
+                get next() { throw { n: 42 }; },
+                return() { return new Promise((_, reject) => { finish = reject; }); }
+            }).catch(e => e.n)
+        "#
+        let p = vm.eval(std.bytes.of_str(src), "close.js", false)?
+        vm.root(p)
+        vm.collect()
+        assert vm.pump_jobs(1)?.ran == 0 && vm.promise_status(p) == UNDEF
+        let _ = vm.eval(b"finish({ n: 99 })", "reject.js", false)?
+        vm.collect()
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: true }
+        assert vm.promise_status(p) == UNDEF
+        vm.run_jobs()?
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == Value.int(42)
+    }
+}
+
+test "Array.fromAsync: a rejected sync yield closes only once even when return throws" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            (async () => {
+                let n = 0;
+                const bad = Object.defineProperty(Promise.resolve(), 'constructor', { get() { throw 10; } });
+                for (const value of [bad, Promise.reject(30)]) {
+                    try {
+                        await Array.fromAsync({
+                            [Symbol.iterator]() { return this; },
+                            next() { return { value }; },
+                            return() { n++; throw 99; }
+                        });
+                    } catch (e) { n += e; }
+                }
+                return n;
+            })()
+        "#
+        let p = vm.eval(std.bytes.of_str(src), "sync.js", false)?
+        vm.root(p)
+        vm.run_jobs()?
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == Value.int(42)
+    }
+}
+
+test "Array.fromAsync: a host halt bypasses return and rejection handlers" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let _ = vm.job_test_fn(2)?
+        let src = r#"
+            var closed = false;
+            Array.fromAsync({
+                [Symbol.asyncIterator]() { return this; },
+                next() { return { value: 1 }; },
+                return() { closed = true; return {}; }
+            }, job2).catch(() => { closed = true; })
+        "#
+        let p = vm.eval(std.bytes.of_str(src), "halt.js", false)?
+        vm.root(p)
+        assert (try vm.pump_jobs(1)) is .Err(.Halted(.Steps))
+        assert vm.promise_status(p) == UNDEF && !vm.pump_jobs(0)?.more
+        assert vm.eval(b"closed", "check.js", false)? == FALSE
+    }
+}

@@ -5,11 +5,35 @@ namespace hb
 fn Vm.async_iter_open(mut vm: Vm, source: Value) -> Value needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
     defer vm.roots.truncate(mark)
+    let record = vm.async_iter_start(source)?
+    if record == UNDEF { fail vm.error(.Type, "value is not iterable") }
+    vm.root(record)
+    vm.async_iter_cache(record)?
+    record
+}
+
+/// Array.fromAsync falls back to array-like only when both methods are absent.
+/// The sync adapter caches next during construction. An async iterator is already
+/// open (and can be closed by the consumer) when its next getter runs.
+fn Vm.async_iter_start(mut vm: Vm, source: Value) -> Value needs { hb.Host } fails { Stop } {
     let method = vm.get(source, K_ASYNC_ITERATOR)?
-    let sync = method == UNDEF || method == NULL
-    if !sync && !vm.is_callable(method) { fail vm.error(.Type, "value is not iterable") }
-    let it = if sync { vm.iter_open(source)? } else { vm.iter_open_with(source, method)? }
-    vm.new_array_with(NULL, [it.iterator, it.next, Value.bool(sync)])?
+    if method == UNDEF || method == NULL {
+        let sync = vm.iter_method(source)?
+        if sync == UNDEF { return UNDEF }
+        let it = vm.iter_open_with(source, sync)?
+        return vm.new_array_with(NULL, [it.iterator, it.next, TRUE])?
+    }
+    if !vm.is_callable(method) { fail vm.error(.Type, "value is not iterable") }
+    let iterator = vm.call(method, source, [])?
+    if !iterator.is_obj() { fail vm.error(.Type, "not an object") }
+    vm.new_array_with(NULL, [iterator, UNDEF, FALSE])?
+}
+
+fn Vm.async_iter_cache(mut vm: Vm, record: Value) needs { hb.Host } fails { Stop } {
+    let d = vm.job_data(record)
+    if vm.heap.arrays[d][2] == TRUE { return }
+    let next = vm.get(vm.heap.arrays[d][0], K_NEXT)?
+    vm.heap.arrays[d][1] = next
 }
 
 /// Unlike IteratorStepValue, both QuickJS pins read value even when done is true.
@@ -36,15 +60,24 @@ fn Vm.async_iter_call(mut vm: Vm, record: Value, kind: i32, sent: Option<Value>)
     let d = vm.job_data(record)
     let it = IterRecord { iterator: vm.heap.arrays[d][0], next: vm.heap.arrays[d][1] }
     if vm.heap.arrays[d][2] == FALSE { return vm.iter_send(it, kind, sent)? }
+    if kind == C_RETURN && vm.heap.arrays[d][2] == UNDEF { return .None }
     let mark = vm.roots.len()
     defer vm.roots.truncate(mark)
     let p = vm.promise_new()?
     vm.root(p)
-    if (try vm.sync_step(it, kind, sent, p)) is .Err(e) { vm.promise_failure(p, e)? }
+    if (try vm.sync_step(record, it, kind, sent, p)) is .Err(e) { vm.promise_failure(p, e)? }
     .Some(p)
 }
 
-priv fn Vm.sync_step(mut vm: Vm, it: IterRecord, kind: i32, sent: Option<Value>, p: Value) needs { hb.Host } fails { Stop } {
+/// A rejected yield closes its sync iterator in the adapter. Record that before
+/// re-entry so a consumer handling the same rejection never calls return twice.
+priv fn Vm.sync_step_close(mut vm: Vm, record: Value, e: Stop) -> Stop needs { hb.Host } {
+    let d = vm.job_data(record)
+    vm.heap.arrays[d][2] = UNDEF
+    vm.iter_close_throw(IterRecord { iterator: vm.heap.arrays[d][0], next: UNDEF }, e)
+}
+
+priv fn Vm.sync_step(mut vm: Vm, record: Value, it: IterRecord, kind: i32, sent: Option<Value>, p: Value) needs { hb.Host } fails { Stop } {
     let closing = kind == C_RETURN
     let result = vm.iter_send(it, kind, sent)?
     let .Some(obj) = result else {
@@ -58,10 +91,10 @@ priv fn Vm.sync_step(mut vm: Vm, it: IterRecord, kind: i32, sent: Option<Value>,
     vm.root(value)
     let ctor = vm.jobs.ctor
     let source = vm.promise_from(ctor, value) catch { e => {
-        if !closing && !done { fail vm.iter_close_throw(it, e) }
+        if !closing && !done { fail vm.sync_step_close(record, e) }
         fail e
     } }
-    let close = if !closing && !done { it.iterator } else { UNDEF }
+    let close = if !closing && !done { record } else { UNDEF }
     let node = vm.job_node([UNDEF, Value.int(JOB_SYNC_STEP), source, p, Value.bool(done), close])?
     vm.promise_attach(source, node)
 }
@@ -75,9 +108,9 @@ fn Vm.sync_step_job(mut vm: Vm, d: u64) needs { hb.Host } fails { Stop } {
         let result = vm.iter_result(value, done) catch { e => { vm.promise_failure(p, e)?; return } }
         vm.promise_resolve(p, result)?
     } else {
-        let iterator = vm.heap.arrays[d][5]
+        let record = vm.heap.arrays[d][5]
         let reason = Stop.Throw(value)
-        if iterator != UNDEF { reason = vm.iter_close_throw(IterRecord { iterator, next: UNDEF }, reason) }
+        if record != UNDEF { reason = vm.sync_step_close(record, reason) }
         vm.promise_failure(p, reason)?
     }
 }

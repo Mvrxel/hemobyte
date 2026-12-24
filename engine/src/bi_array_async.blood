@@ -1,0 +1,142 @@
+/// Array.fromAsync keeps one heap-traced reaction. run_job unlinks it before
+/// dispatch, so each await can attach the same node to its next source.
+namespace hb
+
+priv const AF_SOURCE: u64 = 2
+priv const AF_OUTER: u64 = 3
+priv const AF_MAP: u64 = 4
+priv const AF_THIS: u64 = 5
+priv const AF_INPUT: u64 = 6
+priv const AF_LENGTH: u64 = 7
+priv const AF_OUTPUT: u64 = 8
+priv const AF_INDEX: u64 = 9
+priv const AF_PHASE: u64 = 10
+priv const AF_ERROR: u64 = 11
+
+priv const AF_READ: i32 = 0
+priv const AF_MAPPED: i32 = 1
+priv const AF_CLOSE: i32 = 2
+
+fn Vm.array_from_async(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let p = vm.promise_new()?
+    vm.root(p)
+    let map = vm.arg(c, 1)
+    if map != UNDEF && !vm.is_callable(map) {
+        let e = vm.error(.Type, "mapfn is not callable")
+        vm.promise_failure(p, e)?
+        return p
+    }
+    let job = vm.job_node([UNDEF, Value.int(JOB_ARRAY_FROM_ASYNC), UNDEF, p, map, vm.arg(c, 2),
+        UNDEF, UNDEF, UNDEF, Value.int(0), UNDEF, UNDEF])?
+    vm.root(job)
+    let d = vm.job_data(job)
+    let items = vm.arg(c, 0)
+    if (try vm.array_async_start(job, d, items, c.this)) is .Err(e) { vm.array_async_fail(job, d, e)? }
+    p
+}
+
+/// Open and pull the first item synchronously. Only array-likes snapshot length
+/// and pass it to the constructor. Iterables cache next before construction.
+priv fn Vm.array_async_start(mut vm: Vm, job: Value, d: u64, items: Value, ctor: Value) needs { hb.Host } fails { Stop } {
+    let record = vm.async_iter_start(items)?
+    let size: Option<u64> = .None
+    if record != UNDEF {
+        vm.heap.arrays[d][AF_INPUT] = record
+        vm.async_iter_cache(record)?
+    } else {
+        let obj = vm.to_object(items)?
+        vm.root(obj)
+        let len = vm.array_len(obj)?
+        vm.heap.arrays[d][AF_INPUT] = obj
+        vm.heap.arrays[d][AF_LENGTH] = Value.num(len.to_f64())
+        size = .Some(len)
+    }
+    let result = vm.array_static_result(ctor, size)?
+    vm.heap.arrays[d][AF_OUTPUT] = result
+    vm.array_async_next(job, d, 0)?
+}
+
+priv fn Vm.array_async_wait(mut vm: Vm, job: Value, d: u64, value: Value, phase: i32) needs { hb.Host } fails { Stop } {
+    vm.root(value)
+    if vm.heap.wants_collect() { vm.collect() }
+    let ctor = vm.jobs.ctor
+    let source = vm.promise_from(ctor, value)?
+    vm.heap.arrays[d][AF_SOURCE] = source
+    vm.heap.arrays[d][AF_PHASE] = Value.int(phase)
+    vm.promise_attach(source, job)
+}
+
+priv fn Vm.array_async_next(mut vm: Vm, job: Value, d: u64, k: u64) needs { hb.Host } fails { Stop } {
+    let input = vm.heap.arrays[d][AF_INPUT]
+    let len = vm.heap.arrays[d][AF_LENGTH]
+    if len != UNDEF && k == len.as_num().to_u64() { vm.array_async_finish(d, k)?; return }
+    if k >= ARRAY_MAX_SAFE { fail vm.error(.Type, "Array too long") }
+    let value = if len == UNDEF {
+        vm.async_iter_call(input, C_NORMAL, .None)? ?? UNDEF
+    } else {
+        let key = vm.array_index_key(k)?
+        vm.get(input, key)?
+    }
+    vm.heap.arrays[d][AF_INDEX] = Value.num(k.to_f64())
+    vm.array_async_wait(job, d, value, AF_READ)?
+}
+
+priv fn Vm.array_async_finish(mut vm: Vm, d: u64, k: u64) needs { hb.Host } fails { Stop } {
+    let result = vm.heap.arrays[d][AF_OUTPUT]
+    vm.array_set_len(result, k)?
+    vm.promise_resolve(vm.heap.arrays[d][AF_OUTER], result)?
+}
+
+fn Vm.array_async_resume(mut vm: Vm, job: Value, d: u64) needs { hb.Host } fails { Stop } {
+    if vm.heap.arrays[d][AF_PHASE] == Value.int(AF_CLOSE) {
+        vm.promise_settle(vm.heap.arrays[d][AF_OUTER], false, vm.heap.arrays[d][AF_ERROR])
+        return
+    }
+    if (try vm.array_async_step(job, d)) is .Err(e) { vm.array_async_fail(job, d, e)? }
+}
+
+priv fn Vm.array_async_step(mut vm: Vm, job: Value, d: u64) needs { hb.Host } fails { Stop } {
+    let source = vm.heap.arrays[d][AF_SOURCE]
+    let value = vm.promise_result(source)
+    if vm.promise_status(source) == FALSE { fail Stop.Throw(value) }
+    let index = vm.heap.arrays[d][AF_INDEX]
+    let k = index.as_num().to_u64()
+    if vm.heap.arrays[d][AF_PHASE] == Value.int(AF_READ) {
+        if vm.heap.arrays[d][AF_LENGTH] == UNDEF {
+            // Await the step, not a second time for an async iterator's value.
+            if !value.is_obj() { fail vm.error(.Type, "iterator result is not an object") }
+            let done = vm.get(value, K_DONE)?
+            if vm.truthy(done) { vm.array_async_finish(d, k)?; return }
+            value = vm.get(value, K_VALUE)?
+            vm.root(value)
+        }
+        let map = vm.heap.arrays[d][AF_MAP]
+        if map != UNDEF {
+            let mapped = vm.call(map, vm.heap.arrays[d][AF_THIS], [value, index])?
+            vm.array_async_wait(job, d, mapped, AF_MAPPED)?
+            return
+        }
+    }
+    vm.array_define(vm.heap.arrays[d][AF_OUTPUT], k, value)?
+    vm.array_async_next(job, d, k + 1)?
+}
+
+/// A close can suspend or throw. Only a VM halt supersedes the initial error.
+priv fn Vm.array_async_fail(mut vm: Vm, job: Value, d: u64, e: Stop) needs { hb.Host } fails { Stop } {
+    let .Throw(reason) = e else { fail e }
+    let input = vm.heap.arrays[d][AF_INPUT]
+    if input != UNDEF && vm.heap.arrays[d][AF_LENGTH] == UNDEF {
+        vm.heap.arrays[d][AF_ERROR] = reason
+        match try vm.async_iter_call(input, C_RETURN, .None) {
+            .Ok(.Some(result)) => if result.is_obj() {
+                match try vm.array_async_wait(job, d, result, AF_CLOSE) {
+                    .Ok(_) => return
+                    .Err(err) => if err is .Halt(_) { fail err }
+                }
+            }
+            .Err(err) => if err is .Halt(_) { fail err }
+            .Ok(.None) => {}
+        }
+    }
+    vm.promise_settle(vm.heap.arrays[d][AF_OUTER], false, reason)
+}
