@@ -1,0 +1,192 @@
+namespace hb
+
+priv fn shown(mut h: Heap, v: Value, quote: bool) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    show(mut h, v, quote, mut out)
+    out.into_str()?
+}
+
+priv fn show_test_key(mut h: Heap, s: str) -> Key fails { Full, std.Malformed } {
+    let name = h.add_text(Text.from_utf8(s)?)?
+    h.key(name)?
+}
+
+test "show appends primitives without line breaks or separators" {
+    let h = Heap.new(0)
+    let out = std.bytes.Bytes.new()
+    out.push_str("prefix:")
+    for v in [UNDEF, NULL, FALSE, TRUE, Value.int(std.i32.MIN), Value.int(0), Value.f64(-0.0)] {
+        show(mut h, v, false, mut out)
+    }
+    assert out.to_str()? == "prefix:undefinednullfalsetrue-21474836480-0"
+    assert shown(mut h, Value.f64(0.0), true)? == "0"
+    assert shown(mut h, Value.f64(1.25), false)? == "1.25"
+    assert shown(mut h, Value.f64(1e-7), false)? == "1e-7"
+    assert shown(mut h, Value.f64(1e21), true)? == "1e+21"
+    assert shown(mut h, Value.f64(std.f64.NAN), true)? == "NaN"
+    assert shown(mut h, Value.f64(std.f64.INFINITY), false)? == "Infinity"
+    assert shown(mut h, Value.f64(std.f64.NEG_INFINITY), false)? == "-Infinity"
+}
+
+test "show preserves raw bytes but escapes thrown and nested strings" {
+    let h = Heap.new(0)
+    let s = h.add_text(Text.Utf16([0, 10, 0xd800, 97, 0xdc00, 0xd83d, 0xdc9c]))?
+    let out = std.bytes.Bytes.new()
+    show(mut h, s, false, mut out)
+    let raw: Vec<u8> = [0, 10, 0xed, 0xa0, 0x80, 97, 0xed, 0xb0, 0x80, 0xf0, 0x9f, 0x92, 0x9c]
+    assert std.bytes.cmp(out, raw) == .Equal
+    let quoted = "\"\\u0000\\n\\ud800a\\udc00💜\""
+    assert shown(mut h, s, true)? == quoted
+    let arr = h.add_array(NULL, [s, Value.f64(-0.0)])?
+    assert shown(mut h, arr, false)? == "[ $quoted, -0 ]"
+    let t = h.add_text(Text.Latin1([8, 9, 10, 11, 12, 13, 34, 47, 92, 127, 159, 233]))?
+    assert shown(mut h, t, true)? == "\"\\b\\t\\n\\u000b\\f\\r\\\"/\\\\\\u007f\\u009fé\""
+}
+
+test "show clips only quoted strings after 1000 UTF-16 units" {
+    let h = Heap.new(0)
+    let prefix = "a".repeat(999)
+    let a = h.add_text(Text.from_utf8(prefix)?)?
+    let b = h.add_text(Text.from_utf8("💜")?)?
+    let s = h.join(a, b)?
+    assert shown(mut h, s, true)? == "\"$prefix\\ud83d\"... 1 more character"
+    assert shown(mut h, s, false)? == "${prefix}💜"
+    let t = h.join(s, b)?
+    assert shown(mut h, t, true)? == "\"$prefix\\ud83d\"... 3 more characters"
+}
+
+test "show distinguishes trailing holes from sparse indices and undefined" {
+    let h = Heap.new(0)
+    let a = h.add_array(NULL, [])?
+    let b = h.add_array(NULL, [HOLE, HOLE])?
+    let c = h.add_array(NULL, [UNDEF, NULL, HOLE])?
+    let d = h.add_array(NULL, [UNDEF, HOLE, TRUE, HOLE])?
+    assert shown(mut h, a, false)? == "[  ]"
+    assert shown(mut h, b, false)? == "[ <2 empty items> ]"
+    assert shown(mut h, c, false)? == "[ undefined, null, <1 empty item> ]"
+    assert shown(mut h, d, false)? == "[ 0: undefined, 2: true ]"
+}
+
+test "show handles dictionary arrays without walking billions of holes" {
+    let h = Heap.new(0)
+    let a = h.add_array(NULL, [TRUE, FALSE])?
+    assert h.set_length(a.id(), std.u32.MAX)?
+    let tag = show_test_key(mut h, "tag")?
+    assert h.put_own(a.id(), tag, NULL, PF_DATA)?
+    assert shown(mut h, a, false)? == "[ true, false, <4294967293 empty items>, tag: null ]"
+    let b = h.add_array(NULL, [])?
+    let large = show_test_key(mut h, "4294967294")?
+    assert h.put_own(b.id(), large, TRUE, PF_DATA)?
+    assert shown(mut h, b, true)? == "[ \"4294967294\": true ]"
+    let c = h.add_array(NULL, [TRUE])?
+    let zero = show_test_key(mut h, "0")?
+    assert h.put_accessor(c.id(), zero, UNDEF, UNDEF, PF_ENUM)?
+    assert shown(mut h, c, false)? == "[ 0: [Getter] ]"
+}
+
+test "show stops at two levels and checks cycles before the depth limit" {
+    let h = Heap.new(0)
+    let root = h.add_array(NULL, [])?
+    let a = h.add_array(NULL, [])?
+    let b = h.add_object(.Object, NULL, NO_ID)?
+    let nested = h.add_array(NULL, [root, HOLE, a, b])?
+    let zero = show_test_key(mut h, "0")?
+    let one = show_test_key(mut h, "1")?
+    let two = show_test_key(mut h, "2")?
+    assert h.put_own(root.id(), zero, root, PF_DATA)?
+    assert h.put_own(root.id(), one, nested, PF_DATA)?
+    assert h.put_own(root.id(), two, nested, PF_DATA)?
+    assert h.put_own(nested.id(), one, nested, PF_DATA)?
+    let part = "[ [circular 0], [circular 1], [Array], [Object] ]"
+    assert shown(mut h, root, false)? == "[ [circular 0], $part, $part ]"
+}
+
+test "show counts omitted array entries before trailing holes" {
+    let h = Heap.new(0)
+    let elements = Vec.filled(101, Value.int(1))
+    elements.push(HOLE)
+    let a = h.add_array(NULL, move elements)?
+    let prefix = "1, ".repeat(100)
+    assert shown(mut h, a, false)? == "[ ${prefix}... 1 more item, <1 empty item> ]"
+    let tag = show_test_key(mut h, "tag")?
+    assert h.put_own(a.id(), tag, FALSE, PF_DATA)?
+    assert shown(mut h, a, false)? == "[ ${prefix}... 1 more item, <1 empty item>, tag: false ]"
+}
+
+test "show uses insertion order, ASCII identifiers and only own enumerable properties" {
+    let h = Heap.new(0)
+    let proto = h.add_object(.Object, NULL, NO_ID)?
+    let hidden = show_test_key(mut h, "hidden")?
+    assert h.put_own(proto.id(), hidden, TRUE, PF_DATA)?
+    let obj = h.add_object(.Object, proto, NO_ID)?
+    assert shown(mut h, obj, false)? == "{  }"
+    for key in ["x_1", "removed", "3", "a b", "é", "01", "", "2147483647", "2147483648"] {
+        let k = show_test_key(mut h, key)?
+        assert h.put_own(obj.id(), k, TRUE, PF_DATA)?
+    }
+    let removed = show_test_key(mut h, "removed")?
+    assert h.delete_own(obj.id(), removed)?
+    assert h.put_own(obj.id(), hidden, FALSE, PF_METHOD)?
+    let before = h.bytes
+    assert shown(mut h, obj, true)? == "{ x_1: true, 3: true, \"a b\": true, \"é\": true, \"01\": true, \"\": true, 2147483647: true, \"2147483648\": true }"
+    assert h.bytes == before
+}
+
+test "show renders function names and accessor kinds without calling code" {
+    let h = Heap.new(0)
+    let f = h.add_func(NULL, Func { code: NO_ID, native: 1, cells: [], this: UNDEF, target: UNDEF, bound: [], home: UNDEF })?
+    assert shown(mut h, f, false)? == "[Function (anonymous)]"
+    let name = show_test_key(mut h, "name")?
+    let log = show_test_key(mut h, "log")?
+    let label = h.add_text(Text.Latin1(b"log"))?
+    assert h.put_own(f.id(), name, label, PF_METHOD)?
+    let obj = h.add_object(.Object, NULL, NO_ID)?
+    assert h.put_own(obj.id(), log, f, PF_DATA)?
+    assert shown(mut h, obj, false)? == "{ log: [Function log] }"
+    let x = show_test_key(mut h, "x")?
+    let y = show_test_key(mut h, "y")?
+    let z = show_test_key(mut h, "z")?
+    assert h.put_accessor(obj.id(), x, f, UNDEF, PF_ENUM)?
+    assert h.put_accessor(obj.id(), y, UNDEF, f, PF_ENUM)?
+    assert h.put_accessor(obj.id(), z, f, f, PF_ENUM)?
+    assert shown(mut h, obj, true)? == "{ log: [Function log], x: [Getter], y: [Setter], z: [Getter/Setter] }"
+}
+
+test "show reads error metadata without looking beyond the immediate prototype" {
+    let h = Heap.new(0)
+    let proto = h.add_object(.Object, NULL, NO_ID)?
+    let name = show_test_key(mut h, "name")?
+    let message = show_test_key(mut h, "message")?
+    let stack = show_test_key(mut h, "stack")?
+    let detail = show_test_key(mut h, "detail")?
+    let kind = h.add_text(Text.Latin1(b"TypeError"))?
+    let why = h.add_text(Text.Latin1(b"bad"))?
+    let lines = h.add_text(Text.Latin1(b"    at f (x.js:1:2)\n"))?
+    assert h.put_own(proto.id(), name, kind, PF_METHOD)?
+    assert h.put_own(proto.id(), stack, lines, PF_METHOD)?
+    let e = h.add_object(.Error, proto, NO_ID)?
+    let deeper = h.add_object(.Error, e, NO_ID)?
+    assert shown(mut h, deeper, true)? == "Error"
+    assert shown(mut h, e, true)? == "TypeError"
+    assert h.put_own(e.id(), message, why, PF_METHOD)?
+    assert h.put_own(e.id(), stack, lines, PF_METHOD)?
+    assert shown(mut h, e, true)? == "TypeError: bad\n    at f (x.js:1:2)"
+    assert h.put_own(e.id(), detail, e, PF_DATA)?
+    let a = h.add_array(NULL, [e])?
+    assert shown(mut h, a, false)? == "[ TypeError: bad\n    at f (x.js:1:2) { detail: [circular 1] } ]"
+    assert h.put_accessor(e.id(), name, UNDEF, UNDEF, PF_ENUM)?
+    assert h.put_own(e.id(), message, TRUE, PF_METHOD)?
+    assert shown(mut h, e, true)? == "Error\n    at f (x.js:1:2) { detail: [circular 0], name: [Getter] }"
+}
+
+test "show stops error labels at NUL but keeps all enumerable values" {
+    let h = Heap.new(0)
+    let e = h.add_object(.Error, NULL, NO_ID)?
+    let name = show_test_key(mut h, "name")?
+    let message = show_test_key(mut h, "message")?
+    let kind = h.add_text(Text.Latin1([72, 105, 0, 33]))?
+    let why = h.add_text(Text.Latin1([97, 0, 98]))?
+    assert h.put_own(e.id(), name, kind, PF_DATA)?
+    assert h.put_own(e.id(), message, why, PF_METHOD)?
+    assert shown(mut h, e, false)? == "Hi: a { name: \"Hi\\u0000!\" }"
+}
