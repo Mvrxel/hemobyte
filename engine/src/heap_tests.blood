@@ -701,63 +701,75 @@ test "collections: keys and values live with their Map or Set, in cycles too, an
     }
 }
 
-priv fn compiled(pattern: str) -> Regexp fails { Diag } {
-    Regexp.compile(Text.from_utf8(pattern) ?? .Latin1([]), .Latin1([]))?
+priv fn compiled(mut h: Heap, pattern: str) -> Value fails { Diag, Full } {
+    h.add_matcher(Regexp.compile(Text.from_utf8(pattern) ?? .Latin1([]), .Latin1([]))?)?
 }
 priv fn finds(h: Heap, v: Value, input: str) -> bool {
     let work = RegexpWork.new()
     let steps: u64 = 0u64
-    h.regexps[h.objs[v.id().to_u64()].data.to_u64()].re.exec(Text.from_utf8(input) ?? .Latin1([]), 0u64, mut work, mut steps) is .Match
+    h.matcher(h.objs[v.id().to_u64()].data.to_u64()).exec(Text.from_utf8(input) ?? .Latin1([]), 0u64, mut work, mut steps) is .Match
 }
 
-test "regexps: the pattern and matcher live and die with their object" {
+test "regexps: a pattern lives with its object, and a matcher until nothing shares it" {
     for stress in [false, true] {
         let h = Heap.new(0u64)
         h.stress = stress
-        let _ = h.add_regexp(NULL, UNDEF, compiled("garbage")?)?       // garbage at 0
+        let garbage = compiled(mut h, "garbage")?
+        let _ = h.add_regexp(NULL, UNDEF, garbage)?                     // garbage at 0
         let pattern = text(mut h, "(?<name>[α-ω]+)b")?
-        let v = h.add_regexp(NULL, pattern, compiled("(?<name>[α-ω]+)b")?)?
+        let matcher = compiled(mut h, "(?<name>[α-ω]+)b")?
+        let before = h.bytes
+        let v = h.add_regexp(NULL, pattern, matcher)?
+        let twin = h.add_regexp(NULL, pattern, matcher)?
+        // Sharing charges the matcher once.
+        assert h.bytes - before < h.matchers[matcher.id().to_u64()].heap_bytes()
         let plain = h.add_object(.RegExp, NULL, NO_ID)?                 // owns no matcher
-        let data = h.objs[v.id().to_u64()].data.to_u64()
+        let data = h.objs[twin.id().to_u64()].data.to_u64()
         let charged = h.bytes
-        collect(mut h, [v, plain])
-        assert charged > h.bytes && h.is_live(pattern) && h.is_live(plain) && h.regexps[data].pattern == pattern
-        assert finds(h, v, "xαβb") && !finds(h, v, "xb")
+        collect(mut h, [v, twin, plain])
+        assert charged > h.bytes && !h.is_live(garbage) && h.is_live(pattern) && h.is_live(plain)
+        charged = h.bytes
+        collect(mut h, [twin, plain])
+        assert charged > h.bytes && !h.is_live(v) && h.is_live(matcher) && h.regexps[data].pattern == pattern
+        assert finds(h, twin, "xαβb") && !finds(h, twin, "xb")
+        // A literal keeps its matcher between evaluations.
+        collect(mut h, [matcher])
+        assert !h.is_live(twin) && !h.is_live(pattern) && h.is_live(matcher)
         collect(mut h, [])
-        assert !h.is_live(v) && !h.is_live(pattern) && h.bytes == base()
-        assert h.regexps[data].re.ops.cap() == 0u64 && h.regexps[data].re.names.cap() == 0u64
-        let one = h.add_regexp(NULL, UNDEF, compiled("one")?)?
-        let two = h.add_regexp(NULL, UNDEF, compiled("two")?)?
+        assert !h.is_live(matcher) && h.bytes == base() && h.matchers[matcher.id().to_u64()].ops.cap() == 0u64
+        let one = h.add_regexp(NULL, UNDEF, compiled(mut h, "one")?)?
+        let two = h.add_regexp(NULL, UNDEF, compiled(mut h, "two")?)?
         assert finds(h, one, "one") && !finds(h, one, "two") && finds(h, two, "two")
-        assert h.regexps.len() == if stress { 4u64 } else { 2u64 }
+        assert h.regexps.len() == (if stress { 5u64 } else { 3u64 }) && h.matchers.len() == if stress { 4u64 } else { 2u64 }
         charged = h.bytes
         collect(mut h, [one, two])
         assert h.bytes == charged
     }
 }
 
-test "regexps: replacing one keeps the object, lets the old pattern go and never counts too few bytes" {
+test "regexps: replacing one keeps the object and leaves whatever shares its old matcher alone" {
     let h = Heap.new(0u64)
     let old = text(mut h, "a")?
-    let v = h.add_regexp(NULL, old, compiled("a")?)?
-    let other = h.add_regexp(NULL, UNDEF, compiled("other")?)?
+    let shared = compiled(mut h, "a")?
+    let v = h.add_regexp(NULL, old, shared)?
+    let other = h.add_regexp(NULL, UNDEF, shared)?
     let long = "(?<first>[α-ω]+)(?<second>[а-я]{2,9}|long enough to need more room than before)"
     let new = text(mut h, long)?
-    h.replace_regexp(v, new, compiled(long)?)?
+    h.replace_regexp(v, new, compiled(mut h, long)?)
     let charged = h.bytes
     collect(mut h, [v, other, old])
     assert h.bytes == charged && h.is_live(new)
     collect(mut h, [v, other])
-    assert !h.is_live(old) && finds(h, v, "αжж") && !finds(h, v, "a") && finds(h, other, "other")
+    assert !h.is_live(old) && finds(h, v, "αжж") && !finds(h, v, "a") && finds(h, other, "a")
     let short = text(mut h, "b")?
-    h.replace_regexp(v, short, compiled("b")?)?
+    h.replace_regexp(v, short, compiled(mut h, "b")?)
     charged = h.bytes
     collect(mut h, [v, other, new])
     assert h.bytes < charged && finds(h, v, "b") && !finds(h, v, "αжж")
-    // Refused: the object still matches as before.
     h.limit = h.bytes + 10u64
     charged = h.bytes
-    assert (try h.replace_regexp(v, new, compiled(long)?)).is_err() && (try h.add_regexp(NULL, new, compiled("c")?)).is_err()
+    let big = Regexp.compile(Text.from_utf8(long)?, .Latin1([]))?
+    assert (try h.add_matcher(move big)).is_err() && (try h.add_regexp(NULL, new, shared)).is_err()
     assert h.bytes == charged && finds(h, v, "b") && h.regexps.len() == 2u64
     assert h.regexps[h.objs[v.id().to_u64()].data.to_u64()].pattern == short
 }

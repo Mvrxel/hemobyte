@@ -688,3 +688,36 @@ test "literals kept in registers for a loop do not lower the limit on arguments"
         }
     }
 }
+
+test "a literal compiles once, only when it runs, and its matcher goes with its code" {
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { gc_stress })
+            let src = """
+                function never() { return /unused/ }
+                function hit(text) { return /a+(?<rest>b)/g.exec(text)?.groups.rest }
+                let hits = 0
+                for (let i = 0; i < 50; i++) if (hit("aab" + i) === "b" && hit("ba") === undefined) hits++
+                hits
+            """
+            assert vm.eval(std.bytes.of_str(src), "a.js", false)? == hb.Value.int(50i32)
+            assert vm.heap.matchers.len() == 1
+            for i in 0..40 {
+                assert vm.eval(std.bytes.of_str("/${i}x/.test('${i}x')"), "b.js", false)? == hb.TRUE
+                vm.collect()
+            }
+            let live = 0u32
+            for i in 0..vm.heap.matchers.len() { if vm.heap.marks.matchers.state[i] != 0u8 { live += 1u32 } }
+            assert live <= 3u32
+            // Making a copy can run code that recompiles the original, whose old matcher then has no other owner.
+            let copy = """
+                const target = function () {}.bind()
+                const original = new RegExp("a+")
+                Object.defineProperty(target, "prototype", { get() { original.compile("zz"); return RegExp.prototype } })
+                const copied = Reflect.construct(RegExp, [original], target)
+                hit("ab") === "b" && copied.test("caat") && !original.test("caat") && String(copied) === "/a+/"
+            """
+            assert vm.eval(std.bytes.of_str(copy), "c.js", false)? == hb.TRUE
+        }
+    }
+}

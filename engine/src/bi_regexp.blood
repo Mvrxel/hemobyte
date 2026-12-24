@@ -62,7 +62,7 @@ pub fn regexp_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
             if !c.this.is_obj() { fail vm.error(.Type, "not an object") }
             if c.this == vm.protos.regexp { return UNDEF }
             let id = rx_id(mut vm, c.this)?
-            Value.bool(vm.heap.regexps[id].re.flags & (1u32 << (n - RX_FLAG).to_u32()) != 0)
+            Value.bool(vm.heap.matcher(id).flags & (1u32 << (n - RX_FLAG).to_u32()) != 0)
         }
         _ => fail vm.unsupported("RegExp function $index")
     }
@@ -91,11 +91,12 @@ priv fn rx_text(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } 
     vm.to_string(v)?
 }
 
-priv fn rx_compile(mut vm: Vm, pattern: Value, flags: Value) -> Regexp needs { hb.Host } fails { Stop } {
+/// A matcher from Heap.add_matcher. Root it before anything that can run JS.
+priv fn rx_compile(mut vm: Vm, pattern: Value, flags: Value) -> Value needs { hb.Host } fails { Stop } {
     let f = rx_text(mut vm, flags)?
     let _ = vm.text(pattern)
     let _ = vm.text(f)
-    Regexp.compile(vm.heap.flat(pattern), vm.heap.flat(f)) catch {
+    let re = Regexp.compile(vm.heap.flat(pattern), vm.heap.flat(f)) catch {
         Diag { kind, msg, .. } => {
             match kind {
                 .Syntax => fail vm.error(.Syntax, msg)
@@ -105,9 +106,29 @@ priv fn rx_compile(mut vm: Vm, pattern: Value, flags: Value) -> Regexp needs { h
             }
         }
     }
+    vm.heap.add_matcher(move re) catch { Full {} => fail vm.full() }
 }
 
-/// A literal or intrinsic construction always produces a fresh lastIndex, even for a RegExp input.
+/// A fresh object. Its matcher may be shared, because lastIndex and the other mutable state belong to the object.
+priv fn rx_new(mut vm: Vm, proto: Value, pattern: Value, matcher: Value) -> Value fails { Stop } {
+    let obj = vm.heap.add_regexp(proto, pattern, matcher) catch { Full {} => fail vm.full() }
+    vm.constant(obj, "lastIndex", Value.int(0), PF_WRITE)?
+    obj
+}
+
+/// Evaluates a literal. Its own constant holds the flags until the first evaluation and the matcher from then on,
+/// so a pattern is compiled once and one that never runs costs no memory.
+pub fn regexp_literal(mut vm: Vm, pattern: Value, code: u32, slot: u64) -> Value needs { hb.Host } fails { Stop } {
+    let matcher = vm.codes[code.to_u64()].consts[slot]
+    if matcher.is_str() {
+        matcher = rx_compile(mut vm, pattern, matcher)?
+        vm.codes[code.to_u64()].consts[slot] = matcher
+    }
+    let proto = vm.protos.regexp
+    rx_new(mut vm, proto, pattern, matcher)?
+}
+
+/// An intrinsic construction always produces a fresh lastIndex, even for a RegExp input.
 pub fn regexp_create(mut vm: Vm, pattern: Value, flags: Value) -> Value needs { hb.Host } fails { Stop } {
     let ctor = vm.protos.regexp_ctor
     rx_construct(mut vm, ctor, pattern, flags)?
@@ -127,12 +148,12 @@ priv fn rx_construct(mut vm: Vm, target: Value, arg: Value, options: Value) -> V
     }
     let flags = options
     let pattern = arg
-    let saved: Option<Regexp> = .None
+    let matcher = UNDEF
     if branded {
         let id = rx_id(mut vm, arg)?
         pattern = vm.heap.regexps[id].pattern
         // A derived constructor's prototype getter can recompile the original.
-        if options == UNDEF { saved = .Some(vm.heap.regexps[id].re.clone()) }
+        if options == UNDEF { matcher = vm.heap.regexps[id].matcher; vm.root(matcher) }
     } else {
         if like {
             pattern = rx_get(mut vm, arg, "source")?
@@ -150,26 +171,24 @@ priv fn rx_construct(mut vm: Vm, target: Value, arg: Value, options: Value) -> V
         proto = vm.new_proto(target, proto)?
         vm.root(proto)
     }
-    let re = match move saved { .Some(r) => move r, .None => rx_compile(mut vm, pattern, flags)? }
-    let obj = vm.heap.add_regexp(proto, pattern, move re) catch { Full {} => fail vm.full() }
-    vm.constant(obj, "lastIndex", Value.int(0), PF_WRITE)?
-    obj
+    if matcher == UNDEF { matcher = rx_compile(mut vm, pattern, flags)? }
+    rx_new(mut vm, proto, pattern, matcher)?
 }
 
 priv fn rx_recompile(mut vm: Vm, obj: Value, arg: Value, flags: Value) -> Value needs { hb.Host } fails { Stop } {
     let _ = rx_id(mut vm, obj)?
     let pattern = arg
-    let re = if arg.is_obj() && vm.class_of(arg) == .RegExp {
+    let matcher = if arg.is_obj() && vm.class_of(arg) == .RegExp {
         if flags != UNDEF { fail vm.error(.Type, "flags must be undefined") }
         let id = rx_id(mut vm, arg)?
         pattern = vm.heap.regexps[id].pattern
-        vm.heap.regexps[id].re.clone()
+        vm.heap.regexps[id].matcher
     } else {
         pattern = rx_text(mut vm, arg)?
         vm.root(pattern)
         rx_compile(mut vm, pattern, flags)?
     }
-    vm.heap.replace_regexp(obj, pattern, move re) catch { Full {} => fail vm.full() }
+    vm.heap.replace_regexp(obj, pattern, matcher)
     let k = rx_key(mut vm, "lastIndex")?
     vm.set(obj, k, Value.int(0), true)?
     obj
@@ -207,11 +226,11 @@ pub fn regexp_builtin_exec(mut vm: Vm, receiver: Value, input: Value) -> Value n
     vm.root(last)
     // Even non-global regexps coerce lastIndex. Either conversion may call compile().
     let pos = if last.is_int() { last.as_int().to_f64() } else { vm.to_integer(last)? }
-    let update = vm.heap.regexps[id].re.flags & (RE_G | RE_Y) != 0
+    let update = vm.heap.matcher(id).flags & (RE_G | RE_Y) != 0
     let start = if update && pos > 0.0 { pos.to_u64() } else { 0 }
     let _ = vm.text(str)
     let work = RegexpWork.new()
-    let end = rx_run(vm.heap.regexps[id].re, vm.heap.flat(str), start, mut work, mut vm.fuel)
+    let end = rx_run(vm.heap.matcher(id), vm.heap.flat(str), start, mut work, mut vm.fuel)
     match end {
         .Steps => fail Stop.Halt(.Steps)
         .Stack => fail vm.error(.Internal, "out of memory in regexp execution")
@@ -228,12 +247,12 @@ pub fn regexp_builtin_exec(mut vm: Vm, receiver: Value, input: Value) -> Value n
 
 /// No calls into JS while populating these fresh objects. Each named pair aliases its numbered pair.
 priv fn rx_groups(mut vm: Vm, id: u64, items: [Value]) -> Value fails { Stop } {
-    let n = vm.heap.regexps[id].re.names.len()
+    let n = vm.heap.matcher(id).names.len()
     if n == 0 { return UNDEF }
     let obj = vm.new_object(.Object, NULL)?
     for i in 0..n {
-        let value = items[vm.heap.regexps[id].re.names[i].group.to_u64()]
-        let name = vm.heap.regexps[id].re.names[i].name.clone()
+        let value = items[vm.heap.matcher(id).names[i].group.to_u64()]
+        let name = vm.heap.matcher(id).names[i].name.clone()
         let k = vm.key_of_text(move name)?
         // Alternatives may share a name. Never replace a participating capture with undefined.
         if value == UNDEF && vm.heap.find_own(obj.id(), k).is_some() { continue }
@@ -243,8 +262,8 @@ priv fn rx_groups(mut vm: Vm, id: u64, items: [Value]) -> Value fails { Stop } {
 }
 
 priv fn rx_result(mut vm: Vm, id: u64, str: Value, caps: [u32]) -> Value fails { Stop } {
-    let n = vm.heap.regexps[id].re.groups.to_u64()
-    let indices = vm.heap.regexps[id].re.flags & RE_D != 0
+    let n = vm.heap.matcher(id).groups.to_u64()
+    let indices = vm.heap.matcher(id).flags & RE_D != 0
     let matches: Vec<Value> = Vec.with_capacity(n)
     let pairs: Vec<Value> = Vec.with_capacity(if indices { n } else { 0 })
     for i in 0..n {

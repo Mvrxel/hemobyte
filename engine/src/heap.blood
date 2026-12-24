@@ -33,8 +33,10 @@ pub struct Func { code: u32, native: u16, cells: Vec<u32>, this: Value, target: 
 @derive(Copy)
 pub struct Iter { target: Value, serial: u64, index: u64, kind: u8 }
 
-/// Obj.data of a Class.RegExp. pattern is the string that re was compiled from.
-pub struct RegexpData { pattern: Value, re: Regexp }
+/// Obj.data of a Class.RegExp. pattern is the string that matcher was compiled from. matcher is what add_matcher
+/// returned, and other objects may share it.
+@derive(Copy)
+pub struct RegexpData { pattern: Value, matcher: Value }
 
 /// What is known about string id i without its units. left NO_ID: texts[i] holds the units.
 /// Otherwise the string is left followed by right, two string ids, and texts[i] is empty.
@@ -48,6 +50,7 @@ pub struct Heap {
     arrays: Vec<Vec<Value>>    // Obj.data of a Class.Array; HOLE marks an absent element
     funcs: Vec<Func>, pairs: Vec<(Value, Value)>
     bigs: Vec<std.bigint.BigInt>, iters: Vec<Iter>, collections: Vec<Collection>, regexps: Vec<RegexpData>
+    matchers: Vec<Regexp>      // compiled patterns, immutable, shared by RegExp objects and the literals that make them
     buffers: Vec<Buffer>, views: Vec<View>
     strs: Vec<Str>             // parallel to texts
     atoms: Vec<Value>          // Key.raw below 2^31 indexes this. Entry 0 is unused, so Key 0 is never a real key.
@@ -69,7 +72,7 @@ pub struct Heap {
 struct Slots { state: Vec<u8>, free: Vec<u32> }
 
 /// Kept apart from the arenas so a payload can be read while colours are written.
-struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, bigs: Slots, gray: Vec<u64>, color: u8
+struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, bigs: Slots, matchers: Slots, gray: Vec<u64>, color: u8
     weak: Vec<u32> = []    // each WeakMap and WeakSet this collection reached, as its Obj.data
 }
 
@@ -99,6 +102,8 @@ const INDEX_BIT: u32 = 0x8000_0000u32
 const MIN_GROWTH: u64 = 1048576u64
 /// Set in the payload of a TAG_CELL value that indexes pairs rather than cells.
 const PAIR_BIT: u64 = 0x1_0000_0000u64
+/// The same for one that indexes matchers.
+const MATCHER_BIT: u64 = 0x2_0000_0000u64
 pub const MAP_BYTES: u64 = 32u64    // one entry of proto_shapes or transitions
 pub const K_LENGTH: Key = Key { raw: 1u32 }
 // 2 to 16 are the well-known symbols, see symbol.blood.
@@ -113,6 +118,7 @@ const GRAY_CELL: u64 = 2u64
 const GRAY_SHAPE: u64 = 3u64
 const GRAY_PAIR: u64 = 4u64
 const GRAY_BIG: u64 = 5u64
+const GRAY_MATCHER: u64 = 6u64
 const STR_BYTES: u64 = std.mem.size_of<Text>() + std.mem.size_of<Str>()
 const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
 
@@ -120,9 +126,9 @@ const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
 pub fn Heap.new(memory_bytes: u64) -> Heap {
     let limit = if memory_bytes == 0u64 { std.u64.MAX } else { memory_bytes }
     let h = Heap {
-        objs: [], shapes: [], cells: [], texts: [], arrays: [], funcs: [], pairs: [], bigs: [], iters: [], collections: [], regexps: [], buffers: [], views: []
+        objs: [], shapes: [], cells: [], texts: [], arrays: [], funcs: [], pairs: [], bigs: [], iters: [], collections: [], regexps: [], matchers: [], buffers: [], views: []
         strs: [], atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(256u64, 0u32), symbols: Symbols.new(), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
-        marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), bigs: Slots.new(), gray: [], color: 1u8 }
+        marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), bigs: Slots.new(), matchers: Slots.new(), gray: [], color: 1u8 }
         handles: [], free_arrays: [], free_funcs: [], free_iters: [], free_collections: [], free_regexps: [], free_buffers: [], free_views: [], free_handles: [], serial: std.sync.next_unique_id()
         proto_epoch: 0u32, bytes: 0u64, limit: std.u64.MAX, next_collect: std.num.min(MIN_GROWTH, limit / 2u64), stress: false
     }
@@ -434,29 +440,33 @@ fn Regexp.empty() -> Regexp {
     }
 }
 fn Regexp.heap_bytes(re: Regexp) -> u64 {
-    let n = std.mem.size_of<RegexpData>() + vec_bytes(re.names) + vec_bytes(re.ops) + vec_bytes(re.runs)
+    let n = std.mem.size_of<Regexp>() + vec_bytes(re.names) + vec_bytes(re.ops) + vec_bytes(re.runs)
         + vec_bytes(re.loops) + vec_bytes(re.classes) + vec_bytes(re.bits) + vec_bytes(re.spans)
     for x in re.names { n += x.name.heap_bytes() }
     n
 }
 fn vec_bytes<T>(v: Vec<T>) -> u64 { v.cap() * std.mem.size_of<T>() }
 
-pub fn Heap.add_regexp(mut h: Heap, proto: Value, pattern: Value, move re: Regexp) -> Value fails { Full } {
-    let v = h.place(.RegExp, proto, next_data(h.regexps, h.free_regexps), 0u8, re.heap_bytes())?
-    put_data(mut h.regexps, mut h.free_regexps, move RegexpData { pattern, re: move re })
+/// A compiled pattern as an internal value, never visible to JS. Like any value it lives while something marks it.
+pub fn Heap.add_matcher(mut h: Heap, move re: Regexp) -> Value fails { Full } {
+    h.charge(re.heap_bytes())?
+    let id = h.marks.matchers.put(mut h.matchers, h.marks.color, move re)
+    Value { raw: (TAG_CELL << 48u64) | MATCHER_BIT | id.to_u64() }
+}
+/// The matcher of the RegExp object whose Obj.data is d.
+@inline fn Heap.matcher(h: Heap, d: u64) -> view Regexp { h.matchers[h.regexps[d].matcher.id().to_u64()] }
+
+pub fn Heap.add_regexp(mut h: Heap, proto: Value, pattern: Value, matcher: Value) -> Value fails { Full } {
+    let v = h.place(.RegExp, proto, next_data(h.regexps, h.free_regexps), 0u8, std.mem.size_of<RegexpData>())?
+    put_data(mut h.regexps, mut h.free_regexps, RegexpData { pattern, matcher })
     v
 }
 
-/// For RegExp.prototype.compile. v must come from add_regexp. When this fails, v keeps its old pattern and matcher.
-/// A smaller matcher leaves bytes too high until the next collection.
-pub fn Heap.replace_regexp(mut h: Heap, v: Value, pattern: Value, move re: Regexp) fails { Full } {
+/// For RegExp.prototype.compile. v must come from add_regexp. Objects that shared its old matcher keep it.
+pub fn Heap.replace_regexp(mut h: Heap, v: Value, pattern: Value, matcher: Value) {
     let o = v.id().to_u64()
     assert v.is_obj() && h.objs[o].class == .RegExp
-    let d = h.objs[o].data.to_u64()
-    let old = h.regexps[d].re.heap_bytes()
-    let new = re.heap_bytes()
-    if new > old { h.charge(new - old)? }
-    h.regexps[d] = move RegexpData { pattern, re: move re }
+    h.regexps[h.objs[o].data.to_u64()] = RegexpData { pattern, matcher }
 }
 
 // Handles
@@ -505,6 +515,7 @@ pub fn Heap.is_live(h: Heap, v: Value) -> bool {
     if v.is_str() { return h.marks.strs.state[i] != 0u8 }
     if v.is_big() { return h.marks.bigs.state[i] != 0u8 }
     if v.raw >> 48u64 != TAG_CELL { return true }
+    if v.raw & MATCHER_BIT != 0u64 { return h.marks.matchers.state[i] != 0u8 }
     if v.raw & PAIR_BIT != 0u64 { h.marks.pairs.state[i] != 0u8 } else { h.marks.cells.state[i] != 0u8 }
 }
 
@@ -542,6 +553,7 @@ fn Marks.value(mut m: Marks, v: Value) {
     else if tag == TAG_STR { Marks.id(mut m.strs, mut m.gray, m.color, GRAY_STR, v.id()) }
     else if tag == TAG_CELL {
         if v.raw & PAIR_BIT != 0u64 { Marks.id(mut m.pairs, mut m.gray, m.color, GRAY_PAIR, v.id()) }
+        else if v.raw & MATCHER_BIT != 0u64 { Marks.id(mut m.matchers, mut m.gray, m.color, GRAY_MATCHER, v.id()) }
         else { Marks.id(mut m.cells, mut m.gray, m.color, GRAY_CELL, v.id()) }
     }
     else if tag == TAG_BIG { Marks.id(mut m.bigs, mut m.gray, m.color, GRAY_BIG, v.id()) }
@@ -607,8 +619,10 @@ fn Heap.trace(mut h: Heap, waits: Waits) -> u64 {
             bytes += 16u64
             h.marks.value(h.pairs[i].0)
             h.marks.value(h.pairs[i].1)
-        } else {
+        } else if kind == GRAY_BIG {
             bytes += BIG_SLOT + big_bytes(h.bigs[i])
+        } else {
+            bytes += h.matchers[i].heap_bytes()
         }
     }
     bytes
@@ -677,7 +691,7 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
         // finish looks at the entries and counts the bytes.
         .WeakMap | .WeakSet => { h.marks.weak.push(d.to_u32()); 0u64 }
         .Iterator => { h.marks.value(h.iters[d].target); std.mem.size_of<Iter>() }
-        .RegExp => { h.marks.value(h.regexps[d].pattern); h.regexps[d].re.heap_bytes() }
+        .RegExp => { h.marks.value(h.regexps[d].pattern); h.marks.value(h.regexps[d].matcher); std.mem.size_of<RegexpData>() }
         .ArrayBuffer => h.buffers[d].heap_bytes()
         .TypedArray | .DataView => { h.marks.value(h.views[d].buffer); std.mem.size_of<View>() }
         .Proxy => {
@@ -707,10 +721,7 @@ fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
         }
         .Map | .Set | .WeakMap | .WeakSet => { h.collections[d.to_u64()] = Collection.new(); if !h.stress { h.free_collections.push(d) } }
         .Iterator => { if !h.stress { h.free_iters.push(d) } }
-        .RegExp => {
-            h.regexps[d.to_u64()] = move RegexpData { pattern: UNDEF, re: Regexp.empty() }
-            if !h.stress { h.free_regexps.push(d) }
-        }
+        .RegExp => { if !h.stress { h.free_regexps.push(d) } }
         .ArrayBuffer => { h.buffers[d.to_u64()].bytes = []; if !h.stress { h.free_buffers.push(d) } }
         .TypedArray | .DataView => { if !h.stress { h.free_views.push(d) } }
         // Cells, strings and pairs have their own colours and are swept separately.
@@ -742,6 +753,7 @@ fn Heap.sweep(mut h: Heap) {
     for i in 0u64..h.cells.len() { let _ = h.marks.cells.reap(i, color, stress) }
     for i in 0u64..h.pairs.len() { let _ = h.marks.pairs.reap(i, color, stress) }
     for i in 0u64..h.bigs.len() { if h.marks.bigs.reap(i, color, stress) { h.bigs[i] = std.bigint.BigInt.zero() } }
+    for i in 0u64..h.matchers.len() { if h.marks.matchers.reap(i, color, stress) { h.matchers[i] = move Regexp.empty() } }
     let shapes_died = false
     for i in 0u64..h.shapes.len() {
         if h.marks.shapes.reap(i, color, stress) {
