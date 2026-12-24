@@ -1,0 +1,137 @@
+/// Temporal slot kinds double as native families. All result objects use intrinsic
+/// prototypes, even after the script replaces the global or a constructor.
+namespace hb
+
+pub const T_INSTANT: u8 = 24
+pub const T_DURATION: u8 = 25
+pub const T_TIME: u8 = 26
+pub const T_DATE: u8 = 27
+pub const T_DATETIME: u8 = 28
+pub const T_YEARMONTH: u8 = 29
+pub const T_MONTHDAY: u8 = 30
+pub const T_ZONED: u8 = 31
+pub const T_NOW: u8 = 32
+pub const T_LIMIT_MS: i64 = 8640000000000000
+pub const T_DAY_NS: i64 = 86400000000000
+
+/// Months and days are one-based. YearMonth and MonthDay keep their reference day/year here.
+@derive(Copy, Eq, Show)
+pub struct IsoDateTime {
+    year: i32 = 1970, month: i32 = 1, day: i32 = 1
+    hour: i32 = 0, minute: i32 = 0, second: i32 = 0
+    millisecond: i32 = 0, microsecond: i32 = 0, nanosecond: i32 = 0
+}
+
+/// epoch_ms is floor(ns / 1_000_000), sub_ms is always 0..999999. ZonedDateTime
+/// stores the local fields in iso and its canonical time zone name in zone.
+/// Duration fields run from years to nanoseconds, in constructor argument order.
+@derive(Copy)
+pub struct TemporalData {
+    kind: u8, iso: IsoDateTime = IsoDateTime {}, epoch_ms: i64 = 0, sub_ms: i32 = 0
+    zone: Value = UNDEF, offset_ns: i64 = 0, duration: [f64; 10] = [0.0; 10]
+}
+
+pub fn Vm.temporal_get(vm: Vm, v: Value, kind: u8) -> Option<TemporalData> {
+    if vm.class_of(v) != .Temporal { return .None }
+    let data = vm.heap.temporals[vm.heap.objs[v.id().to_u64()].data.to_u64()]
+    if data.kind != kind { return .None }
+    .Some(data)
+}
+
+pub fn Vm.temporal_require(mut vm: Vm, v: Value, kind: u8) -> TemporalData fails { Stop } {
+    let .Some(data) = vm.temporal_get(v, kind) else { fail vm.error(.Type, "invalid Temporal receiver") }
+    data
+}
+
+/// Pass UNDEF for all operations except constructors. Callers validate fields before allocation.
+pub fn Vm.new_temporal(mut vm: Vm, data: TemporalData, new_target: Value) -> Value needs { hb.Host } fails { Stop } {
+    let fallback = vm.protos.temporal[(data.kind - T_INSTANT).to_u64()]
+    if data.zone != UNDEF { vm.root(data.zone) }
+    let proto = vm.new_proto(new_target, fallback)?
+    vm.heap.add_temporal(proto, data) catch { _ => fail vm.full() }
+}
+
+pub fn temporal_install(mut vm: Vm) fails { Stop } {
+    let ns = vm.new_object(.Object, vm.protos.object)?
+    vm.global("Temporal", ns)?
+    vm.tag(ns, "Temporal")?
+    let types: [(str, u32); 8] = [("Instant", 1), ("Duration", 0), ("PlainTime", 0), ("PlainDate", 3),
+        ("PlainDateTime", 3), ("PlainYearMonth", 2), ("PlainMonthDay", 2), ("ZonedDateTime", 2)]
+    for i in 0..types.len() {
+        let (name, arity) = types[i]
+        let family = T_INSTANT + i.to_u8()
+        if family == T_DATE {
+            let now = vm.new_object(.Object, vm.protos.object)?
+            temporal_now_install(mut vm, now)?
+            vm.tag(now, "Temporal.Now")?
+            vm.constant(ns, "Now", now, PF_METHOD)?
+        }
+        let proto = vm.new_object(.Object, vm.protos.object)?
+        let ctor = vm.native_value(name, arity, family.to_u16() << 8)?
+        let id = ctor.id().to_u64()
+        vm.heap.objs[id].flags = vm.heap.objs[id].flags | OF_CTOR
+        vm.protos.temporal[i] = proto
+        vm.protos.temporal_ctors[i] = ctor
+        match family {
+            T_INSTANT => temporal_instant_install(mut vm, ctor, proto)?
+            T_DURATION => temporal_duration_install(mut vm, ctor, proto)?
+            T_TIME => temporal_time_install(mut vm, ctor, proto)?
+            T_DATE => temporal_date_install(mut vm, ctor, proto)?
+            T_DATETIME => temporal_datetime_install(mut vm, ctor, proto)?
+            T_YEARMONTH => temporal_yearmonth_install(mut vm, ctor, proto)?
+            T_MONTHDAY => temporal_monthday_install(mut vm, ctor, proto)?
+            _ => temporal_zoned_install(mut vm, ctor, proto)?
+        }
+        vm.put(ctor, K_PROTOTYPE, proto, 0)?
+        vm.put(proto, K_CONSTRUCTOR, ctor, PF_METHOD)?
+        vm.tag(proto, "Temporal.${name}")?
+        vm.constant(ns, name, ctor, PF_METHOD)?
+    }
+}
+
+pub fn Vm.temporal_field(mut vm: Vm, o: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
+    if o == UNDEF { return UNDEF }
+    let k = vm.key_of(name)?
+    vm.get(o, k)?
+}
+
+pub fn Vm.temporal_integer(mut vm: Vm, v: Value) -> f64 needs { hb.Host } fails { Stop } {
+    if v.is_obj() { vm.root(v) }
+    let n = vm.to_number(v)?
+    if !n.is_finite() { fail vm.error(.Range, "invalid Temporal field") }
+    n.trunc() + 0.0
+}
+
+pub fn Vm.temporal_string(mut vm: Vm, v: Value) -> str needs { hb.Host } fails { Stop } {
+    if v.is_obj() { vm.root(v) }
+    let text = vm.to_string(v)?
+    let b = std.bytes.Bytes.new()
+    vm.text(text).push_utf8(mut b)
+    let s = std.text.from_utf8_slice(b.view_of()) catch { _ => fail vm.error(.Range, "invalid Temporal string") }
+    s.clone()
+}
+
+pub fn Vm.temporal_options(mut vm: Vm, o: Value) fails { Stop } {
+    if o != UNDEF && !o.is_obj() { fail vm.error(.Type, "options must be an object") }
+}
+
+/// Call temporal_options first. An empty allowed list leaves validation to the caller.
+pub fn Vm.temporal_option(mut vm: Vm, o: Value, name: str, allowed: [str], fallback: str) -> str needs { hb.Host } fails { Stop } {
+    let v = vm.temporal_field(o, name)?
+    if v == UNDEF { return fallback.clone() }
+    let s = vm.temporal_string(v)?
+    if allowed.len() == 0 { return move s }
+    for a in allowed { if s == a { return move s } }
+    fail vm.error(.Range, "invalid ${name}")
+}
+
+pub fn Vm.temporal_calendar(mut vm: Vm, v: Value) fails { Stop } {
+    if v == UNDEF { return }
+    if !v.is_str() { fail vm.error(.Type, "expected calendar string") }
+    if !date_word_exact(vm.text(v), "iso8601") { fail vm.error(.Range, "invalid calendar") }
+}
+
+priv fn date_word_exact(t: Text, name: str) -> bool {
+    let i: u64 = 0
+    t.len() == name.len() && date_word(t, mut i, name)
+}

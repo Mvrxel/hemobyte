@@ -1,0 +1,66 @@
+namespace hb
+
+test "PlainTime keeps nanoseconds and the original receiver across reentrant option getters" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const PT = Temporal.PlainTime;
+            const time = PT.from('T23:59:59.999999999');
+            let seen = '';
+            const changed = time.with({
+                get nanosecond() {
+                    seen += 'n';
+                    return { valueOf() { return PT.from('12:34:56.000000001').nanosecond; } };
+                }
+            }, { get overflow() { seen += 'o'; return 'reject'; } });
+            seen === 'no' && time.nanosecond === 999 && changed.toJSON() === '23:59:59.999999001' &&
+                time.round('microsecond').toString() === '00:00:00' &&
+                time.toString({smallestUnit:'second', roundingMode:'ceil'}) === '00:00:00';
+        "#
+        assert vm.eval(std.bytes.of_str(src), "clock.js", false)? == TRUE
+        vm.collect()
+        assert vm.eval(b"PT.compare(changed, time) === -1 && PT.from(time) !== time", "later.js", false)? == TRUE
+    }
+}
+
+test "PlainTime distinguishes ambiguous dates and rejects invalid clocks before options" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const PT = Temporal.PlainTime;
+            for (const bad of ['0229', '2021-12', '12:00Z', '24:00', '10:30:22.1234567890']) {
+                try { PT.from(bad, {get overflow() { throw 'too soon'; }}); throw bad; }
+                catch (e) { if (!(e instanceof RangeError)) throw e; }
+            }
+            PT.from('T0229').equals('02:29') && PT.from('0230').equals('02:30') &&
+                PT.from('T123460,001002003+01:30[UTC]').toJSON() === '12:34:59.001002003';
+        "#
+        assert vm.eval(std.bytes.of_str(src), "parse-clock.js", false)? == TRUE
+    }
+}
+
+test "PlainTime prepares clock fields like QuickJS without wrapping constructor arguments" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const PT = Temporal.PlainTime;
+            const h = 2 ** 32 + 5;
+            try { new PT(h); throw 'constructor wrapped'; } catch (e) { if (!(e instanceof RangeError)) throw e; }
+            PT.from({hour: h, minute: 37, second: 1e77}).toString() === '05:37:00' &&
+                new PT(1, 37).with({hour: 24}).toString() === '23:37:00';
+        "#
+        assert vm.eval(std.bytes.of_str(src), "clock-fields.js", false)? == TRUE
+    }
+}
+
+test "PlainTime balances duration fields beyond i64 without rounding away low digits" {
+    let d: [f64; 10] = [0.0; 10]
+    d[9] = 4835703278458516698824704.0 // 2^82 nanoseconds
+    assert pt_shift(1, d, false) == (55968787945i64, 10516698824705i64)
+    assert pt_shift(1, d, true) == (-55968787946i64, 75883301175297i64)
+    d[8] = 9007199254740991.0
+    d[9] = 1000.0
+    assert pt_shift(1, d, false) == (104249i64, 85654740992001i64)
+    assert pt_round(-25, 10, "halfEven") == -20
+    assert pt_round(-35, 10, "halfEven") == -40
+}

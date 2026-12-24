@@ -1,0 +1,261 @@
+namespace hb
+
+pub fn iso_valid_date(f: IsoDateTime) -> bool {
+    f.month >= 1 && f.month <= 12 && f.day >= 1 && f.day <= std.time.days_in_month(f.year, std.time.Month(f.month.to_u8())).to_i32()
+}
+
+/// Requires valid date fields. Day zero is 1970-01-01.
+pub fn iso_days(f: IsoDateTime) -> i64 {
+    std.time.days_from_civil(std.time.Date { year: f.year, month: std.time.Month(f.month.to_u8()), day: std.time.Day(f.day.to_u8()) })
+}
+
+pub fn iso_time_ns(f: IsoDateTime) -> i64 {
+    ((f.hour.to_i64() * 60 + f.minute.to_i64()) * 60 + f.second.to_i64()) * 1000000000
+        + f.millisecond.to_i64() * 1000000 + f.microsecond.to_i64() * 1000 + f.nanosecond.to_i64()
+}
+
+pub fn iso_from_epoch(ms: i64, sub_ms: i32) -> IsoDateTime {
+    let date = std.time.civil_from_days(ms.div_floor(86400000))
+    let t = ms.rem_floor(86400000).to_i32()
+    IsoDateTime { year: date.year, month: date.month.to_i32(), day: date.day.to_i32(), hour: t / 3600000,
+        minute: t / 60000 % 60, second: t / 1000 % 60, millisecond: t % 1000, microsecond: sub_ms / 1000, nanosecond: sub_ms % 1000 }
+}
+
+/// Requires valid local fields within ISO expanded year syntax and an offset smaller than a day.
+pub fn iso_epoch(f: IsoDateTime, offset_ns: i64) -> (i64, i32) {
+    let ns = iso_time_ns(f) - offset_ns
+    (iso_days(f) * 86400000 + ns.div_floor(1000000), ns.rem_floor(1000000).to_i32())
+}
+
+pub fn iso_valid_epoch(ms: i64, sub_ms: i32) -> bool {
+    ms >= -T_LIMIT_MS && (ms < T_LIMIT_MS || ms == T_LIMIT_MS && sub_ms == 0)
+}
+
+/// Empty zone/calendar mean no annotation. z is true only for a literal Z/z.
+pub struct IsoParsed {
+    iso: IsoDateTime, has_time: bool = false, has_offset: bool = false, z: bool = false
+    offset_ns: i64 = 0, subminute: bool = false, zone: str = "", calendar: str = ""
+}
+
+priv fn t_char(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+priv fn t_take(s: str, mut i: u64, c: u8) -> bool {
+    if t_char(s, i) != c { return false }
+    i += 1
+    true
+}
+
+priv fn t_digits(s: str, mut i: u64, count: u64) -> Option<i32> {
+    let n: i32 = 0
+    for _ in 0..count {
+        let c = t_char(s, i)
+        if !std.text.is_ascii_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_i32()
+        i += 1
+    }
+    .Some(n)
+}
+
+/// ISO time and UTC offset share HH, HHMM, HH:MM, HHMMSS and HH:MM:SS.
+/// Only an explicit seconds component can take a fraction. Leap seconds are
+/// accepted in wall times, never offsets, and map to the preceding second.
+priv fn t_clock(s: str, mut i: u64, offset: bool) -> Option<IsoDateTime> {
+    let f = IsoDateTime { hour: t_digits(s, mut i, 2)? }
+    if f.hour > 23 { return .None }
+    let colon = t_take(s, mut i, ':')
+    if !colon && !std.text.is_ascii_digit(t_char(s, i)) { return .Some(f) }
+    f.minute = t_digits(s, mut i, 2)?
+    if f.minute > 59 { return .None }
+    if colon {
+        if !t_take(s, mut i, ':') { return .Some(f) }
+    } else if !std.text.is_ascii_digit(t_char(s, i)) { return .Some(f) }
+    f.second = t_digits(s, mut i, 2)?
+    if !offset && f.second == 60 { f.second = 59 }
+    if f.second > 59 { return .None }
+    if t_take(s, mut i, '.') || t_take(s, mut i, ',') {
+        let start = i
+        let fraction: i32 = 0
+        for _ in 0..9 {
+            fraction *= 10
+            if std.text.is_ascii_digit(t_char(s, i)) { fraction += t_digits(s, mut i, 1)? }
+        }
+        if start == i { return .None }
+        f.millisecond = fraction / 1000000
+        f.microsecond = fraction / 1000 % 1000
+        f.nanosecond = fraction % 1000
+    }
+    .Some(f)
+}
+
+priv fn t_offset(s: str, mut i: u64) -> Option<i64> {
+    let minus = t_take(s, mut i, '-')
+    if !minus && !t_take(s, mut i, '+') { return .None }
+    let ns = iso_time_ns(t_clock(s, mut i, true)?)
+    .Some(if minus { -ns } else { ns })
+}
+
+pub fn temporal_offset(s: str) -> Option<i64> {
+    let i: u64 = 0
+    let ns = t_offset(s, mut i)?
+    if i != s.len() { return .None }
+    .Some(ns)
+}
+
+/// A zone annotation need only be syntactically valid. Instant ignores it;
+/// ZonedDateTime resolves the identifier after parsing the rest of the string.
+priv fn t_zone_syntax(s: str) -> bool {
+    if t_char(s, 0) == '+' || t_char(s, 0) == '-' { return s.len() <= 6 && temporal_offset(s) is .Some(_) }
+    let first = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' {
+            if first { return false }
+            first = true
+        } else {
+            if !std.text.is_ascii_alpha(c) && c != '_' && c != '.' && (first || !(std.text.is_ascii_digit(c) || c == '-' || c == '+')) { return false }
+            first = false
+        }
+    }
+    !first
+}
+
+priv fn t_annotations(s: str, mut i: u64, mut r: IsoParsed) -> bool {
+    let first = true
+    let critical_calendar = false
+    while t_take(s, mut i, '[') {
+        let critical = t_take(s, mut i, '!')
+        let start = i
+        while i < s.len() && s.byte(i) != ']' && s.byte(i) != '=' { i += 1 }
+        let key = s[start..i]
+        if t_take(s, mut i, '=') {
+            if key.len() == 0 { return false }
+            for j in 0..key.len() {
+                let c = key.byte(j)
+                if c != '_' && !std.text.is_ascii_lower(c) && (j == 0 || !(c == '-' || std.text.is_ascii_digit(c))) { return false }
+            }
+            let value = i
+            loop {
+                let part = i
+                while std.text.is_ascii_alpha(t_char(s, i)) || std.text.is_ascii_digit(t_char(s, i)) { i += 1 }
+                if i == part { return false }
+                if !t_take(s, mut i, '-') { break }
+            }
+            if key == "u-ca" {
+                if r.calendar == "" {
+                    r.calendar = std.text.ascii_lower_str(s[value..i].clone())
+                    critical_calendar = critical
+                } else if critical || critical_calendar { return false }
+            } else if critical { return false }
+        } else {
+            if !first || !t_zone_syntax(key) { return false }
+            r.zone = key.clone()
+        }
+        if !t_take(s, mut i, ']') { return false }
+        first = false
+    }
+    i == s.len()
+}
+
+/// Full calendar dates with optional time, offset and annotations. Each Temporal
+/// type applies its own range limits and decides whether Z/offset is permitted.
+pub fn temporal_parse(s: str) -> Option<IsoParsed> {
+    if !std.bytes.is_ascii(s) { return .None }
+    let i: u64 = 0
+    let minus = t_take(s, mut i, '-')
+    let expanded = minus || t_take(s, mut i, '+')
+    let year = t_digits(s, mut i, if expanded { 6 } else { 4 })?
+    if minus {
+        if year == 0 { return .None }
+        year = -year
+    }
+    let dash = t_take(s, mut i, '-')
+    let month = t_digits(s, mut i, 2)?
+    if dash && !t_take(s, mut i, '-') { return .None }
+    let day = t_digits(s, mut i, 2)?
+    let r = IsoParsed { iso: IsoDateTime { year, month, day } }
+    if !iso_valid_date(r.iso) { return .None }
+    if t_take(s, mut i, 'T') || t_take(s, mut i, 't') || t_take(s, mut i, ' ') {
+        r.has_time = true
+        r.iso = t_clock(s, mut i, false)?
+        r.iso.year = year
+        r.iso.month = month
+        r.iso.day = day
+        if t_take(s, mut i, 'Z') || t_take(s, mut i, 'z') { r.z = true }
+        else if t_char(s, i) == '+' || t_char(s, i) == '-' {
+            let start = i
+            r.has_offset = true
+            r.offset_ns = t_offset(s, mut i)?
+            r.subminute = i - start > 6
+        }
+    }
+    if !t_annotations(s, mut i, mut r) { return .None }
+    .Some(move r)
+}
+
+pub fn temporal_date_string(f: IsoDateTime) -> str {
+    let out: Vec<u8> = []
+    if f.year < 0 || f.year > 9999 {
+        out.push(if f.year < 0 { '-' } else { '+' })
+        push_iso_digits(mut out, f.year.abs(), 100000)
+    } else { push_iso_digits(mut out, f.year, 1000) }
+    out.push('-')
+    push_iso_digits(mut out, f.month, 10)
+    out.push('-')
+    push_iso_digits(mut out, f.day, 10)
+    out.to_str() ?? ""
+}
+
+/// Precision -2 omits seconds, -1 trims trailing zeros, 0..9 forces a fixed number of fraction digits.
+pub fn temporal_time_string(f: IsoDateTime, precision: i32) -> str {
+    let out: Vec<u8> = []
+    push_iso_digits(mut out, f.hour, 10)
+    out.push(':')
+    push_iso_digits(mut out, f.minute, 10)
+    if precision == -2 { return out.to_str() ?? "" }
+    out.push(':')
+    push_iso_digits(mut out, f.second, 10)
+    let fraction = f.millisecond * 1000000 + f.microsecond * 1000 + f.nanosecond
+    if precision > 0 || precision == -1 && fraction != 0 {
+        out.push('.')
+        push_iso_digits(mut out, fraction, 100000000)
+        if precision == -1 {
+            while out[out.len() - 1] == '0' { out.truncate(out.len() - 1) }
+        } else { out.truncate(9 + precision.to_u64()) }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn temporal_offset_string(offset_ns: i64) -> str {
+    let f = iso_from_epoch(offset_ns.abs() / 1000000, 0)
+    let sign = if offset_ns < 0 { "-" } else { "+" }
+    "${sign}${temporal_time_string(f, -2)}"
+}
+
+/// Canonical zone string Value (rooted) and offset in nanoseconds. Accepts a string or ZonedDateTime.
+pub fn Vm.temporal_zone(mut vm: Vm, v: Value) -> (Value, i64) needs { hb.Host } fails { Stop } {
+    if vm.temporal_get(v, T_ZONED) is .Some(data) { vm.root(data.zone); return (data.zone, data.offset_ns) }
+    if !v.is_str() { fail vm.error(.Type, "expected time zone string") }
+    let name = vm.temporal_string(v)?
+    if temporal_parse(name) is .Some(parsed) {
+        if parsed.zone != "" { name = parsed.zone.clone() }
+        else if parsed.z { name = "UTC" }
+        else if parsed.has_offset && !parsed.subminute { name = temporal_offset_string(parsed.offset_ns) }
+        else { fail vm.error(.Range, "missing or invalid time zone") }
+    }
+    let offset: i64 = 0
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "utc" { name = "UTC" }
+    else if lower == "etc/utc" { name = "Etc/UTC" }
+    else if lower == "etc/gmt" { name = "Etc/GMT" }
+    else if lower == "gmt" { name = "GMT" }
+    else if temporal_offset(name) is .Some(ns) && name.len() <= 6 {
+        offset = ns
+        name = temporal_offset_string(ns)
+    } else {
+        if !t_zone_syntax(name) || lower == "z" { fail vm.error(.Range, "invalid time zone") }
+        fail vm.unsupported("Temporal named time zone")
+    }
+    let zone = vm.new_text(.Latin1(std.bytes.of_str(name)))?
+    vm.root(zone)
+    (zone, offset)
+}

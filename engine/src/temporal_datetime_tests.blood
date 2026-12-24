@@ -1,0 +1,73 @@
+namespace hb
+
+test "PlainDateTime balances at midnight and preserves borrowed and returned nanoseconds across GC" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const PDT = Temporal.PlainDateTime;
+            const start = PDT.from('2024-01-31T23:59:59.999999999');
+            const end = start.add({months: 1, get nanoseconds() { return {valueOf() { return 1; }}; }});
+            const justBefore = end.subtract({nanoseconds: 1});
+            end.toString() === '2024-03-01T00:00:00' && justBefore.toString() === '2024-02-29T23:59:59.999999999' &&
+                justBefore.until(end).nanoseconds === 1 && justBefore.since(end).nanoseconds === -1 &&
+                end.toPlainDate().day === 1 && justBefore.toPlainTime().nanosecond === 999;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "midnight.js", false)? == TRUE
+        vm.collect()
+        assert vm.eval(b"justBefore.round('microsecond').equals(end) && start.day === 31", "later.js", false)? == TRUE
+    }
+}
+
+test "PlainDateTime field coercions survive reentry and respect the open lower bound" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const PDT = Temporal.PlainDateTime;
+            const first = PDT.from('-271821-04-19T00:00:00.000000001');
+            const last = PDT.from('+275760-09-13T23:59:59.999999999');
+            for (const op of [() => first.withPlainTime(), () => first.subtract({nanoseconds: 1}),
+                              () => last.toString({smallestUnit: 'minute', roundingMode: 'ceil'})]) {
+                try { op(); throw 'accepted out-of-range time'; } catch (e) { if (!(e instanceof RangeError)) throw e; }
+            }
+            const result = last.with({
+                get monthCode() { return {toString() { return first.monthCode; }}; },
+                get nanosecond() { return {get [Symbol.toPrimitive]() { return () => first.nanosecond; }}; }
+            });
+            result.month === 4 && result.nanosecond === 1 && last.nanosecond === 999;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "limits.js", false)? == TRUE
+    }
+}
+
+test "PlainDateTime rounds relative to constrained months and balances across calendar boundaries" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const jan = Temporal.PlainDateTime.from('2024-01-31');
+            const opts = {largestUnit: 'month', smallestUnit: 'day', roundingIncrement: 3, roundingMode: 'expand'};
+            const quarters = {...opts, smallestUnit: 'month'};
+            jan.until('2024-04-30', quarters).toString() === 'P3M' &&
+                jan.until('2024-04-30T00:00:00.000000001', quarters).toString() === 'P6M' &&
+                jan.since('2024-03-30T23:59', opts).toString() === '-P2M2D' &&
+                jan.until('2024-02-06T23:59', {...opts, largestUnit: 'week', roundingIncrement: 1}).toString() === 'P1W' &&
+                jan.until('2024-02-01T04:00', {smallestUnit: 'hour', roundingIncrement: 8, roundingMode: 'halfEven'}).toString() === 'P1DT8H';
+        "#
+        assert vm.eval(std.bytes.of_str(src), "round-relative.js", false)? == TRUE
+    }
+}
+
+test "PlainDateTime with clamps the entire clock only for an out-of-range hour" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const PDT = Temporal.PlainDateTime;
+            const dt = PDT.from('2024-02-29T07:08:09.123456789');
+            try { dt.with({hour: 24}, {overflow: 'reject'}); throw 'bad hour'; } catch (e) { if (!(e instanceof RangeError)) throw e; }
+            dt.with({hour: 24}).toString() === '2024-02-29T23:59:59.999999999' &&
+                dt.with({hour: -1}).toString() === '2024-02-29T00:00:00' &&
+                dt.with({hour: 2 ** 32 + 5}).toString() === '2024-02-29T05:08:09.123456789' &&
+                PDT.from({year: 2024, month: 2, day: 29, hour: 24, minute: 8}).toString() === '2024-02-29T23:08:00';
+        "#
+        assert vm.eval(std.bytes.of_str(src), "with-hour.js", false)? == TRUE
+    }
+}

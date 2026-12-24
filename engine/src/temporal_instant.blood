@@ -1,0 +1,214 @@
+/// Temporal.Instant and the bridge from Date's clipped milliseconds.
+namespace hb
+
+priv const INSTANT_ID: u16 = 24u16 << 8
+
+pub fn temporal_instant_install(mut vm: Vm, ctor: Value, proto: Value) fails { Stop } {
+    vm.native(ctor, "from", 1, INSTANT_ID | 1)?
+    vm.native(ctor, "fromEpochMilliseconds", 1, INSTANT_ID | 2)?
+    vm.native(ctor, "fromEpochNanoseconds", 1, INSTANT_ID | 3)?
+    vm.native(ctor, "compare", 2, INSTANT_ID | 4)?
+    vm.accessor(proto, "epochMilliseconds", INSTANT_ID | 5, .None)?
+    vm.accessor(proto, "epochNanoseconds", INSTANT_ID | 6, .None)?
+    vm.native(proto, "equals", 1, INSTANT_ID | 7)?
+    vm.native(proto, "toString", 0, INSTANT_ID | 8)?
+    vm.native(proto, "toJSON", 0, INSTANT_ID | 9)?
+    vm.native(proto, "toLocaleString", 0, INSTANT_ID | 10)?
+    vm.native(proto, "toZonedDateTimeISO", 1, INSTANT_ID | 11)?
+    vm.native(proto, "add", 1, INSTANT_ID | 12)?
+    vm.native(proto, "subtract", 1, INSTANT_ID | 13)?
+    vm.native(proto, "until", 1, INSTANT_ID | 14)?
+    vm.native(proto, "since", 1, INSTANT_ID | 15)?
+    vm.native(proto, "round", 1, INSTANT_ID | 16)?
+    vm.native(proto, "valueOf", 0, INSTANT_ID | 17)?
+    vm.native(vm.protos.date, "toTemporalInstant", 0, INSTANT_ID | 18)?
+}
+
+/// A valid Instant needs at most 73 magnitude bits. BigInt division truncates,
+/// so adjust its negative remainder to the nonnegative sub-millisecond slot.
+priv fn instant_split(n: std.bigint.BigInt) -> Option<(i64, i32)> {
+    if n.bit_len() > 73 { return .None }
+    let (q, r) = n.div_rem(std.bigint.BigInt.from_i64(1000000)) catch { _ => return .None }
+    let rem = r.to_i64_wrapping()
+    let ms = q.to_i64_wrapping() + rem.div_floor(1000000)
+    let sub = rem.rem_floor(1000000).to_i32()
+    if !iso_valid_epoch(ms, sub) { return .None }
+    .Some((ms, sub))
+}
+
+priv fn instant_big(ms: i64, sub_ms: i32) -> std.bigint.BigInt {
+    let n = std.bigint.BigInt.from_i64(ms).mul(std.bigint.BigInt.from_i64(1000000))
+    n.add(std.bigint.BigInt.from_i64(sub_ms.to_i64()))
+}
+
+pub fn Vm.temporal_epoch(mut vm: Vm, ns: Value) -> (i64, i32) needs { hb.Host } fails { Stop } {
+    if ns.is_obj() { vm.root(ns) }
+    let n = vm.to_bigint(ns)?
+    let .Some(pair) = instant_split(vm.heap.big(n)) else { fail vm.error(.Range, "epochNanoseconds out of range") }
+    pair
+}
+
+pub fn Vm.temporal_ns(mut vm: Vm, ms: i64, sub_ms: i32) -> Value fails { Stop } {
+    vm.new_big(instant_big(ms, sub_ms))?
+}
+
+pub fn Vm.temporal_instant(mut vm: Vm, v: Value) -> TemporalData needs { hb.Host } fails { Stop } {
+    if vm.temporal_get(v, T_INSTANT) is .Some(data) { return data }
+    if vm.temporal_get(v, T_ZONED) is .Some(data) {
+        return TemporalData { kind: T_INSTANT, epoch_ms: data.epoch_ms, sub_ms: data.sub_ms }
+    }
+    if v.is_obj() { vm.root(v) }
+    let p = vm.to_primitive(v, 2)?
+    if !p.is_str() { fail vm.error(.Type, "expected instant string") }
+    let s = vm.temporal_string(p)?
+    let .Some(r) = temporal_parse(s) else { fail vm.error(.Range, "invalid ISO string for Temporal.Instant") }
+    if !r.z && !r.has_offset { fail vm.error(.Range, "invalid ISO string for Temporal.Instant") }
+    let (epoch_ms, sub_ms) = iso_epoch(r.iso, r.offset_ns)
+    if !iso_valid_epoch(epoch_ms, sub_ms) { fail vm.error(.Range, "epochNanoseconds out of range") }
+    TemporalData { kind: T_INSTANT, epoch_ms, sub_ms }
+}
+
+priv fn instant_order(a: TemporalData, b: TemporalData) -> i32 {
+    if a.epoch_ms != b.epoch_ms { return if a.epoch_ms < b.epoch_ms { -1 } else { 1 } }
+    if a.sub_ms == b.sub_ms { 0 } else if a.sub_ms < b.sub_ms { -1 } else { 1 }
+}
+
+priv fn Vm.instant_increment(mut vm: Vm, options: Value) -> i64 needs { hb.Host } fails { Stop } {
+    let v = vm.temporal_field(options, "roundingIncrement")?
+    if v == UNDEF { return 1 }
+    let n = vm.temporal_integer(v)?
+    if n < 1.0 || n > 1000000000.0 { fail vm.error(.Range, "invalid rounding increment") }
+    n.to_i64()
+}
+
+/// RoundTemporalInstant always rounds as if positive. A difference, by
+/// contrast, rounds toward or away from zero using its actual sign.
+priv fn Vm.instant_rounded(mut vm: Vm, d: TemporalData, tick: i64, mode: str) -> TemporalData fails { Stop } {
+    if tick == 1 { return d }
+    let direction = match mode {
+        "expand" => "ceil"
+        "trunc" => "floor"
+        "halfExpand" => "halfCeil"
+        "halfTrunc" => "halfFloor"
+        _ => mode.clone()
+    }
+    let ns = vm.dur_round_ns(instant_big(d.epoch_ms, d.sub_ms), tick, 1, direction)?
+    let .Some((epoch_ms, sub_ms)) = instant_split(ns) else { fail vm.error(.Range, "epochNanoseconds out of range") }
+    TemporalData { kind: T_INSTANT, epoch_ms, sub_ms }
+}
+
+priv fn Vm.instant_round(mut vm: Vm, d: TemporalData, arg: Value) -> Value needs { hb.Host } fails { Stop } {
+    if arg == UNDEF { fail vm.error(.Type, "round requires options") }
+    let options = if arg.is_str() { UNDEF } else { arg }
+    vm.temporal_options(options)?
+    let increment = vm.instant_increment(options)?
+    let mode = vm.dur_mode(options, "halfExpand")?
+    let v = if arg.is_str() { arg } else { vm.temporal_field(options, "smallestUnit")? }
+    let unit = vm.dur_unit(v, false)?
+    if unit < 4 || unit > 9 { fail vm.error(.Range, "expected a time unit") }
+    if T_DAY_NS / DUR_NS[unit] % increment != 0 { fail vm.error(.Range, "invalid rounding increment") }
+    let result = vm.instant_rounded(d, DUR_NS[unit] * increment, mode)?
+    vm.new_temporal(result, UNDEF)?
+}
+
+priv fn Vm.instant_string(mut vm: Vm, d: TemporalData, options: Value) -> Value needs { hb.Host } fails { Stop } {
+    vm.temporal_options(options)?
+    let fraction = vm.temporal_field(options, "fractionalSecondDigits")?
+    let precision: i32 = -1
+    if fraction.is_num() {
+        let digits = fraction.as_num().floor()
+        if !(digits >= 0.0 && digits <= 9.0) { fail vm.error(.Range, "invalid fractionalSecondDigits") }
+        precision = digits.to_i32()
+    } else if fraction != UNDEF && vm.temporal_string(fraction)? != "auto" {
+        fail vm.error(.Range, "invalid fractionalSecondDigits")
+    }
+    let mode = vm.dur_mode(options, "trunc")?
+    let unit = vm.dur_unit(vm.temporal_field(options, "smallestUnit")?, false)?
+    let zone = vm.temporal_field(options, "timeZone")?
+    let offset = if zone == UNDEF { 0i64 } else { vm.temporal_zone(zone)?.1 }
+    if unit < 5 { fail vm.error(.Range, "invalid smallestUnit for instant string") }
+    if unit <= 9 { precision = if unit == 5 { -2 } else { (unit.to_i32() - 6) * 3 } }
+    let tick: i64 = 1
+    if precision == -2 { tick = DUR_NS[5] }
+    else if precision >= 0 { for _ in 0..(9 - precision).to_u64() { tick *= 10 } }
+    let rounded = vm.instant_rounded(d, tick, mode)?
+    let iso = iso_from_epoch(rounded.epoch_ms + offset / 1000000, rounded.sub_ms)
+    let suffix = if zone == UNDEF { "Z" } else { temporal_offset_string(offset) }
+    let text = "${temporal_date_string(iso)}T${temporal_time_string(iso, precision)}${suffix}"
+    vm.new_text(.Latin1(std.bytes.of_str(text)))?
+}
+
+priv fn Vm.instant_add(mut vm: Vm, d: TemporalData, v: Value, subtract: bool) -> Value needs { hb.Host } fails { Stop } {
+    let fields = vm.temporal_duration(v)?
+    for i in 0..4 { if fields[i] != 0.0 { fail vm.error(.Range, "date units cannot be added to an Instant") } }
+    let start = instant_big(d.epoch_ms, d.sub_ms)
+    let delta = dur_ns(fields, 4)
+    let ns = if subtract { start.sub(delta) } else { start.add(delta) }
+    let .Some((epoch_ms, sub_ms)) = instant_split(ns) else { fail vm.error(.Range, "epochNanoseconds out of range") }
+    vm.new_temporal(TemporalData { kind: T_INSTANT, epoch_ms, sub_ms }, UNDEF)?
+}
+
+priv fn Vm.instant_difference(mut vm: Vm, d: TemporalData, v: Value, options: Value, since: bool) -> Value needs { hb.Host } fails { Stop } {
+    let other = vm.temporal_instant(v)?
+    vm.temporal_options(options)?
+    let largest = vm.dur_unit(vm.temporal_field(options, "largestUnit")?, true)?
+    let increment = vm.instant_increment(options)?
+    let mode = vm.dur_mode(options, "trunc")?
+    let smallest = vm.dur_unit(vm.temporal_field(options, "smallestUnit")?, false)?
+    if smallest == 11 { smallest = 9 }
+    if largest >= 10 { largest = std.num.min(6, smallest) }
+    if largest < 4 || largest > smallest { fail vm.error(.Range, "invalid difference units") }
+    let max = DUR_NS[smallest - 1] / DUR_NS[smallest]
+    if increment >= max || max % increment != 0 { fail vm.error(.Range, "invalid rounding increment") }
+    let a = instant_big(d.epoch_ms, d.sub_ms)
+    let b = instant_big(other.epoch_ms, other.sub_ms)
+    let diff = if since { a.sub(b) } else { b.sub(a) }
+    let ns = vm.dur_round_ns(diff, DUR_NS[smallest], increment, mode)?
+    let duration: [f64; 10] = [0.0; 10]
+    vm.dur_balance(mut duration, ns, largest)?
+    vm.new_temporal(TemporalData { kind: T_DURATION, duration }, UNDEF)?
+}
+
+pub fn temporal_instant_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    match index {
+        0 | 3 => {
+            if index == 0 && c.new_target == UNDEF { fail vm.error(.Type, "constructor requires 'new'") }
+            let (epoch_ms, sub_ms) = vm.temporal_epoch(arg)?
+            return vm.new_temporal(TemporalData { kind: T_INSTANT, epoch_ms, sub_ms }, c.new_target)?
+        }
+        1 => {
+            let data = vm.temporal_instant(arg)?
+            return vm.new_temporal(data, UNDEF)?
+        }
+        2 | 18 => {
+            if index == 18 && vm.class_of(c.this) != .Date { fail vm.error(.Type, "not a Date") }
+            let n = if index == 18 { vm.unbox(c.this).as_num() } else { vm.to_number(arg)? }
+            if time_clip(n) != n { fail vm.error(.Range, "invalid epoch milliseconds") }
+            return vm.new_temporal(TemporalData { kind: T_INSTANT, epoch_ms: n.to_i64() }, UNDEF)?
+        }
+        4 => {
+            let a = vm.temporal_instant(arg)?
+            let b = vm.temporal_instant(vm.arg(c, 1))?
+            return Value.int(instant_order(a, b))
+        }
+        _ => {}
+    }
+    let d = vm.temporal_require(c.this, T_INSTANT)?
+    match index {
+        5 => Value.num(d.epoch_ms.to_f64())
+        6 => vm.temporal_ns(d.epoch_ms, d.sub_ms)?
+        7 => Value.bool(instant_order(d, vm.temporal_instant(arg)?) == 0)
+        8 | 9 => vm.instant_string(d, if index == 8 { arg } else { UNDEF })?
+        10 => fail vm.unsupported("Temporal.Instant locale formatting")
+        11 => {
+            let (zone, offset_ns) = vm.temporal_zone(arg)?
+            let iso = iso_from_epoch(d.epoch_ms + offset_ns / 1000000, d.sub_ms)
+            vm.new_temporal(TemporalData { kind: T_ZONED, iso, zone, offset_ns, epoch_ms: d.epoch_ms, sub_ms: d.sub_ms }, UNDEF)?
+        }
+        12 | 13 => vm.instant_add(d, arg, index == 13)?
+        14 | 15 => vm.instant_difference(d, arg, vm.arg(c, 1), index == 15)?
+        16 => vm.instant_round(d, arg)?
+        _ => fail vm.error(.Type, "cannot convert Temporal.Instant to a primitive value")
+    }
+}

@@ -1,0 +1,89 @@
+namespace hb
+
+test "Temporal.Instant: parse fractional offsets before clipping and keep both exact endpoints" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const I = Temporal.Instant, bound = 8640000000000000000000n;
+            const lo = I.from('-271821-04-19T23:59:59.999999999-00:00:00.000000001');
+            const hi = I.from('+275760-09-13T00:00:00.000000001+00:00:00.000000001');
+            const tiny = I.from('19700101t000000,000000001+000000.000000002[!Asia/Kolkata][u-ca=iso8601]');
+            let rejected = 0;
+            for (let v of [bound + 1n, -bound - 1n, 1n << 200n]) {
+                try { new I(v); } catch(e) { if (e instanceof RangeError) rejected++; }
+            }
+            for (let suffix of ['[?]', '[Bad/IANA/00]', '[foo=bar][UTC]', '[!x=abc]', '[u-ca=iso8601][!u-ca=iso8601]']) {
+                try { I.from('1970-01-01T00:00Z' + suffix); } catch(e) { if (e instanceof RangeError) rejected++; }
+            }
+            rejected === 8 && lo.epochNanoseconds === -bound && hi.epochNanoseconds === bound &&
+                tiny.epochMilliseconds === -1 && tiny.epochNanoseconds === -1n &&
+                tiny.toJSON() === '1969-12-31T23:59:59.999999999Z' && I.from(lo.toString()).equals(lo)
+        "#
+        assert vm.eval(std.bytes.of_str(src), "instant.js", false)? == TRUE
+    }
+}
+
+test "Temporal.Instant: rounding negative instants differs from rounding signed durations" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const a = new Temporal.Instant(-1500000000n), zero = new Temporal.Instant(0n);
+            const trunc = { smallestUnit: 'second', roundingMode: 'trunc' };
+            const tie = { smallestUnit: 'second', roundingMode: 'halfExpand' };
+            const far = a.add({microseconds: Number.MAX_SAFE_INTEGER});
+            a.round(trunc).epochNanoseconds === -2000000000n && zero.until(a, trunc).seconds === -1 &&
+                a.round(tie).epochNanoseconds === -1000000000n && a.since(zero, tie).seconds === -2 &&
+                a.toString({timeZone: '+0130', ...tie}) === '1970-01-01T01:29:59+01:30' &&
+                far.epochNanoseconds === 9007199253240991000n && far.subtract('PT9007199254.740991S').equals(a)
+        "#
+        assert vm.eval(std.bytes.of_str(src), "round.js", false)? == TRUE
+    }
+}
+
+test "Temporal.Instant: coerced options, brands and intrinsic allocation survive collecting getters" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const I = Temporal.Instant;
+            class Child extends I {}
+            const c = new Child(1234567890n);
+            const options = {
+                get roundingIncrement() { return { get [Symbol.toPrimitive]() { return () => 2; } }; },
+                get roundingMode() { return { get [Symbol.toPrimitive]() { return () => 'ceil'; } }; },
+                get smallestUnit() { return { toString() { return 'seconds'; } }; }
+            };
+            let caught = 0;
+            for (let v of [I.prototype, new Proxy(c, {}), new Date(0), Object.create(I.prototype)]) {
+                try { I.prototype.toJSON.call(v); } catch (e) { if (e instanceof TypeError) caught++; }
+            }
+            delete I.prototype.constructor;
+            Temporal = null;
+            const d = c.round(options);
+            caught === 4 && d.epochNanoseconds === 2000000000n && d instanceof I && !(d instanceof Child) &&
+                Object.getPrototypeOf(new Date(1).toTemporalInstant()) === I.prototype
+        "#
+        assert vm.eval(std.bytes.of_str(src), "brands.js", false)? == TRUE
+        assert vm.roots.is_empty()
+    }
+}
+
+test "Temporal.Now: host clock, local day rollover and zone strings survive collection" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const now = Temporal.Now;
+            if (now.timeZoneId() !== 'UTC' || now.instant().epochMilliseconds !== Date.now()) throw 1;
+            now.zonedDateTimeISO('2024-01-02T00:00Z[-00:30]')
+        "#
+        let z = vm.eval(std.bytes.of_str(src), "now.js", false)?
+        vm.root(z)
+        vm.collect()
+        let data = vm.temporal_require(z, T_ZONED)?
+        assert vm.heap.is_live(data.zone) && vm.text(data.zone).eq(Text.from_utf8("-00:30")?)
+        assert data.epoch_ms == 0 && data.sub_ms == 0 && data.offset_ns == -1800000000000
+        assert data.iso == IsoDateTime { year: 1969, month: 12, day: 31, hour: 23, minute: 30 }
+        vm.roots.truncate(0)
+        vm.collect()
+        assert !vm.heap.is_live(z) && !vm.heap.is_live(data.zone)
+    }
+}

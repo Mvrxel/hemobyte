@@ -1,0 +1,490 @@
+/// PlainDate and the ISO calendar operations shared with PlainYearMonth and PlainMonthDay.
+namespace hb
+
+priv const PD_BASE: u16 = 27u16 << 8
+
+pub fn temporal_date_install(mut vm: Vm, ctor: Value, proto: Value) fails { Stop } {
+    vm.native(ctor, "from", 1, PD_BASE | 1)?
+    vm.native(ctor, "compare", 2, PD_BASE | 2)?
+    iso_date_accessors(mut vm, proto, T_DATE)?
+    vm.native(proto, "equals", 1, PD_BASE | 3)?
+    vm.native(proto, "toString", 0, PD_BASE | 4)?
+    vm.native(proto, "toJSON", 0, PD_BASE | 5)?
+    vm.native(proto, "toLocaleString", 0, PD_BASE | 6)?
+    vm.native(proto, "add", 1, PD_BASE | 7)?
+    vm.native(proto, "subtract", 1, PD_BASE | 8)?
+    vm.native(proto, "until", 1, PD_BASE | 9)?
+    vm.native(proto, "since", 1, PD_BASE | 10)?
+    vm.native(proto, "toZonedDateTime", 1, PD_BASE | 11)?
+    vm.native(proto, "toPlainDateTime", 0, PD_BASE | 12)?
+    vm.native(proto, "toPlainYearMonth", 0, PD_BASE | 13)?
+    vm.native(proto, "toPlainMonthDay", 0, PD_BASE | 14)?
+    vm.native(proto, "with", 1, PD_BASE | 15)?
+    vm.native(proto, "withCalendar", 1, PD_BASE | 16)?
+    vm.native(proto, "valueOf", 0, PD_BASE | 17)?
+}
+
+fn iso_date_accessors(mut vm: Vm, proto: Value, kind: u8) fails { Stop } {
+    let names: [str; 16] = ["year", "month", "monthCode", "day", "calendarId", "era", "eraYear", "inLeapYear",
+        "daysInMonth", "daysInYear", "daysInWeek", "monthsInYear", "dayOfYear", "dayOfWeek", "weekOfYear", "yearOfWeek"]
+    for i in 0..names.len() {
+        if kind == T_YEARMONTH && (i == 3 || i == 10 || i > 11) { continue }
+        if kind == T_MONTHDAY && (i < 2 || i > 4) { continue }
+        vm.accessor(proto, names[i], (kind.to_u16() << 8) | (32 + i.to_u16()), .None)?
+    }
+}
+
+fn pd_month_days(year: i32, month: i32) -> i32 {
+    std.time.days_in_month(year, std.time.Month(month.to_u8())).to_i32()
+}
+
+fn Vm.iso_date_getter(mut vm: Vm, f: IsoDateTime, index: u8) -> Value fails { Stop } {
+    match index {
+        32 => Value.int(f.year)
+        33 => Value.int(f.month)
+        34 => vm.new_text(.Latin1(std.bytes.of_str(if f.month < 10 { "M0${f.month}" } else { "M${f.month}" })))?
+        35 => Value.int(f.day)
+        36 => vm.new_text(.Latin1(b"iso8601"))?
+        37 | 38 => UNDEF
+        39 => Value.bool(pd_month_days(f.year, 2) == 29)
+        40 => Value.int(pd_month_days(f.year, f.month))
+        41 => Value.int(337 + pd_month_days(f.year, 2))
+        42 => Value.int(7)
+        43 => Value.int(12)
+        44 => Value.int((iso_days(f) - iso_days(IsoDateTime { year: f.year }) + 1).to_i32())
+        _ => {
+            let days = iso_days(f)
+            let weekday = (days + 3).rem_floor(7) + 1
+            if index == 45 { return Value.int(weekday.to_i32()) }
+            // The Thursday of an ISO week always belongs to its week-year.
+            let thursday = days + 4 - weekday
+            let year = std.time.civil_from_days(thursday).year
+            if index == 47 { return Value.int(year) }
+            Value.int(((thursday - iso_days(IsoDateTime { year })) / 7 + 1).to_i32())
+        }
+    }
+}
+
+fn iso_date_in_range(f: IsoDateTime, kind: u8) -> bool {
+    if f.year < -271821 || f.year > 275760 || !iso_valid_date(f) { return false }
+    if kind == T_YEARMONTH {
+        return (f.year != -271821 || f.month >= 4) && (f.year != 275760 || f.month <= 9)
+    }
+    let n = iso_days(f)
+    n >= -100000001 && n <= 100000000
+}
+
+fn Vm.iso_date_result(mut vm: Vm, f: IsoDateTime, kind: u8, target: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !iso_date_in_range(f, kind) { fail vm.error(.Range, "invalid ISO date") }
+    vm.new_temporal(TemporalData { kind, iso: f }, target)?
+}
+
+/// Do not narrow an unbounded JS number until later observable conversions have run.
+fn Vm.iso_date_integer(mut vm: Vm, v: Value) -> i32 needs { hb.Host } fails { Stop } {
+    std.num.clamp(vm.temporal_integer(v)?, -2147483647.0, 2147483647.0).to_i32()
+}
+
+fn Vm.iso_date_construct(mut vm: Vm, c: Call, kind: u8) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "Temporal constructor requires new") }
+    vm.root(c.new_target)
+    let first = vm.iso_date_integer(vm.arg(c, 0))?
+    let second = vm.iso_date_integer(vm.arg(c, 1))?
+    let reference = vm.arg(c, 3)
+    let f = IsoDateTime { year: first, month: second }
+    if kind == T_DATE {
+        f.day = vm.iso_date_integer(vm.arg(c, 2))?
+        vm.temporal_calendar(reference)?
+    } else {
+        vm.temporal_calendar(vm.arg(c, 2))?
+        if kind == T_MONTHDAY {
+            f.year = if reference == UNDEF { 1972 } else { vm.iso_date_integer(reference)? }
+            f.month = first
+            f.day = second
+        } else if reference != UNDEF { f.day = vm.iso_date_integer(reference)? }
+    }
+    vm.iso_date_result(f, kind, c.new_target)?
+}
+
+fn Vm.iso_overflow_reject(mut vm: Vm, opts: Value) -> bool needs { hb.Host } fails { Stop } {
+    vm.temporal_options(opts)?
+    vm.temporal_option(opts, "overflow", ["constrain", "reject"], "constrain")? == "reject"
+}
+
+/// Expand only a standalone month-day or year-month, never a date-time prefix.
+/// The ordinary ISO parser still owns separators, date validity and annotations.
+priv fn pd_partial(s: str, kind: u8) -> Option<IsoParsed> {
+    let n = 0u64
+    while n < s.len() && s.byte(n) != '[' { n += 1 }
+    let body = s[0..n]
+    let tail = s[n..s.len()]
+    if kind == T_MONTHDAY {
+        let start = if body.starts_with("--") { 2u64 } else { 0u64 }
+        let part = body[start..n]
+        if part.len() == 4 { return temporal_parse("1972${part}${tail}") }
+        if part.len() == 5 && part.byte(2) == '-' { return temporal_parse("1972-${part}${tail}") }
+    } else {
+        let width = if body.starts_with("-") || body.starts_with("+") { 7u64 } else { 4u64 }
+        if n == width + 2 { return temporal_parse("${body}01${tail}") }
+        if n == width + 3 && body.byte(width) == '-' { return temporal_parse("${body}-01${tail}") }
+    }
+    .None
+}
+
+fn pd_has_calendar(vm: Vm, v: Value) -> bool {
+    for kind in [T_DATE, T_DATETIME, T_YEARMONTH, T_MONTHDAY, T_ZONED] {
+        if vm.temporal_get(v, kind) is .Some(_) { return true }
+    }
+    false
+}
+
+pub fn Vm.iso_calendar_like(mut vm: Vm, v: Value) needs { hb.Host } fails { Stop } {
+    if pd_has_calendar(vm, v) { return }
+    if !v.is_str() { fail vm.error(.Type, "expected Temporal calendar") }
+    if date_word_exact(vm.text(v), "iso8601") { return }
+    let s = vm.temporal_string(v)?
+    for kind in [T_DATE, T_YEARMONTH, T_MONTHDAY] {
+        let parse = if kind == T_DATE { temporal_parse(s) } else { pd_partial(s, kind) }
+        if parse is .Some(p) && pd_calendar_valid(p.calendar) { return }
+    }
+    let start = if s.starts_with("T") || s.starts_with("t") { 1u64 } else { 0u64 }
+    let time = s[start..s.len()]
+    if temporal_parse("1972-01-01T${time}") is .Some(p) && pd_calendar_valid(p.calendar) { return }
+    fail vm.error(.Range, "invalid calendar")
+}
+
+fn pd_calendar_valid(s: str) -> bool {
+    s == "" || date_word_exact(.Latin1(std.bytes.of_str(s)), "iso8601")
+}
+
+/// Zero means absent; syntactically valid non-ISO codes fall outside 1..12.
+fn Vm.pd_month_code(mut vm: Vm, v: Value) -> i32 needs { hb.Host } fails { Stop } {
+    if v == UNDEF { return 0 }
+    vm.root(v)
+    let p = vm.to_primitive(v, 2)?
+    if !p.is_str() { fail vm.error(.Type, "expected month code string") }
+    let code = vm.temporal_string(p)?
+    let leap = code.len() == 4 && code.byte(3) == 'L'
+    if (code.len() != 3 && !leap) || code.byte(0) != 'M' || !std.text.is_ascii_digit(code.byte(1)) || !std.text.is_ascii_digit(code.byte(2)) {
+        fail vm.error(.Range, "invalid month code syntax")
+    }
+    // Suitability for this calendar is checked only after required fields and options.
+    let n = (code.byte(1) - '0').to_i32() * 10 + (code.byte(2) - '0').to_i32()
+    if leap || n == 0 { -1 } else { n }
+}
+
+fn Vm.iso_date_positive(mut vm: Vm, v: Value) -> i32 needs { hb.Host } fails { Stop } {
+    let n = vm.iso_date_integer(v)?
+    if n < 1 { fail vm.error(.Range, "expected a positive integer") }
+    n
+}
+
+fn Vm.iso_date_bag(mut vm: Vm, obj: Value, opts: Value, kind: u8, base: Option<IsoDateTime>) -> IsoDateTime needs { hb.Host } fails { Stop } {
+    if !obj.is_obj() { fail vm.error(.Type, "expected date fields") }
+    if base is .Some(_) {
+        if pd_has_calendar(vm, obj) || vm.temporal_get(obj, T_TIME) is .Some(_) ||
+            vm.temporal_field(obj, "calendar")? != UNDEF || vm.temporal_field(obj, "timeZone")? != UNDEF {
+            fail vm.error(.Type, "invalid partial date")
+        }
+    } else if !pd_has_calendar(vm, obj) {
+        let calendar = vm.temporal_field(obj, "calendar")?
+        if calendar != UNDEF { vm.iso_calendar_like(calendar)? }
+    }
+    let f = base ?? IsoDateTime { year: 1972 }
+    let d = if kind == T_YEARMONTH { UNDEF } else { vm.temporal_field(obj, "day")? }
+    if d != UNDEF { f.day = vm.iso_date_positive(d)? }
+    let m = vm.temporal_field(obj, "month")?
+    if m != UNDEF { f.month = vm.iso_date_positive(m)? }
+    let code = vm.pd_month_code(vm.temporal_field(obj, "monthCode")?)?
+    let y = vm.temporal_field(obj, "year")?
+    if y != UNDEF {
+        // A MonthDay uses even an unrepresentable year solely for leap status.
+        f.year = if kind == T_MONTHDAY { (vm.temporal_integer(y)? % 400.0).to_i32() } else { vm.iso_date_integer(y)? }
+    }
+    if base is .Some(_) && d == UNDEF && m == UNDEF && code == 0 && y == UNDEF { fail vm.error(.Type, "missing partial date fields") }
+    let reject = vm.iso_overflow_reject(opts)?
+    if base is .None && ((kind != T_YEARMONTH && d == UNDEF) || (kind != T_MONTHDAY && y == UNDEF) || (m == UNDEF && code == 0)) {
+        fail vm.error(.Type, "missing date fields")
+    }
+    if code != 0 {
+        if code < 1 || code > 12 || (m != UNDEF && f.month != code) { fail vm.error(.Range, "invalid ISO month code") }
+        f.month = code
+    }
+    if !reject {
+        f.month = std.num.min(f.month, 12)
+        f.day = std.num.min(f.day, pd_month_days(f.year, f.month))
+    }
+    if !iso_valid_date(f) { fail vm.error(.Range, "invalid ISO date") }
+    if kind == T_MONTHDAY { f.year = 1972 }
+    if kind == T_YEARMONTH { f.day = 1 }
+    f
+}
+
+fn Vm.iso_date_from(mut vm: Vm, v: Value, opts: Value, kind: u8) -> IsoDateTime needs { hb.Host } fails { Stop } {
+    let f = IsoDateTime {}
+    if vm.temporal_get(v, kind) is .Some(data) {
+        f = data.iso
+    } else if kind == T_DATE && vm.temporal_get(v, T_DATETIME) is .Some(data) {
+        f = IsoDateTime { year: data.iso.year, month: data.iso.month, day: data.iso.day }
+    } else if kind == T_DATE && vm.temporal_get(v, T_ZONED) is .Some(data) {
+        f = IsoDateTime { year: data.iso.year, month: data.iso.month, day: data.iso.day }
+    } else if v.is_obj() {
+        f = vm.iso_date_bag(v, opts, kind, .None)?
+        if !iso_date_in_range(f, kind) { fail vm.error(.Range, "date out of range") }
+        return f
+    } else {
+        if !v.is_str() { fail vm.error(.Type, "expected date string or object") }
+        let s = vm.temporal_string(v)?
+        let parsed = temporal_parse(s)
+        if parsed is .None && kind != T_DATE { parsed = pd_partial(s, kind) }
+        let .Some(p) = parsed else { fail vm.error(.Range, "invalid date string") }
+        if p.z || !pd_calendar_valid(p.calendar) { fail vm.error(.Range, "invalid date annotation") }
+        f = IsoDateTime { year: p.iso.year, month: p.iso.month, day: p.iso.day }
+        if kind == T_MONTHDAY { f.year = 1972 }
+        if kind == T_YEARMONTH { f.day = 1 }
+    }
+    let _ = vm.iso_overflow_reject(opts)?
+    if !iso_date_in_range(f, kind) { fail vm.error(.Range, "date out of range") }
+    f
+}
+
+pub fn Vm.temporal_date(mut vm: Vm, v: Value) -> IsoDateTime needs { hb.Host } fails { Stop } {
+    vm.iso_date_from(v, UNDEF, T_DATE)?
+}
+
+fn Vm.iso_date_compare(mut vm: Vm, a: Value, b: Value, kind: u8) -> Value needs { hb.Host } fails { Stop } {
+    let left = iso_days(vm.iso_date_from(a, UNDEF, kind)?)
+    let right = iso_days(vm.iso_date_from(b, UNDEF, kind)?)
+    Value.int(if left < right { -1 } else if left > right { 1 } else { 0 })
+}
+
+fn Vm.iso_date_format(mut vm: Vm, f: IsoDateTime, kind: u8, opts: Value) -> Value needs { hb.Host } fails { Stop } {
+    vm.temporal_options(opts)?
+    let name = vm.temporal_option(opts, "calendarName", ["auto", "never", "always", "critical"], "auto")?
+    let full = temporal_date_string(f)
+    let text = if name == "critical" { "${full}[!u-ca=iso8601]" }
+        else if name == "always" { "${full}[u-ca=iso8601]" }
+        else if kind == T_YEARMONTH { full[0..full.len() - 3].clone() }
+        else if kind == T_MONTHDAY { full[full.len() - 5..full.len()].clone() }
+        else { full.clone() }
+    vm.new_text(.Latin1(std.bytes.of_str(text)))?
+}
+
+priv fn Vm.pd_at_time(mut vm: Vm, f: IsoDateTime, time: Value) -> IsoDateTime needs { hb.Host } fails { Stop } {
+    let t = if time == UNDEF { IsoDateTime {} } else { vm.temporal_time(time)? }
+    t.year = f.year
+    t.month = f.month
+    t.day = f.day
+    t
+}
+
+priv fn Vm.pd_zoned(mut vm: Vm, f: IsoDateTime, item: Value) -> Value needs { hb.Host } fails { Stop } {
+    let zone_arg = if item.is_obj() { vm.temporal_field(item, "timeZone")? } else { UNDEF }
+    vm.root(zone_arg)
+    let (zone, offset) = vm.temporal_zone(if zone_arg == UNDEF { item } else { zone_arg })?
+    let time = if zone_arg == UNDEF { UNDEF } else { vm.temporal_field(item, "plainTime")? }
+    vm.root(time)
+    let local = vm.pd_at_time(f, time)?
+    let (ms, sub) = iso_epoch(local, offset)
+    if !iso_valid_epoch(ms, sub) { fail vm.error(.Range, "instant out of range") }
+    vm.new_temporal(TemporalData { kind: T_ZONED, iso: local, zone, offset_ns: offset, epoch_ms: ms, sub_ms: sub }, UNDEF)?
+}
+
+/// Balance months before taking the shorter month's last day. Apply the day
+/// displacement afterwards: January 31 + one month + one day lands in March.
+pub fn iso_add_date(f: IsoDateTime, months: i64, days: i64, reject: bool) -> Option<IsoDateTime> {
+    let m = f.month.to_i64() - 1 + months
+    let y = f.year.to_i64() + m.div_floor(12)
+    if y < -271821 || y > 275760 { return .None }
+    let month = m.rem_floor(12).to_i32() + 1
+    let last = pd_month_days(y.to_i32(), month)
+    if reject && f.day > last { return .None }
+    let date = IsoDateTime { year: y.to_i32(), month, day: std.num.min(f.day, last) }
+    let result = iso_days(date) + days
+    if result < -100000001 || result > 100000000 { return .None }
+    .Some(iso_from_epoch(result * 86400000, 0))
+}
+
+/// DifferenceISODate compares the original day numbers before constraining
+/// the intermediate date. In particular Jan 31 to Feb 28 is not a full month.
+pub fn iso_date_difference(a: IsoDateTime, b: IsoDateTime, largest: u8) -> [i64; 4] {
+    let result: [i64; 4] = [0; 4]
+    let end = iso_days(b)
+    let start = iso_days(a)
+    if largest <= 1 {
+        let months = (b.year - a.year).to_i64() * 12 + (b.month - a.month).to_i64()
+        if end > start && b.day < a.day { months -= 1 }
+        if end < start && b.day > a.day { months += 1 }
+        if largest == 0 { result[0] = months / 12 }
+        result[1] = months - result[0] * 12
+        let anchor = iso_add_date(a, months, 0, false) ?? a
+        start = iso_days(anchor)
+    }
+    if largest == 2 { result[2] = (end - start) / 7 }
+    result[3] = end - start - result[2] * 7
+    result
+}
+
+/// Split first: the full number of nanoseconds in a valid duration may not fit i64.
+priv fn pd_whole_days(duration: [f64; 10]) -> i64 {
+    let scales: [i64; 6] = [3600000000000, 60000000000, 1000000000, 1000000, 1000, 1]
+    let days = duration[2].to_i64() * 7 + duration[3].to_i64()
+    let ns = 0i64
+    for i in 0..scales.len() {
+        let n = duration[4 + i]
+        let per_day = (T_DAY_NS / scales[i]).to_f64()
+        let remainder = n.abs().rem_euclid(per_day)
+        let sign = if n < 0.0 { -1i64 } else { 1i64 }
+        days += sign * ((n.abs() - remainder) / per_day).round().to_i64()
+        ns += sign * remainder.to_i64() * scales[i]
+    }
+    days + ns / T_DAY_NS
+}
+
+fn Vm.iso_date_add(mut vm: Vm, f: IsoDateTime, item: Value, opts: Value, kind: u8, subtract: bool) -> Value needs { hb.Host } fails { Stop } {
+    let duration = vm.temporal_duration(item)?
+    let reject = vm.iso_overflow_reject(opts)?
+    let start = f
+    if kind == T_YEARMONTH {
+        for i in 2..10 { if duration[i] != 0.0 { fail vm.error(.Range, "duration contains units smaller than months") } }
+        start.day = 1
+        if !iso_date_in_range(start, T_DATE) { fail vm.error(.Range, "date out of range") }
+    }
+    let sign = if subtract { -1i64 } else { 1i64 }
+    let months = duration[0].to_i64() * 12 + duration[1].to_i64()
+    let .Some(date) = iso_add_date(start, sign * months, sign * pd_whole_days(duration), reject) else {
+        fail vm.error(.Range, "invalid resulting date")
+    }
+    vm.new_temporal(TemporalData { kind, iso: date }, UNDEF)?
+}
+
+priv fn pd_unit(s: str) -> u8 {
+    match s {
+        "year" | "years" => 0
+        "month" | "months" => 1
+        "week" | "weeks" => 2
+        "day" | "days" => 3
+        _ => 4
+    }
+}
+
+priv fn pd_round_away(mode: str, sign: i64, quotient: i64, distance: i64, span: i64) -> bool {
+    if distance == 0 { return false }
+    if distance == span { return true }
+    if mode.starts_with("half") && distance * 2 != span { return distance * 2 > span }
+    match mode {
+        "ceil" | "halfCeil" => sign > 0
+        "floor" | "halfFloor" => sign < 0
+        "expand" | "halfExpand" => true
+        "halfEven" => quotient % 2 != 0
+        _ => false
+    }
+}
+
+priv fn pd_round_date(a: IsoDateTime, b: IsoDateTime, mut delta: [i64; 4], largest: u8, smallest: u8,
+    increment: i64, mode: str, direction: i64) -> bool {
+    let end = iso_days(b)
+    let sign = if end < iso_days(a) { -1i64 } else { 1i64 }
+    let unit = smallest.to_u64()
+    if smallest == 2 { delta[2] += delta[3] / 7 }
+    let q = delta[unit] / increment
+    for i in unit..4 { delta[i] = 0 }
+    let distance = 0i64
+    let span = increment
+    if smallest < 2 {
+        // Calendar units vary in length. Compare the destination with the two
+        // adjacent multiples measured from the same original date.
+        let step = if smallest == 0 { increment * 12 } else { increment }
+        let anchor = delta[0] * 12 + q * step
+        let .Some(near) = iso_add_date(a, anchor, 0, false) else { return false }
+        let .Some(far) = iso_add_date(a, anchor + sign * step, 0, false) else { return false }
+        distance = (end - iso_days(near)).abs()
+        span = (iso_days(far) - iso_days(near)).abs()
+        // QuickJS balances an expanded calendar unit from its constrained
+        // endpoint. This also carries 12 months into a year when requested.
+        if pd_round_away(mode, sign * direction, q, distance, span) {
+            delta = iso_date_difference(a, far, largest)
+        } else { delta[unit] = q * increment }
+        return true
+    } else {
+        let base = delta[0] * 12 + delta[1]
+        let .Some(anchor) = iso_add_date(a, base, 0, false) else { return false }
+        if smallest == 2 { span *= 7 }
+        let near = iso_days(anchor) + delta[2] * 7 + q * span
+        let far = near + sign * span
+        if smallest == 2 && (far < -100000001 || far > 100000000) { return false }
+        distance = (end - near).abs()
+    }
+    let advance = pd_round_away(mode, sign * direction, q, distance, span)
+    delta[unit] = (if advance { q + sign } else { q }) * increment
+    true
+}
+
+fn Vm.iso_date_until(mut vm: Vm, f: IsoDateTime, item: Value, opts: Value, kind: u8, since: bool) -> Value needs { hb.Host } fails { Stop } {
+    let a = f
+    let b = vm.iso_date_from(item, UNDEF, kind)?
+    vm.temporal_options(opts)?
+    let large = vm.temporal_option(opts, "largestUnit", [], "auto")?
+    let inc = vm.temporal_field(opts, "roundingIncrement")?
+    let n = if inc == UNDEF { 1.0 } else { vm.temporal_integer(inc)? }
+    if n < 1.0 || n > 1e9 { fail vm.error(.Range, "invalid rounding increment") }
+    let mode = vm.temporal_option(opts, "roundingMode", ["trunc", "ceil", "floor", "expand", "halfExpand",
+        "halfTrunc", "halfCeil", "halfFloor", "halfEven"], "trunc")?
+    let ym = kind == T_YEARMONTH
+    let small = vm.temporal_option(opts, "smallestUnit", [], if ym { "month" } else { "day" })?
+    let smallest = pd_unit(small)
+    let largest = if large == "auto" { if ym { 0u8 } else { smallest } } else { pd_unit(large) }
+    if largest > smallest || smallest > 3 || (ym && smallest > 1) { fail vm.error(.Range, "invalid date units") }
+    if a == b { return vm.new_temporal(TemporalData { kind: T_DURATION }, UNDEF)? }
+    if ym {
+        a.day = 1
+        b.day = 1
+        if !iso_date_in_range(a, T_DATE) || !iso_date_in_range(b, T_DATE) { fail vm.error(.Range, "date out of range") }
+    }
+    let delta = iso_date_difference(a, b, largest)
+    let direction = if since { -1i64 } else { 1i64 }
+    if a != b && (smallest != (if ym { 1u8 } else { 3u8 }) || n != 1.0) {
+        if !pd_round_date(a, b, mut delta, largest, smallest, n.to_i64(), mode, direction) {
+            fail vm.error(.Range, "rounded date out of range")
+        }
+    }
+    let data = TemporalData { kind: T_DURATION }
+    for i in 0..4 { data.duration[i] = (direction * delta[i]).to_f64() }
+    vm.new_temporal(data, UNDEF)?
+}
+
+pub fn temporal_date_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let a = vm.arg(c, 0)
+    let b = vm.arg(c, 1)
+    if index == 0 { return vm.iso_date_construct(c, T_DATE)? }
+    if index == 1 {
+        let f = vm.iso_date_from(a, b, T_DATE)?
+        return vm.new_temporal(TemporalData { kind: T_DATE, iso: f }, UNDEF)?
+    }
+    if index == 2 { return vm.iso_date_compare(a, b, T_DATE)? }
+    let f = vm.temporal_require(c.this, T_DATE)?.iso
+    match index {
+        3 => Value.bool(f == vm.temporal_date(a)?)
+        4 => vm.iso_date_format(f, T_DATE, a)?
+        5 | 6 => vm.iso_date_format(f, T_DATE, UNDEF)?
+        7 | 8 => vm.iso_date_add(f, a, b, T_DATE, index == 8)?
+        9 | 10 => vm.iso_date_until(f, a, b, T_DATE, index == 10)?
+        11 => vm.pd_zoned(f, a)?
+        12 => {
+            let local = vm.pd_at_time(f, a)?
+            if iso_days(local) == -100000001 && iso_time_ns(local) == 0 { fail vm.error(.Range, "date-time out of range") }
+            vm.new_temporal(TemporalData { kind: T_DATETIME, iso: local }, UNDEF)?
+        }
+        13 => vm.iso_date_result(IsoDateTime { year: f.year, month: f.month }, T_YEARMONTH, UNDEF)?
+        14 => vm.iso_date_result(IsoDateTime { year: 1972, month: f.month, day: f.day }, T_MONTHDAY, UNDEF)?
+        15 => {
+            let next = vm.iso_date_bag(a, b, T_DATE, .Some(f))?
+            vm.iso_date_result(next, T_DATE, UNDEF)?
+        }
+        16 => {
+            vm.iso_calendar_like(a)?
+            vm.iso_date_result(f, T_DATE, UNDEF)?
+        }
+        17 => fail vm.error(.Type, "cannot convert PlainDate to a primitive")
+        _ => vm.iso_date_getter(f, index)?
+    }
+}

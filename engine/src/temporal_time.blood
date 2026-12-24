@@ -1,0 +1,314 @@
+/// Temporal.PlainTime and the clock operations shared with PlainDateTime.
+namespace hb
+
+priv const PT_BASE: u16 = T_TIME.to_u16() << 8
+priv const PT_SCALE: [i64; 6] = [3600000000000, 60000000000, 1000000000, 1000000, 1000, 1]
+priv const PT_FIELDS: [str; 6] = ["hour", "minute", "second", "millisecond", "microsecond", "nanosecond"]
+priv const PT_RADIX: [i32; 6] = [24, 60, 60, 1000, 1000, 1000]
+priv const PT_MODES: [str; 9] = ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"]
+
+pub fn temporal_time_install(mut vm: Vm, ctor: Value, proto: Value) fails { Stop } {
+    vm.native(ctor, "from", 1, PT_BASE | 1)?
+    vm.native(ctor, "compare", 2, PT_BASE | 2)?
+    for i in 0..PT_FIELDS.len() { vm.accessor(proto, PT_FIELDS[i], PT_BASE | (3 + i.to_u16()), .None)? }
+    vm.native(proto, "equals", 1, PT_BASE | 9)?
+    vm.native(proto, "toString", 0, PT_BASE | 10)?
+    vm.native(proto, "toJSON", 0, PT_BASE | 11)?
+    vm.native(proto, "toLocaleString", 0, PT_BASE | 12)?
+    vm.native(proto, "with", 1, PT_BASE | 13)?
+    vm.native(proto, "add", 1, PT_BASE | 14)?
+    vm.native(proto, "subtract", 1, PT_BASE | 15)?
+    vm.native(proto, "round", 1, PT_BASE | 16)?
+    vm.native(proto, "until", 1, PT_BASE | 17)?
+    vm.native(proto, "since", 1, PT_BASE | 18)?
+    vm.native(proto, "valueOf", 0, PT_BASE | 19)?
+}
+
+/// Reduce each integer field before scaling. Even a duration whose nanoseconds exceed
+/// i64 has an exact remainder below 2^47 and a day count below 2^37.
+priv fn pt_shift(ns: i64, duration: [f64; 10], subtract: bool) -> (i64, i64) {
+    let days: i64 = 0
+    let clock = ns
+    for i in 0..PT_SCALE.len() {
+        let field = if subtract { -duration[i + 4] } else { duration[i + 4] }
+        let units = (T_DAY_NS / PT_SCALE[i]).to_f64()
+        let rest = field % units
+        days += ((field - rest) / units).round().to_i64()
+        clock += rest.to_i64() * PT_SCALE[i]
+    }
+    (days + clock.div_floor(T_DAY_NS), clock.rem_floor(T_DAY_NS))
+}
+
+priv fn pt_parts(t: IsoDateTime) -> [i32; 6] {
+    [t.hour, t.minute, t.second, t.millisecond, t.microsecond, t.nanosecond]
+}
+
+priv fn pt_set(mut t: IsoDateTime, a: [i32; 6]) {
+    t.hour = a[0]
+    t.minute = a[1]
+    t.second = a[2]
+    t.millisecond = a[3]
+    t.microsecond = a[4]
+    t.nanosecond = a[5]
+}
+
+priv fn pt_regulate(mut vm: Vm, mut t: IsoDateTime, reject: bool) fails { Stop } {
+    let a = pt_parts(t)
+    for i in 0..a.len() {
+        if a[i] < 0 || a[i] >= PT_RADIX[i] {
+            if reject { fail vm.error(.Range, "invalid time") }
+            a[i] = if a[i] < 0 { 0 } else { PT_RADIX[i] - 1 }
+        }
+    }
+    pt_set(mut t, a)
+}
+
+/// An unprefixed clock must not also be a valid MM-DD, MMDD, YYYY-MM or YYYYMM.
+/// Annotations are not part of this disambiguation. February 29 is always a valid MonthDay.
+priv fn pt_ambiguous(s: str) -> bool {
+    let end: u64 = 0
+    while end < s.len() && s.byte(end) != '[' { end += 1 }
+    if end < 4 || end > 7 { return false }
+    let width: u64 = if end <= 5 { 2 } else { 4 }
+    if end == width + 3 && s.byte(width) != '-' { return false }
+    let n: i32 = 0
+    for i in 0..end {
+        if i == width && end == width + 3 { continue }
+        let c = s.byte(i)
+        if !std.text.is_ascii_digit(c) { return false }
+        n = n * 10 + (c - '0').to_i32()
+    }
+    let last = n % 100
+    if width == 4 { return last >= 1 && last <= 12 }
+    let month = n / 100
+    month >= 1 && month <= 12 && last > 0 && last <= std.time.days_in_month(1972, std.time.Month(month.to_u8())).to_i32()
+}
+
+priv fn pt_parse(s: str) -> Option<IsoDateTime> {
+    if pt_ambiguous(s) { return .None }
+    // Use the shared ISO clock and annotation grammar for standalone times too.
+    let parsed = if s.starts_with("T") || s.starts_with("t") {
+        temporal_parse("1970-01-01$s")?
+    } else if temporal_parse(s) is .Some(p) { move p }
+    else { temporal_parse("1970-01-01T$s")? }
+    if !parsed.has_time || parsed.z { return .None }
+    let t = IsoDateTime {}
+    pt_set(mut t, pt_parts(parsed.iso))
+    .Some(t)
+}
+
+priv fn pt_overflow(mut vm: Vm, opt: Value) -> bool needs { hb.Host } fails { Stop } {
+    vm.temporal_options(opt)?
+    vm.temporal_option(opt, "overflow", ["constrain", "reject"], "constrain")? == "reject"
+}
+
+priv fn pt_partial(mut vm: Vm, bag: Value) needs { hb.Host } fails { Stop } {
+    if !bag.is_obj() { fail vm.error(.Type, "expected a property bag") }
+    if vm.class_of(bag) == .Temporal {
+        let kind = vm.heap.temporals[vm.heap.objs[bag.id()].data.to_u64()].kind
+        if kind >= T_TIME { fail vm.error(.Type, "unexpected Temporal object") }
+    }
+    if vm.temporal_field(bag, "calendar")? != UNDEF || vm.temporal_field(bag, "timeZone")? != UNDEF {
+        fail vm.error(.Type, "unexpected calendar or timeZone")
+    }
+}
+
+priv fn pt_arguments(mut vm: Vm, c: Call, first: u32) -> [i32; 6] needs { hb.Host } fails { Stop } {
+    let parts: [i32; 6] = [0; 6]
+    for i in 0..parts.len() {
+        let v = vm.arg(c, first + i.to_u32())
+        if v != UNDEF { parts[i] = vm.temporal_integer(v)?.to_i32() }
+    }
+    parts
+}
+
+/// QuickJS prepares property-bag clock fields through signed 64-bit then
+/// 32-bit slots. On the pinned x86-64 build an overflowing first cast leaves
+/// zero low bits. Constructors instead validate the individual arguments.
+priv fn pt_bag_integer(mut vm: Vm, v: Value) -> i32 needs { hb.Host } fails { Stop } {
+    let n = vm.temporal_integer(v)?
+    if n.abs() >= 9_223_372_036_854_775_808.0 { 0 } else { n.to_i64().to_i32() }
+}
+
+priv fn pt_fields(mut vm: Vm, bag: Value, base: IsoDateTime, opt: Value) -> IsoDateTime needs { hb.Host } fails { Stop } {
+    let parts = pt_parts(base)
+    let present = false
+    // Temporal property bags observe getters in alphabetical order.
+    for i in [0u64, 4, 3, 1, 5, 2] {
+        let v = vm.temporal_field(bag, PT_FIELDS[i])?
+        if v != UNDEF {
+            parts[i] = pt_bag_integer(mut vm, v)?
+            present = true
+        }
+    }
+    if !present { fail vm.error(.Type, "invalid PlainTime") }
+    let t = IsoDateTime {}
+    pt_set(mut t, parts)
+    let reject = pt_overflow(mut vm, opt)?
+    pt_regulate(mut vm, mut t, reject)?
+    t
+}
+
+priv fn pt_from(mut vm: Vm, v: Value, opt: Value) -> IsoDateTime needs { hb.Host } fails { Stop } {
+    let t = IsoDateTime {}
+    if v.is_obj() {
+        for kind in [T_TIME, T_DATETIME, T_ZONED] {
+            if vm.temporal_get(v, kind) is .Some(data) {
+                let _ = pt_overflow(mut vm, opt)?
+                pt_set(mut t, pt_parts(data.iso))
+                return t
+            }
+        }
+        return pt_fields(mut vm, v, t, opt)?
+    }
+    if !v.is_str() { fail vm.error(.Type, "expected a time string or object") }
+    let .Some(parsed) = pt_parse(vm.temporal_string(v)?) else { fail vm.error(.Range, "invalid PlainTime string") }
+    let _ = pt_overflow(mut vm, opt)?
+    parsed
+}
+
+pub fn Vm.temporal_time(mut vm: Vm, v: Value) -> IsoDateTime needs { hb.Host } fails { Stop } {
+    pt_from(mut vm, v, UNDEF)?
+}
+
+/// Units use Duration slot order, from year (0) down to nanosecond (9).
+priv fn pt_unit(mut vm: Vm, v: Value, fallback: u64, auto: bool) -> u64 needs { hb.Host } fails { Stop } {
+    if v == UNDEF { return fallback }
+    let s = vm.temporal_string(v)?
+    if auto && s == "auto" { return fallback }
+    let dates: [str; 4] = ["year", "month", "week", "day"]
+    for i in 0..10 {
+        let name = if i < 4 { dates[i] } else { PT_FIELDS[i - 4] }
+        if s == name || s == "${name}s" { return i }
+    }
+    fail vm.error(.Range, "invalid time unit")
+}
+
+priv struct PtSettings { largest: u64, unit: u64, increment: i64, mode: str }
+
+priv fn pt_settings(mut vm: Vm, opt: Value, datetime: bool, difference: bool) -> PtSettings needs { hb.Host } fails { Stop } {
+    let short = !difference && opt.is_str()
+    if !short && !difference && !opt.is_obj() { fail vm.error(.Type, "round options must be an object or string") }
+    let obj = if short { UNDEF } else { opt }
+    vm.temporal_options(obj)?
+    let large: u64 = 10
+    if difference {
+        let v = vm.temporal_field(obj, "largestUnit")?
+        large = pt_unit(mut vm, v, 10, true)?
+    }
+    let step = vm.temporal_field(obj, "roundingIncrement")?
+    let increment = if step == UNDEF { 1i64 } else { vm.temporal_integer(step)?.to_i64() }
+    if increment < 1 || increment > 1000000000 { fail vm.error(.Range, "invalid roundingIncrement") }
+    let mode = vm.temporal_option(obj, "roundingMode", PT_MODES, if difference { "trunc" } else { "halfExpand" })?
+    let small = if short { opt } else { vm.temporal_field(obj, "smallestUnit")? }
+    let unit = pt_unit(mut vm, small, if difference { 9 } else { 10 }, false)?
+    if unit == 10 || (!datetime && (large < 4 || unit < 4)) || (!difference && unit < 3) {
+        fail vm.error(.Range, "invalid unit")
+    }
+    if large == 10 { large = std.num.min(unit, if datetime { 3 } else { 4 }) }
+    if large > unit { fail vm.error(.Range, "largestUnit smaller than smallestUnit") }
+    if unit >= 4 {
+        let radix = PT_RADIX[unit - 4].to_i64()
+        if increment >= radix || radix % increment != 0 { fail vm.error(.Range, "invalid roundingIncrement") }
+    } else if !difference && increment != 1 { fail vm.error(.Range, "invalid roundingIncrement") }
+    PtSettings { largest: large, unit, increment, mode: move mode }
+}
+
+/// Decide whether to round away from zero. Compare with the distance to the
+/// other endpoint rather than doubling a potentially large remainder.
+priv fn pt_away(mode: str, negative: bool, odd: bool, lower: i64, upper: i64) -> bool {
+    if lower == 0 { return false }
+    if mode == "ceil" { return !negative }
+    if mode == "floor" { return negative }
+    if mode == "expand" { return true }
+    if mode == "trunc" { return false }
+    if lower != upper { return lower > upper }
+    mode == "halfExpand" || mode == "halfCeil" && !negative || mode == "halfFloor" && negative || mode == "halfEven" && odd
+}
+
+priv fn pt_round(ns: i64, step: i64, mode: str) -> i64 {
+    let q = ns / step
+    let rem = (ns % step).abs()
+    if pt_away(mode, ns < 0, q % 2 != 0, rem, step - rem) { q += if ns < 0 { -1 } else { 1 } }
+    q * step
+}
+
+priv fn pt_round_time(mut vm: Vm, t: IsoDateTime, opt: Value, datetime: bool) -> i64 needs { hb.Host } fails { Stop } {
+    let settings = pt_settings(mut vm, opt, datetime, false)?
+    let scale = if settings.unit == 3 { T_DAY_NS } else { PT_SCALE[settings.unit - 4] }
+    pt_round(iso_time_ns(t), settings.increment * scale, settings.mode)
+}
+
+priv fn pt_precision(mut vm: Vm, t: IsoDateTime, opt: Value) -> (i64, i32) needs { hb.Host } fails { Stop } {
+    let f = vm.temporal_field(opt, "fractionalSecondDigits")?
+    let digits: i32 = -1
+    if f.is_num() {
+        let n = f.as_num().floor()
+        if !(n >= 0.0 && n <= 9.0) { fail vm.error(.Range, "invalid fractionalSecondDigits") }
+        digits = n.to_i32()
+    } else if f != UNDEF && vm.temporal_string(f)? != "auto" { fail vm.error(.Range, "invalid fractionalSecondDigits") }
+    let mode = vm.temporal_option(opt, "roundingMode", PT_MODES, "trunc")?
+    let small = vm.temporal_field(opt, "smallestUnit")?
+    let unit = pt_unit(mut vm, small, 10, false)?
+    if unit < 5 { fail vm.error(.Range, "invalid smallestUnit") }
+    if unit < 10 { digits = if unit == 5 { -2 } else { (unit.to_i32() - 6) * 3 } }
+    let step: i64 = if digits == -2 { PT_SCALE[1] } else { 1 }
+    if digits >= 0 { for _ in digits.to_u64()..9 { step *= 10 } }
+    (pt_round(iso_time_ns(t), step, mode), digits)
+}
+
+priv fn pt_clock(ns: i64) -> IsoDateTime {
+    iso_from_epoch(ns.rem_floor(T_DAY_NS) / 1000000, ns.rem_floor(1000000).to_i32())
+}
+
+priv fn pt_split_duration(mut d: [f64; 10], ns: i64, large: u64) {
+    let rest = ns
+    for i in std.num.max(large, 4)..10 {
+        d[i] = (rest / PT_SCALE[i - 4]).to_f64()
+        rest %= PT_SCALE[i - 4]
+    }
+}
+
+pub fn temporal_time_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let a = vm.arg(c, 0)
+    let b = vm.arg(c, 1)
+    let t = IsoDateTime {}
+    if index == 0 {
+        if c.new_target == UNDEF { fail vm.error(.Type, "PlainTime requires new") }
+        pt_set(mut t, pt_arguments(mut vm, c, 0)?)
+        pt_regulate(mut vm, mut t, true)?
+    } else if index == 1 { t = pt_from(mut vm, a, b)? }
+    else if index == 2 {
+        let left = iso_time_ns(vm.temporal_time(a)?)
+        let right = iso_time_ns(vm.temporal_time(b)?)
+        return Value.int(if left < right { -1 } else if left > right { 1 } else { 0 })
+    } else {
+        t = vm.temporal_require(c.this, T_TIME)?.iso
+        if index <= 8 { return Value.int(pt_parts(t)[index.to_u64() - 3]) }
+        let ns = iso_time_ns(t)
+        match index {
+            9 => return Value.bool(ns == iso_time_ns(vm.temporal_time(a)?))
+            10 | 11 | 12 => {
+                let opt = if index == 10 { a } else { UNDEF }
+                vm.temporal_options(opt)?
+                let (rounded, precision) = pt_precision(mut vm, t, opt)?
+                let text = temporal_time_string(pt_clock(rounded), precision)
+                return vm.new_text(.Latin1(std.bytes.of_str(text)))?
+            }
+            13 => { pt_partial(mut vm, a)?; t = pt_fields(mut vm, a, t, b)? }
+            14 | 15 => { t = pt_clock(pt_shift(ns, vm.temporal_duration(a)?, index == 15).1) }
+            16 => { t = pt_clock(pt_round_time(mut vm, t, a, false)?) }
+            17 | 18 => {
+                let other = iso_time_ns(vm.temporal_time(a)?)
+                let opts = pt_settings(mut vm, b, false, true)?
+                let delta = if index == 17 { other - ns } else { ns - other }
+                let rounded = pt_round(delta, PT_SCALE[opts.unit - 4] * opts.increment, opts.mode)
+                let d: [f64; 10] = [0.0; 10]
+                pt_split_duration(mut d, rounded, opts.largest)
+                return vm.new_temporal(TemporalData { kind: T_DURATION, duration: d }, UNDEF)?
+            }
+            _ => fail vm.error(.Type, "cannot convert PlainTime to a primitive")
+        }
+    }
+    vm.new_temporal(TemporalData { kind: T_TIME, iso: t }, c.new_target)?
+}

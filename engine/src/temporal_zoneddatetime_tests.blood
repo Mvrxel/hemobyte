@@ -1,0 +1,130 @@
+namespace hb
+
+test "ZonedDateTime: pre-epoch nanoseconds and local ISO week-year survive offset changes" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const Z = Temporal.ZonedDateTime;
+            const t = new Z(-1n, '-03:30');
+            const u = t.withTimeZone('uTc');
+            const w = Z.from('2021-01-01T00:00:00.000000001+05:45[+05:45]');
+            t.epochMilliseconds === -1 && t.epochNanoseconds === -1n &&
+            t.toString() === '1969-12-31T20:29:59.999999999-03:30[-03:30]' &&
+            u.toString() === '1969-12-31T23:59:59.999999999+00:00[UTC]' &&
+            Z.compare(t, u) === 0 && !t.equals(u) && u.equals(Z.from(u)) &&
+            w.dayOfWeek === 5 && w.weekOfYear === 53 && w.yearOfWeek === 2020 &&
+            w.offsetNanoseconds === 20700000000000 && w.nanosecond === 1 &&
+            w.getTimeZoneTransition('previous') === null && w.hoursInDay === 24
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zoned-fields", false)? == TRUE
+    }
+}
+
+test "ZonedDateTime: ephemeral zone and offset survive argument and option getters" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const Z = Temporal.ZonedDateTime;
+            let log = '';
+            const input = {
+                monthCode: 'M02', day: 31, nanosecond: 7,
+                get offset() { log += 'o'; return { toString() { return '-03:' + '00'; } }; },
+                get timeZone() { log += 'z'; return '+05:' + '45'; },
+                get year() { log += 'y'; return { valueOf() { return 2024; } }; }
+            };
+            const t = Z.from(input, {
+                get disambiguation() { log += 'd'; return 'compatible'; },
+                get offset() { log += 'u'; return 'use'; },
+                get overflow() { log += 'c'; return 'constrain'; }
+            });
+            const copy = t.with({minute: 2, offset: '+10:00'}, {offset: 'ignore'});
+            log === 'ozyduc' && t.toJSON() === '2024-02-29T08:45:00.000000007+05:45[+05:45]' &&
+            copy.toString({timeZoneName: 'critical', calendarName: 'always'}) ===
+                '2024-02-29T08:02:00.000000007+05:45[!+05:45][u-ca=iso8601]' &&
+            t.startOfDay().toString() === '2024-02-29T00:00:00+05:45[+05:45]'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zoned-bag", false)? == TRUE
+    }
+}
+
+test "ZonedDateTime: rounding uses local time and validates both day boundaries" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const Z = Temporal.ZonedDateTime;
+            const z = new Z(-1n, '+05:45');
+            const max = new Z(8640000000000000000000n, '+23:59');
+            const min = new Z(-8640000000000000000000n, '-23:59');
+            function range(f) { try { f(); } catch (e) { return e instanceof RangeError; } }
+            z.round('hour').epochNanoseconds === 900000000000n &&
+            z.round('second').epochNanoseconds === 0n &&
+            z.toString({smallestUnit: 'second'}) === '1970-01-01T05:44:59+05:45[+05:45]' &&
+            max.toString() === '+275760-09-13T23:59:00+23:59[+23:59]' &&
+            min.toString() === '-271821-04-19T00:01:00-23:59[-23:59]' &&
+            range(() => max.round('day')) && range(() => min.hoursInDay) &&
+            min.round('nanosecond').equals(min) && range(() => min.round('second')) &&
+            range(() => min.with({nanosecond: 1})) &&
+            min.with({nanosecond: 1}, {offset: 'ignore'}).epochNanoseconds === min.epochNanoseconds + 1n &&
+            range(() => new Z(max.epochNanoseconds + 1n, 'UTC')) &&
+            range(() => Z.from('2024-01-31T00:00+03:00[UTC]')) &&
+            range(() => new Z(0n, '+01:00:00'))
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zoned-round", false)? == TRUE
+    }
+}
+
+test "ZonedDateTime: shift the calendar before adding exact elapsed nanoseconds" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const Z = Temporal.ZonedDateTime;
+            const a = Z.from('2024-01-31T23:59:59.999999999[+05:45]');
+            const b = a.add({ get months() { return { valueOf() { return 1; } }; }, nanoseconds: 1 });
+            const c = new Z(-1n, 'UTC').add({nanoseconds: 9007199254740990976});
+            let rejected = false;
+            try { a.add('P1M', {overflow:'reject'}); } catch (e) { rejected = e instanceof RangeError; }
+            rejected && b.toString() === '2024-03-01T00:00:00+05:45[+05:45]' &&
+            b.subtract('PT0.000000001S').equals(a.add('P1M')) &&
+            a.until(b, {largestUnit:'month'}).toString() === 'P29DT0.000000001S' &&
+            b.since(a, {largestUnit:'month'}).toString() === 'P1MT0.000000001S' &&
+            c.epochNanoseconds === 9007199254740990975n &&
+            c.toInstant().epochNanoseconds === c.epochNanoseconds &&
+            b.withPlainTime('01:02:03.000004005').toPlainTime().microsecond === 4
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zoned-add", false)? == TRUE
+    }
+}
+
+test "ZonedDateTime: difference rounds relative to receiver and checks adjacent day" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const Z = Temporal.ZonedDateTime;
+            const a = Z.from('2019-01-01[UTC]'), b = Z.from('2020-07-02[UTC]');
+            const half = {smallestUnit:'year',roundingMode:'halfEven'};
+            const max = new Z(8640000000000000000000n, 'UTC');
+            const prev = max.subtract({hours:1});
+            const hours = {largestUnit:'day',smallestUnit:'hour'};
+            const jan = Z.from('2024-01-31[UTC]');
+            const months = {largestUnit:'month',smallestUnit:'hour',roundingMode:'ceil'};
+            function range(f) { try { f(); } catch (e) { return e instanceof RangeError; } }
+            a.until(b,half).years === 2 && b.until(a,half).years === -1 &&
+            a.since(b,{smallestUnit:'year',roundingMode:'ceil'}).years === -1 &&
+            jan.until('2024-02-28T23:30[UTC]',months).toString() === 'P1M' &&
+            jan.until('2024-02-29T05:30[UTC]',{smallestUnit:'month',roundingMode:'ceil'}).months === 2 &&
+            a.until(b.withTimeZone('+00:00')).hours === 13152 &&
+            range(() => a.until(b.withTimeZone('+00:00'),hours)) &&
+            max.until(prev,hours).hours === -1 && range(() => prev.until(max,hours)) &&
+            prev.until(max).hours === 1 && max.weekOfYear === 37 && max.yearOfWeek === 275760
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zoned-difference", false)? == TRUE
+    }
+}
+
+test "ZonedDateTime: named zones need timezone data, not a UTC fallback" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let r = try vm.eval(b"new Temporal.ZonedDateTime(0n, 'America/New_York')", "zoned-iana", false)
+        assert r is .Err(e) && e.is_unsupported()
+    }
+}

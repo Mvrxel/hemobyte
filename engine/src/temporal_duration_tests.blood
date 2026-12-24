@@ -1,0 +1,88 @@
+namespace hb
+
+test "Temporal.Duration: coercions re-enter with live slots and an intrinsic prototype" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const D = Temporal.Duration, log = [];
+            class Sub extends D {}
+            const d = new Sub(0, 0, 0, 0, -0, 1);
+            const fields = new Proxy({}, { get(_, key) {
+                log.push(key);
+                if (key === 'milliseconds') return {valueOf() {
+                    log.push(D.from('PT0.000000001H').toString());
+                    return 500;
+                }};
+            }});
+            const result = d.with(fields);
+            Object.defineProperty(result, 'seconds', {get(){ throw 1; }});
+            Temporal.Duration = null;
+            d instanceof Sub && Object.is(d.hours, 0) && !(result instanceof Sub) &&
+            D.from(result).toJSON() === 'PT1M0.5S' &&
+            log.join() === 'days,hours,microseconds,milliseconds,PT0.0000036S,minutes,months,nanoseconds,seconds,weeks,years'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "duration-fields.js", false)? == TRUE
+        assert vm.roots.is_empty()
+    }
+}
+
+test "Temporal.Duration: exact arithmetic at the seconds limit and a single rounding for total" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const D = Temporal.Duration;
+            const max = D.from('PT9007199254740991.999999999S');
+            const d = D.from({milliseconds: 4503599627370497000, microseconds: 4503599627370495000000});
+            let caught = 0;
+            for (const f of [() => max.add('PT0.000000001S'), () => max.round('seconds'),
+                () => new D(0, 0, 0, 1, -1), () => D.from('PT1.0H0M')]) {
+                try { f(); } catch (e) { if (e instanceof RangeError) caught++; }
+            }
+            caught === 4 && D.compare(d, max) === -1 && max.subtract(d).toString() === 'PT0.024575999S' &&
+            D.from({hours: 4000, nanoseconds: 1}).total('hours') === 4000.0000000000005 &&
+            D.from({microseconds: 9007199254740992}).add({microseconds: 1, nanoseconds: 1000}).microseconds === 9007199254740994
+        "#
+        assert vm.eval(std.bytes.of_str(src), "duration-exact.js", false)? == TRUE
+    }
+}
+
+test "Temporal.Duration: signed half-even, options order and ISO calendar boundaries" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const D = Temporal.Duration, reads = [];
+            const options = new Proxy({smallestUnit: 'minute', roundingMode: 'halfEven'}, {
+                get(o, k) { reads.push(k); return o[k]; }
+            });
+            const d = D.from('-PT2M30S');
+            const january = {get relativeTo() { return {year: 2024, month: 1, day: 31}; }, unit: 'days'};
+            d.round(options).minutes === -2 &&
+            reads.join() === 'largestUnit,relativeTo,roundingIncrement,roundingMode,smallestUnit' &&
+            d.with({minutes: -3}).round({smallestUnit: 'minute', roundingMode: 'halfEven'}).minutes === -4 &&
+            D.from('P1M').total(january) === 29 && D.compare('P1M','P29D',{relativeTo: '2023-01-31'}) === -1 &&
+            D.from('P45D').round({relativeTo: '2019-01-01', smallestUnit: 'month'}).months === 2
+        "#
+        assert vm.eval(std.bytes.of_str(src), "duration-round.js", false)? == TRUE
+        assert vm.roots.is_empty()
+    }
+}
+
+test "Temporal.Duration: leap-day window shifts and zoned half-even day boundaries" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const D = Temporal.Duration, d = D.from('P3DT12H');
+            const opts = {smallestUnit: 'hour', roundingIncrement: 8, roundingMode: 'halfEven'};
+            const zone = {get year() { return 1970; }, day: 1, monthCode: 'M01', timeZone: 'UTC',
+                get offset() { return {toString() { return '+00:00'; }}; }};
+            const years = D.from('P1YT0.000000001S').round({relativeTo: '2020-02-29', largestUnit: 'year',
+                smallestUnit: 'month', roundingMode: 'trunc'});
+            years.years === 1 && years.months === 0 &&
+            d.round({...opts, relativeTo: '1970-01-01'}).hours === 8 &&
+            d.round({...opts, relativeTo: zone}).hours === 16 &&
+            D.from('-P30D').total({relativeTo: '2001-03-31', unit: 'months'}) === -30/31
+        "#
+        assert vm.eval(std.bytes.of_str(src), "duration-calendar.js", false)? == TRUE
+        assert vm.roots.is_empty()
+    }
+}

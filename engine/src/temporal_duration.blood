@@ -1,0 +1,603 @@
+/// Temporal.Duration (family 25). Slots are Number-valued integers, but time
+/// arithmetic must preserve every nanosecond up to (2^53 seconds) - 1 ns.
+namespace hb
+
+priv const DUR_FIELDS: [str; 10] = [
+    "years", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds", "microseconds", "nanoseconds"
+]
+const DUR_NS: [i64; 10] = [0, 0, 7 * T_DAY_NS, T_DAY_NS, 3600000000000, 60000000000, 1000000000, 1000000, 1000, 1]
+
+pub fn temporal_duration_install(mut vm: Vm, ctor: Value, proto: Value) fails { Stop } {
+    let base = T_DURATION.to_u16() << 8
+    vm.native(ctor, "from", 1, base | 1)?
+    vm.native(ctor, "compare", 2, base | 2)?
+    for i in 0..10 { vm.accessor(proto, DUR_FIELDS[i], base | (i.to_u16() + 3), .None)? }
+    vm.accessor(proto, "sign", base | 13, .None)?
+    vm.accessor(proto, "blank", base | 14, .None)?
+    vm.native(proto, "with", 1, base | 15)?
+    vm.native(proto, "negated", 0, base | 16)?
+    vm.native(proto, "abs", 0, base | 17)?
+    vm.native(proto, "add", 1, base | 18)?
+    vm.native(proto, "subtract", 1, base | 19)?
+    vm.native(proto, "round", 1, base | 20)?
+    vm.native(proto, "total", 1, base | 21)?
+    vm.native(proto, "toString", 0, base | 22)?
+    vm.native(proto, "toJSON", 0, base | 23)?
+    vm.native(proto, "toLocaleString", 0, base | 24)?
+    vm.native(proto, "valueOf", 0, base | 25)?
+}
+
+priv fn Vm.dur_integer(mut vm: Vm, v: Value) -> f64 needs { hb.Host } fails { Stop } {
+    let n = vm.to_number(v)?
+    if !n.is_finite() || n != n.trunc() { fail vm.error(.Range, "expected an integer duration field") }
+    n + 0.0
+}
+
+priv fn Vm.dur_fields(mut vm: Vm, v: Value, mut d: [f64; 10]) needs { hb.Host } fails { Stop } {
+    if !v.is_obj() { fail vm.error(.Type, "expected duration fields") }
+    // Read and coerce one property at a time, in alphabetical order.
+    let any = false
+    vm.root(v)
+    for i in [3u64, 4, 8, 7, 5, 1, 9, 6, 2, 0] {
+        let x = vm.temporal_field(v, DUR_FIELDS[i])?
+        if x == UNDEF { continue }
+        vm.root(x)
+        d[i] = vm.dur_integer(x)?
+        any = true
+    }
+    if !any { fail vm.error(.Type, "missing duration fields") }
+}
+
+pub fn Vm.temporal_duration(mut vm: Vm, v: Value) -> [f64; 10] needs { hb.Host } fails { Stop } {
+    if vm.temporal_get(v, T_DURATION) is .Some(data) { return data.duration }
+    let d: [f64; 10] = [0.0; 10]
+    if v.is_str() {
+        let .Some(parsed) = dur_parse(vm.text(v)) else { fail vm.error(.Range, "invalid duration string") }
+        d = parsed
+    } else {
+        vm.dur_fields(v, mut d)?
+    }
+    vm.dur_valid(d)?
+    d
+}
+
+pub fn temporal_duration_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    if index == 0 {
+        if c.new_target == UNDEF { fail vm.error(.Type, "Temporal.Duration requires new") }
+        vm.root(c.new_target)
+        let d: [f64; 10] = [0.0; 10]
+        for i in 0..10 {
+            let v = vm.arg(c, i.to_u32())
+            if v != UNDEF { d[i] = vm.dur_integer(v)? }
+        }
+        vm.dur_valid(d)?
+        return vm.new_temporal(TemporalData { kind: T_DURATION, duration: d }, c.new_target)?
+    }
+    if index <= 2 {
+        let a = vm.temporal_duration(arg)?
+        if index == 1 { return vm.new_temporal(TemporalData { kind: T_DURATION, duration: a }, UNDEF)? }
+        let b = vm.temporal_duration(vm.arg(c, 1))?
+        return vm.dur_compare(a, b, vm.arg(c, 2))?
+    }
+    let d = vm.temporal_require(c.this, T_DURATION)?.duration
+    if index < 13 { return Value.num(d[(index - 3).to_u64()]) }
+    match index {
+        13 => return Value.int(dur_sign(d).to_i32())
+        14 => return Value.bool(dur_sign(d) == 0)
+        15 => vm.dur_fields(arg, mut d)?
+        16 | 17 => if index == 16 || dur_sign(d) < 0 { dur_negate(mut d) }
+        18 | 19 => {
+            let b = vm.temporal_duration(arg)?
+            let largest = std.num.min(dur_largest(d), dur_largest(b))
+            if largest < 3 { fail vm.error(.Range, "cannot add calendar units without a date") }
+            let x = dur_ns(d, 3)
+            let y = dur_ns(b, 3)
+            let ns = if index == 18 { x.add(y) } else { x.sub(y) }
+            vm.dur_balance(mut d, ns, largest)?
+        }
+        20 => vm.dur_round(mut d, arg)?
+        21 => return vm.dur_total(d, arg)?
+        22 => return vm.dur_to_string(d, arg)?
+        23 | 24 => return vm.dur_string(d, -1)?
+        _ => fail vm.error(.Type, "cannot convert Temporal.Duration to a primitive")
+    }
+    vm.dur_valid(d)?
+    vm.new_temporal(TemporalData { kind: T_DURATION, duration: d }, UNDEF)?
+}
+
+priv fn dur_largest(d: [f64; 10]) -> u64 {
+    for i in 0..9 { if d[i] != 0.0 { return i } }
+    9
+}
+
+priv fn dur_sign(d: [f64; 10]) -> i64 {
+    let n = d[dur_largest(d)]
+    if n < 0.0 { -1 } else if n > 0.0 { 1 } else { 0 }
+}
+
+priv fn dur_negate(mut d: [f64; 10]) {
+    for i in 0..10 { if d[i] != 0.0 { d[i] = -d[i] } }
+}
+
+fn dur_ns(d: [f64; 10], start: u64) -> std.bigint.BigInt {
+    let ns = std.bigint.BigInt.zero()
+    for i in start..10 {
+        if d[i] != 0.0 { ns = ns.add(big_trunc(d[i]).mul(std.bigint.BigInt.from_i64(DUR_NS[i]))) }
+    }
+    ns
+}
+
+priv fn Vm.dur_valid(mut vm: Vm, d: [f64; 10]) fails { Stop } {
+    let sign = dur_sign(d)
+    for i in 0..10 {
+        if d[i] * sign.to_f64() < 0.0 { fail vm.error(.Range, "mixed signs in duration") }
+        if i < 3 && d[i].abs() >= 4294967296.0 { fail vm.error(.Range, "duration field out of range") }
+    }
+    if dur_ns(d, 3).abs() >= std.bigint.BigInt.from_i64(1000000000).shl(53) {
+        fail vm.error(.Range, "duration time out of range")
+    }
+}
+
+fn Vm.dur_div(mut vm: Vm, x: std.bigint.BigInt, unit: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) fails { Stop } {
+    x.div_rem(unit) catch { std.DivByZero {} => fail vm.error(.Internal, "zero duration unit") }
+}
+
+/// Divide once at binary64 precision. Keep at least two guard bits and fold
+/// any remaining fraction into the low bit before BigInt.to_f64 rounds.
+priv fn Vm.dur_ratio(mut vm: Vm, x: std.bigint.BigInt, unit: std.bigint.BigInt) -> f64 fails { Stop } {
+    let shift = std.num.max(unit.bit_len().to_i64() + 55 - x.bit_len().to_i64(), 0).to_u64()
+    let (q, r) = vm.dur_div(x.abs().shl(shift), unit)?
+    if !r.is_zero() { q = q.bit_or(std.bigint.BigInt.one()) }
+    let result = q.to_f64() * std.f64.from_bits((1023 - shift) << 52)
+    if x.is_neg() { -result } else { result }
+}
+
+/// Split toward zero. Only the largest resulting component may exceed the
+/// safe integer range; convert it back to Number before revalidating slots.
+fn Vm.dur_balance(mut vm: Vm, mut d: [f64; 10], ns: std.bigint.BigInt, largest: u64) fails { Stop } {
+    let rest = ns.clone()
+    for i in 3..10 {
+        d[i] = 0.0
+        if i < largest || rest.is_zero() { continue }
+        let (q, r) = vm.dur_div(rest, std.bigint.BigInt.from_i64(DUR_NS[i]))?
+        d[i] = q.to_f64()
+        rest = move r
+    }
+}
+
+/// An ISO duration only allows a decimal fraction on the last time field.
+/// At most nine digits fit; splitting it never needs floating-point division.
+priv fn dur_parse(t: Text) -> Option<[f64; 10]> {
+    let d: [f64; 10] = [0.0; 10]
+    let i: u64 = 0
+    let negative = num_char(t, 0) == '-'
+    if negative || num_char(t, 0) == '+' { i += 1 }
+    if std.text.ascii_lower(num_char(t, i)) != 'p' { return .None }
+    i += 1
+    let first: u64 = 0
+    let time = false
+    let letters = "ymwdhms"
+    if i == t.len() { return .None }
+    while i < t.len() {
+        if !time && std.text.ascii_lower(num_char(t, i)) == 't' { i += 1; first = 4; time = true }
+        if !std.text.is_ascii_digit(num_char(t, i)) { return .None }
+        let n: i64 = 0
+        while std.text.is_ascii_digit(num_char(t, i)) {
+            n = n * 10 + (num_char(t, i) - '0').to_i64()
+            if n > 9007199254740991 { return .None }
+            i += 1
+        }
+        let fraction: i64 = 0
+        if time && (num_char(t, i) == '.' || num_char(t, i) == ',') {
+            i += 1
+            if !std.text.is_ascii_digit(num_char(t, i)) { return .None }
+            for _ in 0..9 {
+                fraction *= 10
+                if std.text.is_ascii_digit(num_char(t, i)) {
+                    fraction += (num_char(t, i) - '0').to_i64()
+                    i += 1
+                }
+            }
+            if i + 1 != t.len() { return .None }
+        }
+        let end: u64 = if time { 7 } else { 4 }
+        let letter = std.text.ascii_lower(num_char(t, i))
+        while first < end && letters.byte(first) != letter { first += 1 }
+        if first == end { return .None }
+        d[first] = n.to_f64()
+        if fraction != 0 {
+            let ns = fraction * (DUR_NS[first] / 1000000000)
+            for j in first + 1..10 { d[j] = (ns / DUR_NS[j]).to_f64(); ns %= DUR_NS[j] }
+        }
+        first += 1
+        i += 1
+    }
+    if negative { dur_negate(mut d) }
+    .Some(d)
+}
+
+/// digits = -1 trims trailing zeroes. Without rounding, even unbalanced
+/// hours and minutes are printed as-is; only subsecond units carry.
+priv fn Vm.dur_string(mut vm: Vm, d: [f64; 10], digits: i64) -> Value fails { Stop } {
+    let out = std.bytes.Bytes.new()
+    let sign = dur_sign(d)
+    if sign < 0 { out.push_byte('-') }
+    out.push_byte('P')
+    let letters = "YMWDHM"
+    let time = false
+    for i in 0..6 {
+        if d[i] == 0.0 { continue }
+        if i >= 4 && !time { out.push_byte('T'); time = true }
+        out.push_u64(d[i].abs().to_u64())
+        out.push_byte(letters.byte(i))
+    }
+    let ns = dur_ns(d, 6).abs()
+    if !ns.is_zero() || sign == 0 || digits >= 0 {
+        if !time { out.push_byte('T') }
+        let (seconds, fraction) = vm.dur_div(ns, std.bigint.BigInt.from_i64(1000000000))?
+        out.push_u64(seconds.to_u64_wrapping())
+        let n = fraction.to_i64_wrapping()
+        let place: i64 = 100000000
+        for i in 0..9 {
+            if i.to_i64() == digits || (digits < 0 && n == 0) { break }
+            if i == 0 { out.push_byte('.') }
+            out.push_byte('0' + (n / place).to_u8())
+            n %= place
+            place /= 10
+        }
+        out.push_byte('S')
+    }
+    vm.new_text(.Latin1(std.bytes.Bytes.into_vec(move out)))?
+}
+
+/// Decide between truncation and the next multiple away from zero. The same
+/// decision applies to a variable-length calendar interval and a fixed tick.
+priv fn dur_expand(mode: str, negative: bool, odd: bool, remainder: std.bigint.BigInt, width: std.bigint.BigInt) -> bool {
+    if remainder.is_zero() { return false }
+    if mode.starts_with("half") {
+        match remainder.abs().shl(1).cmp(width) {
+            .Less => return false
+            .Greater => return true
+            .Equal => {}
+        }
+    }
+    match mode {
+        "ceil" | "halfCeil" => !negative
+        "floor" | "halfFloor" => negative
+        "expand" | "halfExpand" => true
+        "halfEven" => odd
+        _ => false
+    }
+}
+
+fn Vm.dur_round_ns(mut vm: Vm, ns: std.bigint.BigInt, unit: i64, increment: i64, mode: str) -> std.bigint.BigInt fails { Stop } {
+    let tick = std.bigint.BigInt.from_i64(unit).mul(std.bigint.BigInt.from_i64(increment))
+    let (q, r) = vm.dur_div(ns, tick)?
+    let truncated = ns.sub(r)
+    if !dur_expand(mode, ns.is_neg(), q.to_u64_wrapping() & 1 == 1, r, tick) { return truncated }
+    if ns.is_neg() { truncated.sub(tick) } else { truncated.add(tick) }
+}
+
+fn Vm.dur_mode(mut vm: Vm, options: Value, fallback: str) -> str needs { hb.Host } fails { Stop } {
+    vm.temporal_option(options, "roundingMode", ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor",
+        "halfExpand", "halfTrunc", "halfEven"], fallback)?
+}
+
+// Unit indices match duration slots; 10 means auto and 11 means absent.
+fn Vm.dur_unit(mut vm: Vm, v: Value, auto: bool) -> u64 needs { hb.Host } fails { Stop } {
+    if v == UNDEF { return 11 }
+    vm.root(v)
+    let s = vm.temporal_string(v)?
+    if auto && s == "auto" { return 10 }
+    for i in 0..10 {
+        let name = DUR_FIELDS[i]
+        if s == name || s == name[0..name.len() - 1] { return i }
+    }
+    fail vm.error(.Range, "invalid duration unit")
+}
+
+priv fn Vm.dur_to_string(mut vm: Vm, input: [f64; 10], options: Value) -> Value needs { hb.Host } fails { Stop } {
+    vm.temporal_options(options)?
+    let d = input
+    let fraction = vm.temporal_field(options, "fractionalSecondDigits")?
+    let digits: i64 = -1
+    if fraction.is_num() {
+        let n = fraction.as_num().floor()
+        if !(n >= 0.0 && n <= 9.0) { fail vm.error(.Range, "invalid fractionalSecondDigits") }
+        digits = n.to_i64()
+    } else if fraction != UNDEF {
+        vm.root(fraction)
+        if vm.temporal_string(fraction)? != "auto" { fail vm.error(.Range, "invalid fractionalSecondDigits") }
+    }
+    let mode = vm.dur_mode(options, "trunc")?
+    let unit = vm.dur_unit(vm.temporal_field(options, "smallestUnit")?, false)?
+    if unit < 6 { fail vm.error(.Range, "invalid smallestUnit for duration string") }
+    if unit < 10 { digits = 3 * (unit.to_i64() - 6) }
+    if digits >= 0 && digits < 9 {
+        let increment: i64 = 1
+        for _ in 0..(9 - digits).to_u64() { increment *= 10 }
+        let ns = vm.dur_round_ns(dur_ns(d, 3), 1, increment, mode)?
+        let largest = std.num.clamp(dur_largest(d), 3, 6)
+        vm.dur_balance(mut d, ns, largest)?
+        vm.dur_valid(d)?
+    }
+    vm.dur_string(d, digits)?
+}
+
+/// A plain origin uses midnight. For a fixed zone keep the local date for
+/// calendar arithmetic and the UTC time displacement for instant limits.
+@derive(Copy)
+priv struct DurOrigin { date: IsoDateTime, zoned: bool = false, displacement: i64 = 0 }
+
+priv fn Vm.dur_origin(mut vm: Vm, date: IsoDateTime, zone: Option<i64>, offset: Option<i64>, z: bool) -> DurOrigin fails { Stop } {
+    if !iso_valid_date(date) { fail vm.error(.Range, "invalid relative date") }
+    let day = iso_days(date)
+    let .Some(tz) = zone else {
+        if z || day < -100000001 || day > 100000000 { fail vm.error(.Range, "invalid relative date") }
+        return DurOrigin { date }
+    }
+    if !z && offset is .Some(o) && (day.abs() > 100000000 || o != tz) { fail vm.error(.Range, "invalid zoned offset") }
+    let (ms, sub) = iso_epoch(date, if z { 0 } else { tz })
+    if !iso_valid_epoch(ms, sub) { fail vm.error(.Range, "invalid relative instant") }
+    let local = if z { iso_from_epoch(ms + tz / 1000000, sub) } else { date }
+    DurOrigin { date: local, zoned: true, displacement: iso_time_ns(local) - tz }
+}
+
+priv fn Vm.dur_relative(mut vm: Vm, options: Value) -> Option<DurOrigin> needs { hb.Host } fails { Stop } {
+    let v = vm.temporal_field(options, "relativeTo")?
+    if v == UNDEF { return .None }
+    vm.root(v)
+    if vm.temporal_get(v, T_ZONED) is .Some(o) {
+        return .Some(DurOrigin { date: o.iso, zoned: true, displacement: iso_time_ns(o.iso) - o.offset_ns })
+    }
+    for kind in [T_DATE, T_DATETIME] {
+        if vm.temporal_get(v, kind) is .Some(o) { return .Some(DurOrigin { date: o.iso }) }
+    }
+    if v.is_str() {
+        let .Some(p) = temporal_parse(vm.temporal_string(v)?) else { fail vm.error(.Range, "invalid relativeTo") }
+        if !pd_calendar_valid(p.calendar) { fail vm.error(.Range, "invalid calendar") }
+        let zone: Option<i64> = .None
+        if !p.zone.is_empty() {
+            let name = vm.new_text(.Latin1(std.bytes.of_str(p.zone)))?
+            vm.root(name)
+            zone = .Some(vm.temporal_zone(name)?.1)
+        }
+        let offset: Option<i64> = if p.has_offset { .Some(p.offset_ns) } else { .None }
+        return .Some(vm.dur_origin(p.iso, zone, offset, p.z)?)
+    }
+    if !v.is_obj() { fail vm.error(.Type, "expected relative date or string") }
+    .Some(vm.dur_relative_fields(v)?)
+}
+
+priv fn Vm.dur_clock_field(mut vm: Vm, v: Value, name: str, max: i32) -> i32 needs { hb.Host } fails { Stop } {
+    let field = vm.temporal_field(v, name)?
+    if field == UNDEF { return 0 }
+    std.num.clamp(vm.iso_date_integer(field)?, 0, max)
+}
+
+/// PrepareCalendarFields reads clock fields even for a plain relative date.
+priv fn Vm.dur_relative_fields(mut vm: Vm, v: Value) -> DurOrigin needs { hb.Host } fails { Stop } {
+    if !pd_has_calendar(vm, v) {
+        let calendar = vm.temporal_field(v, "calendar")?
+        if calendar != UNDEF { vm.iso_calendar_like(calendar)? }
+    }
+    let date = IsoDateTime {}
+    let day = vm.temporal_field(v, "day")?
+    if day != UNDEF { date.day = vm.iso_date_positive(day)? }
+    date.hour = vm.dur_clock_field(v, "hour", 23)?
+    date.microsecond = vm.dur_clock_field(v, "microsecond", 999)?
+    date.millisecond = vm.dur_clock_field(v, "millisecond", 999)?
+    date.minute = vm.dur_clock_field(v, "minute", 59)?
+    let month = vm.temporal_field(v, "month")?
+    if month != UNDEF { date.month = vm.iso_date_positive(month)? }
+    let code = vm.pd_month_code(vm.temporal_field(v, "monthCode")?)?
+    date.nanosecond = vm.dur_clock_field(v, "nanosecond", 999)?
+    let offset: Option<i64> = .None
+    let field = vm.temporal_field(v, "offset")?
+    if field != UNDEF {
+        vm.root(field)
+        let p = vm.to_primitive(field, 2)?
+        if !p.is_str() { fail vm.error(.Type, "expected an offset string") }
+        offset = temporal_offset(vm.temporal_string(p)?)
+        if offset is .None { fail vm.error(.Range, "invalid offset") }
+    }
+    date.second = vm.dur_clock_field(v, "second", 59)?
+    let tz = vm.temporal_field(v, "timeZone")?
+    let zone: Option<i64> = if tz == UNDEF { .None } else { .Some(vm.temporal_zone(tz)?.1) }
+    let year = vm.temporal_field(v, "year")?
+    if year != UNDEF { date.year = vm.iso_date_integer(year)? }
+    if year == UNDEF || day == UNDEF || (month == UNDEF && code == 0) { fail vm.error(.Type, "incomplete relative date") }
+    if code != 0 {
+        if code < 1 || code > 12 || (month != UNDEF && date.month != code) { fail vm.error(.Range, "invalid monthCode") }
+        date.month = code
+    }
+    date.month = std.num.min(date.month, 12)
+    if date.year < -271821 || date.year > 275760 { fail vm.error(.Range, "invalid year") }
+    date.day = std.num.min(date.day, pd_month_days(date.year, date.month))
+    vm.dur_origin(date, zone, offset, false)?
+}
+
+priv fn dur_days(n: i64) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_i64(n).mul(std.bigint.BigInt.from_i64(T_DAY_NS))
+}
+
+priv fn Vm.dur_check_epoch(mut vm: Vm, origin: DurOrigin, ns: std.bigint.BigInt) fails { Stop } {
+    let start = dur_days(iso_days(origin.date)).add(std.bigint.BigInt.from_i64(origin.displacement))
+    let target = start.add(ns)
+    if origin.zoned {
+        if target.abs() > dur_days(100000000) { fail vm.error(.Range, "relative instant out of range") }
+    } else if !ns.is_zero() {
+        let limit = dur_days(100000001)
+        if start.abs() >= limit || target.abs() >= limit { fail vm.error(.Range, "relative date-time out of range") }
+    }
+}
+
+/// CalendarDateAdd constrains once, after adding years and months together.
+/// For UTC and fixed-offset zones each following day is 24 hours.
+priv fn Vm.dur_elapsed(mut vm: Vm, d: [f64; 10], relative: Option<DurOrigin>, compare: bool) -> std.bigint.BigInt fails { Stop } {
+    let ns = dur_ns(d, 3)
+    if dur_largest(d) < 3 {
+        let .Some(o) = relative else { fail vm.error(.Range, "relativeTo required") }
+        let months = d[0].to_i64() * 12 + d[1].to_i64()
+        let .Some(end) = iso_add_date(o.date, months, d[2].to_i64() * 7, false) else { fail vm.error(.Range, "relative date out of range") }
+        ns = ns.add(dur_days(iso_days(end) - iso_days(o.date)))
+        if ns.abs() >= std.bigint.BigInt.from_i64(1000000000).shl(53) { fail vm.error(.Range, "duration time out of range") }
+    }
+    if relative is .Some(o) && (!compare || o.zoned) { vm.dur_check_epoch(o, ns)? }
+    ns
+}
+
+priv fn Vm.dur_date_part(mut vm: Vm, o: DurOrigin, ns: std.bigint.BigInt, largest: u64) -> [i64; 4] fails { Stop } {
+    let (days, _) = vm.dur_div(ns, std.bigint.BigInt.from_i64(T_DAY_NS))?
+    let .Some(end) = iso_add_date(o.date, 0, days.to_i64_wrapping(), false) else { fail vm.error(.Range, "date out of range") }
+    iso_date_difference(o.date, end, largest.to_u8())
+}
+
+priv fn Vm.dur_boundary(mut vm: Vm, o: DurOrigin, date: [i64; 4]) -> std.bigint.BigInt fails { Stop } {
+    let .Some(end) = iso_add_date(o.date, date[0] * 12 + date[1], date[2] * 7 + date[3], false) else {
+        fail vm.error(.Range, "calendar boundary out of range")
+    }
+    let ns = dur_days(iso_days(end) - iso_days(o.date))
+    if o.zoned { vm.dur_check_epoch(o, ns)? }
+    ns
+}
+
+/// Build both endpoints from the original date. For example Jan 31 + 2 months
+/// is Mar 31, not a month after the constrained February date. The first
+/// window can fall one unit short when the target is past a constrained day.
+priv fn Vm.dur_window(mut vm: Vm, o: DurOrigin, ns: std.bigint.BigInt, mut date: [i64; 4], unit: u64,
+    increment: i64) -> (std.bigint.BigInt, std.bigint.BigInt, bool) fails { Stop } {
+    let step = if ns.is_neg() { -increment } else { increment }
+    if unit == 2 { date[2] += date[3] / 7 }
+    for i in unit + 1..4 { date[i] = 0 }
+    date[unit] = date[unit] / increment * increment
+    let start = vm.dur_boundary(o, date)?
+    let next = date
+    next[unit] += step
+    let end = vm.dur_boundary(o, next)?
+    let shifted = ns.abs() > end.abs()
+    if shifted {
+        date = next
+        start = move end
+        next[unit] += step
+        end = vm.dur_boundary(o, next)?
+    }
+    (ns.sub(start), end.sub(start).abs(), shifted)
+}
+
+priv fn Vm.dur_compare(mut vm: Vm, a: [f64; 10], b: [f64; 10], options: Value) -> Value needs { hb.Host } fails { Stop } {
+    vm.temporal_options(options)?
+    let relative = vm.dur_relative(options)?
+    if a == b { return Value.int(0) }
+    // Comparing two clock-only durations never adds them to the origin.
+    if dur_largest(a) > 3 && dur_largest(b) > 3 { relative = .None }
+    let x = vm.dur_elapsed(a, relative, true)?
+    let y = vm.dur_elapsed(b, relative, true)?
+    Value.int(match x.cmp(y) { .Less => -1, .Equal => 0, .Greater => 1 })
+}
+
+priv fn Vm.dur_total(mut vm: Vm, d: [f64; 10], options: Value) -> Value needs { hb.Host } fails { Stop } {
+    if options == UNDEF { fail vm.error(.Type, "duration total needs an argument") }
+    let arg = options
+    let relative: Option<DurOrigin> = .None
+    if !arg.is_str() {
+        vm.temporal_options(options)?
+        relative = vm.dur_relative(options)?
+        arg = vm.temporal_field(options, "unit")?
+    }
+    let unit = vm.dur_unit(arg, false)?
+    if unit == 11 { fail vm.error(.Range, "duration total needs a unit") }
+    let ns = vm.dur_elapsed(d, relative, false)?
+    if relative is .Some(o) {
+        if !o.zoned && ns.is_zero() { return Value.int(0) }
+        if unit < 3 || (unit == 3 && o.zoned) {
+            let date = vm.dur_date_part(o, ns, unit)?
+            let (remainder, width, _) = vm.dur_window(o, ns, mut date, unit, 1)?
+            let numerator = width.mul(std.bigint.BigInt.from_i64(date[unit])).add(remainder)
+            return Value.num(vm.dur_ratio(numerator, width)?)
+        }
+    } else if unit < 3 { fail vm.error(.Range, "relativeTo required") }
+    Value.num(vm.dur_ratio(ns, std.bigint.BigInt.from_i64(DUR_NS[unit]))?)
+}
+
+priv fn Vm.dur_round(mut vm: Vm, mut d: [f64; 10], options: Value) needs { hb.Host } fails { Stop } {
+    if options == UNDEF { fail vm.error(.Type, "duration round needs an argument") }
+    let obj = if options.is_str() { UNDEF } else { options }
+    vm.temporal_options(obj)?
+    let largest = vm.dur_unit(vm.temporal_field(obj, "largestUnit")?, true)?
+    let relative = vm.dur_relative(obj)?
+    let v = vm.temporal_field(obj, "roundingIncrement")?
+    let increment: i64 = 1
+    if v != UNDEF {
+        vm.root(v)
+        let n = vm.temporal_integer(v)?
+        if n < 1.0 || n > 1000000000.0 { fail vm.error(.Range, "invalid rounding increment") }
+        increment = n.to_i64()
+    }
+    let mode = vm.dur_mode(obj, "halfExpand")?
+    let arg = if options.is_str() { options } else { vm.temporal_field(obj, "smallestUnit")? }
+    let smallest = vm.dur_unit(arg, false)?
+    if smallest == 11 && largest == 11 { fail vm.error(.Range, "duration round needs a unit") }
+    if smallest == 11 { smallest = 9 }
+    if largest >= 10 { largest = std.num.min(dur_largest(d), smallest) }
+    if largest > smallest { fail vm.error(.Range, "invalid duration unit order") }
+    if smallest > 3 {
+        let max = DUR_NS[smallest - 1] / DUR_NS[smallest]
+        if increment >= max || max % increment != 0 { fail vm.error(.Range, "invalid rounding increment") }
+    } else if increment > 1 && largest != smallest { fail vm.error(.Range, "cannot balance calendar increment") }
+    let ns = vm.dur_elapsed(d, relative, false)?
+    d = [0.0; 10]
+    if relative is .Some(o) {
+        if !o.zoned && ns.is_zero() { return }
+        if largest <= 3 {
+            vm.dur_round_relative(mut d, o, ns, largest, smallest, increment, mode)?
+            return
+        }
+    } else if largest < 3 { fail vm.error(.Range, "relativeTo required") }
+    let rounded = vm.dur_round_ns(ns, DUR_NS[smallest], increment, mode)?
+    vm.dur_balance(mut d, rounded, largest)?
+}
+
+priv fn Vm.dur_round_relative(mut vm: Vm, mut d: [f64; 10], o: DurOrigin, ns: std.bigint.BigInt,
+    largest: u64, smallest: u64, increment: i64, mode: str) fails { Stop } {
+    let sign: i64 = if ns.is_neg() { -1 } else { 1 }
+    let date = vm.dur_date_part(o, ns, largest)?
+    let expanded = false
+    if smallest < 3 || (o.zoned && smallest == 3) {
+        let (rest, width, shifted) = vm.dur_window(o, ns, mut date, smallest, increment)?
+        expanded = shifted
+        let odd = (date[smallest] / increment) % 2 != 0
+        if rest.abs() == width || dur_expand(mode, sign < 0, odd, rest, width) {
+            date[smallest] += sign * increment
+            expanded = true
+        }
+    } else {
+        // A zoned day is a separate interval: half-even parity restarts at
+        // the day boundary, even in UTC. Plain days count toward the tick.
+        let days = date[3]
+        if !o.zoned { date[3] = 0 }
+        let start = vm.dur_boundary(o, date)?
+        if o.zoned && (smallest != 9 || increment != 1) { vm.dur_check_epoch(o, start.add(dur_days(sign)))? }
+        let rounded = vm.dur_round_ns(ns.sub(start), DUR_NS[smallest], increment, mode)?
+        vm.dur_balance(mut d, rounded, 3)?
+        date[3] += d[3].to_i64()
+        expanded = date[3].abs() > days.abs()
+    }
+    // An extra day may complete a week, month or year. Weeks never appear
+    // implicitly between months and days, nor bubble into months.
+    let unit = std.num.min(smallest, 3)
+    if expanded && smallest != 2 && unit > largest {
+        let end = vm.dur_boundary(o, date)?
+        while unit > largest {
+            unit -= 1
+            if unit == 2 && largest != 2 { continue }
+            let next = date
+            next[unit] += sign
+            for j in unit + 1..4 { next[j] = 0 }
+            if end.abs() < vm.dur_boundary(o, next)?.abs() { break }
+            date = next
+        }
+    }
+    for i in 0..4 { d[i] = date[i].to_f64() }
+}
