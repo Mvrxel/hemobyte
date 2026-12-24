@@ -1,5 +1,25 @@
 # Performance history
 
+## Round 1: sliding calls win, floating-point arithmetic regresses
+
+Two Opus interpreter loops competed on `7f7bb72`. Both stayed inside the interpreter for ordinary calls. The sliding window also handled object receivers in the loop. It cut call time by 34.3% versus full LTO alone, but took 14.2% longer on floats and 4.4% longer on integers. The fixed window regressed 17.8% on floats. Neither change landed. Next: reduce register pressure and retest on the expanded language implementation.
+
+| Median ms | Call | Closure | Property | Float | Array | Max MiB | Eight-task speed vs qjs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First (`87adcad`) | 43.02 | 70.30 | 72.89 | 54.40 | 115.57 | 10.46 | 1.191× |
+| Base (`7f7bb72`) | 41.87 | 71.09 | 75.20 | 54.30 | 116.27 | 10.55 | 1.167× |
+| Base + full LTO | 38.53 | 69.07 | 70.35 | 52.19 | 105.12 | 10.47 | 1.238× |
+| Fixed + full LTO | 29.69 | 45.62 | 66.18 | 61.45 | 106.99 | 10.50 | 1.313× |
+| Sliding + full LTO | 25.30 | 50.80 | 51.56 | 59.60 | 99.12 | 10.44 | 1.389× |
+| Expanded engine (`d03bd46`) | 44.55 | 73.18 | 77.46 | 54.95 | 119.69 | 12.46 | 1.091× |
+| QuickJS | 29.56 | 56.16 | 82.55 | 104.73 | 91.84 | 11.52 | 1.000× |
+| QuickJS-NG | 31.21 | 55.38 | 87.62 | 89.27 | 99.98 | 18.25 | 1.017× |
+| PsychoScript (adapted) | 58.53 | 152.71 | TypeError | 172.51 | 538.09 | 191.74 | unavailable |
+
+[Raw measurements](round01.json.gz) include startup, integer and loop, all 15 interleaved timings, p95, throughput, three RSS samples per pair, uncertainty and exact commands. The sliding loop had a 1.082–1.170× interval across all eight workloads against the full-LTO control. Its float interval crossed parity, but the separate worker profile found more instructions on that path. The load average was 0.86 at start; no concurrent build. The expanded engine paid a separate startup cost, 1.49 vs 0.96 ms for the first revision.
+
+Use `git archive` to unpack each revision separately. Build `shell.main` with `blood build --release`, adding `--lto full` only to the three labelled rows. For `fixed` or `slide`, apply the [fixed](round01-call.patch.gz) or [sliding](round01-single-loop.patch.gz) patch to an independent `7f7bb72` tree with `gzip -dc FILE | git apply -`. Use the binary names in `command` in the raw report. `native6b` is `d03bd46`. Both candidates passed 150 release tests and matched 516 of 517 core comparisons; both inherited a mapped arguments bug since fixed on main. The old base also failed the constructor register test.
+
 ## 87adcad: first executable, 2026-12-24
 
 Across these eight verified workloads, hemobyte ran at 1.172× QuickJS's speed (interval 1.109–1.214×), or 1.126× excluding startup. QuickJS-NG ran at 1.001× including startup. These programs exercise the core interpreter, not the full JavaScript language. No previous hemobyte baseline exists.

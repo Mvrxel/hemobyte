@@ -61,4 +61,20 @@ The [first measurements](results/README.md) put the engine at 1.172× QuickJS ov
 | `T-01a2a8c2-c5f8-76f3-819b-99deaa107fce` | JSON, family 7. RegExp constructor and execution, family 13. |
 | `T-01a2a8af-7408-71c9-b729-870f20c4033c` | Milestone evaluation delivered. Static module linking. |
 
-Both embedding prototypes passed host-only tests. Prefer a typed host for synchronous calls, with a bounded job pump and single-use pending tickets for asynchronous work. Validate with live JavaScript before committing to a public API. Keep independent comparison separate from optimization and published results.
+## Live integration
+
+At 17:09 UTC, 6 h 06 min remain. Latest verified engine: `f97f6c8`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
+
+| Revision | Smoke pass / fail / unsupported | New behavior |
+|---|---:|---|
+| `9171182` | 1248 / 238 / 592 | Native families, iterator and symbol protocols, collections, BigInt and host callbacks |
+| `7197b97` | 1364 / 174 / 540 | Promise jobs and host tickets, loop iteration, Reflect, RegExp including Unicode property escapes and v sets |
+| `cbbfcc2` | 1412 / 172 / 494 | Classes, ArrayBuffer, Unicode normalization and a native recursion limit |
+| `d03bd46` | 1563 / 172 / 343 | Spread, destructuring, public fields, static blocks, raw JSON and property cache guards |
+| `f97f6c8` | 1668 / 184 / 226 | Async functions, module graphs, early errors and forwarding `super(...args)` |
+
+These smoke runs had zero crashes or timeouts. `f97f6c8` passed 321 release and guarded tests. Differential including upstream: 233 matched, 15 differed, 10 unsupported. Known differences include prototype key order, math rounding and loop captures. All five mock agent workflows now pass. The async embedding example used actual host calls, handled missing input and ignored a cancelled reply. The independent comparison stays separate from optimization and published results.
+
+[Round 1 of 30](results/README.md), 17:01 UTC, 6 h 14 min left. Fixed and sliding loops on `7f7bb72` reached 1.313× and 1.389× QuickJS. Neither landed because floats regressed against the LTO control. The sliding owner is porting to `d03bd46` and investigating register pressure; the lead owns array appends. Keep current coverage and verify on the coordinator before accepting either.
+
+The owners above continue in these areas: A completed Unicode sets, B handles parser errors, C owns numeric codecs and DataView, and D delivered profiling. The heap owner delivered buffers and is working on weak collections. Property storage owns typed indexes, Math owns typed constructors and methods, and Object owns Proxy. Function owns private classes, the formatter owns spread with super, the lexer owns generators, and Promise owns async suspension. The module worker has a static linker and is adding dynamic import. The display worker handles Function source text and the number worker tagged templates. The embedding workers own a live async example and isolated runs. The latter addresses two milestone findings: a drained queue is not a completed run, and a limit on simultaneous tickets does not cap serial tool spending.
