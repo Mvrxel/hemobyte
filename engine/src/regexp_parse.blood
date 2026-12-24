@@ -49,6 +49,7 @@ struct ReParser {
     nodes: Vec<ReNode> = []
     kids: Vec<u32> = []
     sets: Vec<CharSet> = []
+    budget: RegexpBudget
 }
 
 priv const RE_EOF: u32 = 0xffff_ffff
@@ -56,6 +57,9 @@ const RE_INFINITY: u32 = 0xffff_ffff
 /// Nesting is recursion on the native stack, here and in the compiler.
 priv const RE_DEPTH_MAX: u32 = 500
 priv const RE_GROUPS_MAX: u32 = 65535
+/// A node and the lists its parent keeps it in.
+priv const NODE_BYTES: u64 = 2 * (std.mem.size_of<ReNode>() + 8)
+priv const NAMED_BYTES: u64 = 2 * (std.mem.size_of<ReNamed>() + std.mem.size_of<RegexpName>())
 
 priv fn ReParser.peek(p: ReParser, ahead: u64) -> u32 {
     let i = p.at + ahead
@@ -80,11 +84,13 @@ priv fn ReParser.diag(p: ReParser, kind: DiagKind, msg: str, at: u64) -> Diag {
 priv fn ReParser.syntax(p: ReParser, msg: str) -> Diag { p.diag(.Syntax, msg, p.at) }
 
 priv fn ReParser.node(mut p: ReParser, n: ReNode) -> u32 {
+    p.budget.spend(1, NODE_BYTES)
     p.nodes.push(n)
     (p.nodes.len() - 1).to_u32()
 }
 
 priv fn ReParser.set_node(mut p: ReParser, move s: CharSet) -> u32 {
+    p.budget.spend_set(s)
     p.sets.push(move s)
     p.node(.Set((p.sets.len() - 1).to_u32()))
 }
@@ -123,6 +129,7 @@ priv fn ReParser.disjunction(mut p: ReParser, depth: u32) -> u32 fails { Diag } 
     while true {
         let terms: Vec<u32> = []
         while true {
+            p.budget.check()?
             let c = p.peek(0)
             if c == RE_EOF || c == '|' || c == ')' { break }
             terms.push(p.term(depth)?)
@@ -178,6 +185,7 @@ priv fn ReParser.term(mut p: ReParser, depth: u32) -> u32 fails { Diag } {
 priv fn ReParser.char_node(mut p: ReParser, c: u32) -> u32 {
     if p.icase {
         let s = CharSet { spans: [Span { lo: c, hi: c }] }
+        p.budget.spend(s.case_work(), 0)
         let closed = s.close_case(p.unicode)
         if closed.spans.len() > 1 || closed.spans[0].lo != closed.spans[0].hi { return p.set_node(move closed) }
     }
@@ -255,6 +263,8 @@ priv fn ReParser.group(mut p: ReParser, depth: u32) -> u32 fails { Diag } {
         p.at += 1
         let at = p.at
         let name = p.group_name()?
+        // Equal names compare their paths as well.
+        p.budget.spend(p.named.len() * (8 + p.path.len()) / 128, NAMED_BYTES + p.path.len() * std.mem.size_of<ReTurn>())
         for other in p.named {
             if other.name.eq(name) && !are_exclusive(other.path, p.path) { fail p.diag(.Syntax, "duplicate group name", at) }
         }
@@ -366,6 +376,7 @@ priv fn ReParser.atom_escape(mut p: ReParser, depth: u32) -> u32 fails { Diag } 
         if !p.eat('<') { fail p.syntax("expecting group name") }
         let name = p.group_name()?
         let node = p.node(.Cat { first: 0, n: 0 })
+        p.budget.spend(1, 2 * std.mem.size_of<ReRef>())
         p.refs.push(ReRef { node, name: move name, icase: p.icase, at: start })
         return node
     }
@@ -373,7 +384,7 @@ priv fn ReParser.atom_escape(mut p: ReParser, depth: u32) -> u32 fails { Diag } 
         .One(x) => p.char_node(x)
         .Many(s) => {
             let set = s.clone()
-            set.normalize(p.icase, p.unicode)
+            set.normalize(p.icase, p.unicode, mut p.budget)
             p.class_node(move set, depth)?
         }
     }
@@ -487,10 +498,12 @@ priv fn ReParser.class(mut p: ReParser) -> ClassSet fails { Diag } {
     let invert = p.eat('^')
     let out = ClassSet { chars: CharSet.new() }
     while !p.eat(']') {
+        p.budget.spend(1, SPAN_BYTES)
+        p.budget.check()?
         let start = p.at
         let a = p.class_atom()?
         if p.peek(0) != '-' || p.peek(1) == ']' || p.peek(1) == RE_EOF {
-            out.add_atom(a)
+            out.add_atom(a, mut p.budget)
             continue
         }
         p.at += 1
@@ -500,12 +513,12 @@ priv fn ReParser.class(mut p: ReParser) -> ClassSet fails { Diag } {
             out.chars.add(lo, hi)
         } else {
             if p.unicode { fail p.diag(.Syntax, "invalid class range", start) }
-            out.add_atom(a)
+            out.add_atom(a, mut p.budget)
             out.chars.add('-', '-')
-            out.add_atom(b)
+            out.add_atom(b, mut p.budget)
         }
     }
-    out.normalize(p.icase, p.unicode)
+    out.normalize(p.icase, p.unicode, mut p.budget)
     if invert { out.chars = out.chars.inverted() }
     out
 }
@@ -517,8 +530,11 @@ priv fn ReParser.class_atom(mut p: ReParser) -> ReAtom fails { Diag } {
     if c == '\\' { p.escape(true)? } else { .One(c) }
 }
 
-priv fn ClassSet.add_atom(mut s: ClassSet, a: ReAtom) {
-    match a { .One(c) => s.chars.add(c, c), .Many(set) => s.add_set(set) }
+priv fn ClassSet.add_atom(mut s: ClassSet, a: ReAtom, mut budget: RegexpBudget) {
+    match a {
+        .One(c) => { budget.spend(1, SPAN_BYTES); s.chars.add(c, c) }
+        .Many(set) => { budget.spend(set.work(), set.bytes()); s.add_set(set) }
+    }
 }
 
 /// The rest of [...] with v: a union, or operands joined by && or by --. The result is normalized.
@@ -529,18 +545,21 @@ priv fn ReParser.class_v(mut p: ReParser, depth: u32) -> ClassSet fails { Diag }
     let out = ClassSet { chars: CharSet.new() }
     let first = true
     while !p.eat(']') {
+        p.budget.spend(1, SPAN_BYTES)
+        p.budget.check()?
         let at = p.at
         let a = p.operand(depth)?
         let op = p.peek(0)
         if first && (op == '&' || op == '-') && p.peek(1) == op {
-            out.add_atom(a)
-            out.normalize(p.icase, true)
+            out.add_atom(a, mut p.budget)
+            out.normalize(p.icase, true, mut p.budget)
             while !p.eat(']') {
+                p.budget.check()?
                 if !p.eat(op) || !p.eat(op) || p.peek(0) == '&' && op == '&' { fail p.syntax("invalid operation in regular expression") }
                 let b = ClassSet { chars: CharSet.new() }
-                b.add_atom(p.operand(depth)?)
-                b.normalize(p.icase, true)
-                out.keep(b, op == '&')
+                b.add_atom(p.operand(depth)?, mut p.budget)
+                b.normalize(p.icase, true, mut p.budget)
+                out.keep(b, op == '&', mut p.budget)
             }
             break
         }
@@ -549,9 +568,9 @@ priv fn ReParser.class_v(mut p: ReParser, depth: u32) -> ClassSet fails { Diag }
             p.at += 1
             let b = p.operand(depth)?
             if a is .One(lo) && b is .One(hi) && lo <= hi { out.chars.add(lo, hi) } else { fail p.diag(.Syntax, "invalid class range", at) }
-        } else { out.add_atom(a) }
+        } else { out.add_atom(a, mut p.budget) }
     }
-    out.normalize(p.icase, true)
+    out.normalize(p.icase, true, mut p.budget)
     if invert {
         if out.may_hold_strings { fail p.diag(.Syntax, "negated character class with strings in regular expression", start) }
         out.chars = out.chars.inverted()
@@ -570,6 +589,8 @@ priv fn ReParser.operand(mut p: ReParser, depth: u32) -> ReAtom fails { Diag } {
     while true {
         let end = p.eat('}')
         if end || p.eat('|') {
+            p.budget.spend(1, string_bytes(string))
+            p.budget.check()?
             out.add_string(std.mem.take(mut string))
             if end { return .Many(move out) }
             continue
@@ -594,6 +615,9 @@ priv fn is_class_punctuator(c: u32) -> bool {
     c == '&' || c == '!' || c == '#' || c == '%' || c == ',' || (c >= ':' && c <= '>') || c == '@' || c == '`' || c == '~'
 }
 
+/// Finding a name among all of them.
+priv const PROPERTY_WORK: u64 = 128
+
 /// The rest of \p{...} or \P{...}.
 priv fn ReParser.property(mut p: ReParser, negated: bool) -> ClassSet fails { Diag } {
     let start = p.at - 2
@@ -601,15 +625,18 @@ priv fn ReParser.property(mut p: ReParser, negated: bool) -> ClassSet fails { Di
     let name = p.property_word()
     let value: Option<str> = if p.eat('=') { .Some(p.property_word()) } else { .None }
     if !p.eat('}') { fail p.syntax("expecting '}'") }
+    p.budget.spend(PROPERTY_WORK, 0)
     if ClassSet.property(name, value) is .Some(found) {
         let set = found.clone()
+        p.budget.spend(set.work(), 0)
         // With v, case is ignored before the complement is taken, and without v after it.
-        if p.sets_mode { set.normalize(p.icase, true) }
+        if p.sets_mode { set.normalize(p.icase, true, mut p.budget) }
         if negated { set.chars = set.chars.inverted() }
         return set
     }
     if p.sets_mode && value is .None && ClassSet.string_property(name) is .Some(found) {
         if negated { fail p.diag(.Syntax, "negated property of strings in regular expression", start) }
+        p.budget.spend(2 * found.work(), found.bytes())
         return found.clone()
     }
     fail p.diag(.Syntax, "unknown unicode property", start)
@@ -653,11 +680,14 @@ priv fn reversed(s: [u32]) -> Vec<u32> {
 
 /// Strings from..to continue alike after any of `chars`.
 priv struct ReBranch { from: u64, to: u64, chars: CharSet }
+priv const BRANCH_BYTES: u64 = 2 * std.mem.size_of<ReBranch>() + SPAN_BYTES
 
 /// Matches the rest of sorted strings that agree before `at`. All strings that match at one place
 /// begin the longest of them, so going on before stopping tries longer ones first.
 priv fn ReParser.string_node(mut p: ReParser, strings: [Vec<u32>], at: u64, depth: u32) -> u32 fails { Diag } {
     if depth > RE_DEPTH_MAX { fail p.diag(.Limit, "regular expression nested too deeply", p.at) }
+    p.budget.spend(strings.len, 0)
+    p.budget.check()?
     let parts: Vec<u32> = []
     let next = at
     while next < strings[0].len() && strings[0][next] == strings[strings.len - 1][next] {
@@ -669,15 +699,17 @@ priv fn ReParser.string_node(mut p: ReParser, strings: [Vec<u32>], at: u64, dept
         let stops = strings[0].len() == next
         let i: u64 = if stops { 1 } else { 0 }
         while i < strings.len {
+            p.budget.check()?
             let c = strings[i][next]
             let end = i + 1
             while end < strings.len && strings[end][next] == c { end += 1 }
             let known = for b in mut branches {
-                if have_same_tails(strings[b.from..b.to], strings[i..end], next + 1) {
+                if have_same_tails(strings[b.from..b.to], strings[i..end], next + 1, mut p.budget) {
                     b.chars.add(c, c)
                     break true
                 }
             } else { false }
+            p.budget.spend(1, BRANCH_BYTES)
             if !known { branches.push(ReBranch { from: i, to: end, chars: CharSet { spans: [Span { lo: c, hi: c }] } }) }
             i = end
         }
@@ -685,7 +717,7 @@ priv fn ReParser.string_node(mut p: ReParser, strings: [Vec<u32>], at: u64, dept
         for b in branches {
             let chars = b.chars.clone()
             chars.normalize()
-            if p.icase { chars = chars.close_case(true) }
+            if p.icase { p.budget.spend(chars.case_work(), 0); chars = chars.close_case(true) }
             let head = p.set_node(move chars)
             let tail = p.string_node(strings[b.from..b.to], next + 1, depth + 1)?
             alternatives.push(p.list(if p.back { [tail, head] } else { [head, tail] }, false))
@@ -697,9 +729,11 @@ priv fn ReParser.string_node(mut p: ReParser, strings: [Vec<u32>], at: u64, dept
     p.list(parts, false)
 }
 
-priv fn have_same_tails(a: [Vec<u32>], b: [Vec<u32>], at: u64) -> bool {
+priv fn have_same_tails(a: [Vec<u32>], b: [Vec<u32>], at: u64, mut budget: RegexpBudget) -> bool {
+    budget.spend(1, 0)
     if a.len != b.len { return false }
     for i in 0..a.len {
+        budget.spend(a[i].len() / 32, 0)
         if a[i].len() != b[i].len() { return false }
         for j in at..a[i].len() { if a[i][j] != b[i][j] { return false } }
     }
@@ -711,10 +745,13 @@ priv fn have_same_tails(a: [Vec<u32>], b: [Vec<u32>], at: u64) -> bool {
 priv fn ReParser.resolve_names(mut p: ReParser) fails { Diag } {
     for i in 0..p.refs.len() {
         let first = p.kids.len()
+        p.budget.spend(1 + p.named.len() / 16, 0)
+        p.budget.check()?
         for j in 0..p.named.len() {
             if !p.named[j].name.eq(p.refs[i].name) { continue }
             let back = p.node(.Back { group: p.named[j].group, icase: p.refs[i].icase })
             p.kids.push(back)
+            p.budget.check()?
         }
         if p.kids.len() == first { fail p.diag(.Syntax, "group name not defined", p.refs[i].at) }
         p.nodes[p.refs[i].node.to_u64()] = .Cat { first: first.to_u32(), n: (p.kids.len() - first).to_u32() }

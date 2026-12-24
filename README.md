@@ -29,7 +29,7 @@ build/hemobyte bench/closure.js
 build/hemobyte --steps 10000 -e 'while (true) {}'
 ```
 
-The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time. Compiling has a budget of the same size, where a step pays for 64 bytes of source. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` loads a module and reports an error if top-level `await` never settles. The CLI resolves static and dynamic imports beginning with `./` or `../` relative to the importing file.
+The first three examples print `42`, `42`, and the three counter results. The last one exits 1 with `InternalError: interrupted`. The step budget limits execution, not elapsed time. Compiling has a budget of the same size, where a step pays for 64 bytes of source. Regular expressions draw on it for what they expand to, such as the ranges of `\p{L}`, whether they are literals or made at run time. The CLI exits 2 with `UnsupportedError` for explicitly unsupported features. `-m FILE` loads a module and reports an error if top-level `await` never settles. The CLI resolves static and dynamic imports beginning with `./` or `../` relative to the importing file.
 
 Pass inputs as arguments instead of interpolating them into JavaScript. `build/hemobyte -e 'print(scriptArgs.join(" / "))' one 'two words'` prints `one / two words`. With a script or module file, `scriptArgs[0]` holds the path as typed and inputs start at index 1. The shell also exposes `performance.now()` in monotonic milliseconds. Neither helper is installed in embedded VMs.
 

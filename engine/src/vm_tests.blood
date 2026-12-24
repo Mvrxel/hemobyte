@@ -275,6 +275,41 @@ test "every prepared script compiles on a new step budget and leaves running cod
     }
 }
 
+test "patterns draw on the compile budget wherever they are compiled" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000 })
+        // Each property in a set takes 45 steps. The script itself needs few.
+        let s = "var p = '\\\\p{L}', s = '[' + p.repeat(10) + ']', i;"
+        for halts in [
+            "try { /[${"\\p{L}".repeat(200)}]/v } catch {}"
+            "try { new RegExp('[' + p.repeat(200) + ']', 'v') } catch {}"
+            "try { 'a'.match({ toString: () => p.repeat(400) }) ; RegExp(p.repeat(400), 'u') } catch {}"
+            // What a rejected pattern took is spent as well.
+            "for (i = 0; i < 3; i++) try { new RegExp(s + '(', 'v') } catch {}"
+            "for (i = 0; i < 3; i++) try { Function('/' + s + '/v; (') } catch {}"
+        ] {
+            assert (try vm.eval(std.bytes.of_str("$s$halts"), "t.js", false)) is .Err(.Halted(.Steps))
+            assert vm.eval(std.bytes.of_str("$s RegExp(s, 'v').test('a') && /^[\\p{L}]$/u.test('b')"), "t.js", false)? == hb.TRUE
+        }
+        let _ = vm.eval(std.bytes.of_str("$s for (i = 0; i < 3; i++) { try { new RegExp('(', 'v') } catch {} try { Function('/a/v; (') } catch {} }"), "t.js", false)?
+    }
+}
+
+test "a pattern is refused before it outgrows the memory limit, and garbage does not count against it" {
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { memory_bytes: 3000000, gc_stress })
+            let e = try vm.eval(std.bytes.of_str("if (0) /[${"\\p{L}".repeat(400)}]/v"), "t.js", false)
+            assert e is .Err(e) && vm.describe(e) == "InternalError: out of memory\n    at t.js:1:8"
+            let caught = "try { new RegExp('[' + '\\\\p{L}'.repeat(400) + ']', 'v') } catch (e) { var said = String(e) } said === 'InternalError: out of memory'"
+            assert vm.eval(std.bytes.of_str(caught), "t.js", false)? == hb.TRUE
+            // This garbage is made after the last safe point. Nothing else holds the pattern or the flags.
+            let emoji = "new RegExp('\\\\p{RGI_' + 'Emoji}', { toString: () => 'x'.repeat(2500000) && 'g' + 'v' }).test('\\u{1f600}')"
+            assert vm.eval(std.bytes.of_str(emoji), "t.js", false)? == hb.TRUE
+        }
+    }
+}
+
 test "a step limit stops code that catches everything, and each eval gets a new budget" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { steps: 1000 })

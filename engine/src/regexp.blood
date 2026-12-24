@@ -89,21 +89,50 @@ pub fn RegexpWork.new() -> RegexpWork { RegexpWork { caps: [], stack: [] } }
 
 // Compiling
 
+/// What compiling may still take. One character of a pattern is one unit of work, and so is each span, string and
+/// node that it expands to. Bytes are never given back, except those of short-lived copies, which are not counted.
+@derive(Copy)
+pub struct RegexpBudget { work: u64 = std.u64.MAX, room: u64 = std.u64.MAX }
+
+/// Goes down to zero, for the next check to find.
+fn RegexpBudget.spend(mut b: RegexpBudget, work: u64, bytes: u64) {
+    b.work -= std.num.min(work, b.work)
+    b.room -= std.num.min(bytes, b.room)
+}
+fn RegexpBudget.check(b: RegexpBudget) fails { Diag } {
+    if b.work == 0 { fail Diag { kind: .Steps, msg: "interrupted", at: 0 } }
+    if b.room == 0 { fail out_of_memory() }
+}
+
+/// For a set in the result: with its class, its bitmap and its spans once more.
+fn RegexpBudget.spend_set(mut b: RegexpBudget, s: CharSet) {
+    b.spend(16 + s.spans.len(), 2 * (std.mem.size_of<CharSet>() + std.mem.size_of<ReClass>() + 40 + s.spans.len() * SPAN_BYTES))
+}
+
+// Twice their size, because a table doubles as it grows.
+const SPAN_BYTES: u64 = 2 * std.mem.size_of<Span>()
+/// The most instructions that a node other than Repeat becomes.
+priv const NODE_OPS: u64 = 2
+priv const REPEAT_BYTES: u64 = 2 * (4 * std.mem.size_of<ReOp>() + std.mem.size_of<ReLoop>())
+
 priv struct ReBuild {
     nodes: Vec<ReNode>
     kids: Vec<u32>
     sets: Vec<CharSet>
     unicode: bool
     slots: u32
+    budget: RegexpBudget
     ops: Vec<ReOp> = []
     runs: Vec<ReRun> = []
     loops: Vec<ReLoop> = []
 }
 
 /// Diag.at is a code unit offset into `pattern`, or into `flags` when they are the error.
-/// Limit is not a JS SyntaxError.
-pub fn Regexp.compile(pattern: Text, flags: Text) -> Regexp fails { Diag } {
+/// Limit and Steps are not JS SyntaxErrors. What a failed compilation took is spent as well.
+pub fn Regexp.compile(pattern: Text, flags: Text, mut budget: RegexpBudget) -> Regexp fails { Diag } {
     let bits = parse_flags(flags)?
+    budget.spend(pattern.len(), pattern.len() * 4)
+    budget.check()?
     let unicode = bits & (RE_U | RE_V) != 0
     let src: Vec<u32> = Vec.with_capacity(pattern.len())
     let i: u64 = 0
@@ -118,16 +147,20 @@ pub fn Regexp.compile(pattern: Text, flags: Text) -> Regexp fails { Diag } {
     }
     let p = ReParser {
         src: move src, at: 0, unicode, sets_mode: bits & RE_V != 0, icase: bits & RE_I != 0, multiline: bits & RE_M != 0, dotall: bits & RE_S != 0
-        has_names: false, total: 1
+        has_names: false, total: 1, budget
     }
-    let root = p.pattern()?
+    let root = try p.pattern()
+    budget = p.budget
+    let root = root?
     let ReParser { nodes, kids, sets, named, groups, .. } = move p
-    let b = ReBuild { nodes: move nodes, kids: move kids, sets: move sets, unicode, slots: groups * 2 }
-    b.emit(root, false)
+    let b = ReBuild { nodes: move nodes, kids: move kids, sets: move sets, unicode, slots: groups * 2, budget }
+    let done = try b.emit(root, false)
+    budget = b.budget
+    done?
     b.ops.push(.Match)
     let names: Vec<RegexpName> = []
     for x in named { names.push(RegexpName { name: x.name.clone(), group: x.group }) }
-    ReBuild.finish(move b, bits, groups, move names)
+    ReBuild.finish(move b, bits, groups, move names, mut budget)?
 }
 
 priv fn parse_flags(flags: Text) -> u32 fails { Diag } {
@@ -151,7 +184,8 @@ priv fn ReBuild.hole(mut b: ReBuild) -> u64 {
     b.ops.len() - 1
 }
 
-priv fn ReBuild.may_be_empty(b: ReBuild, node: u32) -> bool {
+priv fn ReBuild.may_be_empty(mut b: ReBuild, node: u32) -> bool {
+    b.budget.spend(1, 0)
     match b.nodes[node.to_u64()] {
         .Char(_) | .Set(_) => false
         .Cat { first, n } => {
@@ -175,12 +209,15 @@ priv fn ReBuild.by_point(b: ReBuild, set: u32) -> bool {
 }
 
 priv fn ReBuild.new_set(mut b: ReBuild, move s: CharSet) -> u32 {
+    b.budget.spend_set(s)
     b.sets.push(move s)
     (b.sets.len() - 1).to_u32()
 }
 
 /// Lookbehind matches right to left, so `back` reverses sequences and swaps group ends.
-priv fn ReBuild.emit(mut b: ReBuild, node: u32, back: bool) {
+priv fn ReBuild.emit(mut b: ReBuild, node: u32, back: bool) fails { Diag } {
+    b.budget.spend(1, 2 * NODE_OPS * std.mem.size_of<ReOp>())
+    b.budget.check()?
     match b.nodes[node.to_u64()] {
         .Char(c) => {
             if c > 0xffff {
@@ -202,7 +239,7 @@ priv fn ReBuild.emit(mut b: ReBuild, node: u32, back: bool) {
         .Cat { first, n } => {
             for i in 0..n {
                 let kid = b.kids[(if back { first + n - 1 - i } else { first + i }).to_u64()]
-                b.emit(kid, back)
+                b.emit(kid, back)?
             }
         }
         .Alt { first, n } => {
@@ -210,36 +247,37 @@ priv fn ReBuild.emit(mut b: ReBuild, node: u32, back: bool) {
             for i in 0..n - 1 {
                 let split = b.hole()
                 let kid = b.kids[(first + i).to_u64()]
-                b.emit(kid, back)
+                b.emit(kid, back)?
                 jumps.push(b.hole())
                 b.ops[split] = .Split(b.here())
             }
             let kid = b.kids[(first + n - 1).to_u64()]
-            b.emit(kid, back)
+            b.emit(kid, back)?
             for j in jumps { b.ops[j] = .Jump(b.here()) }
         }
         .Group { index, body } => {
             b.ops.push(.Save(if back { index * 2 + 1 } else { index * 2 }))
-            b.emit(body, back)
+            b.emit(body, back)?
             b.ops.push(.Save(if back { index * 2 } else { index * 2 + 1 }))
         }
         .Look { ahead, negative, body } => {
             let slot = b.slots
             b.slots += 2
             let look = b.hole()
-            b.emit(body, !ahead)
+            b.emit(body, !ahead)?
             b.ops.push(.LookEnd { slot, negative })
             b.ops[look] = .Look { slot, after: b.here(), negative }
         }
         .At(at) => b.ops.push(.At(at))
         .Back { group, icase } => b.ops.push(if back { .BackBack { group, icase } } else { .Back { group, icase } })
-        .Repeat { body, min, max, lazy, from, to } => b.emit_repeat(body, min, max, lazy, from, to, back)
+        .Repeat { body, min, max, lazy, from, to } => b.emit_repeat(body, min, max, lazy, from, to, back)?
     }
 }
 
-priv fn ReBuild.emit_repeat(mut b: ReBuild, body: u32, min: u32, max: u32, lazy: bool, from: u32, to: u32, back: bool) {
+priv fn ReBuild.emit_repeat(mut b: ReBuild, body: u32, min: u32, max: u32, lazy: bool, from: u32, to: u32, back: bool) fails { Diag } {
     if max == 0 { return }
-    if min == 1 && max == 1 { b.emit(body, back); return }
+    b.budget.spend(1, REPEAT_BYTES)
+    if min == 1 && max == 1 { b.emit(body, back)?; return }
     if !back {
         let set: Option<u32> = match b.nodes[body.to_u64()] {
             .Set(set) => .Some(set)
@@ -259,7 +297,7 @@ priv fn ReBuild.emit_repeat(mut b: ReBuild, body: u32, min: u32, max: u32, lazy:
         let slot = b.slots
         if from != to && max != 1 { b.ops.push(.Forget { from: from * 2, to: to * 2 }) }
         if empty { b.slots += 1; b.ops.push(.Save(slot)) }
-        b.emit(body, back)
+        b.emit(body, back)?
         if empty { b.ops.push(.Moved(slot)) }
         if max != 1 { b.ops.push(.Jump(split.to_u32())) }
         // A lazy loop leaves first, so its choice is the body.
@@ -272,7 +310,7 @@ priv fn ReBuild.emit_repeat(mut b: ReBuild, body: u32, min: u32, max: u32, lazy:
     if min == 1 && max == RE_INFINITY && !empty {
         let top = b.here()
         if from != to { b.ops.push(.Forget { from: from * 2, to: to * 2 }) }
-        b.emit(body, back)
+        b.emit(body, back)?
         if lazy { b.ops.push(.Split(top)) } else { b.ops.push(.SplitTo(top)) }
         return
     }
@@ -284,19 +322,19 @@ priv fn ReBuild.emit_repeat(mut b: ReBuild, body: u32, min: u32, max: u32, lazy:
     b.ops.push(.Loop(id.to_u32()))
     if empty { b.ops.push(.Save(slot + 1)) }
     if from != to { b.ops.push(.Forget { from: from * 2, to: to * 2 }) }
-    b.emit(body, back)
+    b.emit(body, back)?
     b.ops.push(.Again(id.to_u32()))
     b.loops[id].after = b.here()
 }
 
 /// What the units at some position must look like for the instructions there to match.
-priv struct ReFirst { set: CharSet, any: bool, at_end: bool, fuel: u32 }
+priv struct ReFirst { set: CharSet, any: bool, at_end: bool, fuel: u32, most: u64 }
 
-/// A superset: it looks through assertions and gives up on long searches.
+/// A superset: it looks through assertions and gives up on long searches and on more than `most` spans.
 priv fn ReBuild.first(b: ReBuild, start: u32, mut out: ReFirst) {
     let pc = start.to_u64()
     while !out.any {
-        if out.fuel == 0 { out.any = true; return }
+        if out.fuel == 0 || out.set.spans.len() >= out.most { out.any = true; return }
         out.fuel -= 1
         match b.ops[pc] {
             .Unit(c) => { out.set.add(c, c); return }
@@ -335,20 +373,25 @@ priv fn ReFirst.add_points(mut f: ReFirst, s: CharSet) {
     if s.overlaps(0x1_0000, CHAR_MAX) { f.set.add(0xd800, 0xdbff) }
 }
 
-priv fn ReBuild.first_from(b: ReBuild, start: u32) -> ReFirst {
-    let out = ReFirst { set: CharSet.new(), any: false, at_end: false, fuel: 256 }
+priv fn ReBuild.first_from(mut b: ReBuild, start: u32) -> ReFirst {
+    let most = std.num.min(b.budget.work, b.budget.room / SPAN_BYTES)
+    let out = ReFirst { set: CharSet.new(), any: false, at_end: false, fuel: 256, most }
     b.first(start, mut out)
+    b.budget.spend(((256 - out.fuel) / 8).to_u64() + out.set.spans.len(), 0)
     out.set.normalize()
     out
 }
 
-priv fn ReBuild.finish(move b: ReBuild, flags: u32, groups: u32, move names: Vec<RegexpName>) -> Regexp {
+priv fn ReBuild.finish(move b: ReBuild, flags: u32, groups: u32, move names: Vec<RegexpName>, mut budget: RegexpBudget) -> Regexp fails { Diag } {
     for pc in 0..b.ops.len() {
         if b.ops[pc] is .Run(i) {
             let run = b.runs[i.to_u64()]
             let follow = b.first_from((pc + 1).to_u32())
+            b.budget.spend(b.sets[run.set.to_u64()].spans.len(), 0)
+            budget = b.budget
+            budget.check()?
             if follow.any { continue }
-            let inside = ReFirst { set: CharSet.new(), any: false, at_end: false, fuel: 0 }
+            let inside = ReFirst { set: CharSet.new(), any: false, at_end: false, fuel: 0, most: 0 }
             inside.add_points(b.sets[run.set.to_u64()])
             let disjoint = true
             for x in inside.set.spans { if follow.set.overlaps(x.lo, x.hi) { disjoint = false } }
@@ -358,6 +401,8 @@ priv fn ReBuild.finish(move b: ReBuild, flags: u32, groups: u32, move names: Vec
     }
     let first = b.first_from(0)
     let start = if first.any { RE_NONE } else { b.new_set(first.set.clone()) }
+    budget = b.budget
+    budget.check()?
     let anchor: u64 = 0
     while b.ops[anchor] is .Save(_) { anchor += 1 }
     let anchored = b.ops[anchor] is .At(.Start)

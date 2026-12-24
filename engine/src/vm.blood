@@ -59,7 +59,7 @@ pub struct Vm {
     top: u64           // first stack slot no frame uses
     high: u64          // highest top since the last collection; slots from there on are UNDEF
     fuel: u64          // steps left in this eval
-    compile_fuel: u64  // compiling a long script does not consume its execution steps
+    compile_fuel: u64  // bytes of source left to compile, which does not consume execution steps
     cancelled: bool = false  // cause of this turn's interrupt, never used to describe a stored error
     depth: u32         // nested interpreter entries, native calls and bound calls on the Blood stack
     random_state: u64 = 0
@@ -116,7 +116,7 @@ pub fn Vm.new(limits: Limits) -> Vm {
         heap: Heap.new(0u64), limits
         protos: Protos { object: NULL, function: NULL, array: NULL, string: NULL, number: NULL, boolean: NULL, symbol: NULL, bigint: NULL, error: NULL, errors: Vec.filled(ERR_KINDS.len(), NULL) }
         global_object: UNDEF, thrower: UNDEF, lexicals: Map.new(), scripts: [], missing: Map.new(), missing_keys: []
-        top: 0u64, high: 0u64, fuel: limits.fuel(), compile_fuel: limits.fuel(), depth: 0u32, line: std.bytes.Bytes.new()
+        top: 0u64, high: 0u64, fuel: limits.fuel(), compile_fuel: limits.compile_fuel(), depth: 0u32, line: std.bytes.Bytes.new()
     }
     // The realm is built before the limits apply, so nothing here can fail.
     let built = try vm.build()
@@ -162,7 +162,7 @@ pub struct PreparedScript { priv root: Handle }
 /// Compile script source without running any declarations or guest code.
 pub fn Vm.prepare(mut vm: Vm, move src: Vec<u8>, name: str) -> PreparedScript fails { EvalError } {
     if vm.heap.wants_collect() { vm.collect() }
-    vm.compile_fuel = vm.limits.fuel()
+    vm.compile_fuel = vm.limits.compile_fuel()
     let (entry, _) = vm.compile_source(move src, name, false)?
     // A private closure keeps the entry, its children and source alive through the normal code tracer.
     // It never runs as a function: the script gets a fresh global frame on every invocation.
@@ -191,7 +191,7 @@ fn Vm.begin_eval(mut vm: Vm) needs { hb.Host } fails { EvalError } {
     // A load that ran out of memory left garbage, and only running code would collect it.
     if vm.heap.wants_collect() { vm.collect() }
     vm.fuel = vm.limits.fuel()
-    vm.compile_fuel = vm.fuel
+    vm.compile_fuel = vm.limits.compile_fuel()
 }
 fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value fails { EvalError } {
     if result is .Err(.Halted(_)) { vm.cancel_pending() }
@@ -264,19 +264,18 @@ fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> 
 /// Parse, resolve, emit and verify. The last function is the program. Precondition: a safe point.
 /// A refusal leaves only unreachable strings and atoms, never partial code or sites.
 fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, module: bool, params_end: u32, env: Option<Env>) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
-    // The work grows with the source, so its length pays for all of it at once, at the rate JSON.parse uses.
-    let steps = script.src.len() / 64u64
-    if steps > vm.compile_fuel { fail Diag { kind: .Steps, msg: "interrupted", at: 0u32 } }
-    vm.compile_fuel -= steps
+    // The work grows with the source, so its length pays at once for all of it except what patterns expand to.
+    if script.src.len() > vm.compile_fuel { fail Diag { kind: .Steps, msg: "interrupted", at: 0u32 } }
+    vm.compile_fuel -= script.src.len()
     // Garbage must not take the room of the tree, which seldom needs more than 64 bytes for one of the source.
     let script_bytes = script.heap_bytes()
     if vm.heap.stress || !vm.heap.fits(script_bytes + script.src.len() * 64u64) { vm.collect() }
     if !vm.heap.fits(script_bytes) { fail out_of_memory() }
     let room = vm.heap.limit - vm.heap.bytes - script_bytes
-    let tree = parse_program(move src, module, params_end, room, env)?
+    let tree = parse_program(move src, module, params_end, room, env, mut vm.compile_fuel)?
     let (after, protos) = emit(move tree, module) catch { d => {
         if d.msg != TOO_MANY_REGISTERS { fail d }
-        let tree = parse_program(script.src.clone(), module, params_end, room, env)?
+        let tree = parse_program(script.src.clone(), module, params_end, room, env, mut vm.compile_fuel)?
         emit(move tree, module, false)?
     } }
     let need = script_bytes + load_bytes(protos, after)

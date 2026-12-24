@@ -93,17 +93,28 @@ priv fn rx_text(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } 
 
 /// A matcher from Heap.add_matcher. Root it before anything that can run JS.
 priv fn rx_compile(mut vm: Vm, pattern: Value, flags: Value) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
     let f = rx_text(mut vm, flags)?
+    vm.root(f)
     let _ = vm.text(pattern)
     let _ = vm.text(f)
-    let re = Regexp.compile(vm.heap.flat(pattern), vm.heap.flat(f)) catch {
-        Diag { kind, msg, .. } => {
-            match kind {
-                .Syntax => fail vm.error(.Syntax, msg)
-                .Unsupported => fail vm.unsupported(msg)
-                .Limit => fail vm.error(.Internal, msg)
-                .Steps => fail Stop.Halt(.Steps)
-            }
+    let budget = RegexpBudget { work: vm.compile_fuel, room: vm.heap.limit - std.num.min(vm.heap.bytes, vm.heap.limit) }
+    let re = try Regexp.compile(vm.heap.flat(pattern), vm.heap.flat(f), mut budget)
+    if budget.room == 0 {
+        // Garbage may have taken the room.
+        vm.collect()
+        budget.room = vm.heap.limit - std.num.min(vm.heap.bytes, vm.heap.limit)
+        re = try Regexp.compile(vm.heap.flat(pattern), vm.heap.flat(f), mut budget)
+    }
+    vm.compile_fuel = budget.work
+    let re = match move re {
+        .Ok(r) => move r
+        .Err(d) => match d.kind {
+            .Syntax => fail vm.error(.Syntax, d.msg)
+            .Unsupported => fail vm.unsupported(d.msg)
+            .Limit => fail vm.error(.Internal, d.msg)
+            .Steps => fail Stop.Halt(.Steps)
         }
     }
     vm.heap.add_matcher(move re) catch { Full {} => fail vm.full() }

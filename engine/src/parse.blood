@@ -24,6 +24,7 @@ pub struct Parser {
     hoists: Vec<Ref>           // this function's block functions that may also become a var
     later: Vec<Diag>           // the first construct that was checked but has no code generation
     adds_vars: bool = false    // a direct eval or `with` can affect name lookup here
+    fuel: u64                  // for the work of checking regular expressions, see RegexpBudget
 }
 
 const MAX_NESTING: u32 = 600u32
@@ -243,12 +244,13 @@ fn Parser.implicit(mut p: Parser, kind: Nk, name: u32, at: u32) -> u32 {
 // Program
 
 pub fn parse(move src: Vec<u8>, module: bool) -> Tree fails { Diag } {
-    parse_program(move src, module, NO_ID, std.u64.MAX, .None)?
+    let fuel = std.u64.MAX
+    parse_program(move src, module, NO_ID, std.u64.MAX, .None, mut fuel)?
 }
 
 /// A Function constructor supplies the byte offset of its generated `)` instead of NO_ID.
 /// Fails before the tree, or later the code, takes much more than `room` bytes.
-fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64, env: Option<Env>) -> Tree fails { Diag } {
+fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64, env: Option<Env>, mut fuel: u64) -> Tree fails { Diag } {
     let lex = Lexer.new(move src)?
     lex.module = module
     let p = Parser {
@@ -257,7 +259,7 @@ fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64, en
         refs: [], stack: [], labels: [], index: Map.new<u64, u32>()
         scope: NO_ID, fun: 0u32, assigns: 0u32, depth: 0u32, label_run: 0u64, cover: NO_ID
         strict: module, module, no_in: false, in_loop: false, in_switch: false, class_depth: 0u32, private_refs: []
-        suspended: NO_ID, await_name: NO_ID, start: NO_ID, hoists: [], later: []
+        suspended: NO_ID, await_name: NO_ID, start: NO_ID, hoists: [], later: [], fuel
     }
     p.tree.funs.push(Fun {
         flags: if module { CF_STRICT | CF_ASYNC } else { 0u32 }, name: NO_ID, parent: NO_ID, scope: 0u32, at: 0u32, end: 0u32
@@ -265,6 +267,17 @@ fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64, en
     })
     let _ = p.open(.Function)
     if env is .Some(around) { p.surround(around)? }
+    let done = try p.program(params_end)
+    fuel = p.fuel
+    done?
+    let used = p.heap_bytes()
+    p.tree.room -= std.num.min(used, room)
+    let Parser { tree, lex, .. } = move p
+    let Lexer { texts, nums, src, .. } = move lex
+    Tree { texts: move texts, nums: move nums, src: move src, ..move tree }
+}
+
+fn Parser.program(mut p: Parser, params_end: u32) fails { Diag } {
     p.tok = p.scan()?
     let mark = p.stack.len()
     if params_end == NO_ID {
@@ -284,11 +297,6 @@ fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64, en
     if p.tree.links.at != NO_ID { p.resolve_module()? }
     if p.class_depth != 0u32 { p.resolve_outer_private()? }
     p.resolve()?
-    let used = p.heap_bytes()
-    p.tree.room -= std.num.min(used, room)
-    let Parser { tree, lex, .. } = move p
-    let Lexer { texts, nums, src, .. } = move lex
-    Tree { texts: move texts, nums: move nums, src: move src, ..move tree }
 }
 
 /// Look ahead over the leading string statements for "use strict", and return whether it is there.

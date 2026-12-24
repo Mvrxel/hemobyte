@@ -4,7 +4,8 @@ namespace hb
 priv fn run(pattern: Text, flags: str, input: Text, start: u64) -> str {
     let work = RegexpWork.new()
     let steps: u64 = 100000
-    let re = match try Regexp.compile(pattern, Text.from_utf8(flags) ?? .Latin1([])) {
+    let budget = RegexpBudget {}
+    let re = match try Regexp.compile(pattern, Text.from_utf8(flags) ?? .Latin1([]), mut budget) {
         .Ok(re) => re
         .Err(d) => return "${d.kind} at ${d.at}"
     }
@@ -111,7 +112,8 @@ test "RegExp shares a group name only between alternatives" {
     assert rx("(?:(?:(?<a>x)|(?<a>y))\\k<a>){2}", "", "xxyy") == "0-4 _ 2-3"
     assert rx("(?<a>x)(?<a>y)", "", "xy") == "DiagKind.Syntax at 10"
     assert rx("(?<a>.)\\k<b>", "", "a") == "DiagKind.Syntax at 7"
-    let re = Regexp.compile(Text.from_utf8("(.)(?<\\u{1d49c}é>.)")?, Text.from_utf8("")?)?
+    let budget = RegexpBudget {}
+    let re = Regexp.compile(Text.from_utf8("(.)(?<\\u{1d49c}é>.)")?, Text.from_utf8("")?, mut budget)?
     assert re.names.len() == 1
     assert re.names[0].group == 2
     assert re.names[0].name.eq(Text.from_utf8("𝒜é")?)
@@ -181,8 +183,40 @@ test "RegExp tells limits from syntax errors" {
     assert rx(classes, "v", "").starts_with("DiagKind.Limit")
 }
 
+priv fn compiles(pattern: str, flags: str, work: u64, room: u64) -> str {
+    let budget = RegexpBudget { work, room }
+    match try Regexp.compile(Text.from_utf8(pattern) ?? .Latin1([]), Text.from_utf8(flags) ?? .Latin1([]), mut budget) { .Ok(_) => "ok", .Err(d) => "${d.kind}" }
+}
+
+test "RegExp compilation spends steps and memory on what a pattern expands to" {
+    // No string has the tail of another, so each is compared with all before it.
+    let strings = ""
+    for i in 0..400 { strings.push("\\u{${5000 + i}}\\u{${6000 + i}}|") }
+    // Whether each needs more than 1,000 steps, and more than a million bytes.
+    for (pattern, flags, long, large) in [
+        ("[${"\\p{L}".repeat(200)}]", "v", true, true)
+        ("[\\p{L}${"--a".repeat(100)}]", "v", true, false)
+        ("[\\q{$strings}]", "v", true, false)
+        ("[${"\\p{RGI_Emoji}".repeat(4)}]", "v", true, true)
+        ("[^\\p{L}]".repeat(100), "iu", true, true)
+        ("${"(?<a>)|".repeat(300)}${"\\k<a>".repeat(300)}", "", true, true)
+        ("${"(?:".repeat(400)}${"(?<a>)|".repeat(400)}b${")".repeat(400)}", "", true, true)
+        ("${"(?:".repeat(400)}${"a*".repeat(400)}${")*".repeat(400)}", "", true, false)
+        ("a*".repeat(1000), "", true, false)
+        ("${"(?:".repeat(400)}${"()".repeat(400)}${")+".repeat(400)}", "", true, false)
+        (".".repeat(3500), "", true, true)
+        ("a".repeat(9000), "", false, true)
+        ("a{9999}".repeat(1000), "", false, false)
+    ] {
+        assert compiles(pattern, flags, std.u64.MAX, std.u64.MAX) == "ok"
+        assert compiles(pattern, flags, 64000, std.u64.MAX) == (if long { "DiagKind.Steps" } else { "ok" })
+        assert compiles(pattern, flags, std.u64.MAX, 1000000) == (if large { "DiagKind.Limit" } else { "ok" })
+    }
+}
+
 test "RegExp stops at its step budget and reports what it used" {
-    let re = Regexp.compile(Text.from_utf8("(?:a|a)*b")?, Text.from_utf8("")?)?
+    let budget = RegexpBudget {}
+    let re = Regexp.compile(Text.from_utf8("(?:a|a)*b")?, Text.from_utf8("")?, mut budget)?
     let input = Text.from_utf8("a".repeat(40))?
     let work = RegexpWork.new()
     let steps: u64 = 1000
