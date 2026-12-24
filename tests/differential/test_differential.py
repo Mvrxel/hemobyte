@@ -134,6 +134,7 @@ class DifferentialTest(unittest.TestCase):
             ('print("a");', 'touch leaked; exec $qjs "$@"', "mismatch", ["files"]),
             ('print("a");', '$qjs "$@"; kill -SEGV $$', "crash", ["status", "exit", "signal"]),
             ('print("a");', '$qjs "$@"; exit 101', "crash", ["exit"]),
+            ('print("a");', '$qjs "$@"; echo "blood failure: trap" >&2; exit 1', "crash", ["exit", "error"]),
             ('print("a");', '$qjs "$@"; sleep 60', "timeout", ["status", "exit"]),
             ('print("a");', 'yes', "output_limit", ["status", "exit", "stdout"]),
             ('print("a");', unsupported.format("classes", 2), "unsupported",
@@ -185,7 +186,7 @@ class DifferentialTest(unittest.TestCase):
 
     def test_unreliable_references_are_inconclusive(self):
         source = 'print("a");'
-        for body in ("kill -SEGV $$", "echo $RANDOM$RANDOM", "sleep 60"):
+        for body in ("kill -SEGV $$", "exit 101", "echo $RANDOM$RANDOM", "sleep 60"):
             with self.subTest(body):
                 reference = self.engine(body)
                 result = self.compare_one(source, QJS, "--reference", reference, "--timeout", 1)
