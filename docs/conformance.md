@@ -11,6 +11,12 @@ python3 tests/conformance/test_conformance.py build/qjs         # prove that fai
 
 It needs Python 3.13, PyYAML and the reference checkouts in `.deps/quickjs` and `.deps/test262`. [selections.yaml](../tests/conformance/selections.yaml) pins both revisions, and the runner refuses any other. Local edits to a checkout, such as QuickJS's test262 patch, produce a warning and `"modified": true` in the report.
 
+## Full test262 baseline
+
+On `77d0430`, the [native release report](../results/test262-77d0430.json.gz) records 79,270 passes, 14,761 failures, 9,939 unsupported modes, zero crashes and zero timeouts. The 103,970 modes cover 54,111 files. This is a larger selection than the smoke suite, which also includes QuickJS-specific programs. Reproduce it with `python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262` after building that revision.
+
+Temporal accounted for 9,256 failures. Another 2,471 modes explicitly reported a missing `eval`. This count misses tests that catch the error. The runner classified 6,872 Intl modes and 745 modes needing missing host hooks as unsupported. Changes since that baseline include Iterator helpers; do not add results from smaller runs to the full total.
+
 ## Outcomes
 
 | Outcome | Meaning |
