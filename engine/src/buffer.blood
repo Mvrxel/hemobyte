@@ -1,0 +1,123 @@
+/// The bytes of ArrayBuffers, and the typed arrays and DataViews that look at them.
+/// A view holds no address, only its buffer's id, so nothing needs updating when a buffer is resized or detached.
+namespace hb
+
+/// Obj.data of a Class.ArrayBuffer. Read and write elements of bytes freely, but only this file may change its length.
+/// max is maxByteLength, or NO_MAX for a buffer that cannot be resized. Detaching keeps it, though JS then reads 0.
+pub struct Buffer { bytes: Vec<u8>, max: u64, detached: bool }
+pub const NO_MAX: u64 = std.u64.MAX
+/// QuickJS's limit. A built-in reports a longer one as a RangeError before calling.
+pub const MAX_BUFFER: u64 = 2147483647u64
+
+/// Bytes: a DataView.
+@derive(Copy, Eq, Show)
+pub enum ViewKind { Bytes, Int8, Uint8, Uint8C, Int16, Uint16, Int32, Uint32, BigInt64, BigUint64, Float16, Float32, Float64 }
+
+pub fn ViewKind.width(k: ViewKind) -> u64 {
+    match k {
+        .Bytes | .Int8 | .Uint8 | .Uint8C => 1u64
+        .Int16 | .Uint16 | .Float16 => 2u64
+        .Int32 | .Uint32 | .Float32 => 4u64
+        .BigInt64 | .BigUint64 | .Float64 => 8u64
+    }
+}
+
+/// Obj.data of a Class.TypedArray or DataView. offset counts bytes and length counts elements.
+/// length TRACKS: the view ends where its resizable buffer ends.
+@derive(Copy)
+pub struct View { buffer: Value, offset: u64, length: u64, kind: ViewKind }
+pub const TRACKS: u64 = std.u64.MAX
+
+/// Element i of a view starts at h.buffers[buffer].bytes[from + i * width], for i below len.
+@derive(Copy, Eq, Show)
+pub struct ViewRange { buffer: u64, from: u64, len: u64 }
+
+fn Buffer.heap_bytes(b: Buffer) -> u64 { std.mem.size_of<Buffer>() + b.bytes.cap() }
+
+/// A new buffer of len zeros. It is charged before the memory is taken.
+pub fn Heap.add_buffer(mut h: Heap, proto: Value, len: u64, max: u64) -> Value fails { Full } {
+    if len > MAX_BUFFER { fail Full {} }
+    let v = h.place(.ArrayBuffer, proto, next_data(h.buffers, h.free_buffers), 0u8, std.mem.size_of<Buffer>() + len)?
+    put_data(mut h.buffers, mut h.free_buffers, move Buffer { bytes: Vec.filled(len, 0u8), max, detached: false })
+    v
+}
+
+/// A buffer that takes over the embedder's bytes without copying them.
+pub fn Heap.attach_buffer(mut h: Heap, proto: Value, move bytes: Vec<u8>) -> Value fails { Full } {
+    if bytes.len() > MAX_BUFFER { fail Full {} }
+    let b = Buffer { bytes: move bytes, max: NO_MAX, detached: false }
+    let v = h.place(.ArrayBuffer, proto, next_data(h.buffers, h.free_buffers), 0u8, b.heap_bytes())?
+    put_data(mut h.buffers, mut h.free_buffers, move b)
+    v
+}
+
+/// Hand the bytes to the caller. Every view of v is out of bounds from now on. Empty when v was already detached.
+pub fn Heap.detach_buffer(mut h: Heap, v: Value) -> Vec<u8> {
+    let d = h.buffer_id(v)
+    h.buffers[d].detached = true
+    h.bytes -= h.buffers[d].bytes.cap()
+    std.mem.take(mut h.buffers[d].bytes)
+}
+
+/// Move the bytes of v to a new buffer of length len and detach v. When this fails, v is unchanged.
+/// v must not be detached: converting an argument can run JS that detaches it, so check after the last conversion.
+pub fn Heap.transfer_buffer(mut h: Heap, v: Value, proto: Value, len: u64, max: u64) -> Value fails { Full } {
+    let d = h.buffer_id(v)
+    assert !h.buffers[d].detached
+    if len > MAX_BUFFER { fail Full {} }
+    let cap = h.buffers[d].bytes.cap()
+    let top = std.num.max(cap, len)
+    let w = h.place(.ArrayBuffer, proto, next_data(h.buffers, h.free_buffers), 0u8, std.mem.size_of<Buffer>() + (top - cap))?
+    let bytes = sized(std.mem.take(mut h.buffers[d].bytes), len)
+    h.buffers[d].detached = true
+    h.bytes -= top - bytes.cap()
+    put_data(mut h.buffers, mut h.free_buffers, move Buffer { bytes: move bytes, max, detached: false })
+    w
+}
+
+/// v must be resizable and not detached, and len at most its max. New bytes are 0. When this fails, v is unchanged.
+pub fn Heap.resize_buffer(mut h: Heap, v: Value, len: u64) fails { Full } {
+    let d = h.buffer_id(v)
+    assert !h.buffers[d].detached && h.buffers[d].max != NO_MAX && len <= h.buffers[d].max
+    if len > MAX_BUFFER { fail Full {} }
+    let cap = h.buffers[d].bytes.cap()
+    let top = std.num.max(cap, len)
+    h.charge(top - cap)?
+    let bytes = sized(std.mem.take(mut h.buffers[d].bytes), len)
+    h.bytes -= top - bytes.cap()
+    h.buffers[d].bytes = move bytes
+}
+
+/// Reallocates to exactly len, as QuickJS does, so shrinking gives memory back.
+fn sized(move b: Vec<u8>, len: u64) -> Vec<u8> {
+    if len == b.len() { return b }
+    let out = Vec.filled(len, 0u8)
+    let all = out.slice_mut(0u64, len)
+    let _ = all.copy_from(b)
+    out
+}
+
+fn Heap.buffer_id(h: Heap, v: Value) -> u64 {
+    let o = v.id().to_u64()
+    assert v.is_obj() && h.objs[o].class == .ArrayBuffer
+    h.objs[o].data.to_u64()
+}
+
+/// class is TypedArray or DataView. The caller has checked offset, alignment and length against the buffer.
+pub fn Heap.add_view(mut h: Heap, class: Class, proto: Value, view: View) -> Value fails { Full } {
+    let v = h.place(class, proto, next_data(h.views, h.free_views), 0u8, std.mem.size_of<View>())?
+    put_data(mut h.views, mut h.free_views, view)
+    v
+}
+
+/// Where the elements of v are now. None: the buffer is detached, or no longer long enough for v.
+/// Ask again after anything that can run JS, even one valueOf.
+pub fn Heap.view_range(h: Heap, v: Value) -> Option<ViewRange> {
+    let w = h.views[h.objs[v.id().to_u64()].data.to_u64()]
+    let buffer = h.objs[w.buffer.id().to_u64()].data.to_u64()
+    let end = h.buffers[buffer].bytes.len()
+    if h.buffers[buffer].detached || w.offset > end { return .None }
+    let room = (end - w.offset) / w.kind.width()
+    if w.length != TRACKS && w.length > room { return .None }
+    .Some(ViewRange { buffer, from: w.offset, len: std.num.min(w.length, room) })
+}

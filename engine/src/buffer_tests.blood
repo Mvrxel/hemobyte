@@ -1,0 +1,140 @@
+namespace hb
+
+/// Collecting with everything reachable must not change the byte count.
+priv fn count_is_exact(mut h: Heap, roots: Vec<Value>) -> bool {
+    let charged = h.bytes
+    collect(mut h, roots)
+    h.bytes == charged
+}
+priv fn payload_id(h: Heap, v: Value) -> u64 { h.objs[v.id().to_u64()].data.to_u64() }
+priv fn buffer_bytes(h: Heap, v: Value) -> Vec<u8> { h.buffers[payload_id(h, v)].bytes.clone() }
+priv fn make_view(mut h: Heap, buffer: Value, offset: u64, length: u64, kind: ViewKind) -> Value fails { Full } {
+    h.add_view(if kind == .Bytes { .DataView } else { .TypedArray }, NULL, View { buffer, offset, length, kind })?
+}
+priv fn view_len(h: Heap, v: Value) -> Option<u64> {
+    if h.view_range(v) is .Some(r) { .Some(r.len) } else { .None }
+}
+
+test "views: each one follows its buffer through resizing, in and out of bounds" {
+    let h = Heap.new(0u64)
+    let b = h.add_buffer(NULL, 16u64, 40u64)?
+    let fixed = make_view(mut h, b, 4u64, 3u64, .Int32)?
+    let tail = make_view(mut h, b, 4u64, TRACKS, .Float64)?
+    let raw = make_view(mut h, b, 16u64, TRACKS, .Bytes)?
+    let none = make_view(mut h, b, 8u64, 0u64, .Uint16)?
+    let all = [fixed, tail, raw, none]
+    assert h.view_range(tail) == .Some(ViewRange { buffer: payload_id(h, b), from: 4u64, len: 1u64 })
+    let gone = std.u64.MAX
+    for (n, expected) in [
+        (16u64, [3u64, 1u64, 0u64, 0u64])
+        (15u64, [gone, 1u64, gone, 0u64])        // one byte short for fixed; raw starts past the end
+        (11u64, [gone, 0u64, gone, 0u64])        // 7 bytes are not a whole element
+        (8u64, [gone, 0u64, gone, 0u64])         // an empty view may start at the end
+        (7u64, [gone, 0u64, gone, gone])                // but not past it
+        (3u64, [gone, gone, gone, gone])
+        (40u64, [3u64, 4u64, 24u64, 0u64])   // growing brings all of them back
+    ] {
+        h.resize_buffer(b, n)?
+        for i in 0u64..4u64 { assert (view_len(h, all[i]) ?? gone) == expected[i] }
+    }
+    let whole = make_view(mut h, b, 0u64, 0u64, .Uint8)?
+    let _ = h.detach_buffer(b)
+    for v in all { assert h.view_range(v) is .None }
+    assert h.view_range(whole) is .None           // a detached buffer differs from an empty one
+}
+
+test "views: every kind has its element size" {
+    let h = Heap.new(0u64)
+    let b = h.add_buffer(NULL, 24u64, NO_MAX)?
+    for (kind, n) in [
+        (ViewKind.Bytes, 24u64), (.Int8, 24u64), (.Uint8, 24u64), (.Uint8C, 24u64), (.Int16, 12u64), (.Uint16, 12u64), (.Float16, 12u64)
+        (.Int32, 6u64), (.Uint32, 6u64), (.Float32, 6u64), (.BigInt64, 3u64), (.BigUint64, 3u64), (.Float64, 3u64)
+    ] { assert view_len(h, make_view(mut h, b, 0u64, TRACKS, kind)?) == .Some(n) }
+}
+
+test "buffers: resizing and transferring keep the bytes that fit and add zeros" {
+    let h = Heap.new(0u64)
+    let b = h.add_buffer(NULL, 4u64, 10u64)?
+    assert buffer_bytes(h, b) == [0u8, 0u8, 0u8, 0u8]
+    for i in 0u64..4u64 { h.buffers[payload_id(h, b)].bytes[i] = (i + 1u64).to_u8() }
+    h.resize_buffer(b, 2u64)?
+    h.resize_buffer(b, 5u64)?
+    assert buffer_bytes(h, b) == [1u8, 2u8, 0u8, 0u8, 0u8]
+    let same = h.transfer_buffer(b, NULL, 5u64, 10u64)?
+    assert buffer_bytes(h, same) == [1u8, 2u8, 0u8, 0u8, 0u8] && h.buffers[payload_id(h, same)].max == 10u64 && !h.buffers[payload_id(h, same)].detached
+    assert h.buffers[payload_id(h, b)].detached && buffer_bytes(h, b).len() == 0u64 && h.buffers[payload_id(h, b)].max == 10u64
+    let short = h.transfer_buffer(same, NULL, 1u64, NO_MAX)?
+    let long = h.transfer_buffer(short, NULL, 3u64, NO_MAX)?
+    assert buffer_bytes(h, long) == [1u8, 0u8, 0u8] && h.buffers[payload_id(h, short)].detached
+    assert h.detach_buffer(long) == [1u8, 0u8, 0u8] && h.detach_buffer(long).len() == 0u64
+}
+
+test "buffers: every operation leaves the byte count exact" {
+    let h = Heap.new(0u64)
+    let b = h.add_buffer(NULL, 5000u64, 90000u64)?
+    let spare: Vec<u8> = Vec.with_capacity(7000u64)
+    for _ in 0u32..10u32 { spare.push(9u8) }
+    let host = h.attach_buffer(NULL, move spare)?
+    let w = make_view(mut h, b, 0u64, TRACKS, .Uint8)?
+    let roots: Vec<Value> = [b, host, w]
+    assert count_is_exact(mut h, roots) && h.bytes >= 12000u64
+    let before = h.bytes
+    for n in [80000u64, 80000u64, 6000u64, 0u64, 1u64, 5000u64] {
+        h.resize_buffer(b, n)?
+        assert h.bytes == before - 5000u64 + n && count_is_exact(mut h, roots)
+    }
+    let moved = h.transfer_buffer(b, NULL, 5000u64, 90000u64)?
+    assert h.bytes < before + 1000u64 && count_is_exact(mut h, [b, host, w, moved])
+    // The spare room the embedder left goes when the length changes.
+    let grown = h.transfer_buffer(host, NULL, 11u64, NO_MAX)?
+    assert h.bytes < before - 6000u64 && count_is_exact(mut h, [b, host, w, moved, grown])
+    let more = h.transfer_buffer(grown, NULL, 70000u64, NO_MAX)?
+    assert count_is_exact(mut h, [b, host, w, moved, grown, more])
+    let counted = h.bytes
+    assert h.detach_buffer(more).len() == 70000u64
+    assert h.bytes == counted - 70000u64 && count_is_exact(mut h, [b, host, w, moved, grown, more])
+}
+
+test "buffers: a view keeps its buffer, a buffer does not keep its views, and dead entries are reused empty" {
+    for stress in [false, true] {
+        let h = Heap.new(0u64)
+        h.stress = stress
+        let base = h.bytes
+        let _ = h.add_buffer(NULL, 9u64, NO_MAX)?             // garbage at 0 in both arenas
+        let _ = make_view(mut h, h.add_buffer(NULL, 9u64, NO_MAX)?, 0u64, 9u64, .Uint8)?
+        let b = h.add_buffer(NULL, 100000u64, NO_MAX)?
+        let w = make_view(mut h, b, 8u64, 2u64, .Float64)?
+        h.buffers[payload_id(h, b)].bytes[8u64] = 77u8
+        let at = payload_id(h, b)
+        collect(mut h, [w])
+        assert h.is_live(b) && h.view_range(w) == .Some(ViewRange { buffer: at, from: 8u64, len: 2u64 }) && h.buffers[at].bytes[8u64] == 77u8
+        collect(mut h, [b])
+        assert !h.is_live(w) && h.is_live(b)
+        collect(mut h, [])
+        assert !h.is_live(b) && h.bytes == base && h.buffers[at].bytes.cap() == 0u64
+        let one = h.add_buffer(NULL, 1u64, NO_MAX)?
+        let two = h.add_buffer(NULL, 2u64, NO_MAX)?
+        let on_one = make_view(mut h, one, 0u64, TRACKS, .Uint8)?
+        let on_two = make_view(mut h, two, 0u64, TRACKS, .Uint8)?
+        assert view_len(h, on_one) == .Some(1u64) && view_len(h, on_two) == .Some(2u64)
+        assert h.buffers.len() == if stress { 5u64 } else { 3u64 } && h.views.len() == if stress { 4u64 } else { 2u64 }
+    }
+}
+
+test "buffers: a refused allocation takes no memory and changes nothing" {
+    let h = Heap.new(0u64)
+    let b = h.add_buffer(NULL, 1000u64, 5000000000u64)?
+    h.buffers[payload_id(h, b)].bytes[999u64] = 5u8
+    // Over QuickJS's limit even without a memory limit.
+    assert (try h.add_buffer(NULL, MAX_BUFFER + 1u64, NO_MAX)).is_err() && (try h.resize_buffer(b, MAX_BUFFER + 1u64)).is_err()
+    assert (try h.transfer_buffer(b, NULL, MAX_BUFFER + 1u64, NO_MAX)).is_err()
+    h.limit = h.bytes + 5000u64
+    let before = h.bytes
+    assert (try h.add_buffer(NULL, MAX_BUFFER, NO_MAX)).is_err() && (try h.resize_buffer(b, 7000u64)).is_err()
+    assert (try h.transfer_buffer(b, NULL, 7000u64, NO_MAX)).is_err()
+    assert h.bytes == before && !h.buffers[payload_id(h, b)].detached && buffer_bytes(h, b).len() == 1000u64 && buffer_bytes(h, b)[999u64] == 5u8
+    // Moving a buffer needs no room for a second copy.
+    h.limit = h.bytes + 500u64
+    let moved = h.transfer_buffer(b, NULL, 1000u64, NO_MAX)?
+    assert buffer_bytes(h, moved)[999u64] == 5u8
+}
