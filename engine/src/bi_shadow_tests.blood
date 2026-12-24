@@ -4,13 +4,16 @@ priv layer Modules: hb.Host {
     fn write(_stream: u8, _bytes: [u8]) {}
     fn now_ms() -> f64 { 0.0 }
     fn seed() -> u64 { 1 }
-    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+    /// Collect, and return how many realms that leaves.
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { hb.Value.int(realms_left(mut vm).to_i32()) }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> {
         match hb.module_id(specifier, referrer) {
             "pkg/count" => .Some(b"await 0; globalThis.loaded++; export let n = 1; export function step() { return ++n } export const obj = {};")
             "pkg/then" => .Some(b"export const value = 3; export function then(resolve) { resolve(7) }")
             "pkg/fail" => .Some(b"throw {get message(){ globalThis.leaked = true; }};")
             "pkg/syntax" => .Some(b"export const = 0;")
+            "pkg/lazy" => .Some(b"import defer * as ns from './late'; export default ns; export const read = () => ns.late;")
+            "pkg/late" => .Some(b"globalThis.ran = 1; export const late = [1, 2].map(x => x * 2).join();")
             _ => .None
         }
     }
@@ -201,5 +204,199 @@ test "ShadowRealm importValue reads a namespace without assimilating an export n
         let _ = vm.eval(std.bytes.of_str(src), "pkg/main", false)?
         vm.run_jobs()?
         assert vm.eval(b"ok", "check", false)? == hb.TRUE
+    }
+}
+
+// Lifetime. The host keeps the first realm, and only what can still run or be used keeps another.
+
+/// How many realms the next collection leaves.
+priv fn realms_left(mut vm: hb.Vm) -> u64 {
+    vm.collect()
+    let n: u64 = 1      // the running realm's own entry is empty
+    for r in vm.realms { if r.protos.object != hb.NULL { n += 1 } }
+    n
+}
+priv fn run(mut vm: hb.Vm, src: str) -> hb.Value needs { hb.Host } fails { hb.EvalError } {
+    let v = vm.eval(std.bytes.of_str(src), "pkg/main", false)?
+    vm.run_jobs()?
+    v
+}
+
+/// What leads back to each realm belongs to it or, like the callbacks, is reachable only from it.
+priv const ABANDONED: str = r#"
+    globalThis.loaded = 0;
+    const fresh = (src = '1') => { const r = new ShadowRealm(); r.evaluate('globalThis.loaded = 0'); return r.evaluate(src); };
+    const abandoned = [
+        () => new ShadowRealm(),
+        () => fresh('globalThis.me = () => me; function* g() { yield me } globalThis.it = g(); it.next(); me')(),
+        // The code of tag keeps an array of its realm, and that realm's global object keeps tag.
+        () => fresh('globalThis.tag = () => { (x => x)`a${1}`; return 1 }; tag')(),
+        () => { const r = new ShadowRealm(); r.evaluate('f => { globalThis.f = f }')(() => r); },
+        () => fresh('globalThis.rx = /a(b)/; rx.exec("ab"); let x = Symbol(); globalThis.m = new WeakMap([[rx, () => m], [x, rx]]); 1'),
+        () => new ShadowRealm().importValue('./then', 'value'),
+        () => { const r = new ShadowRealm(); r.evaluate('globalThis.loaded = 0'); r.importValue('./count', 'step'); },
+        () => { new ShadowRealm().importValue('./fail', 'x').catch(() => {}); },
+        () => fresh('(async () => { await new Promise(() => {}); })(); Promise.resolve().then(() => { globalThis.done = 1 }); 1'),
+        () => fresh('new FinalizationRegistry(() => {}).register({}, 1); globalThis.w = new WeakRef(globalThis); 1'),
+        () => fresh('new ShadowRealm().evaluate("globalThis.f = () => f"); globalThis.s = new ShadowRealm(); 1'),
+        () => { try { fresh('throw globalThis') } catch {} },
+        () => { try { fresh('(') } catch {} },
+    ];
+"#
+const ABANDONED_CASES: u32 = 13
+
+test "a ShadowRealm dies with its last user, also when its own code, modules or callbacks lead back to it" {
+    provide { Modules } {
+        for gc_stress in [false, true] {
+            let vm = hb.Vm.new(hb.Limits { gc_stress })
+            let _ = run(mut vm, ABANDONED)?
+            assert run(mut vm, "abandoned.length")? == hb.Value.int(ABANDONED_CASES.to_i32())
+            let kept: Vec<str> = []
+            for i in 0u32..ABANDONED_CASES {
+                let _ = run(mut vm, "abandoned[$i](); 0")?
+                if realms_left(mut vm) != 1 { kept.push("case $i") }
+            }
+            assert kept == []
+            assert vm.realm == 0 && vm.host_realms.is_empty()
+        }
+    }
+}
+
+/// How a script can keep only one thing of a realm, and a check that it still works. x is what make returned.
+priv const HOLDERS: str = r##"
+    globalThis.loaded = 0;
+    const src = `globalThis.base = 40; (function f(n) {
+        class A extends Array {}
+        const {length} = new A(1).fill(0).map(x => x), text = /(\\d+)/.exec('n1')[1] + Object.keys({k: 1}) + [...new Map([[1, 2]]).keys()];
+        return text === '1k1' ? base + length + n : text;
+    })`;
+    const key = {}, holders = [
+        {make: () => new ShadowRealm(), test: x => x.evaluate(src)(1) === 42},
+        {make: () => new ShadowRealm().evaluate(src), test: x => x(1) === 42},
+        {make: () => new ShadowRealm().evaluate(src).bind(null, 1), test: x => x() === 42},
+        {make: () => new Proxy(new ShadowRealm().evaluate(src), {}), test: x => x(1) === 42},
+        {make: () => new WeakMap([[key, new ShadowRealm().evaluate(src)]]), test: x => x.get(key)(1) === 42},
+        {make: () => new ShadowRealm().evaluate('Function.prototype.call.bind("".toUpperCase)'), test: x => x('ab') === 'AB'},
+        {make: () => new ShadowRealm().evaluate('const g = (function* () { yield 1; yield [2].at(0); })(); g.next(); () => g.next().value'), test: x => x() === 2},
+        {make: () => new ShadowRealm().evaluate('f => g => f(g)')(g => g(3)), test: x => x(n => n * 2) === 6},
+        {make: () => { let x = {}; new ShadowRealm().importValue('./lazy', 'read').then(f => { x.read = f }); return x; }, test: x => (0, x.read)() === '2,4'},
+    ];
+    let x;
+"##
+const HOLDER_CASES: u32 = 9
+
+test "anything of a ShadowRealm that a script can still use keeps the whole realm" {
+    provide { Modules } {
+        for gc_stress in [false, true] {
+            let vm = hb.Vm.new(hb.Limits { gc_stress })
+            let _ = run(mut vm, HOLDERS)?
+            assert run(mut vm, "holders.length")? == hb.Value.int(HOLDER_CASES.to_i32())
+            let wrong: Vec<str> = []
+            for i in 0u32..HOLDER_CASES {
+                let _ = run(mut vm, "x = holders[$i].make(); 0")?
+                if realms_left(mut vm) != 2 { wrong.push("case $i dies early") }
+                // New realms take whatever the collection freed, ids included.
+                let _ = run(mut vm, "for (let i = 0; i < 3; i++) new ShadowRealm().evaluate('globalThis.base = -1; Array.prototype.map = Map = Object.keys = 0');")?
+                if run(mut vm, "holders[$i].test(x)")? != hb.TRUE { wrong.push("case $i breaks") }
+                let _ = run(mut vm, "x = 0")?
+                if realms_left(mut vm) != 1 { wrong.push("case $i leaks") }
+            }
+            assert wrong == []
+        }
+    }
+}
+
+test "a queued job, a suspended module and a call in progress keep a ShadowRealm that nothing else holds" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits {})
+        vm.host_fn("left", 0, 1)?
+        // Collect before every job.
+        for start in [
+            "new ShadowRealm().evaluate('f => { Promise.resolve().then(() => new Set([4])).then(async s => { await 0; f([...s][0]) }) }')(v => { got = v })"
+            "{ const r = new ShadowRealm(); r.evaluate('globalThis.loaded = 0'); r.importValue('./count', 'step').then(f => { got = f() + 2 }) }"
+            "var registry = new FinalizationRegistry(new ShadowRealm().evaluate('f => n => f([n].at(0))')(v => { got = v; registry = 0 })); registry.register({}, 4)"
+        ] {
+            let _ = vm.eval(std.bytes.of_str("var got; $start; 0"), "pkg/main", false)?
+            assert realms_left(mut vm) == 2
+            while vm.pump_jobs(1)?.more { let _ = realms_left(mut vm) }
+            assert vm.eval(b"got === 4", "check", false)? == hb.TRUE
+            let _ = vm.eval(b"got = 0", "drop", false)?
+            assert realms_left(mut vm) == 1
+        }
+        // This import's promise has no prototype, so only the job itself says which realm it needs.
+        let src = "new ShadowRealm().evaluate(`Object.setPrototypeOf(import('./then'), null); 1`)"
+        assert vm.eval(std.bytes.of_str(src), "pkg/main", false)? == hb.Value.int(1) && realms_left(mut vm) == 2
+        while vm.pump_jobs(1)?.more { let _ = realms_left(mut vm) }
+        assert realms_left(mut vm) == 1
+        let calls = r#"
+            let counts = [];
+            const count = () => { counts.push(left()) };
+            const evaluate = (src, ...args) => new ShadowRealm().evaluate(src)(...args);
+            new ShadowRealm().evaluate('f => { f(); return [1].map(x => x + 1)[0] }')(count) === 2 || counts.push('call');
+            // Naming the callback revokes the only path to the realm's functions.
+            let r = new ShadowRealm(), revoke = r.evaluate('globalThis.p = Proxy.revocable(() => 1, {}); p.revoke'), f = r.evaluate('p.proxy');
+            r = 0;
+            const last = Object.defineProperty(() => {}, 'length', {get() { revoke(); revoke = 0; count(); return 0 }});
+            try { f(last); counts.push('called') } catch (e) { e instanceof TypeError || counts.push(e) }
+            // The first realm calls the second, which calls back and only then uses what it has.
+            evaluate('(f, g) => { const own = [3]; f(); return g(() => { f(); return own.concat(4).length }) }', count, g => g()) === 2 || counts.push('nested');
+            count();
+            counts.join()
+        "#
+        let v = vm.eval(std.bytes.of_str(calls), "pkg/main", false)?
+        let _ = v
+        assert vm.eval(b"counts.join() === '2,2,2,2,1'", "check", false)? == hb.TRUE
+    }
+}
+
+test "a host handle to a RegExp or a deferred namespace keeps the realm that it still needs" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits {})
+        for (src, check) in [("Object.setPrototypeOf(/a/, null)", "typeof x === 'object'"), ("ns", "x.late === '2,4'"), ("Object.create(null)", "")] {
+            let _ = run(mut vm, "var r = new ShadowRealm(); r.evaluate(\"import('./lazy').then(m => { globalThis.ns = m.default }); 1\")")?
+            let id = vm.heap.objs[vm.eval(b"r", "r", false)?.id().to_u64()].data.to_u16()
+            let from = vm.switch_realm(id)
+            let v = try vm.eval_nested_script(std.bytes.of_str(src), "pkg/in")
+            let _ = vm.switch_realm(from)
+            let held = vm.heap.retain(v?)?
+            let _ = vm.eval(b"r = 0", "drop", false)?
+            assert realms_left(mut vm) == (if check == "" { 1 } else { 2 })
+            if check != "" {
+                vm.global("x", vm.heap.held(held)?)?
+                assert run(mut vm, check)? == hb.TRUE
+            }
+            vm.heap.release_handle(move held)?
+            let _ = vm.eval(b"x = 0", "drop", false)?
+            assert realms_left(mut vm) == 1
+        }
+    }
+}
+
+test "ShadowRealms that die give back their memory, ids and modules, and those that live stop at the limit" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits { memory_bytes: 8388608 })
+        let _ = run(mut vm, r#"
+            let held = [], error;
+            function churn(n) { for (let i = 0; i < n; i++) new ShadowRealm().evaluate('globalThis.f = () => f; f'); }
+            churn(20)"#)?
+        assert realms_left(mut vm) == 1
+        let bytes = vm.heap.bytes
+        for _ in 0..3 {
+            let _ = run(mut vm, "churn(60)")?
+            // Each waiting import keeps its realm, so run its jobs before the next.
+            for _ in 0..20 { let _ = run(mut vm, "new ShadowRealm().importValue('./then', 'value')")? }
+            assert realms_left(mut vm) == 1 && vm.modules.len() < 20
+            assert vm.heap.bytes <= bytes + 16384 && vm.realms.len() < 64      // of over 300 in all
+            // Every id but the first is free once, also those of the realms that did not fit in the last round.
+            assert vm.free_realms.len() + 1 == vm.realms.len()
+            // Only live realms count against the limit, so the same number fits in every round.
+            assert run(mut vm, r#"
+                try { for (;;) held.push(new ShadowRealm()) } catch (e) { error = e }
+                held.length -= 2;   // room to use the others
+                error instanceof InternalError && held.length > 9"#)? == hb.TRUE
+            vm.collect()            // a heap this full runs out before its next collection
+            assert run(mut vm, "held.every(r => r.evaluate('[1].concat(2).length') === 2)")? == hb.TRUE
+            let _ = run(mut vm, "held = []")?
+        }
     }
 }

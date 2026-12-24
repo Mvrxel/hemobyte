@@ -74,7 +74,8 @@ pub struct Heap {
     proto_shapes: Map<u64, u32>  // (shape_group << 32) | prototype Value.raw to the shape of an object with no properties
     /// (parent shape << 36) | (flags << 32) | Key.raw to the child shape. Weak. object.blood adds entries and charges MAP_BYTES.
     transitions: Map<u64, u32>
-    code_marks: Vec<bool>      // set for each Func.code the last collection reached; may be shorter than Vm.codes
+    code_marks: Vec<bool>      // set for each code the last collection reached; may be shorter than Vm.codes
+    realm_marks: Vec<bool> = []  // the same for Vm.realms
     marks: Marks, handles: Vec<Held>, free_arrays: Vec<u32>, free_funcs: Vec<u32>, free_iters: Vec<u32>, free_collections: Vec<u32>, free_regexps: Vec<u32>, free_buffers: Vec<u32>, free_views: Vec<u32>, free_handles: Vec<u32>, serial: u64
     pending: Vec<PendingCall> = [], free_pending: u32 = NO_ID, pending_count: u32 = 0
     resources: Vec<ResourceSlot> = [], free_resource: u32 = NO_ID, ready_resource: u32 = NO_ID
@@ -141,6 +142,8 @@ const GRAY_PAIR: u64 = 4u64
 const GRAY_BIG: u64 = 5u64
 const GRAY_MATCHER: u64 = 6u64
 const GRAY_ATOM: u64 = 7u64
+const GRAY_CODE: u64 = 8u64
+const GRAY_REALM: u64 = 9u64
 const STR_BYTES: u64 = std.mem.size_of<Text>() + std.mem.size_of<Str>()
 const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
 /// Room for the built-ins. The large arenas would double to this size anyway and copy everything at each step.
@@ -682,6 +685,7 @@ pub fn Heap.begin(mut h: Heap) {
     h.marks.color = 3u8 - h.marks.color
     h.evicted = false
     h.code_marks.clear()
+    h.realm_marks.clear()
     let keep = if h.key_holders > 0u32 { h.atoms.len() } else { h.pinned.to_u64() }
     for a in 1u64..keep { if h.marks.atoms.state[a] != 0u8 { h.marks.key(Key { raw: a.to_u32() }) } }
     for s in h.handles { h.marks.value(s.v) }
@@ -698,8 +702,18 @@ pub fn Heap.begin(mut h: Heap) {
 @inline pub fn Heap.mark(mut h: Heap, v: Value) { h.marks.value(v) }
 /// Every Key stored outside the heap needs this in each collection. One in a shape, or cached in a live string, does not.
 pub fn Heap.mark_key(mut h: Heap, k: Key) { h.marks.key(k) }
-/// After finish: did a live function use this code? The caller must also keep the children of every code it keeps.
+/// Codes and realms are tables of the Vm. Whatever holds the number of one keeps it alive through these.
+fn Heap.mark_code(mut h: Heap, code: u32) { if code != NO_ID { reach(mut h.code_marks, mut h.marks.gray, GRAY_CODE, code.to_u64()) } }
+fn Heap.mark_realm(mut h: Heap, realm: u16) { reach(mut h.realm_marks, mut h.marks.gray, GRAY_REALM, realm.to_u64()) }
+fn reach(mut seen: Vec<bool>, mut gray: Vec<u64>, kind: u64, i: u64) {
+    while seen.len() <= i { seen.push(false) }
+    if seen[i] { return }
+    seen[i] = true
+    gray.push((kind << 32u64) | i)
+}
+/// After finish: did anything live use it?
 pub fn Heap.code_live(h: Heap, code: u32) -> bool { code.to_u64() < h.code_marks.len() && h.code_marks[code.to_u64()] }
+fn Heap.realm_live(h: Heap, realm: u64) -> bool { realm < h.realm_marks.len() && h.realm_marks[realm] }
 pub fn Heap.mark_all(mut h: Heap, vs: [Value]) { for v in vs { h.marks.value(v) } }
 
 /// Colours the slot and queues it once. A free slot here means a root or an edge was missed earlier: stop at once.
@@ -730,23 +744,23 @@ fn Marks.value(mut m: Marks, v: Value) {
 @inline
 fn Marks.key(mut m: Marks, k: Key) { if k.raw != 0u32 && k.raw < INDEX_BIT { Marks.id(mut m.atoms, mut m.gray, m.color, GRAY_ATOM, k.raw) } }
 
-/// Traces from the marked roots, frees the rest and recomputes bytes from what is left.
-pub fn Heap.finish(mut h: Heap) {
+/// Traces from the marked roots, frees the rest and recomputes bytes from what is left. The tables are the Vm's.
+pub fn Heap.finish(mut h: Heap, codes: [Code], realms: [Realm], modules: [Module]) {
     let bytes: u64 = h.code_bytes + (h.handles.len() * std.mem.size_of<Held>())
     bytes += vec_bytes(h.pending) + vec_bytes(h.resources)
     let waits = Waits {}
-    bytes += h.trace(waits)
+    bytes += h.trace(waits, codes, realms, modules)
     // Weak entries come only now, when most live keys are known. Their values can reach more weak collections.
     if !h.waiters.entries.is_empty() {
         for w in h.waiters.entries {
             if w.deadline == 0 { h.marks.weak_edge(w.buffer, w.promise, mut waits) }
         }
-        bytes += h.trace(waits)
+        bytes += h.trace(waits, codes, realms, modules)
     }
     let seen: u64 = 0
     while seen < h.marks.weak.len() {
         h.trace_weak(h.marks.weak[seen].to_u64(), mut waits)
-        bytes += h.trace(waits)
+        bytes += h.trace(waits, codes, realms, modules)
         seen += 1
     }
     if !h.waiters.entries.is_empty() {
@@ -756,7 +770,7 @@ pub fn Heap.finish(mut h: Heap) {
     for d in h.marks.weak { bytes += h.drop_dead(d.to_u64()) }
     h.marks.weak.clear()
     h.clear_weak_refs()
-    if h.loans.len() > 0 { bytes = h.settle(bytes, waits) }
+    if h.loans.len() > 0 { bytes = h.settle(bytes, waits, codes, realms, modules) }
     h.sweep()
     bytes += (h.proto_shapes.len() + h.transitions.len() + h.symbols.text.len() + h.symbols.registry.len()) * MAP_BYTES
     h.bytes = bytes
@@ -765,7 +779,7 @@ pub fn Heap.finish(mut h: Heap) {
 
 /// After tracing: keep the lent texts if `bytes`, which includes them, is within the limit. Otherwise the strings are ropes
 /// again and their parts stay alive. Returns the new total.
-fn Heap.settle(mut h: Heap, bytes: u64, waits: Waits) -> u64 {
+fn Heap.settle(mut h: Heap, bytes: u64, waits: Waits, codes: [Code], realms: [Realm], modules: [Module]) -> u64 {
     if bytes <= h.limit { h.loans.clear(); return bytes }
     h.evicted = true
     let parts: Vec<u32> = []
@@ -779,7 +793,7 @@ fn Heap.settle(mut h: Heap, bytes: u64, waits: Waits) -> u64 {
     // One may be part of another, so none may look flat when its parts are marked.
     h.end_loans()
     for id in parts { Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, id) }
-    left + h.trace(waits)
+    left + h.trace(waits, codes, realms, modules)
 }
 
 /// Collect again once the heap doubles, but before half the remaining room is used, and never for less than 1/32
@@ -790,7 +804,7 @@ fn Heap.schedule(mut h: Heap) {
 }
 
 /// Traces everything the gray list leads to and returns its bytes, apart from the weak collections.
-fn Heap.trace(mut h: Heap, waits: Waits) -> u64 {
+fn Heap.trace(mut h: Heap, waits: Waits, codes: [Code], realms: [Realm], modules: [Module]) -> u64 {
     let bytes: u64 = 0
     while h.marks.gray.len() > 0u64 {
         let g = h.marks.gray[h.marks.gray.len() - 1u64]
@@ -801,7 +815,7 @@ fn Heap.trace(mut h: Heap, waits: Waits) -> u64 {
             bytes += std.mem.size_of<Obj>() + (h.objs[i].slots.cap() * 8u64)
             Marks.id(mut h.marks.shapes, mut h.marks.gray, h.marks.color, GRAY_SHAPE, h.objs[i].shape)
             for v in h.objs[i].slots { h.marks.value(v) }
-            if h.objs[i].data != NO_ID { bytes += h.trace_data(h.objs[i].class, h.objs[i].data.to_u64()) }
+            if h.objs[i].data != NO_ID { bytes += h.trace_data(h.objs[i].class, h.objs[i].data.to_u64(), modules) }
             if waits.heads.len() > 0u64 { h.marks.wake(waits, i) }
         } else if kind == GRAY_STR {
             bytes += STR_BYTES + h.texts[i].heap_bytes()
@@ -829,6 +843,15 @@ fn Heap.trace(mut h: Heap, waits: Waits) -> u64 {
             if waits.heads.len() > 0u64 { h.marks.wake(waits, h.objs.len() + i) }
         } else if kind == GRAY_BIG {
             bytes += BIG_SLOT + big_bytes(h.bigs[i])
+        } else if kind == GRAY_CODE {
+            // Tests of the heap alone make functions without code. The core counts these bytes and those of realms.
+            if i < codes.len() {
+                h.mark_all(codes[i].consts)
+                h.mark(codes[i].name)
+                for c in codes[i].children { h.mark_code(c) }
+            }
+        } else if kind == GRAY_REALM {
+            if i < realms.len() { realms[i].mark(mut h, modules) }
         } else {
             bytes += h.matchers[i].heap_bytes()
         }
@@ -893,24 +916,29 @@ fn Heap.drop_dead(mut h: Heap, d: u64) -> u64 {
 
 /// Except for cells, strings and pairs, the entry belongs to one object and free_data frees it.
 /// A class that starts using data must be added here and in free_data; until then it stops here.
-fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
+fn Heap.trace_data(mut h: Heap, class: Class, d: u64, modules: [Module]) -> u64 {
     match class {
-        .Object | .Host | .ShadowRealm => 0u64
+        .Host => 0u64
+        .ShadowRealm => { h.mark_realm(d.to_u16()); 0u64 }
+        // A deferred module namespace can still have to evaluate its module.
+        .Object => { h.mark_realm(modules[d].realm); 0u64 }
         .Array | .Arguments | .Promise | .Generator | .AsyncGenerator | .Intl => {
             for v in h.arrays[d] { h.marks.value(v) }
             array_bytes(h.arrays[d])
         }
+        .Job => {
+            for v in h.arrays[d] { h.marks.value(v) }
+            if h.arrays[d][1].is_int() { h.mark_realm(job_realm(h.arrays[d][1])) }
+            array_bytes(h.arrays[d])
+        }
         .Function => {
+            h.mark_realm(h.funcs[d].realm)
+            h.mark_code(h.funcs[d].code)
             for c in h.funcs[d].cells { Marks.id(mut h.marks.cells, mut h.marks.gray, h.marks.color, GRAY_CELL, c) }
             for v in h.funcs[d].bound { h.marks.value(v) }
             h.marks.value(h.funcs[d].this)
             h.marks.value(h.funcs[d].target)
             h.marks.value(h.funcs[d].home)
-            let code = h.funcs[d].code
-            if code != NO_ID {
-                while h.code_marks.len() <= code { h.code_marks.push(false) }
-                h.code_marks[code.to_u64()] = true
-            }
             h.funcs[d].heap_bytes()
         }
         .Map | .Set => {
@@ -931,7 +959,12 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
             h.registries[d].heap_bytes()
         }
         .Iterator => { h.marks.value(h.iters[d].target); std.mem.size_of<Iter>() }
-        .RegExp => { h.marks.value(h.regexps[d].pattern); h.marks.value(h.regexps[d].matcher); std.mem.size_of<RegexpData>() }
+        .RegExp => {
+            h.mark_realm(h.regexps[d].realm)
+            h.marks.value(h.regexps[d].pattern)
+            h.marks.value(h.regexps[d].matcher)
+            std.mem.size_of<RegexpData>()
+        }
         .Temporal => { h.marks.value(h.temporals[d].zone); std.mem.size_of<TemporalData>() }
         .ArrayBuffer => h.buffers[d].heap_bytes()
         .TypedArray | .DataView => { h.marks.value(h.views[d].buffer); std.mem.size_of<View>() }
@@ -956,7 +989,7 @@ fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
     match class {
         .Object | .ShadowRealm => {}
         .Host => h.queue_resource(d)
-        .Array | .Arguments | .Promise | .Generator | .AsyncGenerator | .WeakRef | .Intl => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
+        .Array | .Arguments | .Promise | .Generator | .AsyncGenerator | .WeakRef | .Intl | .Job => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
         .FinalizationRegistry => {
             h.registries[d.to_u64()] = Registry {}
             if !h.stress { h.free_registries.push(d) }

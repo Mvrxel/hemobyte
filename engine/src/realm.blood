@@ -3,35 +3,82 @@
 namespace hb
 
 /// The running realm's parts are the Vm's own fields, where built-ins read them. Vm.realms holds those of the others.
+/// A realm that no host made lives as long as something that names it: a function, a ShadowRealm or RegExp object, a
+/// deferred module namespace, or a job. Any new place for a realm id needs Heap.mark_realm in each collection.
 struct Realm {
     protos: Protos, global_object: Value = UNDEF, thrower: Value = UNDEF
     last_match: LastMatch = LastMatch {}
     lexicals: Map<u32, Lexical> = Map.new(), module_ids: Map<(str, ModuleFormat), u32> = Map.new()
 }
 
-/// Build another realm and return its id. It lives as long as the Vm. A failure leaves only garbage.
+/// Build another realm for the host and return its id. It lives as long as the Vm. A failure leaves only garbage.
 /// This can collect, so root what only the caller knows.
 pub fn Vm.new_realm(mut vm: Vm) -> u16 fails { Stop } {
+    let id = vm.make_realm()?
+    vm.host_realms.push(id)
+    id
+}
+
+/// The same for a realm that can die. Before the next collection, the caller stores the id where the collector sees it.
+fn Vm.make_realm(mut vm: Vm) -> u16 fails { Stop } {
     if vm.heap.wants_collect() { vm.collect() }
-    let id = vm.realms.len()
-    if id > std.u16.MAX.to_u64() { fail vm.full() }
+    if vm.build_realm() is .Some(id) { return id }
+    // A realm is large, and dead ones may have taken its room.
+    vm.collect()
+    if vm.heap.has_room() && vm.build_realm() is .Some(id) { return id }
+    fail vm.full()
+}
+
+/// None: no room. A half-built realm has no prototype for an error.
+priv fn Vm.build_realm(mut vm: Vm) -> Option<u16> {
     let known = vm.missing.len()
-    vm.realms.push(Realm { protos: Protos.new() })
-    let from = vm.switch_realm(id.to_u16())
+    if vm.free_realms.is_empty() {
+        if vm.realms.len() > std.u16.MAX.to_u64() { return .None }
+        vm.free_realms.push(vm.realms.len().to_u16())
+        vm.realms.push(Realm { protos: Protos.new() })
+    }
+    let id = vm.free_realms[vm.free_realms.len() - 1u64]
+    let from = vm.switch_realm(id)
     let built = try vm.build()
     let _ = vm.switch_realm(from)
     if built is .Err(_) {
-        vm.realms.truncate(id)
+        vm.realms[id.to_u64()] = Realm { protos: Protos.new() }
         // Other objects can get the ids in these entries.
         while vm.missing.len() > known { let k = vm.missing.keys_view()[known]; let _ = vm.missing.remove(k) }
-        // A half-built realm has no prototype for its error.
-        fail vm.full()
+        return .None
     }
-    id.to_u16()
+    vm.free_realms.truncate(vm.free_realms.len() - 1u64)
+    .Some(id)
+}
+
+/// Free what the last collection did not reach. Its objects and functions are gone already, and its code goes next.
+fn Vm.drop_realms(mut vm: Vm) {
+    for i in 1u64..vm.realms.len() {
+        if vm.heap.realm_live(i) || vm.realms[i].protos.object == NULL { continue }
+        for m in vm.realms[i].module_ids.values_view() {
+            vm.modules[m.to_u64()] = Module { id: "", format: .Script, entry: UNDEF, space: UNDEF, deps: [], cycle: m, realm: 0 }
+        }
+        vm.realms[i] = Realm { protos: Protos.new() }
+        if !vm.heap.stress { vm.free_realms.push(i.to_u16()) }
+    }
+}
+
+fn Realm.mark(r: Realm, mut h: Heap, modules: [Module]) {
+    mark_realm_parts(mut h, r.protos, r.global_object, r.thrower, r.lexicals, r.last_match, r.module_ids, modules)
+}
+fn mark_realm_parts(mut h: Heap, protos: Protos, global_object: Value, thrower: Value, lexicals: Map<u32, Lexical>, last: LastMatch,
+                    module_ids: Map<(str, ModuleFormat), u32>, modules: [Module]) {
+    h.mark_all(protos.values())
+    h.mark_all([global_object, thrower, last.text, last.input])
+    for l in lexicals.values_view() { h.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
+    for k in lexicals.keys_view() { h.mark_key(Key { raw: k }) }
+    for m in module_ids.values_view() { modules[m.to_u64()].mark(mut h) }
 }
 
 /// Make `to` the running realm and return the one that was. Calls into JS switch by themselves. A host uses this to
 /// install its functions, and switches back before it returns.
+/// Something the collector sees must hold the realm to come back to. A built-in's callee on the stack does, and so does a
+/// running job. The first realm and those of new_realm stay anyway.
 @inline pub fn Vm.switch_realm(mut vm: Vm, to: u16) -> u16 {
     let from = vm.realm
     if from != to { vm.exchange_realm(from, to) }

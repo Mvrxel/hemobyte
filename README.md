@@ -61,7 +61,7 @@ Use `import { Worker } from 'os'` and `new Worker('./child.mjs')` to run another
 
 Send a fixed `SharedArrayBuffer` to share memory instead of copying it. A worker can wake another VM's `Atomics.waitAsync` with `Atomics.notify`. Shared storage stays live until the shell and its workers exit and has a 256 MiB budget per invocation. Workers cannot exchange growable shared buffers.
 
-The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. `new ShadowRealm().evaluate('1 + 2')` runs with separate globals and returns `3`. A realm shares the VM's heap and limits and lasts until the VM exits. Do not use realms or the shell as a security boundary for untrusted code.
+The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. `new ShadowRealm().evaluate('1 + 2')` runs with separate globals and returns `3`. A realm shares the VM's heap and limits, and the collector frees it once nothing can use it or its functions. Do not use realms or the shell as a security boundary for untrusted code.
 
 `Temporal` supports ISO dates, durations, instants and zoned date-times. For example, `build/hemobyte -e 'print(Temporal.ZonedDateTime.from("2024-03-10T01:30-05:00[America/New_York]").add({hours:1}).toString())'` prints `2024-03-10T03:30:00-04:00[America/New_York]`. The default zone is UTC. Named zones use the bundled [tzdb 2026f](docs/tzdata-license.txt) rather than the system database. Run `python3 tools/tzdata.py` to regenerate the pinned data.
 

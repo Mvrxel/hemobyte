@@ -75,6 +75,7 @@ pub struct Vm {
     free_codes: Vec<u32> = [], free_scripts: Vec<u32> = [], free_sites: Vec<(u32, u32)> = []
     missing: Map<u64, bool>, missing_keys: Vec<bool>   // standard names this build lacks: (object << 32 | key), and which keys occur
     realms: Vec<Realm>, realm: u16 = 0u16   // all but the running one, whose entry is empty; the running one's index
+    host_realms: Vec<u16> = [], free_realms: Vec<u16> = []   // those that new_realm made, which stay, and ids to use again
     top: u64           // first stack slot no frame uses
     high: u64          // highest top since the last collection; slots from there on are UNDEF
     fuel: u64          // steps left in this eval
@@ -797,16 +798,6 @@ pub fn Vm.missing(mut vm: Vm, o: Value, names: Vec<str>) fails { Stop } {
 
 // Collection
 
-fn mark_realm(mut h: Heap, protos: Protos, global_object: Value, thrower: Value, lexicals: Map<u32, Lexical>, last: LastMatch) {
-    h.mark_all(protos.values())
-    h.mark(global_object)
-    h.mark(thrower)
-    h.mark(last.text)
-    h.mark(last.input)
-    for l in lexicals.values_view() { h.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
-    for k in lexicals.keys_view() { h.mark_key(Key { raw: k }) }
-}
-
 /// Collect if it is time. Fails if a string was read and there is no room for its text. Precondition: as for collect.
 @inline fn Vm.safe_point(mut vm: Vm) fails { Stop } {
     if !vm.heap.wants_collect() { return }
@@ -814,7 +805,8 @@ fn mark_realm(mut h: Heap, protos: Protos, global_object: Value, thrower: Value,
     if vm.heap.evicted { fail vm.full() }
 }
 
-/// Precondition: every live value is on the stack below top, in roots, or reachable from a realm.
+/// Precondition: every live value is on the stack below top, in roots, or reachable from the running realm, the first or
+/// one that a host made.
 @cold
 pub fn Vm.collect(mut vm: Vm) {
     vm.agent_site = .None // code and promise ids can be reused after collection
@@ -827,27 +819,17 @@ pub fn Vm.collect(mut vm: Vm) {
     for f in vm.frames {
         if f.func != NO_ID { vm.heap.mark(Value { raw: (TAG_OBJ << 48u64) | f.func.to_u64() }) }
         vm.heap.mark(f.new_target)
+        vm.heap.mark_code(f.code)
     }
-    mark_realm(mut vm.heap, vm.protos, vm.global_object, vm.thrower, vm.lexicals, vm.last_match)
-    for r in vm.realms { mark_realm(mut vm.heap, r.protos, r.global_object, r.thrower, r.lexicals, r.last_match) }
+    mark_realm_parts(mut vm.heap, vm.protos, vm.global_object, vm.thrower, vm.lexicals, vm.last_match, vm.module_ids, vm.modules)
+    vm.heap.mark_realm(0u16)
+    for r in vm.host_realms { vm.heap.mark_realm(r) }
     vm.heap.mark(vm.kept)
     vm.jobs.mark(mut vm.heap)
     // The shared sites are about to be emptied, so they must not keep names alive.
     for s in SEEN_SITES..CODE_SITES { vm.sites[s].key = Key { raw: 0u32 } }
     for s in vm.sites { vm.heap.mark_key(s.key) }
-    let module_bytes = 0u64
-    for m in vm.modules {
-        vm.heap.mark(m.entry)
-        vm.heap.mark(m.space)
-        vm.heap.mark(m.deferred_space)
-        vm.heap.mark(m.result)
-        vm.heap.mark(m.meta)
-        vm.heap.mark(m.completion)
-        for k in m.bindings.keys_view() { vm.heap.mark_key(Key { raw: k }) }
-        module_bytes += m.heap_bytes()
-    }
-    for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }
-    vm.heap.finish()
+    vm.heap.finish(vm.codes, vm.realms, vm.modules)
     for i in 0u64..vm.heap.marks.cleanups.len() {
         let d = vm.heap.marks.cleanups[i].to_u64()
         let job = vm.heap.registries[d].job
@@ -855,30 +837,20 @@ pub fn Vm.collect(mut vm: Vm) {
         vm.append_jobs(job, job)
     }
     vm.heap.marks.cleanups.clear()
-    vm.heap.bytes += module_bytes
+    vm.drop_realms()
+    for m in vm.modules { vm.heap.bytes += m.heap_bytes() }
     vm.drop_code()
     // Shape ids can be reused, so no cache may outlive a collection.
     for i in 0u64..vm.sites.len() { if vm.sites[i].shape != SCRIPT_CELL { vm.sites[i].shape = NO_ID } }
 }
 
 /// Free every function that no live closure, running frame or kept function leads to, and the sources only those used.
-/// Precondition: Heap.finish just recorded the code of each live closure.
+/// Precondition: Heap.finish just recorded them.
 fn Vm.drop_code(mut vm: Vm) {
-    let live: Vec<bool> = Vec.filled(vm.codes.len(), false)
-    let todo: Vec<u32> = []
-    for f in vm.frames { todo.push(f.code) }
-    for c in 0u32..vm.codes.len().to_u32() { if vm.heap.code_live(c) { todo.push(c) } }
-    while todo.len() > 0u64 {
-        let c = todo[todo.len() - 1u64].to_u64()
-        todo.truncate(todo.len() - 1u64)
-        if live[c] { continue }
-        live[c] = true
-        todo.append_copy(vm.codes[c].children)
-    }
     let freed: u64 = 0u64
     let scripts: Vec<bool> = Vec.filled(vm.scripts.len(), false)   // those that lost a function
-    for c in 0u64..live.len() {
-        if live[c] || vm.codes[c].bytes == 0u64 { continue }
+    for c in 0u64..vm.codes.len() {
+        if vm.heap.code_live(c.to_u32()) || vm.codes[c].bytes == 0u64 { continue }
         freed += vm.codes[c].bytes
         scripts[vm.codes[c].script.to_u64()] = true
         // The next collection may free these names.
