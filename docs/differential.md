@@ -153,6 +153,8 @@ A RegExp also belongs to the realm that made it. When one realm's `exec` matches
 
 `cases/objects/23_restricted_functions.js` records another. The specification makes `f.caller` and `f.arguments` throw `TypeError` for every function. For a plain sloppy function both pins and hemobyte give `undefined`, so code that only reads them keeps running.
 
+`cases/function/bind-native.js` and `cases/function/source.js` print the source of bound functions. Both pins print names such as `function bound f()`, which the [NativeFunction grammar](https://tc39.es/ecma262/#sec-function.prototype.tostring) does not allow. Hemobyte keeps `bound f` as the function's `name` and prints anonymous native source. It still reads and converts a replacement name, as both pins do.
+
 Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding. Report these separately from agreement with `qjs`.
 
 quickjs-ng also runs any plain file that parses as a module in module mode, which makes sloppy scripts strict. The runner detects this and passes `--script`; the report records it as `script_arguments`.
