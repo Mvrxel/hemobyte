@@ -51,7 +51,7 @@ pub struct Heap {
     atom_hash: Vec<u32>        // parallel to atoms
     atom_index: Vec<u32>       // open addressing, power of two, 0 is empty. Holds string atoms only.
     symbols: Symbols           // a symbol's value and key are its atom id, so symbols live as long as the heap
-    proto_shapes: Map<u64, u32>  // prototype Value.raw to the shape of an object with no properties
+    proto_shapes: Map<u64, u32>  // (shape_group << 32) | prototype Value.raw to the shape of an object with no properties
     /// (parent shape << 36) | (flags << 32) | Key.raw to the child shape. Weak. object.blood adds entries and charges MAP_BYTES.
     transitions: Map<u64, u32>
     code_marks: Vec<bool>      // set for each Func.code the last collection reached; may be shorter than Vm.codes
@@ -333,14 +333,19 @@ pub fn Heap.add_shape(mut h: Heap, move s: Shape) -> u32 fails { Full } {
     h.marks.shapes.put(mut h.shapes, h.marks.color, move s)
 }
 
-/// The shape of an object with this prototype and no properties. Marks the prototype OF_PROTO.
-pub fn Heap.proto_shape(mut h: Heap, proto: Value) -> u32 fails { Full } {
-    if h.proto_shapes.lookup(proto.raw) is .Some(s) { return s }
+/// Classes where a name can mean more than a slot: an array's length, the names a closure stores late and a typed
+/// array's numeric names. An access cache checks only the shape, so these classes share none with other objects.
+fn shape_group(class: Class) -> u64 { match class { .Array => 1u64, .Function => 2u64, .TypedArray => 3u64, _ => 0u64 } }
+
+/// The shape of an object with this class, this prototype and no properties. Marks the prototype OF_PROTO.
+pub fn Heap.proto_shape(mut h: Heap, class: Class, proto: Value) -> u32 fails { Full } {
+    let root = (shape_group(class) << 32u64) | proto.raw
+    if h.proto_shapes.lookup(root) is .Some(s) { return s }
     let shape = Shape { proto, keys: [], flags: [], dictionary: false }
     h.charge(shape.heap_bytes() + MAP_BYTES)?
     let s = h.marks.shapes.put(mut h.shapes, h.marks.color, move shape)
     if proto.is_obj() { h.objs[proto.id().to_u64()].flags = h.objs[proto.id().to_u64()].flags | OF_PROTO }
-    h.proto_shapes.insert(proto.raw, s)
+    h.proto_shapes.insert(root, s)
     s
 }
 
@@ -351,7 +356,7 @@ pub fn Heap.add_object(mut h: Heap, class: Class, proto: Value, data: u32) -> Va
 
 /// Charges the object and its extra bytes together, so a refusal leaves no half-made object.
 fn Heap.place(mut h: Heap, class: Class, proto: Value, data: u32, flags: u8, extra: u64) -> Value fails { Full } {
-    let shape = h.proto_shape(proto)?
+    let shape = h.proto_shape(class, proto)?
     h.charge(std.mem.size_of<Obj>() + extra)?
     let id = h.marks.objs.put(mut h.objs, h.marks.color, move Obj { shape, data, class, flags, slots: [] })
     Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }

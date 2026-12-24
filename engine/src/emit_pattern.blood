@@ -1,0 +1,168 @@
+/// Emitter: destructuring patterns.
+namespace hb
+
+/// Where a pattern element goes. The object and key of a property target are evaluated before the element's value is
+/// read, so they already sit in registers.
+@derive(Copy)
+struct Dest { id: u32, default: u32, prop: PropRef }
+
+/// Store r[v] in a target: a name, a property or a nested pattern. `fresh` gives declared names their first value.
+fn Emitter.target(mut e: Emitter, id: u32, v: u8, fresh: bool) fails { Diag } {
+    let mark = e.f.top
+    let d = e.dest(id)?
+    e.deliver(d, v, fresh)?
+    e.f.top = mark
+}
+
+/// Take r[v] apart. r[v] must not be a variable that the pattern itself may assign.
+fn Emitter.pattern(mut e: Emitter, id: u32, v: u8, fresh: bool) fails { Diag } {
+    let n = e.get(id)
+    let mark = e.f.top
+    e.at = n.at
+    if n.kind == .ArrayPat { e.array_pattern(n, v, fresh)? } else { e.object_pattern(n, v, fresh)? }
+    e.f.top = mark
+}
+
+/// Whether taking a declared pattern apart may assign a variable that existed before.
+fn Emitter.pattern_assigns(e: Emitter, id: u32) -> bool {
+    let n = e.get(id)
+    match n.kind {
+        .Ident => n.b == NO_ID || !is_lexical(e.tree.binds[n.b.to_u64()].kind)
+        .Elision => false
+        .Rest => e.pattern_assigns(n.a)
+        .Prop => (n.flags & NF_COMPUTED) != 0u16 || e.pattern_assigns(n.b)
+        .ArrayPat | .ObjectPat => {
+            for i in 0u32..n.b { if e.pattern_assigns(e.item(n.a, i)) { return true } }
+            false
+        }
+        // The expression of a default can do anything.
+        _ => true
+    }
+}
+
+/// Evaluate the parts of a target that come before its value.
+fn Emitter.dest(mut e: Emitter, id: u32) -> Dest fails { Diag } {
+    let d = Dest { id, default: NO_ID, prop: PropRef { base: 0u8, key: 0u8, name: NO_ID, is_super: false } }
+    let n = e.get(id)
+    if n.kind == .Default {
+        d.id = n.a
+        d.default = n.b
+        n = e.get(n.a)
+    }
+    if n.kind == .Private { fail e.unsupported(n.at, "private names") }
+    if n.kind is .Member | .Index {
+        d.prop = e.property_ref(n, .Assign, d.default != NO_ID)?
+    }
+    d
+}
+
+/// The register to read an element's value into: the variable itself when nothing can tell, else a new temporary.
+fn Emitter.landing(mut e: Emitter, d: Dest, fresh: bool) -> u8 fails { Diag } {
+    let n = e.get(d.id)
+    if n.kind == .Ident {
+        let r = NO_ID
+        if !fresh { r = e.direct(n) }
+        else if e.locate(n.b) is .Reg(x) { r = x.to_u32() }
+        // A default may read the variable's old value, or find it uninitialized.
+        if r != NO_ID && d.default != NO_ID {
+            let bind = e.tree.binds[n.b.to_u64()]
+            if !fresh || !is_lexical(bind.kind) || bind.tdz { r = NO_ID }
+        }
+        if r != NO_ID { return r.to_u8() }
+    }
+    e.alloc()?
+}
+
+/// Finish an element: replace an undefined r[v] by the default, then store it.
+fn Emitter.deliver(mut e: Emitter, d: Dest, v: u8, fresh: bool) fails { Diag } {
+    if d.default != NO_ID {
+        let skip = e.op(.JumpDefined, v, 0u8, 0u8, 0i32)
+        e.into(d.default, v)?
+        e.patch(skip)
+    }
+    let n = e.get(d.id)
+    if n.kind == .Ident { if fresh { e.init_name(n, v) } else { e.store_name(n, v)? } }
+    else if n.kind is .ArrayPat | .ObjectPat { e.pattern(d.id, v, fresh)? }
+    else { e.at = n.at; e.set_property(d.prop, v) }
+}
+
+fn Emitter.object_pattern(mut e: Emitter, n: Node, v: u8, fresh: bool) fails { Diag } {
+    e.op1(.CheckCoercible, v, 0i32)
+    let rest = n.b > 0u32 && e.get(e.item(n.a, n.b - 1u32)).kind == .Rest
+    // The rest object, followed by the keys it leaves out.
+    let object = if rest { e.alloc_many(n.b)? } else { 0u8 }
+    for i in 0u32..n.b {
+        let p = e.get(e.item(n.a, i))
+        let mark = e.f.top
+        if p.kind == .Rest {
+            let d = e.dest(p.a)?
+            e.at = p.at
+            e.op1(.NewObject, object, 0i32)
+            e.op3(.CopyProps, object, v, (n.b - 1u32).to_u8())
+            e.deliver(d, object, fresh)?
+        } else {
+            let name = e.literal_name(p.a)
+            let key = 0u8
+            if rest || name == NO_ID {
+                key = if rest { object + 1u8 + i.to_u8() } else { e.alloc()? }
+                e.into(p.a, key)?
+                if (p.flags & NF_COMPUTED) != 0u16 && name == NO_ID { e.at = p.at; e.op3(.ToKey, key, key, 0u8) }
+            }
+            let d = e.dest(p.b)?
+            let r = e.landing(d, fresh)?
+            e.at = p.at
+            if name != NO_ID { e.get_field(r, v, name) } else { e.op3(.GetElem, r, v, key) }
+            e.deliver(d, r, fresh)?
+        }
+        e.f.top = mark
+    }
+}
+
+fn Emitter.array_pattern(mut e: Emitter, n: Node, v: u8, fresh: bool) fails { Diag } {
+    let it = e.alloc()?
+    let done = e.alloc()?
+    e.op3(.IterOpen, it, v, 0u8)
+    let start = e.here()
+    for i in 0u32..n.b {
+        let id = e.item(n.a, i)
+        let p = e.get(id)
+        let mark = e.f.top
+        if p.kind == .Elision {
+            let t = e.alloc()?
+            e.at = p.at
+            e.op3(.IterNext, t, it, done)
+        } else if p.kind == .Rest {
+            let d = e.dest(p.a)?
+            let t = e.alloc()?
+            e.at = p.at
+            e.op3(.NewArray, t, t, 0u8)
+            e.drain(it, t)?
+            e.deliver(d, t, fresh)?
+        } else {
+            let d = e.dest(id)?
+            let r = e.landing(d, fresh)?
+            e.at = p.at
+            e.op3(.IterNext, r, it, done)
+            e.deliver(d, r, fresh)?
+        }
+        e.f.top = mark
+    }
+    let end = e.here()
+    e.at = n.at
+    e.op3(.IterClose, it, 0u8, 0u8)
+    if e.only_steps(start, end) { return }
+    let skip = e.jump()
+    e.handler(start, end, done)
+    e.op3(.IterClose, it, 1u8, 0u8)
+    e.op1(.Throw, done, 0i32)
+    e.patch(skip)
+}
+
+/// Whether nothing but a failing IterNext can throw between two instructions. That already ends the iterator, so the
+/// pattern needs no handler to close it.
+fn Emitter.only_steps(e: Emitter, start: u32, end: u32) -> bool {
+    for i in start.to_u64()..end.to_u64() {
+        if !(e.f.out.ins[i].op is .IterNext | .Move | .CellSet | .CapSet | .LoadInt | .LoadConst | .LoadMisc | .JumpDefined | .JumpTrue | .Jump | .Poll | .NewArray | .ArrayPush) { return false }
+    }
+    true
+}

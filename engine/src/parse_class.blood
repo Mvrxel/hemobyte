@@ -5,7 +5,7 @@ fn Parser.class_declaration(mut p: Parser) -> u32 fails { Diag } { p.class_defin
 fn Parser.class_expression(mut p: Parser) -> u32 fails { Diag } { p.class_definition(false)? }
 
 /// ClassDecl(target, scoped); Scoped(class, scope, constructor function, inner binding);
-/// Class(name, heritage, methods, count). An inferred name does not introduce a binding.
+/// Class(name, heritage, elements, count). An inferred name does not introduce a binding.
 fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag } {
     p.enter()?
     let at = p.tok.start
@@ -38,14 +38,19 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     p.class_depth += 1u32
     let mark = p.stack.len()
     let ctor = NO_ID
+    let instances = NO_ID
+    let statics = NO_ID
     while !p.at(.RBrace) {
         if p.accept(.Semi)? { continue }
         let start = p.tok.start
         let flags = 0u16
         if p.at_word(T_STATIC) && p.is_modifier()? {
             p.advance()?
-            if p.at(.LBrace) { fail p.unsupported(start, "class static blocks") }
             flags = NF_STATIC
+            if p.at(.LBrace) {
+                statics = p.class_field(statics, start, flags, NO_ID, NO_ID)?
+                continue
+            }
         }
         let method_at = p.tok.start
         let f = p.method_flags()?
@@ -62,8 +67,9 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
         if is_static && prototype || !is_static && constructor && f != 0u32 { fail p.fail_at(start, "invalid method name") }
         if f == 0u32 && !p.at(.LParen) {
             if constructor || prototype { fail p.fail_at(start, "invalid field name") }
-            if !p.at(.Assign) && !p.ends_statement() { fail p.fail_at(p.tok.start, "expecting ';'") }
-            fail p.unsupported(start, "class fields")
+            if is_static { statics = p.class_field(statics, start, flags, key, text)? }
+            else { instances = p.class_field(instances, start, flags, key, text)? }
+            continue
         }
         if constructor && !is_static {
             if ctor != NO_ID { fail p.fail_at(start, "property constructor appears more than once") }
@@ -95,6 +101,12 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     }
     let end = p.tok.end
     p.tree.funs[ctor.to_u64()].end = end
+    if instances != NO_ID {
+        let b = p.add_bind(scope, NAME_FIELDS, .Const, at)
+        p.tree.binds[b.to_u64()].captured = true
+        p.field_body(instances, mark)
+    }
+    if statics != NO_ID { p.field_body(statics, mark) }
     if inner != NO_ID { p.tree.binds[inner.to_u64()].at = end }
     if outer != NO_ID { p.tree.binds[outer.to_u64()].at = end }
     p.close()
@@ -106,4 +118,55 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     let class_node = p.full(.Class, .Eof, 0u16, at, name, base, list, count)
     let scoped = p.full(.Scoped, .Eof, 0u16, at, class_node, scope, ctor, inner)
     if declaration { p.node(.ClassDecl, at, target, scoped) } else { scoped }
+}
+
+/// Field(key, value, saved key binding, initializer function). The key is parsed in
+/// the enclosing code, the value in the class's instance or static initializer.
+/// A static block has no key and a nested function to keep its own var scope.
+fn Parser.class_field(mut p: Parser, init: u32, at: u32, flags: u16, key: u32, name: u32) -> u32 fails { Diag } {
+    let saved = NO_ID
+    if flags & NF_COMPUTED != 0u16 {
+        // A fresh, uninterned name cannot be spelled by source code.
+        let id = p.lex.texts.len().to_u32()
+        p.lex.texts.push(.Latin1([]))
+        saved = p.add_bind(p.scope, id, .Const, at)
+        p.tree.binds[saved.to_u64()].captured = true
+    }
+    let outer = p.fun
+    let f = init
+    if f == NO_ID { f = p.begin_function(CF_METHOD | CF_FIELDS, NO_ID, at) }
+    else { p.fun = f; p.scope = p.tree.funs[f.to_u64()].scope }
+    let value = NO_ID
+    if key == NO_ID {
+        value = p.begin_function(CF_METHOD | CF_FIELDS | CF_STATIC_BLOCK, NO_ID, at)
+        p.function_body(value, NO_ID, false)?
+        p.close()
+    } else {
+        if p.accept(.Assign)? {
+            let was = p.no_in
+            p.no_in = false
+            value = p.assignment()?
+            p.settle()?
+            p.no_in = was
+            if name != NO_ID { p.name_value(value, name) }
+        }
+        p.semicolon()?
+    }
+    p.close()
+    p.fun = outer
+    let field = p.full(.Field, .Eof, flags, at, key, value, saved, f)
+    p.stack.push(field)
+    f
+}
+
+fn Parser.field_body(mut p: Parser, init: u32, mark: u64) {
+    let start = p.tree.lists.len().to_u32()
+    for i in mark..p.stack.len() {
+        let id = p.stack[i]
+        let n = p.get(id)
+        if n.kind == .Field && n.d == init { p.tree.lists.push(id) }
+    }
+    p.tree.funs[init.to_u64()].body = start
+    p.tree.funs[init.to_u64()].body_count = p.tree.lists.len().to_u32() - start
+    p.tree.funs[init.to_u64()].end = p.tok.end
 }

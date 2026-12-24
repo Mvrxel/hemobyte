@@ -67,12 +67,14 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `default-arrow-template.js` | Rejects a regexp in a template in an arrow parameter default | Prints `[)]` |
 | `cyclic_labels.js` | Runs | Rejects the program: `InternalError: invalid opcode` |
 | `string_spread.js` | `{..."ab"}` copies the characters | Gives `{}` |
+| `spread_failed_step.js` | A failing iterator step ends the spread | Also calls the iterator's `return` |
 | `array_from_iterator.js` | Reads the iterator once and does not close after `next` throws | Reads it twice and closes it |
 | `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
 | `bigint_messages.js` | Has its own `BigInt.prototype.toLocaleString` | Inherits it from `Object.prototype`, and words four of these error messages differently |
 | `computed_key_order.js` | Converts the key, then evaluates the value | The reverse, against the specification |
 | `proxy_for_in.js` | Checks each key again before visiting it | Checks once, and also reads the prototype |
 | `stack_overflow.js` | `InternalError` | `RangeError` |
+| `spread_failed_step.js` | A failing iterator step ends spread without calling `return` | Calls `return` |
 | `print_values.js` | `print(-0)` gives `-0`, `print(1n)` gives `1n`, objects are inspected | Uses `ToString`, and stops at a NUL |
 | `error_messages.js` | `'missing' is not defined` | `missing is not defined` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |

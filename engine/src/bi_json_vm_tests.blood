@@ -1,0 +1,66 @@
+namespace vm_tests
+
+test "JSON long native loops consume the eval budget even inside try" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { steps: 50 })
+        let cases: Vec<str> = [
+            "var a=[]; a.length=1000; try { JSON.stringify(a) } catch(e) {}"
+            "var b=[]; b.length=1000; JSON.stringify({}, b)"
+            "JSON.parse('[' + '0,'.repeat(100) + '0]')"
+            "JSON.parse(' '.repeat(8192) + '1')"
+            "JSON.stringify('a'.repeat(8192))"
+            "JSON.rawJSON('1'.repeat(8192))"
+        ]
+        for src in cases { assert failure(mut vm, src) == "InternalError: interrupted" }
+        assert vm.eval(std.bytes.of_str("JSON.parse('[42]')[0]"), "ok.js", false)? == hb.Value.int(42)
+    }
+}
+
+test "JSON bounds sparse output and preserves replacer indices above the immediate key range" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let src = r#"
+            let a = [];
+            a.length = 4294967295;
+            try { JSON.stringify(a) } catch (e) { print(e.name, e.message) }
+            a[4294967294] = 'x';
+            print(JSON.stringify({x:42, y:17}, a));
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "sparse.js", false)?
+        assert Captured.take() == std.bytes.of_str("InternalError string too long\n{\"x\":42}\n")
+    }
+}
+
+test "JSON accounts for source records and in-progress output and releases them on throw" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { memory_bytes: 4000000 })
+        let src = r#"
+            let calls = 0;
+            try { JSON.parse('[' + '0,'.repeat(110000) + '0]', (k,v) => { calls++; return v }) }
+            catch (e) { print(e.name, e.message, calls) }
+            try { JSON.stringify({a: '\0'.repeat(300000), get b() { return 'x'.repeat(2300000).length }}) }
+            catch (e) { print(e.name, e.message) }
+            print(JSON.stringify([JSON.rawJSON('4e2')]));
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "budget.js", false)?
+        assert Captured.take() == std.bytes.of_str("InternalError out of memory 0\nInternalError out of memory\n[4e2]\n")
+        assert vm.heap.limit == 4000000
+    }
+}
+
+test "JSON keeps raw text and saved sibling values live across nested callbacks" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true, memory_bytes: 0 })
+        let src = r#"
+            let data = JSON.parse('{"a":1e2,"b":[2]}', function(k,v,c) {
+                if (k === 'a') { this.b = [3]; return JSON.rawJSON(c.source) }
+                if (k === '0') print(c.source);
+                return v;
+            });
+            print(JSON.stringify(data, (k,v) => k === '0' ? JSON.rawJSON(JSON.stringify(v)) : v));
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "nested.js", false)?
+        assert Captured.take() == std.bytes.of_str("undefined\n{\"a\":1e2,\"b\":[3]}\n")
+        assert vm.heap.limit == std.u64.MAX
+    }
+}

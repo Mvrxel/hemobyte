@@ -85,7 +85,7 @@ fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
         .Array => e.array(n, dst)?
         .Object => e.object(n, dst)?
         .Func => { e.at = n.at; e.closure(n.a, dst)? }
-        .Scoped => e.class_value(n, dst)?
+        .Scoped => e.class_value(n, dst, NO_ID)?
         .Unary => e.unary(n, dst)?
         .Update => e.update(n, dst.to_u32())?
         .Binary => e.binary(n, dst)?
@@ -119,7 +119,7 @@ fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
             e.misc(base + 1u8, M_UNDEF)
             let count = e.arguments(n)?
             e.at = n.at
-            let _ = e.op(.New, dst, base, count, 0i32)
+            let _ = e.op(if (n.flags & NF_SPREAD) != 0u16 { .NewSpread } else { .New }, dst, base, count, 0i32)
         }
         .Member | .Index => {
             if e.get(n.a).kind == .Super {
@@ -405,9 +405,15 @@ fn Emitter.get_index(mut e: Emitter, n: Node, dst: u8, o: u8) fails { Diag } {
     e.op3(.GetElem, dst, o, k)
 }
 
-/// Arguments in the registers after the ones just allocated. Returns how many.
+/// Arguments in the registers after the ones just allocated. Returns how many. With NF_SPREAD there is one array of
+/// them instead, for CallSpread or NewSpread, and the count is 0.
 fn Emitter.arguments(mut e: Emitter, n: Node) -> u8 fails { Diag } {
-    if (n.flags & NF_SPREAD) != 0u16 { fail e.unsupported(n.at, "spread arguments") }
+    if (n.flags & NF_SPREAD) != 0u16 {
+        let all = e.alloc()?
+        e.at = n.at
+        e.elements(n.b, n.c, all)?
+        return 0u8
+    }
     for i in 0u32..n.c { let _ = e.fresh(e.item(n.b, i))? }
     n.c.to_u8()
 }
@@ -449,32 +455,66 @@ fn Emitter.call(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
     e.link(n, base)
     let count = e.arguments(n)?
     e.at = n.at
-    let _ = e.op(.Call, dst, base, count, 0i32)
+    let _ = e.op(if (n.flags & NF_SPREAD) != 0u16 { .CallSpread } else { .Call }, dst, base, count, 0i32)
 }
 
 // Literals
 
 fn Emitter.array(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
-    if (n.flags & NF_SPREAD) != 0u16 { fail e.unsupported(n.at, "spread elements") }
     let t = e.alloc()?
+    e.at = n.at
+    e.elements(n.a, n.b, t)?
+    e.move_to(dst, t)
+}
+
+/// r[t] = a new array of a list of elements, holes and spreads.
+fn Emitter.elements(mut e: Emitter, list: u32, total: u32, t: u8) fails { Diag } {
+    let at = e.at
     let made = false
     let i = 0u32
-    while i < n.b || !made {
+    while i < total || !made {
         let mark = e.f.top
-        let count = std.num.min(n.b - i, 32u32)
-        let first = if count == 0u32 { t } else { e.alloc_many(count)? }
-        for j in 0u32..count {
-            let id = e.item(n.a, i + j)
-            let r = first + j.to_u8()
-            if e.get(id).kind == .Elision { e.misc(r, M_HOLE) } else { e.into(id, r)? }
+        let count = 0u32
+        while count < 32u32 && i + count < total && e.get(e.item(list, i + count)).kind != .Spread { count += 1u32 }
+        if count > 0u32 || !made {
+            let first = if count == 0u32 { t } else { e.alloc_many(count)? }
+            for j in 0u32..count {
+                let id = e.item(list, i + j)
+                let r = first + j.to_u8()
+                if e.get(id).kind == .Elision { e.misc(r, M_HOLE) } else { e.into(id, r)? }
+            }
+            e.at = at
+            let _ = e.op(if made { .ArrayPush } else { .NewArray }, t, first, count.to_u8(), 0i32)
+            made = true
+            i += count
+            e.f.top = mark
         }
-        e.at = n.at
-        let _ = e.op(if made { .ArrayPush } else { .NewArray }, t, first, count.to_u8(), 0i32)
-        made = true
-        i += count
-        e.f.top = mark
+        if i < total && e.get(e.item(list, i)).kind == .Spread {
+            let s = e.get(e.item(list, i))
+            let v = e.value(s.a)?
+            let it = e.alloc()?
+            e.at = s.at
+            e.op3(.IterOpen, it, v, 0u8)
+            e.drain(it, t)?
+            i += 1u32
+            e.f.top = mark
+        }
     }
-    e.move_to(dst, t)
+}
+
+/// Append what the iterator in r[it] has left to the array r[to]. A failing step ends the iterator, so nothing here
+/// leaves it open.
+fn Emitter.drain(mut e: Emitter, it: u8, to: u8) fails { Diag } {
+    let mark = e.f.top
+    let v = e.alloc()?
+    let done = e.alloc()?
+    let top = e.op(.Poll, 0u8, 0u8, 0u8, 0i32)
+    e.op3(.IterNext, v, it, done)
+    let end = e.op(.JumpTrue, done, 0u8, 0u8, 0i32)
+    e.op3(.ArrayPush, to, v, 1u8)
+    e.jump_to(top)
+    e.patch(end)
+    e.f.top = mark
 }
 
 fn Emitter.object(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
@@ -507,6 +547,8 @@ fn Emitter.object(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
                 if (p.flags & NF_COMPUTED) != 0u16 { e.op3(.ToKey, k, k, 0u8) }
                 let v = e.value(p.b)?
                 e.at = p.at
+                let value = e.get(p.b)
+                if value.kind == .Func && e.tree.funs[value.a.to_u64()].name == NO_ID { e.op3(.SetName, v, k, 0u8) }
                 if accessor == 0u16 { e.op3(.DefElem, o, k, v) }
                 else { let _ = e.op(.DefAccessor, o, k, v, if accessor == NF_GET { 5i32 } else { 6i32 }) }
             }

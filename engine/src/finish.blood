@@ -80,7 +80,12 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
             let p = vm.stack[b]
             if p.is_obj() || p == NULL { let _ = vm.heap.set_proto(vm.stack[a].id(), p) catch { _ => fail vm.full() } }
         }
-        .CopyProps => vm.copy_props(vm.stack[a], vm.stack[b])?
+        .CopyProps => {
+            let skip: Vec<Key> = []
+            for r in a + 1u64..a + 1u64 + i.c.to_u64() { skip.push(vm.to_key(vm.stack[r])?) }
+            vm.copy_props(vm.stack[a], vm.stack[b], skip)?
+        }
+        .CheckCoercible => { if vm.stack[a] == UNDEF || vm.stack[a] == NULL { fail vm.error(.Type, "cannot convert to object") } }
         .NewObject => { let o = vm.plain(.Object, vm.protos.object)?; vm.stack[a] = o }
         .NewArray => { let items = vm.stack[b..b + i.c.to_u64()].to_vec(); let v = vm.new_array(move items)?; vm.stack[a] = v }
         .ArrayPush => {
@@ -96,12 +101,14 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
             vm.stack[a] = rx
         }
         .InitClass | .DefMethod | .SuperBase | .GetSuper | .SetSuper | .SuperCall | .CheckThis => vm.class_instruction(i, a, b, c)?
-        .New => {
+        .SetHome | .SetName | .DefClassField => vm.class_instruction(i, a, b, c)?
+        .New | .NewSpread => {
             let f = vm.stack[b]
             if !vm.is_constructor(f) { fail vm.error(.Type, if vm.is_callable(f) { "not a constructor" } else { "not a function" }) }
             // The constructor's return leaves top at its own slot, below this frame's registers.
             let top = vm.top
-            let v = try vm.construct_at(b, i.c.to_u32(), f)
+            let argc = if i.op == .New { i.c.to_u32() } else { vm.spread_out(b)? }
+            let v = try vm.construct_at(b, argc, f)
             vm.top = top
             vm.stack[a] = v?
         }
@@ -171,13 +178,27 @@ fn Vm.define_accessor(mut vm: Vm, o: Value, key: Value, f: Value, imm: i32) need
     let flags = PF_CONFIG | (if imm & 4i32 != 0i32 { PF_ENUM } else { 0u8 })
     let _ = vm.heap.put_accessor(o.id(), k, getter, setter, flags) catch { _ => fail vm.full() }
 }
-/// `{...from}`
-fn Vm.copy_props(mut vm: Vm, to: Value, from: Value) needs { hb.Host } fails { Stop } {
+/// Put the arguments in the array at stack[at + 2] where a call reads them, from stack[at + 2] up. Returns how many.
+fn Vm.spread_out(mut vm: Vm, at: u64) -> u32 fails { Stop } {
+    let data = vm.heap.objs[vm.stack[at + 2u64].id().to_u64()].data.to_u64()
+    let n = vm.heap.arrays[data].len()
+    if n > 65534u64 { fail vm.error(.Range, "too many arguments in function call (only 65534 allowed)") }
+    let end = at + 2u64 + n
+    if end + WINDOW > vm.stack.len() { vm.grow(end + WINDOW)? }
+    for i in 0u64..n { vm.stack[at + 2u64 + i] = vm.heap.arrays[data][i] }
+    // They may reach past this frame's registers, and a native can collect.
+    vm.top = std.num.max(vm.top, end)
+    vm.high = std.num.max(vm.high, end)
+    n.to_u32()
+}
+/// `{...from}` without the keys in `skip`.
+fn Vm.copy_props(mut vm: Vm, to: Value, from: Value, skip: Vec<Key>) needs { hb.Host } fails { Stop } {
     if from == UNDEF || from == NULL { return }
     let mark = vm.roots.len()
     let o = vm.to_object(from)?
     vm.root(o)
     for k in vm.own_keys(o, 3u8 | 4u8)? {
+        if skip.contains(k) { continue }
         // A getter may have removed a later property.
         if vm.own(o.id(), k)? is .Some(p) {
             if p.flags & PF_ENUM == 0u8 { continue }
@@ -207,6 +228,7 @@ fn Vm.new_arguments(mut vm: Vm, all: Value, base: u64) -> Value fails { Stop } {
         let k = vm.key_of("callee")?
         let _ = vm.heap.put_accessor(o.id(), k, vm.thrower, vm.thrower, 0u8) catch { _ => fail vm.full() }
     }
+    vm.symbol_value(o, K_ITERATOR, vm.protos.array_values, PF_METHOD)?
     o
 }
 

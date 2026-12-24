@@ -191,3 +191,53 @@ test "class constructor errors unwind to the caller even under collection" {
         assert Captured.take() == std.bytes.of_str("ReferenceError\nReferenceError\nTypeError\nReferenceError\n2\n")
     }
 }
+
+test "class initializers keep computed keys and lexical captures alive across collections" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            function factory(value) {
+                let key = { toString() { print('key'); return 'x' + value; } };
+                class A { get base() { return this.x7.n; } }
+                return class B extends A {
+                    static { this.make = () => new B(); }
+                    [key] = { n: value };
+                    read = () => super.base;
+                    constructor() { (() => super())(); }
+                };
+            }
+            let make = factory(7).make;
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        let _ = vm.eval(std.bytes.of_str("let a = make(); a.x7.n++; print(a.read(), make().read())"), "b.js", false)?
+        assert Captured.take() == std.bytes.of_str("key\n8 7\n")
+    }
+}
+
+test "spread arguments, rest objects and pattern temporaries survive a collection at every safe point" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            const items = (n) => ({ [Symbol.iterator]() { let i = 0; return { next: () => ({ value: { id: "v" + i }, done: i++ == n }) } } });
+            function ids(...list) { return list.map((x) => x.id).join() + arguments.length }
+            function Made(...list) { this.text = ids(...list, ...arguments) }
+            print(ids(...items(3), { id: "w" + 1 }), new Made(...items(2)).text, Math.max(...[1, 2].map((x) => ({ valueOf: () => x + 1 }))));
+            const { ["k" + 1]: one, [{ toString: () => "k" + 2 }]: two = { id: "d" + 2 }, ...rest } = { k1: "a" + 1, k3: "c" + 3, k4: { id: "e" + 4 } };
+            const [{ id: first }, , ...tail] = items(4);
+            print(Math.max(...Array.from({ length: 300 }, (_, i) => ({ valueOf: () => i }))));
+            print(one, two.id, rest.k3, rest.k4.id, Object.keys(rest).join(), first, ids(...tail));
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "spread.js", false)?
+        assert Captured.take() == std.bytes.of_str("v0,v1,v2,w14 v0,v1,v0,v14 3\n299\na1 d2 c3 e4 k3,k4 v0 v2,v32\n")
+    }
+}
+
+test "limits stop a spread that never ends" {
+    provide { Recorder } {
+        let endless = "const endless = { [Symbol.iterator]: () => ({ next: () => ({ value: 1, done: false }) }) };"
+        let steps = hb.Vm.new(hb.Limits { steps: 10000 })
+        assert failure(mut steps, "${endless} try { [...endless] } catch (e) { print('caught') }") == "InternalError: interrupted"
+        let memory = hb.Vm.new(hb.Limits { memory_bytes: 4000000 })
+        assert failure(mut memory, "${endless} Math.max(...endless)").starts_with("InternalError: out of memory")
+    }
+}

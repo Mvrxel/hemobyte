@@ -23,11 +23,14 @@ pub enum Op {
     GetField, GetLength, SetField, DefField, DelField           // r[a] = r[b].S | same, S is length | r[a].S = r[b] | own | r[a] = delete r[b].S
     GetElem, SetElem, DefElem, DelElem          // r[a] = r[b][r[c]] | r[a][r[b]] = r[c] | same, own | r[a] = delete r[b][r[c]]
     DefAccessor                                 // r[a] gets accessor r[c] under key r[b]. imm: 1 getter, 2 setter, +4 enumerable
-    SetProto, CopyProps                         // `__proto__: r[b]` | `...r[b]` in the object literal r[a]
+    SetProto                                    // `__proto__: r[b]` in the object literal r[a]
+    CopyProps                                   // `...r[b]` into the object r[a], except the c keys in r[a + 1 .. a + c]
+    CheckCoercible                              // TypeError when r[a] is undefined or null
     NewObject, NewArray, ArrayPush              // NewArray: r[a] = [r[b] .. r[b + c - 1]]. ArrayPush appends the same range
     NewFunc                                     // r[a] = closure over children[imm]
     NewRegExp                                   // r[a] = fresh RegExp from pattern r[b] and flags consts[imm]
     Call, New                                   // callee r[b], this r[b + 1], c arguments from r[b + 2], result r[a]
+    CallSpread, NewSpread                       // same, but r[b + 2] is an array holding the arguments
     Return, ReturnUndef, Throw, ThrowError      // r[a] | | r[a] | ErrKind b, message consts[imm]
     BindThis, Callee, NewTarget                 // coerce r0 as sloppy code sees it | r[a] = running function | r[a] = new.target
     Arguments, Rest                             // r[a] from the argument array: r[imm] for Arguments, r[b] from item imm for Rest
@@ -40,6 +43,8 @@ pub enum Op {
     GetSuper, SetSuper                          // read into / write from r[a], base r[b], receiver r[b + 1], key r[c]
     SuperCall                                   // like New with new.target in r[b + 1]; imm 1 forwards the argument array in r[b + 2]
     CheckThis                                   // require r[a] initialized (imm 0) or still UNINIT (imm 1), else ReferenceError
+    SetHome, SetName                            // set closure r[a]'s home or inferred name from r[b]
+    DefClassField                               // define own data property r[a][r[b]] = r[c], throwing on failure
 }
 
 /// 8 bytes.
@@ -65,6 +70,8 @@ pub const CF_ASYNC: u32 = 128u32
 pub const CF_GETTER: u32 = 256u32
 pub const CF_SETTER: u32 = 512u32
 pub const CF_SHARES: u32 = 1024u32   // parameters live in cells that `arguments` shares
+pub const CF_FIELDS: u32 = 2048u32   // initializer and static block functions forbid `arguments`
+pub const CF_STATIC_BLOCK: u32 = 4096u32
 
 pub struct Code {
     ins: Vec<Ins>, consts: Vec<Value>, children: Vec<u32>, captures: Vec<Capture>, handlers: Vec<Handler>
@@ -93,7 +100,7 @@ fn Op.operands(op: Op) -> Shape8 {
         .IterOpen => regs2(.Plain)
         .IterNext => regs3(.Plain)
         .IterClose => regs1(.Plain)
-        .LoadInt | .LoadMisc | .Fill | .Return | .Throw | .Callee | .NewTarget | .NewObject | .Arguments => regs1(.Plain)
+        .LoadInt | .LoadMisc | .Fill | .Return | .Throw | .Callee | .NewTarget | .NewObject | .Arguments | .CheckCoercible => regs1(.Plain)
         .LoadConst | .CheckInit => regs1(.Const)
         .NewRegExp => regs2(.Const)
         .CapGet | .CapSet => regs1(.Capture)
@@ -106,10 +113,10 @@ fn Op.operands(op: Op) -> Shape8 {
         .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined => regs1(.Target)
         .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq => regs2(.Target)
         .GetField | .GetLength | .SetField | .DefField | .DelField => regs2(.Site)
-        .NewArray | .ArrayPush | .Call | .New => regs2(.Plain)
+        .NewArray | .ArrayPush | .Call | .New | .CallSpread | .NewSpread => regs2(.Plain)
         .NewFunc => regs1(.Child)
-        .InitClass | .DefMethod | .GetSuper | .SetSuper => regs3(.Plain)
-        .SuperBase | .SuperCall => regs2(.Plain)
+        .InitClass | .DefMethod | .GetSuper | .SetSuper | .DefClassField => regs3(.Plain)
+        .SuperBase | .SuperCall | .SetHome | .SetName => regs2(.Plain)
         .CheckThis => regs1(.Plain)
         .ThrowError => regs0(.Const)
         .Poll | .ReturnUndef | .BindThis => regs0(.Plain)
@@ -141,7 +148,9 @@ pub fn Code.verify(code: Code, sites: u64) -> bool {
         let last: u32 = match i.op {
             .Call | .New | .SuperCall => i.b.to_u32() + 2u32 + i.c.to_u32()
             .GetSuper | .SetSuper => i.b.to_u32() + 2u32
+            .CallSpread | .NewSpread => i.b.to_u32() + 3u32
             .NewArray | .ArrayPush => i.b.to_u32() + i.c.to_u32()
+            .CopyProps => i.a.to_u32() + 1u32 + i.c.to_u32()
             .Fill => i.a.to_u32() + i.b.to_u32()
             .Arguments => { if i.imm < 0i32 { return false }; i.imm.to_u32() + 1u32 }
             _ => 0u32

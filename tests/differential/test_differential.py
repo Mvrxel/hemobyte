@@ -36,6 +36,7 @@ UPSTREAM = {
     "math_sum_precise.js": ["stdout"],
     "print_values.js": ["stdout"],
     "proxy_for_in.js": ["stdout"],
+    "spread_failed_step.js": ["stdout"],
     "stack_overflow.js": ["error_type"],
     "string_spread.js": ["stdout"],
     "symbol-replace-limit.js": ["stdout"],

@@ -1,7 +1,7 @@
 /// Emitter: class evaluation, home objects and derived construction.
 namespace hb
 
-fn Emitter.class_value(mut e: Emitter, scope: Node, dst: u8) fails { Diag } {
+fn Emitter.class_value(mut e: Emitter, scope: Node, dst: u8, inferred: u32) fails { Diag } {
     let c = e.get(scope.a)
     e.at = c.at
     e.enter(scope.b)?
@@ -15,15 +15,93 @@ fn Emitter.class_value(mut e: Emitter, scope: Node, dst: u8) fails { Diag } {
     e.tree.funs[scope.c.to_u64()].name = c.a
     e.closure(scope.c, ctor)?
     e.op3(.InitClass, ctor, parent, proto)
+    if inferred != NO_ID { e.op3(.SetName, ctor, inferred.to_u8(), 0u8) }
     e.f.top = mark
+    let instances = NO_ID
+    let statics = NO_ID
     for i in 0u32..c.d {
         let p = e.get(e.item(c.c, i))
-        e.method(p, if (p.flags & NF_STATIC) != 0u16 { ctor } else { proto }, false)?
+        let is_static = p.flags & NF_STATIC != 0u16
+        if p.kind == .Field {
+            if is_static { statics = p.d } else { instances = p.d }
+            if p.c != NO_ID {
+                let key = e.fresh(p.a)?
+                e.op3(.ToKey, key, key, 0u8)
+                let loc = e.locate(p.c)
+                e.put(loc, key)
+                e.f.top = mark
+            }
+        } else { e.method(p, if is_static { ctor } else { proto }, false)? }
+    }
+    if instances != NO_ID {
+        let init = e.alloc()?
+        e.closure(instances, init)?
+        e.op3(.SetHome, init, proto, 0u8)
+        let loc = e.locate(e.fields_binding(scope.b))
+        e.put(loc, init)
+        e.f.top = mark
     }
     // Both heritage and computed keys can still observe the uninitialized inner name.
     if scope.d != NO_ID { let loc = e.locate(scope.d); e.put(loc, ctor) }
+    if statics != NO_ID { e.run_static(statics, ctor)? }
     e.leave(scope.b)
     e.move_to(dst, ctor)
+}
+
+fn Emitter.fields_binding(e: Emitter, scope: u32) -> u32 {
+    let b = e.tree.scopes[scope.to_u64()].first
+    while b != NO_ID {
+        let bind = e.tree.binds[b.to_u64()]
+        if bind.name == NAME_FIELDS { return b }
+        b = bind.next
+    }
+    NO_ID
+}
+
+/// Use the constructor's lexical initializer even when super() is in a nested arrow
+/// or the parent returned an object unrelated to the prototype.
+fn Emitter.run_fields(mut e: Emitter, ctor_scope: u32, receiver: u8) fails { Diag } {
+    let b = e.fields_binding(e.tree.scopes[ctor_scope.to_u64()].parent)
+    if b == NO_ID { return }
+    let mark = e.f.top
+    let base = e.alloc_many(2u32)?
+    let cap = e.capture(e.outer.len(), b)
+    e.op1(.CapGet, base, cap.to_i32())
+    e.move_to(base + 1u8, receiver)
+    e.op3(.Call, base, base, 0u8)
+    e.f.top = mark
+}
+
+fn Emitter.run_static(mut e: Emitter, fun: u32, ctor: u8) fails { Diag } {
+    let base = e.alloc_many(2u32)?
+    e.closure(fun, base)?
+    e.op3(.SetHome, base, ctor, 0u8)
+    e.move_to(base + 1u8, ctor)
+    e.op3(.Call, base, base, 0u8)
+}
+
+fn Emitter.class_field(mut e: Emitter, n: Node) fails { Diag } {
+    if n.a == NO_ID { return e.run_static(n.b, 0u8)? }
+    let key = e.alloc()?
+    if n.c == NO_ID { e.into(n.a, key)? }
+    else {
+        let cap = e.capture(e.outer.len(), n.c)
+        e.op1(.CapGet, key, cap.to_i32())
+    }
+    let v = e.alloc()?
+    if n.b == NO_ID { e.misc(v, M_UNDEF) }
+    else {
+        let value = e.get(n.b)
+        if value.kind == .Scoped && e.get(value.a).a == NO_ID {
+            // The name is visible even inside the nested class's static initializers.
+            e.class_value(value, v, key.to_u32())?
+        } else {
+            e.into(n.b, v)?
+            if value.kind == .Func && e.tree.funs[value.a.to_u64()].name == NO_ID { e.op3(.SetName, v, key, 0u8) }
+        }
+    }
+    e.at = n.at
+    e.op3(.DefClassField, 0u8, key, v)
 }
 
 fn Emitter.method(mut e: Emitter, p: Node, home: u8, enumerable: bool) fails { Diag } {
@@ -38,9 +116,10 @@ fn Emitter.method(mut e: Emitter, p: Node, home: u8, enumerable: bool) fails { D
     e.f.top = mark
 }
 
-/// Only object literal methods that use super need the home-setting definition path.
+/// Computed method names aren't known until the key is evaluated.
 fn Emitter.needs_home(e: Emitter, p: Node) -> bool {
     if (p.flags & (NF_METHOD | NF_GET | NF_SET)) == 0u16 { return false }
+    if (p.flags & NF_COMPUTED) != 0u16 { return true }
     let f = e.tree.funs[e.get(p.b).a.to_u64()]
     let b = e.tree.scopes[f.scope.to_u64()].first
     while b != NO_ID {
@@ -102,6 +181,7 @@ fn Emitter.super_call(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
     e.op1(.CheckThis, base, 1i32)
     let loc = e.locate(receiver.b)
     e.put(loc, result)
+    e.run_fields(e.tree.binds[receiver.b.to_u64()].scope, result)?
     e.move_to(dst, result)
 }
 
@@ -116,4 +196,5 @@ fn Emitter.default_super(mut e: Emitter) fails { Diag } {
     e.op1(.NewTarget, base + 1u8, 0i32)
     e.move_to(base + 2u8, all)
     let _ = e.op(.SuperCall, 0u8, base, 1u8, 1i32)
+    e.run_fields(e.tree.funs[e.f.fun.to_u64()].scope, 0u8)?
 }
