@@ -90,7 +90,7 @@ layer TimerQueue: Timers {
     }
 }
 
-priv fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 // QuickJS converts to a signed 64-bit delay. Non-finite and overdue timers are ready now.
 priv fn delay_ms(x: f64) -> u64 {
@@ -124,16 +124,21 @@ fn timer_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, T
 fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, std.sys.Clock, std.sys.Stdio } fails { hb.EvalError } {
     loop {
         if module { vm.run_module_jobs(name)? } else { vm.run_jobs()? }
-        let next = Timers.poll(clock_ms())
-        if next is .Empty { return }
-        // Never re-eval to dispatch: callbacks and promise jobs spend the original fuel.
-        vm.tick() catch { _ => fail hb.EvalError.Halted(.Steps) }
-        while next is .Wait(ms) {
+        let now = clock_ms()
+        let next = Timers.poll(now)
+        if next is .Wait(ms) {
+            // A finite atomic wait can wake an active loop, but never keeps it alive by itself.
             let wait = std.num.min(ms, 10_000u64)
+            if vm.next_wait_deadline() is .Some(due) {
+                if due <= now { continue }
+                wait = std.num.min(wait, due - now)
+            }
             std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() * 1_000_000 })
-            next = Timers.poll(clock_ms())
+            continue
         }
         let .Ready(alarm) = next else { return }
+        // Never re-eval to dispatch: callbacks and promise jobs spend the original fuel.
+        vm.tick() catch { _ => fail hb.EvalError.Halted(.Steps) }
         try {
             match alarm {
                 .Wake(ticket) => vm.host_settle(ticket, .Resolve(hb.UNDEF))?

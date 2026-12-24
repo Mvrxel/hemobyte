@@ -49,6 +49,23 @@ class Timers(unittest.TestCase):
             print('done');
         ''', ['1', 'wake undefined', 'resume', 'timer', 'done', 'after entry'])
 
+    def test_atomic_deadline_wakes_an_active_loop(self):
+        self.check('''
+            const view = new Int32Array(new SharedArrayBuffer(4));
+            const slow = setTimeout(() => print('too late'), 60000);
+            const wait = Atomics.waitAsync(view, 0, 0, 10);
+            print(wait.async, await wait.value);
+            clearTimeout(slow);
+            print(Atomics.notify(view, 0));
+        ''', ['true timed-out', '0'])
+
+    def test_atomic_wait_does_not_keep_the_shell_alive(self):
+        self.check('''
+            const view = new Int32Array(new SharedArrayBuffer(4));
+            Atomics.waitAsync(view, 0, 0, 60000).value.then(print);
+            setTimeout(() => print('last timer'), 0);
+        ''', ['last timer'])
+
     def test_dynamic_import_and_reentrant_delay(self):
         self.check('''
             import('os').then(os => {

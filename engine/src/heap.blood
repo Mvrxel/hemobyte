@@ -70,6 +70,7 @@ pub struct Heap {
     code_marks: Vec<bool>      // set for each Func.code the last collection reached; may be shorter than Vm.codes
     marks: Marks, handles: Vec<Held>, free_arrays: Vec<u32>, free_funcs: Vec<u32>, free_iters: Vec<u32>, free_collections: Vec<u32>, free_regexps: Vec<u32>, free_buffers: Vec<u32>, free_views: Vec<u32>, free_handles: Vec<u32>, serial: u64
     pending: Vec<PendingCall> = [], free_pending: u32 = NO_ID, pending_count: u32 = 0
+    waiters: AtomicWaiters = AtomicWaiters {}
     proto_epoch: u32, bytes: u64, limit: u64, next_collect: u64
     code_bytes: u64 = 0        // the part of bytes that belongs to loaded scripts, which the core frees
     stress: bool               // collect at every safe point and never reuse an id, so a missing root is caught
@@ -555,6 +556,10 @@ pub fn Heap.begin(mut h: Heap) {
     for a in 1u64..keep { if h.marks.atoms.state[a] != 0u8 { h.marks.key(Key { raw: a.to_u32() }) } }
     for s in h.handles { h.marks.value(s.v) }
     for s in h.pending { h.marks.value(s.promise); h.marks.value(s.resolve); h.marks.value(s.reject) }
+    h.marks.value(h.waiters.ok)
+    h.marks.value(h.waiters.timed_out)
+    // A finite timeout can run reactions even if the buffer has disappeared.
+    for w in h.waiters.entries { if w.deadline != 0 { h.marks.value(w.promise) } }
 }
 
 @inline pub fn Heap.mark(mut h: Heap, v: Value) { h.marks.value(v) }
@@ -592,19 +597,28 @@ fn Marks.value(mut m: Marks, v: Value) {
 @inline
 fn Marks.key(mut m: Marks, k: Key) { if k.raw != 0u32 && k.raw < INDEX_BIT { Marks.id(mut m.atoms, mut m.gray, m.color, GRAY_ATOM, k.raw) } }
 
-/// Traces from the marked roots, frees the rest and recomputes bytes from what is left. Only drop_code_bytes and
-/// buffer.blood ever subtract.
+/// Traces from the marked roots, frees the rest and recomputes bytes from what is left.
 pub fn Heap.finish(mut h: Heap) {
     let bytes: u64 = h.code_bytes + (h.handles.len() * std.mem.size_of<Held>())
     bytes += vec_bytes(h.pending)
     let waits = Waits {}
     bytes += h.trace(waits)
     // Weak entries come only now, when most live keys are known. Their values can reach more weak collections.
+    if !h.waiters.entries.is_empty() {
+        for w in h.waiters.entries {
+            if w.deadline == 0 { h.marks.weak_edge(w.buffer, w.promise, mut waits) }
+        }
+        bytes += h.trace(waits)
+    }
     let seen: u64 = 0
     while seen < h.marks.weak.len() {
         h.trace_weak(h.marks.weak[seen].to_u64(), mut waits)
         bytes += h.trace(waits)
         seen += 1
+    }
+    if !h.waiters.entries.is_empty() {
+        h.drop_dead_waiters()
+        bytes += vec_bytes(h.waiters.entries)
     }
     for d in h.marks.weak { bytes += h.drop_dead(d.to_u64()) }
     h.marks.weak.clear()
@@ -673,14 +687,34 @@ fn Heap.trace(mut h: Heap, waits: Waits) -> u64 {
 /// So a value waits until its key is reached. Each entry waits once, which keeps long chains linear.
 fn Heap.trace_weak(mut h: Heap, d: u64, mut waits: Waits) {
     for e in h.collections[d].entries {
-        if e.value.raw >> 48u64 < TAG_CELL { continue }
-        if !h.marks.is_dead(e.key) { h.marks.value(e.value); continue }
-        if waits.heads.len() == 0u64 { waits.heads = Vec.filled(h.objs.len() + h.atoms.len(), NO_ID) }
-        let k = e.key.id().to_u64() + (if e.key.is_sym() { h.objs.len() } else { 0u64 })
-        waits.items.push(Wait { value: e.value, next: waits.heads[k] })
-        waits.heads[k] = (waits.items.len() - 1u64).to_u32()
+        if e.value.raw >> 48u64 >= TAG_CELL { h.marks.weak_edge(e.key, e.value, mut waits) }
     }
 }
+fn Marks.weak_edge(mut m: Marks, key: Value, value: Value, mut waits: Waits) {
+    if !m.is_dead(key) { m.value(value); return }
+    if waits.heads.is_empty() { waits.heads = Vec.filled(m.objs.state.len() + m.atoms.state.len(), NO_ID) }
+    let k = key.id().to_u64() + (if key.is_sym() { m.objs.state.len() } else { 0u64 })
+    waits.items.push(Wait { value, next: waits.heads[k] })
+    waits.heads[k] = (waits.items.len() - 1u64).to_u32()
+}
+
+/// An unreachable buffer can never be notified again. Unlink its identity
+/// before the id is reused, keeping only waits with an independent timeout.
+fn Heap.drop_dead_waiters(mut h: Heap) {
+    let kept = 0u64
+    for i in 0u64..h.waiters.entries.len() {
+        let w = h.waiters.entries[i]
+        if h.marks.is_dead(w.buffer) {
+            if w.deadline == 0 { continue }
+            w.buffer = UNDEF
+        }
+        h.waiters.entries[kept] = w
+        kept += 1
+    }
+    if kept == 0 { h.cancel_waiters() }
+    else { h.waiters.entries.truncate(kept) }
+}
+
 fn Marks.wake(mut m: Marks, waits: Waits, id: u64) {
     let at = waits.heads[id]
     while at != NO_ID {

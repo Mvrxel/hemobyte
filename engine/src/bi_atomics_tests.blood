@@ -66,7 +66,7 @@ test "Atomics: invalid views and immutable writes reject before coercion; notify
     }
 }
 
-test "Atomics: shared views see growth and only immediate waitAsync results are supported" {
+test "Atomics: shared growth, immediate waitAsync results and blocking wait refusal" {
     provide { IterTestHost } {
         let vm = Vm.new(Limits { gc_stress: true })
         let src = r#"
@@ -86,7 +86,184 @@ test "Atomics: shared views see growth and only immediate waitAsync results are 
                 timeout.async === false && timeout.value === 'timed-out' && Atomics.notify(view, 1) === 0
         "#
         assert vm.eval(std.bytes.of_str(src), "shared.js", false)? == TRUE
-        let pending = "try { Atomics.waitAsync(view, 1, -1n); } catch (e) { false; }"
-        assert (try vm.eval(std.bytes.of_str(pending), "pending.js", false)) is .Err(.Halted(.Unsupported { .. }))
+        assert vm.heap.waiters.entries.is_empty()
+    }
+}
+
+test "Atomics: FIFO by byte address across growth and views; notify only queues reactions" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const b = new SharedArrayBuffer(16, {maxByteLength: 32});
+            const i = new Int32Array(b), wide = new BigInt64Array(b, 8);
+            const other = new Int32Array(new SharedArrayBuffer(16));
+            const log = [];
+            function wait(a, index, expected, timeout, label) {
+                const r = Atomics.waitAsync(a, index, expected, timeout);
+                if (!r.async || !(r.value instanceof Promise) || Object.keys(r).join() !== 'async,value') throw label;
+                r.value.then(s => log.push(label + s));
+            }
+            wait(wide, 0, 0n, undefined, 'a');
+            wait(i, 3, 0, Infinity, 'b');
+            wait(i, 2, 2 ** 32, NaN, 'c');
+            b.grow(32);
+            Atomics.add(i, 2, 1);
+            Promise.resolve().then(() => log.push('first'));
+            const counts = [-1, 0, NaN, 0.9, 1.9].map(n => Atomics.notify(i, 2, n));
+            Promise.resolve().then(() => log.push('middle'));
+            const again = Atomics.notify(wide, 0, {valueOf() { wait(i, 2, 1, undefined, 'd'); return Infinity; }});
+            counts.join() === '0,0,0,0,1' && again === 2 && !log.length && Atomics.notify(other, 3) === 0 &&
+                Atomics.notify(i, 2) === 0 && Atomics.notify(i, 3) === 1
+        "#
+        assert vm.eval(std.bytes.of_str(src), "notify.js", false)? == TRUE
+        assert vm.heap.waiters.entries.cap() == 0 && vm.pending_count() == 0
+        vm.collect()
+        assert vm.pump_jobs(2)? == JobSlice { ran: 2, more: true }
+        assert vm.eval(b"log.join() === 'first,aok'", "slice.js", false)? == TRUE
+        vm.run_jobs()?
+        assert vm.eval(b"log.join() === 'first,aok,middle,cok,dok,bok'", "order.js", false)? == TRUE
+    }
+}
+
+priv service WaitClock { fn set(ms: u64); fn stop(); }
+priv layer WaitHost: hb.Host, WaitClock {
+    let time: std.sync.Atomic<u64> = std.sync.Atomic.new(100u64)
+    let cancel: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn set(ms: u64) { time.store(ms, .Relaxed) }
+    fn stop() { cancel.store(true, .Relaxed) }
+    fn cancelled() -> bool { cancel.load(.Relaxed) }
+    fn now_ms() -> f64 { assert false; 0.0 }
+    fn monotonic_ms() -> u64 { time.load(.Relaxed) }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("unexpected host call") }
+}
+
+test "Atomics: only a timeout checkpoint removes a waiter; a deadline alone does not keep a slice busy" {
+    provide { WaitHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const i = new Int32Array(new SharedArrayBuffer(4)), log = [];
+            for (const ms of [5, 2.25, 8, Infinity, 1e300]) {
+                Atomics.waitAsync(i, 0, 0, ms).value.then(s => log.push(ms + ':' + s));
+            }
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "deadline.js", false)?
+        assert vm.next_wait_deadline() == .Some(103) && vm.pending_count() == 0
+        WaitClock.set(102)
+        assert vm.pump_jobs(10)? == JobSlice { ran: 0, more: false }
+        WaitClock.set(103)
+        assert vm.pump_jobs(0)? == JobSlice { ran: 0, more: true }
+        assert vm.next_wait_deadline() == .Some(105)
+        WaitClock.set(105)
+        assert vm.eval(b"Atomics.notify(i, 0, 1)", "wake.js", false)? == Value.int(1)
+        assert vm.next_wait_deadline() == .Some(108)
+        WaitClock.set(200)
+        assert vm.pump_jobs(9)? == JobSlice { ran: 3, more: false }
+        assert vm.next_wait_deadline() == .Some(std.u64.MAX)
+        assert vm.eval(b"log.join() === '2.25:timed-out,5:ok,8:timed-out'", "log.js", false)? == TRUE
+        assert vm.eval(b"Atomics.notify(i, 0)", "wake.js", false)? == Value.int(2)
+        assert vm.next_wait_deadline().is_none() && vm.heap.waiters.entries.cap() == 0
+        assert vm.pump_jobs(9)? == JobSlice { ran: 2, more: false }
+    }
+}
+
+test "Atomics: a queued reaction can notify before a due timeout across a slice boundary" {
+    provide { WaitHost } {
+        let vm = Vm.new(Limits {})
+        let src = r#"
+            const a = new Int32Array(new SharedArrayBuffer(4));
+            let result, count;
+            Atomics.waitAsync(a, 0, 0, 1).value.then(s => result = s);
+            Promise.resolve().then(() => count = Atomics.notify(a, 0));
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "race.js", false)?
+        WaitClock.set(102)
+        assert vm.pump_jobs(0)?.more && vm.next_wait_deadline() == .Some(101)
+        assert vm.pump_jobs(1)?.more && vm.next_wait_deadline().is_none()
+        assert !vm.pump_jobs(1)?.more
+        assert vm.eval(b"count === 1 && result === 'ok'", "race-result.js", false)? == TRUE
+    }
+}
+
+test "Atomics: a dead buffer releases cyclic infinite waits; only the finite timeout survives slot reuse" {
+    provide { WaitHost } {
+        let vm = Vm.new(Limits {})
+        let src = r#"
+            var answer = '';
+            (function () {
+                const i = new Int32Array(new SharedArrayBuffer(4));
+                Atomics.waitAsync(i, 0, 0).value.then(() => i[0]);
+                Atomics.waitAsync(i, 0, 0, 7).value.then(s => answer = s);
+            })();
+            () => new SharedArrayBuffer(4)
+        "#
+        let make = vm.eval(std.bytes.of_str(src), "discard.js", false)?
+        vm.root(make)
+        let old = vm.heap.waiters.entries[0]
+        vm.collect()
+        assert !vm.heap.is_live(old.promise) && !vm.heap.is_live(old.buffer)
+        assert vm.heap.waiters.entries.len() == 1 && vm.heap.waiters.entries[0].buffer == UNDEF
+        for _ in 0u64..vm.heap.marks.objs.free.len() {
+            let b = vm.enter(make, UNDEF, [])?
+            if b == old.buffer { vm.global("fresh", b)?; break }
+        }
+        assert vm.eval(b"Atomics.notify(new Int32Array(fresh), 0)", "reuse.js", false)? == Value.int(0)
+        vm.collect()
+        WaitClock.set(107)
+        vm.heap.limit = vm.heap.bytes
+        assert vm.pump_jobs(0)? == JobSlice { ran: 0, more: true }
+        vm.heap.limit = std.u64.MAX
+        vm.run_jobs()?
+        assert vm.eval(b"answer === 'timed-out'", "answer.js", false)? == TRUE
+        assert vm.heap.waiters.entries.cap() == 0
+    }
+}
+
+test "Atomics: a buffer reachable through a WeakMap keeps the wait reaction alive" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const key = {}, map = new WeakMap();
+            let result;
+            map.set(key, new Int32Array(new SharedArrayBuffer(4)));
+            Atomics.waitAsync(map.get(key), 0, 0).value.then(s => result = s);
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "weak.js", false)?
+        vm.collect()
+        assert vm.eval(b"Atomics.notify(map.get(key), 0)", "notify.js", false)? == Value.int(1)
+        vm.run_jobs()?
+        assert vm.eval(b"result === 'ok'", "reaction.js", false)? == TRUE
+    }
+}
+
+test "Atomics: cancellation releases charged storage and pending waits without executing callbacks" {
+    provide { WaitHost } {
+        let vm = Vm.new(Limits { interruptible: true })
+        let src: Vec<u8> = b"const a = new Int32Array(new SharedArrayBuffer(4)); const p = Atomics.waitAsync(a, 0, 0, 4).value; p"
+        let p = vm.eval(move src, "cancel.js", false)?
+        vm.collect()
+        let bytes = vm.heap.bytes
+        let charged = vec_bytes(vm.heap.waiters.entries)
+        vm.cancel_pending()
+        assert charged != 0 && vm.heap.bytes == bytes - charged
+        assert vm.heap.waiters.earliest == 0 && vm.promise_status(p) == UNDEF
+        WaitClock.set(110)
+        assert vm.eval(b"Atomics.notify(a, 0)", "after.js", false)? == Value.int(0)
+        let _ = vm.eval(b"Atomics.waitAsync(a, 0, 0).value.then(() => { throw 1 })", "again.js", false)?
+        WaitClock.stop()
+        assert (try vm.pump_jobs(1)) is .Err(.Halted(.Steps))
+        assert vm.cancelled && vm.heap.waiters.entries.cap() == 0 && vm.jobs.head == UNDEF
+    }
+}
+
+test "Atomics: step exhaustion discards waiters before VM reuse" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { steps: 5000 })
+        let src: Vec<u8> = b"var a = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(a, 0, 0); while (true) {}"
+        assert (try vm.eval(move src, "halt.js", false)) is .Err(.Halted(.Steps))
+        assert vm.heap.waiters.entries.cap() == 0
+        assert vm.eval(b"Atomics.notify(a, 0)", "reuse.js", false)? == Value.int(0)
     }
 }

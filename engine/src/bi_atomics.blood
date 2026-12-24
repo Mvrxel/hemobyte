@@ -29,19 +29,96 @@ pub fn atomics_install(mut vm: Vm) fails { Stop } {
     vm.global("Atomics", o)?
 }
 
-/// The agent cannot suspend. Only waitAsync's immediate results need no waiter list.
-priv fn Vm.atomic_wait(mut vm: Vm, c: Call, kind: ViewKind, i: u64, op: AtomicOp) -> Value needs { hb.Host } fails { Stop } {
-    let expected = vm.element_bits(kind, vm.arg(c, 2))?
+/// Registration order, keyed by buffer identity and byte offset, never by a
+/// pointer into growable storage. Zero means no deadline, including for NaN.
+@derive(Copy)
+struct AtomicWait { buffer: Value, at: u64, promise: Value, deadline: u64 }
+struct AtomicWaiters {
+    entries: Vec<AtomicWait> = [], earliest: u64 = 0
+    ok: Value = UNDEF, timed_out: Value = UNDEF
+}
+
+/// Earliest finite wait in Host.monotonic_ms units. If the host is otherwise
+/// active, pump jobs at this time. Waiters alone need not keep a process alive.
+pub fn Vm.next_wait_deadline(vm: Vm) -> Option<u64> {
+    let d = vm.heap.waiters.earliest
+    if d == 0 { .None } else { .Some(d) }
+}
+
+priv fn AtomicWaiters.track(mut w: AtomicWaiters, deadline: u64) {
+    if deadline != 0 && (w.earliest == 0 || deadline < w.earliest) { w.earliest = deadline }
+}
+
+fn Heap.cancel_waiters(mut h: Heap) {
+    h.bytes -= vec_bytes(h.waiters.entries)
+    h.waiters = AtomicWaiters {}
+}
+
+priv enum Wake { Expired(u64), Notify(Value, u64, u64) }
+
+/// Settle in list order, without allocating or running handlers. Promise
+/// reactions join the ordinary job FIFO at the point of notification.
+priv fn Vm.wake_waiters(mut vm: Vm, wake: Wake) -> u64 {
+    let kept = 0u64
+    vm.heap.waiters.earliest = 0
+    for i in 0u64..vm.heap.waiters.entries.len() {
+        let w = vm.heap.waiters.entries[i]
+        let woken = i - kept
+        let status = match wake {
+            .Expired(now) if w.deadline != 0 && w.deadline <= now => vm.heap.waiters.timed_out
+            .Notify(buffer, at, count) if w.buffer == buffer && w.at == at && woken < count => vm.heap.waiters.ok
+            _ => UNDEF
+        }
+        if status != UNDEF { vm.promise_settle(w.promise, true, status) }
+        else {
+            vm.heap.waiters.entries[kept] = w
+            vm.heap.waiters.track(w.deadline)
+            kept += 1
+        }
+    }
+    let n = vm.heap.waiters.entries.len() - kept
+    if kept == 0 { vm.heap.cancel_waiters() }
+    else { vm.heap.waiters.entries.truncate(kept) }
+    n
+}
+
+fn Vm.expire_waiters(mut vm: Vm) needs { hb.Host } {
+    let .Some(deadline) = vm.next_wait_deadline() else { return }
+    let now = Host.monotonic_ms()
+    if now >= deadline { let _ = vm.wake_waiters(.Expired(now)) }
+}
+
+priv fn Vm.atomic_wait(mut vm: Vm, c: Call, view: View, i: u64, op: AtomicOp) -> Value needs { hb.Host } fails { Stop } {
+    let expected = vm.element_bits(view.kind, vm.arg(c, 2))?
     let timeout = vm.to_number(vm.arg(c, 3))?
     if op == .Wait { fail vm.error(.Type, "cannot block in this thread") }
     // A shared buffer cannot shrink, but grow may have relocated its bytes.
     let r = vm.typed_range(vm.arg(c, 0))?
-    let old = load_bits(vm.heap.buffers[r.buffer].bytes, r.from + i * kind.width(), kind, true)
-    let status = if old != expected { "not-equal" } else if timeout <= 0.0 { "timed-out" }
-        else { fail vm.unsupported("Atomics.waitAsync pending wait") }
+    let at = r.from + i * view.kind.width()
+    let old = load_bits(vm.heap.buffers[r.buffer].bytes, at, view.kind, true)
+    let pending = old == expected && (timeout > 0.0 || timeout.is_nan())
     let result = vm.new_object(.Object, vm.protos.object)?
-    vm.constant(result, "async", FALSE, PF_DATA)?
-    vm.put(result, K_VALUE, vm.new_text(.Latin1(std.bytes.of_str(status)))?, PF_DATA)?
+    vm.constant(result, "async", Value.bool(pending), PF_DATA)?
+    if !pending {
+        let status = if old != expected { "not-equal" } else { "timed-out" }
+        vm.put(result, K_VALUE, vm.new_text(.Latin1(std.bytes.of_str(status)))?, PF_DATA)?
+        return result
+    }
+    let promise = vm.promise_new()?
+    vm.put(result, K_VALUE, promise, PF_DATA)?
+    let deadline = if timeout.is_finite() { Host.monotonic_ms().saturating_add(timeout.ceil().to_u64()) } else { 0u64 }
+    // Allocate everything before publishing. Even at the heap limit, a wake can finish.
+    let ok = vm.heap.waiters.ok
+    let timed_out = vm.heap.waiters.timed_out
+    if ok == UNDEF {
+        ok = vm.new_text(.Latin1(b"ok"))?
+        timed_out = vm.new_text(.Latin1(b"timed-out"))?
+    }
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.waiters.entries, 1) catch { _ => fail vm.full() }
+    vm.heap.waiters.ok = ok
+    vm.heap.waiters.timed_out = timed_out
+    vm.heap.waiters.entries.push(AtomicWait { buffer: view.buffer, at, promise, deadline })
+    vm.heap.waiters.track(deadline)
     result
 }
 
@@ -60,7 +137,8 @@ pub fn atomics_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } f
         return Value.bool(size == 1.0 || size == 2.0 || size == 4.0 || size == 8.0)
     }
 
-    let kind = vm.typed_view(ta)?.kind
+    let view = vm.typed_view(ta)?
+    let kind = view.kind
     let waitable = op is .Wait | .WaitAsync | .Notify
     let valid = if waitable { kind is .Int32 | .BigInt64 }
         else { kind is .Int8 | .Uint8 | .Int16 | .Uint16 | .Int32 | .Uint32 | .BigInt64 | .BigUint64 }
@@ -74,12 +152,18 @@ pub fn atomics_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } f
     // ValidateAtomicAccess uses the length *before* ToIndex, even if it grows the buffer.
     let i = vm.to_index(vm.arg(c, 1))?
     if i >= initial.len { fail vm.error(.Range, "out-of-bound access") }
-    if op is .Wait | .WaitAsync { return vm.atomic_wait(c, kind, i, op)? }
+    if op is .Wait | .WaitAsync { return vm.atomic_wait(c, view, i, op)? }
     let arg = vm.arg(c, 2)
     if op == .Notify {
-        // No waiters can be registered. Notify coerces count but never accesses the bytes.
-        if arg != UNDEF { let _ = vm.to_integer(arg)? }
-        return Value.int(0)
+        // Count coercion may itself register or wake waiters, or detach a non-shared buffer.
+        let count = if arg == UNDEF { std.f64.INFINITY } else { vm.to_integer(arg)? }
+        if !vm.heap.buffers[initial.buffer].shared { return Value.int(0) }
+        let len = vm.heap.waiters.entries.len()
+        if count <= 0.0 || len == 0 { return Value.int(0) }
+        vm.poll_steps(len)?
+        let limit = if count >= len.to_f64() { len } else { count.to_u64() }
+        let n = vm.wake_waiters(.Notify(view.buffer, initial.from + i * kind.width(), limit))
+        return Value.num(n.to_f64())
     }
 
     // Store returns the converted operand before narrowing it to the element width.

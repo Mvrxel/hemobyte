@@ -80,6 +80,8 @@ pub struct Vm {
 pub service Host {
     fn write(stream: u8, bytes: [u8])      // 1 stdout, 2 stderr
     fn now_ms() -> f64
+    /// Override for elapsed-time deadlines. Existing hosts fall back to their wall clock.
+    fn monotonic_ms() -> u64 { Host.now_ms().to_u64() }
     fn seed() -> u64
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>>
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop }
@@ -523,21 +525,29 @@ fn Vm.backtrace(mut vm: Vm) -> Text {
     let out = std.bytes.Bytes.new()
     let i = vm.frames.len()
     let stop = i - std.num.min(i, 2048u64)
+    let name_units = 0u64
     while i > stop {
-        i -= 1u64
-        let f = vm.frames[i]
-        out.push_str("    at ")
+        let f = vm.frames[i - 1]
         let code = f.code.to_u64()
-        let name = vm.codes[code].name
+        // Computed keys belong to a closure, not its shared code. The callee slot
+        // also holds the public wrapper of an async or generator body.
+        let callee = vm.stack[f.base.to_u64() - 1]
+        let name = if f.func == NO_ID { UNDEF } else { show_data(mut vm.heap, vm.codes, callee.id().to_u64(), "name", 2) }
+        // A recursive function can have a single, arbitrarily large name.
+        if name.is_str() { name_units += vm.heap.text_len(name) }
+        if name_units > 1_048_576 { break }
+        out.push_str("    at ")
+        let start = out.len()
         if f.func == NO_ID { out.push_str("<eval>") }
-        else if vm.heap.text_len(name) == 0u64 { out.push_str("<anonymous>") }
-        else { vm.heap.text(name).push_utf8(mut out) }
+        else if name.is_str() { show_label_text(vm.heap.text(name), mut out) }
+        if out.len() == start { out.push_str("<anonymous>") }
         out.push_str(" (")
         vm.scripts[vm.codes[code].script.to_u64()].push_place(mut out, vm.codes[code].place(f.pc))
         out.push_str(")\n")
+        i -= 1
     }
-    if stop != 0 { out.push_str("    ...\n") }
-    Text.from_utf8(out.view_of()) catch { _ => Text.Latin1([]) }
+    if i != 0 { out.push_str("    ...\n") }
+    source_text(out.view_of()) catch { _ => Text.Latin1([]) }
 }
 /// The source offset an instruction came from.
 fn Code.place(code: Code, pc: u32) -> u32 {
