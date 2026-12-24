@@ -325,23 +325,34 @@ priv fn Vm.dur_to_string(mut vm: Vm, input: [f64; 10], options: Value) -> Value 
     vm.dur_string(d, digits)?
 }
 
-/// A plain origin uses midnight. For a fixed zone keep the local date for
-/// calendar arithmetic and the UTC time displacement for instant limits.
+/// A plain origin uses midnight. A zoned origin must preserve which occurrence
+/// of a repeated wall time the caller selected, as well as the zone's rules.
 @derive(Copy)
-priv struct DurOrigin { date: IsoDateTime, zoned: bool = false, displacement: i64 = 0 }
+priv struct DurOrigin { date: IsoDateTime, zone: Value = UNDEF, offset: i64 = 0 }
 
-priv fn Vm.dur_origin(mut vm: Vm, date: IsoDateTime, zone: Option<i64>, offset: Option<i64>, z: bool) -> DurOrigin fails { Stop } {
+@derive(Copy)
+priv enum DurOffset { Start, Wall, UTC, Match(i64, bool) }
+
+priv fn Vm.dur_origin(mut vm: Vm, date: IsoDateTime, tz: Option<(Value, i64)>, use: DurOffset) -> DurOrigin fails { Stop } {
     if !iso_valid_date(date) { fail vm.error(.Range, "invalid relative date") }
     let day = iso_days(date)
-    let .Some(tz) = zone else {
-        if z || day < -100000001 || day > 100000000 { fail vm.error(.Range, "invalid relative date") }
+    let .Some((zone, hint)) = tz else {
+        if use is .UTC || day < -100000001 || day > 100000000 { fail vm.error(.Range, "invalid relative date") }
         return DurOrigin { date }
     }
-    if !z && offset is .Some(o) && (day.abs() > 100000000 || o != tz) { fail vm.error(.Range, "invalid zoned offset") }
-    let (ms, sub) = iso_epoch(date, if z { 0 } else { tz })
+    let (ms, sub) = match use {
+        .Start => (vm.zone_start(zone, hint, date)?, 0i32)
+        .Wall => vm.zone_local(zone, hint, date, "compatible")?
+        .UTC => iso_epoch(date, 0)
+        .Match(given, minutes) => {
+            if day.abs() > 100000000 { fail vm.error(.Range, "invalid zoned date") }
+            let .Some(epoch) = vm.zone_match(zone, hint, date, given, minutes)? else { fail vm.error(.Range, "invalid zoned offset") }
+            epoch
+        }
+    }
     if !iso_valid_epoch(ms, sub) { fail vm.error(.Range, "invalid relative instant") }
-    let local = if z { iso_from_epoch(ms + tz / 1000000, sub) } else { date }
-    DurOrigin { date: local, zoned: true, displacement: iso_time_ns(local) - tz }
+    let offset = vm.zone_at(zone, hint, ms)?
+    DurOrigin { date: iso_from_epoch(ms + offset / 1000000, sub), zone, offset }
 }
 
 priv fn Vm.dur_relative(mut vm: Vm, options: Value) -> Option<DurOrigin> needs { hb.Host } fails { Stop } {
@@ -349,7 +360,7 @@ priv fn Vm.dur_relative(mut vm: Vm, options: Value) -> Option<DurOrigin> needs {
     if v == UNDEF { return .None }
     vm.root(v)
     if vm.temporal_get(v, T_ZONED) is .Some(o) {
-        return .Some(DurOrigin { date: o.iso, zoned: true, displacement: iso_time_ns(o.iso) - o.offset_ns })
+        return .Some(DurOrigin { date: o.iso, zone: o.zone, offset: o.offset_ns })
     }
     for kind in [T_DATE, T_DATETIME] {
         if vm.temporal_get(v, kind) is .Some(o) { return .Some(DurOrigin { date: o.iso }) }
@@ -357,14 +368,15 @@ priv fn Vm.dur_relative(mut vm: Vm, options: Value) -> Option<DurOrigin> needs {
     if v.is_str() {
         let .Some(p) = temporal_parse(vm.temporal_string(v)?) else { fail vm.error(.Range, "invalid relativeTo") }
         if !pd_calendar_valid(p.calendar) { fail vm.error(.Range, "invalid calendar") }
-        let zone: Option<i64> = .None
+        let zone: Option<(Value, i64)> = .None
         if !p.zone.is_empty() {
             let name = vm.new_text(.Latin1(std.bytes.of_str(p.zone)))?
             vm.root(name)
-            zone = .Some(vm.temporal_zone(name)?.1)
+            zone = .Some(vm.temporal_zone(name)?)
         }
-        let offset: Option<i64> = if p.has_offset { .Some(p.offset_ns) } else { .None }
-        return .Some(vm.dur_origin(p.iso, zone, offset, p.z)?)
+        let offset: DurOffset = if !p.has_time { .Start } else if p.z { .UTC }
+            else if p.has_offset { .Match(p.offset_ns, !p.subminute) } else { .Wall }
+        return .Some(vm.dur_origin(p.iso, zone, offset)?)
     }
     if !v.is_obj() { fail vm.error(.Type, "expected relative date or string") }
     .Some(vm.dur_relative_fields(v)?)
@@ -393,18 +405,18 @@ priv fn Vm.dur_relative_fields(mut vm: Vm, v: Value) -> DurOrigin needs { hb.Hos
     if month != UNDEF { date.month = vm.iso_date_positive(month)? }
     let code = vm.pd_month_code(vm.temporal_field(v, "monthCode")?)?
     date.nanosecond = vm.dur_clock_field(v, "nanosecond", 999)?
-    let offset: Option<i64> = .None
+    let offset: DurOffset = .Wall
     let field = vm.temporal_field(v, "offset")?
     if field != UNDEF {
         vm.root(field)
         let p = vm.to_primitive(field, 2)?
         if !p.is_str() { fail vm.error(.Type, "expected an offset string") }
-        offset = temporal_offset(vm.temporal_string(p)?)
-        if offset is .None { fail vm.error(.Range, "invalid offset") }
+        let .Some(ns) = temporal_offset(vm.temporal_string(p)?) else { fail vm.error(.Range, "invalid offset") }
+        offset = .Match(ns, false)
     }
     date.second = vm.dur_clock_field(v, "second", 59)?
     let tz = vm.temporal_field(v, "timeZone")?
-    let zone: Option<i64> = if tz == UNDEF { .None } else { .Some(vm.temporal_zone(tz)?.1) }
+    let zone: Option<(Value, i64)> = if tz == UNDEF { .None } else { .Some(vm.temporal_zone(tz)?) }
     let year = vm.temporal_field(v, "year")?
     if year != UNDEF { date.year = vm.iso_date_integer(year)? }
     if year == UNDEF || day == UNDEF || (month == UNDEF && code == 0) { fail vm.error(.Type, "incomplete relative date") }
@@ -415,27 +427,29 @@ priv fn Vm.dur_relative_fields(mut vm: Vm, v: Value) -> DurOrigin needs { hb.Hos
     date.month = std.num.min(date.month, 12)
     if date.year < -271821 || date.year > 275760 { fail vm.error(.Range, "invalid year") }
     date.day = std.num.min(date.day, pd_month_days(date.year, date.month))
-    vm.dur_origin(date, zone, offset, false)?
+    vm.dur_origin(date, zone, offset)?
 }
 
 priv fn dur_days(n: i64) -> std.bigint.BigInt {
     std.bigint.BigInt.from_i64(n).mul(std.bigint.BigInt.from_i64(T_DAY_NS))
 }
 
-priv fn Vm.dur_check_epoch(mut vm: Vm, origin: DurOrigin, ns: std.bigint.BigInt) fails { Stop } {
-    let start = dur_days(iso_days(origin.date)).add(std.bigint.BigInt.from_i64(origin.displacement))
-    let target = start.add(ns)
-    if origin.zoned {
-        if target.abs() > dur_days(100000000) { fail vm.error(.Range, "relative instant out of range") }
-    } else if !ns.is_zero() {
-        let limit = dur_days(100000001)
-        if start.abs() >= limit || target.abs() >= limit { fail vm.error(.Range, "relative date-time out of range") }
-    }
+priv fn dur_epoch(o: DurOrigin) -> std.bigint.BigInt {
+    dur_days(iso_days(o.date)).add(std.bigint.BigInt.from_i64(iso_time_ns(o.date) - o.offset))
 }
 
-/// CalendarDateAdd constrains once, after adding years and months together.
-/// For UTC and fixed-offset zones each following day is 24 hours.
+/// Zoned dates move in local calendar units first, then in elapsed time.
+/// Clock-only additions must not re-resolve an ambiguous starting instant.
 priv fn Vm.dur_elapsed(mut vm: Vm, d: [f64; 10], relative: Option<DurOrigin>, compare: bool) -> std.bigint.BigInt fails { Stop } {
+    if relative is .Some(o) && o.zone != UNDEF {
+        let elapsed = dur_ns(d, 4)
+        if dur_largest(d) <= 3 {
+            let date = [d[0].to_i64(), d[1].to_i64(), d[2].to_i64(), d[3].to_i64()]
+            elapsed = elapsed.add(vm.dur_boundary(o, date)?)
+        }
+        if dur_epoch(o).add(elapsed).abs() > dur_days(100000000) { fail vm.error(.Range, "relative instant out of range") }
+        return elapsed
+    }
     let ns = dur_ns(d, 3)
     if dur_largest(d) < 3 {
         let .Some(o) = relative else { fail vm.error(.Range, "relativeTo required") }
@@ -444,23 +458,56 @@ priv fn Vm.dur_elapsed(mut vm: Vm, d: [f64; 10], relative: Option<DurOrigin>, co
         ns = ns.add(dur_days(iso_days(end) - iso_days(o.date)))
         if ns.abs() >= std.bigint.BigInt.from_i64(1000000000).shl(53) { fail vm.error(.Range, "duration time out of range") }
     }
-    if relative is .Some(o) && (!compare || o.zoned) { vm.dur_check_epoch(o, ns)? }
+    if relative is .Some(o) && !compare && !ns.is_zero() {
+        let start = dur_days(iso_days(o.date))
+        let limit = dur_days(100000001)
+        if start.abs() >= limit || start.add(ns).abs() >= limit { fail vm.error(.Range, "relative date-time out of range") }
+    }
     ns
 }
 
-priv fn Vm.dur_date_part(mut vm: Vm, o: DurOrigin, ns: std.bigint.BigInt, largest: u64) -> [i64; 4] fails { Stop } {
-    let (days, _) = vm.dur_div(ns, std.bigint.BigInt.from_i64(T_DAY_NS))?
-    let .Some(end) = iso_add_date(o.date, 0, days.to_i64_wrapping(), false) else { fail vm.error(.Range, "date out of range") }
-    iso_date_difference(o.date, end, largest.to_u8())
+/// DifferenceZonedDateTime counts calendar days up to the starting wall time,
+/// then measures the remaining clock time between instants. A gap can move
+/// the first candidate past the target, requiring a second day correction.
+priv fn Vm.dur_split(mut vm: Vm, o: DurOrigin, ns: std.bigint.BigInt, largest: u64) -> ([i64; 4], std.bigint.BigInt) fails { Stop } {
+    if o.zone == UNDEF {
+        let (days, rest) = vm.dur_div(ns, std.bigint.BigInt.from_i64(T_DAY_NS))?
+        let .Some(end) = iso_add_date(o.date, 0, days.to_i64_wrapping(), false) else { fail vm.error(.Range, "date out of range") }
+        return (iso_date_difference(o.date, end, largest.to_u8()), move rest)
+    }
+    let (q, r) = vm.dur_div(dur_epoch(o).add(ns), std.bigint.BigInt.from_i64(1000000))?
+    let rem = r.to_i64_wrapping()
+    let ms = q.to_i64_wrapping() + rem.div_floor(1000000)
+    let end = iso_from_epoch(ms + vm.zone_at(o.zone, o.offset, ms)? / 1000000, rem.rem_floor(1000000).to_i32())
+    if iso_days(end) == iso_days(o.date) { return ([0i64; 4], ns.clone()) }
+    let direction = if ns.is_neg() { 1i64 } else { -1i64 }
+    let max = if ns.is_neg() { 1i64 } else { 2i64 }
+    let correction = if (iso_time_ns(end) - iso_time_ns(o.date)) * direction > 0 { 1i64 } else { 0i64 }
+    while correction <= max {
+        let .Some(day) = iso_add_date(end, 0, correction * direction, false) else { fail vm.error(.Range, "date out of range") }
+        let rest = ns.sub(vm.dur_wall(o, day)?)
+        if rest.is_zero() || rest.is_neg() == ns.is_neg() { return (iso_date_difference(o.date, day, largest.to_u8()), move rest) }
+        correction += 1
+    }
+    fail vm.error(.Range, "invalid zoned difference")
+}
+
+priv fn Vm.dur_wall(mut vm: Vm, o: DurOrigin, day: IsoDateTime) -> std.bigint.BigInt fails { Stop } {
+    let wall = o.date
+    wall.year = day.year
+    wall.month = day.month
+    wall.day = day.day
+    let (ms, _) = vm.zone_local(o.zone, o.offset, wall, "compatible")?
+    // Both wall times have the same sub-millisecond part.
+    std.bigint.BigInt.from_i64(ms - iso_epoch(o.date, o.offset).0).mul(std.bigint.BigInt.from_i64(1000000))
 }
 
 priv fn Vm.dur_boundary(mut vm: Vm, o: DurOrigin, date: [i64; 4]) -> std.bigint.BigInt fails { Stop } {
     let .Some(end) = iso_add_date(o.date, date[0] * 12 + date[1], date[2] * 7 + date[3], false) else {
         fail vm.error(.Range, "calendar boundary out of range")
     }
-    let ns = dur_days(iso_days(end) - iso_days(o.date))
-    if o.zoned { vm.dur_check_epoch(o, ns)? }
-    ns
+    if o.zone != UNDEF { return vm.dur_wall(o, end)? }
+    dur_days(iso_days(end) - iso_days(o.date))
 }
 
 /// Build both endpoints from the original date. For example Jan 31 + 2 months
@@ -472,7 +519,7 @@ priv fn Vm.dur_window(mut vm: Vm, o: DurOrigin, ns: std.bigint.BigInt, mut date:
     if unit == 2 { date[2] += date[3] / 7 }
     for i in unit + 1..4 { date[i] = 0 }
     date[unit] = date[unit] / increment * increment
-    let start = vm.dur_boundary(o, date)?
+    let start = if date == [0i64; 4] { std.bigint.BigInt.zero() } else { vm.dur_boundary(o, date)? }
     let next = date
     next[unit] += step
     let end = vm.dur_boundary(o, next)?
@@ -510,9 +557,9 @@ priv fn Vm.dur_total(mut vm: Vm, d: [f64; 10], options: Value) -> Value needs { 
     if unit == 11 { fail vm.error(.Range, "duration total needs a unit") }
     let ns = vm.dur_elapsed(d, relative, false)?
     if relative is .Some(o) {
-        if !o.zoned && ns.is_zero() { return Value.int(0) }
-        if unit < 3 || (unit == 3 && o.zoned) {
-            let date = vm.dur_date_part(o, ns, unit)?
+        if o.zone == UNDEF && ns.is_zero() { return Value.int(0) }
+        if unit < 3 || (unit == 3 && o.zone != UNDEF) {
+            let (date, _) = vm.dur_split(o, ns, unit)?
             let (remainder, width, _) = vm.dur_window(o, ns, mut date, unit, 1)?
             let numerator = width.mul(std.bigint.BigInt.from_i64(date[unit])).add(remainder)
             return Value.num(vm.dur_ratio(numerator, width)?)
@@ -549,7 +596,7 @@ priv fn Vm.dur_round(mut vm: Vm, mut d: [f64; 10], options: Value) needs { hb.Ho
     let ns = vm.dur_elapsed(d, relative, false)?
     d = [0.0; 10]
     if relative is .Some(o) {
-        if !o.zoned && ns.is_zero() { return }
+        if o.zone == UNDEF && ns.is_zero() { return }
         if largest <= 3 {
             vm.dur_round_relative(mut d, o, ns, largest, smallest, increment, mode)?
             return
@@ -562,9 +609,9 @@ priv fn Vm.dur_round(mut vm: Vm, mut d: [f64; 10], options: Value) needs { hb.Ho
 priv fn Vm.dur_round_relative(mut vm: Vm, mut d: [f64; 10], o: DurOrigin, ns: std.bigint.BigInt,
     largest: u64, smallest: u64, increment: i64, mode: str) fails { Stop } {
     let sign: i64 = if ns.is_neg() { -1 } else { 1 }
-    let date = vm.dur_date_part(o, ns, largest)?
+    let (date, time) = vm.dur_split(o, ns, largest)?
     let expanded = false
-    if smallest < 3 || (o.zoned && smallest == 3) {
+    if smallest < 3 || (o.zone != UNDEF && smallest == 3) {
         let (rest, width, shifted) = vm.dur_window(o, ns, mut date, smallest, increment)?
         expanded = shifted
         let odd = (date[smallest] / increment) % 2 != 0
@@ -572,23 +619,33 @@ priv fn Vm.dur_round_relative(mut vm: Vm, mut d: [f64; 10], o: DurOrigin, ns: st
             date[smallest] += sign * increment
             expanded = true
         }
+    } else if o.zone != UNDEF {
+        // A clock tick can cross a short day. Round any excess again from
+        // the next boundary. A repeated hour can leave 24 hours unbalanced.
+        if smallest != 9 || increment != 1 {
+            let start = vm.dur_boundary(o, date)?
+            let next = date
+            next[3] += sign
+            let span = vm.dur_boundary(o, next)?.sub(start)
+            time = vm.dur_round_ns(time, DUR_NS[smallest], increment, mode)?
+            if time.abs() >= span.abs() {
+                date = next
+                expanded = true
+                time = vm.dur_round_ns(time.sub(span), DUR_NS[smallest], increment, mode)?
+            }
+        }
+        vm.dur_balance(mut d, time, 4)?
     } else {
-        // A zoned day is a separate interval: half-even parity restarts at
-        // the day boundary, even in UTC. Plain days count toward the tick.
-        let days = date[3]
-        if !o.zoned { date[3] = 0 }
-        let start = vm.dur_boundary(o, date)?
-        if o.zoned && (smallest != 9 || increment != 1) { vm.dur_check_epoch(o, start.add(dur_days(sign)))? }
-        let rounded = vm.dur_round_ns(ns.sub(start), DUR_NS[smallest], increment, mode)?
+        let rounded = vm.dur_round_ns(dur_days(date[3]).add(time), DUR_NS[smallest], increment, mode)?
         vm.dur_balance(mut d, rounded, 3)?
-        date[3] += d[3].to_i64()
-        expanded = date[3].abs() > days.abs()
+        expanded = d[3].abs() > date[3].abs().to_f64()
+        date[3] = d[3].to_i64()
     }
     // An extra day may complete a week, month or year. Weeks never appear
     // implicitly between months and days, nor bubble into months.
     let unit = std.num.min(smallest, 3)
     if expanded && smallest != 2 && unit > largest {
-        let end = vm.dur_boundary(o, date)?
+        let end = vm.dur_boundary(o, date)?.add(dur_ns(d, 4))
         while unit > largest {
             unit -= 1
             if unit == 2 && largest != 2 { continue }
@@ -597,6 +654,7 @@ priv fn Vm.dur_round_relative(mut vm: Vm, mut d: [f64; 10], o: DurOrigin, ns: st
             for j in unit + 1..4 { next[j] = 0 }
             if end.abs() < vm.dur_boundary(o, next)?.abs() { break }
             date = next
+            d = [0.0; 10]
         }
     }
     for i in 0..4 { d[i] = date[i].to_f64() }

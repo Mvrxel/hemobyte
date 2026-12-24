@@ -1,0 +1,93 @@
+namespace hb
+
+test "Temporal zones: strict transition endpoints and no recurrence after the last record" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const Z = Temporal.ZonedDateTime, zone = 'Africa/Monrovia', t = 63593070000000000n;
+            const a = new Z(t - 1n, zone), b = new Z(t, zone), c = new Z(t + 1n, zone);
+            const limit = new Z(8640000000000000000000n, 'America/New_York');
+            a.offset === '-00:44:30' && b.offset === '+00:00' &&
+            a.getTimeZoneTransition('next').epochNanoseconds === t &&
+            b.getTimeZoneTransition('next') === null && c.getTimeZoneTransition('next') === null &&
+            c.getTimeZoneTransition('previous').epochNanoseconds === t &&
+            b.getTimeZoneTransition('previous').year === 1919 &&
+            limit.getTimeZoneTransition('next') === null && limit.getTimeZoneTransition('previous').year === 275760
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zone-transition", false)? == TRUE
+    }
+}
+
+test "Temporal zones: spring gap, repeated half hour and a date with no midnight" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const P = Temporal.PlainDateTime, D = Temporal.PlainDate;
+            const gap = P.from('2024-03-10T02:30:00.000000001'), ny = 'America/New_York';
+            const fold = P.from('2024-04-07T01:45'), lh = 'Australia/Lord_Howe';
+            const d = new D(1919, 3, 31), toronto = 'America/Toronto';
+            let errors = 0;
+            for (const [p, zone] of [[gap, ny], [fold, lh]]) {
+                try { p.toZonedDateTime(zone, {disambiguation:'reject'}); } catch (e) { if (e instanceof RangeError) ++errors; }
+            }
+            errors === 2 && gap.toZonedDateTime(ny).toString() === '2024-03-10T03:30:00.000000001-04:00[America/New_York]' &&
+            gap.toZonedDateTime(ny, {disambiguation:'earlier'}).hour === 1 &&
+            fold.toZonedDateTime(lh, {disambiguation:'later'}).epochNanoseconds - fold.toZonedDateTime(lh).epochNanoseconds === 1800000000000n &&
+            d.toZonedDateTime(toronto).minute === 30 && d.toZonedDateTime({timeZone:toronto, plainTime:'00:00'}).hour === 1 &&
+            new D(2011,12,30).toZonedDateTime('Pacific/Apia').day === 31
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zone-disambiguate", false)? == TRUE
+    }
+}
+
+test "Temporal zones: rounding a repeated evening after the next midnight still floors to its own date" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const z = Temporal.ZonedDateTime.from('2010-03-04T23:10+08:00[Antarctica/Casey]');
+            const floor = z.round({smallestUnit:'day', roundingMode:'floor'});
+            floor.toString() === '2010-03-04T00:00:00+11:00[Antarctica/Casey]' &&
+            z.round('day').toString() === '2010-03-05T00:00:00+11:00[Antarctica/Casey]'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zone-repeated-date", false)? == TRUE
+    }
+}
+
+test "Temporal zones: rounding crosses DST, a reused zone changes offset, and Now uses the injected clock" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const I = Temporal.Instant, zero = new I(0n), now = Temporal.Now;
+            const winter = zero.toZonedDateTimeISO('us/eASTern');
+            const t = I.from('2024-03-10T06:59:59.999999999Z');
+            const opts = {get timeZone() { return winter }, smallestUnit:'second', roundingMode:'ceil'};
+            winter.timeZoneId === 'US/Eastern' && winter.equals(now.zonedDateTimeISO('America/New_York')) &&
+            t.toString(opts) === '2024-03-10T03:00:00-04:00' &&
+            I.from('2024-07-01T12:00Z').toZonedDateTimeISO(winter).hour === 8 &&
+            zero.toString({timeZone:'Africa/Monrovia'}) === '1969-12-31T23:15:30-00:45' &&
+            now.plainDateTimeISO('Asia/Kathmandu').toString() === '1970-01-01T05:30:00' &&
+            now.plainDateISO(winter).year === 1969 && now.plainTimeISO(winter).hour === 19
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zone-format", false)? == TRUE
+        assert vm.roots.is_empty()
+    }
+}
+
+test "Temporal zones: primary identity differs from payload sharing and unrecognized zones throw" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const z = name => new Temporal.ZonedDateTime(0n, name);
+            let errors = 0;
+            for (const name of ['Not/AZone', 'Etc/Unknown', 'America/New_YorK\0', 'Europe/Parıs']) {
+                try { z(name); } catch (e) { if (e instanceof RangeError) ++errors; }
+            }
+            errors === 4 && !z('Europe/Prague').equals(z('Europe/Bratislava')) &&
+            z('Pacific/Truk').equals(z('Pacific/Chuuk')) && z('Etc/UCT').equals(z('UTC')) &&
+            !z('UTC').equals(z('+00:00')) && z('Etc/GMT+5').offset === '-05:00'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zone-identity", false)? == TRUE
+        let fallback = "new Temporal.Instant(-1n).toLocaleString('fr', {timeZone:'Europe/Paris'}) === '1969-12-31T23:59:59.999999999Z'"
+        assert vm.eval(std.bytes.of_str(fallback), "zone-locale", false)? == TRUE
+    }
+}

@@ -1,0 +1,155 @@
+/// Read only the immutable slim TZif2/3 files verified by tools/tzdata.py.
+/// Times here are epoch milliseconds, offsets and POSIX clocks are seconds.
+namespace hb
+
+fn tz_index(name: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = TZ_NAMES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let other = TZ_NAMES[mid]
+        let i: u64 = 0
+        while i < name.len() && i < other.len() && std.text.ascii_lower(name[i]) == std.text.ascii_lower(other.byte(i)) { i += 1 }
+        if i == name.len() && i == other.len() { return .Some(mid) }
+        if i == name.len() || i < other.len() && std.text.ascii_lower(name[i]) < std.text.ascii_lower(other.byte(i)) { hi = mid }
+        else { lo = mid + 1 }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct TzRule { month: i32, week: i64, weekday: i64, clock: i64 }
+
+@derive(Copy)
+priv struct TzSeason { standard: i64, summer: i64, start: TzRule, end: TzRule }
+
+@derive(Copy)
+struct Tzif { times: u64, count: u64, season: Option<TzSeason> }
+
+priv fn tz_number(mut i: u64) -> i64 {
+    let n: i64 = 0
+    while std.text.is_ascii_digit(TZ_DATA[i]) {
+        n = n * 10 + (TZ_DATA[i] - '0').to_i64()
+        i += 1
+    }
+    n
+}
+
+priv fn tz_abbr(mut i: u64) {
+    if TZ_DATA[i] == '<' {
+        while TZ_DATA[i] != '>' { i += 1 }
+        i += 1
+    } else { while std.text.is_ascii_alpha(TZ_DATA[i]) { i += 1 } }
+}
+
+priv fn tz_clock(mut i: u64) -> i64 {
+    let negative = TZ_DATA[i] == '-'
+    if negative { i += 1 }
+    let secs = tz_number(mut i) * 3600
+    if TZ_DATA[i] == ':' { i += 1; secs += tz_number(mut i) * 60 }
+    if negative { -secs } else { secs }
+}
+
+/// ,Mm.w.d[/time], interpreted in the offset in force before the change.
+priv fn tz_rule(mut i: u64) -> TzRule {
+    i += 2
+    let month = tz_number(mut i).to_i32()
+    i += 1
+    let week = tz_number(mut i)
+    i += 1
+    let weekday = tz_number(mut i)
+    let clock = if TZ_DATA[i] == '/' { i += 1; tz_clock(mut i) } else { 7200i64 }
+    TzRule { month, week, weekday, clock }
+}
+
+fn tz_rules(index: u64) -> Tzif {
+    // The dummy 32-bit block occupies 51 bytes. The 64-bit header ends at 95.
+    let base = TZ_AT[index].to_u64()
+    let times = base + 95
+    let count = std.bytes.load_u32_be(TZ_DATA, base + 83).to_u64()
+    let types = std.bytes.load_u32_be(TZ_DATA, base + 87).to_u64()
+    let chars = std.bytes.load_u32_be(TZ_DATA, base + 91).to_u64()
+    let i = times + count * 9 + types * 6 + chars + 1
+    tz_abbr(mut i)
+    let standard = -tz_clock(mut i)
+    if TZ_DATA[i] == '\n' { return Tzif { times, count, season: .None } }
+    tz_abbr(mut i)
+    let summer = if TZ_DATA[i] == ',' { standard + 3600 } else { -tz_clock(mut i) }
+    let start = tz_rule(mut i)
+    let end = tz_rule(mut i)
+    Tzif { times, count, season: .Some(TzSeason { standard, summer, start, end }) }
+}
+
+priv fn TzRule.at(r: TzRule, year: i32, before: i64) -> i64 {
+    let first = iso_days(IsoDateTime { year, month: r.month })
+    // Sunday = 0, epoch Thursday = 4. Week 5 means last, not necessarily fifth.
+    let day = (r.weekday - first - 4).rem_floor(7) + (r.week - 1) * 7
+    if day >= std.time.days_in_month(year, std.time.Month(r.month.to_u8())).to_i64() { day -= 7 }
+    (first + day) * 86400000 + (r.clock - before) * 1000
+}
+
+priv fn Tzif.time(z: Tzif, i: u64) -> i64 { std.bytes.load_i64_be(TZ_DATA, z.times + i * 8) * 1000 }
+
+/// Type zero applies before the first change. A change may affect only the abbreviation.
+priv fn Tzif.seconds(z: Tzif, n: u64) -> i64 {
+    let kinds = z.times + z.count * 8
+    let kind = if n == 0 { 0u64 } else { TZ_DATA[kinds + n - 1].to_u64() }
+    std.bytes.load_i32_be(TZ_DATA, kinds + z.count + kind * 6).to_i64()
+}
+
+priv fn Tzif.upper(z: Tzif, ms: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = z.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if z.time(mid) <= ms { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Tzif.offset(z: Tzif, ms: i64) -> i64 {
+    if z.season is .Some(s) && ms > z.time(z.count - 1) {
+        let year = iso_from_epoch(ms, 0).year
+        let a = s.start.at(year, s.standard)
+        let b = s.end.at(year, s.summer)
+        let summer = if a < b { ms >= a && ms < b } else { ms >= a || ms < b }
+        return if summer { s.summer } else { s.standard }
+    }
+    z.seconds(z.upper(ms))
+}
+
+priv fn TzSeason.changes(s: TzSeason, year: i32) -> (i64, i64) {
+    let a = s.start.at(year, s.standard)
+    let b = s.end.at(year, s.summer)
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// First change > ms or last change <= ms. Never extrapolate a footer backwards.
+fn Tzif.change(z: Tzif, ms: i64, next: bool) -> Option<i64> {
+    let i = z.upper(ms)
+    if next {
+        while i < z.count {
+            if z.seconds(i) != z.seconds(i + 1) { return .Some(z.time(i)) }
+            i += 1
+        }
+        if z.season is .None { return .None }
+    }
+    if z.season is .Some(s) {
+        let last = z.time(z.count - 1)
+        let bound = if ms > last { ms } else { last }
+        let year = iso_from_epoch(bound, 0).year
+        let (a, b) = s.changes(year)
+        if next {
+            if bound < a { return .Some(a) }
+            if bound < b { return .Some(b) }
+            return .Some(s.changes(year + 1).0)
+        }
+        let previous = if bound >= b { b } else if bound >= a { a } else { s.changes(year - 1).1 }
+        if previous > last { return .Some(previous) }
+    }
+    while i > 0 {
+        i -= 1
+        if z.seconds(i) != z.seconds(i + 1) { return .Some(z.time(i)) }
+    }
+    .None
+}

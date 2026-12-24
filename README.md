@@ -37,6 +37,8 @@ JSON modules export only `default`. `import data from './data.json' with { type:
 
 The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. Some standard builtins and syntax are still missing. Do not use it as a security boundary for untrusted code.
 
+`Temporal` supports ISO dates, durations, instants and zoned date-times. For example, `build/hemobyte -e 'print(Temporal.ZonedDateTime.from("2024-03-10T01:30-05:00[America/New_York]").add({hours:1}).toString())'` prints `2024-03-10T03:30:00-04:00[America/New_York]`. The default zone is UTC. Named zones use the bundled [tzdb 2026f](docs/tzdata-license.txt) rather than the system database. Run `python3 tools/tzdata.py` to regenerate the pinned data.
+
 ## Call Blood from JavaScript
 
 Run `blood run embed.main` for a [working host example](examples/embed/README.md). A JavaScript call to `quote({units: 6})` returns an object whose `total` is 42. The host reads the property directly, without a JSON round trip. The same VM catches an invalid request, interrupts a loop and runs another script.

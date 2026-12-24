@@ -1,0 +1,104 @@
+/// Zone lookup returns T_NAMED for rules and a fixed nanosecond offset otherwise.
+/// A ZonedDateTime always stores the actual offset, never the sentinel.
+namespace hb
+
+pub const T_NAMED: i64 = std.i64.MAX
+
+/// Every internal zone is a canonical ASCII string from temporal_zone.
+fn zone_fixed(t: Text) -> bool {
+    let first = t.unit(0)
+    first == 43 || first == 45 || text_is(t, "UTC") || text_is(t, "GMT") || text_is(t, "Etc/UTC") || text_is(t, "Etc/GMT")
+}
+
+priv fn zone_index(t: Text) -> Option<u64> {
+    match t { .Latin1(bytes) => tz_index(bytes.view_of()), .Utf16(_) => .None }
+}
+
+priv fn Vm.zone_rules(mut vm: Vm, zone: Value) -> Option<Tzif> fails { Stop } {
+    if zone_fixed(vm.text(zone)) { return .None }
+    let .Some(index) = zone_index(vm.text(zone)) else { fail vm.unsupported("missing TZif data") }
+    .Some(tz_rules(index))
+}
+
+pub fn Vm.zone_at(mut vm: Vm, zone: Value, offset: i64, ms: i64) -> i64 fails { Stop } {
+    if vm.zone_rules(zone)? is .Some(rules) { return rules.offset(ms) * 1000000000 }
+    offset
+}
+
+/// Recover the actual wall time, which may differ from the input in a gap.
+fn Vm.zone_data(mut vm: Vm, zone: Value, offset: i64, ms: i64, sub: i32) -> TemporalData fails { Stop } {
+    if !iso_valid_epoch(ms, sub) { fail vm.error(.Range, "instant out of range") }
+    let offset_ns = vm.zone_at(zone, offset, ms)?
+    let iso = iso_from_epoch(ms + offset_ns / 1000000, sub)
+    TemporalData { kind: T_ZONED, iso, epoch_ms: ms, sub_ms: sub, zone, offset_ns }
+}
+
+/// For an overlap the old offset gives the earlier instant. In a gap the
+/// order reverses; neither is a real match, but each shifts out of the gap.
+@derive(Copy)
+priv struct WallOffsets { before: i64, after: i64, gap: Option<i64> = .None }
+
+priv fn Vm.wall_offsets(mut vm: Vm, zone: Value, offset: i64, wall: i64) -> WallOffsets fails { Stop } {
+    let .Some(rules) = vm.zone_rules(zone)? else { return WallOffsets { before: offset, after: offset } }
+    let before = rules.offset(wall - 86400000) * 1000000000
+    let after = rules.offset(wall + 86400000) * 1000000000
+    if before == after { return WallOffsets { before, after } }
+    // There is at most one transition in this interval (checked at generation).
+    let .Some(at) = rules.change(wall - 86400000, true) else { fail vm.unsupported("missing TZif transition") }
+    let old = wall - before / 1000000 < at
+    let new = wall - after / 1000000 >= at
+    if old && !new { return WallOffsets { before, after: before } }
+    if new && !old { return WallOffsets { before: after, after } }
+    WallOffsets { before, after, gap: if old { .None } else { .Some(at) } }
+}
+
+pub fn Vm.zone_local(mut vm: Vm, zone: Value, offset: i64, iso: IsoDateTime, disambiguation: str) -> (i64, i32) fails { Stop } {
+    let (wall, sub) = iso_epoch(iso, 0)
+    let o = vm.wall_offsets(zone, offset, wall)?
+    if o.before != o.after && disambiguation == "reject" { fail vm.error(.Range, "ambiguous or nonexistent local time") }
+    let other = if o.gap.is_some() { disambiguation == "earlier" } else { disambiguation == "later" }
+    let ms = wall - (if other { o.after } else { o.before }) / 1000000
+    if !iso_valid_epoch(ms, sub) { fail vm.error(.Range, "instant out of range") }
+    (ms, sub)
+}
+
+fn zone_minutes(offset: i64) -> i64 {
+    let n = (offset.abs() + 30000000000) / 60000000000 * 60000000000
+    if offset < 0 { -n } else { n }
+}
+
+pub fn Vm.zone_match(mut vm: Vm, zone: Value, offset: i64, iso: IsoDateTime, supplied_ns: i64, match_minutes: bool) -> Option<(i64, i32)> fails { Stop } {
+    let (wall, sub) = iso_epoch(iso, 0)
+    let o = vm.wall_offsets(zone, offset, wall)?
+    if o.gap.is_some() { return .None }
+    for ns in [o.before, o.after] {
+        if ns == supplied_ns || match_minutes && zone_minutes(ns) == supplied_ns {
+            let ms = wall - ns / 1000000
+            if !iso_valid_epoch(ms, sub) { fail vm.error(.Range, "instant out of range") }
+            return .Some((ms, sub))
+        }
+    }
+    .None
+}
+
+/// Unclipped, for measuring day lengths at the ends of the Instant range.
+pub fn Vm.zone_start(mut vm: Vm, zone: Value, offset: i64, date: IsoDateTime) -> i64 fails { Stop } {
+    let wall = iso_days(date) * 86400000
+    let o = vm.wall_offsets(zone, offset, wall)?
+    if o.gap is .Some(at) { return at }
+    wall - o.before / 1000000
+}
+
+pub fn Vm.zone_transition(mut vm: Vm, zone: Value, ms: i64, sub: i32, next: bool) -> Option<i64> fails { Stop } {
+    let .Some(rules) = vm.zone_rules(zone)? else { return .None }
+    let bound = if !next && sub == 0 { ms - 1 } else { ms }
+    if rules.change(bound, next) is .Some(at) && iso_valid_epoch(at, 0) { return .Some(at) }
+    .None
+}
+
+pub fn Vm.zone_equal(mut vm: Vm, a: Value, b: Value) -> bool {
+    if vm.same_text(a, b) { return true }
+    let .Some(i) = zone_index(vm.text(a)) else { return false }
+    let .Some(j) = zone_index(vm.text(b)) else { return false }
+    TZ_PRIMARY[i] == TZ_PRIMARY[j]
+}
