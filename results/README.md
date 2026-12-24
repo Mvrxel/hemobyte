@@ -1,5 +1,21 @@
 # Performance history
 
+## Round 6: integer checks and loop literals
+
+Test integer pairs once in bit operations, then keep loop literals in registers when space permits. On `9bb9556` the first change alone was inconclusive, 1.012× (0.962–1.039×), with a 5.3% longer float median. Together the changes ran 1.061× as fast as the unmodified release (1.004–1.112×). Integer p95 fell from 65.16 to 50.77 ms. Short loops took 0.1% longer and the compiler workload took 1.4% longer, both within noise. Keep the combination. Each build preserved the same 366 differential observations, 2,078 smoke classifications and five agent outcomes.
+
+| Median ms | Integer | Float | Short loop | Agent | Peak MiB | 12 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|
+| First `87adcad` | 56.95 | 51.55 | 85.13 | — | 10.43 | — |
+| Previous `9bb9556` | 57.76 | 53.75 | 85.19 | 204.92 | 11.98 | 0.803× |
+| Integer checks | 50.13 | 56.61 | 87.85 | 205.22 | 12.01 | 0.812× |
+| Both | 38.23 | 46.64 | 85.29 | 190.84 | 12.03 | 0.852× |
+| QuickJS | 87.95 | 104.28 | 118.51 | 56.55 | 11.48 | 1.000× |
+| QuickJS-NG | 83.01 | 87.64 | 117.53 | 66.28 | 18.25 | 0.948× |
+| PsychoScript (adapted) | 480.08 | 182.81 | 155.52 | 156.08 | 191.79 | — |
+
+Reproduce the [interleaved run](round06.json.gz) with the harness at `41b2603`. On `9bb9556`, build `previous`, apply [integer checks](round06-bits.patch.gz) for `mainbits`, then [loop literals](round06-main-literals.patch.gz) for `current`. The three `--lto full` builds instead use `a837705` with the [outside shortcut](round05-outside.patch.gz) for `control`, the same integer checks for `bits` and the [original loop change](round06-literals.patch.gz) for `both`. That comparison also favored the combination, 1.070× (1.035–1.106×). Starting load 1.49, no concurrent builds. The extra short-loop control changes the workload mix from round 5. The first engine and the adapted host each lack three verified results.
+
 ## Round 5: append outside the hot loop
 
 Accepted `9bb9556` against `8684923`. Plain dense arrays can use space they already own. The slow path checks prototype changes and grows the array. Keeping the shortcut outside `window` avoided increasing the number of spilled registers for other instructions. The ordinary release gained 1.073× across 11 workloads (95% interval 1.038–1.114×). Array p95 dropped from 157.37 to 97.14 ms. Property and cleanup took 1.2% and 1.4% longer, both within noise. The 385 guarded tests passed, all 359 differential observations and 2,078 smoke classifications stayed the same, and all five mock tasks passed.
