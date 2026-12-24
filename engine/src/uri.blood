@@ -1,0 +1,162 @@
+/// URI globals after ToString. Only the URI codecs reject malformed input.
+namespace hb
+
+pub struct URIError { msg: str }
+
+priv fn uri_reserved(b: u8) -> bool {
+    std.bytes.find_byte_opt(r#";/?:@&=+$,#"#, b).is_some()
+}
+
+priv fn uri_escape_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_hex(b.to_u64(), 2, .Upper)
+}
+
+pub fn encode_uri(t: Text) -> Text fails { URIError } { uri_encode(t, false)? }
+pub fn encode_uri_component(t: Text) -> Text fails { URIError } { uri_encode(t, true)? }
+
+priv fn uri_encode(t: Text, component: bool) -> Text fails { URIError } {
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let i: u64 = 0
+    while i < t.len() {
+        let u = t.unit(i)
+        i += 1
+        if u < 128 {
+            let b = u.to_u8()
+            if std.text.is_ascii_alnum(b) || std.bytes.find_byte_opt("-_.!~*'()", b).is_some()
+                || (!component && uri_reserved(b)) {
+                out.push_byte(b)
+            } else { uri_escape_byte(mut out, b) }
+            continue
+        }
+        let cp = u.to_u32()
+        if std.utf16.is_high_surrogate(u) {
+            if i == t.len() || !std.utf16.is_low_surrogate(t.unit(i)) {
+                fail URIError { msg: "expecting surrogate pair" }
+            }
+            cp = std.utf16.surrogate_scalar(u, t.unit(i))
+            i += 1
+        }
+        let bytes: [u8; 4] = [0, 0, 0, 0]
+        let n = try { std.bytes.encode_utf8_at(mut bytes, 0, cp)? }
+            catch { std.Malformed { .. } => fail URIError { msg: "invalid character" } }
+        for j in 0..n { uri_escape_byte(mut out, bytes[j]) }
+    }
+    .Latin1(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Annex B escapes code units independently, even the halves of a well-formed pair.
+pub fn escape(t: Text) -> Text {
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        let u = t.unit(i)
+        if u > 255 {
+            out.push_str("%u")
+            out.push_hex(u.to_u64(), 4, .Upper)
+        } else {
+            let b = u.to_u8()
+            if std.text.is_ascii_alnum(b) || std.bytes.find_byte_opt("@*_+-./", b).is_some() {
+                out.push_byte(b)
+            } else { uri_escape_byte(mut out, b) }
+        }
+    }
+    .Latin1(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn uri_hex(t: Text, start: u64, digits: u64) -> Option<u16> {
+    if start + digits > t.len() { return .None }
+    let x: u16 = 0
+    for i in start..start + digits {
+        let u = t.unit(i)
+        if u > 127 { return .None }
+        let .Some(n) = std.enc.hex_nibble(u.to_u8()) else { return .None }
+        x = (x << 4) | n.to_u16()
+    }
+    .Some(x)
+}
+
+/// Widen only once, on the first output unit that cannot fit in Latin1.
+priv struct UriOutput { bytes: Vec<u8>, units: Vec<u16> }
+
+priv fn UriOutput.push(mut out: UriOutput, u: u16) {
+    if out.units.is_empty() {
+        if u <= 255 { out.bytes.push(u.to_u8()); return }
+        out.units.reserve(out.bytes.len() + 1)
+        for b in std.mem.take(mut out.bytes) { out.units.push(b.to_u16()) }
+    }
+    out.units.push(u)
+}
+
+priv fn UriOutput.finish(move out: UriOutput) -> Text {
+    if out.units.is_empty() { .Latin1(move out.bytes) } else { .Utf16(move out.units) }
+}
+
+pub fn unescape(t: Text) -> Text {
+    let out = UriOutput { bytes: Vec.with_capacity(t.len()), units: [] }
+    let i: u64 = 0
+    while i < t.len() {
+        let u = t.unit(i)
+        i += 1
+        if u == '%' {
+            let wide = i < t.len() && t.unit(i) == 'u'
+            let start = if wide { i + 1 } else { i }
+            let n = if wide { 4u64 } else { 2u64 }
+            if uri_hex(t, start, n) is .Some(value) {
+                out.push(value)
+                i = start + n
+                continue
+            }
+        }
+        out.push(u)
+    }
+    UriOutput.finish(move out)
+}
+
+priv fn uri_octet(t: Text, i: u64) -> u8 fails { URIError } {
+    if i >= t.len() || t.unit(i) != '%' { fail URIError { msg: "expecting %" } }
+    let .Some(b) = uri_hex(t, i + 1, 2) else { fail URIError { msg: "expecting hex digit" } }
+    b.to_u8()
+}
+
+pub fn decode_uri(t: Text) -> Text fails { URIError } { uri_decode(t, false)? }
+pub fn decode_uri_component(t: Text) -> Text fails { URIError } { uri_decode(t, true)? }
+
+priv fn uri_decode(t: Text, component: bool) -> Text fails { URIError } {
+    let out = UriOutput { bytes: Vec.with_capacity(t.len()), units: [] }
+    let i: u64 = 0
+    while i < t.len() {
+        let u = t.unit(i)
+        if u != '%' {
+            out.push(u)
+            i += 1
+            continue
+        }
+        let b = uri_octet(t, i)?
+        if b < 128 {
+            if !component && uri_reserved(b) {
+                // Preserve the original hex digit case, including mixed-case escapes.
+                for j in i..i + 3 { out.push(t.unit(j)) }
+            } else { out.push(b.to_u16()) }
+            i += 3
+            continue
+        }
+        // QuickJS checks the spelling of each continuation before checking the scalar.
+        // For example, %C0 alone lacks a %, while %C0%80 is overlong UTF-8.
+        if b < 0xc0 || b >= 0xf8 { fail URIError { msg: "malformed UTF-8" } }
+        let n = if b < 0xe0 { 2u64 } else if b < 0xf0 { 3u64 } else { 4u64 }
+        let bytes: [u8; 4] = [b, 0, 0, 0]
+        for j in 1..n {
+            let next = uri_octet(t, i + 3 * j)?
+            if (next & 0xc0) != 0x80 { fail URIError { msg: "malformed UTF-8" } }
+            bytes[j] = next
+        }
+        let cp: u32 = try { std.bytes.decode_utf8_at(bytes, 0)?.c }
+            catch { std.Malformed { .. } => fail URIError { msg: "malformed UTF-8" } }
+        if cp > 0xffff {
+            out.push(0xd800 + ((cp - 0x10000) >> 10).to_u16())
+            out.push(0xdc00 + (cp & 0x3ff).to_u16())
+        } else { out.push(cp.to_u16()) }
+        i += 3 * n
+    }
+    UriOutput.finish(move out)
+}

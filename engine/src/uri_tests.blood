@@ -1,0 +1,65 @@
+namespace hb
+
+test "URI encoders distinguish reserved characters, marks and percent" {
+    let s = Text.from_utf8(r#"Aa09-_.!~*'();/?:@&=+$,#[] %"#)?
+    assert encode_uri(s)?.eq(Text.from_utf8(r#"Aa09-_.!~*'();/?:@&=+$,#%5B%5D%20%25"#)?)
+    assert encode_uri_component(s)?.eq(Text.from_utf8("Aa09-_.!~*'()%3B%2F%3F%3A%40%26%3D%2B%24%2C%23%5B%5D%20%25")?)
+    assert escape(s).eq(Text.from_utf8("Aa09-_.%21%7E*%27%28%29%3B/%3F%3A@%26%3D+%24%2C%23%5B%5D%20%25")?)
+}
+
+test "decodeURI preserves reserved hex spelling and neither decoder treats plus as space" {
+    let s = Text.from_utf8("%2f%23%3f%3B%2b%2C%40%26%3d%24%3A%5b%5d%25%41+")?
+    assert decode_uri(s)?.eq(Text.from_utf8("%2f%23%3f%3B%2b%2C%40%26%3d%24%3A[]%A+")?)
+    assert decode_uri_component(s)?.eq(Text.from_utf8(r#"/#?;+,@&=$:[]%A+"#)?)
+}
+
+test "URI codecs use UTF-8 for Latin1 and supplementary scalars" {
+    let s = Text.Utf16([0, 0x7f, 0x80, 0xff, 0x100, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0xd800, 0xdc00, 0xdbff, 0xdfff])
+    let encoded = Text.from_utf8("%00%7F%C2%80%C3%BF%C4%80%DF%BF%E0%A0%80%ED%9F%BF%EE%80%80%EF%BF%BF%F0%90%80%80%F4%8F%BF%BF")?
+    assert encode_uri(s)?.eq(encoded)
+    assert encode_uri_component(s)?.eq(encoded)
+    assert decode_uri(encoded)?.eq(s)
+    assert decode_uri_component(encoded)?.eq(s)
+    let latin = decode_uri(Text.from_utf8("%c3%a9%00")?)?
+    assert latin is .Latin1(_) && latin.eq(.Latin1([233, 0]))
+    assert encode_uri(latin)?.eq(Text.from_utf8("%C3%A9%00")?)
+}
+
+test "URI encoders reject lone surrogates but decoders preserve literal code units" {
+    let raw = Text.Utf16([0xd800, 37, 52, 49, 0xdfff])
+    assert decode_uri(raw)?.eq(.Utf16([0xd800, 65, 0xdfff]))
+    assert decode_uri_component(raw)?.eq(.Utf16([0xd800, 65, 0xdfff]))
+    let .Err(hi) = try encode_uri(raw) else { assert false; return }
+    assert hi.msg == "expecting surrogate pair"
+    let .Err(lo) = try encode_uri_component(.Utf16([0xdc00])) else { assert false; return }
+    assert lo.msg == "invalid character"
+    assert (try encode_uri(.Utf16([0xd800, 0xd800, 0xdc00]))).is_err()
+    assert (try encode_uri_component(.Utf16([65, 0xdbff]))).is_err()
+}
+
+test "URIError distinguishes malformed octets from missing continuation escapes" {
+    let cases: Vec<(str, str)> = [
+        ("%", "expecting hex digit"), ("%F", "expecting hex digit"), ("%u0041", "expecting hex digit"),
+        ("%ŁF", "expecting hex digit"), ("%C2%X0", "expecting hex digit"), ("%C0", "expecting %"),
+        ("%E0%80x", "expecting %"), ("%F5%80%80", "expecting %"), ("%80", "malformed UTF-8"),
+        ("%c0%80", "malformed UTF-8"), ("%E0%80%80", "malformed UTF-8"), ("%ed%A0%80", "malformed UTF-8"),
+        ("%F0%8F%BF%BF", "malformed UTF-8"), ("%F4%90%80%80", "malformed UTF-8"),
+        ("%e2%20", "malformed UTF-8"), ("prefix%41%ff", "malformed UTF-8")
+    ]
+    for pair in cases {
+        let s = Text.from_utf8(pair.0)?
+        let .Err(uri) = try decode_uri(s) else { assert false; return }
+        let .Err(component) = try decode_uri_component(s) else { assert false; return }
+        assert uri.msg == pair.1 && component.msg == pair.1
+    }
+}
+
+test "Annex B escapes individual code units and tolerates broken escapes" {
+    let s = Text.Utf16([0, 0xff, 0x100, 0xd834, 0xdd1e, 0xdc00, 0xd800])
+    let encoded = Text.from_utf8("%00%FF%u0100%uD834%uDD1E%uDC00%uD800")?
+    assert escape(s).eq(encoded)
+    assert unescape(encoded).eq(s)
+    assert unescape(Text.from_utf8("%C3%A9")?).eq(.Latin1([0xc3, 0xa9]))
+    let mixed = Text.from_utf8("x%u12%41%%42%u03a9%U1234%0G%u0100%ff+%2520%")?
+    assert unescape(mixed).eq(Text.from_utf8("x%u12A%BΩ%U1234%0GĀÿ+%20%")?)
+}
