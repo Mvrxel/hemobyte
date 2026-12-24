@@ -2,25 +2,37 @@
 /// alive across calls and suspensions. The first slot tracks implicit awaits.
 namespace hb
 
-priv const DISPOSE_SYNC: i32 = 0
-priv const DISPOSE_ASYNC: i32 = 1
+const DISPOSE_SYNC: i32 = 0
+const DISPOSE_ASYNC: i32 = 1
 priv const DISPOSE_FALLBACK: i32 = 2
+const DISPOSE_ADOPT: i32 = 4 // pass the value as argument 0 instead of this
 
-fn Vm.add_resource(mut vm: Vm, record: Value, v: Value, awaited: bool) -> Value needs { hb.Host } fails { Stop } {
+/// Look up the method before selecting a stack's current record: a getter
+/// can register more callbacks, move the stack or even start disposal.
+fn Vm.dispose_method(mut vm: Vm, v: Value, awaited: bool) -> (Value, i32) needs { hb.Host } fails { Stop } {
     let mode = if awaited { DISPOSE_ASYNC } else { DISPOSE_SYNC }
     let method = UNDEF
-    if v == UNDEF || v == NULL {
-        if !awaited { return record }
-    } else {
-        if !v.is_obj() { fail vm.error(.Type, "not an object") }
-        if awaited { method = vm.get(v, K_ASYNC_DISPOSE)? }
-        if method == UNDEF || method == NULL {
-            method = vm.get(v, K_DISPOSE)?
-            if awaited { mode = DISPOSE_FALLBACK }
-        }
+    if v == UNDEF || v == NULL { return (UNDEF, mode) }
+    if !v.is_obj() { fail vm.error(.Type, "not an object") }
+    if awaited { method = vm.get(v, K_ASYNC_DISPOSE)? }
+    if method == UNDEF || method == NULL {
+        method = vm.get(v, K_DISPOSE)?
+        if awaited { mode = DISPOSE_FALLBACK }
+    }
+    (method, mode)
+}
+
+fn Vm.add_resource(mut vm: Vm, record: Value, v: Value, awaited: bool) -> Value needs { hb.Host } fails { Stop } {
+    let (method, mode) = vm.dispose_method(v, awaited)?
+    if v != UNDEF && v != NULL {
         if method == UNDEF || method == NULL { fail vm.error(.Type, "value is not disposable") }
         if !vm.is_callable(method) { fail vm.error(.Type, "dispose method is not a function") }
     }
+    vm.push_resource(record, v, method, mode)?
+}
+
+fn Vm.push_resource(mut vm: Vm, record: Value, v: Value, method: Value, mode: i32) -> Value fails { Stop } {
+    if method == UNDEF && mode == DISPOSE_SYNC { return record }
     let hint = Value.int(mode)
     if record == UNDEF { return vm.new_array_with(NULL, [UNDEF, v, method, hint])? }
     let d = vm.heap.objs[record.id().to_u64()].data.to_u64()
@@ -36,7 +48,8 @@ fn Vm.dispose_resources(mut vm: Vm, record: Value) -> Option<Value> needs { hb.H
     let d = vm.heap.objs[record.id().to_u64()].data.to_u64()
     while vm.heap.arrays[d].len() > 1 {
         let i = vm.heap.arrays[d].len() - 3
-        let hint = vm.heap.arrays[d][i + 2].as_int()
+        let mode = vm.heap.arrays[d][i + 2].as_int()
+        let hint = mode & ~DISPOSE_ADOPT
         // An async nullish entry needs a tick before a sync call or at the end,
         // unless another asynchronous disposal already supplied that await.
         if hint == DISPOSE_SYNC && vm.heap.arrays[d][0] == FALSE {
@@ -51,11 +64,26 @@ fn Vm.dispose_resources(mut vm: Vm, record: Value) -> Option<Value> needs { hb.H
             continue
         }
         vm.tick()?
-        let result = vm.call(method, receiver, [])?
+        // GetDisposeMethod wraps a sync fallback: ignore its return value, and
+        // convert a throw to a rejection so even the failure crosses an await.
+        if hint == DISPOSE_FALLBACK {
+            let p = vm.promise_new()?
+            let mark = vm.roots.len()
+            vm.root(p)
+            let result = try vm.call(method, receiver, [])
+            vm.roots.truncate(mark)
+            match result {
+                .Ok(_) => vm.promise_settle(p, true, UNDEF)
+                .Err(e) => vm.promise_failure(p, e)?
+            }
+            vm.heap.arrays[d][0] = TRUE
+            return .Some(p)
+        }
+        let result = if mode & DISPOSE_ADOPT != 0 { vm.call(method, UNDEF, [receiver])? }
+            else { vm.call(method, receiver, [])? }
         if hint == DISPOSE_SYNC { continue }
         vm.heap.arrays[d][0] = TRUE
-        // A sync fallback's result is ignored even when it is a thenable.
-        return .Some(if hint == DISPOSE_FALLBACK { UNDEF } else { result })
+        return .Some(result)
     }
     if vm.heap.arrays[d][0] == FALSE { vm.heap.arrays[d][0] = TRUE; return .Some(UNDEF) }
     .None

@@ -1,0 +1,141 @@
+/// Family 23. The stack's private cell holds UNDEF when empty, a resource
+/// record while pending, and NULL after move or disposal (including re-entry).
+namespace hb
+
+priv const STACK_ASYNC: u8 = 8
+priv const STACK_DISPOSE: u8 = 3
+
+pub fn stack_install(mut vm: Vm) fails { Stop } {
+    for awaited in [false, true] {
+        let base = (23u16 << 8) | (if awaited { STACK_ASYNC.to_u16() } else { 0u16 })
+        let name = if awaited { "AsyncDisposableStack" } else { "DisposableStack" }
+        let proto = vm.new_object(.Object, vm.protos.object)?
+        if awaited { vm.protos.async_disposable_stack = proto }
+        else { vm.protos.disposable_stack = proto }
+        vm.native(proto, "adopt", 2, base + 1)?
+        vm.native(proto, "defer", 1, base + 2)?
+        let key = if awaited { "disposeAsync" } else { "dispose" }
+        let dispose = vm.native_value(key, 0, base + STACK_DISPOSE.to_u16())?
+        vm.constant(proto, key, dispose, PF_METHOD)?
+        vm.native(proto, "move", 0, base + 4)?
+        vm.native(proto, "use", 1, base + 5)?
+        vm.accessor(proto, "disposed", base + 6, .None)?
+        let _ = vm.constructor(name, 0, base, proto)?
+        vm.symbol_value(proto, if awaited { K_ASYNC_DISPOSE } else { K_DISPOSE }, dispose, PF_METHOD)?
+        vm.tag(proto, name)?
+    }
+}
+
+pub fn stack_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let awaited = index & STACK_ASYNC != 0
+    let op = index & ~STACK_ASYNC
+    let class = if awaited { Class.AsyncDisposableStack } else { Class.DisposableStack }
+    let proto = if awaited { vm.protos.async_disposable_stack } else { vm.protos.disposable_stack }
+    if op == 0 {
+        if c.new_target == UNDEF { fail vm.error(.Type, "Constructor requires 'new'") }
+        let p = vm.new_proto(c.new_target, proto)?
+        return vm.box_value(class, p, UNDEF)?
+    }
+    // Even an invalid receiver rejects disposeAsync's promise rather than throwing.
+    let outer = UNDEF
+    if awaited && op == STACK_DISPOSE { outer = vm.promise_new()?; vm.root(outer) }
+    if vm.class_of(c.this) != class {
+        let e = vm.error(.Type, if awaited { "AsyncDisposableStack object expected" } else { "DisposableStack object expected" })
+        if outer == UNDEF { fail e }
+        vm.promise_failure(outer, e)?
+        return outer
+    }
+    let slot = vm.heap.objs[c.this.id().to_u64()].data.to_u64()
+    let record = vm.heap.cells[slot]
+    if op == 6 { return Value.bool(record == NULL) }
+    if op == STACK_DISPOSE {
+        vm.heap.cells[slot] = NULL
+        vm.stack_drain(if record == NULL { UNDEF } else { record }, outer, HOLE, HOLE)?
+        return outer
+    }
+    if record == NULL { fail vm.error(.Reference, "DisposableStack has been disposed") }
+    let v = vm.arg(c, 0)
+    match op {
+        1 | 2 => {
+            let method = if op == 1 { vm.arg(c, 1) } else { v }
+            if !vm.is_callable(method) { fail vm.error(.Type, "not a function") }
+            let mode = if awaited { DISPOSE_ASYNC } else { DISPOSE_SYNC }
+            let value = if op == 1 { v } else { UNDEF }
+            if op == 1 { mode |= DISPOSE_ADOPT }
+            let next = vm.push_resource(record, value, method, mode)?
+            vm.heap.cells[slot] = next
+            value
+        }
+        4 => {
+            let moved = vm.box_value(class, proto, record)?
+            vm.heap.cells[slot] = NULL
+            moved
+        }
+        5 => {
+            let (method, mode) = vm.dispose_method(v, awaited)?
+            if v != NULL && v != UNDEF && !vm.is_callable(method) { fail vm.error(.Type, "property is not a function") }
+            // A getter can change the record. Never resurrect a moved or disposed stack.
+            let current = vm.heap.cells[slot]
+            if current != NULL {
+                let next = vm.push_resource(current, v, method, mode)?
+                vm.heap.cells[slot] = next
+            }
+            v
+        }
+        _ => { fail vm.unsupported("DisposableStack method") }
+    }
+}
+
+/// Await via an internal promise reaction, independent of user-visible then and
+/// species. A throwing Promise constructor getter is itself a disposal failure.
+priv fn Vm.stack_step(mut vm: Vm, record: Value, outer: Value, error: Value) -> bool needs { hb.Host } fails { Stop } {
+    let .Some(value) = vm.dispose_resources(record)? else { return true }
+    vm.root(value)
+    let ctor = vm.jobs.ctor
+    let source = vm.promise_from(ctor, value)?
+    let node = vm.job_node([UNDEF, Value.int(JOB_DISPOSE), source, outer, record, error])?
+    vm.promise_attach(source, node)
+    false
+}
+
+/// HOLE means normal completion: both throw undefined and reject(undefined)
+/// must still suppress an earlier error. Only a successful async call suspends.
+priv fn Vm.stack_drain(mut vm: Vm, record: Value, outer: Value, previous: Value, rejected: Value) needs { hb.Host } fails { Stop } {
+    vm.root(record)
+    let mark = vm.roots.len()
+    let error = previous
+    let reason = rejected
+    loop {
+        if reason != HOLE {
+            // Failure to allocate a SuppressedError must not skip the rest of
+            // the stack or let a catchable error escape from a promise job.
+            error = if error == HOLE { reason } else {
+                match try vm.suppressed_error(reason, error) {
+                    .Ok(e) => e
+                    .Err(.Throw(e)) => e
+                    .Err(.Halt(h)) => { fail Stop.Halt(h) }
+                }
+            }
+        }
+        vm.root(error)
+        let step = try vm.stack_step(record, outer, error)
+        vm.roots.truncate(mark)
+        match step {
+            .Ok(false) => return
+            .Ok(true) => break
+            .Err(.Throw(e)) => reason = e
+            .Err(.Halt(h)) => { fail Stop.Halt(h) }
+        }
+    }
+    if outer != UNDEF { vm.promise_settle(outer, error == HOLE, if error == HOLE { UNDEF } else { error }) }
+    else if error != HOLE { fail Stop.Throw(error) }
+}
+
+fn Vm.stack_resume(mut vm: Vm, d: u64) needs { hb.Host } fails { Stop } {
+    let source = vm.heap.arrays[d][2]
+    let outer = vm.heap.arrays[d][3]
+    let record = vm.heap.arrays[d][4]
+    let error = vm.heap.arrays[d][5]
+    let reason = if vm.promise_status(source) == TRUE { HOLE } else { vm.promise_result(source) }
+    vm.stack_drain(record, outer, error, reason)?
+}

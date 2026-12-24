@@ -1,0 +1,127 @@
+namespace hb
+
+test "DisposableStack: getter re-entry, move, LIFO and suppressed undefined survive GC" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const s = new DisposableStack(), log = [], intrinsic = SuppressedError.prototype;
+            s.use({ id: 42, get [Symbol.dispose]() {
+                s.defer(function () { 'use strict'; log.push(this === undefined, arguments.length); throw {n: 1}; });
+                return function () { log.push(this.id); throw undefined; };
+            }});
+            s.adopt({n: 3}, function(v) { 'use strict'; log.push(this === undefined, arguments.length); throw v; });
+            const moved = Object.freeze(s).move();
+            s.dispose();
+            moved.defer(() => { log.push(moved.disposed); moved.dispose(); });
+            SuppressedError = intrinsic.constructor = null;
+            let ok = false;
+            try { moved[Symbol.dispose](); } catch(e) {
+                ok = Object.getPrototypeOf(e) === intrinsic && e.error.n === 1 &&
+                    e.suppressed.error === undefined && e.suppressed.suppressed.n === 3;
+            }
+            moved.dispose();
+            ok && s.disposed && moved.disposed && log.join() === 'true,true,1,42,true,0'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "sync.js", false)? == TRUE
+    }
+}
+
+test "AsyncDisposableStack: reactions own pending resources and prior errors across job slices" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            var release, trace = '';
+            (() => {
+                const s = new AsyncDisposableStack();
+                s.adopt({x: 21n}, x => { trace += x.x * 2n; throw undefined; });
+                s.defer(() => new Promise((_, no) => { trace += 'b'; release = no; }));
+                s.use({ [Symbol.asyncDispose]() { trace += 'a'; return Promise.reject({id: 9}); } });
+                return s.move().disposeAsync().catch(e => e instanceof SuppressedError &&
+                    e.error === undefined && e.suppressed.error.id === 8 && e.suppressed.suppressed.id === 9);
+            })()
+        "#
+        let p = vm.eval(std.bytes.of_str(src), "save.js", false)?
+        vm.root(p)
+        vm.collect()
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: false }
+        vm.collect()
+        assert vm.promise_status(p) == UNDEF
+        assert vm.eval(b"trace === 'ab'", "mid.js", false)? == TRUE
+        let _ = vm.eval(b"release({id: 8}); release = null;", "reject.js", false)?
+        vm.collect()
+        vm.run_jobs()?
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == TRUE
+        assert vm.eval(b"trace === 'ab42'", "end.js", false)? == TRUE
+        assert vm.roots.len() == 1
+    }
+}
+
+test "AsyncDisposableStack: raw throws continue now, sync fallbacks reject after an await" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            var log = '';
+            (async () => {
+                try { await using r = { [Symbol.dispose]() { log += 'a'; throw 1; } }; }
+                catch (e) { log += e; }
+            })();
+            const s = new AsyncDisposableStack();
+            s.defer(() => { log += 'd'; });
+            s.use({ [Symbol.dispose]() { log += 'c'; throw 2; } });
+            s.defer(() => { log += 'b'; throw 3; });
+            s.disposeAsync().catch(e => { log += e.error; log += e.suppressed; });
+            log += 'x'; log === 'abcx'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "timing.js", false)? == TRUE
+        vm.run_jobs()?
+        assert vm.eval(b"log === 'abcx1d23'", "end.js", false)? == TRUE
+        assert vm.roots.is_empty()
+    }
+}
+
+test "AsyncDisposableStack: intrinsic await handles poisoned promises and thenables" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const s = new AsyncDisposableStack(), p = Promise.resolve(4);
+            let log = '';
+            p.then = () => { log += 'wrong'; };
+            s.defer(() => { log += 'd'; return p; });
+            s.defer(() => ({ get then() { log += 'c'; throw 7; } }));
+            s.defer(() => Object.defineProperty(Promise.resolve(), 'constructor', {get() { log += 'b'; throw 8; }}));
+            s.use({ [Symbol.dispose]() { log += 'a'; return {get then() { log += 'wrong'; }}; } });
+            s.disposeAsync().catch(e => log === 'abcd' && e.error === 7 && e.suppressed === 8)
+        "#
+        let p = vm.eval(std.bytes.of_str(src), "poison.js", false)?
+        vm.root(p)
+        vm.run_jobs()?
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == TRUE
+    }
+}
+
+test "DisposableStack: disposal respects fuel and a halt bypasses suppression" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let _ = vm.job_test_fn(2)?
+        let src = r#"
+            var called = false;
+            const s = new AsyncDisposableStack();
+            s.defer(() => { called = true; });
+            s.defer(job2);
+            s.defer(() => { throw 1; });
+            s.disposeAsync().catch(() => { called = true; });
+        "#
+        assert (try vm.eval(std.bytes.of_str(src), "halt.js", false)) is .Err(.Halted(.Steps))
+        assert vm.eval(b"s.disposed && !called", "end.js", false)? == TRUE
+        let limited = job_test_vm(1)?
+        let stack = limited.eval(b"new DisposableStack()", "stack.js", false)?
+        limited.root(stack)
+        let f = limited.job_test_fn(0)?
+        let add = limited.get(stack, limited.key_of("defer")?)?
+        let _ = limited.call(add, stack, [f])?
+        let _ = limited.call(add, stack, [f])?
+        let dispose = limited.get(stack, K_DISPOSE)?
+        limited.fuel = 1
+        assert (try limited.call(dispose, stack, [])) is .Err(.Halt(.Steps))
+    }
+}
