@@ -902,3 +902,39 @@ test "names are freed while a callback runs, but not those its built-in uses aft
         assert zipped == hb.TRUE
     }
 }
+
+test "matching an unmodified RegExp obeys step and memory limits, and collects while it runs" {
+    provide { Recorder } {
+        let steps = hb.Vm.new(hb.Limits { steps: 2000 })
+        let _ = steps.eval(std.bytes.of_str("var long = 'ab'.repeat(2000)"), "t.js", false)?
+        for call in ["replace(/a/g, '')", "replace(/a/g, () => '')", "match(/a/g)", "split(/a/)", "split(/(?:)/)", "replace(/(a|b)*c/, '')"] {
+            assert failure(mut steps, "try { long.$call } catch (e) { print('caught') }") == "InternalError: interrupted"
+        }
+        for (gc_stress, size) in [(false, "4000"), (true, "40")] {
+            let vm = hb.Vm.new(hb.Limits { memory_bytes: 3000000, gc_stress })
+            // Matches made here must survive the collections, and the garbage of earlier rounds must not add up.
+            let _ = vm.eval(std.bytes.of_str("var text = 'xy-'.repeat($size), ok = 0
+                for (let i = 0; i < 12; i++) {
+                    if (text.match(/(x)y/g).join('-') + '-' === text) ok++
+                    if (text.split(/(-)/).join('') === text) ok++
+                    if (text.replace(/(x)(y)/g, (all, x, y) => [y, x].join('')).replace(/(y)(x)/g, (all, y, x) => x + y) === text) ok++
+                }
+                print(ok)"), "t.js", false)?
+            assert Captured.take() == b"36\n"
+        }
+        let small = hb.Vm.new(hb.Limits { memory_bytes: 2000000 })
+        let _ = small.eval(std.bytes.of_str("var big = 'a'.repeat(100000), rx = /a/g, run = /(?<=x)x+/g
+            for (const f of [() => big.match(rx), () => big.split(/(a)/), () => big.replace(rx, () => 'b'), () => 'x'.repeat(1100000).match(run)])
+                try { f(); print('fits') } catch (e) { print(e.message, run.lastIndex) }"), "t.js", false)?
+        assert std.text.from_utf8_lossy(Captured.take()) == "out of memory 0\nout of memory 0\nout of memory 0\nout of memory 1100000\n"
+        // These matches fit only once the garbage from before the call is gone.
+        let _ = small.eval(std.bytes.of_str("var part = 'a'.repeat(18000), junk, least = 18000
+            for (let g = 0; g < 16; g++) {
+                for (let i = 0; i < g; i++) junk = 'x'.repeat(65536)
+                junk = 0
+                least = Math.min(least, part.match(rx).length)
+            }
+            print(least)"), "t.js", false)?
+        assert std.text.from_utf8_lossy(Captured.take()) == "18000\n"
+    }
+}

@@ -71,7 +71,7 @@ priv fn rxs_flags(mut vm: Vm, rx: Value) -> (Value, u32) needs { hb.Host } fails
 }
 
 priv fn rxs_advance(mut vm: Vm, s: Value, i: u64, bits: u32) -> u64 {
-    if bits & RE_U != 0 && i + 1 < vm.heap.text_len(s) {
+    if bits & (RE_U | RE_V) != 0 && i + 1 < vm.heap.text_len(s) {
         let text = vm.text(s)
         if std.utf16.is_high_surrogate(text.unit(i)) && std.utf16.is_low_surrogate(text.unit(i + 1)) { return i + 2 }
     }
@@ -106,9 +106,67 @@ priv fn rxs_item(vm: Vm, list: Value, i: u64) -> Value {
     vm.heap.arrays[data.to_u64()][i]
 }
 
+priv fn rxs_matcher(vm: Vm, rx: Value) -> view Regexp { vm.heap.matcher(vm.heap.objs[rx.id()].data.to_u64()) }
+
+// The next match at or after pos of a regexp that rx_plain accepted. Collects as a call of exec would, so the caller
+// must have rooted what it holds.
+priv fn rxs_find(mut vm: Vm, id: u64, s: Value, pos: u64, mut work: RegexpWork) -> bool needs { hb.Host } fails { Stop } {
+    let before = vm.fuel
+    vm.tick()?
+    if vm.heap.wants_collect() { vm.collect() }
+    let end = rx_run(vm.heap.matcher(id), vm.heap.flat(s), pos, mut work, mut vm.fuel)
+    if end == .Steps { fail Stop.Halt(.Steps) }
+    if end == .Stack { fail vm.error(.Internal, "out of memory in regexp execution") }
+    // The matcher's steps can jump past a poll boundary.
+    if before | POLL_MASK != vm.fuel | POLL_MASK { vm.poll()? }
+    end == .Match
+}
+
+// rxs_collect for a regexp that rx_plain accepted. For @@replace the list holds the offsets of every group, two per
+// group, instead of result objects. No JS runs here.
+priv fn rxs_scan(mut vm: Vm, rx: Value, s: Value, replace: bool) -> Value needs { hb.Host } fails { Stop } {
+    let id = vm.heap.objs[rx.id()].data.to_u64()
+    let flags = vm.heap.matcher(id).flags
+    let list = vm.new_array([])?
+    vm.root(list)
+    let items = vm.heap.objs[list.id()].data.to_u64()
+    let _ = vm.text(s)
+    let work = RegexpWork.new()
+    let pos: u64 = 0
+    loop {
+        // An error leaves lastIndex where the last call of exec would have.
+        if flags & RE_G != 0 { vm.heap.objs[rx.id()].slots[0] = Value.int(pos.to_i32()) }
+        if !rxs_find(mut vm, id, s, pos, mut work)? { break }
+        let start = work.caps[0].to_u64()
+        pos = work.caps[1].to_u64()
+        if flags & RE_G != 0 { vm.heap.objs[rx.id()].slots[0] = Value.int(pos.to_i32()) }
+        if replace {
+            let groups = vm.heap.matcher(id).groups.to_u64()
+            Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[items], groups * 2) catch { Full {} => fail vm.full() }
+            for i in 0..groups {
+                let a = work.caps[i * 2]
+                let b = work.caps[i * 2 + 1]
+                let unset = a == RE_NONE || b == RE_NONE
+                vm.heap.arrays[items].push(if unset { UNDEF } else { Value.int(a.to_i32()) })
+                vm.heap.arrays[items].push(if unset { UNDEF } else { Value.int(b.to_i32()) })
+            }
+        } else {
+            let matched = rxs_slice(mut vm, s, start, pos)?
+            rxs_push(mut vm, list, matched)?
+        }
+        if flags & RE_G == 0 { return list }
+        if start == pos { pos = rxs_advance(mut vm, s, pos, flags) }
+    }
+    if flags & RE_G != 0 { vm.heap.objs[rx.id()].slots[0] = Value.int(0) }
+    if vm.heap.length(list.id()) == 0 { NULL } else { list }
+}
+
 // @@match wants just strings for a global search. @@replace needs the original
 // result objects and must finish all exec calls before invoking any replacer.
 priv fn rxs_collect(mut vm: Vm, rx: Value, s: Value, replace: bool) -> Value needs { hb.Host } fails { Stop } {
+    if !replace && rx_plain(vm, rx) {
+        return if rxs_matcher(vm, rx).flags & RE_G != 0 { rxs_scan(mut vm, rx, s, false)? } else { regexp_builtin_exec(mut vm, rx, s)? }
+    }
     let flags = rxs_flags(mut vm, rx)?
     let global = flags.1 & RE_G != 0
     if !global && !replace { return regexp_exec(mut vm, rx, s)? }
@@ -191,11 +249,70 @@ priv fn rxs_next(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails {
 }
 
 priv fn rxs_slice(mut vm: Vm, s: Value, start: u64, end: u64) -> Value fails { Stop } {
+    if start == 0 && end == vm.heap.text_len(s) { return s }
     let part = vm.text(s).slice(start, end)
     vm.new_text(move part)?
 }
 
+// Whether @@split of rx by the rules only copies it, unseen by scripts. A sticky one would need its flag ignored.
+priv fn rxs_split_plain(vm: Vm, rx: Value, arg: Value) -> bool {
+    if !(arg == UNDEF || arg.is_num()) || !rx_plain(vm, rx) || rxs_matcher(vm, rx).flags & RE_Y != 0 { return false }
+    let proto = vm.protos.regexp.id()
+    let ctor = vm.protos.regexp_ctor
+    let Some(link) = vm.heap.find_own(proto, K_CONSTRUCTOR) else { return false }
+    let Some(hook) = vm.heap.find_own(proto, K_MATCH) else { return false }
+    let Some(species) = vm.heap.find_own(ctor.id(), K_SPECIES) else { return false }
+    link.value == ctor && hook.flags & PF_ACCESSOR == 0 && species.flags & PF_ACCESSOR != 0
+        && rx_native(vm, vm.heap.pairs[species.value.id().to_u64()].0, SYMBOL_ID | SYMBOL_SPECIES)
+}
+
+// A sticky match tried at every position finds the same matches as a search. An empty one where the last piece
+// started does not split.
+priv fn rxs_split_scan(mut vm: Vm, rx: Value, s: Value, limit: u32) -> Value needs { hb.Host } fails { Stop } {
+    let id = vm.heap.objs[rx.id()].data.to_u64()
+    let flags = vm.heap.matcher(id).flags
+    let groups = vm.heap.matcher(id).groups.to_u64()
+    let list = vm.new_array([])?
+    vm.root(list)
+    if limit == 0 { return list }
+    let size = vm.heap.text_len(s)
+    let _ = vm.text(s)
+    let work = RegexpWork.new()
+    let start: u64 = 0
+    let pos: u64 = 0
+    while rxs_find(mut vm, id, s, pos, mut work)? {
+        if size == 0 { return list }
+        let at = work.caps[0].to_u64()
+        let end = work.caps[1].to_u64()
+        if at >= size { break }
+        if end == start {
+            pos = rxs_advance(mut vm, s, at, flags)
+            continue
+        }
+        let piece = rxs_slice(mut vm, s, start, at)?
+        rxs_push(mut vm, list, piece)?
+        if vm.heap.length(list.id()) == limit { return list }
+        for i in 1..groups {
+            vm.poll_tick()?
+            let a = work.caps[i * 2]
+            let b = work.caps[i * 2 + 1]
+            let capture = if a == RE_NONE || b == RE_NONE { UNDEF } else { rxs_slice(mut vm, s, a.to_u64(), b.to_u64())? }
+            rxs_push(mut vm, list, capture)?
+            if vm.heap.length(list.id()) == limit { return list }
+        }
+        start = end
+        pos = end
+    }
+    let tail = rxs_slice(mut vm, s, start, size)?
+    rxs_push(mut vm, list, tail)?
+    list
+}
+
 priv fn rxs_split(mut vm: Vm, rx: Value, s: Value, arg: Value) -> Value needs { hb.Host } fails { Stop } {
+    if rxs_split_plain(vm, rx, arg) {
+        let limit = if arg == UNDEF { std.u32.MAX } else { to_uint32(arg.as_num()) }
+        return rxs_split_scan(mut vm, rx, s, limit)?
+    }
     let clone = rxs_clone(mut vm, rx, true)?
     let list = vm.new_array([])?
     vm.root(list)
@@ -243,7 +360,7 @@ priv fn rxs_split(mut vm: Vm, rx: Value, s: Value, arg: Value) -> Value needs { 
 // string and memory limits. Reuse a whole input rather than copying its units.
 priv fn rxs_append(mut vm: Vm, out: Value, text: Value, start: u64, end: u64) -> Value fails { Stop } {
     if start >= end { return out }
-    let part = if start == 0 && end == vm.heap.text_len(text) { text } else { rxs_slice(mut vm, text, start, end)? }
+    let part = rxs_slice(mut vm, text, start, end)?
     vm.join(out, part)?
 }
 
@@ -310,39 +427,60 @@ priv fn rxs_replace(mut vm: Vm, rx: Value, s: Value, replacement: Value) -> Valu
     let functional = vm.is_callable(replacement)
     let rep = if functional { replacement } else { rxs_string(mut vm, replacement)? }
     vm.root(rep)
-    let results = rxs_collect(mut vm, rx, s, true)?
+    // Named groups need an object for each match, so they take the general path.
+    let plain = rx_plain(vm, rx) && rxs_matcher(vm, rx).names.len() == 0
+        && (rxs_matcher(vm, rx).flags & RE_G != 0 || (rxs_matcher(vm, rx).flags & RE_Y == 0 && vm.heap.objs[rx.id()].slots[0].is_int()))
+    let width = if plain { rxs_matcher(vm, rx).groups.to_u64() } else { 0 }
+    let results = if plain { rxs_scan(mut vm, rx, s, true)? } else { rxs_collect(mut vm, rx, s, true)? }
     if results == NULL { return s }
+    // Templates can only reference $1..$99. Still observe every capture and
+    // groups getter before checking the final argument count for a callback.
+    let keep = if functional { RXS_ARG_LIMIT } else { 100 }
     let size = vm.heap.text_len(s)
     let next: u64 = 0
     let out = vm.key_text(K_EMPTY)
-    for j in 0..vm.heap.length(results.id()).to_u64() {
+    for j in 0..vm.heap.length(results.id()).to_u64() / std.num.max(width * 2, 1) {
         vm.poll_tick()?
         let mark = vm.roots.len()
         defer vm.roots.truncate(mark)
         vm.root(out)
-        let result = rxs_item(vm, results, j)
-        let len = vm.array_len(result)?
-        let v = vm.get(result, Key { raw: INDEX_BIT })?
-        let matched = rxs_string(mut vm, v)?
-        vm.root(matched)
-        let pos = std.num.min(size, rxs_length(mut vm, result, K_INDEX)?)
-        let args: Vec<Value> = [matched]
-        // Templates can only reference $1..$99. Still observe every capture and
-        // groups getter before checking the final argument count for a callback.
-        let keep = if functional { RXS_ARG_LIMIT } else { 100 }
-        for i in 1..len {
-            vm.poll_tick()?
-            let key = vm.array_index_key(i)?
-            let item = vm.get(result, key)?
-            let capture = if item == UNDEF { UNDEF } else { rxs_string(mut vm, item)? }
-            if i >= vm.heap.limit / std.mem.size_of<Value>() { fail vm.full() }
-            if i < keep {
+        let args: Vec<Value> = []
+        let pos: u64 = 0
+        let groups = UNDEF
+        if plain {
+            let at = j * width * 2
+            pos = rxs_item(vm, results, at).as_int().to_u64()
+            for i in 0..std.num.min(width, keep) {
+                vm.poll_tick()?
+                let start = rxs_item(vm, results, at + i * 2)
+                let end = rxs_item(vm, results, at + i * 2 + 1)
+                let capture = if start == UNDEF { UNDEF } else { rxs_slice(mut vm, s, start.as_int().to_u64(), end.as_int().to_u64())? }
                 vm.root(capture)
                 args.push(capture)
             }
+        } else {
+            let result = rxs_item(vm, results, j)
+            let len = vm.array_len(result)?
+            let v = vm.get(result, Key { raw: INDEX_BIT })?
+            let matched = rxs_string(mut vm, v)?
+            vm.root(matched)
+            pos = std.num.min(size, rxs_length(mut vm, result, K_INDEX)?)
+            args.push(matched)
+            for i in 1..len {
+                vm.poll_tick()?
+                let key = vm.array_index_key(i)?
+                let item = vm.get(result, key)?
+                let capture = if item == UNDEF { UNDEF } else { rxs_string(mut vm, item)? }
+                if i >= vm.heap.limit / std.mem.size_of<Value>() { fail vm.full() }
+                if i < keep {
+                    vm.root(capture)
+                    args.push(capture)
+                }
+            }
+            groups = vm.get(result, K_GROUPS)?
+            vm.root(groups)
         }
-        let groups = vm.get(result, K_GROUPS)?
-        vm.root(groups)
+        let matched = args[0]
         let value = if functional {
             args.push(Value.num(pos.to_f64()))
             args.push(s)

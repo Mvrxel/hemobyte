@@ -69,6 +69,39 @@ pub fn regexp_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
     }
 }
 
+/// Whether v is the built-in function `id`. Closures and bound functions have the id 0.
+fn rx_native(vm: Vm, v: Value, id: u16) -> bool {
+    vm.class_of(v) == .Function && vm.heap.funcs[vm.heap.objs[v.id()].data.to_u64()].native == id
+}
+
+/// Whether matching rx runs only built-in code: its one own property is a writable lastIndex, and RegExp.prototype still
+/// has the original `exec`, `flags` and getters that `flags` reads. Then a script cannot tell how often they are used.
+/// Nothing is remembered between calls, because assigning a new `exec` does not change proto_epoch.
+fn rx_plain(vm: Vm, rx: Value) -> bool {
+    if vm.class_of(rx) != .RegExp { return false }
+    let own = vm.heap.objs[rx.id()].shape.to_u64()
+    if vm.heap.shapes[own].proto != vm.protos.regexp || vm.heap.shapes[own].keys.len() != 1 || vm.heap.shapes[own].flags[0] != PF_WRITE { return false }
+    let proto = vm.protos.regexp.id().to_u64()
+    let shape = vm.heap.objs[proto].shape.to_u64()
+    if vm.heap.shapes[shape].keys.len() < 11 { return false }
+    // The slots are in the order of regexp_install. A script that moves one only loses the short cut.
+    for slot in 0u64..11 {
+        if slot == 1 { continue }   // source
+        let bit = (slot + 7) % 8    // slots 2 to 8 hold bits 1 to 7, slot 9 bit 0
+        let (key, id) = match slot {
+            0 => (K_FLAGS, RX_FLAGS)
+            10 => (K_EXEC, RX_EXEC)
+            _ => (Key { raw: K_HAS_INDICES.raw + bit.to_u32() }, RX_FLAG + bit.to_u16())
+        }
+        if vm.heap.shapes[shape].keys[slot] != key { return false }
+        let v = vm.heap.objs[proto].slots[slot]
+        if (vm.heap.shapes[shape].flags[slot] & PF_ACCESSOR != 0) != (slot != 10) { return false }
+        if slot != 10 { v = vm.heap.pairs[v.id().to_u64()].0 }
+        if !rx_native(vm, v, RX_ID | id) { return false }
+    }
+    true
+}
+
 priv fn rx_id(mut vm: Vm, obj: Value) -> u64 fails { Stop } {
     if !obj.is_obj() || vm.class_of(obj) != .RegExp { fail vm.error(.Type, "RegExp object expected") }
     vm.heap.objs[obj.id()].data.to_u64()
@@ -206,7 +239,7 @@ pub fn regexp_exec(mut vm: Vm, receiver: Value, input: Value) -> Value needs { h
 }
 
 /// The matcher uses zero for unlimited fuel and stops at one. The VM stops at zero.
-priv fn rx_run(re: Regexp, text: Text, start: u64, mut work: RegexpWork, mut fuel: u64) -> RegexpEnd {
+fn rx_run(re: Regexp, text: Text, start: u64, mut work: RegexpWork, mut fuel: u64) -> RegexpEnd {
     let budget = if fuel == std.u64.MAX { std.u64.MAX } else { fuel + 1 }
     let left = budget
     let end = re.exec(text, start, mut work, mut left)
