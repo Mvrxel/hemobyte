@@ -157,6 +157,59 @@ static void modules(void) {
     CHECK(hb_release(h));
 }
 
+static void required_tools(void) {
+    const char task[] = "{\"entry\":\"app\",\"export\":\"run\",\"required_tools\":[\"assign\",\"notify\"],"
+        "\"requires\":{\"max_calls\":2},\"modules\":{\"init\":\"await assign(17)\","
+        "\"app\":\"import './init'; export function run(){return notify(17).catch(e=>e)}\"}}";
+    const char missing[] = "[\"assign\",\"Notify\"]";
+    const char grants[] = "[\"notify\",\"read\",\"assign\"]";
+
+    /* The missing name must prevent even the dependency's top-level write. */
+    uint64_t h = hb_start_task(BYTES(task), BYTES("null"), BYTES(missing));
+    CHECK(h);
+    expect(h, hbc_Kind_Failed, "requirements", "\"\"");
+    expect(h, hbc_Kind_Closed, "", "");
+    CHECK(hb_release(h));
+    hbc_Preparation p = hb_prepare_task(BYTES(task), BYTES(missing));
+    CHECK(!p.program && p.failure);
+    expect(p.failure, hbc_Kind_Failed, "requirements", "\"\"");
+    CHECK(hb_release(p.failure));
+
+    /* A link error would win if preparation ran before the grant check. */
+    const char broken[] = "{\"entry\":\"a\",\"export\":\"run\",\"required_tools\":[\"notify\"],"
+        "\"modules\":{\"a\":\"import './missing'; export function run(){}\"}}";
+    p = hb_prepare_task(BYTES(broken), BYTES("[]"));
+    CHECK(!p.program && p.failure);
+    expect(p.failure, hbc_Kind_Failed, "requirements", "\"\"");
+    CHECK(hb_release(p.failure));
+
+    p = hb_prepare_task(BYTES(task), BYTES(grants));
+    CHECK(p.program && !p.failure);
+    for (int prepared = 0; prepared < 2; ++prepared) {
+        h = prepared ? hb_start_prepared(p.program, BYTES("null"))
+                     : hb_start_task(BYTES(task), BYTES("null"), BYTES(grants));
+        CHECK(h);
+        uint32_t id = expect(h, hbc_Kind_Call, "assign", "[17]");
+        CHECK(hb_reply(h, id, false, BYTES("null")));
+        id = expect(h, hbc_Kind_Call, "notify", "[17]");
+        CHECK(hb_reply(h, id, true, BYTES("\"denied\"")));
+        expect(h, hbc_Kind_Done, "", "\"denied\"");
+        CHECK(hb_release(h));
+    }
+    CHECK(hb_release_program(p.program));
+
+    const char *invalid[] = {"[\"assign\",\"assign\"]", "[\"bad name\"]", "[false]", "null"};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        uint8_t buf[256];
+        int len = snprintf((char *)buf, sizeof buf, "{\"entry\":\"a\",\"export\":\"run\","
+                           "\"modules\":{\"a\":\"export function run(){}\"},\"required_tools\":%s}", invalid[i]);
+        CHECK(len > 0 && (size_t)len < sizeof buf);
+        CHECK(!hb_start_task(buf, len, BYTES("null"), BYTES(grants)));
+        p = hb_prepare_task(buf, len, BYTES(grants));
+        CHECK(!p.program && !p.failure);
+    }
+}
+
 static void policy(void) {
     taskmap_RunPolicy p = hb_default_policy();
     CHECK(p.max_calls == 32 && p.pending_calls == 8 && p.steps == 100000);
@@ -389,6 +442,7 @@ int main(void) {
     cancelled_and_stale();
     guest_diagnostics();
     modules();
+    required_tools();
     policy();
     preparation();
     prepared_runs();

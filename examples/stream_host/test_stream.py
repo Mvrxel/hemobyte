@@ -45,6 +45,19 @@ class Wire(unittest.TestCase):
                 task = {'entry': 'main.mjs', 'export': 'run', 'modules': {'main.mjs': src}}
                 self.assertEqual(self.frames(encode(['run', ['save'], task, None]), 1), [['error', 'guest failed']])
 
+    def test_tool_requirements_are_validated_before_linking(self):
+        task = {'entry': 'a', 'export': 'run', 'modules': {'a': 'import "missing"; export function run() {}'}}
+        for names in (None, 'save', [1], [''], ['bad name'], ['save', 'save'], ['a' * 49]):
+            with self.subTest(names=names):
+                wire = encode(['run', ['save'], task | {'required_tools': names}, None])
+                self.assertEqual(self.frames(wire, 1), [['error', 'invalid module map']])
+        for names in (['save'], ['print'], list('abcdefghi')):
+            wire = encode(['run', list('abcdefgh'), task | {'required_tools': names}, None])
+            self.assertEqual(self.frames(wire, 1), [['error', 'requirements']])
+        for names in ([], ['save']):
+            wire = encode(['run', ['save'], task | {'required_tools': names}, None])
+            self.assertEqual(self.frames(wire, 1), [['error', 'guest failed']])
+
     def test_line_and_data_boundaries(self):
         value = '\0' * 8192
         frame = start('return x;', data=value)
@@ -157,6 +170,34 @@ class Wire(unittest.TestCase):
 
 
 class Parent(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_tool_blocks_dependency_writes_but_grants_still_require_authorization(self):
+        writes = []
+
+        async def assign(ticket):
+            writes.append(ticket)
+
+        async def notify(ticket):
+            raise Reject(f'denied {ticket}')
+
+        task = {'entry': 'app', 'export': 'run', 'requires': {'max_calls': 3}, 'modules': {
+            'init': 'await assign(17); await assign(29)',
+            'app': "import './init'; export function run(){return notify(29).catch(e=>e)}",
+        }}
+        required = task | {'required_tools': ['assign', 'notify']}
+        for grants in ({'assign': assign}, {'assign': assign, 'Notify': notify}):
+            with self.assertRaisesRegex(RuntimeError, '^requirements$'):
+                await run(WORKER, required, None, grants)
+            self.assertEqual(writes, [])
+        tools = {'notify': notify, 'extra': notify, 'assign': assign}
+        self.assertEqual(await run(WORKER, required, None, tools), 'denied 29')
+        self.assertEqual(writes, [17, 29])
+
+        # Omitting the declaration still allows partial effects; the worker never infers grants.
+        writes.clear()
+        with self.assertRaisesRegex(RuntimeError, '^guest failed$'):
+            await run(WORKER, task, None, {'assign': assign})
+        self.assertEqual(writes, [17, 29])
+
     async def test_quoted_ids_survive_without_rounding_or_unintended_writes(self):
         writes = []
 

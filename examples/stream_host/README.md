@@ -16,6 +16,10 @@ In [the invoice example](invoices.py), Python owns the ledger and grants `export
 
 For a single source string, export `run` and pass the string as the second argument to `parent.run`. For a multi-file task, pass a dictionary like [invoices.json](../task_map/invoices.json) instead. Set `entry` to the starting path, `export` to the function name and `modules` to a map of paths to source strings. Both static imports and dynamic imports after a tool reply use only those files. There is no filesystem or network fallback.
 
+Add `"required_tools":["exportInvoices","saveReport"]` to check that Python granted both names before the worker links any module. A missing name raises `RuntimeError("requirements")` before any tool runs. The shared map accepts up to 16 distinct, case-sensitive names matching `[A-Za-z][A-Za-z0-9_]{0,47}`. Invalid lists raise `RuntimeError("invalid module map")`. This worker can grant at most eight tools.
+
+Omitting `required_tools` is equivalent to `[]`. The list never changes the host's grants or authorizes a call. An undeclared dependency can still fail after a write.
+
 Use up to 32 files with canonical relative paths and 32 KiB of source in total. The entire JSON frame still needs to fit in one line, including escaping, grants and input.
 
 ## One JSON array per line

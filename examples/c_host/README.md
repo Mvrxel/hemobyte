@@ -47,6 +47,10 @@ The example links one program and runs it for November and December. The host au
 
 A task can declare minima such as `"requires":{"max_calls":17}` alongside `entry`, `export` and `modules`. A valid task that needs more than the host allows produces `Failed` with code `requirements` before linking, even if a dependency would issue a call at top level. The task cannot grant itself limits. Runtime limits still apply if it underestimates its needs.
 
+The optional `"required_tools":["exportInvoices","saveReport"]` lists up to 16 distinct names matching `[A-Za-z][A-Za-z0-9_]{0,47}`. An invalid list makes the manifest invalid. `hb_start_task` and `hb_prepare_task` check each name against the host's explicit grants before linking. A missing name produces `Failed` with code `requirements`. Names are case-sensitive. Omitting the list is equivalent to `[]`.
+
+The list neither adds nor removes grants. Authorize each `Call` separately. If the task omits a tool it later needs, it can still fail after earlier writes.
+
 ## Keep identifiers exact
 
 ```c

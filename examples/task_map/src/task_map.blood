@@ -5,6 +5,7 @@ pub struct Task {
     entry: str, export_name: str
     priv files: Map<str, Vec<u8>>, priv bundled: bool
     priv required: RunPolicy = RunPolicy {}
+    priv required_tools: Set<str> = Set.new()
 }
 
 /// Keep the original one-file interface and its host's transport limits.
@@ -24,11 +25,36 @@ priv fn valid_id(id: str) -> bool {
     std.path.normalize(id) == id
 }
 
-/// Parse {entry, export, modules: {path: source, ...}, requires?}. Validate every file,
-/// including unused and dynamically imported sources, before executing anything.
+/// Portable tool names follow the stream host's grant syntax.
+pub fn valid_tool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false }
+    }
+    true
+}
+
+/// Parse {entry, export, modules: {path: source, ...}, requires?, required_tools?}.
+/// Validate every file, including unused and dynamically imported sources, before execution.
 pub fn Task.parse(value: std.json.Value) -> Option<Task> {
-    if !value.is_object() || (value.len() != 3 && value.len() != 4) { return .None }
-    let required = if value.len() == 4 { RunPolicy {}.overlay(value.get_view("requires")?)? } else { RunPolicy {} }
+    if !value.is_object() || value.len() > 5 { return .None }
+    let fields = 3u64
+    let required = if value.get_view("requires") is .Some(minima) {
+        fields += 1
+        RunPolicy {}.overlay(minima)?
+    } else { RunPolicy {} }
+    let required_tools: Set<str> = Set.new()
+    if value.get_view("required_tools") is .Some(names) {
+        fields += 1
+        let .List { items } = names else { return .None }
+        if items.len() > 16 { return .None }
+        for i in 0..items.len() {
+            let tool = items.get(i).as_str_view()?
+            if !valid_tool_name(tool) || !required_tools.insert(tool.to_owned()) { return .None }
+        }
+    }
+    // get_view returns the last occurrence. Reject duplicate and unknown fields.
+    if value.len() != fields { return .None }
     let entry = value.get_view("entry")?.as_str_view()?
     let name = value.get_view("export")?.as_str_view()?
     if !valid_id(entry) || name.is_empty() || name.len() > 64 { return .None }
@@ -44,7 +70,8 @@ pub fn Task.parse(value: std.json.Value) -> Option<Task> {
         files.insert(id.clone(), std.bytes.of_str(src))
     }
     if !files.contains(entry) { return .None }
-    .Some(Task { entry: entry.to_owned(), export_name: name.to_owned(), files: move files, bundled: true, required: move required })
+    .Some(Task { entry: entry.to_owned(), export_name: name.to_owned(), files: move files, bundled: true,
+                 required: move required, required_tools: move required_tools })
 }
 
 pub fn Task.source(t: Task) -> Vec<u8> { t.files.lookup(t.entry) ?? [] }
