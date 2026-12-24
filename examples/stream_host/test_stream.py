@@ -25,6 +25,26 @@ class Wire(unittest.TestCase):
         wire += encode(['resolve', 2, 42]) + encode(['resolve', 2, 100])
         self.assertEqual(self.frames(wire), [['call', 1, 'get', [1]], ['call', 2, 'get', [8]], ['done', 42]])
 
+    def test_module_graph_survives_tool_reply(self):
+        task = {'entry': 'app/main.mjs', 'export': 'quote', 'modules': {
+            'app/main.mjs': '''import {price} from '../lib/price.mjs';
+                export async function quote(n) {
+                    const rate = await discount(n);
+                    const late = await import('../lib/price.mjs');
+                    return [price(n, rate), late.price === price];
+                }''',
+            'lib/price.mjs': 'export function price(n, rate) { return n * (100 - rate) }',
+        }}
+        wire = encode(['run', ['discount'], task, 7]) + encode(['resolve', 1, 15])
+        self.assertEqual(self.frames(wire), [['call', 1, 'discount', [7]], ['done', [595, True]]])
+
+    def test_map_has_no_ambient_modules(self):
+        for specifier in ('./missing.mjs', 'os', 'std', '../../README.md'):
+            with self.subTest(specifier=specifier):
+                src = f'import "{specifier}"; export function run() {{ return save(1) }}'
+                task = {'entry': 'main.mjs', 'export': 'run', 'modules': {'main.mjs': src}}
+                self.assertEqual(self.frames(encode(['run', ['save'], task, None]), 1), [['error', 'guest failed']])
+
     def test_line_and_data_boundaries(self):
         value = '\0' * 8192
         frame = start('return x;', data=value)

@@ -1,0 +1,46 @@
+namespace taskmap
+
+test "resolve by referrer, keep input reusable, and never leave the map" {
+    let spec = std.json.Value.parse(r#"{"entry":"app/start","export":"run","modules":{"app/start":"entry","app/lib":"near","lib":"root"}}"#)?
+    let .Some(t) = Task.parse(spec) else { assert false; return }
+    assert t.entry == "app/start" && t.export_name == "run"
+    assert std.text.from_utf8(t.source())? == "entry"
+    assert t.load("./lib", t.entry) == .Some(std.bytes.of_str("near"))
+    assert t.load("../lib", t.entry) == .Some(std.bytes.of_str("root"))
+    assert t.load("./dir/../lib", t.entry) == t.load("app/lib", t.entry)
+    for id in ["../../lib", "/lib", "file:///lib", "https://example.org/lib", "./missing", "std", "os"] {
+        assert t.load(id, t.entry).is_none()
+    }
+    assert t.load("./lib", "unknown").is_none()
+    let old = Task.single(b"entry", "app/start", "default")
+    assert old.source() == t.source() && old.load("./start", old.entry).is_none()
+}
+
+test "reject duplicate, ambiguous and invalid tasks, including unused files" {
+    for id in ["", ".", "..", "/lib", "../lib", "./lib", "a//b", "a/../b", "foo/", "a\\b", "file:x", "x?y", "x#y", "a".repeat(129)] {
+        let value = std.json.Value.parse("{\"entry\":\"m\",\"export\":\"run\",\"modules\":{\"m\":\"\",${std.json.encode(id)}:\"\"}}")?
+        assert Task.parse(value).is_none()
+    }
+    for text in [
+        r#"{"entry":"a","export":"run","modules":{"a":"1","a":"2"}}"#,
+        r#"{"entry":"a","export":"run","modules":{"b":""}}"#,
+        r#"{"entry":"a","export":"run","modules":{"a":"","b":false}}"#,
+        r#"{"entry":"a","export":"","modules":{"a":""}}"#,
+        r#"{"entry":"a","export":"run","modules":{"a":""},"tools":["write"]}"#
+    ] { assert Task.parse(std.json.Value.parse(text)?).is_none() }
+}
+
+test "bound module count and aggregate decoded UTF-8 bytes independently" {
+    for (n, extra, allowed) in [(32u64, 0u64, true), (33, 0, false), (32, 1, false)] {
+        let modules = std.json.object()
+        for i in 0..n {
+            let source = if i == 0 { "λ".repeat(16383) } else if i == 1 { "x".repeat(2 + extra) } else { "" }
+            modules.push("m$i", .Str { value: source })
+        }
+        let spec = std.json.object()
+        spec.push("entry", .Str { value: "m0" })
+        spec.push("export", .Str { value: "run" })
+        spec.push("modules", std.json.ObjectBuilder.finish(move modules))
+        assert Task.parse(std.json.ObjectBuilder.finish(move spec)).is_some() == allowed
+    }
+}

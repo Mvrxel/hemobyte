@@ -1,0 +1,55 @@
+/// A host-supplied set of virtual files. No filesystem or network fallback.
+namespace taskmap
+
+pub struct Task {
+    entry: str, export_name: str
+    priv files: Map<str, Vec<u8>>, priv bundled: bool
+}
+
+/// Keep the original one-file interface and its host's transport limits.
+pub fn Task.single(source: [u8], entry: str, export_name: str) -> Task {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert(entry.clone(), source.to_vec())
+    Task { entry: entry.clone(), export_name: export_name.clone(), files: move files, bundled: false }
+}
+
+// Use the same relative, canonical IDs as the VM's module cache. No aliases in the map.
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.starts_with("/") || id.starts_with("../") || id == "." || id == ".." { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' && c != '/' { return false }
+    }
+    std.path.normalize(id) == id
+}
+
+/// Parse {entry, export, modules: {path: source, ...}}. Validate every file,
+/// including unused and dynamically imported sources, before executing anything.
+pub fn Task.parse(value: std.json.Value) -> Option<Task> {
+    if !value.is_object() || value.len() != 3 { return .None }
+    let entry = value.get_view("entry")?.as_str_view()?
+    let name = value.get_view("export")?.as_str_view()?
+    if !valid_id(entry) || name.is_empty() || name.len() > 64 { return .None }
+    let .Object { keys, values } = value.get_view("modules")? else { return .None }
+    if keys.len() > 32 || keys.len() != values.len() { return .None }
+    let files: Map<str, Vec<u8>> = Map.new()
+    let left = 32768u64
+    for i in 0..keys.len() {
+        let id = keys.get(i)
+        let src = values.get(i).as_str_view()?
+        if !valid_id(id) || files.contains(id) || src.len() > left { return .None }
+        left -= src.len()
+        files.insert(id.clone(), std.bytes.of_str(src))
+    }
+    if !files.contains(entry) { return .None }
+    .Some(Task { entry: entry.to_owned(), export_name: name.to_owned(), files: move files, bundled: true })
+}
+
+pub fn Task.source(t: Task) -> Vec<u8> { t.files.lookup(t.entry) ?? [] }
+
+/// Relative specifiers resolve against the referring module. Other names must
+/// match an explicit map key, exactly as they do on a VM module-cache hit.
+pub fn Task.load(t: Task, specifier: str, referrer: str) -> Option<Vec<u8>> {
+    if !t.bundled || !t.files.contains(referrer) { return .None }
+    t.files.lookup(hb.module_id(specifier, referrer))
+}

@@ -52,12 +52,12 @@ priv fn grants(value: std.json.Value) -> Vec<hb.AgentTool> fails { Failure } {
 priv struct Request { tool: u32, ticket: hb.HostTicket, args: str }
 priv service Outbox { fn take() -> Vec<Request> }
 
-priv layer Remote: hb.Host, Outbox {
+priv layer Remote(task: taskmap.Task): hb.Host, Outbox {
     let queue: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new(Vec.new<Request>())
     fn take() -> Vec<Request> { queue.with { mut q => std.mem.take(mut q) } }
     fn now_ms() -> f64 { 0.0 }
     fn seed() -> u64 { 1 }
-    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { task.load(specifier, referrer) }
     fn write(_stream: u8, _bytes: [u8]) {}   // Guest print cannot forge a protocol line.
 
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
@@ -68,14 +68,23 @@ priv layer Remote: hb.Host, Outbox {
     }
 }
 
-priv fn serve() needs { std.sys.Stdio, hb.Host, Outbox } fails { Failure, std.sys.IoError } {
+priv fn serve() needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     let .List { items } = receive(mut buf)? else { fail Failure.Error("expected run") }
     if items.len() != 4 || items.get(0).as_str() != .Some("run") { fail Failure.Error("expected run") }
     let tools = grants(items.get(1))?
-    let src = items.get(2).as_str() ?? fail Failure.Error("expected source")
-    let limits = hb.Limits { memory_bytes: 16777216, stack_slots: 8192, native_depth: 64, steps: 100000, pending_calls: 4 }
-    let run = hb.AgentRun.start_module(limits, 16, tools, std.bytes.of_str(src), "guest.mjs", "run", items.get(3), DATA)
+    let task = match items.get(2).as_str() {
+        .Some(src) => taskmap.Task.single(std.bytes.of_str(src), "guest.mjs", "run")
+        .None => taskmap.Task.parse(items.get(2)) ?? fail Failure.Error("invalid module map")
+    }
+    provide { Remote(task) } {
+        let limits = hb.Limits { memory_bytes: 16777216, stack_slots: 8192, native_depth: 64, steps: 100000, pending_calls: 4 }
+        let run = hb.AgentRun.start_module(limits, 16, tools, task.source(), task.entry, task.export_name, items.get(3), DATA)
+        drive(move run, tools, mut buf)?
+    }
+}
+
+priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], mut buf: std.bytes.Bytes) needs { std.sys.Stdio, hb.Host, Outbox } fails { Failure, std.sys.IoError } {
     let live: Map<u64, hb.HostTicket> = Map.new()
     let issued = 0u64
     let replies = 0u32
@@ -126,7 +135,7 @@ priv fn serve() needs { std.sys.Stdio, hb.Host, Outbox } fails { Failure, std.sy
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, Remote } {
+    provide { std.sys.SystemStdio } {
         try { serve()?; 0u8 } catch {
             Failure.Error(reason) => {
                 std.sys.Stdio.write_out("[\"error\",${std.json.encode(reason)}]\n") catch { std.sys.IoError { .. } => return 1u8 }
