@@ -1,0 +1,10 @@
+print(Number(), Number(undefined), 1 / Number("-0"), Number("\uFEFF0b101"), Number("+0xff"));
+print(Boolean(), Boolean(NaN), Boolean(-0), Boolean(""), Boolean("0"), Boolean(1));
+print(isNaN("bad"), Number.isNaN("bad"), isFinite(null), Number.isFinite(null));
+print(Number.isNaN(Number.NaN), Number.isFinite(Number.MAX_VALUE), Number.MIN_VALUE > 0);
+print(Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, 1 + Number.EPSILON > 1);
+print(Number.isInteger(-0), Number.isInteger(1.5), Number.isInteger(Infinity), Number.isInteger("7"));
+print(Number.isSafeInteger(Number.MIN_SAFE_INTEGER), Number.isSafeInteger(Number.MAX_SAFE_INTEGER + 1));
+print(Number.parseInt === parseInt, Number.parseFloat === parseFloat, isFinite === Number.isFinite);
+print(parseInt("-0xff!"), Number.parseInt("1012", 4294967298), 1 / parseInt("-0"));
+print(parseFloat(".25e+"), Number.parseFloat("Infinity!"), parseFloat("0x10"));

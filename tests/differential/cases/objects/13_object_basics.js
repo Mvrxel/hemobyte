@@ -1,0 +1,13 @@
+var p = { inherited: 4 }, o = Object.create(p);
+o.b = 2; o[8] = 8; o.a = 1;
+var k = Object.keys(o), v = Object.values(o), e = Object.entries(o);
+print(k.length + ":" + k[0] + k[1] + k[2] + ":" + v[0] + v[1] + v[2] + ":" + e[1][0] + e[1][1]);
+print((Object(o) === o) + " " + (new Object(o) === o) + " " + (Object(null) !== Object()));
+print(Object.is(0, -0) + " " + Object.is(0 / 0, 0 / 0) + " " + Object.is("a" + o.b, "a2"));
+print(o.hasOwnProperty(8) + " " + o.propertyIsEnumerable("inherited") + " " + p.isPrototypeOf(o));
+var t = Object.assign(Object.create(null), null, o, undefined, { b: 9 });
+print(t.b + " " + Object.hasOwn(t, "inherited") + " " + (Object.getPrototypeOf(t) === null));
+o.toString = function () { return this.a + 5; };
+print(o.toLocaleString() + " " + (o.valueOf() === o) + " " + Object.prototype.toString.call(null));
+var text = new Object("xy");
+print(Object.keys(text).length + " " + Object.values(text)[1] + " " + Object.getOwnPropertyNames(text)[2]);
