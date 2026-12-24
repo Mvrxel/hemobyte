@@ -9,6 +9,7 @@ pub enum AgentState { Ready, Waiting(u32), Done(Value), Failed(AgentFailure) }
 pub struct AgentRun {
     priv realm: Option<Vm>, priv root: Value, priv state: AgentState
     priv entry: Option<AgentEntry> = .None
+    priv report: Option<AgentFailureRecord> = .None
 }
 @derive(Copy)
 priv struct AgentEntry { cell: u32, input_slot: u64 }
@@ -29,17 +30,25 @@ fn Vm.charge_host_call(mut vm: Vm) fails { Stop } {
     }
 }
 
-priv fn agent_realm(limits: Limits, tools: [AgentTool]) -> Vm fails { AgentFailure } {
+priv fn agent_realm(limits: Limits, tools: [AgentTool]) -> Vm fails { AgentFailureRecord } {
     let vm = Vm.new(limits)
-    for tool in tools { vm.host_fn(tool.name, tool.length, tool.id) catch { s => fail vm.agent_failure(eval_stop(s)) } }
+    for tool in tools {
+        vm.host_fn(tool.name, tool.length, tool.id) catch { s => fail vm.agent_failure(.Setup, eval_stop(s), UNDEF) }
+    }
     move vm
 }
-priv fn AgentRun.failed(move reason: AgentFailure) -> AgentRun { AgentRun { realm: .None, root: UNDEF, state: .Failed(move reason) } }
 
-/// The last expression is the answer, or a Promise for it. Every Host.call counts,
+priv fn AgentRun.setup_failure(move record: AgentFailureRecord) -> AgentRun {
+    let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
+    if record.kind == .Cancelled { run.failed(move record, .Some(.Cancelled)) }
+    else { run.failed(move record) }
+    move run
+}
+
+/// The script completion is the answer, or a Promise for it. Every Host.call counts,
 /// even if the tool throws or rejects. Zero permits no calls. Built-ins are free.
 pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentRun needs { hb.Host } {
-    let vm = agent_realm(limits, tools) catch { reason => return AgentRun.failed(move reason) }
+    let vm = agent_realm(limits, tools) catch { record => return AgentRun.setup_failure(move record) }
     vm.call_budget = .Left(max_calls)
     let result = try vm.eval(move src, name, false)
     AgentRun.after_script(move vm, move result)
@@ -48,11 +57,11 @@ pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move s
 priv fn AgentRun.after_script(move vm: Vm, move result: Result<Value, EvalError>) -> AgentRun needs { hb.Host } {
     let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
     match result {
-        .Err(e) => run.error(mut vm, e)
+        .Err(e) => run.error(mut vm, .Script, e)
         .Ok(v) => {
             vm.root(v)
             run.root = v
-            run.update(move vm)
+            run.update(move vm, .Script)
         }
     }
     move run
@@ -62,9 +71,15 @@ priv fn AgentRun.after_script(move vm: Vm, move result: Result<Value, EvalError>
 /// await, call the live binding once with undefined this. Both phases share the run limits.
 pub fn AgentRun.start_module(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str,
                              export_name: str, input: std.json.Value, data_limits: DataLimits = DataLimits {}) -> AgentRun needs { hb.Host } {
-    let vm = agent_realm(limits, tools) catch { reason => return AgentRun.failed(move reason) }
+    let vm = agent_realm(limits, tools) catch { record => return AgentRun.setup_failure(move record) }
     vm.call_budget = .Left(max_calls)
-    let module = try { vm.begin_eval()?; vm.link_agent(move src, name, export_name)? } catch { e => return AgentRun.failed(vm.agent_failure(e)) }
+    let module = try { vm.begin_eval()?; vm.link_agent(move src, name, export_name)? } catch {
+        e => {
+            let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
+            run.error(mut vm, .Link, e)
+            return move run
+        }
+    }
     AgentRun.enter_module(move vm, module, input, data_limits)
 }
 
@@ -77,46 +92,63 @@ priv fn Vm.link_agent(mut vm: Vm, move src: Vec<u8>, name: str, export_name: str
 
 priv fn AgentRun.enter_module(move vm: Vm, module: AgentModule, input: std.json.Value, data_limits: DataLimits) -> AgentRun needs { hb.Host } {
     let run = AgentRun { realm: .None, root: UNDEF, state: .Ready }
+    let phase = AgentPhase.Input
     try {
         let arg = vm.import_data(input, data_limits)?
         run.entry = .Some(AgentEntry { cell: module.cell, input_slot: vm.roots.len() })
         vm.root(arg)
+        phase = .Module
         vm.evaluate_graph(module.index)?
         // A synchronous module's last expression may itself be an unrelated promise.
         if vm.module_outcome(module.index)?.is_none() { run.root = vm.evaluation_promise(module.index)? }
     } catch {
-        Stop.Throw(v) => { run.error(mut vm, .Thrown(v)); return move run }
-        Stop.Halt(h) => { run.error(mut vm, .Halted(h)); return move run }
-        e => { run.error(mut vm, e); return move run }
+        Stop.Throw(v) => { run.error(mut vm, phase, .Thrown(v)); return move run }
+        Stop.Halt(h) => { run.error(mut vm, phase, .Halted(h)); return move run }
+        e => { run.error(mut vm, phase, e); return move run }
     }
-    run.update(move vm)
+    run.update(move vm, phase)
     move run
 }
 
 pub fn AgentRun.state(run: AgentRun) -> view AgentState { run.state }
 
-priv fn AgentRun.error(mut run: AgentRun, mut vm: Vm, e: EvalError) {
-    vm.cancel_pending()
-    run.state = .Failed(vm.agent_failure(e))
+/// The copy outlives both run and realm. No guest value or stack text is retained.
+pub fn AgentRun.failure(run: AgentRun) -> Option<AgentFailureRecord> { run.report.clone() }
+
+priv fn AgentRun.failed(mut run: AgentRun, move record: AgentFailureRecord, reason: Option<AgentFailure> = .None) {
+    run.state = .Failed(reason.clone() ?? AgentFailure.Script(record.message.clone()))
+    run.report = .Some(move record)
 }
-priv fn Vm.agent_failure(mut vm: Vm, e: EvalError) -> AgentFailure {
-    if vm.call_budget is .Exceeded { .CallLimit }
-    else if vm.cancelled { .Cancelled }
+
+priv fn Vm.prepare_failure(mut vm: Vm, e: EvalError) -> AgentFailure {
+    if vm.cancelled { .Cancelled }
     else if e is .Halted(.Steps) { .Steps }
-    else { .Script(vm.describe(e)) }
+    else { .Script(vm.agent_failure(.Link, e, UNDEF).message) }
+}
+
+priv fn AgentRun.error(mut run: AgentRun, mut vm: Vm, phase: AgentPhase, e: EvalError, rejected: Value = UNDEF) {
+    vm.cancel_pending()
+    let record = vm.agent_failure(phase, e, rejected)
+    if vm.call_budget is .Exceeded { run.failed(move record, .Some(.CallLimit)) }
+    else if vm.cancelled { run.failed(move record, .Some(.Cancelled)) }
+    else if e is .Halted(.Steps) { run.failed(move record, .Some(.Steps)) }
+    else { run.failed(move record) }
 }
 
 /// Only the root decides success. Abandon unrelated work as soon as it settles.
-priv fn AgentRun.update(mut run: AgentRun, move vm: Vm) needs { hb.Host } {
+priv fn AgentRun.update(mut run: AgentRun, move vm: Vm, from: AgentPhase) needs { hb.Host } {
+    let phase = from
     // The graph roots its own completion promise. Reuse the input root for the answer.
     if run.entry is .Some(entry) && (run.root == UNDEF || vm.promise_status(run.root) == TRUE) {
+        phase = .Entry
+        vm.agent_site = .None
         run.entry = .None
         let f = vm.heap.cells[entry.cell.to_u64()]
         let input = vm.roots[entry.input_slot]
         try {
             vm.poll()?
             run.root = vm.call(f, UNDEF, [input])?
-        } catch { s => { run.error(mut vm, eval_stop(s)); return } }
+        } catch { s => { run.error(mut vm, phase, eval_stop(s)); return } }
         vm.roots[entry.input_slot] = run.root
     }
     let answer = run.root
@@ -125,12 +157,12 @@ priv fn AgentRun.update(mut run: AgentRun, move vm: Vm) needs { hb.Host } {
         if status == UNDEF {
             if vm.jobs.head != UNDEF { run.state = .Ready }
             else if vm.pending_count() != 0 { run.state = .Waiting(vm.pending_count()) }
-            else { run.state = .Failed(.Stalled); return }
+            else { run.failed(AgentFailureRecord { kind: .Stalled, phase: .Wait, message: "unresolved root promise" }, .Some(.Stalled)); return }
             run.realm = .Some(move vm)
             return
         }
         answer = vm.promise_result(answer)
-        if status == FALSE { run.error(mut vm, .Thrown(answer)); return }
+        if status == FALSE { run.error(mut vm, phase, .Thrown(answer), run.root); return }
     }
     vm.cancel_pending()
     vm.discard_jobs()
@@ -144,12 +176,13 @@ pub fn AgentRun.pump(mut run: AgentRun, max_jobs: u32) needs { hb.Host } {
     if !(run.state is .Ready) { return }
     let .Some(vm) = run.realm.take() else { return }
     for _ in 0u32..max_jobs {
+        vm.agent_site = .None
         match try vm.pump_jobs(1) {
-            .Err(e) => { run.error(mut vm, e); return }
+            .Err(e) => { run.error(mut vm, .Job, e); return }
             .Ok(slice) => { if !slice.more || vm.promise_status(run.root) != UNDEF { break } }
         }
     }
-    run.update(move vm)
+    run.update(move vm, .Job)
 }
 
 /// Build the reply only for a live ticket, in this VM. No queued jobs run until pump.
@@ -157,23 +190,24 @@ pub fn AgentRun.settle(mut run: AgentRun, ticket: HostTicket, reply: (mut Vm) ->
     if run.state is .Done(_) | .Failed(_) { fail TicketError.Stale }
     let .Some(vm) = run.realm.take() else { fail TicketError.Stale }
     if (try vm.pending_call(ticket)) is .Err(e) { run.realm = .Some(move vm); fail e }
+    vm.agent_site = .None
     try {
         vm.poll()?
         let value = reply(mut vm)?
         vm.host_settle(ticket, value)?
     } catch {
-        Stop.Throw(v) => { run.error(mut vm, .Thrown(v)); return }
-        Stop.Halt(h) => { run.error(mut vm, .Halted(h)); return }
+        Stop.Throw(v) => { run.error(mut vm, .Settle, .Thrown(v)); return }
+        Stop.Halt(h) => { run.error(mut vm, .Settle, .Halted(h)); return }
         e => { run.realm = .Some(move vm); fail e }
     }
-    run.update(move vm)
+    run.update(move vm, .Settle)
 }
 
 /// Drop the realm without running guest handlers. The host owns any I/O already dispatched.
 pub fn AgentRun.abort(mut run: AgentRun) {
     if run.state is .Done(_) | .Failed(_) { return }
     if run.realm.take() is .Some(vm) { vm.cancel_pending() }
-    run.state = .Failed(.Cancelled)
+    run.failed(AgentFailureRecord { kind: .Cancelled, phase: .Abort, message: "cancelled" }, .Some(.Cancelled))
 }
 
 /// Copy a structured answer out while its VM is still alive. The run is consumed.
@@ -191,9 +225,9 @@ priv enum AgentTask { Script(u32), Module(AgentModule) }
 
 /// Fails for the reason AgentRun.start gives when the script cannot load.
 pub fn AgentProgram.prepare(limits: Limits, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentProgram fails { AgentFailure } {
-    let vm = agent_realm(limits, tools)?
+    let vm = agent_realm(limits, tools) catch { record => fail AgentFailure.Script(move record.message) }
     vm.collect()
-    let (entry, _) = vm.compile_source(move src, name, false) catch { e => fail vm.agent_failure(e) }
+    let (entry, _) = vm.compile_source(move src, name, false) catch { e => fail vm.prepare_failure(e) }
     AgentProgram.create(vm, .Script(entry))
 }
 
@@ -201,9 +235,9 @@ pub fn AgentProgram.prepare(limits: Limits, tools: [AgentTool], move src: Vec<u8
 /// import here, not at each start.
 pub fn AgentProgram.prepare_module(limits: Limits, tools: [AgentTool], move src: Vec<u8>, name: str,
                                    export_name: str) -> AgentProgram needs { hb.Host } fails { AgentFailure } {
-    let vm = agent_realm(limits, tools)?
+    let vm = agent_realm(limits, tools) catch { record => fail AgentFailure.Script(move record.message) }
     vm.collect()
-    let module = try { vm.begin_eval()?; vm.link_agent(move src, name, export_name)? } catch { e => fail vm.agent_failure(e) }
+    let module = try { vm.begin_eval()?; vm.link_agent(move src, name, export_name)? } catch { e => fail vm.prepare_failure(e) }
     AgentProgram.create(vm, .Module(module))
 }
 
@@ -217,8 +251,8 @@ priv fn AgentProgram.create(vm: Vm, task: AgentTask) -> AgentProgram {
 
 /// The run AgentRun.start gives, without building the realm or compiling.
 pub fn AgentProgram.start(mut p: AgentProgram, max_calls: u32) -> AgentRun needs { hb.Host } {
-    let .Script(entry) = p.task else { return AgentRun.failed(.Script("start_module runs a module")) }
-    let vm = p.next_vm(max_calls) catch { reason => return AgentRun.failed(move reason) }
+    let .Script(entry) = p.task else { return AgentRun.setup_failure(AgentFailureRecord { kind: .Engine, phase: .Setup, message: "start_module runs a module" }) }
+    let vm = p.next_vm(max_calls) catch { record => return AgentRun.setup_failure(move record) }
     // No collection may run before this, because only the frame it pushes keeps the entry alive.
     let result = try vm.run_script(entry)
     AgentRun.after_script(move vm, move result)
@@ -226,18 +260,18 @@ pub fn AgentProgram.start(mut p: AgentProgram, max_calls: u32) -> AgentRun needs
 
 /// The run AgentRun.start_module gives, without building the realm, loading or linking.
 pub fn AgentProgram.start_module(mut p: AgentProgram, max_calls: u32, input: std.json.Value, data_limits: DataLimits = DataLimits {}) -> AgentRun needs { hb.Host } {
-    let .Module(module) = p.task else { return AgentRun.failed(.Script("start runs a script")) }
-    let vm = p.next_vm(max_calls) catch { reason => return AgentRun.failed(move reason) }
+    let .Module(module) = p.task else { return AgentRun.setup_failure(AgentFailureRecord { kind: .Engine, phase: .Setup, message: "start runs a script" }) }
+    let vm = p.next_vm(max_calls) catch { record => return AgentRun.setup_failure(move record) }
     AgentRun.enter_module(move vm, module, input, data_limits)
 }
 
-priv fn AgentProgram.next_vm(mut p: AgentProgram, max_calls: u32) -> Vm needs { hb.Host } fails { AgentFailure } {
+priv fn AgentProgram.next_vm(mut p: AgentProgram, max_calls: u32) -> Vm needs { hb.Host } fails { AgentFailureRecord } {
     let vm = p.image.clone()
     vm.heap.put_arenas(p.spare.take() ?? p.arenas.clone())
     // Tickets and handles name the VM that made them.
     vm.heap.serial = std.sync.next_unique_id()
     vm.call_budget = .Left(max_calls)
-    vm.poll() catch { s => fail vm.agent_failure(eval_stop(s)) }
+    vm.poll() catch { s => fail vm.agent_failure(.Setup, eval_stop(s), UNDEF) }
     move vm
 }
 

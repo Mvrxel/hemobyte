@@ -74,6 +74,7 @@ pub struct Vm {
     jobs: Jobs = Jobs {}
     kept: Value = UNDEF     // WeakRef targets until the script and its queued jobs finish
     call_budget: CallBudget = .Unlimited
+    agent_site: AgentSite = .None
     line: std.bytes.Bytes
 }
 
@@ -300,6 +301,9 @@ fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> 
     // Keep the exact-length copy, not the caller's spare capacity, for the lifetime of any closure.
     let script = Script { name: name.clone(), src: src.clone() }
     let (loaded, plan) = vm.compile(move src, script, module, NO_ID, .None) catch { d => {
+        if !(vm.call_budget is .Unlimited) && vm.frames.is_empty() && !vm.jobs.running {
+            vm.agent_site = .Compile(script.agent_location(d.at))
+        }
         if d.kind == .Steps { fail EvalError.Halted(.Steps) }
         let place = std.bytes.Bytes.new()
         script.push_place(mut place, d.at)
@@ -573,7 +577,7 @@ pub fn Vm.unsupported(mut vm: Vm, feature: str) -> Stop {
 }
 /// Memory ran out. The handler that catches this should find the garbage gone, so collect at the next safe point.
 @cold
-fn Vm.full(mut vm: Vm) -> Stop { vm.heap.next_collect = 0u64; vm.error(.Internal, "out of memory") }
+fn Vm.full(mut vm: Vm) -> Stop { vm.heap.next_collect = 0u64; vm.limit_error(.Internal, "out of memory") }
 
 // For built-ins. A function that `needs Host` can run JS and therefore collect.
 
@@ -731,6 +735,7 @@ pub fn Vm.missing(mut vm: Vm, o: Value, names: Vec<str>) fails { Stop } {
 /// Precondition: every live value is on the stack below top, in roots, or reachable from the realm.
 @cold
 pub fn Vm.collect(mut vm: Vm) {
+    vm.agent_site = .None // code and promise ids can be reused after collection
     let end = std.num.min(std.num.max(vm.high, vm.top), vm.stack.len())
     for i in vm.top..end { vm.stack[i] = UNDEF }
     vm.high = vm.top

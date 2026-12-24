@@ -18,6 +18,7 @@ priv layer Tools: hb.Host, Trace {
             "pkg/lib" => .Some(b"export let f = () => save(-1); const n = await fetch(3); f = async x => ({value: x.n + await fetch(n)});")
             "pkg/data.json" => .Some(b"{\"list\": []}")
             "pkg/late" => .Some(b"export const late = 'late' + typeof leaked")
+            "pkg/bad" => .Some(b"// broken dependency\nconst x = ;")
             "a" | "b" => .Some(b"export function run() {}")
             _ => .None
         }
@@ -26,6 +27,7 @@ priv layer Tools: hb.Host, Trace {
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         count.with { mut n => n += 1 }
         let arg = vm.arg(c, 0)
+        if id == 3 { fail hb.Stop.Halt(.Internal) }
         if id == 2 { return arg }
         if !arg.is_int() { fail vm.error(.Type, "expected integer") }
         let (promise, ticket) = vm.host_pending()?
@@ -122,6 +124,7 @@ test "agent module: link and input failures precede effects, body and handler fa
         }
         let invalid = hb.AgentRun.start_module(hb.Limits {}, 1, TOOLS, b"save(1); export function run(){}", "m", "run", .Str { value: "abc" }, hb.DataLimits { bytes: 2 })
         assert invalid.state() is .Failed(.Script(msg)) && msg.contains("data too large")
+        assert invalid.failure() is .Some(f) && f.kind == .Limit && f.phase == .Input && f.location.is_none()
         assert Trace.calls() == 0
     }
 }
@@ -152,6 +155,7 @@ test "agent module: both stages share tool, pending and execution limits without
         assert calls.state() is .Failed(.CallLimit) && Trace.calls() == 1
         let pending = module_run("fetch(1); export function run(){return fetch(2)}", 2)
         assert pending.state() is .Failed(.Script(msg)) && msg.contains("too many pending")
+        assert pending.failure() is .Some(f) && f.kind == .Limit && f.phase == .Entry
         refused(mut pending, Trace.take()[0].ticket, .Stale)
         let work = "for(let i=0;i<60;i++) {}"
         for src in ["$work export function run(){}", "export function run(){ $work }"] {
@@ -162,6 +166,7 @@ test "agent module: both stages share tool, pending and execution limits without
         assert both.state() is .Failed(.Steps)
         let long = module_run("export function run(){}${" ".repeat(512)}", 0, 4)
         assert long.state() is .Failed(.Steps)
+        assert long.failure() is .Some(f) && f.kind == .Limit && f.phase == .Compile
     }
 }
 
@@ -249,6 +254,7 @@ test "a then getter during settlement also observes the run budget before dispat
             hb.HostReply.Resolve(vm.new_object(.Object, proto)?)
         } }?
         assert run.state() is .Failed(.CallLimit) && Trace.calls() == 1
+        assert run.failure() is .Some(f) && f.kind == .Limit && f.phase == .Settle
         refused(mut run, t, .Stale)
     }
 }
@@ -263,6 +269,7 @@ test "abort discards both runnable and pending work and rejects a late ticket" {
         run.pump(20)
         refused(mut run, late, .Stale)
         assert run.state() is .Failed(.Cancelled) && Trace.calls() == 1
+        assert run.failure() is .Some(f) && f.kind == .Cancelled && f.phase == .Abort
         let next = start("fetch(2)", 1)
         let fresh = Trace.take()[0].ticket
         refused(mut next, late, .WrongVm)
@@ -296,16 +303,20 @@ test "step, call, script and stalled failures stay distinct and direct Vm calls 
     provide { Tools } {
         let no_calls = start("try { save(3) } catch (e) {}", 0)
         assert no_calls.state() is .Failed(.CallLimit) && Trace.calls() == 0
+        assert no_calls.failure() is .Some(f) && f.kind == .Limit && f.phase == .Script
         let plain = start("Math.max(3, 4)", 0)
         assert plain.state() is .Done(v) && v == hb.Value.int(4)
+        assert plain.failure().is_none()
         let stalled = start("new Promise(() => {})", 0)
         assert stalled.state() is .Failed(.Stalled)
+        assert stalled.failure() is .Some(f) && f.kind == .Stalled && f.phase == .Wait
         let failed = start("Promise.reject('not this'); Promise.reject('root')", 0)
         assert failed.state() is .Failed(.Script(msg)) && msg == "\"root\""
         let steps = start("fetch(5); Promise.resolve().then(() => { while (true) {} })", 1)
         let late = Trace.take()[0].ticket
         steps.pump(10)
         assert steps.state() is .Failed(.Steps)
+        assert steps.failure() is .Some(f) && f.kind == .Limit && f.phase == .Job
         refused(mut steps, late, .Stale)
         let vm = hb.Vm.new(hb.Limits {})
         vm.host_fn("save", 1, 2)?
@@ -644,5 +655,87 @@ test "agent module: a program fails where start_module does, and one ending neve
         let script = prepare(STRICT, "1")?
         let wrong = [script.start_module(1, input), program.start(1)]
         assert wrong[0].state() is .Failed(.Script(_)) && wrong[1].state() is .Failed(.Script(_))
+        for run in wrong { assert run.failure() is .Some(f) && f.phase == .Setup }
+    }
+}
+
+test "agent failures distinguish compiler, runtime, engine and guest origins without guessing from text" {
+    provide { Tools } {
+        let broken = hb.AgentRun.start_module(hb.Limits {}, 1, TOOLS, b"import './bad'; export function run(){}", "pkg/main", "run", .Null)
+        let .Some(f) = broken.failure() else { assert false; return }
+        assert f.kind == .Syntax && f.phase == .Compile
+        assert f.location is .Some(at) && at.source == "pkg/bad" && at.line == 2 && at.column == 11
+        let link = module_run("save(0); export const other = 1", 1)
+        assert link.failure() is .Some(l) && l.phase == .Link && l.location.is_none()
+        let body = module_run("throw 1; export function run(){}", 1)
+        assert body.failure() is .Some(b) && b.kind == .Guest && b.phase == .Module
+        let unsupported = start("save(1);\n(function(){}).fileName", 2)
+        unsupported.abort()
+        unsupported.pump(20)
+        assert unsupported.failure() is .Some(u) && u.kind == .Unsupported && u.phase == .Script && u.location is .Some(at) && at.line == 2
+        let fault = hb.AgentRun.start(hb.Limits {}, 2, [hb.AgentTool { name: "fault", id: 3 }], b"try { fault() } catch (_) { fault() }", "task.js")
+        assert fault.failure() is .Some(e) && e.kind == .Engine && e.phase == .Script
+        for src in ["throw SyntaxError('expected expression')", "throw 'UnsupportedError: fileName'",
+                    "throw InternalError('engine error')", "throw RangeError('too many pending host calls')",
+                    "throw {name:'InternalError', stack:'at forged.js:91:19', message:'out of memory'}"] {
+            let guest = start(src, 2)
+            assert guest.failure() is .Some(g) && g.kind == .Guest && g.location is .Some(at) && at.source == "task.js" && at.line == 1
+        }
+        assert Trace.calls() == 2
+    }
+}
+
+test "agent limits follow the original exception across mutation, GC and rejection, not replacement errors" {
+    provide { Tools } {
+        let limits = hb.Limits { pending_calls: 0, gc_stress: true, steps: 1000 }
+        let original = hb.AgentRun.start(limits, 1, TOOLS, b"(async()=>{try{fetch(1)} catch(e) {e.message='no'; Object.setPrototypeOf(e, null); await 1; throw e}})()", "a")
+        original.pump(10)
+        assert original.failure() is .Some(f) && f.kind == .Limit && f.phase == .Job
+        let replacement = hb.AgentRun.start(limits, 1, TOOLS, b"try{fetch(1)}catch(e){throw RangeError(e.message)}", "b")
+        assert replacement.failure() is .Some(g) && g.kind == .Guest
+        let depth = hb.AgentRun.start(hb.Limits { native_depth: 1 }, 1, TOOLS, b"save(1)", "c")
+        assert depth.failure() is .Some(d) && d.kind == .Limit && d.phase == .Script
+        let heap = hb.AgentRun.start(hb.Limits { memory_bytes: 16777216 }, 0, [], b"'x'.repeat(20000000)", "d")
+        assert heap.failure() is .Some(h) && h.kind == .Limit && h.phase == .Script
+        assert Trace.calls() == 2
+    }
+}
+
+test "agent failure previews never inspect getters, proxy traps, oversized ropes or guest stacks" {
+    provide { Tools } {
+        for src in ["throw new Proxy({}, {get(){save(1)}, ownKeys(){save(2)}})",
+                    "let e = Error(); for (let k of ['name','message','stack','toString']) Object.defineProperty(e,k,{get(){save(3)}}); throw e",
+                    "let x='abc'; for(let n=0;n<20;++n)x+=x; throw x", "throw Symbol('secret')", "throw 123456789n"] {
+            let run = start(src, 5)
+            assert run.failure() is .Some(f) && f.kind == .Guest && f.truncated && f.message.len() < 32
+        }
+        let run = hb.AgentRun.start(hb.Limits {}, 1, TOOLS, std.bytes.of_str("throw Error('界'.repeat(300))"), "界".repeat(100))
+        let .Some(f) = run.failure() else { assert false; return }
+        assert run.finish { (mut _vm, _v) -> bool => true }.is_none()
+        assert f.truncated && f.message == "Error: ${"界".repeat(168)}"
+        assert f.location is .Some(at) && at.truncated && at.source == "界".repeat(85)
+        assert Trace.calls() == 0
+    }
+}
+
+test "agent failures identify the rejecting job and never borrow an unrelated source site" {
+    provide { Tools } {
+        for src in ["Promise.resolve().then(() => {\n throw 'bad' })", "(async()=>{ await 1;\n throw 'bad' })()"] {
+            let run = start(src, 0)
+            assert run.failure().is_none()
+            run.pump(1)
+            let .Some(f) = run.failure() else { assert false; return }
+            assert f.kind == .Guest && f.phase == .Job && f.message == "\"bad\""
+            assert f.location is .Some(at) && at.source == "task.js" && at.line == 2
+        }
+        let explicit = start("(async()=>{throw 1})(); Promise.reject(1)", 0)
+        assert explicit.failure() is .Some(e) && e.phase == .Script && e.location.is_none()
+        let rejected = start("fetch(1)", 1)
+        assert rejected.failure().is_none()
+        let t = Trace.take()[0].ticket
+        rejected.settle(t) { mut _vm => .Ok(.Reject(hb.Value.int(2))) }?
+        refused(mut rejected, t, .Stale)
+        assert rejected.failure() is .Some(f) && f.kind == .Guest && f.phase == .Settle && f.location.is_none()
+        assert Trace.calls() == 1
     }
 }

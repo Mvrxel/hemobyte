@@ -1,6 +1,8 @@
 namespace agent_host
 
-priv fn execute(move source: Vec<u8>, path: str, max_calls: u32) -> Result<str, str> needs { hb.Host, Requests, Effects, Access } {
+priv struct Failure { message: str, status: u8 = 1 }
+
+priv fn execute(move source: Vec<u8>, path: str, max_calls: u32) -> Result<str, Failure> needs { hb.Host, Requests, Effects, Access } {
     let tools: Vec<hb.AgentTool> = []
     for i in 0u64..TOOLS.len() {
         let (name, length) = TOOLS[i]
@@ -11,39 +13,42 @@ priv fn execute(move source: Vec<u8>, path: str, max_calls: u32) -> Result<str, 
     drive(move run)
 }
 
-priv fn drive(move run: hb.AgentRun) -> Result<str, str> needs { hb.Host, Requests, Effects } {
+priv fn drive(move run: hb.AgentRun) -> Result<str, Failure> needs { hb.Host, Requests, Effects } {
     loop {
         match run.state() {
             .Ready => run.pump(16)
             .Waiting(_) => {
-                let .Some(request) = Requests.next() else { return .Err("missing request") }
+                let .Some(request) = Requests.next() else { return .Err(Failure { message: "missing request" }) }
                 let settled = try run.settle(request.ticket) { mut vm => try reply(mut vm, request.query) }
-                if settled is .Err(e) { return .Err("ticket error: $e") }
+                if settled is .Err(e) { return .Err(Failure { message: "ticket error: $e" }) }
             }
             .Done(_) => break
-            .Failed(reason) => return .Err(match reason {
-                .Cancelled => Requests.trace_error() ?? "cancelled"
-                .CallLimit => "tool call limit exceeded"
-                .Steps => "step limit exceeded"
-                .Stalled => "unresolved root promise"
-                .Script(message) => message.clone()
-            })
+            .Failed(_) => {
+                let .Some(f) = run.failure() else { return .Err(Failure { message: "missing failure record" }) }
+                // A denial has a more specific reason owned by this host. Never replay a failed task.
+                if f.kind == .Cancelled && Requests.trace_error() is .Some(reason) { return .Err(Failure { message: move reason }) }
+                // Only the VM's unsupported signal earns the benchmark's exit 2, even for identical guest text.
+                let status = if f.kind == .Unsupported { 2u8 } else { 1u8 }
+                let place = if f.location is .Some(at) { " at ${at.source}${if at.truncated { "…" } else { "" }}:${at.line}:${at.column}" } else { "" }
+                let suffix = if f.truncated { "…" } else { "" }
+                return .Err(Failure { status, message: "${f.message}$suffix [${f.kind}/${f.phase}$place]" })
+            }
         }
     }
-    if Requests.trace_error() is .Some(reason) { return .Err(move reason) }
-    let result = run.finish { (mut vm, value) -> Result<str, str> =>
+    if Requests.trace_error() is .Some(reason) { return .Err(Failure { message: move reason }) }
+    let result = run.finish { (mut vm, value) -> Result<str, Failure> =>
         match try vm.snapshot_data(value, hb.DataLimits {}) {
             .Ok(data) => .Ok(data.encode())
-            .Err(.Throw(e)) => .Err(vm.describe(.Thrown(e)))
-            .Err(.Halt(h)) => .Err(vm.describe(.Halted(h)))
+            .Err(.Throw(e)) => .Err(Failure { message: vm.describe(.Thrown(e)) })
+            .Err(.Halt(h)) => .Err(Failure { message: vm.describe(.Halted(h)) })
         }
     }
-    result ?? .Err("missing result")
+    result ?? .Err(Failure { message: "missing result" })
 }
 
-priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
+priv fn error(message: str, status: u8 = 1) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(message)
-    1
+    status
 }
 
 /// blood run module_agent.main
@@ -68,7 +73,7 @@ pub fn module_agent.main() -> u8 {
         let run = hb.AgentRun.start_module(limits, 2, tools, std.bytes.of_str(src), "shipping.mjs", "book", std.json.ObjectBuilder.finish(move order))
         match drive(move run) {
             .Ok(answer) => if (try std.sys.Stdio.write_out("$answer\n")).is_ok() { 0u8 } else { 1u8 }
-            .Err(message) => error(message)
+            .Err(f) => error(f.message, f.status)
         }
     }
 }
@@ -79,7 +84,7 @@ priv fn run_file(path: str, max_calls: u32) -> u8 needs { std.sys.Fs, std.sys.St
     // Preserve partial effects on failure. Only the host may write trace records.
     if result is .Ok(answer) { Effects.emit("[\"done\",$answer]") }
     if (try std.sys.Stdio.write_out(Effects.drain())).is_err() { return error("cannot write trace") }
-    if result is .Err(message) { return error(message) }
+    if result is .Err(f) { return error(f.message, f.status) }
     0
 }
 

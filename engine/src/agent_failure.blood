@@ -1,0 +1,106 @@
+/// Agent failures cross the realm boundary as owned data, never live JS objects.
+namespace hb
+
+@derive(Copy, Eq, Show)
+pub enum AgentFailureKind { Syntax, Unsupported, Guest, Engine, Limit, Cancelled, Stalled }
+@derive(Copy, Eq, Show)
+pub enum AgentPhase { Setup, Compile, Link, Input, Module, Entry, Script, Job, Settle, Wait, Abort }
+
+/// Source is at most 256 UTF-8 bytes. Line and column are one-based, like the shell.
+pub struct AgentLocation { source: str, line: u32, column: u32, truncated: bool }
+/// Message is an untrusted preview of at most 512 UTF-8 bytes. Branch on kind, never message.
+pub struct AgentFailureRecord {
+    kind: AgentFailureKind, phase: AgentPhase, message: str
+    truncated: bool = false, location: Option<AgentLocation> = .None
+}
+
+priv const MESSAGE_BYTES: u64 = 512
+priv const SOURCE_BYTES: u64 = 256
+priv fn clipped(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    text[0..text.floor_char_boundary(limit)].clone()
+}
+
+/// Compile drops its source. Runtime ids are borrowed only until the next collection or turn.
+enum AgentSite { None, Compile(AgentLocation), Frame { code: u32, pc: u32, promise: Value } }
+
+/// Attach only at a known conversion of a thrown completion into this promise's rejection.
+/// An explicit Promise.reject can otherwise inherit an unrelated earlier throw.
+fn Vm.agent_rejection(mut vm: Vm, result: Value) {
+    if vm.agent_site is .Frame { code, pc, promise } && promise == UNDEF && result != UNDEF {
+        vm.agent_site = .Frame { code, pc, promise: result }
+    }
+}
+
+fn Script.agent_location(script: Script, at: u32) -> AgentLocation {
+    let (line, column) = line_col(script.src, at)
+    AgentLocation { source: clipped(script.name, SOURCE_BYTES), line, column, truncated: script.name.len() > SOURCE_BYTES }
+}
+
+/// Carry provenance with the catchable object through JS catch/rethrow and promise rejection.
+/// A guest-constructed InternalError or RangeError never receives this flag.
+priv const OF_LIMIT: u8 = 128
+@cold fn Vm.limit_error(mut vm: Vm, kind: ErrKind, message: str) -> Stop {
+    let s = vm.error(kind, message)
+    if s is .Throw(v) { vm.heap.objs[v.id().to_u64()].flags |= OF_LIMIT }
+    s
+}
+
+/// Inspect only data slots. Do not consult guest name, stack, toString, getters or proxy traps.
+priv fn Vm.agent_preview(mut vm: Vm, v: Value) -> (str, bool) {
+    if v.is_sym() { return ("[symbol]", true) }
+    if v.is_big() { return ("[bigint]", true) }
+    if !v.is_obj() {
+        if v.is_str() && vm.heap.text_len(v) > MESSAGE_BYTES { return ("[long string]", true) }
+        return (vm.describe(.Thrown(v)), false)
+    }
+    if vm.class_of(v) != .Error { return ("[object]", true) }
+    let proto = vm.proto_of(v.id())
+    let label = "Error"
+    for i in 0..ERROR_NAMES.len() {
+        if proto == vm.protos.errors[i] { label = ERROR_NAMES[i].clone(); break }
+    }
+    let .Some(p) = vm.heap.find_own(v.id(), K_MESSAGE) else { return (move label, false) }
+    if p.flags & PF_ACCESSOR != 0 || !p.value.is_str() { return (move label, true) }
+    if vm.heap.text_len(p.value) > MESSAGE_BYTES { return ("$label: [long string]", true) }
+    let bytes = std.bytes.Bytes.new()
+    vm.text(p.value).push_utf8(mut bytes)
+    ("$label: ${std.text.from_utf8_lossy(bytes.view_of())}", false)
+}
+
+fn Vm.agent_failure(mut vm: Vm, from: AgentPhase, e: EvalError, rejected: Value) -> AgentFailureRecord {
+    let phase = from
+    let location: Option<AgentLocation> = .None
+    match vm.agent_site {
+        .Compile(place) if e is .Compile(_, _) | .Halted(.Steps) => { phase = .Compile; location = .Some(place.clone()) }
+        .Frame { code, pc, promise } if promise == rejected => {
+            let c = vm.codes[code.to_u64()]
+            location = .Some(vm.scripts[c.script.to_u64()].agent_location(c.place(pc)))
+        }
+        _ => {}
+    }
+    let (kind, message, omitted) = match e {
+        .Compile(d, _) => {
+            let (kind, label) = match d.kind {
+                .Syntax => (AgentFailureKind.Syntax, "SyntaxError")
+                .Unsupported => (AgentFailureKind.Unsupported, "UnsupportedError")
+                .Limit | .Steps => (AgentFailureKind.Limit, "InternalError")
+            }
+            (kind, "$label: ${clipped(d.msg, MESSAGE_BYTES)}", d.msg.len() > MESSAGE_BYTES)
+        }
+        .Halted(.Steps) if vm.call_budget is .Exceeded => (AgentFailureKind.Limit, "tool call limit exceeded", false)
+        .Halted(.Steps) if vm.cancelled => (AgentFailureKind.Cancelled, "cancelled", false)
+        .Halted(.Steps) => (AgentFailureKind.Limit, "step limit exceeded", false)
+        .Halted(.Internal) => (AgentFailureKind.Engine, "InternalError: engine error", false)
+        .Halted(.Unsupported { id }) => {
+            let feature = vm.features[id.to_u64()]
+            (AgentFailureKind.Unsupported, "UnsupportedError: ${clipped(feature, MESSAGE_BYTES)}", feature.len() > MESSAGE_BYTES)
+        }
+        .Thrown(v) => {
+            let limit = v.is_obj() && vm.heap.objs[v.id().to_u64()].flags & OF_LIMIT != 0
+            let (preview, omitted) = vm.agent_preview(v)
+            (if limit { AgentFailureKind.Limit } else { AgentFailureKind.Guest }, move preview, omitted)
+        }
+    }
+    AgentFailureRecord { kind, phase, location: move location, message: clipped(message, MESSAGE_BYTES), truncated: omitted || message.len() > MESSAGE_BYTES }
+}

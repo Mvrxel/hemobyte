@@ -136,6 +136,16 @@ class AgentTasks(unittest.TestCase):
                 self.assertIn(reason, errors)
                 self.assertNotIn('done', [event[0] for event in events])
 
+    @unittest.skipUnless(agents.NATIVE.is_file(), 'build agent_host.main first')
+    def test_native_unsupported_uses_the_vm_signal_without_replaying_effects(self):
+        events, errors = self.native('refresh();\n(function () {}).fileName', status=2)
+        self.assertTrue(errors.startswith('UnsupportedError:'))
+        self.assertIn('custom.js:2:', errors)
+        self.assertEqual([e[0] for e in events], ['call'])
+        events, errors = self.native('throw "UnsupportedError: built-in fileName"', status=1)
+        self.assertIn('AgentFailureKind.Guest', errors)
+        self.assertEqual(events, [])
+
     def test_trace_controls(self):
         # Change just the observed event, leaving the real task's computed answer alone.
         controls = {
