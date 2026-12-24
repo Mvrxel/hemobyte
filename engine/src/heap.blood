@@ -6,8 +6,10 @@ namespace hb
 pub struct Full {}
 
 /// Field names and types of Obj and Shape are frozen: the interpreter reads them inline.
-/// data indexes arrays for Class.Array and funcs for Class.Function. For Boolean, Number, String, Symbol, BigInt and
-/// Date it indexes cells, where the wrapped primitive is kept. NO_ID: the object wraps or owns nothing.
+/// data indexes one arena, chosen by class. NO_ID: the object wraps or owns nothing.
+///   arrays: Array, and Promise for its private values. A promise is made by add_array and then given its class.
+///   funcs: Function. iters: Iterator.
+///   cells: Boolean, Number, String, Symbol, BigInt and Date, where the wrapped primitive is kept.
 pub struct Obj { shape: u32, data: u32, class: Class, flags: u8, slots: Vec<Value> }
 pub const OF_FIXED: u8 = 1u8      // not extensible
 pub const OF_PROTO: u8 = 2u8      // used as a prototype: a change must bump Heap.proto_epoch
@@ -22,6 +24,11 @@ pub struct Shape { proto: Value, keys: Vec<Key>, flags: Vec<u8>, dictionary: boo
 /// Obj.data of a Class.Function. code NO_ID: native `native`, or a bound function when target is an object.
 pub struct Func { code: u32, native: u16, cells: Vec<u32>, this: Value, target: Value, bound: Vec<Value>, home: Value }
 
+/// Progress of a built-in iterator. It keeps target alive; set target to UNDEF once exhausted.
+/// The iterator's creator defines kind and serial.
+@derive(Copy)
+pub struct Iter { target: Value, serial: u64, index: u64, kind: u8 }
+
 /// What is known about string id i without its units. left NO_ID: texts[i] holds the units.
 /// Otherwise the string is left followed by right, two string ids, and texts[i] is empty.
 /// key is the cached Key.raw, 0 until Heap.key first computes it.
@@ -32,7 +39,7 @@ pub struct Heap {
     objs: Vec<Obj>, shapes: Vec<Shape>, cells: Vec<Value>, texts: Vec<Text>
     arrays: Vec<Vec<Value>>    // Obj.data of a Class.Array; HOLE marks an absent element
     funcs: Vec<Func>, pairs: Vec<(Value, Value)>
-    bigs: Vec<std.bigint.BigInt>
+    bigs: Vec<std.bigint.BigInt>, iters: Vec<Iter>
     strs: Vec<Str>             // parallel to texts
     atoms: Vec<Value>          // Key.raw below 2^31 indexes this. Entry 0 is unused, so Key 0 is never a real key.
     atom_hash: Vec<u32>        // parallel to atoms
@@ -41,7 +48,7 @@ pub struct Heap {
     /// (parent shape << 36) | (flags << 32) | Key.raw to the child shape. Weak. object.blood adds entries and charges MAP_BYTES.
     transitions: Map<u64, u32>
     code_marks: Vec<bool>      // set for each Func.code the last collection reached; may be shorter than Vm.codes
-    marks: Marks, handles: Vec<Held>, free_arrays: Vec<u32>, free_funcs: Vec<u32>, free_handles: Vec<u32>, serial: u64
+    marks: Marks, handles: Vec<Held>, free_arrays: Vec<u32>, free_funcs: Vec<u32>, free_iters: Vec<u32>, free_handles: Vec<u32>, serial: u64
     proto_epoch: u32, bytes: u64, limit: u64, next_collect: u64
     stress: bool               // collect at every safe point and never reuse an id, so a missing root is caught
 }
@@ -88,10 +95,10 @@ const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
 pub fn Heap.new(memory_bytes: u64) -> Heap {
     let limit = if memory_bytes == 0u64 { std.u64.MAX } else { memory_bytes }
     let h = Heap {
-        objs: [], shapes: [], cells: [], texts: [], arrays: [], funcs: [], pairs: [], bigs: []
+        objs: [], shapes: [], cells: [], texts: [], arrays: [], funcs: [], pairs: [], bigs: [], iters: []
         strs: [], atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(256u64, 0u32), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
         marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), bigs: Slots.new(), gray: [], color: 1u8 }
-        handles: [], free_arrays: [], free_funcs: [], free_handles: [], serial: std.sync.next_unique_id()
+        handles: [], free_arrays: [], free_funcs: [], free_iters: [], free_handles: [], serial: std.sync.next_unique_id()
         proto_epoch: 0u32, bytes: 0u64, limit: std.u64.MAX, next_collect: std.num.min(MIN_GROWTH, limit / 2u64), stress: false
     }
     let _ = try h.add_fixed_atoms()   // cannot fail: the limit applies only from here on
@@ -330,32 +337,35 @@ fn Heap.place(mut h: Heap, class: Class, proto: Value, data: u32, flags: u8, ext
     Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }
 }
 
+/// The index put_data will use next in an arena whose entries each belong to one object.
+fn next_data<T>(items: Vec<T>, free: Vec<u32>) -> u32 {
+    if free.len() == 0u64 { items.len().to_u32() } else { free[free.len() - 1u64] }
+}
+fn put_data<T: std.Storable>(mut items: Vec<T>, mut free: Vec<u32>, move x: T) {
+    let n = free.len()
+    if n == 0u64 { items.push(move x); return }
+    items[free[n - 1u64].to_u64()] = move x
+    free.truncate(n - 1u64)
+}
+
 fn array_bytes(items: Vec<Value>) -> u64 { 24u64 + (items.cap() * 8u64) }
 fn Func.heap_bytes(f: Func) -> u64 { std.mem.size_of<Func>() + (f.cells.cap() * 4u64) + (f.bound.cap() * 8u64) }
 
 pub fn Heap.add_array(mut h: Heap, proto: Value, move items: Vec<Value>) -> Value fails { Full } {
-    let reused = h.free_arrays.len() > 0u64
-    let data = if reused { h.free_arrays[h.free_arrays.len() - 1u64] } else { h.arrays.len().to_u32() }
-    let v = h.place(.Array, proto, data, 0u8, array_bytes(items))?
-    if reused {
-        h.free_arrays.truncate(h.free_arrays.len() - 1u64)
-        h.arrays[data.to_u64()] = move items
-    } else {
-        h.arrays.push(move items)
-    }
+    let v = h.place(.Array, proto, next_data(h.arrays, h.free_arrays), 0u8, array_bytes(items))?
+    put_data(mut h.arrays, mut h.free_arrays, move items)
     v
 }
 
 pub fn Heap.add_func(mut h: Heap, proto: Value, move f: Func) -> Value fails { Full } {
-    let reused = h.free_funcs.len() > 0u64
-    let data = if reused { h.free_funcs[h.free_funcs.len() - 1u64] } else { h.funcs.len().to_u32() }
-    let v = h.place(.Function, proto, data, OF_CALLABLE, f.heap_bytes())?
-    if reused {
-        h.free_funcs.truncate(h.free_funcs.len() - 1u64)
-        h.funcs[data.to_u64()] = move f
-    } else {
-        h.funcs.push(move f)
-    }
+    let v = h.place(.Function, proto, next_data(h.funcs, h.free_funcs), OF_CALLABLE, f.heap_bytes())?
+    put_data(mut h.funcs, mut h.free_funcs, move f)
+    v
+}
+
+pub fn Heap.add_iter(mut h: Heap, proto: Value, it: Iter) -> Value fails { Full } {
+    let v = h.place(.Iterator, proto, next_data(h.iters, h.free_iters), 0u8, std.mem.size_of<Iter>())?
+    put_data(mut h.iters, mut h.free_iters, it)
     v
 }
 
@@ -488,11 +498,11 @@ pub fn Heap.finish(mut h: Heap) {
     h.next_collect = bytes + std.num.min(std.num.max(bytes, MIN_GROWTH), room)
 }
 
-/// An array or a function entry belongs to one object, so it has no colour of its own and free_data frees it.
+/// Except for cells, the entry belongs to this one object, so it has no colour of its own and free_data frees it.
 /// A class that starts using data must be added here and in free_data; until then it stops here.
 fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
     match class {
-        .Array => {
+        .Array | .Promise => {
             for v in h.arrays[d] { h.marks.value(v) }
             array_bytes(h.arrays[d])
         }
@@ -509,6 +519,7 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
             }
             h.funcs[d].heap_bytes()
         }
+        .Iterator => { h.marks.value(h.iters[d].target); std.mem.size_of<Iter>() }
         .Boolean | .Number | .String | .Symbol | .BigInt | .Date => {
             // The cell is counted and traced when it leaves the gray list.
             Marks.id(mut h.marks.cells, mut h.marks.gray, h.marks.color, GRAY_CELL, d.to_u32())
@@ -520,12 +531,13 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
 
 fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
     match class {
-        .Array => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
+        .Array | .Promise => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
         .Function => {
             h.funcs[d.to_u64()].cells = []
             h.funcs[d.to_u64()].bound = []
             if !h.stress { h.free_funcs.push(d) }
         }
+        .Iterator => { if !h.stress { h.free_iters.push(d) } }
         // Cells have a colour, so sweep frees this one. Freeing it here too would hand its id out twice.
         .Boolean | .Number | .String | .Symbol | .BigInt | .Date => {}
         _ => { assert false }

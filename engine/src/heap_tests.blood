@@ -599,3 +599,57 @@ test "bigints: one that does not fit is refused and changes nothing" {
     assert h.bytes == before && h.bigs.len() == 0u64
     let _ = h.add_big(std.bigint.BigInt.one().shl(1_000u64))?
 }
+
+test "iterators: a target lives until the iterator is done with it or dies" {
+    for stress in [false, true] {
+        let h = Heap.new(0u64)
+        h.stress = stress
+        let _ = h.add_iter(NULL, Iter { target: NULL, serial: 0u64, index: 0u64, kind: 0u8 })?     // garbage at 0
+        let target = h.add_array(NULL, [TRUE])?
+        let it = h.add_iter(NULL, Iter { target, serial: 5u64, index: 1u64 << 40u64, kind: 21u8 })?
+        let data = h.objs[it.id().to_u64()].data.to_u64()
+        let charged = h.bytes
+        collect(mut h, [it])
+        assert h.is_live(target) && h.objs[it.id().to_u64()].class == .Iterator && charged > h.bytes
+        let kept = h.bytes
+        let next = h.add_iter(NULL, Iter { target: NULL, serial: 0u64, index: 0u64, kind: 0u8 })?
+        assert h.objs[next.id().to_u64()].data.to_u64() != data
+        let state = h.iters[data]
+        assert state.target == target && state.serial == 5u64 && state.index == 1u64 << 40u64 && state.kind == 21u8
+        collect(mut h, [it])
+        assert h.bytes == kept
+        h.iters[data].target = UNDEF
+        collect(mut h, [it])
+        assert h.is_live(it) && !h.is_live(target)
+        collect(mut h, [])
+        assert !h.is_live(it) && h.bytes == base()
+        let first = h.add_iter(NULL, Iter { target: NULL, serial: 1u64, index: 0u64, kind: 0u8 })?
+        let second = h.add_iter(NULL, Iter { target: NULL, serial: 2u64, index: 0u64, kind: 0u8 })?
+        charged = h.bytes
+        collect(mut h, [first, second])
+        assert h.bytes == charged
+        assert h.iters[h.objs[first.id().to_u64()].data.to_u64()].serial == 1u64
+        assert h.iters[h.objs[second.id().to_u64()].data.to_u64()].serial == 2u64
+    }
+}
+
+test "promises: private values live and die with the promise and are counted once" {
+    let h = Heap.new(0u64)
+    let value = add_bignum(mut h, "12")?
+    let p = h.add_array(NULL, [value, HOLE])?
+    h.objs[p.id().to_u64()].class = .Promise
+    // A resolving function reaches its promise through bound, and shares the "already resolved" cell with its twin.
+    let done = h.add_cell(FALSE)?
+    let resolve = h.add_func(NULL, move Func { code: NO_ID, native: 1u16, cells: [done.id()], this: UNDEF, target: UNDEF, bound: [p], home: UNDEF })?
+    let charged = h.bytes
+    collect(mut h, [resolve])
+    assert h.is_live(p) && h.is_live(value) && h.is_live(done) && h.bytes == charged
+    h.arrays[h.objs[p.id().to_u64()].data.to_u64()][0u64] = UNDEF
+    collect(mut h, [p])
+    assert !h.is_live(value) && !h.is_live(resolve) && h.is_live(p)
+    collect(mut h, [])
+    let again = h.add_array(NULL, [TRUE])?
+    let other = h.add_array(NULL, [FALSE])?
+    assert !h.is_live(done) && h.arrays.len() == 2u64
+    assert h.arrays[h.objs[again.id().to_u64()].data.to_u64()] == [TRUE] && h.arrays[h.objs[other.id().to_u64()].data.to_u64()] == [FALSE]
+}
