@@ -1,0 +1,296 @@
+/// Native family 11. Map and Set share method numbers; bit 5 selects the Set receiver checks.
+namespace hb
+
+priv const SET_BIT: u8 = 32
+priv const MAP_KEYS: u8 = 16
+priv const SET_KEYS: u8 = 19
+priv const DISJOINT: u8 = 15
+priv const SUBSET: u8 = 16
+priv const SUPERSET: u8 = 17
+priv const INTERSECTION: u8 = 18
+priv const DIFFERENCE: u8 = 19
+priv const SYMMETRIC: u8 = 20
+priv const UNION: u8 = 21
+
+pub fn collection_install(mut vm: Vm) fails { Stop } {
+    for set in [false, true] {
+        let base = (11u16 << 8) | (if set { SET_BIT.to_u16() } else { 0u16 })
+        let name = if set { "Set" } else { "Map" }
+        let proto = vm.new_object(.Object, vm.protos.object)?
+        let iter = vm.new_object(.Object, vm.protos.iterator)?
+        if set { vm.protos.set = proto; vm.protos.set_iterator = iter }
+        else { vm.protos.map = proto; vm.protos.map_iterator = iter }
+        if set { vm.native(proto, "add", 1, base + 1)? }
+        else {
+            vm.native(proto, "set", 2, base + 1)?
+            vm.native(proto, "get", 1, base + 11)?
+            vm.native(proto, "getOrInsert", 2, base + 12)?
+            vm.native(proto, "getOrInsertComputed", 2, base + 13)?
+        }
+        vm.native(proto, "has", 1, base + 2)?
+        vm.native(proto, "delete", 1, base + 3)?
+        vm.native(proto, "clear", 0, base + 4)?
+        vm.accessor(proto, "size", base + 5, .None)?
+        vm.native(proto, "forEach", 1, base + 6)?
+        if set {
+            for (method, op) in [("isDisjointFrom", DISJOINT), ("isSubsetOf", SUBSET), ("isSupersetOf", SUPERSET),
+                ("intersection", INTERSECTION), ("difference", DIFFERENCE), ("symmetricDifference", SYMMETRIC), ("union", UNION)] {
+                vm.native(proto, method, 1, base + op.to_u16())?
+            }
+        }
+        let values = vm.native_value("values", 0, base + 8)?
+        let entries = vm.native_value("entries", 0, base + 9)?
+        vm.constant(proto, "values", values, PF_METHOD)?
+        if set { vm.constant(proto, "keys", values, PF_METHOD)? }
+        else { vm.native(proto, "keys", 0, base + 7)? }
+        vm.constant(proto, "entries", entries, PF_METHOD)?
+        let ctor = vm.constructor(name, 0, base, proto)?
+        vm.native(ctor, "groupBy", 2, base + 14)?
+        vm.species(ctor)?
+        vm.symbol_value(proto, K_ITERATOR, if set { values } else { entries }, PF_METHOD)?
+        vm.tag(proto, name)?
+        vm.native(iter, "next", 0, base + 10)?
+        vm.tag(iter, if set { "Set Iterator" } else { "Map Iterator" })?
+    }
+}
+
+priv fn Vm.collection_alloc(mut vm: Vm, class: Class, proto: Value) -> Value fails { Stop } {
+    vm.heap.add_collection(class, proto) catch { _ => fail vm.full() }
+}
+
+priv fn Vm.collection_store(mut vm: Vm, d: u64, key: Value, value: Value) fails { Stop } {
+    vm.heap.collection_put(d, key, value) catch { _ => fail vm.full() }
+}
+
+priv fn Vm.collection_data(vm: Vm, o: Value) -> u64 { vm.heap.objs[o.id().to_u64()].data.to_u64() }
+
+priv fn Vm.collection_property(mut vm: Vm, o: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
+    let k = vm.key_of_text(move Text.Latin1(std.bytes.of_str(name)))?
+    vm.get(o, k)?
+}
+
+/// The constructor calls the actual adder, including a subclass override. Both reads of a pair may run JS.
+priv fn Vm.collection_add_item(mut vm: Vm, set: bool, result: Value, adder: Value, item: Value) needs { hb.Host } fails { Stop } {
+    vm.root(item)
+    if set {
+        let _ = vm.call(adder, result, [item])?
+    } else {
+        if !item.is_obj() { fail vm.error(.Type, "not an object") }
+        let key = vm.get(item, Key { raw: 0x8000_0000 })?
+        vm.root(key)
+        let value = vm.get(item, Key { raw: 0x8000_0001 })?
+        vm.root(value)
+        let _ = vm.call(adder, result, [key, value])?
+    }
+}
+
+priv fn Vm.collection_construct(mut vm: Vm, c: Call, set: bool) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "must be called with new") }
+    let proto = vm.new_proto(c.new_target, if set { vm.protos.set } else { vm.protos.map })?
+    let result = vm.collection_alloc(if set { .Set } else { .Map }, proto)?
+    let input = vm.arg(c, 0)
+    if input == NULL || input == UNDEF { return result }
+    vm.root(result)
+    let adder = vm.collection_property(result, if set { "add" } else { "set" })?
+    if !vm.is_callable(adder) { fail vm.error(.Type, "set/add is not a function") }
+    vm.root(adder)
+    let it = vm.iter_open(input)?
+    let mark = vm.roots.len()
+    while vm.iter_next(it)? is .Some(item) {
+        if (try vm.collection_add_item(set, result, adder, item)) is .Err(e) { fail vm.iter_close_throw(it, e) }
+        vm.roots.truncate(mark)
+    }
+    result
+}
+
+priv fn Vm.collection_iterator(mut vm: Vm, target: Value, set: bool, mode: u8) -> Value fails { Stop } {
+    let proto = if set { vm.protos.set_iterator } else { vm.protos.map_iterator }
+    let kind = (if set { SET_KEYS } else { MAP_KEYS }) + mode
+    let it = Iter { target, kind, serial: 0, index: 0 }
+    vm.heap.add_iter(proto, it) catch { _ => fail vm.full() }
+}
+
+priv fn Vm.collection_next(mut vm: Vm, o: Value, set: bool) -> Value fails { Stop } {
+    let error = if set { "Set Iterator object expected" } else { "Map Iterator object expected" }
+    if !o.is_obj() || vm.class_of(o) != .Iterator { fail vm.error(.Type, error) }
+    let i = vm.collection_data(o)
+    let first = if set { SET_KEYS } else { MAP_KEYS }
+    if i == NO_ID.to_u64() || vm.heap.iters[i].kind < first || vm.heap.iters[i].kind > first + 2 {
+        fail vm.error(.Type, error)
+    }
+    let target = vm.heap.iters[i].target
+    if target == UNDEF { return vm.iter_result(UNDEF, true)? }
+    let d = vm.collection_data(target)
+    let .Some(e) = vm.heap.collections[d].next(mut vm.heap.iters[i]) else { return vm.iter_result(UNDEF, true)? }
+    let value = if set { e.key } else { e.value }
+    let item = match vm.heap.iters[i].kind - first {
+        0 => e.key
+        1 => value
+        _ => vm.new_array([e.key, value])?
+    }
+    vm.iter_result(item, false)?
+}
+
+priv fn Vm.collection_each(mut vm: Vm, c: Call, d: u64, set: bool) needs { hb.Host } fails { Stop } {
+    let f = vm.arg(c, 0)
+    if !vm.is_callable(f) { fail vm.error(.Type, "not a function") }
+    let receiver = vm.arg(c, 1)
+    let it = Iter { target: c.this, serial: 0, index: 0, kind: 0 }
+    while vm.heap.collections[d].next(mut it) is .Some(e) {
+        let value = if set { e.key } else { e.value }
+        let _ = vm.call(f, receiver, [value, e.key, c.this])?
+    }
+}
+
+/// getOrInsertComputed validates even on a hit. A callback can mutate or clear the map, so store by key again.
+priv fn Vm.map_insert(mut vm: Vm, d: u64, key: Value, arg: Value, computed: bool) -> Value needs { hb.Host } fails { Stop } {
+    if computed && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+    if vm.heap.collection_get(d, key) is .Some(v) { return v }
+    let value = if computed { vm.call(arg, UNDEF, [collection_key(key)])? } else { arg }
+    vm.collection_store(d, key, value)?
+    value
+}
+
+/// Groups are fresh, dense arrays. Neither a replaced Map.prototype.set nor a user-defined push is involved.
+priv fn Vm.group_item(mut vm: Vm, d: u64, f: Value, item: Value, index: u64) needs { hb.Host } fails { Stop } {
+    if index >= 9007199254740991 { fail vm.error(.Type, "too many items") }
+    vm.root(item)
+    let key = vm.call(f, UNDEF, [item, Value.num(index.to_f64())])?
+    if vm.heap.collection_get(d, key) is .Some(list) {
+        let n = vm.heap.length(list.id())
+        if n == NO_ID { fail vm.error(.Range, "invalid array length") }
+        let k = vm.array_index_key(n.to_u64())?
+        vm.put(list, k, item, PF_DATA)?
+    } else {
+        let group = vm.new_array([item])?
+        vm.collection_store(d, key, group)?
+    }
+}
+
+/// The pinned QuickJS exposes groupBy on both constructors. Both return a Map.
+priv fn Vm.collection_group_by(mut vm: Vm, input: Value, f: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !vm.is_callable(f) { fail vm.error(.Type, "not a function") }
+    let result = vm.collection_alloc(.Map, vm.protos.map)?
+    vm.root(result)
+    let d = vm.collection_data(result)
+    let it = vm.iter_open(input)?
+    let mark = vm.roots.len()
+    let index: u64 = 0
+    while vm.iter_next(it)? is .Some(item) {
+        if (try vm.group_item(d, f, item, index)) is .Err(e) { fail vm.iter_close_throw(it, e) }
+        vm.roots.truncate(mark)
+        index += 1
+    }
+    result
+}
+
+@derive(Copy)
+priv struct SetLike { obj: Value, size: f64, has: Value, keys: Value }
+
+/// Read and validate all three properties in order, even when the sizes alone decide the result.
+priv fn Vm.set_like(mut vm: Vm, other: Value) -> SetLike needs { hb.Host } fails { Stop } {
+    let size = vm.collection_property(other, "size")?
+    vm.root(size)
+    let n = vm.to_number(size)?.trunc()
+    if n.is_nan() { fail vm.error(.Type, ".size is not a number") }
+    if n < 0.0 { fail vm.error(.Range, ".size must be positive") }
+    let has = vm.collection_property(other, "has")?
+    if has == UNDEF { fail vm.error(.Type, ".has is undefined") }
+    if !vm.is_callable(has) { fail vm.error(.Type, ".has is not a function") }
+    vm.root(has)
+    let keys = vm.collection_property(other, "keys")?
+    if keys == UNDEF { fail vm.error(.Type, ".keys is undefined") }
+    if !vm.is_callable(keys) { fail vm.error(.Type, ".keys is not a function") }
+    vm.root(keys)
+    SetLike { obj: other, size: n, has, keys }
+}
+
+priv fn Vm.copy_set(mut vm: Vm, from: u64, to: u64) fails { Stop } {
+    for i in 0..vm.heap.collections[from].entries.len() {
+        let key = vm.heap.collections[from].entries[i].key
+        if key != HOLE { vm.collection_store(to, key, UNDEF)? }
+    }
+}
+
+/// Difference visits its private copy. The other methods keep walking the receiver if has mutates it.
+priv fn Vm.set_via_has(mut vm: Vm, source: Value, other: SetLike, op: u8, result: Value) -> Value needs { hb.Host } fails { Stop } {
+    let target = if op == DIFFERENCE { result } else { source }
+    let d = vm.collection_data(target)
+    let it = Iter { target, serial: 0, index: 0, kind: 0 }
+    let mark = vm.roots.len()
+    while vm.heap.collections[d].next(mut it) is .Some(e) {
+        vm.root(e.key)
+        let v = vm.call(other.has, other.obj, [e.key])?
+        let found = vm.truthy(v)
+        if (op == DISJOINT && found) || (op == SUBSET && !found) { return FALSE }
+        if found && op == INTERSECTION { vm.collection_store(vm.collection_data(result), e.key, UNDEF)? }
+        if found && op == DIFFERENCE { let _ = vm.heap.collection_delete(d, e.key) }
+        vm.roots.truncate(mark)
+    }
+    result
+}
+
+/// keys() can return any iterator, including one that repeats a key. Symmetric difference tests
+/// membership on the source, so repeats never toggle the result back.
+priv fn Vm.set_via_keys(mut vm: Vm, d: u64, other: SetLike, op: u8, result: Value) -> Value needs { hb.Host } fails { Stop } {
+    let it = vm.iter_open_with(other.obj, other.keys)?
+    if op == UNION || op == SYMMETRIC {
+        if (try vm.copy_set(d, vm.collection_data(result))) is .Err(e) { fail vm.iter_close_throw(it, e) }
+    }
+    let mark = vm.roots.len()
+    while vm.iter_next(it)? is .Some(k) {
+        let found = op != UNION && op != DIFFERENCE && vm.heap.collection_get(d, k).is_some()
+        if (op == DISJOINT && found) || (op == SUPERSET && !found) {
+            vm.iter_close(it)?
+            return FALSE
+        }
+        if op == DIFFERENCE || (op == SYMMETRIC && found) {
+            let _ = vm.heap.collection_delete(vm.collection_data(result), k)
+        } else if op == UNION || op == SYMMETRIC || (op == INTERSECTION && found) {
+            if (try vm.collection_store(vm.collection_data(result), k, UNDEF)) is .Err(e) { fail vm.iter_close_throw(it, e) }
+        }
+        vm.roots.truncate(mark)
+    }
+    result
+}
+
+priv fn Vm.set_operation(mut vm: Vm, source: Value, d: u64, arg: Value, op: u8) -> Value needs { hb.Host } fails { Stop } {
+    let other = vm.set_like(arg)?
+    let size = vm.heap.collections[d].size.to_f64()
+    if (op == SUBSET && size > other.size) || (op == SUPERSET && size < other.size) { return FALSE }
+    let result = if op <= SUPERSET { TRUE } else { vm.collection_alloc(.Set, vm.protos.set)? }
+    vm.root(result)
+    if op == DIFFERENCE { vm.copy_set(d, vm.collection_data(result))? }
+    if op == SUBSET || (size <= other.size && (op == DISJOINT || op == INTERSECTION || op == DIFFERENCE)) {
+        return vm.set_via_has(source, other, op, result)?
+    }
+    vm.set_via_keys(d, other, op, result)?
+}
+
+pub fn collection_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let set = index & SET_BIT != 0
+    let op = index & ~SET_BIT
+    if op == 0 { return vm.collection_construct(c, set)? }
+    if op == 10 { return vm.collection_next(c.this, set)? }
+    let key = vm.arg(c, 0)
+    let arg = vm.arg(c, 1)
+    if op == 14 { return vm.collection_group_by(key, arg)? }
+    let class: Class = if set { .Set } else { .Map }
+    if !c.this.is_obj() || vm.class_of(c.this) != class || vm.collection_data(c.this) == NO_ID.to_u64() {
+        fail vm.error(.Type, if set { "Set object expected" } else { "Map object expected" })
+    }
+    let d = vm.collection_data(c.this)
+    match op {
+        1 => { vm.collection_store(d, key, if set { UNDEF } else { arg })?; c.this }
+        2 => Value.bool(vm.heap.collection_get(d, key).is_some())
+        3 => Value.bool(vm.heap.collection_delete(d, key))
+        4 => { vm.heap.collections[d].clear(); UNDEF }
+        5 => Value.num(vm.heap.collections[d].size.to_f64())
+        6 => { vm.collection_each(c, d, set)?; UNDEF }
+        7 | 8 | 9 => vm.collection_iterator(c.this, set, op - 7)?
+        11 => vm.heap.collection_get(d, key) ?? UNDEF
+        12 | 13 => vm.map_insert(d, key, arg, op == 13)?
+        _ if set && op >= DISJOINT && op <= UNION => vm.set_operation(c.this, d, key, op)?
+        _ => fail vm.unsupported("collection method")
+    }
+}

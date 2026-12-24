@@ -108,11 +108,11 @@ priv fn object_is_prototype(mut vm: Vm, receiver: Value, v: Value) -> Value fail
     FALSE
 }
 
-priv fn object_tag(mut vm: Vm, v: Value) -> Value fails { Stop } {
-    // Built-in tags only, until the VM exposes Symbol.toStringTag.
+priv fn object_tag(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
     let name = if v == NULL { "Null" } else if v == UNDEF { "Undefined" } else {
         let o = vm.to_object(v)?
-        match vm.class_of(o) {
+        vm.root(o)
+        let builtin = match vm.class_of(o) {
             .Proxy => fail vm.unsupported("proxy object tag")
             .Array => "Array"
             .Function | .Native | .Bound => "Function"
@@ -120,22 +120,21 @@ priv fn object_tag(mut vm: Vm, v: Value) -> Value fails { Stop } {
             .Boolean => "Boolean"
             .Number => "Number"
             .String => "String"
-            .Symbol => "Symbol"
-            .BigInt => "BigInt"
             .Arguments => "Arguments"
             .Date => "Date"
             .RegExp => "RegExp"
-            .Map => "Map"
-            .Set => "Set"
-            .WeakMap => "WeakMap"
-            .WeakSet => "WeakSet"
-            .Generator => "Generator"
-            .Promise => "Promise"
-            .ArrayBuffer => "ArrayBuffer"
-            .DataView => "DataView"
-            .TypedArray | .Iterator => fail vm.unsupported("exotic object tag")
             _ => if vm.is_callable(o) { "Function" } else { "Object" }
         }
+        let tag = vm.get(o, K_TO_STRING_TAG)?
+        if tag.is_str() {
+            // Keep the tag as JS text, including any unpaired UTF-16 surrogates.
+            if vm.heap.text_len(tag) > MAX_TEXT - 9 { fail vm.error(.Internal, "string too long") }
+            let prefix = vm.new_text(move Text.Latin1(std.bytes.of_str("[object ")))?
+            let suffix = vm.new_text(move Text.Latin1(std.bytes.of_str("]")))?
+            return try { vm.heap.join(vm.heap.join(prefix, tag)?, suffix)? }
+                catch { Full {} => fail vm.error(.Internal, "out of memory") }
+        }
+        builtin
     }
     vm.new_text(move Text.Latin1(std.bytes.of_str("[object $name]")))?
 }
@@ -376,10 +375,23 @@ priv fn object_add_entry(mut vm: Vm, result: Value, pair: Value) needs { hb.Host
     if !vm.define(result, k, value, PF_DATA)? { fail vm.error(.Type, "property is not configurable") }
 }
 
-priv fn object_add_group(mut vm: Vm, result: Value, callback: Value, item: Value, i: u32) needs { hb.Host } fails { Stop } {
-    let key = vm.call(callback, UNDEF, [item, Value.num(i.to_f64())])?
-    vm.root(key)
-    let k = vm.to_key(key)?
+priv fn object_from_entries(mut vm: Vm, source: Value) -> Value needs { hb.Host } fails { Stop } {
+    let result = vm.new_object(.Object, vm.protos.object)?
+    vm.root(result)
+    let it = vm.iter_open_entries(source)?
+    let mark = vm.roots.len()
+    loop {
+        // QuickJS closes even on step failures here, unlike groupBy.
+        let next = vm.iter_next(it) catch { e => fail vm.iter_close_throw(it, e) }
+        let .Some(pair) = next else { break }
+        vm.root(pair)
+        object_add_entry(mut vm, result, pair) catch { e => fail vm.iter_close_throw(it, e) }
+        vm.roots.truncate(mark)
+    }
+    result
+}
+
+priv fn object_add_group(mut vm: Vm, result: Value, k: Key, item: Value) needs { hb.Host } fails { Stop } {
     let group = vm.get(result, k)?
     if group == UNDEF {
         group = vm.new_array([])?
@@ -392,39 +404,25 @@ priv fn object_add_group(mut vm: Vm, result: Value, callback: Value, item: Value
     vm.set(group, K_LENGTH, Value.num(n.to_f64() + 1.0), true)?
 }
 
-// Until the VM exposes @@iterator, support the built-in array and string
-// iterators only. Array iteration observes changes to length and reads holes.
-priv fn object_collect(mut vm: Vm, source: Value, callback: Option<Value>) -> Value needs { hb.Host } fails { Stop } {
-    if callback is .Some(f) && !vm.is_callable(f) { fail vm.error(.Type, "not a function") }
-    let input = if source.is_obj() && vm.class_of(source) == .String { vm.unbox(source) } else { source }
-    if !input.is_str() && !(input.is_obj() && vm.class_of(input) == .Array) {
-        if input.is_obj() && vm.class_of(input) is .Map | .Set | .Iterator | .Generator | .Proxy | .TypedArray | .Arguments {
-            fail vm.unsupported("Object iterator")
-        }
-        fail vm.error(.Type, "value is not iterable")
-    }
-    let result = vm.new_object(.Object, if callback.is_some() { NULL } else { vm.protos.object })?
+priv fn object_group_by(mut vm: Vm, source: Value, callback: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !vm.is_callable(callback) { fail vm.error(.Type, "not a function") }
+    let it = vm.iter_open(source)?
+    let result = vm.new_object(.Object, NULL)?
     vm.root(result)
-    let i: u32 = 0
-    let pos: u64 = 0
+    let mark = vm.roots.len()
+    let i: u64 = 0
     loop {
-        let item = if input.is_str() {
-            let t = vm.text(input)
-            if pos >= t.len() { break }
-            let start = pos
-            pos += 1
-            if t.unit(start) >> 10 == 0x36 && pos < t.len() && t.unit(pos) >> 10 == 0x37 { pos += 1 }
-            let part = t.slice(start, pos)
-            vm.new_text(move part)?
-        } else {
-            if i >= vm.heap.length(input.id()) { break }
-            vm.get(input, object_index(mut vm, i)?)?
+        if i >= 9007199254740991u64 {
+            let e = vm.error(.Type, "too many elements")
+            fail vm.iter_close_throw(it, e)
         }
+        let .Some(item) = vm.iter_next(it)? else { break }
         vm.root(item)
-        match callback {
-            .Some(f) => object_add_group(mut vm, result, f, item, i)?
-            .None => object_add_entry(mut vm, result, item)?
-        }
+        let key = vm.call(callback, UNDEF, [item, Value.num(i.to_f64())]) catch { e => fail vm.iter_close_throw(it, e) }
+        vm.root(key)
+        let k = vm.to_key(key) catch { e => fail vm.iter_close_throw(it, e) }
+        object_add_group(mut vm, result, k, item)?
+        vm.roots.truncate(mark)
         i += 1
     }
     result
@@ -452,7 +450,7 @@ pub fn object_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
         }
         5 => { object_define_properties(mut vm, a, b)?; a }
         6 | 7 | 9 | 10 | 11 => object_list(mut vm, a, index)?
-        8 => object_collect(mut vm, a, .Some(b))?
+        8 => object_group_by(mut vm, a, b)?
         12 => {
             if a.is_obj() { ordinary_properties(mut vm, a)? }
             Value.bool(object_extensible(vm, a))
@@ -470,7 +468,7 @@ pub fn object_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
         16 => Value.bool(if a.is_num() && b.is_num() { num_same(a.as_num(), b.as_num(), false) } else { vm.strict_eq(a, b) })
         17 => object_assign(mut vm, c)?
         20 | 21 => Value.bool(object_locked(mut vm, a, index == 21)?)
-        22 => object_collect(mut vm, a, .None)?
+        22 => object_from_entries(mut vm, a)?
         24 => object_tag(mut vm, c.this)?
         25 => {
             let k = object_key(mut vm, "toString")?

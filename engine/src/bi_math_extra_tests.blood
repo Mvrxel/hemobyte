@@ -1,0 +1,77 @@
+namespace hb
+
+test "Math.random advances each VM independently using QuickJS's sequence" {
+    let a = Vm.new(Limits {})
+    let b = Vm.new(Limits {})
+    let index = MathOp.Random.tag().to_u8()
+    let c = Call { this: UNDEF, new_target: UNDEF, base: 0, argc: 0 }
+    assert a.random_state == 0 && b.random_state == 0
+    provide { MathTestHost } {
+        // QuickJS with clock fixed at epoch (seed 1) and epoch + 1s (seed 1000000).
+        assert math_call(mut a, index, c)?.as_num().to_bits() == 0x3fd1_f933_92e2_5b34
+        assert b.random_state == 0
+        b.random_state = 1_000_000
+        assert math_call(mut b, index, c)?.as_num().to_bits() == 0x3fab_b7f4_f7fa_3040
+        assert math_call(mut a, index, c)?.as_num().to_bits() == 0x3fe5_79f4_d51c_0f2c
+        assert math_call(mut b, index, c)?.as_num().to_bits() == 0x3fb4_43cc_efb4_2ba0
+    }
+}
+
+priv fn math_test_sum(xs: Vec<f64>) -> f64 {
+    let sum = MathSum {}
+    for x in xs { math_sum_add(mut sum, x) }
+    math_sum_finish(mut sum)
+}
+
+test "Math.sumPrecise distinguishes empty, signed zeros and non-finite results" {
+    let inf = std.f64.INFINITY
+    assert math_test_sum([]).to_bits() == 0x8000_0000_0000_0000
+    assert math_test_sum([-0.0, -0.0]).to_bits() == 0x8000_0000_0000_0000
+    assert math_test_sum([-0.0, 0.0, -0.0]).to_bits() == 0
+    assert math_test_sum([-1.0, 1.0, -0.0]).to_bits() == 0
+    assert math_test_sum([-inf, -inf, std.f64.MAX]) == -inf
+    assert math_test_sum([inf, 1.0, -inf]).is_nan()
+    assert math_test_sum([std.f64.NAN, inf]).is_nan()
+}
+
+test "Math.sumPrecise cancels before rounding even after intermediate overflow" {
+    let max = std.f64.MAX
+    let tiny = std.f64.from_bits(1)
+    assert math_test_sum([1e20, 3.0, -1e20]) == 3.0
+    assert math_test_sum([max, max, -max]) == max
+    assert math_test_sum([-max, -max, max, max, -tiny]) == -tiny
+    assert math_test_sum([max, max]) == std.f64.INFINITY
+    assert math_test_sum([std.f64.from_bits(1u64 << 52), -std.f64.from_bits((1u64 << 52) - 1)]) == tiny
+}
+
+test "Math.sumPrecise preserves the sign of long negative sums" {
+    // Regression witness in tests/differential/upstream/math_sum_precise.js.
+    let xs: Vec<f64> = [-std.f64.MAX]
+    for _ in 0..125 { xs.push(1.0) }
+    assert math_test_sum(xs) == -std.f64.MAX
+}
+
+test "Math.sumPrecise carries across many words before cancellation" {
+    // Twenty adjacent blocks of 53 ones sum to 2^-14 minus the smallest subnormal.
+    let block = std.f64.from_bits((1u64 << 53) - 1)
+    let xs: Vec<f64> = []
+    for _ in 0..20 {
+        xs.push(block)
+        block *= 9_007_199_254_740_992.0
+    }
+    xs.push(std.f64.from_bits(1))
+    xs.push(-1.0 / 16384.0)
+    assert math_test_sum(xs).to_bits() == 0
+}
+
+test "Math.sumPrecise rounds ties to even and retains distant low bits" {
+    let tiny = std.f64.from_bits(1)
+    let half = std.f64.EPSILON / 2.0
+    assert math_test_sum([1.0, half]) == 1.0
+    assert math_test_sum([1.0, half, tiny]) == 1.0000000000000002
+    assert math_test_sum([-1.0, -half, -tiny]) == -1.0000000000000002
+    assert math_test_sum([1.0000000000000002, half]) == 1.0000000000000004
+    let edge = 970.0f64.exp2()
+    assert math_test_sum([std.f64.MAX, edge]) == std.f64.INFINITY
+    assert math_test_sum([std.f64.MAX, edge, -tiny]) == std.f64.MAX
+}

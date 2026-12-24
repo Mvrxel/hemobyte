@@ -1,0 +1,89 @@
+/// Synchronous iteration. A consumer roots each yielded value it keeps across a call into JS.
+namespace hb
+
+@derive(Copy)
+pub struct IterRecord { iterator: Value, next: Value }
+
+/// The caller keeps v live. A nullish method is absent; any other non-callable is an error.
+/// Root the returned method if JS can run before iter_open_with.
+pub fn Vm.iter_method(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    let method = vm.get(v, K_ITERATOR)?
+    if method == NULL || method == UNDEF { return UNDEF }
+    if !vm.is_callable(method) { fail vm.error(.Type, "value is not iterable") }
+    method
+}
+
+/// All open variants leave iterator and next rooted until the caller restores its root mark
+/// or returns from the native. Cache next once, but check callability only at the first step.
+pub fn Vm.iter_open(mut vm: Vm, v: Value) -> IterRecord needs { hb.Host } fails { Stop } {
+    let method = vm.iter_method(v)?
+    vm.iter_open_with(v, method)?
+}
+
+pub fn Vm.iter_open_with(mut vm: Vm, v: Value, method: Value) -> IterRecord needs { hb.Host } fails { Stop } {
+    vm.iter_start(v, method, false)?
+}
+
+/// QuickJS Object.fromEntries closes even when reading next throws. Other consumers do not.
+pub fn Vm.iter_open_entries(mut vm: Vm, v: Value) -> IterRecord needs { hb.Host } fails { Stop } {
+    let method = vm.iter_method(v)?
+    vm.iter_start(v, method, true)?
+}
+
+priv fn Vm.iter_start(mut vm: Vm, v: Value, method: Value, close_on_error: bool) -> IterRecord needs { hb.Host } fails { Stop } {
+    if method == UNDEF { fail vm.error(.Type, "value is not iterable") }
+    let iterator = vm.call(method, v, [])?
+    if !iterator.is_obj() { fail vm.error(.Type, "not an object") }
+    let mark = vm.roots.len()
+    errdefer vm.roots.truncate(mark)
+    vm.root(iterator)
+    let next = vm.get(iterator, K_NEXT) catch { e => {
+        if close_on_error { fail vm.iter_close_throw(IterRecord { iterator, next: UNDEF }, e) }
+        fail e
+    } }
+    vm.root(next)
+    IterRecord { iterator, next }
+}
+
+/// A completed iterator skips the value getter. Generally only *consumer* failures close
+/// the iterator: propagate a step failure directly, without looking up return.
+pub fn Vm.iter_next(mut vm: Vm, it: IterRecord) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let result = vm.call(it.next, it.iterator, [])?
+    if !result.is_obj() { fail vm.error(.Type, "iterator must return an object") }
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    vm.root(result)
+    let done = vm.get(result, K_DONE)?
+    if vm.truthy(done) { return .None }
+    .Some(vm.get(result, K_VALUE)?)
+}
+
+/// QuickJS's Symbol.dispose returns the result unchanged, even if it isn't an object.
+fn Vm.iter_return(mut vm: Vm, iterator: Value) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let method = vm.get(iterator, K_RETURN)?
+    if method == UNDEF || method == NULL { return .None }
+    .Some(vm.call(method, iterator, [])?)
+}
+
+/// Early normal completion (break, return or short destructuring) observes close errors.
+pub fn Vm.iter_close(mut vm: Vm, it: IterRecord) needs { hb.Host } fails { Stop } {
+    if vm.iter_return(it.iterator)? is .Some(result) && !result.is_obj() { fail vm.error(.Type, "not an object") }
+}
+
+/// A pending JS throw wins over any JS error from return, including a throwing getter.
+/// A VM halt always wins and must not cause more JS to run.
+pub fn Vm.iter_close_throw(mut vm: Vm, it: IterRecord, e: Stop) -> Stop needs { hb.Host } {
+    let .Throw(value) = e else { return e }
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    vm.root(value)
+    if (try vm.iter_return(it.iterator)) is .Err(err) && err is .Halt(_) { return err }
+    e
+}
+
+pub fn Vm.iter_result(mut vm: Vm, value: Value, done: bool) -> Value fails { Stop } {
+    let result = vm.new_object(.Object, vm.protos.object)?
+    vm.put(result, K_VALUE, value, PF_DATA)?
+    vm.put(result, K_DONE, Value.bool(done), PF_DATA)?
+    result
+}

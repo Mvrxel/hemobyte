@@ -1,0 +1,100 @@
+/// The Symbol constructor and prototype, and the helpers every built-in uses for symbol-keyed properties.
+/// Native family 9. Only symbol_call can run JS; the install helpers never do, and never collect.
+namespace hb
+
+priv const SYMBOL_ID: u16 = 9u16 << 8u16
+priv const SYMBOL_FOR: u16 = 1u16
+priv const SYMBOL_KEY_FOR: u16 = 2u16
+priv const SYMBOL_TO_STRING: u16 = 3u16
+priv const SYMBOL_VALUE_OF: u16 = 4u16
+priv const SYMBOL_DESCRIPTION: u16 = 5u16
+priv const SYMBOL_SPECIES: u16 = 6u16
+
+pub fn symbol_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.protos.symbol
+    let ctor = vm.constructor("Symbol", 0, SYMBOL_ID, proto)?
+    vm.native(ctor, "for", 1, SYMBOL_ID | SYMBOL_FOR)?
+    vm.native(ctor, "keyFor", 1, SYMBOL_ID | SYMBOL_KEY_FOR)?
+    for i in 0u64..WELL_KNOWN.len() {
+        vm.constant(ctor, WELL_KNOWN[i], Key { raw: K_TO_PRIMITIVE.raw + i.to_u32() }.symbol(), 0u8)?
+    }
+    vm.native(proto, "toString", 0, SYMBOL_ID | SYMBOL_TO_STRING)?
+    vm.native(proto, "valueOf", 0, SYMBOL_ID | SYMBOL_VALUE_OF)?
+    vm.accessor(proto, "description", SYMBOL_ID | SYMBOL_DESCRIPTION, .None)?
+    let convert = vm.symbol_function(K_TO_PRIMITIVE, 1, SYMBOL_ID | SYMBOL_VALUE_OF)?
+    vm.symbol_value(proto, K_TO_PRIMITIVE, convert, PF_CONFIG)?
+    vm.tag(proto, "Symbol")?
+}
+
+pub fn symbol_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0u32)
+    match index.to_u16() {
+        0u16 => {
+            if c.new_target != UNDEF { fail vm.error(.Type, "Symbol is not a constructor") }
+            let description = if arg == UNDEF { UNDEF } else { vm.to_string(arg)? }
+            vm.heap.add_symbol(description) catch { Full {} => fail vm.symbol_full() }
+        }
+        SYMBOL_FOR => {
+            let name = vm.to_string(arg)?
+            vm.heap.symbol_for(name) catch { Full {} => fail vm.symbol_full() }
+        }
+        SYMBOL_KEY_FOR => {
+            if !arg.is_sym() { fail vm.error(.Type, "not a symbol") }
+            vm.heap.symbol_name(arg)
+        }
+        SYMBOL_TO_STRING => {
+            let v = this_symbol(mut vm, c.this)?
+            vm.heap.symbol_text(v) catch { Full {} => fail vm.symbol_full() }
+        }
+        SYMBOL_VALUE_OF => this_symbol(mut vm, c.this)?
+        SYMBOL_DESCRIPTION => {
+            let v = this_symbol(mut vm, c.this)?
+            vm.heap.description(v)
+        }
+        SYMBOL_SPECIES => c.this
+        _ => fail vm.unsupported("Symbol function $index")
+    }
+}
+
+/// The symbol itself or the one a wrapper holds. Symbol.prototype is an ordinary object and holds none.
+priv fn this_symbol(mut vm: Vm, this: Value) -> Value fails { Stop } {
+    let v = if this.is_obj() { vm.unbox(this) } else { this }
+    if !v.is_sym() { fail vm.error(.Type, "not a symbol") }
+    v
+}
+
+priv fn Vm.symbol_full(mut vm: Vm) -> Stop { vm.error(.Internal, "out of memory") }
+
+// Installing symbol-keyed properties
+
+/// A native function named after a well-known symbol, such as "[Symbol.iterator]", on no object yet.
+pub fn Vm.symbol_function(mut vm: Vm, k: Key, length: u32, id: u16) -> Value fails { Stop } {
+    let name = WELL_KNOWN[(k.raw - K_TO_PRIMITIVE.raw).to_u64()]
+    vm.native_value("[Symbol.$name]", length, id)?
+}
+
+/// Define o[k] as such a function with PF_METHOD, and return the function.
+pub fn Vm.symbol_method(mut vm: Vm, o: Value, k: Key, length: u32, id: u16) -> Value fails { Stop } {
+    let f = vm.symbol_function(k, length, id)?
+    vm.symbol_value(o, k, f, PF_METHOD)?
+    f
+}
+
+/// Define o[k] as a data property. Use it to share one function between a name and a symbol.
+pub fn Vm.symbol_value(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) fails { Stop } {
+    let done = vm.heap.put_own(o.id(), k, v, flags) catch { Full {} => fail vm.symbol_full() }
+    assert done
+}
+
+/// o[Symbol.toStringTag], read-only as on every built-in.
+pub fn Vm.tag(mut vm: Vm, o: Value, name: str) fails { Stop } {
+    let v = vm.new_text(move Text.Latin1(std.bytes.of_str(name)))?
+    vm.symbol_value(o, K_TO_STRING_TAG, v, PF_CONFIG)?
+}
+
+/// The Symbol.species getter, which returns the constructor it is read from.
+pub fn Vm.species(mut vm: Vm, ctor: Value) fails { Stop } {
+    let getter = vm.native_value("get [Symbol.species]", 0, SYMBOL_ID | SYMBOL_SPECIES)?
+    let done = vm.heap.put_accessor(ctor.id(), K_SPECIES, getter, UNDEF, PF_CONFIG) catch { Full {} => fail vm.symbol_full() }
+    assert done
+}

@@ -5,7 +5,9 @@ namespace hb
 priv enum MathOp {
     Min, Max, Abs, Floor, Ceil, Round, Sqrt, Acos, Asin, Atan, Atan2, Cos, Exp, Log, Pow, Sin, Tan
     Trunc, Sign, Cosh, Sinh, Tanh, Acosh, Asinh, Atanh, Expm1, Log1p, Log2, Log10, Cbrt, Hypot
-    F16round, Fround, Imul, Clz32
+    Random, F16round, Fround, Imul, Clz32
+    @std.Name(text: "sumPrecise")
+    SumPrecise
 }
 
 priv const MATH_LN2: f64 = 0.6931471805599453
@@ -13,11 +15,14 @@ priv const MATH_LN2: f64 = 0.6931471805599453
 pub fn math_install(mut vm: Vm) fails { Stop } {
     let math = vm.new_object(.Object, vm.protos.object)?
     for op in MathOp.values() {
-        let length: u32 = if op is .Min | .Max | .Atan2 | .Pow | .Hypot | .Imul { 2 } else { 1 }
+        let length: u32 = match op {
+            .Random => 0
+            .Min | .Max | .Atan2 | .Pow | .Hypot | .Imul => 2
+            _ => 1
+        }
         vm.native(math, op.name(), length, (6u16 << 8) | op.tag().to_u16())?
     }
-    // Requires per-VM random state and the iterable protocol, respectively.
-    vm.missing(math, ["random", "sumPrecise"])?
+    vm.tag(math, "Math")?
     vm.constant(math, "E", Value.f64(std.f64.E), 0)?
     vm.constant(math, "LN10", Value.f64(2.302585092994046), 0)?
     vm.constant(math, "LN2", Value.f64(MATH_LN2), 0)?
@@ -60,6 +65,114 @@ priv fn math_atanh(x: f64) -> f64 {
     (0.5 * (2.0 * a / (1.0 - a)).log1p()).copysign(x)
 }
 
+/// QuickJS xorshift64*: only the unmultiplied state feeds the next draw.
+priv fn math_random(mut vm: Vm) -> f64 needs { hb.Host } {
+    let x = vm.random_state
+    if x == 0 {
+        x = hb.Host.seed()
+        if x == 0 { x = 1 }
+    }
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    vm.random_state = x
+    (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 12).to_f64() * std.f64.EPSILON
+}
+
+/// Exact counts of 2^-1074. Each finite addend fits in 2098 bits, so 34 words
+/// per sign cover even 2^64 addends. Subtract before rounding, including on overflow.
+priv struct MathSum {
+    positive: [u64; 34] = [0; 34]
+    negative: [u64; 34] = [0; 34]
+    special: f64 = -0.0
+}
+
+priv fn math_add_magnitude(mut words: [u64], bits: u64) {
+    let exponent = (bits >> 52) & 2047
+    let mantissa = bits & 0x000f_ffff_ffff_ffff
+    let offset: u64 = 0
+    if exponent != 0 {
+        mantissa |= 1u64 << 52
+        offset = exponent - 1
+    }
+    let i = offset / 64
+    let shift = offset % 64
+    let (lo, carry) = words[i].carrying_add(mantissa << shift, false)
+    words[i] = lo
+    let hi = if shift == 0 { 0u64 } else { mantissa >> (64 - shift) }
+    while hi != 0 || carry {
+        i += 1
+        let (word, next) = words[i].carrying_add(hi, carry)
+        words[i] = word
+        carry = next
+        hi = 0
+    }
+}
+
+priv fn math_sum_add(mut s: MathSum, x: f64) {
+    if x == 0.0 || !x.is_finite() || !s.special.is_finite() {
+        s.special += x
+        return
+    }
+    // Cancellation yields +0. Only empty and all-negative-zero inputs yield -0.
+    s.special = 0.0
+    if x < 0.0 { math_add_magnitude(mut s.negative, x.to_bits()) }
+    else { math_add_magnitude(mut s.positive, x.to_bits()) }
+}
+
+/// Precondition: a > b. Round the difference once, to nearest with ties to even.
+priv fn math_difference(mut a: [u64], b: [u64]) -> f64 {
+    let borrow = false
+    let n: u64 = 0
+    for i in 0..a.len() {
+        let (word, next) = a[i].borrowing_sub(b[i], borrow)
+        a[i] = word
+        borrow = next
+        if word != 0 { n = (i + 1) * 64 - word.leading_zeros() }
+    }
+    if n <= 53 { return std.f64.from_bits(a[0]) }
+    if n > 2098 { return std.f64.INFINITY }
+
+    // Keep the top 53 bits plus a guard bit. Any discarded one breaks a tie.
+    let i = (n - 54) / 64
+    let shift = (n - 54) % 64
+    let top = a[i] >> shift
+    if shift != 0 { top |= a[i + 1] << (64 - shift) }
+    // The implicit leading bit contributes one to the biased exponent.
+    let bits = ((n - 53) << 52) + (top >> 1)
+    if (top & 1) != 0 {
+        let sticky = a[i] & ((1u64 << shift) - 1)
+        for j in 0..i { sticky |= a[j] }
+        if sticky != 0 || (top & 2) != 0 { bits += 1 }
+    }
+    std.f64.from_bits(bits)
+}
+
+priv fn math_sum_finish(mut s: MathSum) -> f64 {
+    if !s.special.is_finite() { return s.special }
+    let i = s.positive.len()
+    while i > 0 {
+        i -= 1
+        if s.positive[i] > s.negative[i] { return math_difference(mut s.positive, s.negative) }
+        if s.positive[i] < s.negative[i] { return -math_difference(mut s.negative, s.positive) }
+    }
+    s.special
+}
+
+priv fn math_sum_precise(mut vm: Vm, c: Call) -> f64 needs { hb.Host } fails { Stop } {
+    let it = vm.iter_open(vm.arg(c, 0))?
+    let sum = MathSum {}
+    loop {
+        let .Some(v) = vm.iter_next(it)? else { break }
+        if !v.is_num() {
+            let e = vm.error(.Type, "not a number")
+            fail vm.iter_close_throw(it, e)
+        }
+        math_sum_add(mut sum, v.as_num())
+    }
+    math_sum_finish(mut sum)
+}
+
 @inline priv fn math_arg(mut vm: Vm, c: Call, i: u32) -> f64 needs { hb.Host } fails { Stop } {
     let v = vm.arg(c, i)
     if v.is_num() { v.as_num() } else { vm.to_number(v)? }
@@ -72,8 +185,13 @@ pub fn math_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
         if op is .Max { return Value.f64(std.f64.NEG_INFINITY) }
         if op is .Hypot { return Value.int(0) }
     }
-    let x = math_arg(mut vm, c, 0)?
+    let x = match op {
+        .Random => math_random(mut vm)
+        .SumPrecise => math_sum_precise(mut vm, c)?
+        _ => math_arg(mut vm, c, 0)?
+    }
     let result = match op {
+        .Random | .SumPrecise => x
         .Min | .Max | .Hypot => {
             let r = if op is .Hypot { x.abs() } else { x }
             // Do not stop at NaN or infinity: later conversions may run JS or throw.

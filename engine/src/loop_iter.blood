@@ -1,0 +1,141 @@
+/// IterOpen, IterNext, IterClose. A register holds the entire state, including through suspension.
+/// These records have no prototype and are never exposed to JS.
+namespace hb
+
+pub fn Vm.loop_open(mut vm: Vm, source: Value, for_in: bool) -> Value needs { hb.Host } fails { Stop } {
+    if for_in {
+        if source == NULL || source == UNDEF { return UNDEF }
+        let owner = vm.to_object(source)?
+        vm.enum_prepare(owner)?
+        return vm.for_in_open(owner) catch { _ => fail vm.full() }
+    }
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    let it = vm.iter_open(source)?
+    vm.heap.add_array(NULL, [it.iterator, it.next]) catch { _ => fail vm.full() }
+}
+
+pub fn Vm.loop_next(mut vm: Vm, record: Value) -> Option<Value> needs { hb.Host } fails { Stop } {
+    if record == UNDEF { return .None }
+    let d = vm.heap.objs[record.id().to_u64()].data.to_u64()
+    if vm.class_of(record) == .Iterator {
+        errdefer { vm.heap.iters[d].target = UNDEF }
+        return vm.for_in_next(d)?
+    }
+    let iterator = vm.heap.arrays[d][0]
+    if iterator == UNDEF { return .None }
+    let it = IterRecord { iterator, next: vm.heap.arrays[d][1] }
+    errdefer vm.heap.finish_loop(d)
+    let value = vm.iter_next(it)?
+    if value is .None { vm.heap.finish_loop(d) }
+    value
+}
+
+priv fn Heap.finish_loop(mut h: Heap, d: u64) {
+    h.arrays[d][0] = UNDEF
+    h.arrays[d][1] = UNDEF
+}
+
+/// The pending exception itself stays in a register. Clear both slots *before* looking up
+/// return: if that lookup throws, the surrounding handler may close the same record again.
+pub fn Vm.loop_close(mut vm: Vm, record: Value, pending_throw: bool) needs { hb.Host } fails { Stop } {
+    if record == UNDEF || vm.class_of(record) == .Iterator { return }
+    let d = vm.heap.objs[record.id().to_u64()].data.to_u64()
+    let iterator = vm.heap.arrays[d][0]
+    if iterator == UNDEF { return }
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    vm.root(iterator)
+    vm.heap.finish_loop(d)
+    vm.iter_close(IterRecord { iterator, next: UNDEF }) catch { e => {
+        if !pending_throw || e is .Halt(_) { fail e }
+    } }
+}
+
+// For-in snapshots each level only as it is reached. QuickJS rechecks existence at yield,
+// not enumerability. Every captured name, even a non-enumerable one, shadows prototypes.
+priv const ENUM_KEYS: u8 = 4
+priv const ENUM_DENSE: u8 = 5
+
+priv fn Heap.enum_snapshot(mut h: Heap, owner: Value, seen: Value) -> Value fails { Full } {
+    let keys = h.own_keys(owner.id(), 1)
+    let items: Vec<Value> = [owner, seen]
+    for k in keys {
+        if h.find_own(seen.id(), k) is .Some(_) { continue }
+        let _ = h.put_own(seen.id(), k, UNDEF, PF_DATA)?
+        if h.string_index(owner.id(), k) || (h.find_own(owner.id(), k) is .Some(p) && p.flags & PF_ENUM != 0) {
+            items.push(Value.int(k.raw.to_i32()))
+        }
+    }
+    h.add_array(NULL, move items)?
+}
+
+priv fn Vm.for_in_open(mut vm: Vm, owner: Value) -> Value fails { Full } {
+    let o = vm.heap.objs[owner.id().to_u64()]
+    if o.class == .Array && o.flags & OF_SLOW == 0 && vm.heap.shapes[o.shape.to_u64()].keys.is_empty() {
+        let elements = vm.heap.arrays[o.data.to_u64()].view_of()
+        let dense = for v in elements { if v == HOLE { break false } } else { true }
+        if dense {
+            let bound = elements.len()
+            return vm.heap.add_iter(NULL, Iter { target: owner, index: 0, serial: bound, kind: ENUM_DENSE })?
+        }
+    }
+    let seen = vm.heap.add_object(.Object, NULL, NO_ID)?
+    let target = vm.heap.enum_snapshot(owner, seen)?
+    vm.heap.add_iter(NULL, Iter { target, index: 2, serial: 0, kind: ENUM_KEYS })?
+}
+
+priv fn Vm.enum_prepare(mut vm: Vm, owner: Value) fails { Stop } {
+    match vm.class_of(owner) {
+        .Function => vm.settle(owner.id())?
+        .Proxy => fail vm.unsupported("for-in on Proxy")
+        .TypedArray => fail vm.unsupported("for-in on typed arrays")
+        _ => {}
+    }
+}
+
+priv fn Vm.for_in_next(mut vm: Vm, d: u64) -> Option<Value> fails { Stop } {
+    let it = vm.heap.iters[d]
+    if it.target == UNDEF { return .None }
+    if it.kind == ENUM_DENSE {
+        while it.index < it.serial {
+            let k = Key { raw: INDEX_BIT | it.index.to_u32() }
+            it.index += 1
+            if vm.heap.find_own(it.target.id(), k) is .Some(_) {
+                vm.heap.iters[d].index = it.index
+                return .Some(vm.key_value(k)?)
+            }
+        }
+        // QuickJS only materializes a fast array's visited set if a prototype has keys.
+        let parent = vm.proto_of(it.target.id())
+        let proto = parent
+        while proto.is_obj() {
+            vm.enum_prepare(proto)?
+            if !vm.heap.own_keys(proto.id(), 5).is_empty() { break }
+            proto = vm.proto_of(proto.id())
+        }
+        if !proto.is_obj() { vm.heap.iters[d].target = UNDEF; return .None }
+        let seen = vm.new_object(.Object, NULL)?
+        for k in vm.heap.own_keys(it.target.id(), 1) { vm.put(seen, k, UNDEF, PF_DATA)? }
+        let target = vm.heap.enum_snapshot(parent, seen) catch { _ => fail vm.full() }
+        it = Iter { target, index: 2, serial: 0, kind: ENUM_KEYS }
+    }
+    loop {
+        let items = vm.heap.objs[it.target.id().to_u64()].data.to_u64()
+        let owner = vm.heap.arrays[items][0]
+        while it.index < vm.heap.arrays[items].len() {
+            let k = Key { raw: vm.heap.arrays[items][it.index].as_int().to_u32() }
+            it.index += 1
+            if vm.heap.string_index(owner.id(), k) || vm.heap.find_own(owner.id(), k) is .Some(_) {
+                vm.heap.iters[d] = it
+                return .Some(vm.key_value(k)?)
+            }
+        }
+        let proto = vm.proto_of(owner.id())
+        if !proto.is_obj() { vm.heap.iters[d].target = UNDEF; return .None }
+        vm.enum_prepare(proto)?
+        let seen = vm.heap.arrays[items][1]
+        it.target = vm.heap.enum_snapshot(proto, seen) catch { _ => fail vm.full() }
+        it.index = 2
+    }
+}

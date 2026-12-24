@@ -1,0 +1,119 @@
+namespace hb
+
+/// Symbol functions reach the host only through a user's toString, which these tests never use.
+priv layer hb.NoHost: hb.Host {
+    fn write(stream: u8, bytes: [u8]) { let _ = (stream, bytes.len()) }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: Vm, _id: u32, _c: Call) -> Value fails { Stop } { fail vm.unsupported("host function") }
+}
+
+priv fn bisym_vm() -> Vm fails { Stop } { Vm.new(Limits {}) }
+priv fn bisym_str(mut vm: Vm, s: str) -> Value fails { Stop } { vm.new_text(move Text.Latin1(std.bytes.of_str(s)))? }
+priv fn bisym_key(mut vm: Vm, s: str) -> Key fails { Stop } { vm.key_of_text(move Text.Latin1(std.bytes.of_str(s)))? }
+priv fn bisym_reads(mut vm: Vm, v: Value, s: str) -> bool { v.is_str() && vm.heap.text(v).eq(Text.Latin1(std.bytes.of_str(s))) }
+/// An own property that must exist.
+priv fn bisym_own(vm: Vm, o: Value, k: Key) -> Prop { let .Some(p) = vm.heap.find_own(o.id(), k) else { assert false; return Prop { holder: NO_ID, slot: NO_ID, flags: 255u8, value: UNDEF } }; p }
+/// Calls what the property holds, or its getter, so a wrong native id shows up.
+priv fn bisym_invoke(mut vm: Vm, p: Prop, this: Value, args: Vec<Value>, new_target: Value) -> Value needs { hb.Host } fails { Stop } {
+    let f = if p.flags & PF_ACCESSOR != 0u8 { vm.heap.pairs[p.value.id().to_u64()].0 } else { p.value }
+    let native = vm.heap.funcs[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
+    assert native >> 8u16 == 9u16
+    let base = vm.stack.len()
+    for a in args { vm.stack.push(a) }
+    let r = try symbol_call(mut vm, (native & 255u16).to_u8(), Call { this, new_target, base: base.to_u32(), argc: args.len().to_u32() })
+    vm.stack.truncate(base)
+    r?
+}
+priv fn bisym_function(mut vm: Vm, f: Value, name: str, length: i32) -> bool fails { Stop } {
+    let n = bisym_key(mut vm, "name")?
+    let shown = bisym_own(vm, f, n)
+    bisym_reads(mut vm, shown.value, name) && shown.flags == PF_CONFIG && bisym_own(vm, f, K_LENGTH).value == Value.int(length)
+}
+
+test "Symbol and its prototype have the properties and attributes the specification gives" {
+    let vm = bisym_vm()?
+    let proto = vm.protos.symbol
+    let ctor = bisym_own(vm, proto, bisym_key(mut vm, "constructor")?).value
+    let g = bisym_own(vm, vm.global_object, bisym_key(mut vm, "Symbol")?)
+    assert g.value == ctor && g.flags == PF_METHOD && bisym_function(mut vm, ctor, "Symbol", 0i32)?
+    for (name, k) in [("toPrimitive", K_TO_PRIMITIVE), ("iterator", K_ITERATOR), ("match", K_MATCH), ("matchAll", K_MATCH_ALL)
+        ("replace", K_REPLACE), ("search", K_SEARCH), ("split", K_SPLIT), ("toStringTag", K_TO_STRING_TAG)
+        ("isConcatSpreadable", K_IS_CONCAT_SPREADABLE), ("hasInstance", K_HAS_INSTANCE), ("species", K_SPECIES)
+        ("unscopables", K_UNSCOPABLES), ("asyncIterator", K_ASYNC_ITERATOR), ("dispose", K_DISPOSE), ("asyncDispose", K_ASYNC_DISPOSE)] {
+        let p = bisym_own(vm, ctor, bisym_key(mut vm, name)?)
+        assert p.value == k.symbol() && p.flags == 0u8
+    }
+    for (o, name, length) in [(ctor, "for", 1i32), (ctor, "keyFor", 1i32), (proto, "toString", 0i32), (proto, "valueOf", 0i32)] {
+        let p = bisym_own(vm, o, bisym_key(mut vm, name)?)
+        assert p.flags == PF_METHOD && bisym_function(mut vm, p.value, name, length)?
+    }
+    let convert = bisym_own(vm, proto, K_TO_PRIMITIVE)
+    assert convert.flags == PF_CONFIG && bisym_function(mut vm, convert.value, "[Symbol.toPrimitive]", 1i32)?
+    let tag = bisym_own(vm, proto, K_TO_STRING_TAG)
+    assert tag.flags == PF_CONFIG && bisym_reads(mut vm, tag.value, "Symbol")
+    let d = bisym_own(vm, proto, bisym_key(mut vm, "description")?)
+    assert d.flags == PF_ACCESSOR | PF_CONFIG && vm.heap.pairs[d.value.id().to_u64()].1 == UNDEF
+}
+
+test "Symbol functions accept symbols and their wrappers, and refuse everything else" {
+    provide { hb.NoHost } {
+        let vm = bisym_vm()?
+        let proto = vm.protos.symbol
+        let cp = bisym_own(vm, proto, bisym_key(mut vm, "constructor")?)
+        let ctor = cp.value
+        let x = bisym_str(mut vm, "x")?
+        let a = bisym_invoke(mut vm, cp, UNDEF, [x], UNDEF)?
+        let none = bisym_invoke(mut vm, cp, UNDEF, [UNDEF], UNDEF)?
+        let number = bisym_invoke(mut vm, cp, UNDEF, [Value.int(7i32)], UNDEF)?
+        assert a.is_sym() && bisym_invoke(mut vm, cp, UNDEF, [x], UNDEF)? != a
+        assert (try bisym_invoke(mut vm, cp, UNDEF, [x], ctor)) is .Err(.Throw(_))
+        assert (try bisym_invoke(mut vm, cp, UNDEF, [a], UNDEF)) is .Err(.Throw(_))      // a symbol has no string conversion
+
+        let find = bisym_own(vm, ctor, bisym_key(mut vm, "for")?)
+        let key_for = bisym_own(vm, ctor, bisym_key(mut vm, "keyFor")?)
+        let r = bisym_invoke(mut vm, find, ctor, [x], UNDEF)?
+        assert r != a && bisym_invoke(mut vm, find, ctor, [bisym_str(mut vm, "x")?], UNDEF)? == r
+        assert bisym_reads(mut vm, bisym_invoke(mut vm, key_for, ctor, [r], UNDEF)?, "x") && bisym_invoke(mut vm, key_for, ctor, [a], UNDEF)? == UNDEF
+        let missing = bisym_invoke(mut vm, find, ctor, [], UNDEF)?
+        assert bisym_reads(mut vm, bisym_invoke(mut vm, key_for, ctor, [missing], UNDEF)?, "undefined")
+        assert (try bisym_invoke(mut vm, key_for, ctor, [x], UNDEF)) is .Err(.Throw(_))
+
+        let show = bisym_own(vm, proto, bisym_key(mut vm, "toString")?)
+        let value = bisym_own(vm, proto, bisym_key(mut vm, "valueOf")?)
+        let convert = bisym_own(vm, proto, K_TO_PRIMITIVE)
+        let text = bisym_own(vm, proto, bisym_key(mut vm, "description")?)
+        let boxed = vm.box_value(.Symbol, proto, a)?
+        for this in [a, boxed] {
+            assert bisym_reads(mut vm, bisym_invoke(mut vm, show, this, [], UNDEF)?, "Symbol(x)") && bisym_invoke(mut vm, text, this, [], UNDEF)? == x
+            assert bisym_invoke(mut vm, value, this, [], UNDEF)? == a && bisym_invoke(mut vm, convert, this, [x], UNDEF)? == a
+        }
+        assert bisym_invoke(mut vm, text, none, [], UNDEF)? == UNDEF && bisym_reads(mut vm, bisym_invoke(mut vm, text, number, [], UNDEF)?, "7")
+        let wrapped = vm.box_value(.String, vm.protos.object, x)?
+        for this in [proto, x, UNDEF, wrapped, ctor] {
+            for p in [show, value, convert, text] { assert (try bisym_invoke(mut vm, p, this, [], UNDEF)) is .Err(.Throw(_)) }
+        }
+    }
+}
+
+test "the install helpers name functions after the symbol and share one for an alias" {
+    provide { hb.NoHost } {
+        let vm = bisym_vm()?
+        let o = vm.heap.add_object(.Object, vm.protos.object, NO_ID) catch { Full {} => { assert false; UNDEF } }
+        let f = vm.symbol_method(o, K_ASYNC_ITERATOR, 2, 0x0a01u16)?
+        let p = bisym_own(vm, o, K_ASYNC_ITERATOR)
+        assert p.value == f && p.flags == PF_METHOD && bisym_function(mut vm, f, "[Symbol.asyncIterator]", 2i32)?
+        vm.symbol_value(o, K_ITERATOR, f, PF_METHOD)?
+        assert bisym_own(vm, o, K_ITERATOR).value == f
+        vm.tag(o, "Thing")?
+        let tag = bisym_own(vm, o, K_TO_STRING_TAG)
+        assert tag.flags == PF_CONFIG && bisym_reads(mut vm, tag.value, "Thing")
+        vm.species(o)?
+        let s = bisym_own(vm, o, K_SPECIES)
+        let pair = vm.heap.pairs[s.value.id().to_u64()]
+        assert s.flags == PF_ACCESSOR | PF_CONFIG && pair.1 == UNDEF && bisym_function(mut vm, pair.0, "get [Symbol.species]", 0i32)?
+        assert bisym_invoke(mut vm, s, f, [], UNDEF)? == f && bisym_invoke(mut vm, s, NULL, [], UNDEF)? == NULL
+        assert vm.heap.own_keys(o.id(), 2u8) == [K_ASYNC_ITERATOR, K_ITERATOR, K_TO_STRING_TAG, K_SPECIES]
+    }
+}

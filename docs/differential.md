@@ -67,13 +67,18 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `default-arrow-template.js` | Rejects a regexp in a template in an arrow parameter default | Prints `[)]` |
 | `cyclic_labels.js` | Runs | Rejects the program: `InternalError: invalid opcode` |
 | `string_spread.js` | `{..."ab"}` copies the characters | Gives `{}` |
+| `array_from_iterator.js` | Reads the iterator once and does not close after `next` throws | Reads it twice and closes it |
 | `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
+| `bigint_messages.js` | Has its own `BigInt.prototype.toLocaleString` | Inherits it from `Object.prototype`, and words four of these error messages differently |
 | `computed_key_order.js` | Converts the key, then evaluates the value | The reverse, against the specification |
 | `proxy_for_in.js` | Checks each key again before visiting it | Checks once, and also reads the prototype |
 | `stack_overflow.js` | `InternalError` | `RangeError` |
 | `print_values.js` | `print(-0)` gives `-0`, `print(1n)` gives `1n`, objects are inspected | Uses `ToString`, and stops at a NUL |
 | `error_messages.js` | `'missing' is not defined` | `missing is not defined` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
+| `iterator_prototype.js`, `iterator_receivers.js` | A reentrant `length` getter leaves the outer call able to read index 0 | The outer call throws `TypeError`; the read-only error also differs |
+| `loop_iterators.js` | Skips the deleted `b` in `for-in` | Visits `b` from the prototype |
+| `math_sum_precise.js` | Returns positive infinity when adding 125 ones to `-Number.MAX_VALUE` | Correctly rounds to `-Number.MAX_VALUE` |
 | `system_modules.mjs` | `std` | `qjs:std` |
 
 Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding, and a block function named `arguments` need not replace the arguments object. Report these separately from agreement with `qjs`.

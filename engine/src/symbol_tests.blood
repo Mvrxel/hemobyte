@@ -1,0 +1,114 @@
+namespace hb
+
+priv fn sym_str(mut h: Heap, s: str) -> Value fails { Full } { h.add_text(Text.from_utf8(std.bytes.of_str(s)) ?? Text.Latin1([]))? }
+/// Compares a string value with text spelled in the test. UNDEF never matches.
+priv fn sym_reads(mut h: Heap, v: Value, s: str) -> bool {
+    if !v.is_str() { return false }
+    h.text(v).eq(Text.from_utf8(std.bytes.of_str(s)) ?? Text.Latin1([]))
+}
+priv fn sym_collect(mut h: Heap) { h.begin(); h.finish() }
+
+test "each well-known key names its own symbol" {
+    let h = Heap.new(0u64)
+    let keys = [K_TO_PRIMITIVE, K_ITERATOR, K_MATCH, K_MATCH_ALL, K_REPLACE, K_SEARCH, K_SPLIT, K_TO_STRING_TAG
+        K_IS_CONCAT_SPREADABLE, K_HAS_INSTANCE, K_SPECIES, K_UNSCOPABLES, K_ASYNC_ITERATOR, K_DISPOSE, K_ASYNC_DISPOSE]
+    let names = ["toPrimitive", "iterator", "match", "matchAll", "replace", "search", "split", "toStringTag"
+        "isConcatSpreadable", "hasInstance", "species", "unscopables", "asyncIterator", "dispose", "asyncDispose"]
+    assert keys.len() == names.len()
+    for i in 0u64..keys.len() {
+        let v = keys[i].symbol()
+        let name = names[i].clone()
+        assert v.is_sym() && !v.is_str() && !v.is_obj() && !v.is_num() && v.sym_key() == keys[i]
+        assert h.key_value(keys[i])? == v && sym_reads(mut h, h.description(v), "Symbol.$name") && h.symbol_name(v) == UNDEF
+    }
+}
+
+test "a symbol equals only itself, as a value and as a property key" {
+    let h = Heap.new(0u64)
+    let same = sym_str(mut h, "x")?
+    let a = h.add_symbol(same)?
+    let b = h.add_symbol(same)?
+    let o = h.add_object(.Object, NULL, NO_ID)?.id()
+    let printed = h.symbol_text(a)?
+    let spelled = h.key(printed)?
+    assert a != b && a.sym_key() != b.sym_key()
+    assert h.put_own(o, a.sym_key(), Value.int(1i32), PF_DATA)? && h.put_own(o, b.sym_key(), Value.int(2i32), PF_DATA)?
+    assert h.put_own(o, spelled, Value.int(3i32), PF_DATA)? && h.put_own(o, h.key(same)?, Value.int(4i32), PF_DATA)?
+    let .Some(p) = h.find_own(o, a.sym_key()) else { assert false; return }
+    assert p.value == Value.int(1i32) && h.own_keys(o, 2u8) == [a.sym_key(), b.sym_key()] && h.own_keys(o, 1u8).len() == 2u64
+}
+
+test "the registry finds a symbol by the spelling of its name and never claims another symbol" {
+    let h = Heap.new(0u64)
+    for name in ["app", "", "5", "4294967295", "Symbol.iterator", "é中"] {
+        let first = sym_str(mut h, name)?
+        let again = sym_str(mut h, name)?
+        let v = h.symbol_for(first)?
+        assert first != again && h.symbol_for(again)? == v && sym_reads(mut h, h.symbol_name(v), name)
+        assert sym_reads(mut h, h.description(v), name)
+        // Even one that shares the registered string itself.
+        let other = h.add_symbol(first)?
+        assert other != v && h.symbol_name(other) == UNDEF && h.symbol_for(first)? == v
+    }
+    let name = sym_str(mut h, "Symbol.iterator")?
+    assert h.symbol_for(name)? != K_ITERATOR.symbol()
+    let half = sym_str(mut h, "0123456789012345678901234567890123456789")?
+    let long = h.symbol_for(h.join(half, half)?)?      // joined strings this long are ropes
+    assert h.symbol_for(h.join(half, half)?)? == long && h.text_len(h.symbol_name(long)) == 80u64
+}
+
+test "a missing description is not an empty one, though both print alike" {
+    let h = Heap.new(0u64)
+    let none = h.add_symbol(UNDEF)?
+    let empty = h.add_symbol(sym_str(mut h, "")?)?
+    let wide = h.add_symbol(sym_str(mut h, "é中")?)?
+    assert h.description(none) == UNDEF && h.symbol_name(none) == UNDEF && sym_reads(mut h, h.description(empty), "")
+    for (v, want) in [(none, "Symbol()"), (empty, "Symbol()"), (wide, "Symbol(é中)")] {
+        let got = h.symbol_text(v)?
+        assert sym_reads(mut h, got, want)
+    }
+}
+
+test "descriptions and the registry survive collections and atom growth, and the byte count stays exact" {
+    let h = Heap.new(0u64)
+    h.stress = true
+    let app = h.symbol_for(sym_str(mut h, "app")?)?
+    let kept: Vec<Value> = []
+    for i in 0u64..400u64 {
+        let v = sym_str(mut h, "n$i")?
+        // Strings and symbols alternate, so growing the index must tell them apart.
+        if i % 2u64 == 0u64 { kept.push(h.add_symbol(v)?) } else { let _ = h.key(v)? }
+        if i % 50u64 == 0u64 { sym_collect(mut h) }
+    }
+    sym_collect(mut h)
+    let bytes = h.bytes
+    sym_collect(mut h)
+    assert h.bytes == bytes && h.atoms.len() == h.atom_hash.len()
+    let atoms = h.atoms.len()
+    for i in 0u64..200u64 {
+        let even = i * 2u64
+        let odd = even + 1u64
+        assert sym_reads(mut h, h.description(kept[i]), "n$even")
+        let k = h.key(sym_str(mut h, "n$odd")?)?
+        let spelled = h.key_value(k)?
+        assert sym_reads(mut h, spelled, "n$odd")
+    }
+    assert h.atoms.len() == atoms && h.symbol_for(sym_str(mut h, "app")?)? == app && sym_reads(mut h, h.symbol_name(app), "app")
+}
+
+test "charges match what the collector counts, and a refusal registers nothing" {
+    let h = Heap.new(0u64)
+    let name = sym_str(mut h, "limit")?
+    let _ = h.key(name)?
+    let _ = h.add_symbol(UNDEF)?
+    let _ = h.add_symbol(name)?
+    let charged = h.bytes
+    sym_collect(mut h)
+    assert h.bytes == charged
+    let atoms = h.atoms.len()
+    h.limit = h.bytes + ATOM_BYTES + MAP_BYTES     // enough for a symbol but not for its registry entry too
+    assert (try h.symbol_for(name)).is_err() && h.symbols.registry.len() == 0u64 && h.atoms.len() == atoms && h.atom_hash.len() == atoms
+    h.limit = std.u64.MAX
+    let v = h.symbol_for(name)?
+    assert h.symbol_name(v) == name && h.symbol_for(name)? == v
+}

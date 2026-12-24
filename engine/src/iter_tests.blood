@@ -1,0 +1,62 @@
+namespace hb
+
+layer IterTestHost: hb.Host {
+    fn write(stream: u8, bytes: [u8]) { let _ = (stream, bytes.len()) }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { let _ = (specifier.len(), referrer.len()); .None }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let _ = (id, c.argc)
+        fail vm.unsupported("unexpected host call")
+    }
+}
+
+test "iterator roots, inherited holes, live length, and permanent exhaustion" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let a = vm.new_array([HOLE, Value.int(2)])?
+        vm.root(a)
+        let mark = vm.roots.len()
+        let it = vm.iter_open(a)?
+        assert vm.roots.len() == mark + 2
+        let k = vm.array_index_key(0)?
+        assert vm.heap.put_own(vm.protos.array.id(), k, TRUE, PF_DATA)?
+        assert vm.iter_next(it)? is .Some(v) && v == TRUE
+        assert vm.heap.set_length(a.id(), 1)?
+        assert vm.iter_next(it)? is .None
+        assert vm.heap.set_length(a.id(), 3)?
+        assert vm.iter_next(it)? is .None
+        assert vm.roots.len() == mark + 2
+        vm.roots.truncate(mark)
+    }
+}
+
+test "string iteration combines surrogate pairs but preserves unpaired units" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let s = vm.new_text(.Utf16([0xd800, 0xd83d, 0xdc9c, 0x00e9, 0xdc00, 0xdfff, 0xd800]))?
+        let it = vm.iter_open(s)?
+        for part in [Text.Utf16([0xd800]), Text.Utf16([0xd83d, 0xdc9c]), Text.Latin1([0xe9]),
+                     Text.Utf16([0xdc00]), Text.Utf16([0xdfff]), Text.Utf16([0xd800])] {
+            let .Some(item) = vm.iter_next(it)? else { assert false; return }
+            assert vm.text(item).eq(part)
+        }
+        assert vm.iter_next(it)? is .None && vm.iter_next(it)? is .None
+    }
+}
+
+test "iterator record caches next, looks up return late, and preserves a pending throw" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let a = vm.new_array([FALSE])?
+        let it = vm.iter_open(a)?
+        assert vm.heap.put_own(it.iterator.id(), K_NEXT, NULL, PF_DATA)?
+        assert vm.iter_next(it)? is .Some(v) && v == FALSE
+        vm.iter_close(it)?
+        assert vm.heap.put_own(it.iterator.id(), K_RETURN, TRUE, PF_DATA)?
+        assert (try vm.iter_close(it)) is .Err(.Throw(_))
+        let thrown = vm.new_object(.Object, vm.protos.object)?
+        assert vm.iter_close_throw(it, .Throw(thrown)) is .Throw(v) && v == thrown
+        assert vm.iter_close_throw(it, .Halt(.Steps)) is .Halt(.Steps)
+    }
+}

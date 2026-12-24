@@ -33,6 +33,9 @@ priv const STR_VALUE: u8 = 28
 priv const STR_LOWER: u8 = 29
 priv const STR_UPPER: u8 = 30
 priv const STR_HTML: u8 = 31
+priv const STR_MATCH: u8 = 44
+priv const STR_MATCH_ALL: u8 = 45
+priv const STR_SEARCH: u8 = 46
 
 /// Annex B method, element and optional attribute.
 priv const STRING_HTML: [(str, str, str); 13] = [
@@ -53,7 +56,8 @@ pub fn string_install(mut vm: Vm) fails { Stop } {
         ("concat", 1, STR_CONCAT), ("codePointAt", 1, STR_POINT),
         ("isWellFormed", 0, STR_IS_WELL), ("toWellFormed", 0, STR_TO_WELL),
         ("indexOf", 1, STR_INDEX), ("lastIndexOf", 1, STR_LAST), ("includes", 1, STR_INCLUDES),
-        ("endsWith", 1, STR_ENDS), ("startsWith", 1, STR_STARTS), ("split", 2, STR_SPLIT),
+        ("endsWith", 1, STR_ENDS), ("startsWith", 1, STR_STARTS),
+        ("match", 1, STR_MATCH), ("matchAll", 1, STR_MATCH_ALL), ("search", 1, STR_SEARCH), ("split", 2, STR_SPLIT),
         ("substring", 2, STR_SUBSTRING), ("substr", 2, STR_SUBSTR), ("slice", 2, STR_SLICE),
         ("repeat", 1, STR_REPEAT), ("replace", 2, STR_REPLACE), ("replaceAll", 2, STR_REPLACE_ALL),
         ("padEnd", 1, STR_PAD_END), ("padStart", 1, STR_PAD_START), ("trim", 0, STR_TRIM),
@@ -75,7 +79,7 @@ pub fn string_install(mut vm: Vm) fails { Stop } {
         let (name, _, attr) = STRING_HTML[i]
         vm.native(p, name, if attr == "" { 0 } else { 1 }, STRING_BASE | (STR_HTML + i.to_u8()).to_u16())?
     }
-    vm.missing(p, ["match", "matchAll", "search", "normalize", "localeCompare"])?
+    vm.missing(p, ["normalize", "localeCompare"])?
 }
 
 /// Temporary output owns code units, never a heap view across JS calls. Grow wide only once.
@@ -162,7 +166,9 @@ priv fn string_point(t: Text, i: u64) -> u32 {
 priv fn string_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
     let v = vm.arg(c, 0)
     if c.new_target != UNDEF { vm.root(c.new_target) }
-    if c.new_target == UNDEF && v.raw >> 48 == TAG_SYM { fail vm.unsupported("String(Symbol)") }
+    if c.new_target == UNDEF && v.is_sym() {
+        return vm.heap.symbol_text(v) catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    }
     let s = if c.argc == 0 { vm.new_text(.Latin1([]))? } else { vm.to_string(v)? }
     if c.new_target == UNDEF { return s }
     vm.root(s)
@@ -503,6 +509,35 @@ priv fn string_transform(s: Text, op: u8, limit: u64) -> Text fails { StringOver
     out.finish()
 }
 
+priv fn string_is_regexp(mut vm: Vm, pattern: Value) -> bool needs { hb.Host } fails { Stop } {
+    if !pattern.is_obj() { return false }
+    let m = vm.get(pattern, K_MATCH)?
+    if m == UNDEF { vm.class_of(pattern) == .RegExp } else { vm.truthy(m) }
+}
+
+priv fn string_require_global(mut vm: Vm, pattern: Value) needs { hb.Host } fails { Stop } {
+    if !string_is_regexp(mut vm, pattern)? { return }
+    let key = vm.key_of_text(.Latin1(b"flags"))?
+    let flags = vm.get(pattern, key)?
+    if flags == UNDEF || flags == NULL { fail vm.error(.Type, "cannot convert to object") }
+    vm.root(flags)
+    let s = vm.to_string(flags)?
+    if vm.text(s).find(.Latin1(b"g"), 0) is .None { fail vm.error(.Type, "regexp must have the 'g' flag") }
+}
+
+priv fn string_match(mut vm: Vm, op: u8, receiver: Value, pattern: Value) -> Value needs { hb.Host } fails { Stop } {
+    let key = match op { STR_MATCH => K_MATCH, STR_MATCH_ALL => K_MATCH_ALL, _ => K_SEARCH }
+    if pattern.is_obj() {
+        // QuickJS reads @@matchAll before checking flags, but @@replace afterwards.
+        let hook = vm.get(pattern, key)?
+        vm.root(hook)
+        if op == STR_MATCH_ALL { string_require_global(mut vm, pattern)? }
+        if hook != UNDEF && hook != NULL { return vm.call(hook, pattern, [receiver])? }
+    }
+    let _ = vm.to_string(receiver)?
+    fail vm.unsupported("RegExp construction for String.match, matchAll or search")
+}
+
 priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails { Stop, StringOverflow } {
     let a = vm.arg(c, 0)
     let b = vm.arg(c, 1)
@@ -517,12 +552,20 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
         }
         _ => {}
     }
-    let pattern_method = op == STR_SPLIT || op == STR_REPLACE || op == STR_REPLACE_ALL
+    let matcher = op == STR_MATCH || op == STR_MATCH_ALL || op == STR_SEARCH
+    let pattern_method = matcher || op == STR_SPLIT || op == STR_REPLACE || op == STR_REPLACE_ALL
     if c.this == UNDEF || c.this == NULL {
         fail vm.error(.Type, if pattern_method { "cannot convert to object" } else { "null or undefined are forbidden" })
     }
-    let regex = a.is_obj() && vm.class_of(a) == .RegExp
-    if regex && pattern_method { fail vm.unsupported("RegExp split or replacement") }
+    if matcher { return string_match(mut vm, op, c.this, a)? }
+    if pattern_method && a.is_obj() {
+        if op == STR_REPLACE_ALL { string_require_global(mut vm, a)? }
+        let hook = vm.get(a, if op == STR_SPLIT { K_SPLIT } else { K_REPLACE })?
+        if hook != UNDEF && hook != NULL {
+            vm.root(hook)
+            return vm.call(hook, a, [c.this, b])?
+        }
+    }
     let s = vm.to_string(c.this)?
     if s != c.this { vm.root(s) }
     if op >= STR_HTML && (op - STR_HTML).to_u64() < STRING_HTML.len() {
@@ -543,7 +586,9 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
             vm.new_text(move result)?
         }
         STR_INDEX | STR_LAST | STR_INCLUDES | STR_STARTS | STR_ENDS => {
-            if regex && op != STR_INDEX && op != STR_LAST { fail vm.error(.Type, "regexp not supported") }
+            if op != STR_INDEX && op != STR_LAST && string_is_regexp(mut vm, a)? {
+                fail vm.error(.Type, "regexp not supported")
+            }
             let search = vm.to_string(a)?
             let q = vm.text(search).to_owned()
             let pos = if b == UNDEF && op == STR_ENDS { std.f64.INFINITY } else { vm.to_number(b)? }

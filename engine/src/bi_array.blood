@@ -30,6 +30,8 @@ priv const ARRAY_METHODS: [(str, u32, ArrayOp); 35] = [
 pub fn array_install(mut vm: Vm) fails { Stop } {
     let proto = vm.protos.array
     let ctor = vm.constructor("Array", 1, ARRAY_FAMILY, proto)?
+    vm.protos.array_ctor = ctor
+    vm.species(ctor)?
     vm.native(ctor, "isArray", 1, ARRAY_FAMILY | 1)?
     vm.native(ctor, "from", 1, ARRAY_FAMILY | 2)?
     vm.native(ctor, "of", 0, ARRAY_FAMILY | 3)?
@@ -38,7 +40,6 @@ pub fn array_install(mut vm: Vm) fails { Stop } {
         let (name, arity, _) = ARRAY_METHODS[i]
         vm.native(proto, name, arity, ARRAY_FAMILY | (4 + i.to_u16()))?
     }
-    vm.missing(proto, ["values", "keys", "entries"])?
 }
 
 pub fn array_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
@@ -107,7 +108,8 @@ priv fn Vm.array_is_array(mut vm: Vm, v: Value) -> bool fails { Stop } {
     }
 }
 
-priv fn Vm.array_index_key(mut vm: Vm, i: u64) -> Key fails { Stop } {
+/// Only the first 2^31 index keys are immediate. Larger indices are decimal atoms.
+pub fn Vm.array_index_key(mut vm: Vm, i: u64) -> Key fails { Stop } {
     if i < 0x8000_0000 { return Key { raw: 0x8000_0000u32 | i.to_u32() } }
     vm.key_of_text(.Latin1(std.bytes.of_str("$i")))?
 }
@@ -138,7 +140,8 @@ priv fn array_clamp(x: f64, high: u64) -> u64 {
     if x >= high.to_f64() { high } else { x.to_u64() }
 }
 
-priv fn Vm.array_len(mut vm: Vm, o: Value) -> u64 needs { hb.Host } fails { Stop } {
+/// LengthOfArrayLike. The caller roots o before entering.
+pub fn Vm.array_len(mut vm: Vm, o: Value) -> u64 needs { hb.Host } fails { Stop } {
     let key = vm.array_name("length")?
     let v = vm.get(o, key)?
     if v.is_num() { return array_clamp(v.as_num(), ARRAY_MAX_SAFE) }
@@ -220,43 +223,47 @@ priv fn Vm.array_from(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
     let map = vm.arg(c, 1)
     let this_arg = vm.arg(c, 2)
     if map != UNDEF && !vm.is_callable(map) { fail vm.error(.Type, "not a function") }
+    // GetMethod precedes construction, but the call that opens the iterator follows it.
+    let method = vm.iter_method(items)?
+    if method != UNDEF {
+        if !vm.is_callable(method) { fail vm.error(.Type, "value is not iterable") }
+        vm.root(method)
+        let result = vm.array_static_result(c.this, .None)?
+        let it = vm.iter_open_with(items, method)?
+        let mark = vm.roots.len()
+        let k = 0u64
+        // Errors from next (including its done/value getters) do not close the iterator.
+        while vm.iter_next(it)? is .Some(v) {
+            vm.array_hold(v)
+            vm.array_from_item(result, k, v, map, this_arg) catch { e => fail vm.iter_close_throw(it, e) }
+            vm.roots.truncate(mark)
+            k += 1
+        }
+        vm.array_set_len(result, k)?
+        return result
+    }
     let o = vm.to_object(items)?
     if o != items { vm.root(o) }
-    let class = vm.class_of(o)
-    if class is .Map | .Set | .Iterator | .Generator | .Proxy { fail vm.unsupported("Array.from iterator") }
-    // Built-in array iterators re-read length, array-likes capture it once,
-    // and the built-in string iterator yields code points, not code units.
-    let live = class is .Array | .TypedArray
-    let text = if items.is_str() { items } else if class == .String { vm.unbox(o) } else { UNDEF }
-    let len = if text.is_str() { vm.text(text).len() } else if live { 0u64 } else { vm.array_len(o)? }
-    let result = vm.array_static_result(c.this, if live || text.is_str() { .None } else { .Some(len) })?
+    let len = vm.array_len(o)?
+    let result = vm.array_static_result(c.this, .Some(len))?
     let mark = vm.roots.len()
-    let pos = 0u64
-    let k = 0u64
-    while pos < (if live { vm.array_len(o)? } else { len }) {
-        let v = UNDEF
-        if text.is_str() {
-            let s = vm.text(text)
-            let start = pos
-            pos += 1
-            if s.unit(start) >> 10 == 54 && pos < len && s.unit(pos) >> 10 == 55 { pos += 1 }
-            let piece = s.slice(start, pos)
-            v = vm.new_text(move piece)?
-            vm.root(v)
-        } else {
-            v = vm.array_get(o, pos, false)?
-            pos += 1
-        }
-        if map != UNDEF {
-            v = vm.call(map, this_arg, [v, Value.num(k.to_f64())])?
-            vm.array_hold(v)
-        }
-        vm.array_define(result, k, v)?
+    for k in 0..len {
+        let v = vm.array_get(o, k, false)?
+        vm.array_from_item(result, k, v, map, this_arg)?
         vm.roots.truncate(mark)
-        k += 1
     }
-    vm.array_set_len(result, k)?
+    vm.array_set_len(result, len)?
     result
+}
+
+priv fn Vm.array_from_item(mut vm: Vm, result: Value, k: u64, v: Value, map: Value, this_arg: Value) needs { hb.Host } fails { Stop } {
+    if k >= ARRAY_MAX_SAFE { fail vm.error(.Type, "Array too long") }
+    let item = v
+    if map != UNDEF {
+        item = vm.call(map, this_arg, [v, Value.num(k.to_f64())])?
+        vm.array_hold(item)
+    }
+    vm.array_define(result, k, item)?
 }
 
 priv fn Vm.array_at(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Value needs { hb.Host } fails { Stop } {

@@ -1,0 +1,65 @@
+namespace hb
+
+test "iterator accessors can run JS and collect; done skips value and a throw survives close" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            let trace = '', calls = 0;
+            let source = {};
+            source[Symbol.iterator] = function () {
+                return {
+                    get next() {
+                        trace += 'g';
+                        return function () {
+                            trace += 'n';
+                            return {
+                                get done() { trace += 'd'; return calls++; },
+                                get value() { trace += 'v'; return 17; }
+                            };
+                        };
+                    },
+                    get return() { trace += 'r'; return function () { trace += 'c'; throw 23; }; }
+                };
+            };
+            source
+        "#
+        let source = vm.eval(std.bytes.of_str(src), "open", false)?
+        let it = vm.iter_open(source)?
+        assert vm.iter_next(it)? is .Some(v) && v == Value.int(17)
+        let thrown = vm.new_object(.Object, vm.protos.object)?
+        assert vm.iter_close_throw(it, .Throw(thrown)) is .Throw(e) && e == thrown && vm.heap.is_live(e)
+        let again = vm.iter_open(source)?
+        assert vm.iter_next(again)? is .None
+        assert vm.eval(std.bytes.of_str("trace === 'gndvrcgnd'"), "check", false)? == TRUE
+    }
+}
+
+test "only the fromEntries opener closes on a throwing next getter" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            let closes = 0, input = {};
+            input[Symbol.iterator] = function () {
+                return { get next() { throw 11; }, get return() { closes++; throw 22; } };
+            };
+            input
+        "#
+        let input = vm.eval(std.bytes.of_str(src), "input", false)?
+        let mark = vm.roots.len()
+        assert (try vm.iter_open(input)) is .Err(.Throw(e)) && e == Value.int(11)
+        assert vm.roots.len() == mark
+        assert (try vm.iter_open_entries(input)) is .Err(.Throw(e)) && e == Value.int(11)
+        assert vm.roots.len() == mark
+        assert vm.eval(std.bytes.of_str("closes"), "check", false)? == Value.int(1)
+    }
+}
+
+test "a halt inside return overrides a pending throw" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { steps: 1000 })
+        let src = "let i = [].values(); i.return = function () { for (;;) {} }; i"
+        let value = vm.eval(std.bytes.of_str(src), "limit", false)?
+        let it = vm.iter_open(value)?
+        assert vm.iter_close_throw(it, .Throw(TRUE)) is .Halt(.Steps)
+    }
+}
