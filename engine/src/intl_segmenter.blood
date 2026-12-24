@@ -1,0 +1,134 @@
+/// Intl.Segmenter, %SegmentsPrototype% and %SegmentIteratorPrototype%.
+namespace hb
+
+priv const SEG_BASE: u16 = 42u16 << 8
+priv const SEGMENTER: u8 = 42
+priv const SEGMENTS: u8 = 52
+priv const SEG_ITER: u8 = 53
+priv const SEG_MODES: [str; 3] = ["grapheme", "word", "sentence"]
+
+fn intl_segmenter_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    vm.native(proto, "segment", 1, SEG_BASE | 1)?
+    vm.native(proto, "resolvedOptions", 0, SEG_BASE | 2)?
+    let parts = vm.new_object(.Object, vm.protos.object)?
+    vm.protos.intl[12] = parts
+    vm.native(parts, "containing", 1, SEG_BASE | 3)?
+    let _ = vm.symbol_method(parts, K_ITERATOR, 0, SEG_BASE | 4)?
+    let iter = vm.new_object(.Object, vm.protos.iterator)?
+    vm.protos.intl[13] = iter
+    vm.native(iter, "next", 0, SEG_BASE | 5)?
+    vm.tag(iter, "Segmenter String Iterator")?
+}
+
+priv fn Vm.seg_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "Intl.Segmenter requires new") }
+    vm.root(c.new_target)
+    let requested = vm.intl_locales(vm.arg(c, 0))?
+    let arg = vm.arg(c, 1)
+    let mode: i32 = 0
+    if arg != UNDEF {
+        let options = vm.to_object(arg)?
+        vm.root(options)
+        let matcher = vm.get(options, vm.key_of("localeMatcher")?)?
+        if matcher != UNDEF {
+            let s = vm.intl_string(matcher)?
+            if s != "lookup" && s != "best fit" { fail vm.error(.Range, "invalid localeMatcher") }
+        }
+        let granularity = vm.get(options, vm.key_of("granularity")?)?
+        if granularity != UNDEF {
+            let name = vm.intl_string(granularity)?
+            while mode < 3 && name != SEG_MODES[mode.to_u64()] { mode += 1 }
+            if mode == 3 { fail vm.error(.Range, "invalid granularity") }
+        }
+    }
+    let locale = intl_lookup(requested)
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[2])?
+    let tag = vm.new_text(.Latin1(std.bytes.of_str(locale)))?
+    vm.new_intl(SEGMENTER, proto, [tag, Value.int(mode)])?
+}
+
+priv fn Vm.seg_record(mut vm: Vm, input: Value, mode: i32, start: u64, end: u64, like: bool) -> Value fails { Stop } {
+    let text = vm.text(input).slice(start, end)
+    let value = vm.new_text(move text)?
+    let record = vm.new_object(.Object, vm.protos.object)?
+    vm.constant(record, "segment", value, PF_DATA)?
+    vm.constant(record, "index", Value.int(start.to_i32()), PF_DATA)?
+    vm.constant(record, "input", input, PF_DATA)?
+    if mode == 1 { vm.constant(record, "isWordLike", Value.bool(like), PF_DATA)? }
+    record
+}
+
+/// Segment collections hold [segmenter, input, start, end, wordLike]. Cache
+/// the last span, never its observable result object. Sequential containing()
+/// calls can then visit every code unit without rescanning the whole prefix.
+priv fn Vm.seg_containing(mut vm: Vm, parts: Value, arg: Value) -> Value needs { hb.Host } fails { Stop } {
+    let owner = vm.intl_slot(parts, SEGMENTS, 0)?
+    let pos = vm.to_integer(arg)?
+    let input = vm.intl_slot(parts, SEGMENTS, 1)?
+    if pos < 0.0 || pos >= vm.heap.text_len(input).to_f64() { return UNDEF }
+    let index = pos.to_u64()
+    let mode = vm.intl_slot(owner, SEGMENTER, 1)?.as_int()
+    let start = vm.intl_slot(parts, SEGMENTS, 2)?.as_int().to_u64()
+    let end = vm.intl_slot(parts, SEGMENTS, 3)?.as_int().to_u64()
+    let like = vm.intl_slot(parts, SEGMENTS, 4)? == TRUE
+    if index < start { end = 0 }
+    if index >= end {
+        while index >= end {
+            start = end
+            let result = vm.seg_end(input, mode, start)?
+            end = result.0
+            like = result.1
+        }
+        vm.intl_put(parts, SEGMENTS, 2, Value.int(start.to_i32()))?
+        vm.intl_put(parts, SEGMENTS, 3, Value.int(end.to_i32()))?
+        vm.intl_put(parts, SEGMENTS, 4, Value.bool(like))?
+    }
+    vm.seg_record(input, mode, start, end, like)?
+}
+
+/// Iterators hold [segmenter, input, nextIndex] independently of the
+/// collection. Drop the two references once the iterator is exhausted.
+priv fn Vm.seg_next(mut vm: Vm, it: Value) -> Value needs { hb.Host } fails { Stop } {
+    let owner = vm.intl_slot(it, SEG_ITER, 0)?
+    if owner == UNDEF { return vm.iter_result(UNDEF, true)? }
+    let input = vm.intl_slot(it, SEG_ITER, 1)?
+    let start = vm.intl_slot(it, SEG_ITER, 2)?.as_int().to_u64()
+    if start == vm.heap.text_len(input) {
+        vm.intl_put(it, SEG_ITER, 0, UNDEF)?
+        vm.intl_put(it, SEG_ITER, 1, UNDEF)?
+        return vm.iter_result(UNDEF, true)?
+    }
+    let mode = vm.intl_slot(owner, SEGMENTER, 1)?.as_int()
+    let (end, like) = vm.seg_end(input, mode, start)?
+    vm.intl_put(it, SEG_ITER, 2, Value.int(end.to_i32()))?
+    let record = vm.seg_record(input, mode, start, end, like)?
+    vm.iter_result(record, false)?
+}
+
+fn intl_segmenter_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let a = vm.arg(c, 0)
+    match index {
+        0 => vm.seg_construct(c)?
+        1 => {
+            let _ = vm.intl_slot(c.this, SEGMENTER, 0)?
+            let input = vm.to_string(a)?
+            vm.new_intl(SEGMENTS, vm.protos.intl[12], [c.this, input, Value.int(0), Value.int(0), FALSE])?
+        }
+        2 => {
+            let locale = vm.intl_slot(c.this, SEGMENTER, 0)?
+            let mode = vm.intl_slot(c.this, SEGMENTER, 1)?.as_int()
+            let name = vm.new_text(.Latin1(std.bytes.of_str(SEG_MODES[mode.to_u64()])))?
+            let obj = vm.new_object(.Object, vm.protos.object)?
+            vm.constant(obj, "locale", locale, PF_DATA)?
+            vm.constant(obj, "granularity", name, PF_DATA)?
+            obj
+        }
+        3 => vm.seg_containing(c.this, a)?
+        4 => {
+            let owner = vm.intl_slot(c.this, SEGMENTS, 0)?
+            let input = vm.intl_slot(c.this, SEGMENTS, 1)?
+            vm.new_intl(SEG_ITER, vm.protos.intl[13], [owner, input, Value.int(0)])?
+        }
+        _ => vm.seg_next(c.this)?
+    }
+}

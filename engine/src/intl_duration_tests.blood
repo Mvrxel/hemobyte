@@ -1,0 +1,70 @@
+namespace hb
+
+test "DurationFormat keeps one sign on the first displayed field and annotates only number parts" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const f = new Intl.DurationFormat('en', {style: 'digital'});
+            const parts = f.formatToParts({minutes: -1, nanoseconds: -3});
+            const input = {days: -1, hours: -2, seconds: -3};
+            const mixed = f.formatToParts(input);
+            parts.map(p => p.value).join('') === '-0:01:00.000000003' &&
+                parts.map(p => [p.type, p.unit].join('/')).join('|') ===
+                    'minusSign/hour|integer/hour|literal/|integer/minute|literal/|integer/second|decimal/second|fraction/second' &&
+                mixed.map(p => p.value).join('') === f.format(input) &&
+                mixed[2].type === 'literal' && mixed[2].unit === 'day' &&
+                mixed[4].type === 'literal' && !('unit' in mixed[4]) && !('unit' in parts[2]) &&
+                f.format({nanoseconds: -0}) === '0:00:00' && new Intl.DurationFormat().format({years: -0}) === '';
+        "#
+        assert vm.eval(std.bytes.of_str(src), "duration-parts.js", false)? == TRUE
+    }
+}
+
+test "DurationFormat adds exact subseconds before truncation or deciding to omit zero minutes" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const digital = new Intl.DurationFormat('en', {style: 'digital'});
+            const trunc = new Intl.DurationFormat('en', {hours: 'numeric', minutesDisplay: 'auto',
+                secondsDisplay: 'auto', fractionalDigits: 0});
+            const ms = new Intl.DurationFormat('en', {microseconds: 'numeric', fractionalDigits: 4});
+            digital.format({seconds: Number.MAX_SAFE_INTEGER, nanoseconds: 1}) === '0:00:9007199254740991.000000001' &&
+                digital.format({milliseconds: 4503599627370497000, microseconds: 4503599627370495000000}) ===
+                    '0:00:9007199254740991.975424' &&
+                trunc.format({hours: -1, nanoseconds: -1}) === '-1:00:00' && trunc.format({hours: 1}) === '1' &&
+                ms.formatToParts({milliseconds: 99, microseconds: 4, nanoseconds: 598})
+                    .some(p => p.type === 'fraction' && p.value === '0045' && p.unit === 'millisecond');
+        "#
+        assert vm.eval(std.bytes.of_str(src), "duration-precision.js", false)? == TRUE
+    }
+}
+
+test "DurationFormat roots its subclass prototype across option coercion and reads private Temporal slots" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const DF = Intl.DurationFormat;
+            const target = new Proxy(function () {}, {get(t, k) {
+                return k === 'prototype' ? Object.create(DF.prototype, {marker: {value: 42}}) : t[k];
+            }});
+            const f = Reflect.construct(DF, ['en-u-nu-arab', {
+                numberingSystem: 'latn', style: {toString() { return 'digital'; }},
+                get fractionalDigits() { return {valueOf() { return 3; }}; }
+            }], target);
+            const d = Temporal.Duration.from('PT2.003999S');
+            Object.defineProperty(d, 'seconds', {get() { throw 'read duration property'; }});
+            Object.freeze(f);
+            f.marker === 42 && f.resolvedOptions().locale === 'en';
+        "#
+        assert vm.eval(std.bytes.of_str(src), "duration-options.js", false)? == TRUE
+        vm.collect()
+        let again = r#"
+            const poison = {get days() { throw 'premature coercion'; }};
+            try { f.format.call(Object.create(f), poison); throw 'missing brand check'; }
+            catch (e) { if (!(e instanceof TypeError)) throw e; }
+            const text = f.format({get seconds() { return {valueOf() { return f.format(d) === '0:00:02.003' ? 4 : 0; }}; }});
+            text === '0:00:04.000' && f.format('-PT1.9999S') === '-0:00:01.999';
+        "#
+        assert vm.eval(std.bytes.of_str(again), "duration-gc.js", false)? == TRUE
+    }
+}

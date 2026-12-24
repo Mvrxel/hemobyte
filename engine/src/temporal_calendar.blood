@@ -1,0 +1,202 @@
+namespace hb
+
+const CAL_ISO: u8 = 0
+const CAL_GREGORY: u8 = 1
+const CAL_BUDDHIST: u8 = 2
+const CAL_ROC: u8 = 3
+const CAL_JAPANESE: u8 = 4
+const CAL_COPTIC: u8 = 5
+const CAL_ETHIOPIC: u8 = 6
+const CAL_ETHIOAA: u8 = 7
+const CAL_INDIAN: u8 = 8
+const CAL_PERSIAN: u8 = 9
+const CAL_ISLAMIC_CIVIL: u8 = 10
+const CAL_ISLAMIC_TBLA: u8 = 11
+const CAL_ISLAMIC_UMALQURA: u8 = 12
+const CAL_HEBREW: u8 = 13
+const CAL_CHINESE: u8 = 14
+const CAL_DANGI: u8 = 15
+
+/// One arithmetic year in the requested calendar. start is the epoch day of
+/// month 1 day 1 (1970-01-01 ISO = 0). serial is its first month's ordinal:
+/// next.serial == serial + months. Its origin is arbitrary within each calendar.
+/// lengths[0..months] are in chronological order. leap_month is the one-based
+/// position of an inserted month (Hebrew M05L = 6), zero for no insertion.
+@derive(Copy)
+struct CalYear {
+    year: i32, start: i64, serial: i64, lengths: [i32; 13]
+    months: i32 = 12, leap_month: i32 = 0, leap: bool = false
+}
+
+/// Providers accept arithmetic years in -300000..300000 inclusive.
+fn cal_year(cal: u8, year: i32) -> Option<CalYear> {
+    if year < -300000 || year > 300000 { return .None }
+    if cal <= CAL_JAPANESE {
+        let iso = if cal == CAL_BUDDHIST { year - 543 } else if cal == CAL_ROC { year + 1911 } else { year }
+        let feb = pd_month_days(iso, 2)
+        return .Some(CalYear { year, start: iso_days(IsoDateTime { year: iso }), serial: year.to_i64() * 12,
+            lengths: [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 0], leap: feb == 29 })
+    }
+    if cal <= CAL_ETHIOAA { return cal_coptic(cal, year) }
+    if cal == CAL_INDIAN { return cal_indian(cal, year) }
+    if cal == CAL_PERSIAN { return cal_persian(cal, year) }
+    if cal <= CAL_ISLAMIC_UMALQURA { return cal_islamic(cal, year) }
+    if cal == CAL_HEBREW { return cal_hebrew(cal, year) }
+    cal_chinese(cal, year)
+}
+
+const CAL_NAMES: [str; 16] = ["iso8601", "gregory", "buddhist", "roc", "japanese", "coptic", "ethiopic", "ethioaa",
+    "indian", "persian", "islamic-civil", "islamic-tbla", "islamic-umalqura", "hebrew", "chinese", "dangi"]
+
+fn cal_identifier(t: Text) -> Option<u8> {
+    for i in 0..CAL_NAMES.len() { if date_word_exact(t, CAL_NAMES[i]) { return .Some(i.to_u8()) } }
+    if date_word_exact(t, "islamicc") { return .Some(CAL_ISLAMIC_CIVIL) }
+    if date_word_exact(t, "ethiopic-amete-alem") { return .Some(CAL_ETHIOAA) }
+    .None
+}
+
+fn Vm.cal_annotation(mut vm: Vm, name: str) -> u8 fails { Stop } {
+    if name == "" { return CAL_ISO }
+    let .Some(id) = cal_identifier(.Latin1(std.bytes.of_str(name))) else { fail vm.error(.Range, "invalid calendar annotation") }
+    id
+}
+
+fn cal_suffix(cal: u8, display: str) -> str {
+    if display == "never" || display == "auto" && cal == CAL_ISO { return "" }
+    let critical = if display == "critical" { "!" } else { "" }
+    "[${critical}u-ca=${CAL_NAMES[cal.to_u64()]}]"
+}
+
+@derive(Copy)
+struct CalDate { info: CalYear, month: i32, day: i32 }
+
+fn CalYear.days(y: CalYear) -> i32 {
+    let days = 0i32
+    for i in 0..y.months.to_u64() { days += y.lengths[i] }
+    days
+}
+
+/// Both day and month ordinals are monotonic, even across intercalary months.
+/// Invert the provider rather than assuming every year has the same length.
+fn cal_find_year(cal: u8, ordinal: i64, months: bool) -> Option<CalYear> {
+    let low = -300000i32
+    let high = 300000i32
+    while low <= high {
+        let mid = low + (high - low) / 2
+        let .Some(y) = cal_year(cal, mid) else { return .None }
+        let start = if months { y.serial } else { y.start }
+        if ordinal < start { high = mid - 1; continue }
+        let len = if months { y.months } else { y.days() }
+        if ordinal < start + len.to_i64() { return .Some(y) }
+        low = mid + 1
+    }
+    .None
+}
+
+fn cal_project(f: IsoDateTime) -> Option<CalDate> {
+    let cal = f.calendar
+    if cal <= CAL_JAPANESE {
+        let year = if cal == CAL_BUDDHIST { f.year + 543 } else if cal == CAL_ROC { f.year - 1911 } else { f.year }
+        let .Some(info) = cal_year(cal, year) else { return .None }
+        return .Some(CalDate { info, month: f.month, day: f.day })
+    }
+    let days = iso_days(f)
+    let .Some(info) = cal_find_year(cal, days, false) else { return .None }
+    let day = (days - info.start).to_i32() + 1
+    for i in 0..info.months.to_u64() {
+        if day <= info.lengths[i] { return .Some(CalDate { info, month: i.to_i32() + 1, day }) }
+        day -= info.lengths[i]
+    }
+    .None
+}
+
+fn Vm.cal_date(mut vm: Vm, f: IsoDateTime) -> CalDate fails { Stop } {
+    let .Some(date) = cal_project(f) else { fail vm.error(.Range, "date outside calendar range") }
+    date
+}
+
+fn cal_iso(cal: u8, y: CalYear, month: i32, day: i32) -> IsoDateTime {
+    let days = y.start + day.to_i64() - 1
+    for i in 0..(month - 1).to_u64() { days += y.lengths[i].to_i64() }
+    let date = std.time.civil_from_days(days)
+    IsoDateTime { calendar: cal, year: date.year, month: date.month.to_i32(), day: date.day.to_i32() }
+}
+
+/// Month codes are stable across years. Negative numbers denote leap codes,
+/// e.g. -5 for Hebrew M05L. A zero field means no code was supplied.
+fn CalDate.code(d: CalDate) -> i32 {
+    let leap = d.info.leap_month
+    if leap == 0 || d.month < leap { return d.month }
+    if d.month == leap { 1 - leap } else { d.month - 1 }
+}
+
+/// Compare codes before constraining the anniversary. M04L sorts between
+/// M04 and M05 even when the other year has no leap month.
+fn CalDate.month_order(d: CalDate) -> i32 {
+    let code = d.code()
+    if code < 0 { -2 * code + 1 } else { 2 * code }
+}
+
+fn cal_month(cal: u8, y: CalYear, code: i32, reject: bool) -> Option<i32> {
+    let m = code.abs()
+    if m < 1 || m > y.months || m == 13 && cal >= CAL_HEBREW { return .None }
+    if code < 0 {
+        if cal < CAL_HEBREW || cal == CAL_HEBREW && m != 5 { return .None }
+        if y.leap_month == m + 1 { return .Some(m + 1) }
+        if reject { return .None }
+        // Adar I falls forward to Adar, while a missing Chinese or Korean
+        // leap month falls back to the corresponding ordinary month.
+        if cal == CAL_HEBREW { return .Some(6) }
+    }
+    .Some(if y.leap_month != 0 && m >= y.leap_month { m + 1 } else { m })
+}
+
+fn cal_era(cal: u8, d: CalDate) -> (str, i32) {
+    let y = d.info.year
+    if cal == CAL_JAPANESE && y >= 1873 {
+        let date = y.to_i64() * 10000 + d.month.to_i64() * 100 + d.day.to_i64()
+        if date >= 20190501 { return ("reiwa", y - 2018) }
+        if date >= 19890108 { return ("heisei", y - 1988) }
+        if date >= 19261225 { return ("showa", y - 1925) }
+        if date >= 19120730 { return ("taisho", y - 1911) }
+        return ("meiji", y - 1867)
+    }
+    match cal {
+        CAL_GREGORY | CAL_JAPANESE => if y > 0 { ("ce", y) } else { ("bce", 1 - y) }
+        CAL_ROC => if y > 0 { ("roc", y) } else { ("broc", 1 - y) }
+        CAL_BUDDHIST => ("be", y)
+        CAL_COPTIC | CAL_HEBREW => ("am", y)
+        CAL_ETHIOPIC => if y > 0 { ("am", y) } else { ("aa", y + 5500) }
+        CAL_ETHIOAA => ("aa", y)
+        CAL_INDIAN => ("shaka", y)
+        CAL_PERSIAN => ("ap", y)
+        CAL_ISLAMIC_CIVIL | CAL_ISLAMIC_TBLA | CAL_ISLAMIC_UMALQURA => if y > 0 { ("ah", y) } else { ("bh", 1 - y) }
+        _ => ("", 0)
+    }
+}
+
+/// An era and eraYear resolve to an arithmetic year. The resulting date can
+/// lie outside that era even with overflow reject, notably in Japan.
+fn cal_era_year(cal: u8, era: str, n: i32) -> Option<i32> {
+    if n < -310000 || n > 310000 { return .None }
+    if cal == CAL_JAPANESE {
+        match era {
+            "reiwa" => return .Some(n + 2018)
+            "heisei" => return .Some(n + 1988)
+            "showa" => return .Some(n + 1925)
+            "taisho" => return .Some(n + 1911)
+            "meiji" => return .Some(n + 1867)
+            _ => {}
+        }
+    }
+    if cal == CAL_GREGORY || cal == CAL_JAPANESE {
+        if era == "ce" || era == "ad" { return .Some(n) }
+        if era == "bce" || era == "bc" { return .Some(1 - n) }
+    }
+    if cal == CAL_ETHIOPIC && era == "aa" { return .Some(n - 5500) }
+    if cal == CAL_ROC && era == "broc" { return .Some(1 - n) }
+    if cal >= CAL_ISLAMIC_CIVIL && cal <= CAL_ISLAMIC_UMALQURA && era == "bh" { return .Some(1 - n) }
+    let positive = ["", "ce", "be", "roc", "ce", "am", "am", "aa", "shaka", "ap", "ah", "ah", "ah", "am"]
+    if cal > 0 && cal < CAL_CHINESE && positive[cal.to_u64()] == era { return .Some(n) }
+    .None
+}

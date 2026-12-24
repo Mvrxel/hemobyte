@@ -1,0 +1,133 @@
+/// Intl.RelativeTimeFormat, family 47. The first four slots follow resolvedOptions order.
+namespace hb
+
+priv const RELATIVE: u8 = 47
+priv const UNITS: [str; 8] = ["second", "minute", "hour", "day", "week", "month", "quarter", "year"]
+priv const RELATIVE_STYLES: [str; 3] = ["long", "short", "narrow"]
+priv const RELATIVE_NUMERIC: [str; 2] = ["always", "auto"]
+
+fn intl_relative_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    let base = RELATIVE.to_u16() << 8
+    vm.native(proto, "format", 2, base | 1)?
+    vm.native(proto, "formatToParts", 2, base | 2)?
+    vm.native(proto, "resolvedOptions", 0, base | 3)?
+}
+
+/// Follow NumberFormat's locale fallback chain through the CLDR root (und).
+priv fn relative_locale(locale: str) -> u64 {
+    let .Some(tag) = parse_intl_tag(locale) else { assert false; return 0 }
+    for key in intl_fallbacks(tag.base_name()) {
+        if tag_lookup(RELATIVE_LOCALES, key) is .Some(row) { return std.num.parse_u64(row) ?? 0 }
+    }
+    assert false
+    0
+}
+
+priv fn Vm.relative_new(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "constructor requires 'new'") }
+    let fallback = vm.protos.intl[7]
+    let proto = vm.new_proto(c.new_target, fallback)?
+    vm.root(proto)
+    let requested = vm.intl_locales(vm.arg(c, 0))?
+    let arg = vm.arg(c, 1)
+    let options = if arg == UNDEF { vm.new_object(.Object, NULL)? } else { vm.to_object(arg)? }
+    vm.root(options)
+    let _ = vm.intl_option(options, "localeMatcher", ["best fit", "lookup"])?
+    let nu = vm.intl_numbering_option(options)?
+    let (locale, system) = intl_resolve_numbering(requested, nu)
+    let style = vm.intl_option(options, "style", RELATIVE_STYLES)? ?? 0
+    let numeric = vm.intl_option(options, "numeric", RELATIVE_NUMERIC)? ?? 0
+    let row = Value.int(relative_locale(locale).to_i32())
+    let slots = [vm.intl_text(locale)?, Value.int(style.to_i32()), Value.int(numeric.to_i32()), vm.intl_text(system)?, row]
+    vm.new_intl(RELATIVE, proto, slots)?
+}
+
+/// Only scan the selected row of the generated table, never the entire locale data.
+priv fn relative_field(row: u64, column: u64) -> str {
+    let start = row
+    for _ in 0u64..column {
+        while RELATIVE_DATA.byte(start) != '|' { start += 1 }
+        start += 1
+    }
+    let end = start
+    while RELATIVE_DATA.byte(end) != '|' && RELATIVE_DATA.byte(end) != '\n' { end += 1 }
+    RELATIVE_DATA[start..end].clone()
+}
+
+priv fn relative_pattern(row: u64, auto: bool, locale: str, x: f64) -> str {
+    // Literal offsets are exact: never round 0.9999 into tomorrow.
+    if auto && x >= -2.0 && x <= 3.0 && x == x.trunc() {
+        let literal = relative_field(row, (x + 2.0).to_u64())
+        if !literal.is_empty() { return move literal }
+    }
+    // Negative zero uses the past tense, but the numeric part is unsigned.
+    let base = if x.to_bits() >> 63 != 0 { 6u64 } else { 12u64 }
+    let category = intl_cardinal(locale, x.abs())
+    let forms = ["other", "one", "two", "few", "many", "zero"]
+    for i in 1u64..forms.len() {
+        if forms[i] != category { continue }
+        let form = relative_field(row, base + i)
+        if !form.is_empty() { return move form }
+        break
+    }
+    relative_field(row, base)
+}
+
+priv fn Vm.relative_part(mut vm: Vm, kind: str, value: str, unit: Value) -> Value fails { Stop } {
+    let part = vm.new_object(.Object, vm.protos.object)?
+    vm.intl_put_text(part, "type", kind)?
+    vm.intl_put_text(part, "value", value)?
+    if unit != UNDEF { vm.constant(part, "unit", unit, PF_DATA)? }
+    part
+}
+
+/// Auto words and some numeric forms (e.g. Arabic dual) have no {0} placeholder.
+priv fn Vm.relative_render(mut vm: Vm, pattern: str, locale: str, system: str, x: f64, unit: str, parts: bool) -> Value fails { Stop } {
+    let pieces = pattern.split("{0}")
+    if pieces.len() == 1 {
+        if !parts { return vm.intl_text(pattern)? }
+        return vm.new_array([vm.relative_part("literal", pattern, UNDEF)?])?
+    }
+    let number = intl_number_parts(locale, system, x.abs())
+    if !parts {
+        let s = pieces[0].clone()
+        for (_, value) in number { s.push(value) }
+        s.push(pieces[1])
+        return vm.intl_text(s)?
+    }
+    let out: Vec<Value> = Vec.with_capacity(number.len() + 2)
+    if !pieces[0].is_empty() { out.push(vm.relative_part("literal", pieces[0], UNDEF)?) }
+    let u = vm.intl_text(unit)?
+    for (kind, value) in number { out.push(vm.relative_part(kind, value, u)?) }
+    if !pieces[1].is_empty() { out.push(vm.relative_part("literal", pieces[1], UNDEF)?) }
+    vm.new_array(move out)?
+}
+
+fn intl_relative_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { return vm.relative_new(c)? }
+    let locale = vm.intl_slot(c.this, RELATIVE, 0)?
+    let style = vm.intl_slot(c.this, RELATIVE, 1)?.as_int().to_u64()
+    let numeric = vm.intl_slot(c.this, RELATIVE, 2)?.as_int().to_u64()
+    let system = vm.intl_slot(c.this, RELATIVE, 3)?
+    if index == 3 {
+        let result = vm.new_object(.Object, vm.protos.object)?
+        vm.constant(result, "locale", locale, PF_DATA)?
+        vm.intl_put_text(result, "style", RELATIVE_STYLES[style])?
+        vm.intl_put_text(result, "numeric", RELATIVE_NUMERIC[numeric])?
+        vm.constant(result, "numberingSystem", system, PF_DATA)?
+        return result
+    }
+    let x = vm.to_number(vm.arg(c, 0))?
+    let unit = vm.intl_string(vm.arg(c, 1))?
+    if !x.is_finite() { fail vm.error(.Range, "invalid time value") }
+    for i in 0u64..UNITS.len() {
+        let name = UNITS[i]
+        if unit != name && unit != "${name}s" { continue }
+        let row = vm.intl_slot(c.this, RELATIVE, 4)?.as_int().to_u64()
+        let field = std.num.parse_u64(relative_field(row, style * UNITS.len() + i)) ?? 0
+        let tag = vm.intl_string(locale)?
+        let pattern = relative_pattern(field, numeric == 1, tag, x)
+        return vm.relative_render(pattern, tag, vm.intl_string(system)?, x, name, index == 2)?
+    }
+    fail vm.error(.Range, "invalid relative time unit")
+}

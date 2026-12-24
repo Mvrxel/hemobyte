@@ -1,0 +1,139 @@
+/// Intl.DisplayNames, family 49. Private slots: locale, style, type, fallback,
+/// languageDisplay and the index of the locale's name table.
+namespace hb
+
+priv const DISPLAY_BASE: u16 = 49u16 << 8
+priv const DISPLAY_TYPES: [str; 6] = ["language", "region", "script", "currency", "calendar", "dateTimeField"]
+priv const DISPLAY_STYLES: [str; 3] = ["long", "short", "narrow"]
+priv const DISPLAY_FALLBACKS: [str; 2] = ["code", "none"]
+priv const DISPLAY_LANGUAGES: [str; 2] = ["dialect", "standard"]
+priv const DISPLAY_TABLES: [str; 3] = [DISPLAY_EN, DISPLAY_FR, ""]
+
+fn intl_display_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    vm.native(proto, "of", 1, DISPLAY_BASE | 1)?
+    vm.native(proto, "resolvedOptions", 0, DISPLAY_BASE | 2)?
+}
+
+priv fn Vm.display_option(mut vm: Vm, opts: Value, name: str, choices: [str]) -> Value needs { hb.Host } fails { Stop } {
+    let value = vm.get(opts, vm.key_of(name)?)?
+    if value == UNDEF {
+        if name == "type" { fail vm.error(.Type, "type option is required") }
+        return Value.int(0)
+    }
+    let s = vm.intl_string(value)?
+    for i in 0..choices.len() {
+        if s == choices[i] { return Value.int(i.to_i32()) }
+    }
+    fail vm.error(.Range, "invalid $name option")
+}
+
+priv fn Vm.display_constructor(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "must be called with new") }
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[9])?
+    vm.root(proto)
+    let requested = vm.intl_locales(vm.arg(c, 0))?
+    let opts = vm.arg(c, 1)
+    if !opts.is_obj() { fail vm.error(.Type, "options must be an object") }
+    let _ = vm.display_option(opts, "localeMatcher", ["best fit", "lookup"])?
+    let locale = intl_lookup(requested)
+    let style = vm.display_option(opts, "style", DISPLAY_STYLES)?
+    let kind = vm.display_option(opts, "type", DISPLAY_TYPES)?
+    let fallback = vm.display_option(opts, "fallback", DISPLAY_FALLBACKS)?
+    let language = vm.display_option(opts, "languageDisplay", DISPLAY_LANGUAGES)?
+    // QuickJS has only English and French display data. Other resolved languages
+    // still validate codes and respect fallback rather than returning English names.
+    let table = if locale == "en" || locale.starts_with("en-") { 0i32 }
+        else if locale == "fr" || locale.starts_with("fr-") { 1i32 } else { 2i32 }
+    let tag = vm.new_text(.Latin1(std.bytes.of_str(locale)))?
+    vm.new_intl(49, proto, [tag, style, kind, fallback, language, Value.int(table)])?
+}
+
+priv fn display_label(rows: str, style: u64, key: str) -> Option<str> {
+    let prefixes: [str; 3] = ["", "+", "~"]
+    let width = style
+    loop {
+        if tag_lookup(rows, "${prefixes[width]}$key") is .Some(label) {
+            return .Some(std.text.replace(label, "_", " "))
+        }
+        if width == 0 { return .None }
+        width -= 1
+    }
+}
+
+/// The two data locales share CLDR's "{0} ({1})" and "{0}, {1}" patterns.
+/// A dialect label already includes its script or region. Append only the
+/// qualifiers not included in the name.
+priv fn display_language(rows: str, style: u64, tag: IntlTag, dialect: bool) -> Option<str> {
+    let name: Option<str> = .None
+    if dialect && (!tag.script.is_empty() || !tag.territory.is_empty()) {
+        let base = tag.language.clone()
+        if !tag.script.is_empty() { base.push("-${tag.script}") }
+        if !tag.territory.is_empty() { base.push("-${tag.territory}") }
+        name = display_label(rows, style, "L$base")
+    }
+    let details: Vec<str> = []
+    if name.is_none() {
+        name = display_label(rows, style, "L${tag.language}")
+        if !tag.script.is_empty() { details.push(display_label(rows, style, "S${tag.script}")?) }
+        if !tag.territory.is_empty() { details.push(display_label(rows, style, "R${tag.territory}")?) }
+    }
+    if tag.variants.is_empty() && details.is_empty() { return move name }
+    let language = name?
+    for variant in tag.variants { details.push(display_label(rows, style, "V$variant")?) }
+    let qualifiers = std.text.join(details, ", ")
+    .Some("$language ($qualifiers)")
+}
+
+priv fn display_code(kind: u64, code: str) -> Option<str> {
+    match kind {
+        1 if tag_region(code) => .Some(tag_case(code, 2))
+        2 if tag_script(code) => .Some(tag_case(code, 1))
+        3 if code.len() == 3 && tag_language(code) => .Some(tag_case(code, 3))
+        4 => {
+            let parts = tag_tokens(code)?
+            for part in parts { if part.len() < 3 { return .None } }
+            .Some(tag_case(code, 0))
+        }
+        5 => if tag_lookup(DISPLAY_EN, "D$code").is_some() { .Some(code.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn Vm.display_result(mut vm: Vm, label: Option<str>, code: str, fallback: u64) -> Value fails { Stop } {
+    if label is .Some(name) { return vm.new_text(Text.compact(std.utf16.utf8_to_utf16(name)))? }
+    if fallback == 1 { return UNDEF }
+    vm.new_text(.Latin1(std.bytes.of_str(code)))?
+}
+
+fn intl_display_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { return vm.display_constructor(c)? }
+    let style = vm.intl_slot(c.this, 49, 1)?.as_int().to_u64()
+    let kind = vm.intl_slot(c.this, 49, 2)?.as_int().to_u64()
+    let fallback = vm.intl_slot(c.this, 49, 3)?.as_int().to_u64()
+    let language = vm.intl_slot(c.this, 49, 4)?.as_int().to_u64()
+    if index == 2 {
+        let options = vm.new_object(.Object, vm.protos.object)?
+        vm.constant(options, "locale", vm.intl_slot(c.this, 49, 0)?, PF_DATA)?
+        vm.constant(options, "style", vm.key_text(vm.key_of(DISPLAY_STYLES[style])?), PF_DATA)?
+        vm.constant(options, "type", vm.key_text(vm.key_of(DISPLAY_TYPES[kind])?), PF_DATA)?
+        vm.constant(options, "fallback", vm.key_text(vm.key_of(DISPLAY_FALLBACKS[fallback])?), PF_DATA)?
+        if kind == 0 {
+            vm.constant(options, "languageDisplay", vm.key_text(vm.key_of(DISPLAY_LANGUAGES[language])?), PF_DATA)?
+        }
+        return options
+    }
+    let rows = DISPLAY_TABLES[vm.intl_slot(c.this, 49, 5)?.as_int().to_u64()]
+    let raw = vm.intl_string(vm.arg(c, 0))?
+    if kind == 0 {
+        let tag = parse_intl_tag(raw) ?? fail vm.error(.Range, "invalid language code")
+        if !tag.extensions.is_empty() || !tag.private_use.is_empty() || !tag.attributes.is_empty() || tag.keywords.len() != 0 {
+            fail vm.error(.Range, "invalid language code")
+        }
+        return vm.display_result(display_language(rows, style, tag, language == 0), tag.base_name(), fallback)?
+    }
+    let code = display_code(kind, raw) ?? fail vm.error(.Range, "invalid ${DISPLAY_TYPES[kind]} code")
+    let keys: [str; 6] = ["L", "R", "S", "M", "C", "D"]
+    // Calendar aliases share a label, but the fallback preserves the lowercased input.
+    let lookup = if kind == 4 { tag_type("ca", code) } else { code.clone() }
+    vm.display_result(display_label(rows, style, "${keys[kind]}$lookup"), code, fallback)?
+}

@@ -99,7 +99,8 @@ pub fn temporal_duration_call(mut vm: Vm, index: u8, c: Call) -> Value needs { h
         20 => vm.dur_round(mut d, arg)?
         21 => return vm.dur_total(d, arg)?
         22 => return vm.dur_to_string(d, arg)?
-        23 | 24 => return vm.dur_string(d, -1)?
+        23 => return vm.dur_string(d, -1)?
+        24 => return vm.intl_duration_locale(c, d)?
         _ => fail vm.error(.Type, "cannot convert Temporal.Duration to a primitive")
     }
     vm.dur_valid(d)?
@@ -352,7 +353,9 @@ priv fn Vm.dur_origin(mut vm: Vm, date: IsoDateTime, tz: Option<(Value, i64)>, u
     }
     if !iso_valid_epoch(ms, sub) { fail vm.error(.Range, "invalid relative instant") }
     let offset = vm.zone_at(zone, hint, ms)?
-    DurOrigin { date: iso_from_epoch(ms + offset / 1000000, sub), zone, offset }
+    let local = iso_from_epoch(ms + offset / 1000000, sub)
+    local.calendar = date.calendar
+    DurOrigin { date: local, zone, offset }
 }
 
 priv fn Vm.dur_relative(mut vm: Vm, options: Value) -> Option<DurOrigin> needs { hb.Host } fails { Stop } {
@@ -367,7 +370,7 @@ priv fn Vm.dur_relative(mut vm: Vm, options: Value) -> Option<DurOrigin> needs {
     }
     if v.is_str() {
         let .Some(p) = temporal_parse(vm.temporal_string(v)?) else { fail vm.error(.Range, "invalid relativeTo") }
-        if !pd_calendar_valid(p.calendar) { fail vm.error(.Range, "invalid calendar") }
+        p.iso.calendar = vm.cal_annotation(p.calendar)?
         let zone: Option<(Value, i64)> = .None
         if !p.zone.is_empty() {
             let name = vm.new_text(.Latin1(std.bytes.of_str(p.zone)))?
@@ -390,20 +393,15 @@ priv fn Vm.dur_clock_field(mut vm: Vm, v: Value, name: str, max: i32) -> i32 nee
 
 /// PrepareCalendarFields reads clock fields even for a plain relative date.
 priv fn Vm.dur_relative_fields(mut vm: Vm, v: Value) -> DurOrigin needs { hb.Host } fails { Stop } {
-    if !pd_has_calendar(vm, v) {
-        let calendar = vm.temporal_field(v, "calendar")?
-        if calendar != UNDEF { vm.iso_calendar_like(calendar)? }
-    }
+    let fields = CalFields { cal: vm.cal_bag_id(v)? }
     let date = IsoDateTime {}
-    let day = vm.temporal_field(v, "day")?
-    if day != UNDEF { date.day = vm.iso_date_positive(day)? }
+    vm.cal_read_day(v, mut fields)?
+    vm.cal_read_era(v, mut fields)?
     date.hour = vm.dur_clock_field(v, "hour", 23)?
     date.microsecond = vm.dur_clock_field(v, "microsecond", 999)?
     date.millisecond = vm.dur_clock_field(v, "millisecond", 999)?
     date.minute = vm.dur_clock_field(v, "minute", 59)?
-    let month = vm.temporal_field(v, "month")?
-    if month != UNDEF { date.month = vm.iso_date_positive(month)? }
-    let code = vm.pd_month_code(vm.temporal_field(v, "monthCode")?)?
+    vm.cal_read_month(v, mut fields)?
     date.nanosecond = vm.dur_clock_field(v, "nanosecond", 999)?
     let offset: DurOffset = .Wall
     let field = vm.temporal_field(v, "offset")?
@@ -417,17 +415,10 @@ priv fn Vm.dur_relative_fields(mut vm: Vm, v: Value) -> DurOrigin needs { hb.Hos
     date.second = vm.dur_clock_field(v, "second", 59)?
     let tz = vm.temporal_field(v, "timeZone")?
     let zone: Option<(Value, i64)> = if tz == UNDEF { .None } else { .Some(vm.temporal_zone(tz)?) }
-    let year = vm.temporal_field(v, "year")?
-    if year != UNDEF { date.year = vm.iso_date_integer(year)? }
-    if year == UNDEF || day == UNDEF || (month == UNDEF && code == 0) { fail vm.error(.Type, "incomplete relative date") }
-    if code != 0 {
-        if code < 1 || code > 12 || (month != UNDEF && date.month != code) { fail vm.error(.Range, "invalid monthCode") }
-        date.month = code
-    }
-    date.month = std.num.min(date.month, 12)
-    if date.year < -271821 || date.year > 275760 { fail vm.error(.Range, "invalid year") }
-    date.day = std.num.min(date.day, pd_month_days(date.year, date.month))
-    vm.dur_origin(date, zone, offset)?
+    vm.cal_read_year(v, mut fields, T_DATE)?
+    let result = vm.cal_resolve(fields, .None, T_DATE, false)?
+    pt_set(mut result, pt_parts(date))
+    vm.dur_origin(result, zone, offset)?
 }
 
 priv fn dur_days(n: i64) -> std.bigint.BigInt {
@@ -453,8 +444,7 @@ priv fn Vm.dur_elapsed(mut vm: Vm, d: [f64; 10], relative: Option<DurOrigin>, co
     let ns = dur_ns(d, 3)
     if dur_largest(d) < 3 {
         let .Some(o) = relative else { fail vm.error(.Range, "relativeTo required") }
-        let months = d[0].to_i64() * 12 + d[1].to_i64()
-        let .Some(end) = iso_add_date(o.date, months, d[2].to_i64() * 7, false) else { fail vm.error(.Range, "relative date out of range") }
+        let .Some(end) = cal_add_date(o.date, d[0].to_i64(), d[1].to_i64(), d[2].to_i64() * 7, false) else { fail vm.error(.Range, "relative date out of range") }
         ns = ns.add(dur_days(iso_days(end) - iso_days(o.date)))
         if ns.abs() >= std.bigint.BigInt.from_i64(1000000000).shl(53) { fail vm.error(.Range, "duration time out of range") }
     }
@@ -472,8 +462,8 @@ priv fn Vm.dur_elapsed(mut vm: Vm, d: [f64; 10], relative: Option<DurOrigin>, co
 priv fn Vm.dur_split(mut vm: Vm, o: DurOrigin, ns: std.bigint.BigInt, largest: u64) -> ([i64; 4], std.bigint.BigInt) fails { Stop } {
     if o.zone == UNDEF {
         let (days, rest) = vm.dur_div(ns, std.bigint.BigInt.from_i64(T_DAY_NS))?
-        let .Some(end) = iso_add_date(o.date, 0, days.to_i64_wrapping(), false) else { fail vm.error(.Range, "date out of range") }
-        return (iso_date_difference(o.date, end, largest.to_u8()), move rest)
+        let .Some(end) = cal_add_date(o.date, 0, 0, days.to_i64_wrapping(), false) else { fail vm.error(.Range, "date out of range") }
+        return (cal_difference(o.date, end, largest.to_u8()), move rest)
     }
     let (q, r) = vm.dur_div(dur_epoch(o).add(ns), std.bigint.BigInt.from_i64(1000000))?
     let rem = r.to_i64_wrapping()
@@ -484,9 +474,9 @@ priv fn Vm.dur_split(mut vm: Vm, o: DurOrigin, ns: std.bigint.BigInt, largest: u
     let max = if ns.is_neg() { 1i64 } else { 2i64 }
     let correction = if (iso_time_ns(end) - iso_time_ns(o.date)) * direction > 0 { 1i64 } else { 0i64 }
     while correction <= max {
-        let .Some(day) = iso_add_date(end, 0, correction * direction, false) else { fail vm.error(.Range, "date out of range") }
+        let .Some(day) = cal_add_date(end, 0, 0, correction * direction, false) else { fail vm.error(.Range, "date out of range") }
         let rest = ns.sub(vm.dur_wall(o, day)?)
-        if rest.is_zero() || rest.is_neg() == ns.is_neg() { return (iso_date_difference(o.date, day, largest.to_u8()), move rest) }
+        if rest.is_zero() || rest.is_neg() == ns.is_neg() { return (cal_difference(o.date, day, largest.to_u8()), move rest) }
         correction += 1
     }
     fail vm.error(.Range, "invalid zoned difference")
@@ -503,7 +493,7 @@ priv fn Vm.dur_wall(mut vm: Vm, o: DurOrigin, day: IsoDateTime) -> std.bigint.Bi
 }
 
 priv fn Vm.dur_boundary(mut vm: Vm, o: DurOrigin, date: [i64; 4]) -> std.bigint.BigInt fails { Stop } {
-    let .Some(end) = iso_add_date(o.date, date[0] * 12 + date[1], date[2] * 7 + date[3], false) else {
+    let .Some(end) = cal_add_date(o.date, date[0], date[1], date[2] * 7 + date[3], false) else {
         fail vm.error(.Range, "calendar boundary out of range")
     }
     if o.zone != UNDEF { return vm.dur_wall(o, end)? }

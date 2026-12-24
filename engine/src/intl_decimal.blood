@@ -1,0 +1,404 @@
+/// Exact decimals, and the digit options that Intl.NumberFormat and Intl.PluralRules share:
+/// ToIntlMathematicalValue, SetNumberFormatDigitOptions and FormatNumericToString of ECMA-402.
+namespace hb
+
+@derive(Copy, Eq)
+enum DecimalKind { Finite, Infinity, Nan }
+
+/// digits * 10^exponent. The digits are ASCII without zeros at either end, so zero has none.
+struct Decimal { kind: DecimalKind = .Finite, negative: bool = false, digits: Vec<u8> = [], exponent: i64 = 0 }
+
+@derive(Copy, Eq)
+enum RoundingMode { Ceil, Floor, Expand, Trunc, HalfCeil, HalfFloor, HalfExpand, HalfTrunc, HalfEven }
+/// Which limits apply: one of the two pairs, or whichever of them keeps more or less precision.
+@derive(Copy, Eq)
+enum Rounding { Fraction, Significant, More, Less }
+@derive(Copy, Eq)
+enum Notation { Standard, Scientific, Engineering, Compact }
+
+@derive(Copy)
+struct DigitOptions {
+    min_int: u32 = 1, min_frac: u32 = 0, max_frac: u32 = 3, min_sig: u32 = 1, max_sig: u32 = 21
+    kind: Rounding = .Fraction, increment: u32 = 1, mode: RoundingMode = .HalfExpand
+    strip: bool = false      // trailingZeroDisplay: "stripIfInteger"
+}
+
+const DIGIT_SLOTS: u64 = 9
+priv const ROUNDING_NAMES: [str; 9] = ["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"]
+priv const ROUNDING_MODES: [RoundingMode; 9] = [.Ceil, .Floor, .Expand, .Trunc, .HalfCeil, .HalfFloor, .HalfExpand, .HalfTrunc, .HalfEven]
+priv const ROUNDING_KINDS: [Rounding; 4] = [.Fraction, .Significant, .More, .Less]
+priv const PRIORITIES: [str; 3] = ["auto", "morePrecision", "lessPrecision"]
+priv const TRAILING_ZEROS: [str; 2] = ["auto", "stripIfInteger"]
+priv const INCREMENTS: [u32; 15] = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000]
+
+/// The exact value of a numeric literal: digits with an optional sign, point and exponent. Skips any other character.
+fn Decimal.from_text(s: [u8]) -> Decimal {
+    let d = Decimal {}
+    let point = false
+    let i = 0u64
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == '-' { d.negative = true }
+        else if c == '.' { point = true }
+        else if std.text.is_ascii_digit(c) {
+            if point { d.exponent -= 1 }
+            if c != '0' || d.digits.len() != 0 { d.digits.push(c) }
+        } else if c == 'e' || c == 'E' {
+            let minus = i < s.len() && s[i] == '-'
+            let e = 0i64
+            while i < s.len() {
+                if std.text.is_ascii_digit(s[i]) { e = e * 10 + (s[i] - '0').to_i64() }
+                i += 1
+            }
+            d.exponent += if minus { -e } else { e }
+        }
+    }
+    while d.digits.len() != 0 && d.digits[d.digits.len() - 1] == '0' {
+        let _ = d.digits.pop() ?? '0'
+        d.exponent += 1
+    }
+    if d.digits.is_empty() { d.exponent = 0 }
+    move d
+}
+
+priv fn decimal_text(t: Text) -> Decimal {
+    match t {
+        .Latin1(bytes) => Decimal.from_text(bytes)
+        .Utf16(units) => {
+            let bytes: Vec<u8> = Vec.with_capacity(units.len())
+            for u in units { if u < 128 { bytes.push(u.to_u8()) } }
+            Decimal.from_text(bytes)
+        }
+    }
+}
+
+/// The shortest digits that read back as value. -0 keeps its sign.
+fn Decimal.from_number(value: f64) -> Decimal {
+    let negative = value.to_bits() >> 63 == 1
+    if value.is_nan() { return Decimal { kind: .Nan } }
+    if !value.is_finite() { return Decimal { kind: .Infinity, negative } }
+    let d = decimal_text(num_to_text(value))
+    d.negative = negative
+    move d
+}
+
+fn Decimal.is_zero(d: Decimal) -> bool { d.kind == .Finite && d.digits.is_empty() }
+/// The power of ten of the first digit. Precondition: d is finite and not zero.
+fn Decimal.magnitude(d: Decimal) -> i64 { d.digits.len().to_i64() + d.exponent - 1 }
+
+/// ToIntlMathematicalValue. Strings and BigInts keep every digit.
+fn Vm.intl_decimal(mut vm: Vm, v: Value) -> Decimal needs { hb.Host } fails { Stop } {
+    let p = if v.is_obj() { vm.to_primitive(v, 1)? } else { v }
+    if p.is_big() {
+        let t = big_to_text(vm.heap.big(p), 10) catch { e => fail vm.error(.Range, e.message()) }
+        return decimal_text(t)
+    }
+    if !p.is_str() { return Decimal.from_number(vm.to_number(p)?) }
+    // The nearest Number decides whether the text is a number at all, and which values are infinite or zero.
+    let x = text_to_num(vm.text(p))
+    if x.is_nan() || !x.is_finite() || x == 0.0 { return Decimal.from_number(x) }
+    let prefixed = try { big_parse(vm.text(p))? } catch { _ => return decimal_text(vm.text(p)) }
+    decimal_text(big_to_text(prefixed, 10) catch { e => fail vm.error(.Range, e.message()) })
+}
+
+// Rounding
+
+/// Add n to a whole number. Its digits may start with zeros.
+priv fn digits_add(mut digits: Vec<u8>, n: u32) {
+    let carry = n
+    let i = digits.len()
+    while carry != 0 && i != 0 {
+        i -= 1
+        carry += (digits[i] - '0').to_u32()
+        digits[i] = '0' + (carry % 10).to_u8()
+        carry /= 10
+    }
+    if carry == 0 { return }
+    let out: Vec<u8> = []
+    out.push_u64(carry.to_u64())
+    for c in digits { out.push(c) }
+    digits = move out
+}
+
+/// The whole number n, without leading zeros, for which n * 10^place is x rounded to a multiple of increment * 10^place.
+priv fn Decimal.round(x: Decimal, place: i64, increment: u32, mode: RoundingMode) -> Vec<u8> {
+    let whole = std.num.max(x.digits.len().to_i64() + x.exponent - place, 0)
+    let out: Vec<u8> = Vec.with_capacity(whole.to_u64() + 1)
+    // The remainder and the parity of the quotient on division by increment, by long division.
+    let rest = 0u32
+    let odd = false
+    for i in 0..whole.to_u64() {
+        let c = if i < x.digits.len() { x.digits[i] } else { '0' }
+        out.push(c)
+        rest = rest * 10 + (c - '0').to_u32()
+        odd = rest / increment & 1 == 1
+        rest %= increment
+    }
+    // What lies beyond place, against half a unit there: 0 for nothing, 1 for less, 2 for half and 3 for more.
+    let tail = 0u32
+    if x.digits.len() > whole.to_u64() {
+        let c = x.digits[whole.to_u64()]
+        tail = if x.digits.len().to_i64() + x.exponent < place || c < '5' { 1 }
+            else if c == '5' && x.digits.len() == whole.to_u64() + 1 { 2 } else { 3 }
+    }
+    // The same for the whole remainder against half an increment.
+    let twice = rest * 2
+    let side = if rest == 0 && tail == 0 { 0u32 }
+        else if twice + 1 == increment { std.num.max(tail, 1) }
+        else if twice < increment { 1 }
+        else if twice == increment && tail == 0 { 2 } else { 3 }
+    let up = side != 0 && match mode {
+        .Ceil => !x.negative
+        .Floor => x.negative
+        .Expand => true
+        .Trunc => false
+        _ if side != 2 => side == 3
+        .HalfCeil => !x.negative
+        .HalfFloor => x.negative
+        .HalfExpand => true
+        .HalfTrunc => false
+        .HalfEven => odd
+    }
+    if up { digits_add(mut out, increment - rest) }
+    else if rest != 0 {
+        // out ends in rest modulo increment, so this never borrows past the first digit.
+        let borrow = rest
+        let i = out.len()
+        while borrow != 0 {
+            i -= 1
+            let digit = (out[i] - '0').to_u32()
+            let take = borrow % 10
+            borrow /= 10
+            if digit < take { digit += 10; borrow += 1 }
+            out[i] = '0' + (digit - take).to_u8()
+        }
+    }
+    let zeros = 0u64
+    while zeros < out.len() && out[zeros] == '0' { zeros += 1 }
+    out.slice(zeros, out.len())
+}
+
+/// n * 10^place as text with a digit before the point, dropping up to cut zeros from the end of the fraction.
+priv fn digits_text(n: [u8], place: i64, cut: u32) -> str {
+    let out: Vec<u8> = Vec.with_capacity(n.len() + 8)
+    if place >= 0 {
+        for c in n { out.push(c) }
+        if n.len() == 0 { out.push('0') } else { for _ in 0..place { out.push('0') } }
+        return std.text.from_utf8(out) ?? ""
+    }
+    let frac = (-place).to_u64()
+    let whole = if n.len() > frac { n.len() - frac } else { 0u64 }
+    if whole == 0 { out.push('0') }
+    for i in 0..whole { out.push(n[i]) }
+    out.push('.')
+    for _ in n.len()..frac { out.push('0') }
+    for i in whole..n.len() { out.push(n[i]) }
+    let left = cut
+    while left != 0 && out[out.len() - 1] == '0' { let _ = out.pop() ?? '0'; left -= 1 }
+    if out[out.len() - 1] == '.' { let _ = out.pop() ?? '0' }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// ToRawFixed.
+priv fn DigitOptions.fixed(d: DigitOptions, x: Decimal) -> str {
+    let place = -d.max_frac.to_i64()
+    digits_text(x.round(place, d.increment, d.mode), place, d.max_frac - d.min_frac)
+}
+
+/// ToRawPrecision, and the place of its last digit before zeros were dropped.
+priv fn DigitOptions.precision(d: DigitOptions, x: Decimal) -> (str, i64) {
+    let cut = d.max_sig - d.min_sig
+    if x.is_zero() {
+        let place = 1 - d.max_sig.to_i64()
+        return (digits_text([], place, cut), place)
+    }
+    let place = x.magnitude() - d.max_sig.to_i64() + 1
+    let n = x.round(place, 1, d.mode)
+    if n.len() > d.max_sig.to_u64() {
+        // The carry made a power of ten with one digit too many.
+        let _ = n.pop() ?? '0'
+        place += 1
+    }
+    (digits_text(n, place, cut), place)
+}
+
+/// FormatNumericToString without the sign, such as "1.50" or "007". Precondition: x is finite.
+fn DigitOptions.text(d: DigitOptions, x: Decimal) -> str {
+    let text = if d.kind == .Fraction { d.fixed(x) } else {
+        let (precise, place) = d.precision(x)
+        // Digits further right are more precise, and equal places count as significant digits being the more precise.
+        let finer = place <= -d.max_frac.to_i64()
+        if d.kind == .Significant || finer == (d.kind == .More) { move precise } else { d.fixed(x) }
+    }
+    let whole = 0u64
+    while whole < text.len() && text.byte(whole) != '.' { whole += 1 }
+    if d.strip {
+        let end = text.len()
+        while end > whole + 1 && text.byte(end - 1) == '0' { end -= 1 }
+        if end <= whole + 1 { text = text[0..whole].clone() }
+    }
+    if whole >= d.min_int.to_u64() { return text }
+    let out = ""
+    for _ in whole..d.min_int.to_u64() { out.push("0") }
+    out.push(text)
+    out
+}
+
+/// The power of ten of the first digit of a FormatNumericToString result that is not zero, or None.
+fn digits_magnitude(text: str) -> Option<i64> {
+    let whole = 0u64
+    while whole < text.len() && text.byte(whole) != '.' { whole += 1 }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != '0' && c != '.' { return .Some(whole.to_i64() - i.to_i64() - if i < whole { 1 } else { 0 }) }
+    }
+    .None
+}
+
+// Options
+
+fn Vm.intl_get(mut vm: Vm, options: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
+    let key = vm.key_of(name)?
+    vm.get(options, key)?
+}
+
+/// GetOption for a string: the position of the option in names, or None when it is undefined.
+fn Vm.intl_option(mut vm: Vm, options: Value, name: str, names: [str]) -> Option<u64> needs { hb.Host } fails { Stop } {
+    let v = vm.intl_get(options, name)?
+    if v == UNDEF { return .None }
+    let s = vm.intl_string(v)?
+    for i in 0..names.len() { if names[i] == s { return .Some(i) } }
+    fail vm.error(.Range, "invalid ${name} option")
+}
+
+/// DefaultNumberOption for a value that is not undefined.
+priv fn Vm.digit_count(mut vm: Vm, v: Value, name: str, low: u32, high: u32) -> u32 needs { hb.Host } fails { Stop } {
+    let x = vm.to_number(v)?
+    if x.is_nan() || x < low.to_f64() || x > high.to_f64() { fail vm.error(.Range, "${name} out of range") }
+    x.to_u32()
+}
+
+/// SetNumberFormatDigitOptions. Precondition: options is a rooted object.
+fn Vm.intl_digit_options(mut vm: Vm, options: Value, min_frac: u32, max_frac: u32, notation: Notation) -> DigitOptions needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    let d = DigitOptions { min_frac, max_frac }
+    let v = vm.intl_get(options, "minimumIntegerDigits")?
+    if v != UNDEF { d.min_int = vm.digit_count(v, "minimumIntegerDigits", 1, 21)? }
+    // Read every option before converting these four.
+    let names: [str; 4] = ["minimumFractionDigits", "maximumFractionDigits", "minimumSignificantDigits", "maximumSignificantDigits"]
+    let values: [Value; 4] = [UNDEF; 4]
+    for i in 0..4 {
+        values[i] = vm.intl_get(options, names[i])?
+        vm.root(values[i])
+    }
+    v = vm.intl_get(options, "roundingIncrement")?
+    if v != UNDEF {
+        d.increment = vm.digit_count(v, "roundingIncrement", 1, 5000)?
+        let valid = false
+        for n in INCREMENTS { if n == d.increment { valid = true } }
+        if !valid { fail vm.error(.Range, "roundingIncrement out of range") }
+    }
+    d.mode = ROUNDING_MODES[vm.intl_option(options, "roundingMode", ROUNDING_NAMES)? ?? 6]
+    let priority = vm.intl_option(options, "roundingPriority", PRIORITIES)? ?? 0
+    d.strip = vm.intl_option(options, "trailingZeroDisplay", TRAILING_ZEROS)? == .Some(1)
+    if d.increment != 1 { d.max_frac = min_frac }
+
+    let has_sig = values[2] != UNDEF || values[3] != UNDEF
+    let has_frac = values[0] != UNDEF || values[1] != UNDEF
+    let need_sig = priority != 0 || has_sig
+    let need_frac = priority != 0 || !(has_sig || !has_frac && notation == .Compact)
+    if has_sig {
+        if values[2] != UNDEF { d.min_sig = vm.digit_count(values[2], names[2], 1, 21)? }
+        if values[3] != UNDEF { d.max_sig = vm.digit_count(values[3], names[3], d.min_sig, 21)? }
+    }
+    if need_frac && has_frac {
+        let low: Option<u32> = .None
+        let high: Option<u32> = .None
+        if values[0] != UNDEF { low = .Some(vm.digit_count(values[0], names[0], 0, 100)?) }
+        if values[1] != UNDEF { high = .Some(vm.digit_count(values[1], names[1], 0, 100)?) }
+        let least = d.min_frac
+        let most = d.max_frac
+        d.min_frac = low ?? std.num.min(least, high ?? least)
+        d.max_frac = high ?? std.num.max(most, low ?? most)
+        if d.min_frac > d.max_frac { fail vm.error(.Range, "maximumFractionDigits out of range") }
+    }
+    if !need_sig && !need_frac {
+        d.min_frac = 0
+        d.max_frac = 0
+        d.max_sig = 2
+        d.kind = .More
+    } else {
+        d.kind = if priority == 1 { .More } else if priority == 2 { .Less } else if has_sig { .Significant } else { .Fraction }
+    }
+    if d.increment != 1 {
+        if d.kind != .Fraction { fail vm.error(.Type, "roundingIncrement cannot be used with significant digits or roundingPriority") }
+        if d.max_frac != d.min_frac { fail vm.error(.Range, "roundingIncrement needs equal minimumFractionDigits and maximumFractionDigits") }
+    }
+    d
+}
+
+priv fn RoundingMode.index(mode: RoundingMode) -> u64 {
+    let i = 0u64
+    while ROUNDING_MODES[i] != mode { i += 1 }
+    i
+}
+priv fn Rounding.index(kind: Rounding) -> u64 {
+    let i = 0u64
+    while ROUNDING_KINDS[i] != kind { i += 1 }
+    i
+}
+
+/// The options as DIGIT_SLOTS ints for private slots.
+fn DigitOptions.slots(d: DigitOptions) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(DIGIT_SLOTS)
+    for n in [d.min_int, d.min_frac, d.max_frac, d.min_sig, d.max_sig, d.increment] { out.push(Value.int(n.to_i32())) }
+    out.push(Value.int(d.kind.index().to_i32()))
+    out.push(Value.int(d.mode.index().to_i32()))
+    out.push(Value.int(if d.strip { 1 } else { 0 }))
+    out
+}
+
+/// Read back what slots() put at first.
+fn Vm.intl_digits(mut vm: Vm, v: Value, brand: u8, first: u64) -> DigitOptions fails { Stop } {
+    let n: [u32; 9] = [0; 9]
+    for i in 0..DIGIT_SLOTS { n[i] = vm.intl_slot(v, brand, first + i)?.as_int().to_u32() }
+    DigitOptions {
+        min_int: n[0], min_frac: n[1], max_frac: n[2], min_sig: n[3], max_sig: n[4], increment: n[5]
+        kind: ROUNDING_KINDS[n[6].to_u64()], mode: ROUNDING_MODES[n[7].to_u64()], strip: n[8] == 1
+    }
+}
+
+fn Vm.intl_put_text(mut vm: Vm, out: Value, name: str, text: str) fails { Stop } {
+    let v = vm.intl_text(text)?
+    vm.constant(out, name, v, PF_DATA)?
+}
+fn Vm.intl_put_int(mut vm: Vm, out: Value, name: str, n: u32) fails { Stop } {
+    vm.constant(out, name, Value.int(n.to_i32()), PF_DATA)?
+}
+fn Vm.intl_text(mut vm: Vm, text: str) -> Value fails { Stop } {
+    let t = Text.from_utf8(std.bytes.of_str(text)) catch { _ => fail vm.error(.Internal, "invalid Intl text") }
+    vm.new_text(move t)?
+}
+
+/// The resolvedOptions fields from minimumIntegerDigits to maximumSignificantDigits.
+fn Vm.intl_put_digits(mut vm: Vm, out: Value, d: DigitOptions) fails { Stop } {
+    vm.intl_put_int(out, "minimumIntegerDigits", d.min_int)?
+    if d.kind != .Significant {
+        vm.intl_put_int(out, "minimumFractionDigits", d.min_frac)?
+        vm.intl_put_int(out, "maximumFractionDigits", d.max_frac)?
+    }
+    if d.kind != .Fraction {
+        vm.intl_put_int(out, "minimumSignificantDigits", d.min_sig)?
+        vm.intl_put_int(out, "maximumSignificantDigits", d.max_sig)?
+    }
+}
+
+/// The resolvedOptions fields from roundingIncrement to trailingZeroDisplay.
+fn Vm.intl_put_rounding(mut vm: Vm, out: Value, d: DigitOptions) fails { Stop } {
+    vm.intl_put_int(out, "roundingIncrement", d.increment)?
+    vm.intl_put_text(out, "roundingMode", ROUNDING_NAMES[d.mode.index()])?
+    vm.intl_put_text(out, "roundingPriority", if d.kind == .More { "morePrecision" } else if d.kind == .Less { "lessPrecision" } else { "auto" })?
+    vm.intl_put_text(out, "trailingZeroDisplay", if d.strip { "stripIfInteger" } else { "auto" })?
+}

@@ -1,0 +1,84 @@
+namespace hb
+
+test "PluralRules: visible decimals, shifted points and regional inheritance" {
+    for (locale, text, exponent, expected) in [
+        ("en-US", "0001", 0i64, "one"), ("en", "1.00", 0, "other"), ("en", "1", 3, "other"),
+        ("en", "0.001", 3, "one"), ("en", "0.0010", 3, "other"), ("lv", "11", -2, "zero"),
+        ("is", "2.0100", 0, "one"), ("is", "2.1100", 0, "other"), ("fr", "1.5", 6, "many"),
+        ("fr", "1500000", 0, "other"), ("fr", "9000000000000000000000000", 0, "many"),
+        ("pt-Latn-PT", "0", 0, "other"), ("pt-AO", "0", 0, "other"), ("pt-BR", "0", 0, "one")
+    ] {
+        assert intl_plural_category(locale, text, exponent) == expected
+    }
+    assert intl_cardinal("en", 0.9995) == "one"
+    assert intl_cardinal("en", 1.0005) == "other"
+}
+
+test "PluralRules: exact digits, ordinal selection and resolved snapshots" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const P = Intl.PluralRules, en = new P('en', {type: 'ordinal'});
+            const opts = en.resolvedOptions();
+            opts.pluralCategories.length = 0;
+            const ceil = new P('en', {maximumFractionDigits: 0, roundingMode: 'ceil'});
+            const padded = {minimumFractionDigits: 2};
+            en.resolvedOptions().pluralCategories.join() === 'one,two,few,other' &&
+            [1, 2, 3, 11, 12, 13, -21, 90071992547409993n, '100000000000000000000002']
+                .map(x => en.select(x)).join() === 'one,two,few,other,other,other,one,few,two' &&
+            ceil.select('1.0000000000000001') === 'other' && ceil.select(1.0000000000000001) === 'one' &&
+            ceil.select('-1.0000000000000001') === 'one' && ceil.select() === 'other' &&
+            new P('en', padded).select(1) === 'other' &&
+            new P('en', {...padded, trailingZeroDisplay: 'stripIfInteger'}).select(1) === 'one' &&
+            new P('smi').select(2) === 'two' &&
+            new P('fr', {notation: 'scientific'}).select(0.5) === 'one' &&
+            new P('fr', {notation: 'compact'}).select(1500000) === 'many'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "plural.js", false)? == TRUE
+        assert vm.roots.is_empty()
+    }
+}
+
+test "PluralRules: asymmetric ranges, equal rounded endpoints and coercion order" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const p = new Intl.PluralRules('ar-EG');
+            const trace = [];
+            function val(s) { return { [Symbol.toPrimitive](hint) { trace.push(s, hint); return s; } }; }
+            for (const args of [[val(1), undefined], [val('NaN'), val(3)]]) {
+                try { p.selectRange(...args); } catch (e) { trace.push(e.name); }
+            }
+            try { p.select.call({}, val(2)); } catch (e) { trace.push(e.name); }
+            trace.join() === 'TypeError,NaN,number,3,number,RangeError,TypeError' &&
+            p.selectRange(0n, 1) === 'zero' && p.selectRange(1, 0n) === 'other' &&
+            p.selectRange(2, 2.0001) === 'two' && p.selectRange(2, 2.001) === 'other' &&
+            p.selectRange(0, Infinity) === 'other' && p.selectRange(-Infinity, 3) === 'few'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "range.js", false)? == TRUE
+    }
+}
+
+test "PluralRules: prototype lookup precedes locales and options, even during GC" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const trace = [];
+            const target = new Proxy(function(){}, {get(t, k) {
+                trace.push(k); return {marker: 42};
+            }});
+            const tags = [{toString() { trace.push('locale'); return 'cy'; }}];
+            const options = new Proxy({}, {get(t, k) {
+                trace.push(k); if (k === 'type') return {toString() { trace.push('type!'); return 'ordinal'; }};
+            }});
+            const p = Reflect.construct(Intl.PluralRules, [tags, options], target);
+            let rejected = false;
+            try { Intl.PluralRules.call(p, tags, options); } catch (e) { rejected = e instanceof TypeError; }
+            rejected && p.marker === 42 && Intl.PluralRules.prototype.select.call(p, 8) === 'zero' &&
+            trace.join() === 'prototype,locale,localeMatcher,type,type!,notation,compactDisplay,' +
+                'minimumIntegerDigits,minimumFractionDigits,maximumFractionDigits,minimumSignificantDigits,' +
+                'maximumSignificantDigits,roundingIncrement,roundingMode,roundingPriority,trailingZeroDisplay'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "prototype.js", false)? == TRUE
+    }
+}

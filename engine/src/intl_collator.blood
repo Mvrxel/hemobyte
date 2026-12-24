@@ -1,0 +1,169 @@
+/// Intl.Collator: resolve the options once. The bound comparison only needs
+/// the selected table and comparison flags, never the original option object.
+namespace hb
+
+priv const COLL_ID: u16 = 48u16 << 8
+priv const COLL_NAMES: [str; 7] = [
+    "locale", "usage", "sensitivity", "ignorePunctuation", "collation", "numeric", "caseFirst"
+]
+priv const COLL_SETTINGS: u64 = 7
+priv const COLL_BOUND: u64 = 8
+
+fn intl_collator_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    vm.accessor(proto, "compare", COLL_ID | 1, .None)?
+    vm.native(proto, "resolvedOptions", 0, COLL_ID | 2)?
+}
+
+priv struct CollatorOptions {
+    locale: str, usage: str, sensitivity: str, ignore: bool, collation: str, numeric: bool, case_first: str
+    settings: u32
+}
+
+priv fn Vm.collator_opt(mut vm: Vm, opts: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
+    if opts == UNDEF { return UNDEF }
+    let key = vm.key_of(name)?
+    vm.get(opts, key)?
+}
+
+priv fn Vm.collator_choice(mut vm: Vm, opts: Value, name: str, valid: [str], fallback: str) -> str needs { hb.Host } fails { Stop } {
+    let opt = vm.collator_opt(opts, name)?
+    if opt == UNDEF { return fallback.clone() }
+    let s = vm.intl_string(opt)?
+    for choice in valid { if s == choice { return move s } }
+    fail vm.error(.Range, "invalid Collator $name")
+}
+
+priv fn collator_group(tag: IntlTag, kind: str) -> Option<u32> {
+    let suffix = if kind.is_empty() { "" } else { "-u-co-$kind" }
+    let lang = if tag.language == "nb" || tag.language == "nn" { "no" } else { tag.language.clone() }
+    let keys: Vec<str> = []
+    if !tag.variants.is_empty() { keys.push(tag.base_name()) }
+    if !tag.script.is_empty() { keys.push("$lang-${tag.script}") }
+    if !tag.territory.is_empty() { keys.push("$lang-${tag.territory}") }
+    keys.push(lang.clone())
+    if kind == "emoji" || kind == "eor" || kind == "search" { keys.push("und") }
+    for key in keys {
+        let .Some(id) = tag_lookup(COLL_LOCALES, "$key$suffix") else { continue }
+        let n = 0u32
+        for i in 0..id.len() { n = 10 * n + id.byte(i).to_u32() - 48 }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn collator_supported(tag: IntlTag, kind: str) -> bool {
+    !kind.is_empty() && kind != "search" && collator_group(tag, kind).is_some()
+}
+
+priv fn Vm.collator_options(mut vm: Vm, locales: Value, options: Value) -> CollatorOptions needs { hb.Host } fails { Stop } {
+    let tags = vm.intl_locales(locales)?
+    let opts = UNDEF
+    if options != UNDEF { opts = vm.to_object(options)?; vm.root(opts) }
+    let usage = vm.collator_choice(opts, "usage", ["sort", "search"], "sort")?
+    let _ = vm.collator_choice(opts, "localeMatcher", ["lookup", "best fit"], "best fit")?
+    let co = vm.collator_opt(opts, "collation")?
+    let requested = ""
+    if co != UNDEF {
+        let s = vm.intl_string(co)?
+        requested = locale_keyword("co", s) ?? fail vm.error(.Range, "invalid collation")
+    }
+    let kn = vm.collator_opt(opts, "numeric")?
+    let numeric = vm.truthy(kn)
+    let first = vm.collator_choice(opts, "caseFirst", ["upper", "lower", "false"], "")?
+    let base = intl_lookup(tags)
+    let tag = parse_intl_tag(base) ?? fail vm.error(.Range, "invalid locale")
+    let ext: Map<str, str> = Map.new()
+    for id in tags {
+        if id == base { break }
+        if id.len() > base.len() && id[0u64..base.len()] == base && id.byte(base.len()) == '-' {
+            if parse_intl_tag(id) is .Some(original) && original.base_name() == base { ext = original.keywords.clone(); break }
+        }
+    }
+    // An option overrides a supported extension only if the option itself is
+    // supported. Keep the extension in the resolved locale when the two agree.
+    let collation = ""
+    if collator_supported(tag, requested) { collation = requested.clone() }
+    if ext.lookup("co") is .Some(value) && collator_supported(tag, value) {
+        if collation.is_empty() { collation = value.clone() }
+        if collation == value { tag.keywords.insert("co", value.clone()) }
+    }
+    if ext.lookup("kn") is .Some(value) && (value.is_empty() || value == "false") {
+        if kn == UNDEF { numeric = value.is_empty() }
+        if numeric == value.is_empty() { tag.keywords.insert("kn", value.clone()) }
+    }
+    if ext.lookup("kf") is .Some(value) && (value == "upper" || value == "lower" || value == "false") {
+        if first.is_empty() { first = value.clone() }
+        if first == value { tag.keywords.insert("kf", value.clone()) }
+    }
+    if collation.is_empty() && tag.language == "zh" {
+        let traditional = tag.script == "Hant" || (tag.script.is_empty() &&
+            (tag.territory == "TW" || tag.territory == "HK" || tag.territory == "MO"))
+        collation = if traditional { "stroke" } else { "pinyin" }
+    }
+    let kind = if usage == "search" { "search" } else { collation.clone() }
+    let group = collator_group(tag, kind) ?? 0u32
+    if usage == "search" || collation.is_empty() { collation = "default" }
+    let defaults = COLL_GROUPS[group.to_u64() * 5 + 4]
+    if first.is_empty() { first = if defaults & COLL_UPPER != 0 { "upper" } else { "false" } }
+    let sensitivity = vm.collator_choice(opts, "sensitivity", ["base", "accent", "case", "variant"], "variant")?
+    let punct = vm.collator_opt(opts, "ignorePunctuation")?
+    let ignore = if punct == UNDEF { defaults & COLL_SHIFT != 0 } else { vm.truthy(punct) }
+    let settings = (group << 8) | (defaults & COLL_REVERSE)
+    if ignore { settings |= COLL_SHIFT }
+    if first == "upper" { settings |= COLL_UPPER }
+    if first == "lower" { settings |= COLL_LOWER }
+    if numeric { settings |= COLL_NUMERIC }
+    if sensitivity == "accent" || sensitivity == "variant" { settings |= COLL_ACCENT }
+    if sensitivity == "case" || sensitivity == "variant" { settings |= COLL_CASE }
+    CollatorOptions { locale: tag.render(), usage, sensitivity, ignore, collation, numeric, case_first: first, settings }
+}
+
+priv fn Vm.collator_new(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[8])?
+    vm.root(proto)
+    let options = vm.collator_options(vm.arg(c, 0), vm.arg(c, 1))?
+    let slots = [vm.new_text(.Latin1(std.bytes.of_str(options.locale)))?, vm.new_text(.Latin1(std.bytes.of_str(options.usage)))?,
+                 vm.new_text(.Latin1(std.bytes.of_str(options.sensitivity)))?, Value.bool(options.ignore),
+                 vm.new_text(.Latin1(std.bytes.of_str(options.collation)))?, Value.bool(options.numeric),
+                 vm.new_text(.Latin1(std.bytes.of_str(options.case_first)))?, Value.int(options.settings.to_i32()), UNDEF]
+    vm.new_intl(48, proto, slots)?
+}
+
+fn intl_collator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    match index {
+        0 => vm.collator_new(c)?
+        1 => {
+            let cached = vm.intl_slot(c.this, 48, COLL_BOUND)?
+            if cached != UNDEF { return cached }
+            let f = vm.native_value("", 2, COLL_ID | 3)?
+            let data = vm.func_data(f.id())
+            vm.heap.funcs[data].this = c.this
+            vm.intl_put(c.this, 48, COLL_BOUND, f)?
+            f
+        }
+        2 => {
+            let obj = vm.new_object(.Object, vm.protos.object)?
+            for i in 0u64..COLL_NAMES.len() {
+                let value = vm.intl_slot(c.this, 48, i)?
+                vm.constant(obj, COLL_NAMES[i], value, PF_DATA)?
+            }
+            obj
+        }
+        3 => {
+            let coll = vm.heap.funcs[vm.func_data(c.callee.id())].this
+            let settings = vm.intl_slot(coll, 48, COLL_SETTINGS)?.as_int().to_u32()
+            let a = vm.to_string(vm.arg(c, 0))?
+            vm.root(a)
+            let b = vm.to_string(vm.arg(c, 1))?
+            vm.collate(a, b, settings)?
+        }
+        _ => fail vm.unsupported("Intl.Collator method")
+    }
+}
+
+fn Vm.intl_locale_compare(mut vm: Vm, a: Value, b: Value, locales: Value, options: Value) -> Value needs { hb.Host } fails { Stop } {
+    vm.root(b)
+    let settings = if locales == UNDEF && options == UNDEF { COLL_ACCENT | COLL_CASE }
+                   else { vm.collator_options(locales, options)?.settings }
+    vm.collate(a, b, settings)?
+}

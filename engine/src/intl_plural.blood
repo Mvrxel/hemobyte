@@ -1,0 +1,87 @@
+/// ECMA-402 Intl.PluralRules. NumberFormat owns decimal conversion and rounding.
+namespace hb
+
+priv const PLURAL_TYPES: [str; 2] = ["cardinal", "ordinal"]
+
+fn intl_plural_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    vm.native(proto, "resolvedOptions", 0, (45u16 << 8) | 1)?
+    vm.native(proto, "select", 1, (45u16 << 8) | 2)?
+    vm.native(proto, "selectRange", 2, (45u16 << 8) | 3)?
+}
+
+priv fn Vm.plural_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "Intl.PluralRules requires 'new'") }
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[5])?
+    vm.root(proto)
+    let requested = vm.intl_locales(vm.arg(c, 0))?
+    let arg = vm.arg(c, 1)
+    let options = if arg == UNDEF { vm.new_object(.Object, NULL)? } else { vm.to_object(arg)? }
+    vm.root(options)
+    let _ = vm.intl_option(options, "localeMatcher", ["lookup", "best fit"])?
+    let locale = intl_lookup(requested)
+    let kind = vm.intl_option(options, "type", PLURAL_TYPES)? ?? 0
+    let notation = vm.intl_option(options, "notation", NOTATIONS)? ?? 0
+    let display = vm.intl_option(options, "compactDisplay", COMPACT_DISPLAYS)? ?? 0
+    let digits = vm.intl_digit_options(options, 0, 3, NOTATION_VALUES[notation])?
+    let slots: Vec<Value> = [vm.intl_text(locale)?]
+    for n in [kind, notation, display] { slots.push(Value.int(n.to_i32())) }
+    for slot in digits.slots() { slots.push(slot) }
+    vm.new_intl(45, proto, slots)?
+}
+
+priv struct PluralRules {
+    locale: str, kind: u64, notation: u64, display: u64, digits: DigitOptions, rule: u64
+}
+
+priv fn Vm.plural_options(mut vm: Vm, pr: PluralRules) -> Value fails { Stop } {
+    let out = vm.new_object(.Object, vm.protos.object)?
+    vm.intl_put_text(out, "locale", pr.locale)?
+    vm.intl_put_text(out, "type", PLURAL_TYPES[pr.kind])?
+    vm.intl_put_text(out, "notation", NOTATIONS[pr.notation])?
+    if NOTATION_VALUES[pr.notation] == .Compact {
+        vm.intl_put_text(out, "compactDisplay", COMPACT_DISPLAYS[pr.display])?
+    }
+    vm.intl_put_digits(out, pr.digits)?
+    let categories: Vec<Value> = []
+    for i in 0..PLURAL_CATEGORIES.len() {
+        if PLURAL_MASKS[pr.rule] & (1u8 << i.to_u8()) != 0 {
+            categories.push(vm.intl_text(PLURAL_CATEGORIES[i])?)
+        }
+    }
+    vm.constant(out, "pluralCategories", vm.new_array(move categories)?, PF_DATA)?
+    vm.intl_put_rounding(out, pr.digits)?
+    out
+}
+
+priv fn PluralRules.resolve(pr: PluralRules, x: Decimal) -> (u64, str, i64) {
+    if x.kind is .Nan { return (5, "NaN", 0) }
+    if x.kind is .Infinity { return (5, if x.negative { "-Infinity" } else { "Infinity" }, 0) }
+    let (text, exp) = intl_number_text(pr.locale, NOTATION_VALUES[pr.notation], pr.display == 1, pr.digits, x)
+    (plural_index(pr.rule, text, exp), move text, exp)
+}
+
+fn intl_plural_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { return vm.plural_construct(c)? }
+    let locale = vm.intl_string(vm.intl_slot(c.this, 45, 0)?)?
+    let kind = vm.intl_slot(c.this, 45, 1)?.as_int().to_u64()
+    let notation = vm.intl_slot(c.this, 45, 2)?.as_int().to_u64()
+    let display = vm.intl_slot(c.this, 45, 3)?.as_int().to_u64()
+    let digits = vm.intl_digits(c.this, 45, 4)?
+    let rule = plural_rule(locale, kind == 1)
+    let pr = PluralRules { locale: move locale, kind, notation, display, digits, rule }
+    if index == 1 { return vm.plural_options(pr)? }
+    let first = vm.arg(c, 0)
+    let last = vm.arg(c, 1)
+    if index == 3 && (first == UNDEF || last == UNDEF) { fail vm.error(.Type, "missing plural range endpoint") }
+    let x = vm.intl_decimal(first)?
+    let category = if index == 2 {
+        pr.resolve(x).0
+    } else {
+        let y = vm.intl_decimal(last)?
+        if x.kind is .Nan || y.kind is .Nan { fail vm.error(.Range, "invalid plural range endpoint") }
+        let (a, left, e) = pr.resolve(x)
+        let (b, right, f) = pr.resolve(y)
+        if left == right && e == f { a } else { plural_range(pr.locale.split("-")[0], a, b) }
+    }
+    vm.intl_text(PLURAL_CATEGORIES[category])?
+}

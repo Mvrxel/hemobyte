@@ -34,45 +34,26 @@ priv fn pdt_check(mut vm: Vm, f: IsoDateTime) fails { Stop } {
 
 priv fn pdt_bag(mut vm: Vm, bag: Value, opts: Value, base: Option<IsoDateTime>) -> IsoDateTime needs { hb.Host } fails { Stop } {
     if base is .Some(_) { pt_partial(mut vm, bag)? }
-    else if !pd_has_calendar(vm, bag) {
-        let calendar = vm.temporal_field(bag, "calendar")?
-        if calendar != UNDEF { vm.iso_calendar_like(calendar)? }
-    }
     let f = base ?? IsoDateTime {}
+    let fields = CalFields { cal: if base is .Some(_) { f.calendar } else { vm.cal_bag_id(bag)? } }
     let parts = pt_parts(f)
     let clock = false
     // Read and coerce fields alphabetically. Month and monthCode sit between
     // minute and nanosecond, so the date and clock cannot be read separately.
-    let day = vm.temporal_field(bag, "day")?
-    if day != UNDEF { f.day = vm.iso_date_positive(day)? }
-    let month = UNDEF
-    let code: i32 = 0
+    vm.cal_read_day(bag, mut fields)?
+    vm.cal_read_era(bag, mut fields)?
     for i in [0u64, 4, 3, 1, 5, 2] {
-        if i == 5 {
-            month = vm.temporal_field(bag, "month")?
-            if month != UNDEF { f.month = vm.iso_date_positive(month)? }
-            let value = vm.temporal_field(bag, "monthCode")?
-            code = vm.pd_month_code(value)?
-        }
+        if i == 5 { vm.cal_read_month(bag, mut fields)? }
         let v = vm.temporal_field(bag, PT_FIELDS[i])?
         if v != UNDEF { parts[i] = pt_bag_integer(mut vm, v)?; clock = true }
     }
-    let year = vm.temporal_field(bag, "year")?
-    if year != UNDEF { f.year = vm.iso_date_integer(year)? }
-    if base is .Some(_) && !clock && day == UNDEF && month == UNDEF && code == 0 && year == UNDEF {
+    vm.cal_read_year(bag, mut fields, T_DATETIME)?
+    if base is .Some(_) && !clock && fields.empty() {
         fail vm.error(.Type, "missing partial date-time fields")
     }
     let reject = vm.iso_overflow_reject(opts)?
-    if base is .None && (day == UNDEF || year == UNDEF || (month == UNDEF && code == 0)) {
-        fail vm.error(.Type, "missing date fields")
-    }
-    if code != 0 {
-        if code < 1 || code > 12 || (month != UNDEF && f.month != code) { fail vm.error(.Range, "invalid month code") }
-        f.month = code
-    }
+    f = vm.cal_resolve(fields, base, T_DATETIME, reject)?
     if !reject {
-        f.month = std.num.min(f.month, 12)
-        f.day = std.num.min(f.day, pd_month_days(f.year, f.month))
         // Unlike from(), QuickJS with() clamps an outlying hour to the
         // first or last nanosecond of the day, replacing the whole clock.
         if base is .Some(_) && (parts[0] < 0 || parts[0] >= 24) {
@@ -98,16 +79,19 @@ priv fn pdt_from(mut vm: Vm, v: Value, opts: Value) -> IsoDateTime needs { hb.Ho
     } else {
         if !v.is_str() { fail vm.error(.Type, "expected a date-time string or object") }
         let .Some(parsed) = temporal_parse(vm.temporal_string(v)?) else { fail vm.error(.Range, "invalid date-time string") }
-        if parsed.z || !pd_calendar_valid(parsed.calendar) { fail vm.error(.Range, "invalid date-time annotation") }
-        let _ = vm.iso_overflow_reject(opts)?
+        if parsed.z { fail vm.error(.Range, "invalid date-time annotation") }
         f = parsed.iso
+        f.calendar = vm.cal_annotation(parsed.calendar)?
+        let _ = vm.iso_overflow_reject(opts)?
     }
     pdt_check(mut vm, f)?
     f
 }
 
 priv fn pdt_time(f: IsoDateTime, ns: i64) -> IsoDateTime {
-    iso_from_epoch(iso_days(f) * 86400000 + ns.div_floor(1000000), ns.rem_floor(1000000).to_i32())
+    let result = iso_from_epoch(iso_days(f) * 86400000 + ns.div_floor(1000000), ns.rem_floor(1000000).to_i32())
+    result.calendar = f.calendar
+    result
 }
 
 priv fn pdt_format(mut vm: Vm, f: IsoDateTime, opts: Value) -> Value needs { hb.Host } fails { Stop } {
@@ -116,7 +100,7 @@ priv fn pdt_format(mut vm: Vm, f: IsoDateTime, opts: Value) -> Value needs { hb.
     let (ns, precision) = pt_precision(mut vm, f, opts)?
     let rounded = pdt_time(f, ns)
     pdt_check(mut vm, rounded)?
-    let suffix = if name == "critical" { "[!u-ca=iso8601]" } else if name == "always" { "[u-ca=iso8601]" } else { "" }
+    let suffix = cal_suffix(f.calendar, name)
     let text = "${temporal_date_string(rounded)}T${temporal_time_string(rounded, precision)}$suffix"
     vm.new_text(.Latin1(std.bytes.of_str(text)))?
 }
@@ -126,7 +110,7 @@ priv fn pdt_zoned(mut vm: Vm, f: IsoDateTime, v: Value, opts: Value) -> Value ne
     vm.temporal_options(opts)?
     let how = vm.temporal_option(opts, "disambiguation", ["compatible", "earlier", "later", "reject"], "compatible")?
     let (ms, sub) = vm.zone_local(zone, offset, f, how)?
-    vm.new_temporal(vm.zone_data(zone, offset, ms, sub)?, UNDEF)?
+    vm.new_temporal(vm.zone_data(zone, offset, ms, sub, f.calendar)?, UNDEF)?
 }
 
 priv fn pdt_add(mut vm: Vm, f: IsoDateTime, v: Value, opts: Value, subtract: bool) -> IsoDateTime needs { hb.Host } fails { Stop } {
@@ -134,9 +118,8 @@ priv fn pdt_add(mut vm: Vm, f: IsoDateTime, v: Value, opts: Value, subtract: boo
     let reject = vm.iso_overflow_reject(opts)?
     let sign = if subtract { -1i64 } else { 1i64 }
     let (carry, ns) = pt_shift(iso_time_ns(f), d, subtract)
-    let months = sign * (d[0].to_i64() * 12 + d[1].to_i64())
     let days = sign * (d[2].to_i64() * 7 + d[3].to_i64()) + carry
-    let .Some(date) = iso_add_date(f, months, days, reject) else { fail vm.error(.Range, "invalid resulting date") }
+    let .Some(date) = cal_add_date(f, sign * d[0].to_i64(), sign * d[1].to_i64(), days, reject) else { fail vm.error(.Range, "invalid resulting date") }
     pdt_time(date, ns)
 }
 
@@ -152,10 +135,10 @@ priv fn pdt_round_date(mut vm: Vm, a: IsoDateTime, b: IsoDateTime, clock: i64, m
     for i in unit..4 { delta[i] = 0 }
     let span = opts.increment
     if unit < 2 {
-        let step = if unit == 0 { span * 12 } else { span }
-        let months = delta[0] * 12 + q * step
-        let .Some(lo) = iso_add_date(a, months, 0, false) else { fail vm.error(.Range, "rounded date out of range") }
-        let .Some(hi) = iso_add_date(a, months + sign * step, 0, false) else { fail vm.error(.Range, "rounded date out of range") }
+        delta[unit] = q * opts.increment
+        let .Some(lo) = cal_add_date(a, delta[0], delta[1], 0, false) else { fail vm.error(.Range, "rounded date out of range") }
+        delta[unit] += sign * opts.increment
+        let .Some(hi) = cal_add_date(a, delta[0], delta[1], 0, false) else { fail vm.error(.Range, "rounded date out of range") }
         near = iso_days(lo)
         let far = iso_days(hi)
         // A constrained month end can coincide with the target date while the
@@ -163,12 +146,13 @@ priv fn pdt_round_date(mut vm: Vm, a: IsoDateTime, b: IsoDateTime, clock: i64, m
         if far == iso_days(b) && clock != 0 {
             q += sign
             near = far
-            let .Some(next) = iso_add_date(a, months + 2 * sign * step, 0, false) else { fail vm.error(.Range, "rounded date out of range") }
+            delta[unit] += sign * opts.increment
+            let .Some(next) = cal_add_date(a, delta[0], delta[1], 0, false) else { fail vm.error(.Range, "rounded date out of range") }
             far = iso_days(next)
         }
         span = (far - near).abs()
     } else if unit == 2 {
-        let .Some(anchor) = iso_add_date(a, delta[0] * 12 + delta[1], 0, false) else { fail vm.error(.Range, "invalid anchor") }
+        let .Some(anchor) = cal_add_date(a, delta[0], delta[1], 0, false) else { fail vm.error(.Range, "invalid anchor") }
         span *= 7
         near = iso_days(anchor) + q * span
         let far = near + sign * span
@@ -180,18 +164,20 @@ priv fn pdt_round_date(mut vm: Vm, a: IsoDateTime, b: IsoDateTime, clock: i64, m
     if unit == 3 {
         // Rounding days may cross a week, month or year and leave extra days.
         let day = if advance { near + sign * span } else { near }
-        delta = iso_date_difference(a, iso_from_epoch(day * 86400000, 0), opts.largest.to_u8())
+        delta = cal_difference(a, iso_from_epoch(day * 86400000, 0), opts.largest.to_u8())
         return
     }
     delta[unit] = (if advance { q + sign } else { q }) * opts.increment
-    if unit == 1 && opts.largest == 0 {
-        delta[0] += delta[1] / 12
-        delta[1] %= 12
+    if unit == 1 && opts.largest == 0 && delta[1].abs() >= 12 {
+        let start = vm.cal_year_month(a)?
+        let .Some(end) = cal_add_date(start, delta[0], delta[1], 0, false) else { fail vm.error(.Range, "rounded date out of range") }
+        delta = cal_difference(start, end, 0)
     }
 }
 
 priv fn pdt_difference(mut vm: Vm, a: IsoDateTime, item: Value, options: Value, since: bool) -> Value needs { hb.Host } fails { Stop } {
     let b = pdt_from(mut vm, item, UNDEF)?
+    if a.calendar != b.calendar { fail vm.error(.Range, "different calendars") }
     let opts = pt_settings(mut vm, options, true, true)?
     let direction = if since { -1i64 } else { 1i64 }
     let days = iso_days(b) - iso_days(a)
@@ -201,7 +187,7 @@ priv fn pdt_difference(mut vm: Vm, a: IsoDateTime, item: Value, options: Value, 
     if days < 0 && clock > 0 { days += 1; clock -= T_DAY_NS }
     let result = TemporalData { kind: T_DURATION }
     let end = iso_from_epoch((iso_days(a) + days) * 86400000, 0)
-    let delta = iso_date_difference(a, end, opts.largest.to_u8())
+    let delta = cal_difference(a, end, opts.largest.to_u8())
     if opts.unit >= 4 {
         let step = PT_SCALE[opts.unit - 4] * opts.increment
         // Every legal clock increment divides a day. Preserve the parity of
@@ -212,7 +198,7 @@ priv fn pdt_difference(mut vm: Vm, a: IsoDateTime, item: Value, options: Value, 
             days += clock / T_DAY_NS
             clock %= T_DAY_NS
             end = iso_from_epoch((iso_days(a) + days) * 86400000, 0)
-            delta = iso_date_difference(a, end, opts.largest.to_u8())
+            delta = cal_difference(a, end, opts.largest.to_u8())
         }
         pt_split_duration(mut result.duration, clock * direction, opts.largest)
     }
@@ -240,7 +226,7 @@ pub fn temporal_datetime_call(mut vm: Vm, index: u8, c: Call) -> Value needs { h
         f.month = vm.iso_date_integer(b)?
         f.day = vm.iso_date_integer(vm.arg(c, 2))?
         pt_set(mut f, pt_arguments(mut vm, c, 3)?)
-        vm.temporal_calendar(vm.arg(c, 9))?
+        f.calendar = vm.temporal_calendar(vm.arg(c, 9))?
         pt_regulate(mut vm, mut f, true)?
     } else if index == 1 { f = pdt_from(mut vm, a, b)? }
     else if index == 2 {
@@ -255,15 +241,16 @@ pub fn temporal_datetime_call(mut vm: Vm, index: u8, c: Call) -> Value needs { h
         if index <= 8 { return Value.int(pt_parts(f)[index.to_u64() - 3]) }
         match index {
             9 => return Value.bool(f == pdt_from(mut vm, a, UNDEF)?)
-            10 | 11 | 12 => return pdt_format(mut vm, f, if index == 10 { a } else { UNDEF })?
+            10 | 11 => return pdt_format(mut vm, f, if index == 10 { a } else { UNDEF })?
+            12 => return vm.intl_temporal_locale(c)?
             13 => { f = pdt_bag(mut vm, a, b, .Some(f))? }
             14 | 15 => { f = pdt_add(mut vm, f, a, b, index == 15)? }
             16 => { f = pdt_time(f, pt_round_time(mut vm, f, a, true)?) }
             17 | 18 => return pdt_difference(mut vm, f, a, b, index == 18)?
-            20 => vm.iso_calendar_like(a)?
+            20 => { f.calendar = vm.iso_calendar_like(a)? }
             21 => { pt_set(mut f, pt_parts(if a == UNDEF { IsoDateTime {} } else { vm.temporal_time(a)? })) }
             22 => {
-                let date = IsoDateTime { year: f.year, month: f.month, day: f.day }
+                let date = IsoDateTime { calendar: f.calendar, year: f.year, month: f.month, day: f.day }
                 return vm.new_temporal(TemporalData { kind: T_DATE, iso: date }, UNDEF)?
             }
             23 => return vm.new_temporal(TemporalData { kind: T_TIME, iso: pt_clock(iso_time_ns(f)) }, UNDEF)?

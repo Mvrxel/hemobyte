@@ -1,0 +1,703 @@
+/// ECMA-402 DateTimeFormat. All JS-visible state, including the bound format
+/// function, lives in traced Intl slots; CLDR patterns and rules are immutable.
+namespace hb
+
+priv const DTF: u8 = 46
+priv const DTF_KEYS: [str; 13] = ["weekday", "era", "year", "month", "day", "dayPeriod", "hour", "minute", "second",
+    "fractionalSecondDigits", "timeZoneName", "dateStyle", "timeStyle"]
+priv const DTF_WIDTH: [str; 10] = ["", "numeric", "2-digit", "short", "long", "narrow", "shortOffset", "longOffset", "shortGeneric", "longGeneric"]
+priv const DTF_STYLE: [str; 5] = ["", "full", "long", "medium", "short"]
+priv const DTF_HOURS: [str; 4] = ["h11", "h12", "h23", "h24"]
+priv const DTF_BASE: [str; 5] = ["locale", "calendar", "numberingSystem", "timeZone", "hourCycle"]
+
+fn intl_datetime_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    let base = DTF.to_u16() << 8
+    vm.native(proto, "resolvedOptions", 0, base | 1)?
+    vm.accessor(proto, "format", base | 2, .None)?
+    vm.native(proto, "formatToParts", 1, base | 4)?
+    vm.native(proto, "formatRange", 2, base | 5)?
+    vm.native(proto, "formatRangeToParts", 2, base | 6)?
+}
+
+priv fn dtf_row(base: str) -> u64 {
+    for name in intl_fallbacks(base) {
+        if tag_lookup(DTF_LOCALES, name) is .Some(id) { return std.num.parse_u64(id) ?? 0 }
+    }
+    std.num.parse_u64(tag_lookup(DTF_LOCALES, "en") ?? "0") ?? 0
+}
+
+priv fn dtf_half(cycle: str) -> bool { cycle == "h11" || cycle == "h12" }
+
+priv fn Vm.dtf_calendar(mut vm: Vm, options: Value) -> str needs { hb.Host } fails { Stop } {
+    let v = vm.intl_get(options, "calendar")?
+    if v == UNDEF { return "" }
+    let .Some(tokens) = tag_tokens(vm.intl_string(v)?) else { fail vm.error(.Range, "invalid calendar") }
+    for token in tokens { if token.len() < 3 { fail vm.error(.Range, "invalid calendar") } }
+    tag_type("ca", std.text.join(tokens, "-"))
+}
+
+priv fn dtf_supported(key: str, s: str) -> bool {
+    if key == "ca" { return cal_identifier(.Latin1(std.bytes.of_str(s))).is_some() }
+    if key == "hc" { return dtf_half(s) || s == "h23" || s == "h24" }
+    intl_numbering_supported(s)
+}
+
+/// A supported option supersedes the corresponding Unicode extension. An
+/// unsupported option leaves a supported extension in the resolved locale.
+priv fn dtf_locale(tags: [str], ca: str, hc: str, nu: str, hour12: Value) -> (str, str, str, str, u64) {
+    let base = intl_lookup(tags)
+    let row = dtf_row(base)
+    let locale = base.clone()
+    let extensions: Vec<str> = []
+    let ext = IntlTag { language: "" }
+    for requested in tags {
+        if parse_intl_tag(requested) is .Some(tag) && tag.base_name() == base { ext = move tag; break }
+    }
+    let defaults = ["gregory", DTF_ROWS[row].split("|")[0].clone(), intl_numbering_default(base)]
+    let options = [ca.clone(), hc.clone(), nu.clone()]
+    let keys = ["ca", "hc", "nu"]
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        if key == "hc" && hour12 != UNDEF {
+            defaults[i] = if hour12 == FALSE { "h23" } else if ext.language == "ja" { "h11" } else { "h12" }
+            continue
+        }
+        let option = options[i]
+        if dtf_supported(key, option) { defaults[i] = option.clone() }
+        if ext.keywords.get_view(key) is .Some(value) && dtf_supported(key, value) && (!dtf_supported(key, option) || option == value) {
+            defaults[i] = value.to_owned()
+            extensions.push("${key}-${defaults[i]}")
+        }
+    }
+    if !extensions.is_empty() { locale.push("-u-"); locale.push(std.text.join(extensions, "-")) }
+    (move locale, defaults[0].clone(), defaults[1].clone(), defaults[2].clone(), row)
+}
+
+priv fn Vm.dtf_components(mut vm: Vm, options: Value) -> [u8; 13] needs { hb.Host } fails { Stop } {
+    let widths = [0u8; 13]
+    let explicit = false
+    for i in 0u64..DTF_KEYS.len() {
+        if i == 11 { let _ = vm.intl_option(options, "formatMatcher", ["basic", "best fit"])? }
+        let v = vm.intl_get(options, DTF_KEYS[i])?
+        if v == UNDEF { continue }
+        if i < 11 { explicit = true }
+        if i == 9 {
+            vm.root(v)
+            let n = vm.to_number(v)?
+            if !n.is_finite() || n < 1.0 || n > 3.0 { fail vm.error(.Range, "invalid fractionalSecondDigits") }
+            widths[i] = n.to_i32().to_u8()
+            continue
+        }
+        let s = vm.intl_string(v)?
+        if i >= 11 {
+            for j in 1u64..DTF_STYLE.len() { if s == DTF_STYLE[j] { widths[i] = j.to_u8() } }
+        } else {
+            for j in 1u64..DTF_WIDTH.len() {
+                let allowed = match i {
+                    0 | 1 | 5 => j >= 3 && j <= 5
+                    3 => j <= 5
+                    10 => j >= 3 && j != 5
+                    _ => j <= 2
+                }
+                if allowed && s == DTF_WIDTH[j] { widths[i] = j.to_u8() }
+            }
+        }
+        if widths[i] == 0 { fail vm.error(.Range, "invalid ${DTF_KEYS[i]}") }
+    }
+    if explicit && (widths[11] != 0 || widths[12] != 0) { fail vm.error(.Type, "date styles conflict with components") }
+    widths
+}
+
+@derive(Copy, Eq)
+priv enum DtfUse { General, Date, Time, DateTime, Zoned }
+
+priv fn dtf_explicit(w: [u8; 13], usage: DtfUse) -> bool {
+    for i in 0u64..10 {
+        if i == 1 || i < 5 && usage == .Time || i >= 5 && usage == .Date { continue }
+        if w[i] != 0 { return true }
+    }
+    false
+}
+
+/// Locale methods supply defaults for their required fields, even when the
+/// caller explicitly asks for fields from the other half of the date-time.
+priv fn Vm.dtf_defaults(mut vm: Vm, mut w: [u8; 13], usage: DtfUse) fails { Stop } {
+    if usage == .General { return }
+    if usage == .Date && w[12] != 0 || usage == .Time && w[11] != 0 { fail vm.error(.Type, "incompatible date style") }
+    if w[11] != 0 || w[12] != 0 || dtf_explicit(w, usage) { return }
+    if usage != .Time { w[2] = 1; w[3] = 1; w[4] = 1 }
+    if usage != .Date { w[6] = 1; w[7] = 1; w[8] = 1 }
+    if usage == .Zoned && w[10] == 0 { w[10] = 3 }
+}
+
+priv fn Vm.dtf_create(mut vm: Vm, c: Call, usage: DtfUse) -> Value needs { hb.Host } fails { Stop } {
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[6])?
+    vm.root(proto)
+    let tags = vm.intl_locales(vm.arg(c, 0))?
+    let input = vm.arg(c, 1)
+    let options = if input == UNDEF { vm.new_object(.Object, NULL)? } else { vm.to_object(input)? }
+    vm.root(options)
+    let _ = vm.intl_option(options, "localeMatcher", ["lookup", "best fit"])?
+    let calendar = vm.dtf_calendar(options)?
+    let system = vm.intl_numbering_option(options)?
+    let hour = vm.intl_get(options, "hour12")?
+    let hour12 = if hour == UNDEF { UNDEF } else { Value.bool(vm.truthy(hour)) }
+    let cycle = match vm.intl_option(options, "hourCycle", DTF_HOURS)? { .Some(i) => DTF_HOURS[i].clone(), .None => "" }
+    let (locale, ca, hc, nu, row) = dtf_locale(tags, calendar, cycle, system, hour12)
+    let zone_option = vm.intl_get(options, "timeZone")?
+    let id = if usage == .Zoned {
+        if zone_option != UNDEF { fail vm.error(.Type, "ZonedDateTime already has a time zone") }
+        c.this
+    } else {
+        let name = if zone_option == UNDEF { "UTC" } else { vm.intl_string(zone_option)? }
+        // Temporal also accepts full ISO strings. Intl only accepts bare identifiers.
+        if temporal_parse(name).is_some() { fail vm.error(.Range, "invalid time zone") }
+        vm.intl_text(name)?
+    }
+    vm.root(id)
+    let (zone, offset) = vm.temporal_zone(id)?
+    let widths = vm.dtf_components(options)?
+    vm.dtf_defaults(mut widths, usage)?
+    let minutes = if offset == T_NAMED { 0i32 } else { (offset / 60000000000).to_i32() }
+    let slots: Vec<Value> = [vm.intl_text(locale)?, vm.intl_text(ca)?, vm.intl_text(nu)?, zone, vm.intl_text(hc)?,
+        Value.int(minutes), Value.int(row.to_i32()), UNDEF]
+    for width in widths { slots.push(Value.int(width.to_i32())) }
+    let obj = vm.new_intl(DTF, proto, slots)?
+    vm.root(obj)
+    obj
+}
+
+/// Plain Temporal values have no time zone; their fields are never shifted
+/// through a gap or overlap. Only include components present on the input.
+priv fn Vm.dtf_widths(mut vm: Vm, obj: Value, kind: u8) -> [u8; 13] fails { Stop } {
+    let w = [0u8; 13]
+    for i in 0u64..w.len() { w[i] = vm.intl_slot(obj, DTF, 8 + i)?.as_int().to_u8() }
+    let date = kind != T_TIME
+    let time = kind == T_TIME || kind == T_DATETIME || kind == T_INSTANT || kind == 0
+    let year = date && kind != T_MONTHDAY
+    let day = date && kind != T_YEARMONTH
+    if kind != 0 && kind != T_INSTANT { w[10] = 0 }
+    if w[11] != 0 || w[12] != 0 {
+        if !time { w[12] = 0 }
+        if !date { w[11] = 0 }
+        if w[11] == 0 && w[12] == 0 { fail vm.error(.Type, "incompatible date style") }
+        if kind == T_YEARMONTH || kind == T_MONTHDAY {
+            if year { w[2] = if w[11] == 4 { 2 } else { 1 } }
+            w[3] = match w[11] { 4 => 1, 3 => 3, _ => 4 }
+            if day { w[4] = 1 }
+            w[11] = 0
+        }
+        return w
+    }
+    let explicit = dtf_explicit(w, .General)
+    if !year || !day { w[0] = 0 }
+    if !year { w[1] = 0; w[2] = 0 }
+    if !date { w[3] = 0 }
+    if !day { w[4] = 0 }
+    if !time { for i in 5u64..10 { w[i] = 0 } }
+    if explicit && !dtf_explicit(w, .General) { fail vm.error(.Type, "incompatible date fields") }
+    if !explicit {
+        if year { w[2] = 1 }
+        if date { w[3] = 1 }
+        if day { w[4] = 1 }
+        if time && kind != 0 { w[6] = 1; w[7] = 1; w[8] = 1 }
+    }
+    w
+}
+
+priv fn Vm.dtf_resolved(mut vm: Vm, obj: Value) -> Value fails { Stop } {
+    let widths = vm.dtf_widths(obj, 0)?
+    let out = vm.new_object(.Object, vm.protos.object)?
+    for i in 0u64..DTF_BASE.len() {
+        if i == 4 && widths[6] == 0 && widths[12] == 0 { break }
+        let value = vm.intl_slot(obj, DTF, i)?
+        vm.constant(out, DTF_BASE[i], value, PF_DATA)?
+        if i == 4 {
+            let half = text_is(vm.text(value), "h11") || text_is(vm.text(value), "h12")
+            vm.constant(out, "hour12", Value.bool(half), PF_DATA)?
+        }
+    }
+    for i in 0u64..widths.len() {
+        let width = widths[i].to_u64()
+        if width == 0 { continue }
+        if i == 9 { vm.intl_put_int(out, DTF_KEYS[i], width.to_u32())? }
+        else if i >= 11 { vm.intl_put_text(out, DTF_KEYS[i], DTF_STYLE[width])? }
+        else { vm.intl_put_text(out, DTF_KEYS[i], DTF_WIDTH[width])? }
+    }
+    out
+}
+
+fn intl_datetime_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 {
+        let formatter = vm.dtf_create(c, .General)?
+        if c.new_target == UNDEF && object_is_prototype(mut vm, vm.protos.intl[6], c.this)? {
+            let k = vm.protos.intl[0].sym_key()
+            if !vm.define(c.this, k, formatter, 0)? { fail vm.error(.Type, "cannot chain DateTimeFormat") }
+            return c.this
+        }
+        return formatter
+    }
+    let obj = c.this
+    if index == 3 { obj = vm.heap.funcs[vm.func_data(c.callee.id())].home }
+    if index <= 2 && !vm.intl_is(obj, DTF) && object_is_prototype(mut vm, vm.protos.intl[6], obj)? {
+        obj = vm.get(obj, vm.protos.intl[0].sym_key())?
+    }
+    if !vm.intl_is(obj, DTF) { fail vm.error(.Type, "invalid DateTimeFormat receiver") }
+    vm.root(obj)
+    if index == 1 { return vm.dtf_resolved(obj)? }
+    if index == 2 {
+        let cached = vm.intl_slot(obj, DTF, 7)?
+        if cached != UNDEF { return cached }
+        let bound = vm.native_value("", 1, (DTF.to_u16() << 8) | 3)?
+        let i = vm.func_data(bound.id())
+        vm.heap.funcs[i].home = obj
+        vm.intl_put(obj, DTF, 7, bound)?
+        return bound
+    }
+    let range = index >= 5
+    if range && (vm.arg(c, 0) == UNDEF || vm.arg(c, 1) == UNDEF) { fail vm.error(.Type, "missing date range endpoint") }
+    let a = vm.dtf_input(vm.arg(c, 0))?
+    let b = if range { vm.dtf_input(vm.arg(c, 1))? } else { a }
+    if a.kind != b.kind || a.kind == T_ZONED { fail vm.error(.Type, "incompatible Temporal value") }
+    vm.dtf_format(obj, index, a, b)?
+}
+
+fn Vm.intl_date_locale(mut vm: Vm, c: Call, ms: f64, index: u8) -> Value needs { hb.Host } fails { Stop } {
+    if ms.is_nan() { return vm.intl_text("Invalid Date")? }
+    let usage = match index { 13 => DtfUse.Date, 14 => DtfUse.Time, _ => DtfUse.DateTime }
+    let obj = vm.dtf_create(c, usage)?
+    let input = DtfInput { kind: 0, ms }
+    vm.dtf_format(obj, 3, input, input)?
+}
+
+/// The prototype already checked the receiver's brand. A ZonedDateTime
+/// supplies its own zone to the formatter, then formats as an instant.
+fn Vm.intl_temporal_locale(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let input = vm.dtf_input(c.this)?
+    let usage = match input.kind {
+        T_DATE | T_YEARMONTH | T_MONTHDAY => DtfUse.Date
+        T_TIME => DtfUse.Time
+        T_ZONED => DtfUse.Zoned
+        _ => DtfUse.DateTime
+    }
+    let obj = vm.dtf_create(c, usage)?
+    if usage == .Zoned { input.kind = T_INSTANT }
+    vm.dtf_format(obj, 3, input, input)?
+}
+
+priv struct DtfPattern {
+    row: Vec<str>, widths: [u8; 13], cycle: str, system: str, decimal: str, utc: bool, plain: bool
+    calendar: u8, names: Vec<str>, zone: Option<DtfZone> = .None
+}
+
+/// Each locale maps the non-Gregorian calendar IDs to deduplicated records:
+/// date styles, year and leap patterns, months, eras, then optional cyclic years.
+priv fn dtf_calendar_names(locale: str, calendar: u8) -> Vec<str> {
+    if calendar <= CAL_GREGORY { return [] }
+    let base = locale.split("-u-")
+    let candidates = intl_fallbacks(base[0])
+    candidates.push("en")
+    for name in candidates {
+        if tag_lookup(DTF_CAL_LOCALES, name) is .Some(record) {
+            let ids = record.split(",")
+            let id = std.num.parse_u64(ids[(calendar - CAL_BUDDHIST).to_u64()]) ?? 0
+            return DTF_CAL_ROWS[id].split("|")
+        }
+    }
+    []
+}
+
+priv fn DtfPattern.skeleton(p: DtfPattern, key: str) -> str {
+    for i in 0u64..DTF_SKELETONS.len() {
+        if key == DTF_SKELETONS[i] { return p.row[83 + i].clone() }
+    }
+    ""
+}
+
+priv fn DtfPattern.date_pattern(p: DtfPattern) -> str {
+    let w = p.widths
+    if w[11] != 0 && !p.names.is_empty() { return p.names[w[11].to_u64() - 1].clone() }
+    if w[11] != 0 { return p.row[7 + w[11].to_u64()].clone() }
+    if p.calendar >= CAL_CHINESE { w[1] = 0 }
+    let key = ""
+    if w[1] != 0 { key.push("G") }
+    if w[2] != 0 { key.push("y") }
+    if w[3] != 0 { key.push(if w[3] >= 3 { "MMM" } else { "M" }) }
+    if w[0] != 0 { key.push("E") }
+    if w[4] != 0 { key.push("d") }
+    if key == "y" && p.calendar >= CAL_CHINESE { return p.names[4].clone() }
+    let pattern = p.skeleton(key)
+    if pattern != "" || key == "" { return move pattern }
+    // Uncommon component sets have no exact skeleton. Keep the locale's
+    // ordinary month/day/year ordering, adding only the requested fields.
+    if w[0] != 0 { pattern.push("E") }
+    let fields: Vec<str> = []
+    let order = p.skeleton("yMd")
+    for i in 0u64..order.len() {
+        let c = order.byte(i)
+        if i != 0 && c == order.byte(i - 1) { continue }
+        if c == 'y' && w[2] != 0 { fields.push("y") }
+        if c == 'M' && w[3] != 0 { fields.push(if w[3] >= 3 { "MMM" } else { "M" }) }
+        if c == 'd' && w[4] != 0 { fields.push("d") }
+    }
+    if !fields.is_empty() {
+        if pattern != "" { pattern.push(", ") }
+        pattern.push(std.text.join(fields, if w[3] >= 3 { " " } else { "/" }))
+    }
+    if w[1] != 0 { if pattern != "" { pattern.push(" ") }; pattern.push("G") }
+    move pattern
+}
+
+priv fn DtfPattern.time_pattern(p: DtfPattern) -> str {
+    let w = p.widths
+    let half = dtf_half(p.cycle)
+    let style = w[12].to_u64()
+    if style != 0 && half == dtf_half(p.row[0]) {
+        if p.plain && style < 3 { return p.row[14].clone() }
+        return p.row[11 + style].clone()
+    }
+    let hour = w[6] != 0 || style != 0
+    let minute = w[7] != 0 || style != 0
+    let second = w[8] != 0 || style != 0 && style != 4
+    let period = w[5] != 0 && (!hour || half)
+    let key = ""
+    if period { key.push("B") }
+    if hour { key.push(if half { "h" } else { "H" }) }
+    if minute { key.push("m") }
+    if second { key.push("s") }
+    let pattern = p.skeleton(key)
+    if pattern == "" {
+        if hour { pattern.push("H") }
+        if minute { if hour { pattern.push(":") }; pattern.push("m") }
+        if second { if hour || minute { pattern.push(":") }; pattern.push("s") }
+        if period || hour && half {
+            if pattern != "" { pattern.push(" ") }
+            pattern.push(if period { "B" } else { "a" })
+        }
+    }
+    if w[9] != 0 && !second { pattern.push("S") }
+    if w[10] != 0 || style != 0 && style <= 2 && !p.plain {
+        if pattern != "" { pattern.push(" ") }
+        pattern.push(if style == 1 { "zzzz" } else { "z" })
+    }
+    move pattern
+}
+
+priv fn DtfPattern.pattern(p: DtfPattern) -> str {
+    let date = p.date_pattern()
+    let time = p.time_pattern()
+    if date == "" { return move time }
+    if time == "" { return move date }
+    let style = p.widths[11].to_u64()
+    let join = p.row[if style == 0 { 18u64 } else { 15 + style }]
+    let with_date = std.text.join(join.split("{1}"), date)
+    std.text.join(with_date.split("{0}"), time)
+}
+
+priv fn dtf_two(n: i32, pad: bool) -> str { if pad && n < 10 { "0$n" } else { "$n" } }
+
+@derive(Copy)
+priv struct DtfZone { index: u64, row: u64 }
+
+priv fn dtf_zone(locale: str, zone: Text) -> Option<DtfZone> {
+    let .Latin1(bytes) = zone else { return .None }
+    let .Some(index) = tz_index(bytes.view_of()) else { return .None }
+    for candidate in intl_fallbacks(locale.split("-u-")[0]) {
+        if tag_lookup(DTF_ZONE_LOCALES, candidate) is .Some(id) {
+            return .Some(DtfZone { index, row: std.num.parse_u64(id) ?? 0 })
+        }
+    }
+    .None
+}
+
+/// Each endpoint of a range can have a different metazone or DST status.
+/// CLDR supplies explicit daylight offsets for periods with negative DST.
+priv fn DtfZone.label(z: DtfZone, ms: i64, offset: i64, generic: bool, long: bool) -> str {
+    let (first, last) = DTF_ZONE_SPANS[z.index]
+    for i in first.to_u64()..last.to_u64() {
+        let (start, end, dst_hour, column) = DTF_ZONE_PERIODS[i]
+        if ms < start || ms >= end { continue }
+        let daylight = if dst_hour == 24 { tz_rules(z.index).daylight(ms) } else { offset == dst_hour.to_i64() * 3600000000000 }
+        let at = column.to_u64() * 5
+        let id = std.num.parse_u64(DTF_ZONE_IDS[z.row][at..at + 5]) ?? 0
+        let labels = DTF_ZONE_NAMES[id].split("|")
+        let pair = if generic { 4u64 } else if daylight { 2u64 } else { 0u64 }
+        return labels[pair + (if long { 1u64 } else { 0u64 })].clone()
+    }
+    ""
+}
+
+priv fn DtfPattern.zone_name(p: DtfPattern, f: IsoDateTime, offset: i64, count: u64) -> str {
+    let width = p.widths[10]
+    let long = width == 4 || width == 7 || width == 9 || count >= 4
+    if p.utc && width < 6 { return p.row[if long { 4u64 } else { 3u64 }].clone() }
+    if !p.utc && p.zone is .Some(zone) && width != 6 && width != 7 {
+        let label = zone.label(iso_epoch(f, offset).0, offset, width >= 8, long)
+        if label != "" { return move label }
+    }
+    if offset == 0 { return p.row[2].clone() }
+    let minutes = (offset.abs() / 60000000000).to_i32()
+    let sign = if offset < 0 { "-" } else { "+" }
+    let value = dtf_two(minutes / 60, long)
+    if long || minutes % 60 != 0 { value.push(":${dtf_two(minutes % 60, true)}") }
+    p.row[1].replace("{0}", "$sign${intl_map_digits(p.system, value)}")
+}
+
+priv fn DtfPattern.period(p: DtfPattern, f: IsoDateTime) -> str {
+    let index = if iso_time_ns(f) == T_DAY_NS / 2 { 48u64 } else { (f.hour * 2 + f.minute / 30).to_u64() }
+    let key = (p.row[112].byte(index) - 'A').to_u64()
+    let width = p.widths[5]
+    let base = if width == 4 { 1u64 } else if width == 5 { 2u64 } else { 0u64 }
+    p.row[114 + (std.num.parse_u64(p.row[113]) ?? 0) * base + key].clone()
+}
+
+priv fn dtf_name_width(width: u8, count: u64) -> u64 {
+    let size = if width == 0 { count } else { width.to_u64() }
+    if size == 4 { 1 } else if size == 5 { 2 } else { 0 }
+}
+
+priv fn DtfPattern.era_name(p: DtfPattern, era: str, size: u64) -> str {
+    let width = dtf_name_width(p.widths[1], size)
+    if era == "ce" || era == "bce" {
+        return p.row[20 + 21 * width + (if era == "bce" { 19u64 } else { 20u64 })].clone()
+    }
+    let index = match era {
+        "taisho" | "roc" | "bh" => 1u64
+        "showa" => 2u64
+        "heisei" => 3u64
+        "reiwa" => 4u64
+        "am" => if p.calendar == CAL_HEBREW { 0u64 } else { 1u64 }
+        _ => 0u64
+    }
+    p.names[51 + 5 * width + index].clone()
+}
+
+priv fn DtfPattern.month_name(p: DtfPattern, date: CalDate, size: u64) -> str {
+    let width = dtf_name_width(p.widths[3], size)
+    let code = date.code()
+    let month = code.abs().to_u64()
+    let pad = p.widths[3] == 2 || size == 2
+    if p.calendar == CAL_HEBREW {
+        // CLDR reserves slot 6 for Adar I even in years with no intercalation.
+        let slot = if code == -5 { 6u64 } else if code == 6 && date.info.leap { 14u64 }
+            else if code >= 6 { month + 1 } else { month }
+        return p.names[9 + 14 * width + slot - 1].clone()
+    }
+    let name = if size < 3 { intl_map_digits(p.system, dtf_two(code.abs(), pad)) }
+        else if p.names.is_empty() { p.row[20 + 21 * width + month - 1].clone() }
+        else { p.names[9 + 14 * width + month - 1].clone() }
+    if code >= 0 { return move name }
+    let pattern = p.names[if size < 3 { 5u64 } else { 6 + width }]
+    pattern.replace("{0}", name)
+}
+
+priv fn DtfPattern.fraction(p: DtfPattern, f: IsoDateTime) -> str {
+    let digits = "${1000 + f.millisecond}"
+    intl_map_digits(p.system, digits[1u64..1 + p.widths[9].to_u64()].clone())
+}
+
+priv struct DtfPart { kind: str, text: str, source: str = "shared" }
+
+priv fn DtfPattern.field(p: DtfPattern, f: IsoDateTime, date: CalDate, offset: i64, c: u8, size: u64) -> DtfPart {
+    let w = p.widths
+    let kind = ""
+    let text = ""
+    let n = 0i32
+    let pad = size == 2
+    match c {
+        'G' => {
+            kind = "era"
+            text = p.era_name(cal_era(f.calendar, date).0, size)
+        }
+        'U' => {
+            kind = "yearName"
+            text = p.names[66 + (date.info.year.to_i64() - 4).rem_floor(60).to_u64()].clone()
+        }
+        'y' | 'Y' | 'u' | 'r' => {
+            if p.calendar >= CAL_CHINESE {
+                kind = "relatedYear"
+                n = date.info.year
+            } else {
+                kind = "year"
+                n = cal_era(f.calendar, date).1
+            }
+            pad = w[2] == 2 || w[2] == 0 && size == 2
+            if pad { n = n.abs() % 100 }
+        }
+        'M' | 'L' => { kind = "month"; text = p.month_name(date, size) }
+        'd' => { kind = "day"; n = date.day; pad = pad || w[4] == 2 }
+        'E' | 'e' | 'c' => {
+            kind = "weekday"
+            let day = (iso_days(f) + 4).rem_floor(7).to_u64()
+            text = p.row[20 + 21 * dtf_name_width(w[0], size) + 12 + day].clone()
+        }
+        'h' | 'H' | 'k' | 'K' => {
+            kind = "hour"
+            n = if dtf_half(p.cycle) { f.hour % 12 } else { f.hour }
+            if n == 0 && p.cycle == "h12" { n = 12 }
+            if n == 0 && p.cycle == "h24" { n = 24 }
+            pad = w[6] == 2 || size == 2 && (w[6] == 0 || w[7] != 0)
+        }
+        'm' => { kind = "minute"; n = f.minute; pad = pad || w[7] == 2 }
+        's' => { kind = "second"; n = f.second; pad = pad || w[8] == 2 }
+        'S' => { kind = "fractionalSecond"; text = p.fraction(f) }
+        'a' | 'b' => { kind = "dayPeriod"; text = p.row[if f.hour < 12 { 6u64 } else { 7u64 }].clone() }
+        'B' => { kind = "dayPeriod"; text = p.period(f) }
+        _ => { kind = "timeZoneName"; text = p.zone_name(f, offset, size) }
+    }
+    if text == "" {
+        text = intl_map_digits(p.system, dtf_two(n.abs(), pad))
+        if n < 0 { text = "-$text" }
+    }
+    DtfPart { kind: move kind, text: move text }
+}
+
+/// Scan only ASCII field runs and apostrophes. Copy literal spans intact,
+/// including bidirectional markers, non-breaking spaces and quoted words.
+priv fn DtfPattern.render(p: DtfPattern, pattern: str, f: IsoDateTime, date: CalDate, offset: i64) -> Vec<DtfPart> {
+    let out: Vec<DtfPart> = []
+    let quoted = false
+    let literal = ""
+    let start = 0u64
+    let i = 0u64
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == 39 {
+            literal.push(pattern[start..i])
+            i += 1
+            if i < pattern.len() && pattern.byte(i) == 39 { literal.push("'"); i += 1 }
+            else { quoted = !quoted }
+            start = i
+            continue
+        }
+        if quoted || !std.text.is_ascii_alpha(c) { i += 1; continue }
+        literal.push(pattern[start..i])
+        if literal != "" { out.push(DtfPart { kind: "literal", text: move literal }); literal = "" }
+        start = i
+        while i < pattern.len() && pattern.byte(i) == c { i += 1 }
+        out.push(p.field(f, date, offset, c, i - start))
+        if c == 's' && p.widths[9] != 0 {
+            out.push(DtfPart { kind: "literal", text: p.decimal.clone() })
+            out.push(DtfPart { kind: "fractionalSecond", text: p.fraction(f) })
+        }
+        start = i
+    }
+    literal.push(pattern[start..i])
+    if literal != "" { out.push(DtfPart { kind: "literal", text: move literal }) }
+    move out
+}
+
+priv fn dtf_range(p: DtfPattern, a: [DtfPart], b: [DtfPart]) -> Vec<DtfPart> {
+    let first = 0u64
+    while first < a.len() && a[first].text == b[first].text { first += 1 }
+    if first == a.len() { return a.to_vec() }
+    let end = a.len()
+    // Written-month dates share their enclosing year and, when possible,
+    // month. Numeric dates and time fields repeat both endpoints in full.
+    let name = p.widths[3] >= 3 || p.widths[11] != 0 && p.widths[11] <= 3
+    if name && a.len() == 5 && a[0].kind == "month" && a[2].kind == "day" && a[4].kind == "year" && a[4].text == b[4].text {
+        first = if a[0].text == b[0].text { 2 } else { 0 }
+        end = 3
+    } else {
+        // A same-day interval shares its date and join literal, never just
+        // a matching hour or minute from two different clock readings.
+        let i = 0u64
+        while i <= first && i < a.len() {
+            let k = a[i].kind
+            if k == "hour" || k == "minute" || k == "second" || k == "fractionalSecond" || k == "dayPeriod" { break }
+            i += 1
+        }
+        first = if i <= first { i } else { 0 }
+    }
+    let out = a[0..end].to_vec()
+    for i in first..end { out[i].source = "startRange" }
+    let sep = std.text.join(p.row[5].split("{0}"), "")
+    out.push(DtfPart { kind: "literal", text: std.text.join(sep.split("{1}"), "") })
+    for i in first..b.len() {
+        let part = b[i].clone()
+        if i < end { part.source = "endRange" }
+        out.push(move part)
+    }
+    move out
+}
+
+priv fn Vm.dtf_output(mut vm: Vm, parts: [DtfPart], index: u8) -> Value fails { Stop } {
+    if index == 3 || index == 5 {
+        let text = ""
+        for part in parts { text.push(part.text) }
+        return vm.intl_text(text)?
+    }
+    let out: Vec<Value> = Vec.with_capacity(parts.len())
+    for part in parts {
+        let item = vm.new_object(.Object, vm.protos.object)?
+        vm.intl_put_text(item, "type", part.kind)?
+        vm.intl_put_text(item, "value", part.text)?
+        if index == 6 { vm.intl_put_text(item, "source", part.source)? }
+        out.push(item)
+    }
+    vm.new_array(move out)?
+}
+
+@derive(Copy)
+priv struct DtfInput { kind: u8, ms: f64 = 0.0, iso: IsoDateTime = IsoDateTime {} }
+
+priv fn Vm.dtf_input(mut vm: Vm, v: Value) -> DtfInput needs { hb.Host } fails { Stop } {
+    if vm.class_of(v) == .Temporal {
+        let data = vm.heap.temporals[vm.heap.objs[v.id().to_u64()].data.to_u64()]
+        if data.kind != T_DURATION { return DtfInput { kind: data.kind, ms: data.epoch_ms.to_f64(), iso: data.iso } }
+    }
+    DtfInput { kind: 0, ms: if v == UNDEF { Host.now_ms() } else { vm.to_number(v)? } }
+}
+
+priv fn Vm.dtf_render(mut vm: Vm, input: DtfInput, zone: Value, offset: i64, p: DtfPattern, pattern: str) -> Vec<DtfPart> fails { Stop } {
+    let local = input.iso
+    let ns = 0i64
+    if !p.plain {
+        let time = time_clip(input.ms)
+        if !time.is_finite() { fail vm.error(.Range, "invalid date") }
+        let ms = time.to_i64()
+        ns = vm.zone_at(zone, offset, ms)?
+        local = iso_from_epoch(ms + ns / 1000000, 0)
+    }
+    // Use the Gregorian era for the ISO display year. Keep ISO coordinates
+    // for weekdays and the time of day, independently of the calendar.
+    local.calendar = if p.calendar == CAL_ISO { CAL_GREGORY } else { p.calendar }
+    let date = vm.cal_date(local)?
+    p.render(pattern, local, date, ns)
+}
+
+priv fn Vm.dtf_format(mut vm: Vm, obj: Value, index: u8, a: DtfInput, b: DtfInput) -> Value needs { hb.Host } fails { Stop } {
+    let ca = vm.intl_slot(obj, DTF, 1)?
+    let calendar = cal_identifier(vm.text(ca)) ?? CAL_GREGORY
+    for input in [a, b] {
+        if input.iso.calendar != calendar && (input.iso.calendar != CAL_ISO || input.kind == T_YEARMONTH || input.kind == T_MONTHDAY) {
+            fail vm.error(.Range, "incompatible calendar")
+        }
+    }
+    let widths = vm.dtf_widths(obj, a.kind)?
+    let locale = vm.intl_string(vm.intl_slot(obj, DTF, 0)?)?
+    let system = vm.intl_string(vm.intl_slot(obj, DTF, 2)?)?
+    let zone = vm.intl_slot(obj, DTF, 3)?
+    let cycle = vm.intl_string(vm.intl_slot(obj, DTF, 4)?)?
+    let offset = vm.intl_slot(obj, DTF, 5)?.as_int().to_i64() * 60000000000
+    let id = vm.intl_slot(obj, DTF, 6)?.as_int().to_u64()
+    let utc = zone_fixed(vm.text(zone)) && offset == 0 && vm.text(zone).unit(0) != '+' && vm.text(zone).unit(0) != '-'
+    let decimal = intl_decimal_separator(locale, system)
+    let p = DtfPattern { row: DTF_ROWS[id].split("|"), widths, cycle: move cycle, system: move system,
+        decimal: move decimal, utc, plain: a.kind != 0 && a.kind != T_INSTANT,
+        calendar, names: dtf_calendar_names(locale, calendar) }
+    if !zone_fixed(vm.text(zone)) && (widths[10] != 0 || widths[12] == 1 || widths[12] == 2) {
+        p.zone = dtf_zone(locale, vm.text(zone))
+        if p.zone is .Some(z) { p.utc = TZ_NAMES[TZ_PRIMARY[z.index].to_u64()] == "UTC" }
+    }
+    let pattern = p.pattern()
+    // QuickJS uses an ordinary space before AM/PM for English component
+    // patterns outside the exact en-US locale. Styles keep their CLDR space.
+    if widths[12] == 0 && locale != "en-US" && (locale == "en" || locale.starts_with("en-")) {
+        pattern = pattern.replace("\u{202f}a", " a")
+    }
+    let parts = vm.dtf_render(a, zone, offset, p, pattern)?
+    if index < 5 { return vm.dtf_output(parts, index)? }
+    let other = vm.dtf_render(b, zone, offset, p, pattern)?
+    vm.dtf_output(dtf_range(p, parts, other), index)?
+}

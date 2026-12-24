@@ -1,0 +1,167 @@
+/// Default Unicode 17 text boundaries, UAX #29 revision 47. Each scan starts
+/// at a known boundary. All cursors are UTF-16 offsets, including lookahead.
+namespace hb
+
+/// Return the next boundary and whether the segment is word-like. The start
+/// must precede the end of the input. Modes are in SEG_MODES order.
+fn Vm.seg_end(mut vm: Vm, input: Value, mode: i32, start: u64) -> (u64, bool) needs { hb.Host } fails { Stop } {
+    match mode {
+        0 => (vm.seg_grapheme(input, start)?, false)
+        1 => vm.seg_word(input, start)?
+        _ => (vm.seg_sentence(input, start)?, false)
+    }
+}
+
+priv fn Vm.seg_read(mut vm: Vm, input: Value, mut i: u64) -> BreakProps needs { hb.Host } fails { Stop } {
+    let cp = string_point(vm.text(input), i)
+    let after = i + (if cp > 0xffff { 2 } else { 1 })
+    // Charge long runs even when a surrogate pair straddles the chunk edge.
+    if i / 64 != after / 64 { vm.poll_tick()? }
+    i = after
+    let p = std.slice.partition_point(SEG_RUNS, { x => x >> 8 <= cp })
+    SEG_PROPS[(SEG_RUNS[p - 1] & 255).to_u64()]
+}
+
+priv fn gb_join(a: GraphemeBreak, b: GraphemeBreak) -> bool {
+    if a == .L && (b is .L | .V | .LV | .LVT) { return true }
+    if (a is .LV | .V) && (b is .V | .T) { return true }
+    if (a is .LVT | .T) && b == .T { return true }
+    a == .Prepend || (b is .Extend | .ZWJ | .SpacingMark)
+}
+
+priv fn Vm.seg_grapheme(mut vm: Vm, input: Value, start: u64) -> u64 needs { hb.Host } fails { Stop } {
+    let i = start
+    let first = vm.seg_read(input, mut i)?
+    let prev = first.g
+    let odd = prev == .RegionalIndicator
+    let consonant = first.indic == .Consonant
+    let linked = false
+    let emoji = first.pictograph
+    let joined = false
+    while i < vm.heap.text_len(input) {
+        let at = i
+        let next = vm.seg_read(input, mut i)?
+        let g = next.g
+        if prev == .CR && g == .LF { return i }
+        if (prev is .Control | .CR | .LF) || (g is .Control | .CR | .LF) { return at }
+        if !gb_join(prev, g) && !(linked && next.indic == .Consonant) &&
+            !(joined && next.pictograph) && !(odd && g == .RegionalIndicator) { return at }
+
+        // GB9c: Consonant (Extend | Linker)* with at least one Linker.
+        if next.indic == .Linker { linked = consonant }
+        else if next.indic != .Extend { consonant = next.indic == .Consonant; linked = false }
+        // GB11-13: only an emoji + Extend* + ZWJ can join a pictograph;
+        // regional indicators pair from the start of each uninterrupted run.
+        joined = emoji && g == .ZWJ
+        if g != .Extend { emoji = next.pictograph }
+        odd = g == .RegionalIndicator && !odd
+        prev = g
+    }
+    i
+}
+
+priv fn wb_letter(w: WordBreak) -> bool { w is .ALetter | .HebrewLetter }
+priv fn wb_mid_letter(w: WordBreak) -> bool { w is .MidLetter | .MidNumLet | .SingleQuote }
+priv fn wb_mid_number(w: WordBreak) -> bool { w is .MidNum | .MidNumLet | .SingleQuote }
+priv fn wb_ignore(w: WordBreak) -> bool { w is .Extend | .Format | .ZWJ }
+
+/// OLetter includes ideographs and letters of scripts without default word
+/// joining (e.g. Thai). A standalone mark, surrogate, or emoji isn't a word.
+priv fn wb_like(p: BreakProps) -> bool {
+    wb_letter(p.w) || (p.w is .Numeric | .Katakana) || p.s == .OLetter
+}
+
+priv fn Vm.wb_ahead(mut vm: Vm, input: Value, from: u64) -> WordBreak needs { hb.Host } fails { Stop } {
+    let i = from
+    while i < vm.heap.text_len(input) {
+        let w = vm.seg_read(input, mut i)?.w
+        if !wb_ignore(w) { return w }
+    }
+    .Other
+}
+
+/// WB5-13b. The caller has already handled ignored characters and newlines.
+priv fn Vm.wb_join(mut vm: Vm, input: Value, i: u64, before: WordBreak, a: WordBreak, b: WordBreak) -> bool needs { hb.Host } fails { Stop } {
+    if a == .HebrewLetter && b == .SingleQuote { return true }
+    if a == .HebrewLetter && b == .DoubleQuote { return vm.wb_ahead(input, i)? == .HebrewLetter }
+    if before == .HebrewLetter && a == .DoubleQuote && b == .HebrewLetter { return true }
+    if wb_letter(a) && wb_mid_letter(b) { return wb_letter(vm.wb_ahead(input, i)?) }
+    if wb_letter(before) && wb_mid_letter(a) && wb_letter(b) { return true }
+    if a == .Numeric && wb_mid_number(b) { return vm.wb_ahead(input, i)? == .Numeric }
+    if before == .Numeric && wb_mid_number(a) && b == .Numeric { return true }
+    let left = wb_letter(a) || a == .Numeric
+    let right = wb_letter(b) || b == .Numeric
+    if left && right || a == .Katakana && b == .Katakana { return true }
+    if b == .ExtendNumLet && (left || a == .Katakana || a == .ExtendNumLet) { return true }
+    a == .ExtendNumLet && (right || b == .Katakana)
+}
+
+priv fn Vm.seg_word(mut vm: Vm, input: Value, start: u64) -> (u64, bool) needs { hb.Host } fails { Stop } {
+    let i = start
+    let first = vm.seg_read(input, mut i)?
+    let like = wb_like(first)
+    let last = first.w
+    let prev = last
+    let before = WordBreak.Other
+    let odd = prev == .RegionalIndicator
+    while i < vm.heap.text_len(input) {
+        let at = i
+        let next = vm.seg_read(input, mut i)?
+        let w = next.w
+        if last == .CR && w == .LF { return (i, false) }
+        if (last is .CR | .LF | .Newline) || (w is .CR | .LF | .Newline) { return (at, like) }
+        // WB3c/d see the actual preceding code point. WB5 and later see
+        // only the previous two significant word classes (WB4).
+        if wb_ignore(w) { last = w; continue }
+        if !(last == .ZWJ && next.pictograph) && !(last == .WSegSpace && w == .WSegSpace) &&
+            !(odd && w == .RegionalIndicator) && !vm.wb_join(input, i, before, prev, w)? { return (at, like) }
+        like = like || wb_like(next)
+        odd = w == .RegionalIndicator && !odd
+        before = prev
+        prev = w
+        last = w
+    }
+    (i, like)
+}
+
+/// SB8: look past nonletters, but never beyond another terminator or paragraph.
+priv fn Vm.sb_lower(mut vm: Vm, input: Value, from: u64) -> bool needs { hb.Host } fails { Stop } {
+    let i = from
+    while i < vm.heap.text_len(input) {
+        let s = vm.seg_read(input, mut i)?.s
+        if s == .Lower { return true }
+        if s is .Upper | .OLetter | .CR | .LF | .Sep | .ATerm | .STerm { return false }
+    }
+    false
+}
+
+priv fn Vm.seg_sentence(mut vm: Vm, input: Value, start: u64) -> u64 needs { hb.Host } fails { Stop } {
+    let i = start
+    let before = SentenceBreak.Other
+    let prev = SentenceBreak.Other
+    let term = SentenceBreak.Other
+    let spaced = false
+    while i < vm.heap.text_len(input) {
+        let at = i
+        let s = vm.seg_read(input, mut i)?.s
+        if prev == .CR && s == .LF { return i }
+        if prev is .CR | .LF | .Sep { return at }
+        if s is .Extend | .Format { continue }
+        // Keep the pending SATerm through Close* Sp*. Test SB8 at most once
+        // per terminator, after the trailing spaces have been consumed.
+        if s is .ATerm | .STerm { term = s; spaced = false }
+        else if term != .Other {
+            if s == .Sp { spaced = true }
+            else if s != .Close || spaced {
+                let decimal = prev == .ATerm && s == .Numeric
+                let initials = prev == .ATerm && (before is .Upper | .Lower) && s == .Upper
+                if !(s is .CR | .LF | .Sep | .SContinue) && !decimal && !initials &&
+                    !(term == .ATerm && vm.sb_lower(input, at)?) { return at }
+                term = .Other
+            }
+        }
+        before = prev
+        prev = s
+    }
+    i
+}

@@ -28,7 +28,7 @@ priv fn z_text(mut vm: Vm, s: str) -> Value fails { Stop } { vm.new_text(.Latin1
 
 priv fn z_wall(mut vm: Vm, f: IsoDateTime, zone: Value, offset: i64, use_offset: i64) -> TemporalData fails { Stop } {
     let (ms, sub) = iso_epoch(f, use_offset)
-    vm.zone_data(zone, offset, ms, sub)?
+    vm.zone_data(zone, offset, ms, sub, f.calendar)?
 }
 
 priv fn z_compare(a: TemporalData, b: TemporalData) -> i32 {
@@ -50,9 +50,8 @@ priv fn z_constructor(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
         fail vm.error(.Range, "invalid time zone identifier")
     }
     let (zone, offset) = vm.temporal_zone(name)?
-    let calendar = vm.arg(c, 2)
-    vm.temporal_calendar(calendar)?
-    let data = vm.zone_data(zone, offset, ms, sub)?
+    let calendar = vm.temporal_calendar(vm.arg(c, 2))?
+    let data = vm.zone_data(zone, offset, ms, sub, calendar)?
     vm.new_temporal(data, c.new_target)?
 }
 
@@ -68,17 +67,17 @@ priv fn z_resolve(mut vm: Vm, f: IsoDateTime, zone: Value, offset: i64, supplied
         if mode == "use" { return z_wall(mut vm, f, zone, offset, given)? }
         if iso_days(f).abs() > 100000000 { fail vm.error(.Range, "local date out of range") }
         if vm.zone_match(zone, offset, f, given, minutes)? is .Some(pair) {
-            return vm.zone_data(zone, offset, pair.0, pair.1)?
+            return vm.zone_data(zone, offset, pair.0, pair.1, f.calendar)?
         }
         if mode == "reject" { fail vm.error(.Range, "offset does not match time zone") }
     }
     let (ms, sub) = vm.zone_local(zone, offset, f, how)?
-    vm.zone_data(zone, offset, ms, sub)?
+    vm.zone_data(zone, offset, ms, sub, f.calendar)?
 }
 
 priv fn z_start(mut vm: Vm, f: IsoDateTime, zone: Value, offset: i64) -> TemporalData fails { Stop } {
     let ms = vm.zone_start(zone, offset, f)?
-    vm.zone_data(zone, offset, ms, 0)?
+    vm.zone_data(zone, offset, ms, 0, f.calendar)?
 }
 
 priv fn z_from(mut vm: Vm, v: Value, options: Value) -> TemporalData needs { hb.Host } fails { Stop } {
@@ -93,23 +92,12 @@ priv fn z_from(mut vm: Vm, v: Value, options: Value) -> TemporalData needs { hb.
     if p.zone == "" { fail vm.error(.Range, "missing time zone annotation") }
     let name = z_text(mut vm, p.zone)?
     let (zone, offset) = vm.temporal_zone(name)?
-    if p.calendar != "" {
-        let id = z_text(mut vm, p.calendar)?
-        vm.temporal_calendar(id)?
-    }
+    p.iso.calendar = vm.cal_annotation(p.calendar)?
     let (how, mode, _) = z_options(mut vm, options, false)?
     if !p.has_time { return z_start(mut vm, p.iso, zone, offset)? }
     if p.z { return z_wall(mut vm, p.iso, zone, offset, 0)? }
     z_resolve(mut vm, p.iso, zone, offset, if p.has_offset { .Some(p.offset_ns) } else { .None }, how, mode, !p.subminute)?
 }
-
-priv fn z_regulate(mut vm: Vm, n: i32, low: i32, high: i32, reject: bool) -> i32 fails { Stop } {
-    if n >= low && n <= high { return n }
-    if reject { fail vm.error(.Range, "invalid date-time field") }
-    std.num.min(high, std.num.max(low, n))
-}
-
-priv fn z_days_in_month(f: IsoDateTime) -> i32 { std.time.days_in_month(f.year, std.time.Month(f.month.to_u8())).to_i32() }
 
 // Fetch and coerce each field before looking up the next. Delay calendar and
 // overflow validation until after all the options have been read.
@@ -124,18 +112,20 @@ priv fn z_bag(mut vm: Vm, obj: Value, options: Value, base: Option<TemporalData>
     if partial && vm.class_of(obj) == .Temporal && vm.temporal_get(obj, T_DURATION) is .None && vm.temporal_get(obj, T_INSTANT) is .None {
         fail vm.error(.Type, "unexpected Temporal object")
     }
-    let calendar = vm.temporal_field(obj, "calendar")?
     if partial {
-        if calendar != UNDEF || vm.temporal_field(obj, "timeZone")? != UNDEF { fail vm.error(.Type, "unexpected calendar or timeZone") }
-    } else if calendar != UNDEF { vm.iso_calendar_like(calendar)? }
+        if vm.temporal_field(obj, "calendar")? != UNDEF || vm.temporal_field(obj, "timeZone")? != UNDEF { fail vm.error(.Type, "unexpected calendar or timeZone") }
+    }
+    let fields = CalFields { cal: if partial { f.calendar } else { vm.cal_bag_id(obj)? } }
+    vm.cal_read_day(obj, mut fields)?
+    if !partial && fields.day == 0 { fail vm.error(.Type, "missing day") }
+    vm.cal_read_era(obj, mut fields)?
     let any = false
-    let month = false
-    let code = 0i32
-    for name in ["day", "hour", "microsecond", "millisecond", "minute", "month", "monthCode", "nanosecond", "offset", "second", "timeZone", "year"] {
+    for name in ["hour", "microsecond", "millisecond", "minute", "nanosecond", "offset", "second", "timeZone"] {
         if partial && name == "timeZone" { continue }
+        if name == "nanosecond" { vm.cal_read_month(obj, mut fields)? }
         let v = vm.temporal_field(obj, name)?
         if v == UNDEF {
-            if !partial && (name == "day" || name == "timeZone" || name == "year") { fail vm.error(.Type, "missing ${name}") }
+            if name == "timeZone" { fail vm.error(.Type, "missing timeZone") }
             continue
         }
         vm.root(v)
@@ -144,8 +134,6 @@ priv fn z_bag(mut vm: Vm, obj: Value, options: Value, base: Option<TemporalData>
             let z = vm.temporal_zone(v)?
             zone = z.0
             offset = z.1
-        } else if name == "monthCode" {
-            code = vm.pd_month_code(v)?
         } else if name == "offset" {
             let p = vm.to_primitive(v, 2)?
             if !p.is_str() { fail vm.error(.Type, "expected string offset") }
@@ -153,11 +141,7 @@ priv fn z_bag(mut vm: Vm, obj: Value, options: Value, base: Option<TemporalData>
             if !supplied.is_some() { fail vm.error(.Range, "invalid offset") }
         } else {
             let n = vm.iso_date_integer(v)?
-            if (name == "day" || name == "month") && n < 1 { fail vm.error(.Range, "expected positive ${name}") }
             match name {
-                "year" => { f.year = n }
-                "month" => { f.month = n; month = true }
-                "day" => { f.day = n }
                 "hour" => { f.hour = n }
                 "minute" => { f.minute = n }
                 "second" => { f.second = n }
@@ -167,25 +151,15 @@ priv fn z_bag(mut vm: Vm, obj: Value, options: Value, base: Option<TemporalData>
             }
         }
     }
-    if !any { fail vm.error(.Type, "missing date-time fields") }
+    vm.cal_read_year(obj, mut fields, T_ZONED)?
+    if !any && fields.empty() { fail vm.error(.Type, "missing date-time fields") }
     let (how, mode, reject) = z_options(mut vm, options, partial)?
-    if code != 0 {
-        if code < 1 || code > 12 || month && f.month != code { fail vm.error(.Range, "invalid monthCode") }
-        f.month = code
-    } else if !partial && !month { fail vm.error(.Type, "missing month") }
-    if f.year < -271821 || f.year > 275760 { fail vm.error(.Range, "invalid year") }
-    f.month = z_regulate(mut vm, f.month, 1, 12, reject)?
-    f.day = z_regulate(mut vm, f.day, 1, z_days_in_month(f), reject)?
-    f.hour = z_regulate(mut vm, f.hour, 0, 23, reject)?
-    f.minute = z_regulate(mut vm, f.minute, 0, 59, reject)?
-    f.second = z_regulate(mut vm, f.second, 0, 59, reject)?
-    f.millisecond = z_regulate(mut vm, f.millisecond, 0, 999, reject)?
-    f.microsecond = z_regulate(mut vm, f.microsecond, 0, 999, reject)?
-    f.nanosecond = z_regulate(mut vm, f.nanosecond, 0, 999, reject)?
-    z_resolve(mut vm, f, zone, offset, supplied, how, mode, false)?
+    let date = vm.cal_resolve(fields, if partial { .Some(before.iso) } else { .None }, T_ZONED, reject)?
+    pt_set(mut date, pt_parts(f))
+    if date.year < -271821 || date.year > 275760 { fail vm.error(.Range, "invalid year") }
+    pt_regulate(mut vm, mut date, reject)?
+    z_resolve(mut vm, date, zone, offset, supplied, how, mode, false)?
 }
-
-priv fn z_two(n: i32) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 priv fn z_offset(ns: i64) -> str {
     let sign = if ns < 0 { "-" } else { "+" }
@@ -203,40 +177,27 @@ priv fn z_day(mut vm: Vm, d: TemporalData) -> (i64, i64) fails { Stop } {
 
 priv fn z_field(mut vm: Vm, d: TemporalData, index: u8) -> Value fails { Stop } {
     let f = d.iso
-    if index >= 7 && index <= 15 {
-        let a = [f.year, f.month, f.day, f.hour, f.minute, f.second, f.millisecond, f.microsecond, f.nanosecond]
-        return Value.int(a[index.to_u64() - 7])
-    }
+    if index >= 10 && index <= 15 { return Value.int(pt_parts(f)[index.to_u64() - 10]) }
     match index {
         3 => vm.temporal_ns(d.epoch_ms, d.sub_ms)?
         4 => Value.num(d.epoch_ms.to_f64())
         5 => d.zone
-        6 => z_text(mut vm, "iso8601")?
+        6 => vm.iso_date_getter(f, 36)?
+        7 | 8 => vm.iso_date_getter(f, index + 25)?
+        9 => vm.iso_date_getter(f, 35)?
         16 => z_text(mut vm, z_offset(d.offset_ns))?
         17 => Value.num(d.offset_ns.to_f64())
-        18 | 19 => UNDEF
-        20 => z_text(mut vm, "M${z_two(f.month)}")?
-        21 | 22 => {
-            let leap = z_days_in_month(IsoDateTime { year: f.year, month: 2 }) == 29
-            if index == 21 { Value.bool(leap) } else { Value.int(if leap { 366 } else { 365 }) }
-        }
-        23 => Value.int(7)
-        24 => Value.int(12)
+        18 | 19 => vm.iso_date_getter(f, index + 19)?
+        20 => vm.iso_date_getter(f, 34)?
+        21 => vm.iso_date_getter(f, 39)?
+        22 | 23 | 24 => vm.iso_date_getter(f, index + 19)?
         25 => {
             let (start, end) = z_day(mut vm, d)?
             Value.num((end - start).to_f64() / 3600000.0)
         }
-        26 | 27 => {
-            // An ISO week belongs to the year of its Thursday.
-            let day = iso_days(f)
-            let thursday = day + 3 - (day + 3).rem_floor(7)
-            let y = std.time.civil_from_days(thursday).year
-            let week = (thursday - iso_days(IsoDateTime { year: y })) / 7 + 1
-            Value.int(if index == 26 { week.to_i32() } else { y })
-        }
-        28 => Value.int(z_days_in_month(f))
-        29 => Value.int((iso_days(f) - iso_days(IsoDateTime { year: f.year }) + 1).to_i32())
-        _ => Value.int((iso_days(f) + 3).rem_floor(7).to_i32() + 1)
+        26 | 27 => vm.iso_date_getter(f, index + 20)?
+        28 => vm.iso_date_getter(f, 40)?
+        _ => vm.iso_date_getter(f, index + 15)?
     }
 }
 
@@ -247,7 +208,7 @@ priv fn z_transition(mut vm: Vm, d: TemporalData, arg: Value) -> Value needs { h
     }
     if dir != "previous" && dir != "next" { fail vm.error(.Range, "invalid direction") }
     let .Some(ms) = vm.zone_transition(d.zone, d.epoch_ms, d.sub_ms, dir == "next")? else { return NULL }
-    let next = vm.zone_data(d.zone, d.offset_ns, ms, 0)?
+    let next = vm.zone_data(d.zone, d.offset_ns, ms, 0, d.iso.calendar)?
     vm.new_temporal(next, UNDEF)?
 }
 
@@ -301,8 +262,8 @@ priv fn z_round_ns(ns: i64, step: i64, mode: str, negative: bool) -> i64 {
 
 // Return the instant in milliseconds at the receiver's wall time on another
 // date. Time zone offsets have whole seconds, so sub_ms never changes here.
-priv fn z_shift(mut vm: Vm, a: TemporalData, months: i64, days: i64, reject: bool) -> i64 fails { Stop } {
-    let .Some(date) = iso_add_date(a.iso, months, days, reject) else { fail vm.error(.Range, "date out of range") }
+priv fn z_shift(mut vm: Vm, a: TemporalData, years: i64, months: i64, days: i64, reject: bool) -> i64 fails { Stop } {
+    let .Some(date) = cal_add_date(a.iso, years, months, days, reject) else { fail vm.error(.Range, "date out of range") }
     let f = a.iso
     f.year = date.year
     f.month = date.month
@@ -315,10 +276,10 @@ priv fn z_add(mut vm: Vm, a: TemporalData, item: Value, opts: Value, subtract: b
     let d = vm.temporal_duration(item)?
     let reject = vm.iso_overflow_reject(opts)?
     let sign = if subtract { -1i64 } else { 1i64 }
-    let months = d[0].to_i64() * 12 + d[1].to_i64()
     let days = d[2].to_i64() * 7 + d[3].to_i64()
     // Do not re-resolve a repeated hour for purely elapsed time arithmetic.
-    let start = if months == 0 && days == 0 { a.epoch_ms } else { z_shift(mut vm, a, sign * months, sign * days, reject)? }
+    let start = if d[0] == 0.0 && d[1] == 0.0 && days == 0 { a.epoch_ms }
+        else { z_shift(mut vm, a, sign * d[0].to_i64(), sign * d[1].to_i64(), sign * days, reject)? }
     // A valid duration can have a single subsecond field wider than i64.
     let ns = std.bigint.BigInt.zero()
     for i in 4..10 {
@@ -327,7 +288,7 @@ priv fn z_add(mut vm: Vm, a: TemporalData, item: Value, opts: Value, subtract: b
     let (q, r) = ns.div_rem(std.bigint.BigInt.from_i64(1000000)) catch { _ => fail vm.error(.Internal, "division by zero") }
     let sub = a.sub_ms.to_i64() + sign * r.to_i64_wrapping()
     let ms = start + sign * q.to_i64_wrapping() + sub.div_floor(1000000)
-    vm.zone_data(a.zone, a.offset_ns, ms, sub.rem_floor(1000000).to_i32())?
+    vm.zone_data(a.zone, a.offset_ns, ms, sub.rem_floor(1000000).to_i32(), a.iso.calendar)?
 }
 
 // Find the last whole local date before the destination. A gap at the
@@ -340,13 +301,13 @@ priv fn z_split(mut vm: Vm, a: TemporalData, b: TemporalData, sign: i64, largest
     let limit = if sign > 0 { 2i64 } else { 1i64 }
     while correction <= limit {
         let shift = days - sign * correction
-        let ms = z_shift(mut vm, a, 0, shift, false)?
+        let ms = z_shift(mut vm, a, 0, 0, shift, false)?
         let ns = ((b.epoch_ms - ms) * 1000000 + sub) * sign
         // A rollback across midnight can put the destination between two
         // occurrences of the receiver's wall time. Compatible picks the first.
         if ns >= 0 || shift == 0 && correction == limit {
             let end = iso_from_epoch((iso_days(a.iso) + shift) * 86400000, 0)
-            return (iso_date_difference(a.iso, end, largest.to_u8()), ns)
+            return (cal_difference(a.iso, end, largest.to_u8()), ns)
         }
         correction += 1
     }
@@ -354,7 +315,7 @@ priv fn z_split(mut vm: Vm, a: TemporalData, b: TemporalData, sign: i64, largest
 }
 
 priv fn z_anchor(mut vm: Vm, a: TemporalData, p: [i64; 4]) -> i64 fails { Stop } {
-    z_shift(mut vm, a, p[0] * 12 + p[1], p[2] * 7 + p[3], false)?
+    z_shift(mut vm, a, p[0], p[1], p[2] * 7 + p[3], false)?
 }
 
 // Only an outward round can promote a day to a week or month. Compare with
@@ -405,7 +366,7 @@ priv fn z_nudge(mut vm: Vm, a: TemporalData, b: TemporalData, mut p: [i64; 4], s
 priv fn z_nudge_time(mut vm: Vm, a: TemporalData, mut p: [i64; 4], ns: i64, sign: i64, negative: bool,
     largest: u64, step: i64, mode: str) -> i64 fails { Stop } {
     let start = z_anchor(mut vm, a, p)?
-    let end = z_shift(mut vm, a, p[0] * 12 + p[1], p[2] * 7 + p[3] + sign, false)?
+    let end = z_shift(mut vm, a, p[0], p[1], p[2] * 7 + p[3] + sign, false)?
     let span = (end - start).abs() * 1000000
     let rounded = z_round_ns(ns, step, mode, negative)
     if rounded < span { return rounded }
@@ -418,6 +379,7 @@ priv fn z_nudge_time(mut vm: Vm, a: TemporalData, mut p: [i64; 4], ns: i64, sign
 
 priv fn z_difference(mut vm: Vm, a: TemporalData, item: Value, opts: Value, since: bool) -> TemporalData needs { hb.Host } fails { Stop } {
     let b = z_from(mut vm, item, UNDEF)?
+    if a.iso.calendar != b.iso.calendar { fail vm.error(.Range, "different calendars") }
     vm.temporal_options(opts)?
     let large = vm.temporal_option(opts, "largestUnit", [], "auto")?
     let inc = z_increment(mut vm, opts)?
@@ -485,10 +447,11 @@ priv fn z_round(mut vm: Vm, d: TemporalData, arg: Value) -> TemporalData needs {
         // Choose between the two starts even if a rollback repeats the date
         // after the following midnight has already occurred.
         let up = progress != 0 && z_away(mode, false, false, 2 * progress - (end - start) * 1000000)
-        return vm.zone_data(d.zone, d.offset_ns, if up { end } else { start }, 0)?
+        return vm.zone_data(d.zone, d.offset_ns, if up { end } else { start }, 0, d.iso.calendar)?
     }
     let ns = z_round_ns(iso_time_ns(d.iso), step, mode, false)
     let f = iso_from_epoch(iso_days(d.iso) * 86400000 + ns / 1000000, (ns % 1000000).to_i32())
+    f.calendar = d.iso.calendar
     z_resolve(mut vm, f, d.zone, d.offset_ns, .Some(d.offset_ns), "compatible", "prefer", false)?
 }
 
@@ -525,7 +488,7 @@ priv fn z_format(mut vm: Vm, d: TemporalData, opts: Value) -> Value needs { hb.H
         let ns = d.epoch_ms.rem_floor(86400000) * 1000000 + d.sub_ms.to_i64()
         let rounded = z_round_ns(ns, step, mode, false)
         let ms = d.epoch_ms.div_floor(86400000) * 86400000 + rounded / 1000000
-        rounded_data = vm.zone_data(d.zone, d.offset_ns, ms, (rounded % 1000000).to_i32())?
+        rounded_data = vm.zone_data(d.zone, d.offset_ns, ms, (rounded % 1000000).to_i32(), d.iso.calendar)?
     }
     let f = rounded_data.iso
     let out = "${temporal_date_string(f)}T${temporal_time_string(f, precision)}"
@@ -537,9 +500,7 @@ priv fn z_format(mut vm: Vm, d: TemporalData, opts: Value) -> Value needs { hb.H
         let name = vm.temporal_string(d.zone)?
         out = "${out}[${bang}${name}]"
     }
-    if cal == "always" { out = "${out}[u-ca=iso8601]" }
-    if cal == "critical" { out = "${out}[!u-ca=iso8601]" }
-    z_text(mut vm, out)?
+    z_text(mut vm, "${out}${cal_suffix(f.calendar, cal)}")?
 }
 
 pub fn temporal_zoned_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
@@ -565,11 +526,11 @@ pub fn temporal_zoned_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.H
         37 => { return z_transition(mut vm, d, a)? }
         38 => {
             let other = z_from(mut vm, a, UNDEF)?
-            return Value.bool(z_compare(d, other) == 0 && vm.zone_equal(d.zone, other.zone))
+            return Value.bool(z_compare(d, other) == 0 && d.iso.calendar == other.iso.calendar && vm.zone_equal(d.zone, other.zone))
         }
         39 => z_bag(mut vm, a, b, .Some(d))?
         40 => {
-            vm.iso_calendar_like(a)?
+            d.iso.calendar = vm.iso_calendar_like(a)?
             d
         }
         41 => {
@@ -579,19 +540,20 @@ pub fn temporal_zoned_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.H
                 f.month = d.iso.month
                 f.day = d.iso.day
                 let (ms, sub) = vm.zone_local(d.zone, d.offset_ns, f, "compatible")?
-                vm.zone_data(d.zone, d.offset_ns, ms, sub)?
+                vm.zone_data(d.zone, d.offset_ns, ms, sub, d.iso.calendar)?
             }
         }
         42 => {
             let (zone, offset) = vm.temporal_zone(a)?
-            vm.zone_data(zone, offset, d.epoch_ms, d.sub_ms)?
+            vm.zone_data(zone, offset, d.epoch_ms, d.sub_ms, d.iso.calendar)?
         }
         43 => { return z_format(mut vm, d, a)? }
-        44 | 45 => { return z_format(mut vm, d, UNDEF)? }
+        44 => { return z_format(mut vm, d, UNDEF)? }
+        45 => { return vm.intl_temporal_locale(c)? }
         46 => fail vm.error(.Type, "cannot convert ZonedDateTime to a primitive")
         47 => TemporalData { kind: T_INSTANT, epoch_ms: d.epoch_ms, sub_ms: d.sub_ms }
         48 => TemporalData { kind: T_DATETIME, iso: d.iso }
-        49 => TemporalData { kind: T_DATE, iso: IsoDateTime { year: d.iso.year, month: d.iso.month, day: d.iso.day } }
+        49 => TemporalData { kind: T_DATE, iso: IsoDateTime { calendar: d.iso.calendar, year: d.iso.year, month: d.iso.month, day: d.iso.day } }
         50 => TemporalData { kind: T_TIME, iso: iso_from_epoch(iso_time_ns(d.iso) / 1000000, d.sub_ms) }
         _ => fail vm.unsupported("ZonedDateTime method")
     }

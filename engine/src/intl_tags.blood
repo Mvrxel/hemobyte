@@ -1,0 +1,255 @@
+/// Unicode BCP 47 locale identifiers (UTS 35). No JS or host calls.
+namespace hb
+
+fn intl_tag(name: str) -> Option<str> {
+    let .Some(tag) = parse_intl_tag(name) else { return .None }
+    .Some(tag.render())
+}
+
+struct IntlTag {
+    language: str, script: str = "", territory: str = "", variants: Vec<str> = []
+    attributes: Vec<str> = [], keywords: Map<str, str> = Map.new()
+    extensions: Vec<str> = [], private_use: str = ""
+}
+
+/// Search the generated, sorted key:value records without decoding the table into a map.
+fn tag_lookup(rows: str, key: str) -> Option<str> {
+    let lo = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let start = (lo + hi) / 2
+        while start > lo && rows.byte(start - 1) > 32 { start -= 1 }
+        let sep = start
+        while rows.byte(sep) != ':' { sep += 1 }
+        let cmp = std.bytes.cmp(rows[start..sep], key)
+        if cmp == .Greater { hi = start; continue }
+        let end = sep + 1
+        while rows.byte(end) > 32 { end += 1 }
+        if cmp == .Equal { return .Some(rows[sep + 1..end].clone()) }
+        lo = end + 1
+    }
+    .None
+}
+
+fn tag_case(s: str, capitals: u64) -> str {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let c = std.text.ascii_lower(bytes[i])
+        bytes[i] = if i < capitals && std.text.is_ascii_alpha(c) { c - 32 } else { c }
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn tag_alpha(s: str) -> bool {
+    for i in 0..s.len() { if !std.text.is_ascii_alpha(s.byte(i)) { return false } }
+    true
+}
+
+fn tag_language(s: str) -> bool { s.len() >= 2 && s.len() != 4 && s.len() <= 8 && tag_alpha(s) }
+fn tag_script(s: str) -> bool { s.len() == 4 && tag_alpha(s) }
+fn tag_region(s: str) -> bool {
+    if s.len() == 2 { return tag_alpha(s) }
+    if s.len() != 3 { return false }
+    for i in 0..3 { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// Validate before splitting so malformed or non-ASCII input never reaches byte slicing.
+fn tag_tokens(s: str) -> Option<Vec<str>> {
+    let size = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == '-' {
+            if size == 0 { return .None }
+            size = 0
+        } else {
+            if size == 8 || !std.text.is_ascii_alnum(s.byte(i)) { return .None }
+            size += 1
+        }
+    }
+    if size == 0 { return .None }
+    .Some(tag_case(s, 0).split("-"))
+}
+
+fn tag_variants(parts: [str]) -> bool {
+    let seen: Set<str> = Set.new()
+    for part in parts {
+        if part.len() < 5 && !(part.len() == 4 && std.text.is_ascii_digit(part.byte(0))) { return false }
+        if !seen.insert(part.clone()) { return false }
+    }
+    true
+}
+
+fn IntlTag.base_name(tag: IntlTag) -> str {
+    let out = tag.language.clone()
+    if !tag.script.is_empty() { out.push("-"); out.push(tag.script) }
+    if !tag.territory.is_empty() { out.push("-"); out.push(tag.territory) }
+    for variant in tag.variants { out.push("-"); out.push(variant) }
+    move out
+}
+
+fn IntlTag.render(tag: IntlTag) -> str {
+    let out = tag.base_name()
+    let extensions = tag.extensions.clone()
+    if !tag.attributes.is_empty() || tag.keywords.len() != 0 {
+        let u = "u"
+        for attr in tag.attributes { u.push("-"); u.push(attr) }
+        let keys = tag.keywords.keys_view().to_vec()
+        keys.sort()
+        for k in keys {
+            u.push("-"); u.push(k)
+            if tag.keywords.get_view(k) is .Some(value) && !value.is_empty() && value != "true" {
+                u.push("-"); u.push(value)
+            }
+        }
+        extensions.push(move u)
+    }
+    extensions.sort()
+    for ext in extensions { out.push("-"); out.push(ext) }
+    if !tag.private_use.is_empty() { out.push("-"); out.push(tag.private_use) }
+    move out
+}
+
+/// A deprecated territory can split into several successors. Prefer a likely region
+/// only from the language and script, without letting the deprecated region bias it.
+priv fn tag_territory(language: str, script: str, choices: str) -> str {
+    if !choices.contains("-") { return choices.clone() }
+    let regions = choices.split("-")
+    for key in ["$language-$script", language.clone()] {
+        if tag_lookup(TAG_LIKELY, key) is .Some(triple) {
+            let target = triple.split("-")
+            if regions.contains(target[2]) { return target[2].clone() }
+            break
+        }
+    }
+    regions[0].clone()
+}
+
+priv fn IntlTag.canonical_base(mut tag: IntlTag) {
+    if tag_lookup(TAG_LANGUAGE, tag.language) is .Some(replacement) {
+        let parts = replacement.split("-")
+        tag.language = parts[0].clone()
+        if parts.len() == 2 {
+            if parts[1].len() == 4 && tag.script.is_empty() { tag.script = parts[1].clone() }
+            if parts[1].len() == 2 && tag.territory.is_empty() { tag.territory = parts[1].clone() }
+        }
+    }
+    if !tag.script.is_empty() && tag_lookup(TAG_SCRIPT, tag.script) is .Some(script) { tag.script = move script }
+    if !tag.territory.is_empty() {
+        if tag_lookup(TAG_TERRITORY, tag.territory) is .Some(regions) {
+            tag.territory = tag_territory(tag.language, tag.script, regions)
+        }
+        if tag.language == "sgn" && tag_lookup(TAG_LANGUAGE, "sgn-${tag.territory}") is .Some(lang) {
+            tag.language = move lang
+            tag.territory = ""
+        }
+    }
+    if tag.variants.is_empty() { return }
+    let variants: Set<str> = Set.new()
+    for v in tag.variants {
+        if v == "hepburn" && tag.variants.contains("heploc") { continue }
+        if v == "aaland" { tag.territory = "AX"; continue }
+        if tag.language != "und" && tag_lookup(TAG_LANGUAGE, "${tag.language}-$v") is .Some(lang) {
+            tag.language = move lang
+            continue
+        }
+        if tag_lookup(TAG_LANGUAGE, "und-$v").is_some() { continue }
+        let _ = variants.insert(tag_lookup(TAG_VARIANT, v) ?? v.clone())
+    }
+    tag.variants = variants.items_view().to_vec()
+    tag.variants.sort()
+}
+
+priv fn tag_base(parts: [str]) -> Option<IntlTag> {
+    if parts.is_empty() || !tag_language(parts[0]) { return .None }
+    let tag = IntlTag { language: parts[0].clone() }
+    let i = 1u64
+    if i < parts.len() && tag_script(parts[i]) { tag.script = tag_case(parts[i], 1); i += 1 }
+    if i < parts.len() && tag_region(parts[i]) { tag.territory = tag_case(parts[i], 2); i += 1 }
+    let variants = parts[i..parts.len()]
+    if !tag_variants(variants) { return .None }
+    tag.variants = variants.to_vec()
+    tag.canonical_base()
+    .Some(move tag)
+}
+
+fn tag_type(key: str, value: str) -> str {
+    if key == "sd" || key == "rg" { return tag_lookup(TAG_SUBDIVISION, value) ?? value.clone() }
+    tag_lookup(TAG_TYPES, "$key-$value") ?? value.clone()
+}
+
+priv fn IntlTag.unicode_extension(mut tag: IntlTag, parts: [str]) -> bool {
+    let i = 0u64
+    let attrs: Set<str> = Set.new()
+    while i < parts.len() && parts[i].len() >= 3 {
+        if attrs.insert(parts[i].clone()) { tag.attributes.push(parts[i].clone()) }
+        i += 1
+    }
+    tag.attributes.sort()
+    while i < parts.len() {
+        let k = parts[i]
+        if !std.text.is_ascii_alpha(k.byte(1)) { return false }
+        i += 1
+        let start = i
+        while i < parts.len() && parts[i].len() >= 3 { i += 1 }
+        // Unicode duplicate keys are accepted; only the first value survives.
+        if !tag.keywords.contains(k) {
+            let value = std.text.join(parts[start..i].to_vec(), "-")
+            tag.keywords.insert(k.clone(), tag_type(k, value))
+        }
+    }
+    true
+}
+
+priv fn tag_tkey(s: str) -> bool {
+    s.len() == 2 && std.text.is_ascii_alpha(s.byte(0)) && std.text.is_ascii_digit(s.byte(1))
+}
+
+priv fn tag_transform(parts: [str]) -> Option<str> {
+    let out = "t"
+    let i = 0u64
+    while i < parts.len() && !tag_tkey(parts[i]) { i += 1 }
+    if i > 0 {
+        let .Some(tag) = tag_base(parts[0..i]) else { return .None }
+        out.push("-"); out.push(tag_case(tag.base_name(), 0))
+    }
+    let fields: Vec<str> = []
+    while i < parts.len() {
+        let key = parts[i]
+        if !tag_tkey(key) { return .None }
+        i += 1
+        let start = i
+        while i < parts.len() && parts[i].len() >= 3 { i += 1 }
+        if i == start { return .None }
+        let value = std.text.join(parts[start..i].to_vec(), "-")
+        fields.push("$key-${tag_type(key, value)}")
+    }
+    fields.sort()
+    for field in fields { out.push("-"); out.push(field) }
+    .Some(move out)
+}
+
+fn parse_intl_tag(name: str) -> Option<IntlTag> {
+    let .Some(parts) = tag_tokens(name) else { return .None }
+    let i = 0u64
+    while i < parts.len() && parts[i].len() > 1 { i += 1 }
+    let .Some(tag) = tag_base(parts[0..i]) else { return .None }
+    let seen: Set<str> = Set.new()
+    while i < parts.len() {
+        let start = i
+        let key = parts[i]
+        if !seen.insert(key.clone()) { return .None }
+        i += 1
+        if i == parts.len() { return .None }
+        if key == "x" { tag.private_use = std.text.join(parts.slice(start, parts.len()), "-"); break }
+        while i < parts.len() && parts[i].len() > 1 { i += 1 }
+        if i == start + 1 { return .None }
+        let body = parts[start + 1..i]
+        if key == "u" {
+            if !tag.unicode_extension(body) { return .None }
+        } else if key == "t" {
+            let .Some(ext) = tag_transform(body) else { return .None }
+            tag.extensions.push(move ext)
+        } else { tag.extensions.push(std.text.join(parts.slice(start, i), "-")) }
+    }
+    .Some(move tag)
+}

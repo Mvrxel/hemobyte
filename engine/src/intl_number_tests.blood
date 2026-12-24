@@ -1,0 +1,55 @@
+namespace hb
+
+priv layer NumberFormatHost: hb.Host {
+    fn write(stream: u8, bytes: [u8]) { let _ = (stream, bytes.len()) }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 0 }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { let _ = (specifier.len(), referrer.len()); .None }
+    fn call(mut vm: Vm, id: u32, c: Call) -> Value fails { Stop } {
+        let _ = (id, c.argc)
+        fail vm.unsupported("unexpected host call")
+    }
+}
+
+test "Intl numbers: only ASCII digits change with the numbering system" {
+    for (system, text, expected) in [
+        ("latn", "+05:45", "+05:45"), ("arab", "+05:45", "+٠٥:٤٥"), ("arab", "-1.2", "-١.٢")
+        ("hanidec", "-1.2", "-一.二"), ("mathbold", "9/x é", "𝟗/x é"), ("arab", "", "")
+    ] { assert intl_map_digits(system, text) == expected }
+}
+
+// ECMA-402 and CLDR decide these, and the pinned qjs gives other answers. ICU 78 agrees with all but the last range,
+// whose text is implementation-defined.
+test "Intl.NumberFormat: exact values, digit options, locale data and ranges, collecting at every safe point" {
+    provide { NumberFormatHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const f = (locale, options, ...xs) => { const n = new Intl.NumberFormat(locale, options); return xs.map(x => n.format(x)).join("|"); };
+            const range = (locale, options, a, b) => new Intl.NumberFormat(locale, options).formatRange(a, b);
+            const digits = options => {
+                const r = new Intl.NumberFormat("en", options).resolvedOptions();
+                return [r.minimumFractionDigits, r.maximumFractionDigits, r.minimumSignificantDigits, r.maximumSignificantDigits].join();
+            };
+            const euro = { style: "currency", currency: "EUR" };
+            const wrong = [
+                [f("en", {}, "0x1f", "1e1000", "-1e1000", "x"), "31|∞|-∞|NaN"],
+                [f("en", { maximumFractionDigits: 30 }, "0.1234567890123456789012345", 0.1), "0.1234567890123456789012345|0.1"],
+                [f("en", { roundingMode: "expand", maximumFractionDigits: 2 }, 1e-30, -1e-30), "0.01|-0.01"],
+                [f("en", { roundingMode: "ceil", maximumFractionDigits: 2 }, 1e-30, -1e-30), "0.01|-0"],
+                [f("en", { minimumFractionDigits: 2, trailingZeroDisplay: "stripIfInteger" }, 1, 1.5), "1|1.50"],
+                [f("en", { notation: "compact" }, 999499, 999999), "999K|1M"],
+                [f("en", { notation: "scientific", roundingIncrement: 2500, minimumFractionDigits: 2, maximumFractionDigits: 2 }, 999999.5), "0.00E5"],
+                [f("en", { style: "currency", currency: "USD", notation: "scientific" }, 1234), "$1.234E3"],
+                [f("es", { notation: "compact", compactDisplay: "long" }, 12345), "12 mil"],
+                [f("pt-PT", {}, 1234.5, 12345), "1234,5|12\u{a0}345"],
+                [f("ar-EG", {}, 1234.5) + f("en-u-nu-arab", {}, -1234.5), "١٬٢٣٤٫٥\u{61c}-١٬٢٣٤٫٥"],
+                [digits({ notation: "compact" }) + "|" + digits({ maximumSignificantDigits: 3 }), "0,0,1,2|,,1,3"],
+                [range("de", euro, 1, 5) + "|" + range("en", {}, -5, -3), "1,00–5,00\u{a0}€|-5 – -3"],
+                [range("pt-PT", { ...euro, currencySign: "accounting" }, -5, -3), "(5,00\u{a0}€) - (3,00\u{a0}€)"],
+            ].filter(([actual, expected]) => actual !== expected);
+            if (wrong.length) throw new Error(JSON.stringify(wrong));
+            true
+        "#
+        assert vm.eval(std.bytes.of_str(src), "numbers.js", false)? == TRUE
+    }
+}

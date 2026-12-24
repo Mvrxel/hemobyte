@@ -1,0 +1,84 @@
+namespace hb
+
+test "Temporal calendar fields read era pairs in order and resolve Japanese boundaries across GC" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const D = Temporal.PlainDate;
+            let seen = '';
+            const boundary = D.from({
+                get calendar() { seen += 'c'; return 'JAPANESE' },
+                get day() { seen += 'd'; return 30 },
+                get era() { seen += 'e'; return { toString() { seen += 's'; return 'rei' + 'wa' } } },
+                get eraYear() { seen += 'n'; return 1 },
+                get monthCode() { seen += 'm'; return 'M04' },
+                get year() { seen += 'y'; return 2019 }
+            }, { get overflow() { seen += 'o'; return 'reject' } });
+            const next = boundary.add({ days: 1 });
+            const iso = next.withCalendar('iso8601');
+            seen === 'cdesnmyo' && boundary.era === 'heisei' && boundary.eraYear === 31 &&
+                next.era === 'reiwa' && next.eraYear === 1 && next.weekOfYear === undefined &&
+                next.toString({calendarName:'critical'}) === '2019-05-01[!u-ca=japanese]' &&
+                D.compare(iso, next) === 0 && !iso.equals(next) && iso.withCalendar(next).equals(next) &&
+                iso.withCalendar('buddhist').year === 2562 && iso.withCalendar('roc').year === 108;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "eras.js", false)? == TRUE
+        vm.collect()
+        assert vm.eval(b"let mismatch = false; try { next.until(iso) } catch (e) { mismatch = e instanceof RangeError } mismatch", "different.js", false)? == TRUE
+    }
+}
+
+test "Temporal calendar operations distinguish month codes from inserted ordinals" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const D = Temporal.PlainDate;
+            const a = D.from({ calendar:'chinese', year:2001, monthCode:'M04L', day:1 });
+            const b = a.add({years:1});
+            const h = D.from('2024-03-10[u-ca=hebrew]');
+            const ym = h.toPlainYearMonth(), md = h.toPlainMonthDay();
+            const relativeTo = { calendar:'hebrew', year:5784, month:1, day:1 };
+            a.month === 5 && b.monthCode === 'M04' && a.until(b,{largestUnit:'year'}).toString() === 'P12M' &&
+                h.monthCode === 'M05L' && h.day === 30 && h.with({year:5785}).monthCode === 'M06' &&
+                ym.referenceISODay === 10 && md.referenceISOYear === 1970 &&
+                ym.toPlainDate({day:30}).equals(h) && md.toPlainDate({year:5784}).equals(h) &&
+                Temporal.Duration.from('P1Y').total({unit:'months',relativeTo}) === 13 &&
+                Temporal.PlainMonthDay.from({calendar:'chinese',monthCode:'M11L',day:29}).referenceISOYear === 2034;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "leap.js", false)? == TRUE
+    }
+}
+
+test "Temporal calendar survives DST, clock rounding, zone changes and projections" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const z = Temporal.ZonedDateTime.from({ calendar:'hebrew', era:'am', eraYear:5784,
+                monthCode:'M05L', day:30, hour:1, timeZone:'America/New_York' });
+            const later = z.add({months:1});
+            const transition = z.getTimeZoneTransition('next');
+            z.hoursInDay === 23 && z.day === 30 && z.toPlainDate().monthCode === 'M05L' &&
+                later.toString() === '2024-04-08T01:00:00-04:00[America/New_York][u-ca=hebrew]' &&
+                later.withTimeZone('UTC').calendarId === 'hebrew' && transition.calendarId === 'hebrew' &&
+                z.startOfDay().calendarId === 'hebrew' && !z.equals(z.withCalendar('gregory')) &&
+                z.toPlainDateTime().withPlainTime('23:59').round('hour').toPlainDate().monthCode === 'M06' &&
+                z.toInstant().toZonedDateTimeISO('UTC').calendarId === 'iso8601';
+        "#
+        assert vm.eval(std.bytes.of_str(src), "zone-calendar.js", false)? == TRUE
+    }
+}
+
+test "Temporal calendar MonthDay checks the annotated date but only the bag year" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        let src = r#"
+            const M = Temporal.PlainMonthDay;
+            const rejects = arg => { try { M.from(arg); return false } catch (e) { return e instanceof RangeError } };
+            M.from('+999999-12-01').monthCode === 'M12' && rejects('+999999-12-01[u-ca=gregory]') &&
+                rejects('+275760-12-01[u-ca=gregory]') &&
+                M.from({calendar:'gregory',year:275760,month:12,day:1}).monthCode === 'M12' &&
+                rejects({calendar:'gregory',year:275761,month:1,day:1});
+        "#
+        assert vm.eval(std.bytes.of_str(src), "monthday.js", false)? == TRUE
+    }
+}

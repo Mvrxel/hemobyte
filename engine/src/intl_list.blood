@@ -1,0 +1,141 @@
+/// Intl.ListFormat, family 43. Slots: locale, type, style, index into LIST_PATTERNS.
+namespace hb
+
+priv const LIST_BASE: u16 = 43u16 << 8
+priv const LIST_TYPES: [str; 3] = ["conjunction", "disjunction", "unit"]
+priv const LIST_WIDTHS: [str; 3] = ["long", "short", "narrow"]
+
+fn intl_list_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    vm.native(proto, "format", 1, LIST_BASE | 1)?
+    vm.native(proto, "formatToParts", 1, LIST_BASE | 2)?
+    vm.native(proto, "resolvedOptions", 0, LIST_BASE | 3)?
+}
+
+priv fn list_row(locale: str) -> u64 {
+    let n = locale.len()
+    while n > 0 {
+        if tag_lookup(LIST_LOCALE_ROWS, locale[0..n]) is .Some(row) {
+            return std.num.parse_u64(row) ?? LIST_DEFAULT
+        }
+        n = std.text.rfind(locale[0..n], "-") ?? 0
+    }
+    LIST_DEFAULT
+}
+
+/// DurationFormat uses the unit row with long, short or narrow style (0..2).
+/// Indices into LIST_LITERALS: pair, start, middle, end, pair suffix, end suffix.
+fn intl_unit_pattern(locale: str, style: u64) -> (u16, u16, u16, u16, u16, u16) {
+    LIST_PATTERNS[LIST_STYLES[list_row(locale)][6 + style].to_u64()]
+}
+
+priv fn Vm.list_option(mut vm: Vm, options: Value, name: str, choices: [str]) -> u64 needs { hb.Host } fails { Stop } {
+    if options == UNDEF { return 0 }
+    let value = vm.get(options, vm.key_of(name)?)?
+    if value == UNDEF { return 0 }
+    let s = vm.intl_string(value)?
+    for i in 0..choices.len() {
+        if s == choices[i] { return i }
+    }
+    fail vm.error(.Range, "invalid $name option")
+}
+
+priv fn Vm.list_constructor(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "must be called with new") }
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[3])?
+    vm.root(proto)
+    let requested = vm.intl_locales(vm.arg(c, 0))?
+    let options = vm.arg(c, 1)
+    if options != UNDEF && !options.is_obj() { fail vm.error(.Type, "options must be an object") }
+    let _ = vm.list_option(options, "localeMatcher", ["best fit", "lookup"])?
+    let locale = intl_lookup(requested)
+    let kind = vm.list_option(options, "type", LIST_TYPES)?
+    let style = vm.list_option(options, "style", LIST_WIDTHS)?
+    let row = list_row(locale)
+    let pattern = LIST_STYLES[row][kind * 3 + style]
+    let lang = vm.new_text(.Latin1(std.bytes.of_str(locale)))?
+    let name = vm.key_text(vm.key_of(LIST_TYPES[kind])?)
+    let width = vm.key_text(vm.key_of(LIST_WIDTHS[style])?)
+    vm.new_intl(43, proto, [lang, name, width, Value.int(pattern.to_i32())])?
+}
+
+/// Keep yielded strings in a private, GC-traced array until we know the list length.
+/// Step and value failures propagate directly; only a consumer failure closes the iterator.
+priv fn Vm.list_items(mut vm: Vm, input: Value) -> u64 needs { hb.Host } fails { Stop } {
+    let list = vm.new_array([])?
+    vm.root(list)
+    let data = vm.heap.objs[list.id().to_u64()].data.to_u64()
+    if input == UNDEF { return data }
+    let it = vm.iter_open(input)?
+    while vm.iter_next(it)? is .Some(v) {
+        if !v.is_str() {
+            let error = vm.error(.Type, "iterable yielded non-string value")
+            fail vm.iter_close_throw(it, error)
+        }
+        Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[data], 1) catch { _ => {
+            let error = vm.full()
+            fail vm.iter_close_throw(it, error)
+        } }
+        vm.heap.arrays[data].push(v)
+        vm.poll_tick()?
+    }
+    data
+}
+
+priv fn Vm.list_literal(mut vm: Vm, index: u16) -> Value fails { Stop } {
+    if index == 0 { return UNDEF }
+    vm.new_text(Text.compact(std.utf16.utf8_to_utf16(LIST_LITERALS[index.to_u64()])))?
+}
+
+priv fn Vm.list_emit(mut vm: Vm, out: Value, kind: Value, value: Value) -> Value fails { Stop } {
+    if value == UNDEF { return out }
+    if out.is_str() { return vm.join(out, value)? }
+    let part = vm.new_object(.Object, vm.protos.object)?
+    vm.constant(part, "type", kind, PF_DATA)?
+    vm.put(part, K_VALUE, value, PF_DATA)?
+    let data = vm.heap.objs[out.id().to_u64()].data.to_u64()
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[data], 1) catch { _ => fail vm.full() }
+    vm.heap.arrays[data].push(part)
+    out
+}
+
+/// In this CLDR release every link keeps {0} before {1}. Walking forward is
+/// equivalent to the spec's right fold without copying an ever-growing tail.
+priv fn Vm.list_format(mut vm: Vm, data: u64, pattern: u64, parts: bool) -> Value needs { hb.Host } fails { Stop } {
+    let n = vm.heap.arrays[data].len()
+    let out = if parts { vm.new_array([])? } else { vm.key_text(K_EMPTY) }
+    if n == 0 { return out }
+    let element = if parts { vm.key_text(vm.key_of("element")?) } else { UNDEF }
+    let literal = if parts { vm.key_text(vm.key_of("literal")?) } else { UNDEF }
+    let (pair, start, middle, end, pair_tail, end_tail) = LIST_PATTERNS[pattern]
+    let mid = if n > 3 { vm.list_literal(middle)? } else { UNDEF }
+    vm.root(mid)
+    let mark = vm.roots.len()
+    vm.root(out)
+    for i in 0..n {
+        vm.roots[mark] = out
+        vm.poll_chunk(i)?
+        if i != 0 {
+            let sep = if n == 2 { vm.list_literal(pair)? } else if i == 1 { vm.list_literal(start)? }
+                else if i + 1 == n { vm.list_literal(end)? } else { mid }
+            out = vm.list_emit(out, literal, sep)?
+        }
+        out = vm.list_emit(out, element, vm.heap.arrays[data][i])?
+    }
+    if n < 2 { return out }
+    vm.list_emit(out, literal, vm.list_literal(if n == 2 { pair_tail } else { end_tail })?)?
+}
+
+fn intl_list_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { return vm.list_constructor(c)? }
+    if index == 3 {
+        let locale = vm.intl_slot(c.this, 43, 0)?
+        let options = vm.new_object(.Object, vm.protos.object)?
+        vm.constant(options, "locale", locale, PF_DATA)?
+        vm.constant(options, "type", vm.intl_slot(c.this, 43, 1)?, PF_DATA)?
+        vm.constant(options, "style", vm.intl_slot(c.this, 43, 2)?, PF_DATA)?
+        return options
+    }
+    let pattern = vm.intl_slot(c.this, 43, 3)?.as_int().to_u64()
+    let data = vm.list_items(vm.arg(c, 0))?
+    vm.list_format(data, pattern, index == 2)?
+}

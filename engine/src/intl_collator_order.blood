@@ -1,0 +1,245 @@
+/// Unicode collation on NFD scalar sequences. Each element holds a primary
+/// (32 bits), secondary (16) and case/tertiary weight (16). Compare whole
+/// levels in order, so a later letter always outranks an earlier accent.
+namespace hb
+
+priv const COLL_REVERSE: u32 = 1
+priv const COLL_SHIFT: u32 = 2
+priv const COLL_UPPER: u32 = 4
+priv const COLL_NUMERIC: u32 = 8
+priv const COLL_ACCENT: u32 = 16
+priv const COLL_CASE: u32 = 32
+priv const COLL_LOWER: u32 = 64
+priv const COLL_EXPANSION: u64 = 1 << 24
+priv const COLL_BRANCH: u64 = 1 << 25
+
+/// The generator uses base 90, wrapping after 120 digits. All four-digit
+/// cells are aligned within one line; variable-width expansions can straddle it.
+@inline priv fn coll_cell(data: str, index: u64) -> u64 {
+    let i = 4 * index + index / 30
+    let a = data.byte(i).to_u64() - 36
+    let b = data.byte(i + 1).to_u64() - 36
+    let c = data.byte(i + 2).to_u64() - 36
+    let d = data.byte(i + 3).to_u64() - 36
+    ((a * 90 + b) * 90 + c) * 90 + d
+}
+
+priv fn coll_lookup(group: u64, cp: u32) -> u64 {
+    if group == 0 && cp < 128 { return coll_cell(COLL_CELLS, cp.to_u64()) }
+    let lo = COLL_GROUPS[group].to_u64()
+    let hi = COLL_GROUPS[group + 1].to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = COLL_RANGES[mid]
+        let start = row >> 43
+        if cp.to_u64() < start { hi = mid }
+        else if cp.to_u64() > (row >> 22) & 0x1fffff { lo = mid + 1 }
+        else { return coll_cell(COLL_CELLS, (row & 0x3fffff) + cp.to_u64() - start) }
+    }
+    0
+}
+
+priv fn coll_edge(row: u64, cp: u32) -> u64 {
+    let lo = 0u64
+    let hi = coll_cell(COLL_TRIE, row + 1)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = row + 2 + mid * 2
+        let key = coll_cell(COLL_TRIE, at)
+        if cp.to_u64() == key { return coll_cell(COLL_TRIE, at + 1) }
+        if cp.to_u64() < key { hi = mid } else { lo = mid + 1 }
+    }
+    0
+}
+
+/// A terminal can also prefix a longer contraction. Commit only through the
+/// last complete match, including when the input ends inside the trie.
+priv fn coll_match(group: u64, mut points: Vec<u32>, start: u64) -> (u64, u64) {
+    let cp = points[start]
+    let cell = coll_lookup(group, cp)
+    if cell == 0 && group != 0 { cell = coll_lookup(0, cp) }
+    let i = start + 1
+    let end = i
+    let found = 0u64
+    while cell >= COLL_BRANCH {
+        let row = cell - COLL_BRANCH
+        let value = coll_cell(COLL_TRIE, row)
+        if value != 0 { found = value; end = i }
+        if i == points.len() { return (found, end) }
+        cell = coll_edge(row, points[i])
+        // UTS 10 discontiguous matching. In Vietnamese ậ, for example, the
+        // dot below does not block the circumflex. Process skipped marks next.
+        if cell == 0 && combining_class(points[i]) != 0 && combining_class(cp) == 0 {
+            for j in i + 1..points.len() {
+                let cc = combining_class(points[j])
+                if cc == 0 { break }
+                if cc == combining_class(points[j - 1]) { continue }
+                let edge = coll_edge(row, points[j])
+                if edge == 0 || (edge >= COLL_BRANCH && coll_cell(COLL_TRIE, edge - COLL_BRANCH) == 0) { continue }
+                cell = edge
+                let k = j
+                while k > i { points[k] = points[k - 1]; k -= 1 }
+                break
+            }
+        }
+        i += 1
+    }
+    if cell == 0 { (found, end) } else { (cell, i) }
+}
+
+priv fn coll_reorder(group: u64, weight: u64) -> u64 {
+    let lo = COLL_GROUPS[group + 2].to_u64()
+    let hi = COLL_GROUPS[group + 3].to_u64()
+    if lo == hi { return weight }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if COLL_REORDER[mid] >> 8 <= (weight >> 48).to_u32() { lo = mid + 1 }
+        else { hi = mid }
+    }
+    let delta = (COLL_REORDER[lo - 1] & 255).to_u64()
+    let lead = ((weight >> 56) + delta) & 255
+    (lead << 56) | (weight & 0x00ffffffffffffff)
+}
+
+priv fn coll_digit(cp: u32) -> u32 {
+    if cp < 128 { return if cp >= 48 && cp <= 57 { cp - 48 } else { 10 } }
+    let last = std.slice.partition_point(COLL_DIGITS, { zero => zero <= cp })
+    let d = cp - COLL_DIGITS[last - 1]
+    if d < 10 { d } else { 10 }
+}
+
+/// Compare decimal runs by significant length and then digits, without ever
+/// converting to a machine integer. CLDR numeric segments have at most 254 digits.
+priv fn coll_number(mut out: Vec<u64>, points: [u32], start: u64, limit: u64) -> u64 fails { StringOverflow } {
+    let i = start
+    while i + 1 < points.len() && coll_digit(points[i]) == 0 && coll_digit(points[i + 1]) < 10 { i += 1 }
+    let end = i + 1
+    while end < points.len() && end - i < 254 && coll_digit(points[end]) < 10 { end += 1 }
+    if limit != 0 && out.len() + 1 + end - i > limit / 8 { fail .Memory }
+    out.push(0x1100000005000500u64 | ((end - i) << 32))
+    for j in i..end { out.push(0x1100000000000000u64 | (coll_digit(points[j]).to_u64() << 32)) }
+    end
+}
+
+priv fn Vm.coll_elements(mut vm: Vm, v: Value, settings: u32) -> Vec<u64> needs { hb.Host } fails { Stop, StringOverflow } {
+    let group = (settings >> 8).to_u64() * 5
+    let limit = vm.limits.memory_bytes
+    let points = normalized_points(vm.text(v), .NFD, limit)?
+    let out: Vec<u64> = []
+    let i = 0u64
+    let shifted = false
+    while i < points.len() {
+        if i & 255 == 0 { vm.poll_tick()? }
+        let cp = points[i]
+        if settings & COLL_NUMERIC != 0 && coll_digit(cp) != 10 {
+            i = coll_number(mut out, points, i, limit)?
+            shifted = false
+            continue
+        }
+        let (cell, end) = coll_match(group, mut points, i)
+        i = end
+        let n = 1u64
+        let at = 0u64
+        if cell >= COLL_EXPANSION {
+            at = cell - COLL_EXPANSION
+            n = COLL_EXTRA.byte(at + at / 120).to_u64() - 36
+            at += 1
+        }
+        if limit != 0 && out.len() + n > limit / 8 { fail .Memory }
+        for _ in 0..n {
+            let weight = 0u64
+            if cell == 0 {
+                // Unassigned, private-use and lone surrogate code points sort
+                // in scalar order following the explicit Unicode weights.
+                weight = 0xfe00000005000500u64 | (cp.to_u64() << 32)
+            } else if cell < COLL_EXPANSION {
+                weight = (cell << 40) | 0x05000500
+            } else {
+                for _ in 0..10 {
+                    weight = weight * 90 + (COLL_EXTRA.byte(at + at / 120).to_u64() - 36)
+                    at += 1
+                }
+            }
+            if settings & COLL_SHIFT != 0 {
+                if weight >> 32 != 0 { shifted = weight >> 32 > 0x02000000 && weight >> 32 < 0x0c000000 }
+                if shifted { continue }
+            }
+            out.push(coll_reorder(group, weight))
+        }
+    }
+    move out
+}
+
+priv fn coll_level(ce: u64, level: u32, settings: u32) -> u32 {
+    if level == 0 { return (ce >> 32).to_u32() }
+    if level == 1 { return (ce >> 16).to_u32() & 0xffff }
+    let t = ce.to_u32() & 0xffff
+    if settings & COLL_ACCENT == 0 {
+        if ce >> 32 == 0 || t == 0 { return 0 }
+        let rank = t >> 14
+        return if settings & COLL_UPPER != 0 { 4 - rank } else { rank + 1 }
+    }
+    if settings & (COLL_UPPER | COLL_LOWER) == 0 { return t & 0x3fff }
+    if settings & COLL_UPPER != 0 && t != 0 && (ce >> 16) & 0xffff != 0 { return t ^ 0xc000 }
+    t
+}
+
+priv fn coll_order(a: [u64], b: [u64], settings: u32) -> i32 {
+    for level in 0u32..3 {
+        if level == 1 && settings & COLL_ACCENT == 0 { continue }
+        if level == 2 && settings & COLL_CASE == 0 { continue }
+        let backwards = level == 1 && settings & COLL_REVERSE != 0
+        let i = 0u64
+        let j = 0u64
+        loop {
+            let x = 0u32
+            let y = 0u32
+            while x == 0 && i < a.len() {
+                x = coll_level(a[if backwards { a.len() - i - 1 } else { i }], level, settings)
+                i += 1
+            }
+            while y == 0 && j < b.len() {
+                y = coll_level(b[if backwards { b.len() - j - 1 } else { j }], level, settings)
+                j += 1
+            }
+            if x != y { return if x < y { -1 } else { 1 } }
+            if x == 0 { break }
+        }
+    }
+    0
+}
+
+/// Root ASCII letters and digits have no contractions with one another.
+/// Remember the first case difference, but only use it after primary equality.
+priv fn coll_ascii(a: Text, b: Text, settings: u32) -> Option<i32> {
+    let .Latin1(x) = a else { return .None }
+    let .Latin1(y) = b else { return .None }
+    let cases = 0i32
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        if !std.text.is_ascii_alnum(x[i]) || !std.text.is_ascii_alnum(y[i]) { return .None }
+        if x[i] == y[i] { continue }
+        let p = std.text.ascii_lower(x[i])
+        let q = std.text.ascii_lower(y[i])
+        if p != q { return .Some(if p < q { -1 } else { 1 }) }
+        if cases == 0 && settings & COLL_CASE != 0 {
+            cases = if (x[i] == p) == (settings & COLL_UPPER == 0) { -1 } else { 1 }
+        }
+    }
+    if x.len() == y.len() { return .Some(cases) }
+    if x.len() > n && std.text.is_ascii_alnum(x[n]) { return .Some(1) }
+    if y.len() > n && std.text.is_ascii_alnum(y[n]) { return .Some(-1) }
+    .None
+}
+
+fn Vm.collate(mut vm: Vm, a: Value, b: Value, settings: u32) -> Value needs { hb.Host } fails { Stop } {
+    if a == b { return Value.int(0) }
+    if settings >> 8 == 0 && settings & COLL_NUMERIC == 0 && vm.heap.text_len(a) <= 256 && vm.heap.text_len(b) <= 256 {
+        let _ = vm.text(a)
+        let _ = vm.text(b)
+        if coll_ascii(vm.heap.flat(a), vm.heap.flat(b), settings) is .Some(result) { return Value.int(result) }
+    }
+    let left = vm.coll_elements(a, settings) catch { StringOverflow.Memory | StringOverflow.Length => fail vm.full(), _ => ? }
+    let right = vm.coll_elements(b, settings) catch { StringOverflow.Memory | StringOverflow.Length => fail vm.full(), _ => ? }
+    Value.int(coll_order(left, right, settings))
+}

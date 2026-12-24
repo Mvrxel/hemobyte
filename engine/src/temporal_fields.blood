@@ -1,0 +1,170 @@
+/// Calendar fields are read in property order, interleaved with the clock and
+/// zone. Resolve them only after the options have been read and coerced.
+namespace hb
+
+@derive(Copy)
+struct CalFields {
+    cal: u8, year: Option<i32> = .None, month: i32 = 0, code: i32 = 0, day: i32 = 0
+    era: Value = UNDEF, era_year: Option<i32> = .None
+}
+
+fn CalFields.empty(f: CalFields) -> bool {
+    f.year is .None && f.month == 0 && f.code == 0 && f.day == 0 && f.era == UNDEF && f.era_year is .None
+}
+
+fn Vm.cal_bag_id(mut vm: Vm, obj: Value) -> u8 needs { hb.Host } fails { Stop } {
+    if pd_calendar_slot(vm, obj) is .Some(id) { return id }
+    let v = vm.temporal_field(obj, "calendar")?
+    if v == UNDEF { return CAL_ISO }
+    vm.iso_calendar_like(v)?
+}
+
+fn Vm.cal_read_era(mut vm: Vm, obj: Value, mut f: CalFields) needs { hb.Host } fails { Stop } {
+    if f.cal == CAL_ISO || f.cal >= CAL_CHINESE { return }
+    let era = vm.temporal_field(obj, "era")?
+    if era != UNDEF {
+        vm.root(era)
+        f.era = vm.to_primitive(era, 2)?
+        if !f.era.is_str() { fail vm.error(.Type, "expected era string") }
+        vm.root(f.era)
+    }
+    let n = vm.temporal_field(obj, "eraYear")?
+    if n != UNDEF { f.era_year = .Some(vm.iso_date_integer(n)?) }
+}
+
+fn Vm.cal_read_day(mut vm: Vm, obj: Value, mut f: CalFields) needs { hb.Host } fails { Stop } {
+    let day = vm.temporal_field(obj, "day")?
+    if day != UNDEF { f.day = vm.iso_date_positive(day)? }
+}
+
+fn Vm.cal_read_month(mut vm: Vm, obj: Value, mut f: CalFields) needs { hb.Host } fails { Stop } {
+    let m = vm.temporal_field(obj, "month")?
+    if m != UNDEF { f.month = vm.iso_date_positive(m)? }
+    f.code = vm.pd_month_code(vm.temporal_field(obj, "monthCode")?)?
+}
+
+fn Vm.cal_read_year(mut vm: Vm, obj: Value, mut f: CalFields, kind: u8) needs { hb.Host } fails { Stop } {
+    let year = vm.temporal_field(obj, "year")?
+    if year == UNDEF { return }
+    // ISO MonthDay only uses the year to determine February's length.
+    f.year = .Some(if kind == T_MONTHDAY && f.cal == CAL_ISO { (vm.temporal_integer(year)? % 400.0).to_i32() }
+        else { vm.iso_date_integer(year)? })
+}
+
+fn Vm.cal_resolve(mut vm: Vm, fields: CalFields, base: Option<IsoDateTime>, kind: u8, reject: bool) -> IsoDateTime needs { hb.Host } fails { Stop } {
+    let f = fields
+    if base is .Some(previous) {
+        let d = vm.cal_date(previous)?
+        if f.day == 0 { f.day = d.day }
+        if f.month == 0 && f.code == 0 { f.code = d.code() }
+        if kind != T_MONTHDAY && f.year is .None && f.era == UNDEF { f.year = .Some(d.info.year) }
+    }
+    if kind == T_YEARMONTH { f.day = 1 }
+    if f.day == 0 || f.month == 0 && f.code == 0 { fail vm.error(.Type, "missing day or month") }
+    if (f.era == UNDEF) != (f.era_year is .None) { fail vm.error(.Type, "era and eraYear must be provided together") }
+    if f.era_year is .Some(n) {
+        let .Some(year) = cal_era_year(f.cal, vm.temporal_string(f.era)?, n) else { fail vm.error(.Range, "invalid era") }
+        if f.year is .Some(other) && other != year { fail vm.error(.Range, "year and era disagree") }
+        f.year = .Some(year)
+    }
+    if f.year is .None {
+        if kind != T_MONTHDAY { fail vm.error(.Type, "missing year") }
+        if f.cal != CAL_ISO {
+            if f.month != 0 { fail vm.error(.Type, "numeric month requires a year") }
+            return vm.cal_reference(f.cal, f.code, f.day, reject)?
+        }
+        f.year = .Some(1972)
+    }
+    let .Some(y) = cal_year(f.cal, f.year ?? 0) else { fail vm.error(.Range, "year out of range") }
+    // A MonthDay bag supplies the year only to select the month lengths.
+    // Some day in that calendar year must be representable, not necessarily
+    // the requested month and day (unlike a full annotated ISO string).
+    if kind == T_MONTHDAY && (y.start > 100000000 || y.start + y.days().to_i64() <= -100000001) {
+        fail vm.error(.Range, "reference year out of range")
+    }
+    if f.code != 0 {
+        let .Some(m) = cal_month(f.cal, y, f.code, reject) else { fail vm.error(.Range, "invalid month code") }
+        if f.month != 0 && f.month != m { fail vm.error(.Range, "month and monthCode disagree") }
+        f.month = m
+    }
+    if reject && f.month > y.months { fail vm.error(.Range, "month out of range") }
+    let month = std.num.min(f.month, y.months)
+    let last = y.lengths[month.to_u64() - 1]
+    if reject && f.day > last { fail vm.error(.Range, "day out of range") }
+    let day = std.num.min(f.day, last)
+    if kind == T_MONTHDAY {
+        let d = CalDate { info: y, month, day }
+        return vm.cal_reference(f.cal, d.code(), day, reject)?
+    }
+    cal_iso(f.cal, y, month, day)
+}
+
+fn Vm.cal_year_month(mut vm: Vm, f: IsoDateTime) -> IsoDateTime fails { Stop } {
+    let d = vm.cal_date(f)?
+    cal_iso(f.calendar, d.info, d.month, 1)
+}
+
+fn Vm.cal_month_day(mut vm: Vm, f: IsoDateTime) -> IsoDateTime fails { Stop } {
+    // Only ISO can discard an arbitrary six-digit year without projecting it.
+    if f.calendar == CAL_ISO { return IsoDateTime { year: 1972, month: f.month, day: f.day } }
+    if !iso_date_in_range(f, T_DATE) { fail vm.error(.Range, "reference date out of range") }
+    let d = vm.cal_date(f)?
+    vm.cal_reference(f.calendar, d.code(), d.day, false)?
+}
+
+/// NonISOMonthDayToISOReferenceDate, Table 6. Chinese and Dangi leap
+/// months can occur very rarely; some have no reference for their 30th day.
+priv fn cal_lunar_reference(cal: u8, month_code: i32, d: i32, reject: bool) -> Option<IsoDateTime> {
+    let m = month_code.abs()
+    if m < 1 || m > 12 || reject && d > 30 { return .None }
+    let day = std.num.min(d, 30)
+    let code = month_code
+    let i = m.to_u64() - 1
+    let year = 0i32
+    if code < 0 {
+        let leap = [0i32, 1947, 1966, 1963, 1971, 1960, 1968, 1957, 2014, 1984, 2033, 0]
+        let leap30 = [0i32, 0, 1955, 1944, 1952, 1941, 1938, 0, 0, 0, 0, 0]
+        year = if day == 30 { leap30[i] } else { leap[i] }
+        if year == 0 && reject { return .None }
+        if year == 0 { code = m }
+    }
+    if code > 0 {
+        let march = if cal == CAL_CHINESE { 1966i32 } else { 1968i32 }
+        let regular30 = [1970i32, 1972, march, 1970, 1972, 1971, 1972, 1971, 1972, 1972, 1969, 1971]
+        year = if day == 30 { regular30[i] } else if m == 12 || m == 11 && day > 26 { 1971 } else { 1972 }
+    }
+    let .Some(y) = cal_year(cal, year) else { return .None }
+    let .Some(month) = cal_month(cal, y, code, true) else { return .None }
+    .Some(cal_iso(cal, y, month, day))
+}
+
+fn Vm.cal_reference(mut vm: Vm, cal: u8, code: i32, day: i32, reject: bool) -> IsoDateTime fails { Stop } {
+    if cal >= CAL_CHINESE {
+        let .Some(f) = cal_lunar_reference(cal, code, day, reject) else { fail vm.error(.Range, "invalid lunar month-day") }
+        return f
+    }
+    if cal <= CAL_JAPANESE {
+        if code < 1 || code > 12 { fail vm.error(.Range, "invalid month code") }
+        let last = pd_month_days(1972, code)
+        if reject && day > last { fail vm.error(.Range, "invalid day") }
+        return IsoDateTime { calendar: cal, year: 1972, month: code, day: std.num.min(last, day) }
+    }
+    // The other calendars use the latest occurrence no later than 1972-12-31.
+    // Keep the first occurrence of the largest attainable day for constrain.
+    let end = vm.cal_date(IsoDateTime { calendar: cal, year: 1972, month: 12, day: 31 })?
+    let best = 0i32
+    let result = IsoDateTime {}
+    for i in 0..32 {
+        let .Some(y) = cal_year(cal, end.info.year - i.to_i32()) else { break }
+        let .Some(m) = cal_month(cal, y, code, true) else { continue }
+        let candidate = std.num.min(day, y.lengths[m.to_u64() - 1])
+        if candidate <= best { continue }
+        let date = cal_iso(cal, y, m, candidate)
+        if date.year > 1972 { continue }
+        if candidate == day { return date }
+        best = candidate
+        result = date
+    }
+    if reject || best == 0 { fail vm.error(.Range, "invalid month-day") }
+    result
+}

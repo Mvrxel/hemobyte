@@ -1,0 +1,209 @@
+/// Intl.DurationFormat, family 50. The ten units use Temporal.Duration's field order.
+namespace hb
+
+priv const DF_BRAND: u8 = 50
+priv const DF_BASE: u16 = 50u16 << 8
+priv const DF_STYLES: [str; 4] = ["long", "short", "narrow", "digital"]
+priv const DF_UNIT_STYLES: [str; 5] = ["long", "short", "narrow", "numeric", "2-digit"]
+priv const DF_DISPLAY: [str; 2] = ["auto", "always"]
+
+fn intl_duration_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    vm.native(proto, "format", 1, DF_BASE | 1)?
+    vm.native(proto, "formatToParts", 1, DF_BASE | 2)?
+    vm.native(proto, "resolvedOptions", 0, DF_BASE | 3)?
+}
+
+priv struct DurationFormat {
+    locale: str, system: str, style: u64, digits: Value = UNDEF
+    styles: [u64; 10] = [0; 10], always: [bool; 10] = [false; 10]
+}
+
+/// Only the clock accepts 2-digit; numeric units smaller than a second
+/// become a fraction of the preceding unit.
+priv fn Vm.df_options(mut vm: Vm, c: Call) -> DurationFormat needs { hb.Host } fails { Stop } {
+    let requested = vm.intl_locales(vm.arg(c, 0))?
+    let options = vm.arg(c, 1)
+    if options == UNDEF { options = vm.new_object(.Object, NULL)? }
+    else if !options.is_obj() { fail vm.error(.Type, "options must be an object") }
+    vm.root(options)
+    let _ = vm.intl_option(options, "localeMatcher", ["lookup", "best fit"])?
+    let (locale, system) = intl_resolve_numbering(requested, vm.intl_numbering_option(options)?)
+    let base = vm.intl_option(options, "style", DF_STYLES)? ?? 1
+    let f = DurationFormat { locale: move locale, system: move system, style: base }
+    let numeric = false
+    for i in 0u64..10 {
+        let name = DUR_FIELDS[i]
+        let count = if i < 4 { 3u64 } else if i <= 6 { 5u64 } else { 4u64 }
+        let chosen = vm.intl_option(options, name, DF_UNIT_STYLES[0..count])?
+        let style = chosen ?? if base == 3 && i < 4 { 1u64 } else if base == 3 || numeric { 3u64 } else { base }
+        let fractional = i > 6 && style == 3
+        let default_always = !fractional && (chosen.is_some() || style >= 3)
+        let display = vm.intl_option(options, "${name}Display", DF_DISPLAY)?
+        let always = if display is .Some(n) { n == 1 } else { default_always }
+        if numeric && style < 3 || fractional && always { fail vm.error(.Range, "conflicting ${name} options") }
+        if numeric && i <= 6 { style = 4 }
+        numeric = style >= 3
+        f.styles[i] = style
+        f.always[i] = always
+    }
+    let digits = vm.intl_get(options, "fractionalDigits")?
+    if digits != UNDEF {
+        vm.root(digits)
+        let n = vm.to_number(digits)?
+        if n.is_nan() || n < 0.0 || n > 9.0 { fail vm.error(.Range, "fractionalDigits out of range") }
+        f.digits = Value.int(n.to_i32())
+    }
+    move f
+}
+
+/// Slots: locale, numbering system, overall style, fractional digits, then
+/// (style, always) pairs. Only a JS formatter needs persistent slots.
+priv fn Vm.df_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "Intl.DurationFormat requires new") }
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[10])?
+    vm.root(proto)
+    let f = vm.df_options(c)?
+    let slots: [Value; 24] = [UNDEF; 24]
+    slots[0] = vm.intl_text(f.locale)?
+    slots[1] = vm.intl_text(f.system)?
+    slots[2] = Value.int(f.style.to_i32())
+    slots[3] = f.digits
+    for i in 0u64..10 {
+        slots[4 + 2 * i] = Value.int(f.styles[i].to_i32())
+        slots[5 + 2 * i] = Value.bool(f.always[i])
+    }
+    vm.new_intl(DF_BRAND, proto, slots)?
+}
+
+priv fn Vm.df_resolved(mut vm: Vm, f: DurationFormat) -> Value fails { Stop } {
+    let obj = vm.new_object(.Object, vm.protos.object)?
+    vm.intl_put_text(obj, "locale", f.locale)?
+    vm.intl_put_text(obj, "numberingSystem", f.system)?
+    vm.intl_put_text(obj, "style", DF_STYLES[f.style])?
+    for i in 0u64..10 {
+        let name = DUR_FIELDS[i]
+        vm.intl_put_text(obj, name, DF_UNIT_STYLES[f.styles[i]])?
+        vm.intl_put_text(obj, "${name}Display", if f.always[i] { "always" } else { "auto" })?
+    }
+    if f.digits != UNDEF { vm.constant(obj, "fractionalDigits", f.digits, PF_DATA)? }
+    obj
+}
+
+priv fn DurationFormat.number(f: DurationFormat, d: [f64; 10], i: u64, fractional: bool, negative: bool) -> Vec<(str, str)> {
+    let style = f.styles[i]
+    let nf = NumberFormat { locale: f.locale.clone(), system: f.system.clone() }
+    if style >= 3 {
+        nf.grouping = .Off
+        if style == 4 { nf.digits.min_int = 2 }
+    } else {
+        let name = DUR_FIELDS[i]
+        nf.style = .Unit
+        nf.unit = name[0..name.len() - 1].clone()
+        // NumberFormat's widths run short, narrow, long.
+        nf.width = (style + 2) % 3
+    }
+    let x = if fractional {
+        // Scaling the exact integer total avoids losing a nanosecond when
+        // the seconds alone already occupy all 53 binary64 mantissa bits.
+        let total = dur_ns(d, i).abs().to_str_radix(10)
+        let decimal = Decimal.from_text(std.bytes.of_str(total))
+        if !decimal.is_zero() { decimal.exponent -= (9 - i.to_i64()) * 3 }
+        nf.digits.mode = .Trunc
+        nf.digits.max_frac = 9
+        if f.digits != UNDEF {
+            nf.digits.min_frac = f.digits.as_int().to_u32()
+            nf.digits.max_frac = nf.digits.min_frac
+        }
+        move decimal
+    } else { Decimal.from_number(d[i]) }
+    x.negative = negative
+    nf.parts(move x)
+}
+
+/// List and clock separators have no unit. NumberFormat literals (such as
+/// the space in "1 day") belong to the same unit as their number.
+priv fn DurationFormat.parts(f: DurationFormat, d: [f64; 10]) -> Vec<(str, str, str)> {
+    let limit = 10u64
+    for i in 7u64..10 { if f.styles[i] == 3 { limit = i; break } }
+    let show: [bool; 10] = [false; 10]
+    let negative = false
+    for i in 0u64..10 {
+        if d[i] < 0.0 { negative = true }
+        let at = std.num.min(i, limit - 1)
+        show[at] = show[at] || f.always[i] || d[i] != 0.0
+    }
+    // A clock with both hours and seconds still needs its zero minutes,
+    // even when truncation hides all the fractional digits of the seconds.
+    if f.styles[4] >= 3 && show[4] && show[6] { show[5] = true }
+    let groups = 0u64
+    for i in 0u64..limit {
+        if !show[i] { continue }
+        groups += 1
+        if f.styles[i] >= 3 { break }
+    }
+    let width = if f.style == 3 { 1u64 } else { f.style }
+    let (pair, start, middle, end, pair_tail, end_tail) = intl_unit_pattern(f.locale, width)
+    let out: Vec<(str, str, str)> = []
+    let group = 0u64
+    let clock = false
+    for i in 0u64..limit {
+        if !show[i] { continue }
+        if clock { out.push(("literal", ":", "")) }
+        else {
+            if group > 0 {
+                let sep = if groups == 2 { pair } else if group == 1 { start } else if group + 1 == groups { end } else { middle }
+                if sep != 0 { out.push(("literal", LIST_LITERALS[sep.to_u64()].clone(), "")) }
+            }
+            group += 1
+            clock = f.styles[i] >= 3
+        }
+        let name = DUR_FIELDS[i]
+        let fractional = limit < 10 && i + 1 == limit
+        for (kind, value) in f.number(d, i, fractional, negative) {
+            out.push((kind.clone(), value.clone(), name[0..name.len() - 1].clone()))
+        }
+        negative = false
+    }
+    let tail = if groups == 2 { pair_tail } else { end_tail }
+    if groups >= 2 && tail != 0 { out.push(("literal", LIST_LITERALS[tail.to_u64()].clone(), "")) }
+    move out
+}
+
+priv fn Vm.df_text(mut vm: Vm, f: DurationFormat, d: [f64; 10]) -> Value fails { Stop } {
+    let text = ""
+    for (_, value, _) in f.parts(d) { text.push(value) }
+    vm.intl_text(text)?
+}
+
+/// Temporal.Duration.prototype.toLocaleString passes its checked internal record.
+fn Vm.intl_duration_locale(mut vm: Vm, c: Call, d: [f64; 10]) -> Value needs { hb.Host } fails { Stop } {
+    let f = vm.df_options(c)?
+    vm.df_text(f, d)?
+}
+
+fn intl_duration_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { return vm.df_construct(c)? }
+    let f = DurationFormat {
+        locale: vm.intl_string(vm.intl_slot(c.this, DF_BRAND, 0)?)?
+        system: vm.intl_string(vm.intl_slot(c.this, DF_BRAND, 1)?)?
+        style: vm.intl_slot(c.this, DF_BRAND, 2)?.as_int().to_u64()
+        digits: vm.intl_slot(c.this, DF_BRAND, 3)?
+    }
+    for i in 0u64..10 {
+        f.styles[i] = vm.intl_slot(c.this, DF_BRAND, 4 + 2 * i)?.as_int().to_u64()
+        f.always[i] = vm.intl_slot(c.this, DF_BRAND, 5 + 2 * i)? == TRUE
+    }
+    if index == 3 { return vm.df_resolved(f)? }
+    let d = vm.temporal_duration(vm.arg(c, 0))?
+    if index == 1 { return vm.df_text(f, d)? }
+    let parts = f.parts(d)
+    let items: Vec<Value> = Vec.with_capacity(parts.len())
+    for (kind, value, unit) in parts {
+        let obj = vm.new_object(.Object, vm.protos.object)?
+        vm.intl_put_text(obj, "type", kind)?
+        vm.intl_put_text(obj, "value", value)?
+        if !unit.is_empty() { vm.intl_put_text(obj, "unit", unit)? }
+        items.push(obj)
+    }
+    vm.new_array(move items)?
+}

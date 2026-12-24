@@ -38,6 +38,8 @@ priv const STR_MATCH_ALL: u8 = 45
 priv const STR_SEARCH: u8 = 46
 priv const STR_NORMALIZE: u8 = 47
 priv const STR_LOCALE_COMPARE: u8 = 48
+priv const STR_LOCALE_LOWER: u8 = 49
+priv const STR_LOCALE_UPPER: u8 = 50
 
 /// Annex B method, element and optional attribute.
 priv const STRING_HTML: [(str, str, str); 13] = [
@@ -66,7 +68,7 @@ pub fn string_install(mut vm: Vm) fails { Stop } {
         ("trimEnd", 0, STR_TRIM_END), ("trimStart", 0, STR_TRIM_START),
         ("toString", 0, STR_VALUE), ("valueOf", 0, STR_VALUE),
         ("toLowerCase", 0, STR_LOWER), ("toUpperCase", 0, STR_UPPER),
-        ("toLocaleLowerCase", 0, STR_LOWER), ("toLocaleUpperCase", 0, STR_UPPER)
+        ("toLocaleLowerCase", 0, STR_LOCALE_LOWER), ("toLocaleUpperCase", 0, STR_LOCALE_UPPER)
     ]
     for (name, length, index) in methods {
         let id = STRING_BASE | index.to_u16()
@@ -493,10 +495,120 @@ priv fn StringOut.upper(mut out: StringOut, cp: u32) fails { StringOverflow } {
     for c: u32 in expansion.chars() { out.point(c)? }
 }
 
-priv fn string_transform(s: Text, op: u8, limit: u64) -> Text fails { StringOverflow } {
+@derive(Copy, Eq)
+priv enum CaseLocale { Default, Turkic, Lithuanian, Greek }
+
+/// TransformCase canonicalizes the whole list, but only the first tag selects
+/// a mapping, even when it names an unsupported locale.
+priv fn string_case_locale(tags: [str]) -> CaseLocale {
+    if tags.len == 0 { return .Default }
+    let tag = tags[0]
+    if tag.len() > 2 && tag.byte(2) != '-' { return .Default }
+    let language = tag[0u64..2u64]
+    if language == "tr" || language == "az" { return .Turkic }
+    if language == "lt" { return .Lithuanian }
+    if language == "el" { return .Greek }
+    .Default
+}
+
+/// Unicode 17 SpecialCasing.txt: More_Above and Before_Dot stop at the first
+/// starter or class-230 mark. Remembering its original offset also implements
+/// After_I and After_Soft_Dotted without looking back through mapped text.
+priv fn string_above(s: Text, start: u64, dot_only: bool) -> u64 {
+    let i = start
+    while i < s.len() {
+        let cp = string_point(s, i)
+        let cc = combining_class(cp)
+        if cc == 0 { break }
+        if cc == 230 { return if !dot_only || cp == 0x307 { i } else { s.len() } }
+        i += if cp > 0xffff { 2 } else { 1 }
+    }
+    s.len()
+}
+
+@derive(Copy)
+priv struct GreekMarks { accent: bool = false, diaeresis: bool = false, iotas: u64 = 0 }
+
+/// Greek diacritics (Unicode §7.2), including the perispomeni lookalikes
+/// recognized by ICU. A different mark ends the sequence and is preserved.
+priv fn GreekMarks.consume(mut m: GreekMarks, cp: u32) -> bool {
+    match cp {
+        0x300 | 0x301 | 0x302 | 0x303 | 0x311 | 0x342 => m.accent = true
+        0x308 => m.diaeresis = true
+        0x344 => { m.diaeresis = true; m.accent = true }
+        0x345 => m.iotas += 1
+        0x304 | 0x306 | 0x313 | 0x314 | 0x343 => {}
+        _ => return false
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum GreekAccent { None, Combining, Precomposed }
+
+/// Use the pinned canonical decomposition of each Greek letter in isolation.
+/// ICU's Greek tailoring preserves the spelling of a tonos or dialytika, so
+/// normalizing the whole string would lose observable composition boundaries.
+priv fn greek_upper(s: Text, limit: u64) -> Text fails { StringOverflow } {
     let out = StringOut { limit }
+    let d = Decomposition { compat: false, limit: 0 }
+    let previous = GreekAccent.None
+    let i = 0u64
+    while i < s.len() {
+        let start = i
+        let cp = string_point(s, i)
+        i += if cp > 0xffff { 2 } else { 1 }
+        // Greek and Greek Extended, excluding Coptic, plus the Ohm sign.
+        let greek = cp >= 0x370 && cp <= 0x3e1 || cp >= 0x3f0 && cp <= 0x3ff ||
+            cp >= 0x1f00 && cp <= 0x1fff || cp == 0x2126
+        if !greek || !string_cased(cp) {
+            previous = .None
+            if cp >= 0xd800 && cp <= 0xdfff { out.put(cp.to_u16())? } else { out.upper(cp)? }
+            continue
+        }
+        d.points.truncate(0)
+        decompose_point(mut d, cp)?
+        let base = string_simple_case(d.points[0], true)
+        let marks = GreekMarks {}
+        for j in 1u64..d.points.len() { let _ = marks.consume(d.points[j]) }
+        let composed_accent = marks.accent
+        // Losing an accent on the preceding vowel can turn two syllables into
+        // a diphthong. Add a diaeresis to iota/upsilon in the same form.
+        let second = base == 0x399 || base == 0x3a5
+        let composed_diaeresis = marks.diaeresis || second && previous == .Precomposed
+        if second && previous != .None { marks.diaeresis = true }
+        while i < s.len() && marks.consume(s.unit(i).to_u32()) { i += 1 }
+        let vowel = second || base == 0x391 || base == 0x395 || base == 0x397 || base == 0x39f || base == 0x3a9
+        previous = .None
+        if vowel && marks.accent && !composed_diaeresis {
+            previous = if composed_accent { .Precomposed } else { .Combining }
+        }
+        // Standalone accented eta means “or” and keeps its tonos.
+        let keep = base == 0x397 && marks.accent && marks.iotas == 0 &&
+            !string_cased_neighbor(s, start, true) && !string_cased_neighbor(s, i, false)
+        if keep && composed_accent { out.put(0x389)? }
+        else if second && composed_diaeresis {
+            out.put(if base == 0x399 { 0x3aa } else { 0x3ab })?
+            marks.diaeresis = false
+        } else { out.put(base.to_u16())? }
+        if marks.diaeresis { out.put(0x308)? }
+        if keep && !composed_accent { out.put(0x301)? }
+        for _ in 0u64..marks.iotas { out.put(0x399)? }
+    }
+    out.finish()
+}
+
+priv fn string_transform(s: Text, op: u8, limit: u64, locale: CaseLocale = .Default) -> Text fails { StringOverflow } {
+    if locale == .Greek && op == STR_UPPER { return greek_upper(s, limit)? }
+    let soft = CharSet.new()
+    if locale == .Lithuanian && op == STR_UPPER {
+        if ClassSet.property("Soft_Dotted", .None) is .Some(set) { soft = move set.chars }
+    }
+    let out = StringOut { limit }
+    let skip_dot = s.len()
     let i: u64 = 0
     while i < s.len() {
+        if i == skip_dot { i += 1; continue }
         let cp = string_point(s, i)
         i += if cp > 0xffff { 2 } else { 1 }
         if cp >= 0xd800 && cp <= 0xdfff {
@@ -504,10 +616,28 @@ priv fn string_transform(s: Text, op: u8, limit: u64) -> Text fails { StringOver
         } else if op == STR_TO_WELL {
             out.point(cp)?
         } else if op == STR_LOWER {
-            if cp == 0x130 { out.put(105)?; out.put(0x307)? }
-            else if cp == 0x3a3 && string_cased_neighbor(s, i - 1, true) && !string_cased_neighbor(s, i, false) { out.put(0x3c2)? }
-            else { out.point(string_simple_case(cp, false))? }
+            if cp == 0x130 {
+                out.put('i')?
+                if locale != .Turkic { out.put(0x307)? }
+            } else if cp == 'I' && locale == .Turkic {
+                skip_dot = string_above(s, i, true)
+                out.put(if skip_dot < s.len() { 'i' } else { 0x131 })?
+            } else if locale == .Lithuanian && (cp == 0xcc || cp == 0xcd || cp == 0x128) {
+                out.put('i')?
+                out.put(0x307)?
+                out.put(match cp { 0xcc => 0x300, 0xcd => 0x301, _ => 0x303 })?
+            } else if cp == 0x3a3 && string_cased_neighbor(s, i - 1, true) && !string_cased_neighbor(s, i, false) {
+                out.put(0x3c2)?
+            } else {
+                out.point(string_simple_case(cp, false))?
+                if locale == .Lithuanian && (cp == 'I' || cp == 'J' || cp == 0x12e) && string_above(s, i, false) < s.len() {
+                    out.put(0x307)?
+                }
+            }
+        } else if cp == 'i' && locale == .Turkic {
+            out.put(0x130)?
         } else {
+            if locale == .Lithuanian && soft.has(cp) { skip_dot = string_above(s, i, true) }
             out.upper(cp)?
         }
     }
@@ -633,6 +763,12 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
             let size = vm.to_integer(a)?.to_u64()
             string_pad(mut vm, s, size, b, op == STR_PAD_START)?
         }
+        STR_LOCALE_LOWER | STR_LOCALE_UPPER => {
+            let tags = vm.intl_locales(a)?
+            let target = if op == STR_LOCALE_LOWER { STR_LOWER } else { STR_UPPER }
+            let t = string_transform(vm.text(s), target, limit, string_case_locale(tags))?
+            vm.new_text(move t)?
+        }
         STR_NORMALIZE => {
             let form = NormalForm.NFC
             if a != UNDEF {
@@ -649,9 +785,7 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
         }
         STR_LOCALE_COMPARE => {
             let other = vm.to_string(a)?
-            let left = normalized_points(vm.text(s), .NFC, limit)?
-            let right = normalized_points(vm.text(other), .NFC, limit)?
-            Value.int(compare_normalized(left, right))
+            vm.intl_locale_compare(s, other, b, vm.arg(c, 2))?
         }
         STR_IS_WELL => Value.bool(string_well_formed(vm.text(s)))
         STR_TO_WELL | STR_UPPER | STR_LOWER => {

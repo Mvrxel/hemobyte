@@ -1,0 +1,282 @@
+/// Intl.NumberFormat. Native family 44.
+namespace hb
+
+priv const NUMBER_FORMAT: u8 = 44
+priv const NUMBER_FORMAT_ID: u16 = 44u16 << 8
+priv const NFM_GET: u8 = 1
+priv const NFM_BOUND: u8 = 2
+priv const NFM_PARTS: u8 = 3
+priv const NFM_RANGE: u8 = 4
+priv const NFM_RANGE_PARTS: u8 = 5
+priv const NFM_RESOLVED: u8 = 6
+
+// Private slots: four strings, eight ints, the digit options and the function that the format getter returns.
+priv const NFM_LOCALE: u64 = 0
+priv const NFM_SYSTEM: u64 = 1
+priv const NFM_CURRENCY: u64 = 2
+priv const NFM_UNIT: u64 = 3
+priv const NFM_INTS: u64 = 4
+priv const NFM_DIGITS: u64 = 12
+priv const NFM_FORMAT: u64 = 21
+
+priv const STYLES: [str; 4] = ["decimal", "percent", "currency", "unit"]
+priv const STYLE_VALUES: [NumberStyle; 4] = [.Decimal, .Percent, .Currency, .Unit]
+priv const CURRENCY_DISPLAYS: [str; 4] = ["code", "symbol", "narrowSymbol", "name"]
+priv const CURRENCY_SIGNS: [str; 2] = ["standard", "accounting"]
+priv const UNIT_DISPLAYS: [str; 3] = ["short", "narrow", "long"]
+const NOTATIONS: [str; 4] = ["standard", "scientific", "engineering", "compact"]
+const NOTATION_VALUES: [Notation; 4] = [.Standard, .Scientific, .Engineering, .Compact]
+const COMPACT_DISPLAYS: [str; 2] = ["short", "long"]
+priv const GROUPINGS: [str; 5] = ["auto", "min2", "always", "true", "false"]
+priv const GROUPING_VALUES: [Grouping; 4] = [.Auto, .Min2, .Always, .Off]
+priv const SIGN_DISPLAYS: [str; 5] = ["auto", "never", "always", "exceptZero", "negative"]
+priv const SIGN_VALUES: [SignDisplay; 5] = [.Auto, .Never, .Always, .ExceptZero, .Negative]
+
+fn intl_number_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    vm.accessor(proto, "format", NUMBER_FORMAT_ID | NFM_GET.to_u16(), .None)?
+    vm.native(proto, "formatToParts", 1, NUMBER_FORMAT_ID | NFM_PARTS.to_u16())?
+    vm.native(proto, "formatRange", 2, NUMBER_FORMAT_ID | NFM_RANGE.to_u16())?
+    vm.native(proto, "formatRangeToParts", 2, NUMBER_FORMAT_ID | NFM_RANGE_PARTS.to_u16())?
+    vm.native(proto, "resolvedOptions", 0, NUMBER_FORMAT_ID | NFM_RESOLVED.to_u16())?
+}
+
+/// The numberingSystem option with its type syntax checked, in lower case and without aliases. "" when undefined.
+fn Vm.intl_numbering_option(mut vm: Vm, options: Value) -> str needs { hb.Host } fails { Stop } {
+    let v = vm.intl_get(options, "numberingSystem")?
+    if v == UNDEF { return "" }
+    let s = vm.intl_string(v)?
+    let size = 0u64
+    let valid = true
+    for i in 0..s.len() {
+        if s.byte(i) == '-' {
+            if size < 3 { valid = false }
+            size = 0
+        } else {
+            size += 1
+            if size > 8 || !std.text.is_ascii_alnum(s.byte(i)) { valid = false }
+        }
+    }
+    if !valid || size < 3 { fail vm.error(.Range, "invalid numberingSystem option") }
+    tag_type("nu", tag_case(s, 0))
+}
+
+/// A string option that has no fixed list of values.
+priv fn Vm.number_text_option(mut vm: Vm, options: Value, name: str) -> Option<str> needs { hb.Host } fails { Stop } {
+    let v = vm.intl_get(options, name)?
+    if v == UNDEF { return .None }
+    .Some(vm.intl_string(v)?)
+}
+
+/// The object that the constructor creates. Precondition: the caller keeps its arguments alive.
+priv fn Vm.number_create(mut vm: Vm, proto: Value, locales: Value, given: Value) -> Value needs { hb.Host } fails { Stop } {
+    vm.root(proto)
+    let requested = vm.intl_locales(locales)?
+    let o = if given == UNDEF { vm.new_object(.Object, NULL)? } else { vm.to_object(given)? }
+    vm.root(o)
+
+    let _ = vm.intl_option(o, "localeMatcher", ["lookup", "best fit"])?
+    let option = vm.intl_numbering_option(o)?
+    let (locale, system) = intl_resolve_numbering(requested, option)
+    let style = vm.intl_option(o, "style", STYLES)? ?? 0
+
+    let currency = ""
+    if vm.number_text_option(o, "currency")? is .Some(code) {
+        let valid = code.len() == 3
+        for i in 0..code.len() { if !std.text.is_ascii_alpha(code.byte(i)) { valid = false } }
+        if !valid { fail vm.error(.Range, "invalid currency code") }
+        currency = tag_case(code, 3)
+    } else if style == 2 { fail vm.error(.Type, "currency option is required when style is currency") }
+    let display = vm.intl_option(o, "currencyDisplay", CURRENCY_DISPLAYS)? ?? 1
+    let accounting = vm.intl_option(o, "currencySign", CURRENCY_SIGNS)? ?? 0
+    let unit = ""
+    if vm.number_text_option(o, "unit")? is .Some(name) {
+        if !unit_supported(name) { fail vm.error(.Range, "invalid unit identifier") }
+        unit = move name
+    } else if style == 3 { fail vm.error(.Type, "unit option is required when style is unit") }
+    let width = vm.intl_option(o, "unitDisplay", UNIT_DISPLAYS)? ?? 0
+
+    let notation = vm.intl_option(o, "notation", NOTATIONS)? ?? 0
+    let least = 0u32
+    let most = if style == 1 { 0u32 } else { 3 }
+    if style == 2 && notation == 0 {
+        least = currency_digits(currency)
+        most = least
+    }
+    let digits = vm.intl_digit_options(o, least, most, NOTATION_VALUES[notation])?
+    let long = vm.intl_option(o, "compactDisplay", COMPACT_DISPLAYS)? ?? 0
+
+    // GetBooleanOrStringNumberFormatOption. The strings "true" and "false" select the default.
+    let grouping = if notation == 3 { 1u64 } else { 0u64 }
+    let v = vm.intl_get(o, "useGrouping")?
+    if v == TRUE { grouping = 2 }
+    else if v != UNDEF {
+        if !vm.truthy(v) { grouping = 3 }
+        else {
+            let s = vm.intl_string(v)?
+            let found = 5u64
+            for i in 0..GROUPINGS.len() { if GROUPINGS[i] == s { found = i } }
+            if found == 5 { fail vm.error(.Range, "invalid useGrouping option") }
+            if found < 3 { grouping = found }
+        }
+    }
+    let sign = vm.intl_option(o, "signDisplay", SIGN_DISPLAYS)? ?? 0
+
+    let slots: Vec<Value> = []
+    for s in [locale, system, currency, unit] { slots.push(vm.intl_text(s)?) }
+    for n in [style, display, accounting, width, notation, long, grouping, sign] { slots.push(Value.int(n.to_i32())) }
+    for n in digits.slots() { slots.push(n) }
+    slots.push(UNDEF)
+    vm.new_intl(NUMBER_FORMAT, proto, slots)?
+}
+
+priv fn Vm.number_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[4])?
+    let format = vm.number_create(proto, vm.arg(c, 0), vm.arg(c, 1))?
+
+    // ChainNumberFormat: a call on an object that inherits from the prototype attaches the format to it.
+    if c.new_target != UNDEF { return format }
+    vm.root(format)
+    if !object_is_prototype(mut vm, vm.protos.intl[4], c.this)? { return format }
+    if !vm.define(c.this, vm.protos.intl[0].sym_key(), format, 0)? { fail vm.error(.Type, "cannot define property") }
+    c.this
+}
+
+/// UnwrapNumberFormat.
+priv fn Vm.number_unwrap(mut vm: Vm, this: Value) -> Value needs { hb.Host } fails { Stop } {
+    let v = this
+    if v.is_obj() && !vm.intl_is(v, NUMBER_FORMAT) && object_is_prototype(mut vm, vm.protos.intl[4], v)? {
+        v = vm.get(v, vm.protos.intl[0].sym_key())?
+    }
+    vm.number_check(v)?
+    v
+}
+priv fn Vm.number_check(mut vm: Vm, v: Value) fails { Stop } {
+    if !vm.intl_is(v, NUMBER_FORMAT) { fail vm.error(.Type, "NumberFormat object expected") }
+}
+
+priv fn Vm.number_slot_text(mut vm: Vm, format: Value, slot: u64) -> str needs { hb.Host } fails { Stop } {
+    let v = vm.intl_slot(format, NUMBER_FORMAT, slot)?
+    vm.intl_string(v)?
+}
+priv fn Vm.number_slot_int(mut vm: Vm, format: Value, slot: u64) -> u64 fails { Stop } {
+    vm.intl_slot(format, NUMBER_FORMAT, NFM_INTS + slot)?.as_int().to_u64()
+}
+
+priv fn Vm.number_format_of(mut vm: Vm, format: Value) -> NumberFormat needs { hb.Host } fails { Stop } {
+    let locale = vm.number_slot_text(format, NFM_LOCALE)?
+    let system = vm.number_slot_text(format, NFM_SYSTEM)?
+    let currency = vm.number_slot_text(format, NFM_CURRENCY)?
+    let unit = vm.number_slot_text(format, NFM_UNIT)?
+    let n: [u64; 8] = [0; 8]
+    for i in 0..8 { n[i] = vm.number_slot_int(format, i)? }
+    let digits = vm.intl_digits(format, NUMBER_FORMAT, NFM_DIGITS)?
+    NumberFormat {
+        locale: move locale, system: move system, style: STYLE_VALUES[n[0]]
+        currency: move currency, by_code: n[1] == 0, accounting: n[2] == 1, unit: move unit, width: n[3]
+        notation: NOTATION_VALUES[n[4]], long: n[5] == 1, grouping: GROUPING_VALUES[n[6]], sign: SIGN_VALUES[n[7]], digits
+    }
+}
+
+/// FormatNumeric.
+priv fn Vm.number_format_value(mut vm: Vm, format: Value, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    let x = vm.intl_decimal(v)?
+    let f = vm.number_format_of(format)?
+    vm.intl_text(parts_text(f.parts(move x)))?
+}
+
+/// Number.prototype.toLocaleString and BigInt.prototype.toLocaleString. The call holds v or an object that wraps it.
+fn Vm.number_locale_text(mut vm: Vm, v: Value, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let format = vm.number_create(vm.protos.intl[4], vm.arg(c, 0), vm.arg(c, 1))?
+    vm.root(format)
+    vm.number_format_value(format, v)?
+}
+
+priv fn Vm.number_part(mut vm: Vm, kind: str, value: str, source: str) -> Value fails { Stop } {
+    let o = vm.new_object(.Object, vm.protos.object)?
+    vm.intl_put_text(o, "type", kind)?
+    vm.intl_put_text(o, "value", value)?
+    if !source.is_empty() { vm.intl_put_text(o, "source", source)? }
+    o
+}
+
+priv fn Vm.number_getter(mut vm: Vm, this: Value) -> Value needs { hb.Host } fails { Stop } {
+    let format = vm.number_unwrap(this)?
+    let bound = vm.intl_slot(format, NUMBER_FORMAT, NFM_FORMAT)?
+    if bound != UNDEF { return bound }
+    let f = Func { code: NO_ID, native: NUMBER_FORMAT_ID | NFM_BOUND.to_u16(), cells: [], this: UNDEF, target: UNDEF, bound: [format], home: UNDEF }
+    bound = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail vm.full() }
+    vm.constant(bound, "length", Value.int(1), PF_CONFIG)?
+    let name = vm.intl_text("")?
+    vm.constant(bound, "name", name, PF_CONFIG)?
+    vm.intl_put(format, NUMBER_FORMAT, NFM_FORMAT, bound)?
+    bound
+}
+
+priv fn Vm.number_range(mut vm: Vm, c: Call, as_parts: bool) -> Value needs { hb.Host } fails { Stop } {
+    vm.number_check(c.this)?
+    if vm.arg(c, 0) == UNDEF || vm.arg(c, 1) == UNDEF { fail vm.error(.Type, "start and end must be defined") }
+    let x = vm.intl_decimal(vm.arg(c, 0))?
+    let y = vm.intl_decimal(vm.arg(c, 1))?
+    if x.kind == .Nan || y.kind == .Nan { fail vm.error(.Range, "cannot format range with NaN") }
+    let f = vm.number_format_of(c.this)?
+    let parts = f.range(move x, move y)
+    if !as_parts {
+        let text = ""
+        for (_, value, _) in parts { text.push(value) }
+        return vm.intl_text(text)?
+    }
+    let items: Vec<Value> = Vec.with_capacity(parts.len())
+    for (kind, value, source) in parts { items.push(vm.number_part(kind, value, source)?) }
+    vm.new_array(move items)?
+}
+
+priv fn Vm.number_resolved(mut vm: Vm, this: Value) -> Value needs { hb.Host } fails { Stop } {
+    let format = vm.number_unwrap(this)?
+    let f = vm.number_format_of(format)?
+    let n: [u64; 8] = [0; 8]
+    for i in 0..8 { n[i] = vm.number_slot_int(format, i)? }
+    let o = vm.new_object(.Object, vm.protos.object)?
+    vm.intl_put_text(o, "locale", f.locale)?
+    vm.intl_put_text(o, "numberingSystem", f.system)?
+    vm.intl_put_text(o, "style", STYLES[n[0]])?
+    if f.style == .Currency {
+        vm.intl_put_text(o, "currency", f.currency)?
+        vm.intl_put_text(o, "currencyDisplay", CURRENCY_DISPLAYS[n[1]])?
+        vm.intl_put_text(o, "currencySign", CURRENCY_SIGNS[n[2]])?
+    }
+    if f.style == .Unit {
+        vm.intl_put_text(o, "unit", f.unit)?
+        vm.intl_put_text(o, "unitDisplay", UNIT_DISPLAYS[n[3]])?
+    }
+    vm.intl_put_digits(o, f.digits)?
+    if f.grouping == .Off { vm.constant(o, "useGrouping", FALSE, PF_DATA)? }
+    else { vm.intl_put_text(o, "useGrouping", GROUPINGS[n[6]])? }
+    vm.intl_put_text(o, "notation", NOTATIONS[n[4]])?
+    if f.notation == .Compact { vm.intl_put_text(o, "compactDisplay", COMPACT_DISPLAYS[n[5]])? }
+    vm.intl_put_text(o, "signDisplay", SIGN_DISPLAYS[n[7]])?
+    vm.intl_put_rounding(o, f.digits)?
+    o
+}
+
+fn intl_number_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    match index {
+        0 => vm.number_construct(c)?
+        NFM_GET => vm.number_getter(c.this)?
+        NFM_BOUND => {
+            let format = vm.heap.funcs[vm.heap.objs[c.callee.id().to_u64()].data.to_u64()].bound[0]
+            vm.number_format_value(format, vm.arg(c, 0))?
+        }
+        NFM_PARTS => {
+            vm.number_check(c.this)?
+            let x = vm.intl_decimal(vm.arg(c, 0))?
+            let f = vm.number_format_of(c.this)?
+            let items: Vec<Value> = []
+            for (kind, value) in f.parts(move x) { items.push(vm.number_part(kind, value, "")?) }
+            vm.new_array(move items)?
+        }
+        NFM_RANGE => vm.number_range(c, false)?
+        NFM_RANGE_PARTS => vm.number_range(c, true)?
+        NFM_RESOLVED => vm.number_resolved(c.this)?
+        _ => fail vm.unsupported("Intl.NumberFormat")
+    }
+}

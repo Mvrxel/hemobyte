@@ -1,0 +1,94 @@
+namespace hb
+
+test "Segmenter graphemes preserve pairs and lone surrogates in UTF-16 coordinates" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const graphemes = new Intl.Segmenter('en');
+            const chunks = ['\udc00', '\ud800', 'a\u0301', '\r\n', '🇨🇦', '🇯🇵', '👩🏾‍🚀', 'क्ष', '각', 'z'];
+            const text = chunks.join('');
+            const parts = graphemes.segment(text);
+            let offset = 0, count = 0;
+            for (const item of parts) {
+                if (item.input !== text || item.index !== offset || item.segment !== chunks[count++]) throw item.index;
+                if ('isWordLike' in item) throw 'word property on grapheme';
+                for (let i = 0; i < item.segment.length; i++) {
+                    const hit = parts.containing(i + offset);
+                    if (hit.segment !== item.segment || hit.index !== offset || hit === item) throw i;
+                }
+                offset += item.segment.length;
+            }
+            offset === text.length && count === chunks.length && parts.containing(offset) === undefined &&
+                parts.containing(2.9).segment === chunks[2] && parts.containing(-0.9).index === 0 &&
+                graphemes.segment('').containing() === undefined;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "graphemes.js", false)? == TRUE
+    }
+}
+
+test "Segmenter keeps independent iterators and an ephemeral input alive across GC and reentry" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const words = new Intl.Segmenter('en', {granularity: 'word'}).segment({
+                toString() { return ["can't", '3.14', '台', '\ud800', 'x'].join(' '); }
+            });
+            const first = words[Symbol.iterator](), second = words[Symbol.iterator]();
+            const active = new Intl.Segmenter().segment('👋' + 'ab')[Symbol.iterator]();
+            const hit = words.containing({valueOf() {
+                first.next();
+                words.containing(13);
+                return 8;
+            }});
+            hit.index === 6 && hit.segment === '3.14' && hit.isWordLike && first.next().value.isWordLike === false;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "segments.js", false)? == TRUE
+        vm.collect()
+        let next = r#"
+            const record = active.next().value;
+            const got = Array.from(words, x => x.isWordLike ? x.segment : '-').join('|');
+            record.index === 0 && record.segment === '👋' && record.input === '👋ab' &&
+                active.next().value.index === 2 && active.next().value.segment === 'b' && active.next().done && active.next().done &&
+                first.next().value.segment === '3.14' && second.next().value.segment === "can't" &&
+                got === "can't|-|3.14|-|台|-|-|-|x";
+        "#
+        assert vm.eval(std.bytes.of_str(next), "after-gc.js", false)? == TRUE
+    }
+}
+
+test "Segmenter sentences include closing punctuation, space and CRLF but skip decimals and initials" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const seg = new Intl.Segmenter([], {granularity: 'sentence'});
+            const text = 'U.S.A. costs 3.14.  “Really?”\r\nYes! Next.';
+            const parts = seg.segment(text);
+            const rows = Array.from(parts, x => x.segment);
+            rows.join('|') === 'U.S.A. costs 3.14.  |“Really?”\r\n|Yes! |Next.' &&
+                parts.containing(text.length - 1).segment === 'Next.' && parts.containing(1).segment === rows[0];
+        "#
+        assert vm.eval(std.bytes.of_str(src), "sentences.js", false)? == TRUE
+    }
+}
+
+test "Segmenter brands are private, survive prototype changes and precede argument coercion" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const s = new Intl.Segmenter('en-US', {get granularity() {
+                return {toString() { return new Intl.Segmenter().resolvedOptions().granularity; }};
+            }});
+            const parts = s.segment('xy'), it = parts[Symbol.iterator]();
+            const poison = { [Symbol.toPrimitive]() { throw 'unexpected coercion'; } };
+            for (const [fn, bad] of [[s.segment, parts], [s.resolvedOptions, it], [it.next, parts],
+                                     [parts.containing, it], [parts[Symbol.iterator], s]]) {
+                try { fn.call(bad, poison); throw 'wrong brand'; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+            }
+            const next = it.next;
+            Object.setPrototypeOf(it, null);
+            Object.freeze(it);
+            next.call(it).value.segment === 'x' && Reflect.ownKeys(it).length === 0 && next.call(it).value.index === 1;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "brands.js", false)? == TRUE
+    }
+}

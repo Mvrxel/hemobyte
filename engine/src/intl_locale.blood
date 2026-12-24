@@ -1,0 +1,238 @@
+/// Intl.Locale. The canonical identifier is the only stored state, including all
+/// Unicode attributes, unrecognized extensions and private-use subtags.
+namespace hb
+
+priv const LOCALE_OPTIONS: [str; 11] = [
+    "language", "script", "region", "variants", "calendar", "collation", "firstDayOfWeek",
+    "hourCycle", "caseFirst", "numeric", "numberingSystem"
+]
+priv const LOCALE_KEYS: [str; 7] = ["ca", "co", "fw", "hc", "kf", "kn", "nu"]
+priv const LOCALE_DAYS: [str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+fn intl_locale_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } {
+    let base = 41u16 << 8
+    vm.accessor(proto, "baseName", base + 1, .None)?
+    for i in 0u64..LOCALE_OPTIONS.len() {
+        vm.accessor(proto, LOCALE_OPTIONS[i], base + 2 + i.to_u16(), .None)?
+    }
+    vm.native(proto, "toString", 0, base + 13)?
+    vm.native(proto, "maximize", 0, base + 14)?
+    vm.native(proto, "minimize", 0, base + 15)?
+    vm.native(proto, "getCalendars", 0, base + 16)?
+    vm.native(proto, "getCollations", 0, base + 17)?
+    vm.native(proto, "getHourCycles", 0, base + 18)?
+    vm.native(proto, "getNumberingSystems", 0, base + 19)?
+    vm.native(proto, "getTimeZones", 0, base + 20)?
+    vm.native(proto, "getTextInfo", 0, base + 21)?
+    vm.native(proto, "getWeekInfo", 0, base + 22)?
+}
+
+priv fn locale_keyword(key: str, s: str) -> Option<str> {
+    if key == "fw" && s.len() == 1 && s.byte(0) >= '0' && s.byte(0) <= '7' {
+        return .Some(LOCALE_DAYS[(s.byte(0).to_u64() - 48 + 6) % 7].clone())
+    }
+    if key == "hc" && s != "h11" && s != "h12" && s != "h23" && s != "h24" { return .None }
+    if key == "kf" && s != "upper" && s != "lower" && s != "false" { return .None }
+    let .Some(parts) = tag_tokens(s) else { return .None }
+    for part in parts { if part.len() < 3 { return .None } }
+    .Some(tag_case(s, 0))
+}
+
+priv fn IntlTag.apply_option(mut tag: IntlTag, i: u64, s: str) -> bool {
+    match i {
+        0 => { if !tag_language(s) { return false }; tag.language = s.clone() }
+        1 => { if !tag_script(s) { return false }; tag.script = s.clone() }
+        2 => { if !tag_region(s) { return false }; tag.territory = s.clone() }
+        3 => {
+            let .Some(parts) = tag_tokens(s) else { return false }
+            if !tag_variants(parts) { return false }
+            tag.variants = move parts
+        }
+        _ => {
+            let key = LOCALE_KEYS[i - 4]
+            let .Some(value) = locale_keyword(key, s) else { return false }
+            tag.keywords.insert(key.clone(), move value)
+        }
+    }
+    true
+}
+
+priv fn Vm.locale_text(mut vm: Vm, s: str) -> Value fails { Stop } {
+    vm.new_text(.Latin1(std.bytes.of_str(s)))?
+}
+
+priv fn Vm.locale_new(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "Intl.Locale requires 'new'") }
+    let proto = vm.new_proto(c.new_target, vm.protos.intl[1])?
+    vm.root(proto)
+    let value = vm.arg(c, 0)
+    if !value.is_str() && !value.is_obj() { fail vm.error(.Type, "expected a locale identifier") }
+    let input = if vm.intl_is(value, 41) { vm.intl_slot(value, 41, 0)? } else { value }
+    let name = vm.intl_string(input)?
+    let options = vm.arg(c, 1)
+    if options != UNDEF { options = vm.to_object(options)?; vm.root(options) }
+    // Alias resolution can replace more than one subtag, both before and after overrides.
+    let tag = parse_intl_tag(name) ?? fail vm.error(.Range, "invalid language tag")
+    if options != UNDEF {
+        for i in 0u64..LOCALE_OPTIONS.len() {
+            let key = LOCALE_OPTIONS[i]
+            let prop = vm.key_of(key)?
+            let option = vm.get(options, prop)?
+            if option == UNDEF { continue }
+            if key == "numeric" {
+                tag.keywords.insert("kn", if vm.truthy(option) { "" } else { "false" })
+            } else if !tag.apply_option(i, vm.intl_string(option)?) {
+                fail vm.error(.Range, "invalid Intl.Locale $key")
+            }
+        }
+    }
+    let id = tag.render()
+    if options != UNDEF { id = intl_tag(id) ?? fail vm.error(.Range, "invalid language tag") }
+    let slot = vm.locale_text(id)?
+    vm.new_intl(41, proto, [slot])?
+}
+
+/// UTS 35 Add Likely Subtags. Only fill missing fields; a language with no
+/// matching CLDR entry stays as given instead of inheriting the default locale.
+priv fn IntlTag.maximize(mut tag: IntlTag) {
+    let lang = tag.language
+    let script = tag.script
+    let country = tag.territory
+    if lang != "und" && !script.is_empty() && script != "Zzzz" && !country.is_empty() && country != "ZZ" { return }
+    for key in ["$lang-$script-$country", "$lang-$script", "$lang-$country", lang.clone()] {
+        let .Some(triple) = tag_lookup(TAG_LIKELY, key) else { continue }
+        let parts = triple.split("-")
+        if lang == "und" { tag.language = parts[0].clone() }
+        if script.is_empty() || script == "Zzzz" { tag.script = parts[1].clone() }
+        if country.is_empty() || country == "ZZ" { tag.territory = parts[2].clone() }
+        return
+    }
+}
+
+priv fn IntlTag.minimize(mut tag: IntlTag) {
+    tag.maximize()
+    // Favor region when both shorter forms expand to the same maximal tag.
+    for (script, country) in [("", ""), ("", tag.territory.clone()), (tag.script.clone(), "")] {
+        let trial = IntlTag { language: tag.language.clone(), script: script.clone(), territory: country.clone() }
+        trial.maximize()
+        if trial.language == tag.language && trial.script == tag.script && trial.territory == tag.territory {
+            tag.script = script.clone()
+            tag.territory = country.clone()
+            return
+        }
+    }
+}
+
+priv fn IntlTag.subdivision(tag: IntlTag, key: str) -> Option<str> {
+    let .Some(s) = tag.keywords.get_view(key) else { return .None }
+    if s.len() < 3 || s.contains("-") { return .None }
+    let n = if std.text.is_ascii_digit(s.byte(0)) { 3u64 } else { 2u64 }
+    if s.len() <= n || s.len() > n + 4 || !tag_region(s[0..n]) { return .None }
+    .Some(tag_case(s[0..n], 2))
+}
+
+priv fn IntlTag.regional(tag: IntlTag, table: str, hours: bool) -> str {
+    let country = tag.territory.clone()
+    if tag.subdivision("rg") is .Some(code) && tag_lookup(table, code).is_some() {
+        country = move code
+    } else if country.is_empty() {
+        if tag.subdivision("sd") is .Some(code) { country = move code }
+        else {
+            let maximal = IntlTag { language: tag.language.clone(), script: tag.script.clone() }
+            maximal.maximize()
+            country = maximal.territory.clone()
+            if country.is_empty() { country = "001" }
+        }
+    }
+    if hours && tag_lookup(table, "${tag.language}-$country") is .Some(preferred) { return move preferred }
+    tag_lookup(table, country) ?? tag_lookup(table, "001") ?? ""
+}
+
+priv fn IntlTag.by_language(tag: IntlTag, table: str, fallback: str) -> str {
+    let key = tag.language.clone()
+    if !tag.script.is_empty() { key.push("-"); key.push(tag.script) }
+    if !tag.territory.is_empty() && tag_lookup(table, "$key-${tag.territory}") is .Some(value) { return move value }
+    if !tag.script.is_empty() && tag_lookup(table, key) is .Some(value) { return move value }
+    tag_lookup(table, tag.language) ?? fallback.clone()
+}
+
+priv fn Vm.locale_list(mut vm: Vm, tag: IntlTag, index: u8) -> Value fails { Stop } {
+    if index == 20 && tag.territory.is_empty() { return UNDEF }
+    if index != 20 {
+        let keys = ["ca", "co", "hc", "nu"]
+        if tag.keywords.get_view(keys[index.to_u64() - 16]) is .Some(keyword) {
+            let item = vm.locale_text(keyword)?
+            return vm.new_array([item])?
+        }
+    }
+    let values = match index {
+        16 => tag.regional(LOCALE_CALENDARS, false)
+        17 => tag.by_language(LOCALE_COLLATIONS, tag_lookup(LOCALE_COLLATIONS, "root") ?? "")
+        18 => tag.regional(LOCALE_HOURS, true)
+        19 => tag.by_language(LOCALE_NUMBERS, "latn")
+        _ => tag_lookup(LOCALE_ZONES, tag.territory) ?? ""
+    }
+    let items: Vec<Value> = []
+    if !values.is_empty() {
+        for item in values.split(",") { items.push(vm.locale_text(item)?) }
+    }
+    vm.new_array(move items)?
+}
+
+priv fn Vm.locale_week(mut vm: Vm, tag: IntlTag) -> Value fails { Stop } {
+    let week = tag.regional(LOCALE_WEEK, false)
+    let first = week.byte(0).to_i32() - 48
+    if tag.keywords.get_view("fw") is .Some(day) {
+        for i in 0u64..LOCALE_DAYS.len() { if day == LOCALE_DAYS[i] { first = i.to_i32() + 1 } }
+    }
+    let start = week.byte(1).to_i32() - 48
+    let end = week.byte(2).to_i32() - 48
+    let days: Vec<Value> = []
+    for day in start..=end { days.push(Value.int(day)) }
+    let obj = vm.new_object(.Object, vm.protos.object)?
+    vm.constant(obj, "firstDay", Value.int(first), PF_DATA)?
+    let weekend = vm.new_array(move days)?
+    vm.constant(obj, "weekend", weekend, PF_DATA)?
+    obj
+}
+
+fn intl_locale_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { return vm.locale_new(c)? }
+    let id = vm.intl_slot(c.this, 41, 0)?
+    if index == 13 { return id }
+    let tag = parse_intl_tag(vm.intl_string(id)?) ?? fail vm.error(.Range, "invalid language tag")
+    match index {
+        1 => vm.locale_text(tag.base_name())?
+        2 => vm.locale_text(tag.language)?
+        3 | 4 | 5 => {
+            let part = match index {
+                3 => tag.script.clone()
+                4 => tag.territory.clone()
+                _ => std.text.join(tag.variants, "-")
+            }
+            if part.is_empty() { UNDEF } else { vm.locale_text(part)? }
+        }
+        11 => Value.bool(tag.keywords.lookup("kn") == .Some(""))
+        6 | 7 | 8 | 9 | 10 | 12 => {
+            let key = LOCALE_KEYS[index.to_u64() - 6]
+            let .Some(s) = tag.keywords.get_view(key) else { return UNDEF }
+            vm.locale_text(s)?
+        }
+        14 | 15 => {
+            if index == 14 { tag.maximize() } else { tag.minimize() }
+            let value = vm.locale_text(tag.render())?
+            vm.new_intl(41, vm.protos.intl[1], [value])?
+        }
+        16 | 17 | 18 | 19 | 20 => vm.locale_list(tag, index)?
+        21 => {
+            if tag.script.is_empty() { tag.maximize() }
+            let direction = UNDEF
+            if tag_lookup(LOCALE_DIRECTION, tag.script) is .Some(s) { direction = vm.locale_text(s)? }
+            let obj = vm.new_object(.Object, vm.protos.object)?
+            vm.constant(obj, "direction", direction, PF_DATA)?
+            obj
+        }
+        22 => vm.locale_week(tag)?
+        _ => fail vm.unsupported("Intl.Locale method")
+    }
+}

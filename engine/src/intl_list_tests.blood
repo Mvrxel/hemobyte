@@ -1,0 +1,82 @@
+namespace hb
+
+test "ListFormat: ordered coercion and ephemeral strings survive forced collection" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            let log = '';
+            const options = new Proxy({}, { get(_, k) {
+                log += k;
+                return { toString() { log += ':'; return ({localeMatcher:'lookup', type:'disjunction', style:'long'})[k]; } };
+            }});
+            const f = new Intl.ListFormat(['en'], options);
+            function* words() {
+                for (let i = 1; i < 5; i++) yield {v: 'word' + i}.v;
+            }
+            const parts = f.formatToParts(words());
+            const s = f.format(words());
+            const special = ['\0', '', '\uD801', '😀'];
+            const items = f.formatToParts(special).filter(p => p.type === 'element');
+            log === 'localeMatcher:type:style:' && s === 'word1, word2, word3, or word4' &&
+                parts.map(p => p.value).join('') === s && items.length === 4 &&
+                items.every((p, i) => p.value === special[i]) && f.format('😀a') === '😀 or a'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "strings.js", false)? == TRUE
+    }
+}
+
+test "ListFormat: close on non-strings, not step errors, and preserve the original throw" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const f = new Intl.ListFormat();
+            const failure = {}, bad = { toString() { throw failure; } };
+            let log = '';
+            for (const method of [f.format, f.formatToParts]) {
+                for (const mode of ['next', 'done', 'value', 'item', 'close']) {
+                    const it = {
+                        [Symbol.iterator]() { return this; },
+                        next() {
+                            if (mode === 'next') throw failure;
+                            return {
+                                get done() { if (mode === 'done') throw failure; return false; },
+                                get value() { if (mode === 'value') throw failure; return bad; }
+                            };
+                        },
+                        get return() {
+                            log += 'r';
+                            if (mode === 'close') throw failure;
+                            return function() { log += 'c'; throw failure; };
+                        }
+                    };
+                    try { method.call(f, it); } catch (e) { log += e === failure ? 'x' : e instanceof TypeError ? 't' : '?'; }
+                }
+            }
+            log === 'xxxrctrtxxxrctrt'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "close.js", false)? == TRUE
+    }
+}
+
+test "ListFormat: CLDR pair, start, middle, end, suffix and adjacent elements" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            function check(tag, type, style, items, expected) {
+                const f = new Intl.ListFormat(tag, { type, style });
+                const parts = f.formatToParts(items);
+                if (f.format(items) !== expected || parts.map(p => p.value).join('') !== expected) throw tag;
+                return parts.map(p => p.type[0]).join('');
+            }
+            check('fr', 'conjunction', 'long', 'abc', 'a, b et c');
+            check('en-GB', 'conjunction', 'long', 'abc', 'a, b and c');
+            check('es', 'disjunction', 'long', 'ab', 'a o b');
+            check('ar', 'conjunction', 'long', 'abc', 'a وb وc');
+            check('ff-Adlm-BF', 'unit', 'long', 'abcd', 'a⹁ b, c 𞤫 d');
+            check('ti', 'conjunction', 'long', 'ab', 'aን bን') === 'elel' &&
+                check('mi', 'disjunction', 'long', 'abc', 'a, b, c rānei') === 'elelel' &&
+                check('ja', 'unit', 'narrow', 'abc', 'abc') === 'eee'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "patterns.js", false)? == TRUE
+    }
+}

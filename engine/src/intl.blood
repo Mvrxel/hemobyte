@@ -1,0 +1,148 @@
+namespace hb
+
+// Private data follows the brand in a traced vector, independent of JS properties.
+fn Vm.new_intl(mut vm: Vm, brand: u8, proto: Value, slots: [Value]) -> Value fails { Stop } {
+    let items: Vec<Value> = Vec.with_capacity(1u64 + slots.len())
+    items.push(Value.int(brand.to_i32()))
+    for v in slots { items.push(v) }
+    let obj = vm.heap.add_array(proto, move items) catch { _ => fail vm.full() }
+    vm.heap.objs[obj.id().to_u64()].class = .Intl
+    obj
+}
+
+fn Vm.intl_is(vm: Vm, v: Value, brand: u8) -> bool {
+    if vm.class_of(v) != .Intl { return false }
+    let d = vm.heap.objs[v.id().to_u64()].data.to_u64()
+    vm.heap.arrays[d][0u64] == Value.int(brand.to_i32())
+}
+
+fn Vm.intl_slot(mut vm: Vm, v: Value, brand: u8, slot: u64) -> Value fails { Stop } {
+    if !vm.intl_is(v, brand) { fail vm.error(.Type, "invalid Intl receiver") }
+    let d = vm.heap.objs[v.id().to_u64()].data.to_u64()
+    vm.heap.arrays[d][slot + 1u64]
+}
+
+fn Vm.intl_put(mut vm: Vm, v: Value, brand: u8, slot: u64, value: Value) fails { Stop } {
+    if !vm.intl_is(v, brand) { fail vm.error(.Type, "invalid Intl receiver") }
+    let d = vm.heap.objs[v.id().to_u64()].data.to_u64()
+    vm.heap.arrays[d][slot + 1u64] = value
+}
+
+fn intl_install(mut vm: Vm) fails { Stop } {
+    let ns = vm.new_object(.Object, vm.protos.object)?
+    vm.global("Intl", ns)?
+    vm.tag(ns, "Intl")?
+    let description = vm.new_text(.Latin1(std.bytes.of_str("IntlLegacyConstructedSymbol")))?
+    vm.protos.intl[0u64] = vm.heap.add_symbol(description) catch { _ => fail vm.full() }
+    vm.native(ns, "getCanonicalLocales", 1, 40u16 << 8)?
+    vm.native(ns, "supportedValuesOf", 1, (40u16 << 8) | 2)?
+    let constructors: [(u16, str, u32); 10] = [
+        (41, "Locale", 1), (42, "Segmenter", 0), (43, "ListFormat", 0), (44, "NumberFormat", 0),
+        (45, "PluralRules", 0), (46, "DateTimeFormat", 0), (47, "RelativeTimeFormat", 0),
+        (48, "Collator", 0), (49, "DisplayNames", 2), (50, "DurationFormat", 0)
+    ]
+    for (family, name, length) in constructors {
+        let proto = vm.new_object(.Object, vm.protos.object)?
+        vm.protos.intl[family.to_u64() - 40] = proto
+        let ctor = vm.native_value(name, length, family << 8)?
+        let id = ctor.id().to_u64()
+        vm.heap.objs[id].flags = vm.heap.objs[id].flags | OF_CTOR
+        vm.put(ctor, K_PROTOTYPE, proto, 0)?
+        vm.put(proto, K_CONSTRUCTOR, ctor, PF_METHOD)?
+        vm.tag(proto, "Intl.${name}")?
+        vm.constant(ns, name, ctor, PF_METHOD)?
+        if family != 41 { vm.native(ctor, "supportedLocalesOf", 1, (40u16 << 8) | 1)? }
+        match family {
+            41 => intl_locale_install(mut vm, ctor, proto)?
+            42 => intl_segmenter_install(mut vm, ctor, proto)?
+            43 => intl_list_install(mut vm, ctor, proto)?
+            44 => intl_number_install(mut vm, ctor, proto)?
+            45 => intl_plural_install(mut vm, ctor, proto)?
+            46 => intl_datetime_install(mut vm, ctor, proto)?
+            47 => intl_relative_install(mut vm, ctor, proto)?
+            48 => intl_collator_install(mut vm, ctor, proto)?
+            49 => intl_display_install(mut vm, ctor, proto)?
+            50 => intl_duration_install(mut vm, ctor, proto)?
+            _ => fail Stop.Halt(.Internal)
+        }
+    }
+}
+
+fn Vm.intl_string(mut vm: Vm, v: Value) -> str needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    if v.is_obj() { vm.root(v) }
+    let text = vm.to_string(v)?
+    let b = std.bytes.Bytes.new()
+    vm.text(text).push_utf8(mut b)
+    let s = std.text.from_utf8_slice(b.view_of()) catch { _ => fail vm.error(.Range, "invalid locale string") }
+    s.clone()
+}
+
+priv fn Vm.intl_canonical(mut vm: Vm, item: Value) -> str needs { hb.Host } fails { Stop } {
+    if !item.is_str() && !item.is_obj() { fail vm.error(.Type, "expected a locale identifier") }
+    if vm.intl_is(item, 41) { return vm.intl_string(vm.intl_slot(item, 41, 0)?)? }
+    let text = vm.intl_string(item)?
+    intl_tag(text) ?? fail vm.error(.Range, "invalid language tag")
+}
+
+fn Vm.intl_locales(mut vm: Vm, locales: Value) -> Vec<str> needs { hb.Host } fails { Stop } {
+    if locales == UNDEF { return [] }
+    if locales.is_str() || vm.intl_is(locales, 41) { return [vm.intl_canonical(locales)?] }
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    let list = vm.to_object(locales)?
+    vm.root(list)
+    let n = vm.array_len(list)?
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0u64..n {
+        vm.poll_tick()?
+        let key = vm.array_index_key(i)?
+        if !vm.has(list, key)? { continue }
+        let item = vm.get(list, key)?
+        let tag = vm.intl_canonical(item)?
+        if seen.lookup(tag).is_some() { continue }
+        seen.insert(tag.clone(), true)
+        out.push(move tag)
+    }
+    move out
+}
+
+fn intl_lookup(requested: [str]) -> str {
+    for tag in requested {
+        let end = 0u64
+        while end < tag.len() && tag.byte(end) != '-' { end += 1 }
+        let language = tag[0u64..end]
+        // CLDR defines plural rules for two language groups without likely subtags.
+        if language == "und" || (language != "smi" && language != "nah" && tag_lookup(TAG_LIKELY, language).is_none()) { continue }
+        // Intl constructors negotiate their own Unicode extension keys.
+        for i in end..tag.len() {
+            if tag.byte(i) == '-' && i + 2 < tag.len() && tag.byte(i + 2) == '-' { return tag[0u64..i].clone() }
+        }
+        return tag.clone()
+    }
+    "en-US"
+}
+
+fn intl_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 2 { return intl_values(mut vm, c)? }
+    let tags = vm.intl_locales(vm.arg(c, 0))?
+    if index == 1 && vm.arg(c, 1) != UNDEF {
+        let options = vm.to_object(vm.arg(c, 1))?
+        vm.root(options)
+        let key = vm.key_of("localeMatcher")?
+        let value = vm.get(options, key)?
+        if value != UNDEF {
+            let matcher = vm.intl_string(value)?
+            if matcher != "lookup" && matcher != "best fit" { fail vm.error(.Range, "invalid localeMatcher") }
+        }
+    }
+    let items: Vec<Value> = Vec.with_capacity(tags.len())
+    for tag in tags {
+        // QuickJS excludes the non-linguistic tag only in supportedLocalesOf.
+        if index == 1 && (tag == "zxx" || (tag.len() >= 4 && tag[0u64..4u64] == "zxx-")) { continue }
+        items.push(vm.new_text(.Latin1(std.bytes.of_str(tag)))?)
+    }
+    vm.new_array(move items)?
+}
