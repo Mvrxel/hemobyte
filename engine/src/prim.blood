@@ -1,0 +1,148 @@
+/// JavaScript string-to-number conversions and number operations.
+namespace hb
+
+/// WhiteSpace and LineTerminator, including BOM but not U+0085.
+priv fn skip_num_space(t: Text, start: u64) -> u64 {
+    let i = start
+    while i < t.len() {
+        let c = t.unit(i)
+        if !((c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029
+            || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff) { break }
+        i += 1
+    }
+    i
+}
+
+/// Non-ASCII units and end of input both terminate an ASCII token.
+@inline priv fn num_char(t: Text, i: u64) -> u8 {
+    if i >= t.len() { return 0 }
+    let c = t.unit(i)
+    if c < 128 { c.to_u8() } else { 0 }
+}
+
+priv fn num_bytes(t: Text, start: u64, end: u64) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end { buf.push_byte(t.unit(i).to_u8()) }
+    buf
+}
+
+priv fn num_digit(c: u8) -> u32 {
+    if std.text.is_ascii_digit(c) { return (c - '0').to_u32() }
+    let lower = std.text.ascii_lower(c)
+    if std.text.is_ascii_lower(lower) { (lower - 'a').to_u32() + 10 } else { 36 }
+}
+
+priv fn radix_number(t: Text, start: u64, radix: u32, whole: bool) -> f64 {
+    let first = start
+    while num_char(t, first) == '0' { first += 1 }
+    let i = first
+    let n: u64 = 0
+    while i < t.len() {
+        let d = num_digit(num_char(t, i))
+        if d >= radix { break }
+        if n < 1u64 << 53 { n = n * radix.to_u64() + d.to_u64() }
+        i += 1
+    }
+    if i == start || (whole && skip_num_space(t, i) != t.len()) { return std.f64.NAN }
+    if n < 1u64 << 53 { return n.to_f64() }
+    // Round only once, including for non-power-of-two radices. More than
+    // 1024 significant digits overflows a double even in base two.
+    if i - first > 1024 { return std.f64.INFINITY }
+    try {
+        let s = num_bytes(t, first, i).to_str_ascii()?
+        std.bigint.BigInt.parse_radix(s, radix)?.to_f64()
+    } catch { std.Malformed { .. } => std.f64.NAN }
+}
+
+priv fn decimal_end(t: Text, start: u64) -> u64 {
+    let i = start
+    while std.text.is_ascii_digit(num_char(t, i)) { i += 1 }
+    if num_char(t, i) == '.' {
+        if i == start && !std.text.is_ascii_digit(num_char(t, i + 1)) { return start }
+        i += 1
+        while std.text.is_ascii_digit(num_char(t, i)) { i += 1 }
+    }
+    if i != start && std.text.ascii_lower(num_char(t, i)) == 'e' {
+        let exp = i + 1
+        let c = num_char(t, exp)
+        if c == '+' || c == '-' { exp += 1 }
+        // An incomplete exponent is trailing junk for parseFloat.
+        if std.text.is_ascii_digit(num_char(t, exp)) {
+            i = exp + 1
+            while std.text.is_ascii_digit(num_char(t, i)) { i += 1 }
+        }
+    }
+    i
+}
+
+priv fn decimal_number(t: Text, start: u64, whole: bool) -> f64 {
+    let sign = num_char(t, start)
+    let from = if sign == '+' || sign == '-' { start + 1 } else { start }
+    if num_char(t, from) == 'I' {
+        let inf = "Infinity"
+        for i in 0..inf.len() {
+            if num_char(t, from + i) != inf.byte(i) { return std.f64.NAN }
+        }
+        if whole && skip_num_space(t, from + inf.len()) != t.len() { return std.f64.NAN }
+        return if sign == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let end = decimal_end(t, from)
+    if end == from || (whole && skip_num_space(t, end) != t.len()) { return std.f64.NAN }
+    if t is .Latin1(bytes) { return std.num.parse_f64_bytes(bytes[start..end]) ?? std.f64.NAN }
+    std.num.parse_f64_bytes(num_bytes(t, start, end).view_of()) ?? std.f64.NAN
+}
+
+/// StringToNumber consumes the entire string. Only unsigned input can carry a radix prefix.
+pub fn text_to_num(t: Text) -> f64 {
+    let i = skip_num_space(t, 0)
+    if i == t.len() { return 0.0 }
+    if num_char(t, i) == '0' {
+        let c = std.text.ascii_lower(num_char(t, i + 1))
+        if c == 'x' { return radix_number(t, i + 2, 16, true) }
+        if c == 'o' { return radix_number(t, i + 2, 8, true) }
+        if c == 'b' { return radix_number(t, i + 2, 2, true) }
+    }
+    decimal_number(t, i, true)
+}
+
+pub fn text_parse_int(t: Text, radix: i32) -> f64 {
+    if radix != 0 && (radix < 2 || radix > 36) { return std.f64.NAN }
+    let i = skip_num_space(t, 0)
+    let sign = num_char(t, i)
+    if sign == '+' || sign == '-' { i += 1 }
+    let base: u32 = if radix == 0 { 10 } else { radix.to_u32() }
+    if (radix == 0 || radix == 16) && num_char(t, i) == '0'
+        && std.text.ascii_lower(num_char(t, i + 1)) == 'x' {
+        base = 16
+        i += 2
+    }
+    let x = radix_number(t, i, base, false)
+    if sign == '-' { -x } else { x }
+}
+
+pub fn text_parse_float(t: Text) -> f64 {
+    decimal_number(t, skip_num_space(t, 0), false)
+}
+
+/// Truncate toward zero and keep the low 32 bits. Float-to-integer casts saturate.
+pub fn to_int32(x: f64) -> i32 {
+    if x.abs() < 9223372036854775808.0 { return x.to_i64().to_i32() }
+    if !x.is_finite() { return 0 }
+    (x % 4294967296.0).to_i64().to_i32()
+}
+
+pub fn to_uint32(x: f64) -> u32 { to_int32(x).to_u32() }
+
+pub fn num_rem(a: f64, b: f64) -> f64 { a % b }
+
+pub fn num_pow(a: f64, b: f64) -> f64 {
+    // Unlike C pow, JS rejects ±1 raised to a nonfinite power.
+    if !b.is_finite() && a.abs() == 1.0 { return std.f64.NAN }
+    a.pow(b)
+}
+
+/// Object.is, or SameValueZero for Map, Set and includes when zero_equal.
+pub fn num_same(a: f64, b: f64, zero_equal: bool) -> bool {
+    a.to_bits() == b.to_bits() || (zero_equal && a == b) || (a.is_nan() && b.is_nan())
+}
