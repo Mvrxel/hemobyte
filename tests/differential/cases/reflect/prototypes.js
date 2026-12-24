@@ -1,0 +1,10 @@
+var t = { a: 1, 8: 2 }, p = { z: 3 };
+Reflect.defineProperty(t, "b", { get() { throw 1; } });
+var keys = Reflect.ownKeys(t);
+print(keys.length, keys[0], keys[1], keys[2], Object.keys(Reflect).length);
+print(Reflect.setPrototypeOf(t, p), Reflect.getPrototypeOf(t) === p, Reflect.has(t, "z"));
+print(Reflect.setPrototypeOf(p, t), Reflect.setPrototypeOf(Object.prototype, {}));
+print(Reflect.isExtensible(t), Reflect.preventExtensions(t), Reflect.isExtensible(t));
+print(Reflect.setPrototypeOf(t, p), Reflect.setPrototypeOf(t, null), Reflect.preventExtensions(t));
+print(Reflect.set(t, "a", 7), Reflect.set(t, "c", 4), Reflect.defineProperty(t, "c", {}));
+print(Reflect.deleteProperty(t, "a"), Reflect.has(t, "a"));

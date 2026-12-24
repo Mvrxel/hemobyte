@@ -222,30 +222,52 @@ priv fn show_array_tail(end: u64, len: u64, mut out: std.bytes.Bytes) {
     out.push_byte('>')
 }
 
-// Trailing holes get a single label. An interior hole switches QuickJS to
-// indexed properties, which share the ordinary property display limit.
-priv fn show_elements(mut h: Heap, data: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
-    let len = h.arrays[data].len()
-    let end = len
-    while end > 0 && h.arrays[data][end - 1] == HOLE { end -= 1 }
-    let sparse = for i in 0..end {
-        if h.arrays[data][i] == HOLE { break true }
-    } else { false }
-    let count: u64 = 0
-    let scan = if sparse { end } else { std.num.min(end, SHOW_ITEMS) }
-    for i in 0..scan {
+// QuickJS removes trailing holes from dense storage. An interior deletion
+// instead turns all the surviving elements into ordinary properties.
+priv fn show_dense_end(items: [Value]) -> Option<u64> {
+    let end = items.len()
+    while end > 0 && items[end - 1] == HOLE { end -= 1 }
+    for i in 0..end { if items[i] == HOLE { return .None } }
+    .Some(end)
+}
+
+priv fn show_indices(mut h: Heap, data: u64, first: u64, base: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
+    let count = base
+    for i in first..h.arrays[data].len() {
         let item = h.arrays[data][i]
         if item == HOLE { continue }
         if count < SHOW_ITEMS {
             if count > 0 { out.push_str(", ") }
-            if sparse { out.push_str("$i: ") }
-            show_value(mut h, item, path, mut out)
+            out.push_str("$i: ")
+            let value = h.element(item)
+            show_value(mut h, value, path, mut out)
         }
         count += 1
     }
-    if sparse { return count }
-    show_array_tail(end, len, mut out)
+    count
+}
+
+priv fn show_elements(mut h: Heap, data: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
+    let end = show_dense_end(h.arrays[data]) ?? return show_indices(mut h, data, 0, 0, path, mut out)
+    for i in 0..std.num.min(end, SHOW_ITEMS) {
+        if i > 0 { out.push_str(", ") }
+        let item = h.arrays[data][i]
+        show_value(mut h, item, path, mut out)
+    }
+    show_array_tail(end, h.arrays[data].len(), mut out)
     0
+}
+
+// QuickJS skips the original dense Arguments prefix, but prints added indices.
+// The heap keeps no original argc, so length is a hint if JS has changed it.
+priv fn show_arguments(mut h: Heap, id: u64, path: [u32], count: u64, mut out: std.bytes.Bytes) -> u64 {
+    let data = h.objs[id].data.to_u64()
+    let first = h.arrays[data].len()
+    if h.find_own(id.to_u32(), K_LENGTH) is .Some(p) && p.value.is_int() && p.value.as_int() >= 0 {
+        first = std.num.min(first, p.value.as_int().to_u64())
+    }
+    if show_dense_end(h.arrays[data][..first]).is_none() { first = 0 }
+    show_indices(mut h, data, first, count, path, mut out)
 }
 
 // A dictionary array stores length in slot zero. If only length forced it
@@ -276,13 +298,34 @@ priv fn show_array_slots(mut h: Heap, id: u64, path: [u32], mut out: std.bytes.B
     end + 1
 }
 
+// Entries and enumerable properties each have their own display limit.
+priv fn show_collection(mut h: Heap, data: u64, map: bool, path: [u32], mut out: std.bytes.Bytes) {
+    let count: u64 = 0
+    for i in 0..h.collections[data].entries.len() {
+        let e = h.collections[data].entries[i]
+        if e.key == HOLE { continue }
+        if count > 0 { out.push_str(", ") }
+        show_value(mut h, e.key, path, mut out)
+        if map {
+            out.push_str(" => ")
+            show_value(mut h, e.value, path, mut out)
+        }
+        count += 1
+        if count == SHOW_ITEMS { break }
+    }
+    show_more(h.collections[data].size.to_u64(), mut out)
+}
+
 priv fn show_object(mut h: Heap, path: [u32], mut out: std.bytes.Bytes) {
     let id = path[path.len() - 1].to_u64()
     let class = h.objs[id].class
     let shape = h.objs[id].shape.to_u64()
+    let data = h.objs[id].data.to_u64()
+    let collection = (class == .Map || class == .Set) && data != NO_ID
     let labeled = class == .Error || class == .Function || class == .Native || class == .Bound
     if labeled { show_label(mut h, id, class == .Error, mut out) }
     else if class == .Array { out.push_str("[ ") }
+    else if collection { out.push_str("${show_class(class)}(${h.collections[data].size}) { ") }
     else {
         if class != .Object { out.push_str("${show_class(class)} ") }
         out.push_str("{ ")
@@ -291,10 +334,9 @@ priv fn show_object(mut h: Heap, path: [u32], mut out: std.bytes.Bytes) {
     let count: u64 = 0
     let first: u64 = 0
     if class == .Array {
-        let data = h.objs[id].data.to_u64()
         if h.arrays[data].is_empty() { first = show_array_slots(mut h, id, path, mut out) }
         else { count = show_elements(mut h, data, path, mut out) }
-    }
+    } else if collection { show_collection(mut h, data, class == .Map, path, mut out) }
     // Shape order is insertion order, including numeric keys. own_keys would sort them.
     for i in first..h.shapes[shape].keys.len() {
         let k = h.shapes[shape].keys[i]
@@ -313,8 +355,11 @@ priv fn show_object(mut h: Heap, path: [u32], mut out: std.bytes.Bytes) {
             else if get == UNDEF { out.push_str("[Setter]") }
             else { out.push_str("[Getter/Setter]") }
         } else {
-            show_value(mut h, v, path, mut out)
+            show_value(mut h, h.element(v), path, mut out)
         }
+    }
+    if class == .Arguments && data != NO_ID && h.is_dense(id.to_u32()) {
+        count = show_arguments(mut h, id, path, count, mut out)
     }
     show_more(count, mut out)
     if class == .Array { out.push_str(" ]") }

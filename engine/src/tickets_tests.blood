@@ -1,0 +1,167 @@
+/// A host can send detached request data to a worker. Only the VM owner settles tickets.
+namespace ticket_tests
+
+@derive(Copy)
+priv struct Request { id: u32, arg: i32, ticket: hb.HostTicket }
+priv shareable service Requests { fn take() -> Vec<Request>; }
+
+priv layer Tools: hb.Host, Requests {
+    let queue: std.sync.Shared<std.sync.Mutex<Vec<Request>>> = std.sync.Shared.new_mutex<Vec<Request>>([])
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let arg = vm.arg(c, 0)
+        if !arg.is_int() { fail vm.error(.Type, "expected an integer") }
+        let (promise, ticket) = vm.host_pending()?
+        let request = Request { id, arg: arg.as_int(), ticket }
+        std.sync.Shared.with_mutex<Vec<Request>, ()>(queue, |mut q: Vec<Request>| { q.push(request) })
+        promise
+    }
+    fn take() -> Vec<Request> {
+        std.sync.Shared.with_mutex<Vec<Request>, Vec<Request>>(queue, |mut q: Vec<Request>| -> Vec<Request> { std.mem.take(mut q) })
+    }
+}
+
+priv fn script(mut vm: hb.Vm, src: str) -> hb.Value needs { hb.Host } fails { hb.EvalError } {
+    vm.eval(std.bytes.of_str(src), "tickets.js", false)?
+}
+
+priv fn refused(mut vm: hb.Vm, ticket: hb.HostTicket, expected: hb.TicketError) needs { hb.Host } fails { hb.Stop } {
+    try {
+        vm.host_settle(ticket, .Reject(hb.FALSE))?
+        assert false
+    } catch {
+        hb.TicketError.WrongVm => assert expected == .WrongVm
+        hb.TicketError.Stale => assert expected == .Stale
+        _ => ?
+    }
+}
+
+test "tickets: two dependent host calls round trip through JS in bounded slices" {
+    provide { Tools } {
+        let vm = hb.Vm.new(hb.Limits { pending_calls: 1, gc_stress: true })
+        vm.host_fn("lookup", 1, 17)?
+        vm.host_fn("rows", 1, 23)?
+        let _ = script(mut vm, "var answer = 0; lookup(7).then(x => rows(x + 3)).then(r => answer = r.count)")?
+        let first = Requests.take()
+        assert first.len() == 1 && first[0].id == 17 && first[0].arg == 7
+        assert vm.pending_count() == 1 && !vm.pump_jobs(1)?.more
+        vm.host_settle(first[0].ticket, .Resolve(hb.Value.int(9)))?
+        assert vm.pending_count() == 0 && Requests.take().is_empty()
+        assert vm.pump_jobs(0)? == hb.JobSlice { ran: 0, more: true }
+        assert vm.pump_jobs(1)?.ran == 1
+        let second = Requests.take()
+        assert second.len() == 1 && second[0].id == 23 && second[0].arg == 12
+        refused(mut vm, first[0].ticket, .Stale)?
+        assert vm.pending_count() == 1
+        let data = vm.new_object(.Object, hb.NULL)?
+        vm.constant(data, "count", hb.Value.int(42), hb.PF_DATA)?
+        vm.host_settle(second[0].ticket, .Resolve(data))?
+        refused(mut vm, second[0].ticket, .Stale)?
+        assert script(mut vm, "answer")? == hb.Value.int(0)
+        vm.run_jobs()?
+        assert script(mut vm, "answer")? == hb.Value.int(42) && vm.pending_count() == 0
+    }
+}
+
+test "tickets: out-of-order rejection reaches catch and a foreign VM cannot consume it" {
+    provide { Tools } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let other = hb.Vm.new(hb.Limits {})
+        vm.host_fn("fetch", 1, 1)?
+        let _ = script(mut vm, "var n = 0; fetch(1).then(x => n = n*10+x); fetch(2).catch(e => n = e)")?
+        let work = Requests.take()
+        assert work.len() == 2
+        refused(mut other, work[1].ticket, .WrongVm)?
+        vm.host_settle(work[1].ticket, .Reject(hb.Value.int(4)))?
+        assert vm.pending_count() == 1
+        vm.host_settle(work[0].ticket, .Resolve(hb.Value.int(2)))?
+        vm.run_jobs()?
+        assert script(mut vm, "n")? == hb.Value.int(42)
+    }
+}
+
+test "tickets: a then getter can reuse the consumed slot before settlement returns" {
+    provide { Tools } {
+        let vm = hb.Vm.new(hb.Limits { pending_calls: 1, gc_stress: true })
+        vm.host_fn("fetch", 1, 1)?
+        let obj = script(mut vm, "var n = 0; fetch(1).then(x => n = x); ({get then(){ fetch(2); return f => f(31) }})")?
+        let first = Requests.take()[0]
+        vm.host_settle(first.ticket, .Resolve(obj))?
+        let next = Requests.take()
+        assert next.len() == 1 && next[0].arg == 2 && vm.pending_count() == 1
+        refused(mut vm, first.ticket, .Stale)?
+        vm.host_settle(next[0].ticket, .Resolve(hb.UNDEF))?
+        vm.run_jobs()?
+        assert script(mut vm, "n")? == hb.Value.int(31)
+    }
+}
+
+test "tickets: quota is catchable and cancellation never runs guest handlers" {
+    provide { Tools } {
+        let vm = hb.Vm.new(hb.Limits { pending_calls: 1, gc_stress: true })
+        vm.host_fn("fetch", 1, 1)?
+        let src = "var n = 0; fetch(1).finally(() => n++); try { fetch(2) } catch(e) { n = e instanceof RangeError ? 1 : 2 } n"
+        assert script(mut vm, src)? == hb.Value.int(1)
+        let work = Requests.take()
+        assert work.len() == 1 && vm.pending_count() == 1
+        vm.cancel_pending(); vm.cancel_pending()
+        assert vm.pending_count() == 0 && vm.pump_jobs(1)?.ran == 0
+        refused(mut vm, work[0].ticket, .Stale)?
+        assert script(mut vm, "n")? == hb.Value.int(1)
+        let off = hb.Vm.new(hb.Limits { pending_calls: 0 })
+        assert (try off.host_pending()) is .Err(.Throw(_)) && off.pending_count() == 0
+    }
+}
+
+test "tickets: interruption during eval or a queued job invalidates outstanding work" {
+    provide { Tools } {
+        let vm = hb.Vm.new(hb.Limits { steps: 100 })
+        vm.host_fn("fetch", 1, 1)?
+        assert (try script(mut vm, "fetch(1); for(;;){}")) is .Err(.Halted(.Steps))
+        refused(mut vm, Requests.take()[0].ticket, .Stale)?
+        let _ = script(mut vm, "fetch(2); Promise.resolve(1).then(() => { for(;;){} })")?
+        assert (try vm.pump_jobs(1)) is .Err(.Halted(.Steps))
+        refused(mut vm, Requests.take()[0].ticket, .Stale)?
+        assert vm.pending_count() == 0 && script(mut vm, "20+22")? == hb.Value.int(42)
+    }
+}
+
+test "tickets: a halt inside the then getter restores roots and cancels siblings" {
+    provide { Tools } {
+        let vm = hb.Vm.new(hb.Limits { steps: 100, gc_stress: true })
+        vm.host_fn("fetch", 1, 1)?
+        let value = script(mut vm, "fetch(1); fetch(2); ({get then(){ for(;;){} }})")?
+        let work = Requests.take()
+        let mark = vm.roots.len()
+        try {
+            vm.host_settle(work[0].ticket, .Resolve(value))?
+            assert false
+        } catch {
+            hb.Stop.Halt(.Steps) => {}
+            _ => ?
+        }
+        assert vm.pending_count() == 0 && vm.roots.len() == mark
+        refused(mut vm, work[0].ticket, .Stale)?
+        refused(mut vm, work[1].ticket, .Stale)?
+    }
+}
+
+test "tickets: pending roots survive GC and disappear on cancellation" {
+    provide { Tools } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let (p, ticket) = vm.host_pending()?
+        let _ = script(mut vm, "Object.keys({})")?
+        assert vm.heap.is_live(p)
+        vm.cancel_pending()
+        let _ = script(mut vm, "Object.keys({})")?
+        assert !vm.heap.is_live(p)
+        let (_, next) = vm.host_pending()?
+        refused(mut vm, ticket, .Stale)?
+        vm.host_settle(next, .Resolve(hb.UNDEF))?
+        let tiny = hb.Vm.new(hb.Limits { memory_bytes: 1 })
+        assert (try tiny.host_pending()) is .Err(.Throw(_)) && tiny.pending_count() == 0
+    }
+}

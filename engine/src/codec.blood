@@ -1,0 +1,86 @@
+/// Elements of typed arrays and DataViews: bytes to bits to JS values and back.
+/// Bits hold the element in their low ViewKind.width() bytes; whatever is above is ignored. Bytes is read as Uint8.
+namespace hb
+
+/// The element at bytes[at], zero-extended. Traps when it runs past the end.
+@inline
+pub fn load_bits(bytes: [u8], at: u64, kind: ViewKind, little: bool) -> u64 {
+    match kind.width() {
+        1 => bytes[at].to_u64()
+        2 => if little { std.bytes.load_u16_le(bytes, at).to_u64() } else { std.bytes.load_u16_be(bytes, at).to_u64() }
+        4 => if little { std.bytes.load_u32_le(bytes, at).to_u64() } else { std.bytes.load_u32_be(bytes, at).to_u64() }
+        _ => if little { std.bytes.load_u64_le(bytes, at) } else { std.bytes.load_u64_be(bytes, at) }
+    }
+}
+
+/// Write bits as the element at bytes[at]. Traps when it runs past the end.
+@inline
+pub fn store_bits(mut bytes: Vec<u8>, at: u64, kind: ViewKind, little: bool, bits: u64) {
+    let width = kind.width()
+    // The stores below only check the capacity.
+    assert width <= bytes.len() && at <= bytes.len() - width
+    match width {
+        1 => { bytes[at] = bits.to_u8() }
+        2 => std.bytes.store_u16_le(mut bytes.items, at, if little { bits.to_u16() } else { bits.to_u16().swap_bytes() })
+        4 => std.bytes.store_u32_le(mut bytes.items, at, if little { bits.to_u32() } else { bits.to_u32().swap_bytes() })
+        _ => std.bytes.store_u64_le(mut bytes.items, at, if little { bits } else { bits.swap_bytes() })
+    }
+}
+
+/// The JS value of an element. Runs no JS and never collects; a BigInt is a new heap entry.
+pub fn Heap.element_value(mut h: Heap, kind: ViewKind, bits: u64) -> Value fails { Full } {
+    match kind {
+        .Bytes | .Uint8 | .Uint8C => Value.int(bits.to_u8().to_i32())
+        .Int8 => Value.int(bits.to_u8().to_i8().to_i32())
+        .Int16 => Value.int(bits.to_u16().to_i16().to_i32())
+        .Uint16 => Value.int(bits.to_u16().to_i32())
+        .Int32 => Value.int(bits.to_u32().to_i32())
+        .Uint32 => Value.num(bits.to_u32().to_f64())
+        .BigInt64 => h.add_big(std.bigint.BigInt.from_i64(bits.to_i64()))?
+        .BigUint64 => h.add_big(std.bigint.BigInt.from_u64(bits))?
+        // Value.num drops a NaN's payload, which could otherwise forge a tagged Value.
+        .Float16 => Value.num(std.f16.from_bits(bits.to_u16()).to_f64())
+        .Float32 => Value.num(std.f32.from_bits(bits.to_u32()).to_f64())
+        .Float64 => Value.num(std.f64.from_bits(bits))
+    }
+}
+
+/// The element at byte `at` of h.buffers[buffer], both from a ViewRange that is still current.
+@inline
+pub fn Heap.load_element(mut h: Heap, kind: ViewKind, buffer: u64, at: u64, little: bool) -> Value fails { Full } {
+    h.element_value(kind, load_bits(h.buffers[buffer].bytes, at, kind, little))?
+}
+@inline
+pub fn Heap.store_element(mut h: Heap, kind: ViewKind, buffer: u64, at: u64, little: bool, bits: u64) {
+    store_bits(mut h.buffers[buffer].bytes, at, kind, little, bits)
+}
+
+/// Convert v as an assignment to an element does: ToBigInt for the BigInt kinds, else ToNumber. Can run JS, so call
+/// view_range again before storing the bits.
+pub fn Vm.element_bits(mut vm: Vm, kind: ViewKind, v: Value) -> u64 needs { hb.Host } fails { Stop } {
+    if kind is .BigInt64 | .BigUint64 {
+        let x = vm.to_bigint(v)?
+        return vm.heap.big(x).to_u64_wrapping()
+    }
+    number_bits(kind, vm.to_number(v)?)
+}
+
+/// The element a Number becomes. Precondition: kind is not a BigInt kind.
+pub fn number_bits(kind: ViewKind, x: f64) -> u64 {
+    match kind {
+        // A tie goes to the even neighbor.
+        .Uint8C => if x >= 255.0 { 255 } else if x > 0.0 { x.round_ties_even().to_u64() } else { 0 }
+        // QuickJS stores one NaN whatever the sign or payload of the value.
+        .Float16 => if x.is_nan() { 0xfc01 } else { x.to_f16().to_bits().to_u64() }
+        .Float32 => if x.is_nan() { 0xffc0_0000 } else { x.to_f32().to_bits().to_u64() }
+        .Float64 => if x.is_nan() { 0xfff8_0000_0000_0000 } else { x.to_bits() }
+        _ => to_uint32(x).to_u64()
+    }
+}
+
+/// ToIndex: a length or offset argument. Can run JS.
+pub fn Vm.to_index(mut vm: Vm, v: Value) -> u64 needs { hb.Host } fails { Stop } {
+    let n = vm.to_integer(v)?
+    if n < 0.0 || n > 9007199254740991.0 { fail vm.error(.Range, "invalid array index") }
+    n.to_u64()
+}

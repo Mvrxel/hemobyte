@@ -77,24 +77,29 @@ priv fn object_create(mut vm: Vm, proto: Value, properties: Value) -> Value need
 }
 
 // Heap operations below describe ordinary storage. Do not silently bypass exotic hooks.
-priv fn ordinary_properties(mut vm: Vm, o: Value) fails { Stop } {
+fn ordinary_properties(mut vm: Vm, o: Value) fails { Stop } {
     if vm.class_of(o) is .Proxy | .TypedArray { fail vm.unsupported("exotic object properties") }
+    // A closure's name, length and prototype must exist before inspecting or fixing its storage.
     vm.settle(o.id())?
 }
 
-priv fn object_proto(mut vm: Vm, o: Value) -> Value fails { Stop } {
+fn object_proto(mut vm: Vm, o: Value) -> Value fails { Stop } {
     if vm.class_of(o) == .Proxy { fail vm.unsupported("proxy prototype") }
-    let shape = vm.heap.objs[o.id().to_u64()].shape
-    vm.heap.shapes[shape.to_u64()].proto
+    vm.proto_of(o.id())
+}
+
+fn object_try_set_proto(mut vm: Vm, o: Value, proto: Value) -> bool fails { Stop } {
+    if o == UNDEF || o == NULL || (!proto.is_obj() && proto != NULL) { fail vm.error(.Type, "not an object") }
+    if !o.is_obj() || object_proto(mut vm, o)? == proto { return true }
+    if o == vm.protos.object { return false }
+    vm.heap.set_proto(o.id(), proto) catch { Full {} => fail vm.full() }
 }
 
 priv fn object_set_proto(mut vm: Vm, o: Value, proto: Value) fails { Stop } {
-    if o == UNDEF || o == NULL || (!proto.is_obj() && proto != NULL) { fail vm.error(.Type, "not an object") }
-    if !o.is_obj() || object_proto(mut vm, o)? == proto { return }
+    if object_try_set_proto(mut vm, o, proto)? { return }
     if o == vm.protos.object { fail vm.error(.Type, "prototype is immutable") }
     if !object_extensible(vm, o) { fail vm.error(.Type, "object is not extensible") }
-    let ok = vm.heap.set_proto(o.id(), proto) catch { Full {} => fail vm.error(.Internal, "out of memory") }
-    if !ok { fail vm.error(.Type, "circular prototype chain") }
+    fail vm.error(.Type, "circular prototype chain")
 }
 
 priv fn object_is_prototype(mut vm: Vm, receiver: Value, v: Value) -> Value fails { Stop } {
@@ -157,18 +162,23 @@ priv fn object_enum_value(mut vm: Vm, o: Value, k: Key) -> Option<Value> needs {
     .Some(vm.get(o, k)?)
 }
 
+fn object_keys(mut vm: Vm, o: Value, which: u8) -> Value needs { hb.Host } fails { Stop } {
+    ordinary_properties(mut vm, o)?
+    let keys = vm.own_keys(o, which)?
+    let items: Vec<Value> = Vec.with_capacity(keys.len())
+    for k in keys { items.push(vm.key_value(k)?) }
+    vm.new_array(move items)?
+}
+
 priv fn object_list(mut vm: Vm, v: Value, index: u8) -> Value needs { hb.Host } fails { Stop } {
     let o = vm.to_object(v)?
     vm.root(o)
-    ordinary_properties(mut vm, o)?
     if index == 6 || index == 7 || index == 9 {
         let which: u8 = match index { 6 => 1, 7 => 2, _ => 5 }
-        let keys = vm.own_keys(o, which)?
-        let items: Vec<Value> = Vec.with_capacity(keys.len())
-        for k in keys { items.push(vm.key_value(k)?) }
-        return vm.new_array(move items)?
+        return object_keys(mut vm, o, which)?
     }
     // Values and entries check enumerability at the time of each read.
+    ordinary_properties(mut vm, o)?
     let keys = vm.own_keys(o, 1)?
     let items: Vec<Value> = []
     for k in keys {
@@ -201,11 +211,11 @@ priv fn object_assign(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
     target
 }
 
-priv fn object_extensible(vm: Vm, o: Value) -> bool {
+fn object_extensible(vm: Vm, o: Value) -> bool {
     o.is_obj() && (vm.heap.objs[o.id().to_u64()].flags & OF_FIXED) == 0
 }
 
-priv fn object_read_desc(mut vm: Vm, obj: Value) -> Desc needs { hb.Host } fails { Stop } {
+fn object_read_desc(mut vm: Vm, obj: Value) -> Desc needs { hb.Host } fails { Stop } {
     if !obj.is_obj() { fail vm.error(.Type, "not an object") }
     let d = Desc { has: 0, flags: 0 }
     // Descriptor fields may be inherited accessors. Both read order and the
@@ -236,22 +246,21 @@ priv fn object_read_desc(mut vm: Vm, obj: Value) -> Desc needs { hb.Host } fails
     d
 }
 
-priv fn object_apply(mut vm: Vm, o: Value, k: Key, desc: Desc) needs { hb.Host } fails { Stop } {
+fn object_try_define(mut vm: Vm, o: Value, k: Key, desc: Desc) -> bool needs { hb.Host } fails { Stop } {
     ordinary_properties(mut vm, o)?
     let d = desc
     if k == K_LENGTH && vm.class_of(o) == .Array && d.has & DH_VALUE != 0 {
-        // Two conversions, even if the first one runs JS and changes the array.
-        let n = to_uint32(vm.to_number(d.value)?)
-        if vm.to_number(d.value)? != n.to_f64() { fail vm.error(.Range, "invalid array length") }
-        d.value = Value.num(n.to_f64())
+        d.value = vm.array_length(d.value)?
     }
-    let ok = vm.heap.define(o.id(), k, d) catch { Full {} => fail vm.error(.Internal, "out of memory") }
-    if !ok {
-        if !object_extensible(vm, o) && object_flags(vm, o, k).is_none() {
-            fail vm.error(.Type, "object is not extensible")
-        }
-        fail vm.error(.Type, "property is not configurable")
+    vm.heap.define(o.id(), k, d) catch { Full {} => fail vm.full() }
+}
+
+priv fn object_apply(mut vm: Vm, o: Value, k: Key, desc: Desc) needs { hb.Host } fails { Stop } {
+    if object_try_define(mut vm, o, k, desc)? { return }
+    if !object_extensible(vm, o) && object_flags(vm, o, k).is_none() {
+        fail vm.error(.Type, "object is not extensible")
     }
+    fail vm.error(.Type, "property is not configurable")
 }
 
 priv fn object_define_properties(mut vm: Vm, o: Value, properties: Value) needs { hb.Host } fails { Stop } {
@@ -275,7 +284,7 @@ priv fn object_define_properties(mut vm: Vm, o: Value, properties: Value) needs 
     }
 }
 
-priv fn object_descriptor(mut vm: Vm, o: Value, k: Key) -> Value fails { Stop } {
+fn object_descriptor(mut vm: Vm, o: Value, k: Key) -> Value fails { Stop } {
     ordinary_properties(mut vm, o)?
     let .Some(p) = object_own(mut vm, o, k)? else { return UNDEF }
     let d = vm.new_object(.Object, vm.protos.object)?
@@ -309,10 +318,14 @@ priv fn object_descriptors(mut vm: Vm, v: Value) -> Value needs { hb.Host } fail
     result
 }
 
+fn object_prevent_extensions(mut vm: Vm, o: Value) fails { Stop } {
+    ordinary_properties(mut vm, o)?
+    vm.heap.prevent_extensions(o.id()) catch { Full {} => fail vm.full() }
+}
+
 priv fn object_lock(mut vm: Vm, o: Value, index: u8) needs { hb.Host } fails { Stop } {
     if !o.is_obj() { return }
-    ordinary_properties(mut vm, o)?
-    vm.heap.prevent_extensions(o.id()) catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    object_prevent_extensions(mut vm, o)?
     if index == 13 { return }
     let keys = vm.own_keys(o, 3)?
     for k in keys {

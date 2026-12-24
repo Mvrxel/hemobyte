@@ -1,0 +1,368 @@
+/// RegExp objects and their JS-visible state. The matcher owns only the compiled pattern and offsets.
+namespace hb
+
+priv const RX_ID: u16 = 13u16 << 8
+priv const RX_EXEC: u16 = 1
+priv const RX_TEST: u16 = 2
+priv const RX_STRING: u16 = 3
+priv const RX_COMPILE: u16 = 4
+priv const RX_ESCAPE: u16 = 5
+priv const RX_FLAGS: u16 = 6
+priv const RX_SOURCE: u16 = 7
+priv const RX_FLAG: u16 = 8
+priv const RX_NAMES: [str; 8] = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]
+priv const RX_LETTERS: str = "dgimsuvy"
+
+pub fn regexp_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.new_object(.Object, vm.protos.object)?
+    vm.protos.regexp = proto
+    vm.accessor(proto, "flags", RX_ID | RX_FLAGS, .None)?
+    vm.accessor(proto, "source", RX_ID | RX_SOURCE, .None)?
+    // hasIndices is installed last but read first by the flags getter.
+    for i in 1u64..=8 {
+        let bit = i % 8
+        vm.accessor(proto, RX_NAMES[bit], RX_ID | (RX_FLAG + bit.to_u16()), .None)?
+    }
+    vm.native(proto, "exec", 1, RX_ID | RX_EXEC)?
+    vm.native(proto, "compile", 2, RX_ID | RX_COMPILE)?
+    vm.native(proto, "test", 1, RX_ID | RX_TEST)?
+    vm.native(proto, "toString", 0, RX_ID | RX_STRING)?
+    let ctor = vm.constructor("RegExp", 2, RX_ID, proto)?
+    vm.protos.regexp_ctor = ctor
+    vm.native(ctor, "escape", 1, RX_ID | RX_ESCAPE)?
+    vm.species(ctor)?
+    regexp_symbols_install(mut vm, proto)?
+}
+
+pub fn regexp_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index >= 128 { return regexp_symbols_call(mut vm, index, c)? }
+    let arg = vm.arg(c, 0)
+    let flags = vm.arg(c, 1)
+    match index.to_u16() {
+        0 => rx_construct(mut vm, c.new_target, arg, flags)?
+        RX_EXEC => regexp_builtin_exec(mut vm, c.this, arg)?
+        RX_TEST => Value.bool(regexp_exec(mut vm, c.this, arg)? != NULL)
+        RX_STRING => rx_to_string(mut vm, c.this)?
+        RX_COMPILE => rx_recompile(mut vm, c.this, arg, flags)?
+        RX_ESCAPE => {
+            if !arg.is_str() { fail vm.error(.Type, "not a string") }
+            let escaped = rx_escape(vm.text(arg)) catch { Full {} => fail vm.error(.Internal, "string too long") }
+            vm.new_text(move escaped)?
+        }
+        RX_FLAGS => rx_flags(mut vm, c.this)?
+        RX_SOURCE => {
+            if !c.this.is_obj() { fail vm.error(.Type, "not an object") }
+            if c.this == vm.protos.regexp { return vm.new_text(.Latin1(std.bytes.of_str("(?:)")))? }
+            let id = rx_id(mut vm, c.this)?
+            let pattern = vm.heap.regexps[id].pattern
+            let src = rx_source(vm.text(pattern)) catch { Full {} => fail vm.error(.Internal, "string too long") }
+            vm.new_text(move src)?
+        }
+        n if n >= RX_FLAG && n < RX_FLAG + 8 => {
+            if !c.this.is_obj() { fail vm.error(.Type, "not an object") }
+            if c.this == vm.protos.regexp { return UNDEF }
+            let id = rx_id(mut vm, c.this)?
+            Value.bool(vm.heap.regexps[id].re.flags & (1u32 << (n - RX_FLAG).to_u32()) != 0)
+        }
+        _ => fail vm.unsupported("RegExp function $index")
+    }
+}
+
+priv fn rx_key(mut vm: Vm, name: str) -> Key fails { Stop } {
+    let k = vm.key_of_text(.Latin1(std.bytes.of_str(name)))?
+    let atom = vm.key_value(k)?
+    vm.root(atom)
+    k
+}
+
+priv fn rx_get(mut vm: Vm, obj: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
+    let k = rx_key(mut vm, name)?
+    vm.get(obj, k)?
+}
+
+priv fn rx_id(mut vm: Vm, obj: Value) -> u64 fails { Stop } {
+    if !obj.is_obj() || vm.class_of(obj) != .RegExp { fail vm.error(.Type, "RegExp object expected") }
+    vm.heap.objs[obj.id()].data.to_u64()
+}
+
+priv fn rx_text(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    if v == UNDEF { return vm.new_text(.Latin1([]))? }
+    if v.is_str() { return v }
+    vm.to_string(v)?
+}
+
+priv fn rx_compile(mut vm: Vm, pattern: Value, flags: Value) -> Regexp needs { hb.Host } fails { Stop } {
+    let f = rx_text(mut vm, flags)?
+    let _ = vm.text(pattern)
+    let _ = vm.text(f)
+    Regexp.compile(vm.heap.flat(pattern), vm.heap.flat(f)) catch {
+        Diag { kind, msg, .. } => {
+            match kind {
+                .Syntax => fail vm.error(.Syntax, msg)
+                .Unsupported => fail vm.unsupported(msg)
+                .Limit => fail vm.error(.Internal, msg)
+            }
+        }
+    }
+}
+
+/// A literal or intrinsic construction always produces a fresh lastIndex, even for a RegExp input.
+pub fn regexp_create(mut vm: Vm, pattern: Value, flags: Value) -> Value needs { hb.Host } fails { Stop } {
+    let ctor = vm.protos.regexp_ctor
+    rx_construct(mut vm, ctor, pattern, flags)?
+}
+
+priv fn rx_construct(mut vm: Vm, target: Value, arg: Value, options: Value) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    vm.root(target)
+    vm.root(arg)
+    vm.root(options)
+    let branded = arg.is_obj() && vm.class_of(arg) == .RegExp
+    let hook = if arg.is_obj() { vm.get(arg, K_MATCH)? } else { UNDEF }
+    let like = if hook == UNDEF { branded } else { vm.truthy(hook) }
+    if target == UNDEF && like && options == UNDEF && rx_get(mut vm, arg, "constructor")? == vm.protos.regexp_ctor {
+        return arg
+    }
+    let flags = options
+    let pattern = arg
+    let saved: Option<Regexp> = .None
+    if branded {
+        let id = rx_id(mut vm, arg)?
+        pattern = vm.heap.regexps[id].pattern
+        // A derived constructor's prototype getter can recompile the original.
+        if options == UNDEF { saved = .Some(vm.heap.regexps[id].re.clone()) }
+    } else {
+        if like {
+            pattern = rx_get(mut vm, arg, "source")?
+            vm.root(pattern)
+            if options == UNDEF {
+                flags = rx_get(mut vm, arg, "flags")?
+                vm.root(flags)
+            }
+        }
+        pattern = rx_text(mut vm, pattern)?
+    }
+    vm.root(pattern)
+    let proto = vm.protos.regexp
+    if target != UNDEF && target != vm.protos.regexp_ctor {
+        let p = rx_get(mut vm, target, "prototype")?
+        if p.is_obj() { proto = p; vm.root(proto) }
+    }
+    let re = match move saved { .Some(r) => move r, .None => rx_compile(mut vm, pattern, flags)? }
+    let obj = vm.heap.add_regexp(proto, pattern, move re) catch { Full {} => fail vm.full() }
+    vm.constant(obj, "lastIndex", Value.int(0), PF_WRITE)?
+    obj
+}
+
+priv fn rx_recompile(mut vm: Vm, obj: Value, arg: Value, flags: Value) -> Value needs { hb.Host } fails { Stop } {
+    let _ = rx_id(mut vm, obj)?
+    let pattern = arg
+    let re = if arg.is_obj() && vm.class_of(arg) == .RegExp {
+        if flags != UNDEF { fail vm.error(.Type, "flags must be undefined") }
+        let id = rx_id(mut vm, arg)?
+        pattern = vm.heap.regexps[id].pattern
+        vm.heap.regexps[id].re.clone()
+    } else {
+        pattern = rx_text(mut vm, arg)?
+        vm.root(pattern)
+        rx_compile(mut vm, pattern, flags)?
+    }
+    vm.heap.replace_regexp(obj, pattern, move re) catch { Full {} => fail vm.full() }
+    let k = rx_key(mut vm, "lastIndex")?
+    vm.set(obj, k, Value.int(0), true)?
+    obj
+}
+
+/// QuickJS passes the original test argument to an overridden exec. Only builtin exec coerces it.
+pub fn regexp_exec(mut vm: Vm, receiver: Value, input: Value) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    let method = rx_get(mut vm, receiver, "exec")?
+    if !vm.is_callable(method) { return regexp_builtin_exec(mut vm, receiver, input)? }
+    vm.root(method)
+    let result = vm.call(method, receiver, [input])?
+    if result != NULL && !result.is_obj() { fail vm.error(.Type, "RegExp exec method must return an object or null") }
+    result
+}
+
+/// The matcher uses zero for unlimited fuel and stops at one. The VM stops at zero.
+priv fn rx_run(re: Regexp, text: Text, start: u64, mut work: RegexpWork, mut fuel: u64) -> RegexpEnd {
+    let budget = if fuel == std.u64.MAX { std.u64.MAX } else { fuel + 1 }
+    let left = budget
+    let end = re.exec(text, start, mut work, mut left)
+    if fuel != std.u64.MAX { fuel -= budget - left }
+    end
+}
+
+pub fn regexp_builtin_exec(mut vm: Vm, receiver: Value, input: Value) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    let id = rx_id(mut vm, receiver)?
+    let str = vm.to_string(input)?
+    vm.root(str)
+    let key = rx_key(mut vm, "lastIndex")?
+    let last = vm.get(receiver, key)?
+    vm.root(last)
+    // Even non-global regexps coerce lastIndex. Either conversion may call compile().
+    let pos = if last.is_int() { last.as_int().to_f64() } else { vm.to_integer(last)? }
+    let update = vm.heap.regexps[id].re.flags & (RE_G | RE_Y) != 0
+    let start = if update && pos > 0.0 { pos.to_u64() } else { 0 }
+    let _ = vm.text(str)
+    let work = RegexpWork.new()
+    let end = rx_run(vm.heap.regexps[id].re, vm.heap.flat(str), start, mut work, mut vm.fuel)
+    match end {
+        .Steps => fail Stop.Halt(.Steps)
+        .Stack => fail vm.error(.Internal, "out of memory in regexp execution")
+        .Miss | .Match => {
+            if update {
+                let next = if end == .Match { work.caps[1].to_i32() } else { 0 }
+                vm.set(receiver, key, Value.int(next), true)?
+            }
+            if end == .Miss { return NULL }
+            rx_result(mut vm, id, str, work.caps)?
+        }
+    }
+}
+
+/// No calls into JS while populating these fresh objects. Each named pair aliases its numbered pair.
+priv fn rx_groups(mut vm: Vm, id: u64, items: [Value]) -> Value fails { Stop } {
+    let n = vm.heap.regexps[id].re.names.len()
+    if n == 0 { return UNDEF }
+    let obj = vm.new_object(.Object, NULL)?
+    for i in 0..n {
+        let value = items[vm.heap.regexps[id].re.names[i].group.to_u64()]
+        let name = vm.heap.regexps[id].re.names[i].name.clone()
+        let k = vm.key_of_text(move name)?
+        // Alternatives may share a name. Never replace a participating capture with undefined.
+        if value == UNDEF && vm.heap.find_own(obj.id(), k).is_some() { continue }
+        let _ = vm.heap.put_own(obj.id(), k, value, PF_DATA) catch { Full {} => fail vm.full() }
+    }
+    obj
+}
+
+priv fn rx_result(mut vm: Vm, id: u64, str: Value, caps: [u32]) -> Value fails { Stop } {
+    let n = vm.heap.regexps[id].re.groups.to_u64()
+    let indices = vm.heap.regexps[id].re.flags & RE_D != 0
+    let matches: Vec<Value> = Vec.with_capacity(n)
+    let pairs: Vec<Value> = Vec.with_capacity(if indices { n } else { 0 })
+    for i in 0..n {
+        let a = caps[i * 2]
+        let b = caps[i * 2 + 1]
+        if a == RE_NONE || b == RE_NONE {
+            matches.push(UNDEF)
+            if indices { pairs.push(UNDEF) }
+        } else {
+            if a == 0 && b.to_u64() == vm.heap.text_len(str) { matches.push(str) }
+            else {
+                let part = vm.heap.flat(str).slice(a.to_u64(), b.to_u64())
+                matches.push(vm.new_text(move part)?)
+            }
+            if indices { pairs.push(vm.new_array([Value.int(a.to_i32()), Value.int(b.to_i32())])?) }
+        }
+    }
+    let groups = rx_groups(mut vm, id, matches)?
+    let array = vm.new_array(move matches)?
+    vm.constant(array, "index", Value.int(caps[0].to_i32()), PF_DATA)?
+    vm.constant(array, "input", str, PF_DATA)?
+    vm.constant(array, "groups", groups, PF_DATA)?
+    if indices {
+        let named = rx_groups(mut vm, id, pairs)?
+        let offsets = vm.new_array(move pairs)?
+        vm.constant(offsets, "groups", named, PF_DATA)?
+        vm.constant(array, "indices", offsets, PF_DATA)?
+    }
+    array
+}
+
+priv fn rx_flags(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !receiver.is_obj() { fail vm.error(.Type, "not an object") }
+    let bytes: Vec<u8> = []
+    for i in 0..RX_LETTERS.len() {
+        let v = rx_get(mut vm, receiver, RX_NAMES[i])?
+        if vm.truthy(v) { bytes.push(RX_LETTERS.byte(i)) }
+    }
+    vm.new_text(.Latin1(move bytes))?
+}
+
+priv fn rx_to_string(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !receiver.is_obj() { fail vm.error(.Type, "not an object") }
+    let out: Vec<u16> = []
+    for name in ["source", "flags"] {
+        let v = rx_get(mut vm, receiver, name)?
+        vm.root(v)
+        let s = vm.to_string(v)?
+        let text = vm.text(s)
+        if out.len() + 1 + text.len() > MAX_TEXT { fail vm.error(.Internal, "string too long") }
+        out.push('/')
+        for i in 0..text.len() { out.push(text.unit(i)) }
+    }
+    vm.new_text(Text.compact(move out))?
+}
+
+/// Match QuickJS's source printer: preserve existing escapes, and escape / outside a class.
+priv fn rx_source(t: Text) -> Text fails { Full } {
+    if t.len() == 0 { return .Latin1(std.bytes.of_str("(?:)")) }
+    let out: Vec<u16> = Vec.with_capacity(t.len())
+    let bracket = false
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.unit(i)
+        i += 1
+        if c == '\\' || (c == '[' && !bracket && i < t.len() && t.unit(i) == ']') {
+            if c == '[' { bracket = true }
+            out.push(c)
+            if i < t.len() { out.push(t.unit(i)); i += 1 }
+        } else if c == '\n' || c == '\r' || (c == '/' && !bracket) {
+            out.push('\\')
+            out.push(if c == '\n' { 'n' } else if c == '\r' { 'r' } else { '/' })
+        } else {
+            if c == '[' { bracket = true } else if c == ']' { bracket = false }
+            out.push(c)
+        }
+        if out.len() > MAX_TEXT { fail Full {} }
+    }
+    Text.compact(move out)
+}
+
+priv fn rx_hex(mut out: Vec<u16>, c: u16) {
+    let digits: u16 = if c <= 255 { 2 } else { 4 }
+    out.push('\\')
+    out.push(if digits == 2 { 'x' } else { 'u' })
+    for i in 0..digits {
+        let nibble = (c >> ((digits - 1 - i) * 4)) & 15
+        out.push("0123456789abcdef".byte(nibble.to_u64()).to_u16())
+    }
+}
+
+priv fn rx_escape(t: Text) -> Text fails { Full } {
+    let out: Vec<u16> = Vec.with_capacity(t.len())
+    let spaces = CharSet.spaces()
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.unit(i)
+        i += 1
+        if c >= 9 && c <= 13 {
+            out.push('\\')
+            out.push("tnvfr".byte((c - 9).to_u64()).to_u16())
+        } else if c < 33 || (c >= 128 && c < 256) { rx_hex(mut out, c) }
+        else if c < 128 {
+            let alnum = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            let hex = alnum && i == 1
+            if !alnum {
+                for p in ",-=<>#&!%:;@~'`\"".chars() { if p == c.to_u32() { hex = true; break } }
+            }
+            if hex { rx_hex(mut out, c) } else {
+                if !alnum && c != '_' { out.push('\\') }
+                out.push(c)
+            }
+        } else if c >> 10 == 0x36 && i < t.len() && t.unit(i) >> 10 == 0x37 {
+            out.push(c)
+            out.push(t.unit(i))
+            i += 1
+        } else if (c >= 0xd800 && c <= 0xdfff) || spaces.has(c.to_u32()) { rx_hex(mut out, c) }
+        else { out.push(c) }
+        if out.len() > MAX_TEXT { fail Full {} }
+    }
+    Text.compact(move out)
+}

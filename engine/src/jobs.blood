@@ -1,0 +1,99 @@
+/// One FIFO per VM. Jobs and pending reactions are private, heap-charged value vectors.
+/// A reaction is already a job node: settling a promise splices the list without allocating.
+namespace hb
+
+@derive(Copy)
+pub struct Jobs {
+    head: Value = UNDEF, tail: Value = UNDEF, running: bool = false
+    rejected: Value = UNDEF, last_rejected: Value = UNDEF
+    ctor: Value = UNDEF, proto: Value = UNDEF
+    aggregate_proto: Value = UNDEF
+}
+
+pub fn Jobs.mark(j: Jobs, mut h: Heap) {
+    h.mark(j.head)
+    h.mark(j.rejected)
+    h.mark(j.ctor)
+    h.mark(j.proto)
+    h.mark(j.aggregate_proto)
+}
+
+@derive(Copy, Eq, Show)
+pub struct JobSlice { ran: u32, more: bool }
+
+/// All nodes start with next, kind. Values never escape as guest arrays.
+priv const JOB_CALL: i32 = 0
+const JOB_REACTION: i32 = 1
+const JOB_THENABLE: i32 = 2
+
+@inline fn Vm.job_data(vm: Vm, v: Value) -> u64 { vm.heap.objs[v.id().to_u64()].data.to_u64() }
+
+fn Vm.job_node(mut vm: Vm, move items: Vec<Value>) -> Value fails { Stop } {
+    try { vm.heap.add_array(NULL, move items)? } catch { Full {} => fail vm.error(.Internal, "out of memory") }
+}
+
+fn Vm.append_jobs(mut vm: Vm, first: Value, last: Value) {
+    if vm.jobs.tail == UNDEF { vm.jobs.head = first }
+    else {
+        let d = vm.job_data(vm.jobs.tail)
+        vm.heap.arrays[d][0] = first
+    }
+    vm.jobs.tail = last
+}
+
+pub fn Vm.queue_job(mut vm: Vm, f: Value, move args: Vec<Value>) fails { Stop } {
+    let items: Vec<Value> = [UNDEF, Value.int(JOB_CALL), f]
+    items.append_copy(args)
+    let job = vm.job_node(move items)?
+    vm.append_jobs(job, job)
+}
+
+priv fn Vm.run_job(mut vm: Vm) needs { hb.Host } fails { Stop } {
+    vm.tick()?
+    let job = vm.jobs.head
+    vm.root(job)
+    let d = vm.job_data(job)
+    vm.jobs.head = vm.heap.arrays[d][0]
+    if vm.jobs.head == UNDEF { vm.jobs.tail = UNDEF }
+    vm.heap.arrays[d][0] = UNDEF
+    if vm.heap.arrays[d][1] == Value.int(JOB_CALL) {
+        let f = vm.heap.arrays[d][2]
+        let args = vm.heap.arrays[d][3u64..vm.heap.arrays[d].len()].to_vec()
+        let _ = vm.call(f, UNDEF, args)?
+    } else {
+        vm.promise_job(d)?
+    }
+}
+
+/// A slice boundary is not a rejection checkpoint. A later job can still attach a catch.
+pub fn Vm.pump_jobs(mut vm: Vm, max_jobs: u32) -> JobSlice needs { hb.Host } fails { EvalError } {
+    if vm.jobs.running || !vm.frames.is_empty() { fail EvalError.Halted(.Internal) }
+    let mark = vm.roots.len()
+    let ran = 0u32
+    vm.jobs.running = true
+    while ran < max_jobs && vm.jobs.head != UNDEF {
+        let result = try vm.run_job()
+        vm.roots.truncate(mark)
+        if result is .Err(stop) {
+            vm.jobs.running = false
+            match stop {
+                .Throw(v) => { fail EvalError.Thrown(v) }
+                .Halt(h) => { vm.cancel_pending(); fail EvalError.Halted(h) }
+            }
+        }
+        ran += 1
+    }
+    vm.jobs.running = false
+    JobSlice { ran, more: vm.jobs.head != UNDEF }
+}
+
+/// The CLI has no scheduler to yield to. Bound the entire turn even with unlimited VM steps.
+pub fn Vm.run_jobs(mut vm: Vm) needs { hb.Host } fails { EvalError } {
+    let slice = vm.pump_jobs(1_000_000u32)?
+    if slice.more { vm.cancel_pending(); fail EvalError.Halted(.Steps) }
+    if vm.jobs.rejected != UNDEF {
+        let p = vm.jobs.rejected
+        vm.promise_handled(p)
+        fail EvalError.Thrown(vm.promise_result(p))
+    }
+}

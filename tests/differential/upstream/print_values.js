@@ -14,3 +14,20 @@ Object.defineProperty(wrapped, Symbol("s"), { get() { throw 1; }, enumerable: tr
 const items = [wrapped];
 items[Symbol.iterator] = false;
 print(items);
+function showArguments(a, b, c) {
+  arguments.x = true;
+  print(arguments);
+  delete arguments[0];
+  b = 33;
+  c = arguments;
+  print([arguments]);
+}
+showArguments(1, 2, 3);
+const map = new Map([[1, 2], [3, 4]]), set = new Set([map]);
+map.delete(1);
+map.set(3, "three").set(set, map).set(1, set);
+map.x = "x";
+print(map, [map, set]);
+const weak = new WeakMap([[map, set]]);
+weak.extra = weak;
+print([weak, new WeakSet([set])]);

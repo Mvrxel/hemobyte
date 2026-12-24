@@ -1,8 +1,8 @@
 /// Property storage for ordinary objects, arrays and boxed strings. Accessors are returned, never called.
 namespace hb
 
-/// Where a property lives. slot indexes objs[holder].slots. It is NO_ID for dense elements, array length
-/// and string indices. Those properties must never enter a slot cache.
+/// Where a property lives. slot indexes objs[holder].slots. It is NO_ID for dense elements, shared variables, array
+/// length and string indices. Those properties must never enter a slot cache.
 /// With PF_ACCESSOR in flags, the getter and setter are h.pairs[value.id()].
 @derive(Copy)
 pub struct Prop { holder: u32, slot: u32, flags: u8, value: Value }
@@ -29,7 +29,8 @@ const MAX_GAP: u64 = 4096u64
 const MAX_FILL: u64 = 16777216u64
 
 /// An arguments object stores its elements as an array does, but its length is an ordinary property. While an element
-/// still shares a parameter's variable, it holds that variable's cell.
+/// still shares a parameter's variable, its array entry or slot holds that variable's cell. A slot stays shared until
+/// the property is deleted, read-only or an accessor.
 @inline fn Heap.is_dense(h: Heap, id: u32) -> bool {
     (h.objs[id.to_u64()].class is .Array | .Arguments) && h.objs[id.to_u64()].flags & OF_SLOW == 0u8
 }
@@ -217,7 +218,7 @@ pub fn Heap.get_own(mut h: Heap, id: u32, k: Key) -> Option<Prop> fails { Full }
     .Some(Prop { holder: id, slot: NO_ID, flags: PF_ENUM, value: h.add_text(move unit)? })
 }
 
-/// What an element of a dense object reads as.
+/// What an array entry, or the slot of a data property, reads as.
 @inline fn Heap.element(h: Heap, v: Value) -> Value { if v.raw >> 48u64 == TAG_CELL { h.cells[v.id().to_u64()] } else { v } }
 
 /// Stored properties only. Use get_own for a possible string index.
@@ -239,7 +240,10 @@ pub fn Heap.find_own(h: Heap, id: u32, k: Key) -> Option<Prop> {
     let s = h.objs[i].shape.to_u64()
     let slot = h.shapes[s].slot(k)
     if slot == NO_ID { return .None }
-    .Some(Prop { holder: id, slot, flags: h.shapes[s].flags[slot.to_u64()], value: h.objs[i].slots[slot.to_u64()] })
+    let flags = h.shapes[s].flags[slot.to_u64()]
+    let v = h.objs[i].slots[slot.to_u64()]
+    if flags & PF_ACCESSOR == 0u8 && v.raw >> 48u64 == TAG_CELL { return .Some(Prop { holder: id, slot: NO_ID, flags, value: h.element(v) }) }
+    .Some(Prop { holder: id, slot, flags, value: v })
 }
 
 /// Stored properties along the prototype chain. Does not materialize string indices.
@@ -386,7 +390,9 @@ fn Heap.replace(mut h: Heap, id: u32, slot: u64, v: Value, w: Value, flags: u8) 
     } else {
         let stored = if accessor { h.add_pair(v, w)? } else { v }
         if old != flags { let d = h.own_shape(id)?; h.shapes[d].flags[slot] = flags }
-        h.objs[i].slots[slot] = stored
+        let shared = old & PF_ACCESSOR == 0u8 && was.raw >> 48u64 == TAG_CELL
+        if shared && !accessor { h.cells[was.id().to_u64()] = v }
+        if !shared || flags & PF_WRITE == 0u8 { h.objs[i].slots[slot] = stored }
         if old != flags { h.touch(id) }
     }
     true
@@ -481,8 +487,7 @@ pub fn Heap.prevent_extensions(mut h: Heap, id: u32) fails { Full } {
 
 // Arrays
 
-/// Move a dense object's elements into its own dictionary, after an array's length in slot 0. Elements that shared a
-/// parameter's variable keep the value they have now.
+/// Move a dense object's elements into its own dictionary, after an array's length in slot 0.
 fn Heap.slow_array(mut h: Heap, id: u32) fails { Full } {
     let i = id.to_u64()
     let data = h.objs[i].data.to_u64()
@@ -504,7 +509,7 @@ fn Heap.slow_array(mut h: Heap, id: u32) fails { Full } {
         if h.arrays[data][at] == HOLE { continue }
         keys.push(Key { raw: INDEX_BIT | at.to_u32() })
         flags.push(PF_DATA)
-        slots.push(h.element(h.arrays[data][at]))
+        slots.push(h.arrays[data][at])
     }
     for at in 0u64..h.shapes[s].keys.len() {
         if h.shapes[s].keys[at] == DELETED { continue }

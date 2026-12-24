@@ -1,0 +1,98 @@
+namespace embed
+
+const QUOTE: u32 = 0x8000_002au32
+
+// Host.write lends bytes for one call. Keep an owned copy of each write.
+priv struct Line { stream: u8, bytes: Vec<u8> }
+priv service Output { fn take() -> Vec<Line> }
+
+priv layer Capture: hb.Host, Output {
+    let state: std.sync.Mutex<Vec<Line>> = std.sync.Mutex.new(Vec.new<Line>())
+
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id != QUOTE { fail vm.unsupported("unknown host function") }
+        let order = vm.arg(c, 0u32)
+        if vm.class_of(order) != .Object { fail vm.error(.Type, "expected an order") }
+
+        // Accept only a stored, own number. Never invoke a getter or coerce user input.
+        let key = vm.key_of_text(hb.Text.Latin1(std.bytes.of_str("units")))?
+        let .Some(p) = vm.heap.find_own(order.id(), key) else { fail vm.error(.Type, "missing units") }
+        if p.flags & hb.PF_ACCESSOR != 0u8 || !p.value.is_num() { fail vm.error(.Type, "expected numeric units") }
+        let units = p.value.as_num()
+        if !(units >= 0.0 && units <= 10000.0) { fail vm.error(.Range, "units out of range") }
+        let proto = vm.protos.object
+        let result = vm.new_object(.Object, proto)?
+        vm.constant(result, "total", hb.Value.num(units * 7.0), hb.PF_DATA)?
+        result
+    }
+
+    fn write(stream: u8, bytes: [u8]) {
+        state.with { mut lines => lines.push(Line { stream, bytes: bytes.to_vec() }) }
+    }
+
+    fn take() -> Vec<Line> {
+        state.with { mut lines => std.mem.replace(mut lines, []) }
+    }
+}
+
+priv fn run(mut vm: hb.Vm) -> u8 needs { hb.Host, Output, std.sys.Stdio } fails { hb.EvalError, std.sys.IoError } {
+    match try vm.host_fn("quote", 1u32, QUOTE) {
+        .Ok(_) => {}
+        .Err(.Throw(v)) => { fail hb.EvalError.Thrown(v) }
+        .Err(.Halt(h)) => { fail hb.EvalError.Halted(h) }
+    }
+    let _ = vm.eval(std.bytes.of_str("var count = 6; print('before', count);"), "start.js", false)?
+
+    // Read the completion value directly, before calling into this VM again.
+    let value = vm.eval(std.bytes.of_str("quote({units: count}).total"), "price.js", false)?
+    if !value.is_num() {
+        std.sys.Stdio.eprintln("expected a numeric result")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("value: ${value.as_num()}\n")?
+
+    let change = std.bytes.of_str("count++; quote({units: 'seven'});")
+    let .Err(error) = try vm.eval(move change, "change.js", false) else {
+        std.sys.Stdio.eprintln("expected a throw")
+        return 1u8
+    }
+    if !(error is .Thrown(_)) { fail error }
+    let message = vm.describe(error)
+    std.sys.Stdio.write_out("caught: $message\n")?
+
+    let long = std.bytes.of_str("for (let i = 0; i < 10000; i++) {}")
+    match try vm.eval(move long, "long.js", false) {
+        .Err(.Halted(.Steps)) => std.sys.Stdio.write_out("interrupted\n")?
+        .Err(e) => { fail e }
+        .Ok(_) => { std.sys.Stdio.eprintln("expected interruption"); return 1u8 }
+    }
+
+    // The next eval gets fresh steps. The assignment and registered tool survived both failures.
+    let _ = vm.eval(std.bytes.of_str("print('after', count, quote({units: count}).total)"), "recover.js", false)?
+    for line in Output.take() {
+        if line.stream == 2u8 {
+            std.sys.Stdio.write_err_bytes(line.bytes)?
+        } else {
+            std.sys.Stdio.write_out("captured: ")?
+            std.sys.Stdio.write_out(line.bytes)?
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, Capture } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000u64 })
+        try { run(mut vm)? } catch {
+            std.sys.IoError { .. } => 1u8
+            e => {
+                std.sys.Stdio.eprintln(vm.describe(e))
+                if e.is_unsupported() { 2u8 } else { 1u8 }
+            }
+        }
+    }
+}

@@ -1,0 +1,59 @@
+namespace hb
+
+test "elements: numbers convert, wrap and round for every kind" {
+    let h = Heap.new(0)
+    let two: f64 = 2.0
+    let cases: Vec<(ViewKind, f64, u64, f64)> = [
+        (.Int8, 200.0, 0xc8, -56.0), (.Uint8, -1.9, 0xff, 255.0), (.Int16, 32768.0, 0x8000, -32768.0), (.Uint16, 65537.0, 1, 1.0)
+        (.Int32, 4294967295.0, 0xffff_ffff, -1.0), (.Uint32, -1.0, 0xffff_ffff, 4294967295.0), (.Uint32, std.f64.INFINITY, 0, 0.0)
+        (.Uint8C, 0.5, 0, 0.0), (.Uint8C, 1.5, 2, 2.0), (.Uint8C, 254.5, 254, 254.0), (.Uint8C, 254.51, 255, 255.0)
+        (.Uint8C, 300.0, 255, 255.0), (.Uint8C, -3.0, 0, 0.0), (.Uint8C, std.f64.NAN, 0, 0.0)
+        // Just above a tie at binary16 precision, but a tie once rounded to binary32.
+        (.Float16, 1.0 + two.pow(-11.0) + two.pow(-40.0), 0x3c01, 1.0009765625), (.Float16, 1.0 + two.pow(-11.0), 0x3c00, 1.0)
+        (.Float16, 65519.99, 0x7bff, 65504.0), (.Float16, 65520.0, 0x7c00, std.f64.INFINITY), (.Float16, -two.pow(-24.0), 0x8001, -two.pow(-24.0))
+        (.Float16, two.pow(-25.0), 0, 0.0), (.Float32, 1.0 + two.pow(-24.0), 0x3f80_0000, 1.0), (.Float32, 1e39, 0x7f80_0000, std.f64.INFINITY)
+        (.Float64, -0.0, 0x8000_0000_0000_0000, -0.0)
+    ]
+    for c in cases {
+        assert number_bits(c.0, c.1) & (0xffff_ffff_ffff_ffff >> (64 - c.0.width() * 8)) == c.2
+        assert h.element_value(c.0, c.2)? == Value.num(c.3)
+    }
+}
+
+test "elements: every NaN is stored and read as the one QuickJS uses" {
+    let h = Heap.new(0)
+    let nan = Value { raw: 0xfff8_0000_0000_0000 }
+    for x in [std.f64.NAN, -std.f64.NAN, std.f64.from_bits(0x7ff0_0000_0000_0001)] {
+        assert number_bits(.Float16, x) == 0xfc01 && number_bits(.Float32, x) == 0xffc0_0000 && number_bits(.Float64, x) == nan.raw
+    }
+    // Bytes from a script must never become a tagged Value, here an object.
+    assert h.element_value(.Float64, TAG_OBJ << 48 | 1)? == nan
+    assert h.element_value(.Float32, 0xffe0_0000)? == nan && h.element_value(.Float16, 0x7c01)? == nan
+}
+
+test "elements: BigInt kinds keep the low 64 bits" {
+    let h = Heap.new(0)
+    let low = h.element_value(.BigInt64, 0x8000_0000_0000_0000)?
+    let high = h.element_value(.BigUint64, 0x8000_0000_0000_0000)?
+    assert h.big(low).to_str() == "-9223372036854775808" && h.big(high).to_str() == "9223372036854775808"
+}
+
+test "elements: either byte order works at any offset and touches no other byte" {
+    for c in [(ViewKind.Uint8, 0x11u64), (.Uint16, 0x1122), (.Float32, 0x1122_3344), (.Float64, 0x1122_3344_5566_7788)] {
+        let width = c.0.width()
+        for at in 0..9 {
+            for little in [false, true] {
+                let h = Heap.new(0)
+                let _ = h.attach_buffer(NULL, Vec.filled(16, 0xee))?
+                h.store_element(c.0, 0, at, little, c.1)
+                assert h.load_element(c.0, 0, at, little)? == h.element_value(c.0, c.1)?
+                let bytes = h.buffers[0].bytes.clone()
+                for i in 0..16 {
+                    let inside = i >= at && i < at + width
+                    let place = if little { i - std.num.min(i, at) } else { at + width - 1 - std.num.min(i, at + width - 1) }
+                    assert bytes[i].to_u64() == if inside { c.1 >> (place * 8) & 0xff } else { 0xee }
+                }
+            }
+        }
+    }
+}

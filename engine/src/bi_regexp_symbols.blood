@@ -1,0 +1,371 @@
+/// Family 13, indices 128–133. These methods are generic: even a real RegExp may
+/// override exec, flags, the constructor or the properties of the returned matches.
+namespace hb
+
+priv const RXS_BASE: u16 = 13u16 << 8u16
+priv const RXS_ITER: u8 = 32
+priv const RXS_ARG_LIMIT: u64 = 65534 // QuickJS build_arg_list, also used for functional replace.
+
+pub fn regexp_symbols_install(mut vm: Vm, proto: Value) fails { Stop } {
+    let _ = vm.symbol_method(proto, K_REPLACE, 2, RXS_BASE | 128)?
+    let _ = vm.symbol_method(proto, K_MATCH, 1, RXS_BASE | 129)?
+    let _ = vm.symbol_method(proto, K_MATCH_ALL, 1, RXS_BASE | 130)?
+    let _ = vm.symbol_method(proto, K_SEARCH, 1, RXS_BASE | 131)?
+    let _ = vm.symbol_method(proto, K_SPLIT, 2, RXS_BASE | 132)?
+    let it = vm.new_object(.Object, vm.protos.iterator)?
+    vm.protos.regexp_iterator = it
+    vm.native(it, "next", 0, RXS_BASE | 133)?
+    vm.tag(it, "RegExp String Iterator")?
+}
+
+pub fn regexp_symbols_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    vm.root(c.this)
+    if index == 133 { return rxs_next(mut vm, c.this)? }
+    if !c.this.is_obj() { fail vm.error(.Type, "not an object") }
+    let input = vm.arg(c, 0)
+    let s = vm.to_string(input)?
+    vm.root(s)
+    let arg = vm.arg(c, 1)
+    match index {
+        128 => rxs_replace(mut vm, c.this, s, arg)?
+        129 => rxs_collect(mut vm, c.this, s, false)?
+        130 => rxs_match_all(mut vm, c.this, s)?
+        131 => rxs_search(mut vm, c.this, s)?
+        132 => rxs_split(mut vm, c.this, s, arg)?
+        _ => fail vm.unsupported("RegExp symbol method")
+    }
+}
+
+priv fn rxs_string(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    if v.is_str() { return v }
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    vm.root(v)
+    vm.to_string(v)?
+}
+
+priv fn rxs_length(mut vm: Vm, obj: Value, key: Key) -> u64 needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    let v = vm.get(obj, key)?
+    vm.root(v)
+    let n = vm.to_integer(v)?
+    if n > 0.0 { std.num.min(n.to_u64(), 9007199254740991) } else { 0 }
+}
+
+// Read flags once, without validating user-supplied strings as RegExp syntax.
+priv fn rxs_flags(mut vm: Vm, rx: Value) -> (Value, u32) needs { hb.Host } fails { Stop } {
+    let k = vm.key_of("flags")?
+    let v = vm.get(rx, k)?
+    let flags = rxs_string(mut vm, v)?
+    let text = vm.text(flags)
+    let bits: u32 = 0
+    for i in 0..text.len() {
+        match text.unit(i) {
+            'g' => { bits |= RE_G }
+            'u' | 'v' => { bits |= RE_U }
+            'y' => { bits |= RE_Y }
+            _ => {}
+        }
+    }
+    (flags, bits)
+}
+
+priv fn rxs_advance(mut vm: Vm, s: Value, i: u64, bits: u32) -> u64 {
+    if bits & RE_U != 0 && i + 1 < vm.heap.text_len(s) {
+        let text = vm.text(s)
+        if std.utf16.is_high_surrogate(text.unit(i)) && std.utf16.is_low_surrogate(text.unit(i + 1)) { return i + 2 }
+    }
+    i + 1
+}
+
+// AdvanceStringIndex is required only after empty global matches. The match string
+// must stay live if the lastIndex getter or setter calls back into the interpreter.
+priv fn rxs_global_match(mut vm: Vm, rx: Value, s: Value, result: Value, bits: u32, last: Key) -> Value needs { hb.Host } fails { Stop } {
+    let v = vm.get(result, Key { raw: INDEX_BIT })?
+    let matched = rxs_string(mut vm, v)?
+    if vm.heap.text_len(matched) == 0 {
+        vm.root(matched)
+        let i = rxs_length(mut vm, rx, last)?
+        let next = rxs_advance(mut vm, s, i, bits)
+        vm.set(rx, last, Value.num(next.to_f64()), true)?
+    }
+    matched
+}
+
+// The list is a private dense array until returned. Define own elements, bypassing
+// Array.prototype setters, and let the heap charge and trace its contents.
+priv fn rxs_push(mut vm: Vm, list: Value, v: Value) fails { Stop } {
+    let n = vm.heap.length(list.id())
+    if n == std.u32.MAX { fail vm.error(.Range, "invalid array length") }
+    let k = vm.array_index_key(n.to_u64())?
+    vm.put(list, k, v, PF_DATA)?
+}
+
+priv fn rxs_item(vm: Vm, list: Value, i: u64) -> Value {
+    let data = vm.heap.objs[list.id().to_u64()].data
+    vm.heap.arrays[data.to_u64()][i]
+}
+
+// @@match wants just strings for a global search. @@replace needs the original
+// result objects and must finish all exec calls before invoking any replacer.
+priv fn rxs_collect(mut vm: Vm, rx: Value, s: Value, replace: bool) -> Value needs { hb.Host } fails { Stop } {
+    let flags = rxs_flags(mut vm, rx)?
+    let global = flags.1 & RE_G != 0
+    if !global && !replace { return regexp_exec(mut vm, rx, s)? }
+    let last = vm.key_of("lastIndex")?
+    if global { vm.set(rx, last, Value.int(0), true)? }
+    let list = vm.new_array([])?
+    vm.root(list)
+    loop {
+        vm.tick()?
+        let mark = vm.roots.len()
+        defer vm.roots.truncate(mark)
+        let result = regexp_exec(mut vm, rx, s)?
+        if result == NULL { break }
+        vm.root(result)
+        if !global { rxs_push(mut vm, list, result)?; break }
+        let matched = rxs_global_match(mut vm, rx, s, result, flags.1, last)?
+        rxs_push(mut vm, list, if replace { result } else { matched })?
+    }
+    if vm.heap.length(list.id()) == 0 { NULL } else { list }
+}
+
+priv fn rxs_search(mut vm: Vm, rx: Value, s: Value) -> Value needs { hb.Host } fails { Stop } {
+    let last = vm.key_of("lastIndex")?
+    let saved = vm.get(rx, last)?
+    vm.root(saved)
+    if !vm.heap.same(saved, Value.int(0)) { vm.set(rx, last, Value.int(0), true)? }
+    // An abrupt exec skips restoration. Otherwise restore even -0 before reading index.
+    let result = regexp_exec(mut vm, rx, s)?
+    vm.root(result)
+    let current = vm.get(rx, last)?
+    if !vm.heap.same(current, saved) { vm.set(rx, last, saved, true)? }
+    if result == NULL { return Value.int(-1) }
+    let key = vm.key_of("index")?
+    vm.get(result, key)?
+}
+
+priv fn rxs_clone(mut vm: Vm, rx: Value, sticky: bool) -> (Value, u32) needs { hb.Host } fails { Stop } {
+    let fallback = vm.protos.regexp_ctor
+    let ctor = vm.species_constructor(rx, fallback)?
+    vm.root(ctor)
+    let flags = rxs_flags(mut vm, rx)?
+    let text = flags.0
+    if sticky && flags.1 & RE_Y == 0 {
+        let with_y = vm.text(text).concat(.Latin1(['y']))
+        text = vm.new_text(move with_y)?
+    }
+    vm.root(text)
+    let matcher = vm.construct(ctor, ctor, [rx, text])?
+    vm.root(matcher)
+    (matcher, flags.1)
+}
+
+priv fn rxs_match_all(mut vm: Vm, rx: Value, s: Value) -> Value needs { hb.Host } fails { Stop } {
+    let clone = rxs_clone(mut vm, rx, false)?
+    let last = vm.key_of("lastIndex")?
+    let start = rxs_length(mut vm, rx, last)?
+    vm.set(clone.0, last, Value.num(start.to_f64()), true)?
+    let target = vm.new_array([clone.0, s])?
+    let it = Iter { target, index: 0, serial: clone.1.to_u64(), kind: RXS_ITER }
+    vm.heap.add_iter(vm.protos.regexp_iterator, it) catch { Full {} => fail vm.full() }
+}
+
+priv fn rxs_next(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    let data = if receiver.is_obj() && vm.class_of(receiver) == .Iterator {
+        vm.heap.objs[receiver.id().to_u64()].data
+    } else { NO_ID }
+    let d = data.to_u64()
+    if data == NO_ID || vm.heap.iters[d].kind != RXS_ITER { fail vm.error(.Type, "RegExp String Iterator object expected") }
+    let it = vm.heap.iters[d]
+    if it.target == UNDEF { return vm.iter_result(UNDEF, true)? }
+    // A nested next() can exhaust the same iterator and clear its target.
+    vm.root(it.target)
+    let rx = rxs_item(vm, it.target, 0)
+    let s = rxs_item(vm, it.target, 1)
+    let result = regexp_exec(mut vm, rx, s)?
+    if result == NULL || it.serial.to_u32() & RE_G == 0 {
+        vm.heap.iters[d].target = UNDEF
+        if result == NULL { return vm.iter_result(UNDEF, true)? }
+    } else {
+        vm.root(result)
+        let last = vm.key_of("lastIndex")?
+        let _ = rxs_global_match(mut vm, rx, s, result, it.serial.to_u32(), last)?
+    }
+    vm.iter_result(result, false)?
+}
+
+priv fn rxs_slice(mut vm: Vm, s: Value, start: u64, end: u64) -> Value fails { Stop } {
+    let part = vm.text(s).slice(start, end)
+    vm.new_text(move part)?
+}
+
+priv fn rxs_split(mut vm: Vm, rx: Value, s: Value, arg: Value) -> Value needs { hb.Host } fails { Stop } {
+    let clone = rxs_clone(mut vm, rx, true)?
+    let list = vm.new_array([])?
+    vm.root(list)
+    let limit = if arg == UNDEF { std.u32.MAX } else { to_uint32(vm.to_number(arg)?) }
+    if limit == 0 { return list }
+    let size = vm.heap.text_len(s)
+    if size == 0 {
+        if regexp_exec(mut vm, clone.0, s)? == NULL { rxs_push(mut vm, list, s)? }
+        return list
+    }
+    let last = vm.key_of("lastIndex")?
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < size {
+        vm.tick()?
+        let mark = vm.roots.len()
+        defer vm.roots.truncate(mark)
+        vm.set(clone.0, last, Value.num(pos.to_f64()), true)?
+        let result = regexp_exec(mut vm, clone.0, s)?
+        vm.root(result)
+        let end = if result == NULL { start } else { std.num.min(size, rxs_length(mut vm, clone.0, last)?) }
+        if end == start {
+            pos = rxs_advance(mut vm, s, pos, clone.1)
+            continue
+        }
+        let piece = rxs_slice(mut vm, s, start, pos)?
+        rxs_push(mut vm, list, piece)?
+        if vm.heap.length(list.id()) == limit { return list }
+        let len = vm.array_len(result)?
+        for i in 1..len {
+            vm.tick()?
+            let key = vm.array_index_key(i)?
+            let value = vm.get(result, key)?
+            rxs_push(mut vm, list, value)?
+            if vm.heap.length(list.id()) == limit { return list }
+        }
+        start = end
+        pos = end
+    }
+    let tail = rxs_slice(mut vm, s, start, size)?
+    rxs_push(mut vm, list, tail)?
+    list
+}
+
+// Build ropes through the heap so repeated prefix/suffix substitutions respect
+// string and memory limits. Reuse a whole input rather than copying its units.
+priv fn rxs_append(mut vm: Vm, out: Value, text: Value, start: u64, end: u64) -> Value fails { Stop } {
+    if start >= end { return out }
+    let part = if start == 0 && end == vm.heap.text_len(text) { text } else { rxs_slice(mut vm, text, start, end)? }
+    vm.join(out, part)?
+}
+
+priv fn rxs_substitute(mut vm: Vm, s: Value, pos: u64, captures: [Value], groups: Value, rep: Value) -> Value needs { hb.Host } fails { Stop } {
+    let named = if groups == UNDEF { UNDEF } else { vm.to_object(groups)? }
+    vm.root(named)
+    let end = pos + vm.heap.text_len(captures[0])
+    let len = vm.heap.text_len(rep)
+    let out = vm.key_text(K_EMPTY)
+    let literal: u64 = 0
+    let i: u64 = 0
+    let no_close = false
+    while i + 1 < len {
+        if vm.text(rep).unit(i) != '$' { i += 1; continue }
+        let token = vm.text(rep).unit(i + 1)
+        out = rxs_append(mut vm, out, rep, literal, i)?
+        literal = i
+        i += 2
+        if token == '$' {
+            literal += 1
+            continue
+        } else if token == '&' {
+            out = vm.join(out, captures[0])?
+        } else if token == '`' {
+            out = rxs_append(mut vm, out, s, 0, pos)?
+        } else if token == '\'' {
+            let size = vm.heap.text_len(s)
+            out = rxs_append(mut vm, out, s, end, size)?
+        } else if token >= '0' && token <= '9' {
+            // $01 can refer to capture 1; $12 falls back to capture 1 followed by "2".
+            let n = (token - '0').to_u64()
+            if i < len {
+                let c = vm.text(rep).unit(i)
+                if c >= '0' && c <= '9' {
+                    let pair = n * 10 + (c - '0').to_u64()
+                    if pair > 0 && pair < captures.len() { n = pair; i += 1 }
+                }
+            }
+            if n == 0 || n >= captures.len() { continue }
+            if captures[n] != UNDEF { out = vm.join(out, captures[n])? }
+        } else if token == '<' && named != UNDEF && !no_close {
+            let close = i
+            while close < len && vm.text(rep).unit(close) != '>' { close += 1 }
+            if close == len { no_close = true; continue }
+            let name = vm.text(rep).slice(i, close)
+            let key = vm.key_of_text(move name)?
+            let mark = vm.roots.len()
+            defer vm.roots.truncate(mark)
+            vm.root(out)
+            vm.tick()?
+            let capture = vm.get(named, key)?
+            if capture != UNDEF {
+                let text = rxs_string(mut vm, capture)?
+                out = vm.join(out, text)?
+            }
+            i = close + 1
+        } else { continue }
+        literal = i
+    }
+    rxs_append(mut vm, out, rep, literal, len)?
+}
+
+priv fn rxs_replace(mut vm: Vm, rx: Value, s: Value, replacement: Value) -> Value needs { hb.Host } fails { Stop } {
+    let functional = vm.is_callable(replacement)
+    let rep = if functional { replacement } else { rxs_string(mut vm, replacement)? }
+    vm.root(rep)
+    let results = rxs_collect(mut vm, rx, s, true)?
+    if results == NULL { return s }
+    let index = vm.key_of("index")?
+    let groups_key = vm.key_of("groups")?
+    let size = vm.heap.text_len(s)
+    let next: u64 = 0
+    let out = vm.key_text(K_EMPTY)
+    for j in 0..vm.heap.length(results.id()).to_u64() {
+        vm.tick()?
+        let mark = vm.roots.len()
+        defer vm.roots.truncate(mark)
+        vm.root(out)
+        let result = rxs_item(vm, results, j)
+        let len = vm.array_len(result)?
+        let v = vm.get(result, Key { raw: INDEX_BIT })?
+        let matched = rxs_string(mut vm, v)?
+        vm.root(matched)
+        let pos = std.num.min(size, rxs_length(mut vm, result, index)?)
+        let args: Vec<Value> = [matched]
+        // Templates can only reference $1..$99. Still observe every capture and
+        // groups getter before checking the final argument count for a callback.
+        let keep = if functional { RXS_ARG_LIMIT } else { 100 }
+        for i in 1..len {
+            vm.tick()?
+            let key = vm.array_index_key(i)?
+            let item = vm.get(result, key)?
+            let capture = if item == UNDEF { UNDEF } else { rxs_string(mut vm, item)? }
+            if i >= vm.heap.limit / std.mem.size_of<Value>() { fail vm.full() }
+            if i < keep {
+                vm.root(capture)
+                args.push(capture)
+            }
+        }
+        let groups = vm.get(result, groups_key)?
+        vm.root(groups)
+        let value = if functional {
+            args.push(Value.num(pos.to_f64()))
+            args.push(s)
+            if groups != UNDEF { args.push(groups) }
+            if args.len() > RXS_ARG_LIMIT { fail vm.error(.Range, "too many arguments in function call (only 65534 allowed)") }
+            let returned = vm.call(rep, UNDEF, args)?
+            rxs_string(mut vm, returned)?
+        } else { rxs_substitute(mut vm, s, pos, args, groups, rep)? }
+        // Overlapping matches from custom exec still cause all observable conversions.
+        if pos >= next {
+            out = rxs_append(mut vm, out, s, next, pos)?
+            out = vm.join(out, value)?
+            next = pos + vm.heap.text_len(matched)
+        }
+    }
+    rxs_append(mut vm, out, s, next, size)?
+}

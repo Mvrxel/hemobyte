@@ -36,6 +36,30 @@ test "scripts share globals, and an error leaves the Vm usable" {
     }
 }
 
+test "a script that fails to compile leaves nothing behind but its error text" {
+    let big = std.bytes.Bytes.new()
+    for i in 0..5000 { big.push_str("function f$i(a) { return a.p$i }\n") }
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { memory_bytes: 1000000, gc_stress })
+            let _ = vm.eval(std.bytes.of_str("function add(n) { return n + 1 }"), "old.js", false)?
+            let codes = vm.codes.len()
+            let sites = vm.sites.len()
+            let first = try vm.eval(std.bytes.of_str("ok;\n  let = ;"), "first.js", false)
+            let second = try vm.eval(std.bytes.of_str("function g(a) { return a.b }; var ;"), "second.js", false)
+            // Loading runs out of memory after many of the functions are ready.
+            for _ in 0..3 { assert failure(mut vm, std.text.from_utf8_lossy(big.view_of())) == "InternalError: out of memory\n    at t.js:1:1" }
+            assert first is .Err(e) && vm.describe(e).ends_with("\n    at first.js:2:9")
+            assert second is .Err(e) && vm.describe(e).ends_with("\n    at second.js:1:35")
+            assert vm.scripts.len() == 1 && vm.codes.len() == codes && vm.sites.len() == sites
+            assert vm.eval(std.bytes.of_str("add(41)"), "a.js", false)? == hb.Value.int(42i32)
+            let _ = vm.eval(std.bytes.of_str("function late() { nothing }\nprint(add.name, add(1))"), "b.js", false)?
+            assert Captured.take() == std.bytes.of_str("add 2\n")
+            assert failure(mut vm, "late()").contains("at late (b.js:1:19)\n    at <eval> (t.js:1:")
+        }
+    }
+}
+
 test "a step limit stops code that catches everything, and each eval gets a new budget" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { steps: 1000 })
@@ -65,5 +89,33 @@ test "values reachable only from closures, frames and handlers survive a collect
         "#
         let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
         assert Captured.take() == std.bytes.of_str("i0k11;i1k12;i2k13;k1102t3\n")
+    }
+}
+
+test "iteration keeps the cached next, captured bindings and pending completions live during close" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            function run(fail) {
+                const source = { [Symbol.iterator]() {
+                    let n = 0;
+                    return {
+                        get next() { return () => ({ value: { id: ++n } }); },
+                        return() { let tmp = { x: n }; if (fail) throw tmp; return tmp; }
+                    };
+                } };
+                let first;
+                for (const v of source) {
+                    if (!first) { first = () => v.id; continue; }
+                    const result = { text: first() + ":" + v.id };
+                    if (fail) throw result;
+                    return result;
+                }
+            }
+            print(run(false).text);
+            try { run(true); } catch (e) { print(e.text); }
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "loop.js", false)?
+        assert Captured.take() == std.bytes.of_str("1:2\n1:2\n")
     }
 }

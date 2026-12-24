@@ -1,0 +1,76 @@
+/// Only a ticket and owned application data cross the asynchronous boundary.
+/// The VM keeps the promise and both resolving functions alive until completion.
+namespace hb
+
+@derive(Copy, Eq)
+pub struct HostTicket { priv vm: u64, priv slot: u32, priv gen: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum TicketError { WrongVm, Stale }
+
+@derive(Copy)
+pub enum HostReply { Resolve(Value), Reject(Value) }
+
+@derive(Copy)
+struct PendingCall {
+    promise: Value = UNDEF, resolve: Value = UNDEF, reject: Value = UNDEF
+    gen: u32 = 0, next: u32 = NO_ID
+}
+
+pub fn Vm.pending_count(vm: Vm) -> u32 { vm.heap.pending_count }
+
+/// Inside Host.call, queue the ticket with the request and return the promise to JS.
+/// Never publish a slot until all fallible allocation has succeeded.
+pub fn Vm.host_pending(mut vm: Vm) -> (Value, HostTicket) fails { Stop } {
+    if vm.pending_count() >= vm.limits.pending_calls { fail vm.error(.Range, "too many pending host calls") }
+    let promise = vm.promise_new()?
+    let (resolve, reject) = vm.promise_pair(promise)?
+    let slot = vm.heap.free_pending
+    if slot == NO_ID {
+        if vm.heap.pending.len() >= NO_ID.to_u64() { fail vm.full() }
+        Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.pending, 1u64) catch { _ => fail vm.full() }
+        slot = vm.heap.pending.len().to_u32()
+        vm.heap.pending.push(PendingCall {})
+    } else {
+        vm.heap.free_pending = vm.heap.pending[slot.to_u64()].next
+    }
+    let gen = vm.heap.pending[slot.to_u64()].gen
+    vm.heap.pending[slot.to_u64()] = PendingCall { promise, resolve, reject, gen }
+    vm.heap.pending_count += 1
+    (promise, HostTicket { vm: vm.heap.serial, slot, gen })
+}
+
+priv fn Heap.release_pending(mut h: Heap, slot: u32) {
+    let gen = h.pending[slot.to_u64()].gen
+    h.pending_count -= 1
+    // Retire the slot rather than letting an old ticket work again after wraparound.
+    if gen == std.u32.MAX { h.pending[slot.to_u64()] = PendingCall { gen }; return }
+    h.pending[slot.to_u64()] = PendingCall { gen: gen + 1, next: h.free_pending }
+    h.free_pending = slot
+}
+
+/// Discard outstanding requests without executing JS. Any guest references to their
+/// promises remain pending. To notify a guest of cancellation, reject its ticket instead.
+pub fn Vm.cancel_pending(mut vm: Vm) {
+    for i in 0u64..vm.heap.pending.len() {
+        if vm.heap.pending[i].promise != UNDEF { vm.heap.release_pending(i.to_u32()) }
+    }
+}
+
+/// Supply a live value from this VM. Resolving may run a `then` getter synchronously;
+/// the host decides when to run queued reactions with pump_jobs.
+pub fn Vm.host_settle(mut vm: Vm, ticket: HostTicket, reply: HostReply) needs { hb.Host } fails { TicketError, Stop } {
+    if ticket.vm != vm.heap.serial { fail TicketError.WrongVm }
+    let s = vm.heap.pending[ticket.slot.to_u64()]
+    if s.gen != ticket.gen || s.promise == UNDEF { fail TicketError.Stale }
+    let (callback, value) = match reply { .Resolve(x) => (s.resolve, x), .Reject(x) => (s.reject, x) }
+    let mark = vm.roots.len()
+    vm.root(s.promise); vm.root(s.resolve); vm.root(s.reject); vm.root(value)
+    vm.heap.release_pending(ticket.slot)
+    let result = try vm.call(callback, UNDEF, [value])
+    vm.roots.truncate(mark)
+    if result is .Err(stop) {
+        if stop is .Halt(_) { vm.cancel_pending() }
+        fail stop
+    }
+}

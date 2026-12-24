@@ -79,6 +79,7 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `iterator_prototype.js`, `iterator_receivers.js` | A reentrant `length` getter leaves the outer call able to read index 0 | The outer call throws `TypeError`; the read-only error also differs |
 | `loop_iterators.js` | Skips the deleted `b` in `for-in` | Visits `b` from the prototype |
 | `math_sum_precise.js` | Returns positive infinity when adding 125 ones to `-Number.MAX_VALUE` | Correctly rounds to `-Number.MAX_VALUE` |
+| `symbol-replace-limit.js` | Throws `RangeError` above 65,534 replacement callback arguments, including the position, input and optional groups | Calls the replacement with 65,535 arguments |
 | `system_modules.mjs` | `std` | `qjs:std` |
 
 Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding, and a block function named `arguments` need not replace the arguments object. Report these separately from agreement with `qjs`.

@@ -1,0 +1,493 @@
+/// Intrinsic Promise and its reactions. No call into guest code runs a checkpoint.
+namespace hb
+
+priv const PROMISE: u16 = 12u16 << 8u16
+priv const RESOLVER: u8 = 7
+priv const REJECTER: u8 = 8
+priv const FINALLY_OK: u8 = 9
+priv const FINALLY_ERR: u8 = 10
+priv const RESTORE: u8 = 11
+priv const RETHROW: u8 = 12
+priv const ALL_ELEMENT: u8 = 13
+priv const RACE: u8 = 15
+priv const ANY: u8 = 16
+priv const SETTLED: u8 = 17
+priv const SETTLED_REJECT: u8 = 18
+priv const CAPTURE_PAIR: u8 = 19
+
+pub fn promise_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.new_object(.Object, vm.protos.object)?
+    vm.jobs.proto = proto
+    let ctor = vm.constructor("Promise", 1, PROMISE, proto)?
+    vm.jobs.ctor = ctor
+    vm.native(ctor, "resolve", 1, PROMISE | 1)?
+    vm.native(ctor, "reject", 1, PROMISE | 2)?
+    vm.native(proto, "then", 2, PROMISE | 3)?
+    vm.native(proto, "catch", 1, PROMISE | 4)?
+    vm.native(proto, "finally", 1, PROMISE | 5)?
+    vm.native(ctor, "all", 1, PROMISE | 6)?
+    vm.native(ctor, "race", 1, PROMISE | RACE.to_u16())?
+    vm.native(ctor, "any", 1, PROMISE | ANY.to_u16())?
+    vm.native(ctor, "allSettled", 1, PROMISE | SETTLED.to_u16())?
+    vm.tag(proto, "Promise")?
+    let getter = vm.native_value("get [Symbol.species]", 0, PROMISE | 14)?
+    let _ = vm.heap.put_accessor(ctor.id(), K_SPECIES, getter, UNDEF, PF_CONFIG) catch {
+        Full {} => fail vm.error(.Internal, "out of memory")
+    }
+    vm.missing(ctor, ["try", "withResolvers"])?
+    let aggregate = vm.new_object(.Object, vm.protos.error)?
+    vm.jobs.aggregate_proto = aggregate
+    let error_ctor = vm.constructor("AggregateError", 2, PROMISE | 20, aggregate)?
+    if vm.heap.find_own(vm.protos.error.id(), K_CONSTRUCTOR) is .Some(base) {
+        let _ = vm.heap.set_proto(error_ctor.id(), base.value) catch { Full {} => fail vm.full() }
+    }
+    let name = vm.new_text(move Text.Latin1(std.bytes.of_str("AggregateError")))?
+    vm.constant(aggregate, "name", name, PF_METHOD)?
+    vm.constant(aggregate, "message", vm.key_text(K_EMPTY), PF_METHOD)?
+}
+
+/// Class.Promise owns a private vector, not guest-visible properties. Status is UNDEF
+/// while pending, TRUE on fulfillment, FALSE on rejection. After rejection the two
+/// reaction links double as prev/next in the unhandled list until the first handler.
+priv const STATUS: u64 = 0
+priv const RESULT: u64 = 1
+priv const FIRST: u64 = 2
+priv const LAST: u64 = 3
+priv const HANDLED: u64 = 4
+
+fn Vm.promise_new(mut vm: Vm) -> Value fails { Stop } {
+    vm.promise_with_proto(vm.jobs.proto)?
+}
+
+priv fn Vm.promise_with_proto(mut vm: Vm, proto: Value) -> Value fails { Stop } {
+    let p = try { vm.heap.add_array(proto, [UNDEF, UNDEF, UNDEF, UNDEF, FALSE])? }
+        catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    vm.heap.objs[p.id().to_u64()].class = .Promise
+    p
+}
+
+fn Vm.promise_status(vm: Vm, p: Value) -> Value { vm.heap.arrays[vm.job_data(p)][STATUS] }
+fn Vm.promise_result(vm: Vm, p: Value) -> Value { vm.heap.arrays[vm.job_data(p)][RESULT] }
+
+fn Vm.promise_handled(mut vm: Vm, p: Value) {
+    let d = vm.job_data(p)
+    if vm.heap.arrays[d][HANDLED] == TRUE { return }
+    vm.heap.arrays[d][HANDLED] = TRUE
+    if vm.heap.arrays[d][STATUS] != FALSE { return }
+    let prev = vm.heap.arrays[d][FIRST]
+    let next = vm.heap.arrays[d][LAST]
+    if prev == UNDEF { vm.jobs.rejected = next }
+    else { let i = vm.job_data(prev); vm.heap.arrays[i][LAST] = next }
+    if next == UNDEF { vm.jobs.last_rejected = prev }
+    else { let i = vm.job_data(next); vm.heap.arrays[i][FIRST] = prev }
+    vm.heap.arrays[d][FIRST] = UNDEF
+    vm.heap.arrays[d][LAST] = UNDEF
+}
+
+fn Vm.promise_settle(mut vm: Vm, p: Value, ok: bool, v: Value) {
+    let d = vm.job_data(p)
+    if vm.heap.arrays[d][STATUS] != UNDEF { return }
+    vm.heap.arrays[d][STATUS] = Value.bool(ok)
+    vm.heap.arrays[d][RESULT] = v
+    let first = vm.heap.arrays[d][FIRST]
+    if first != UNDEF {
+        let last = vm.heap.arrays[d][LAST]
+        vm.append_jobs(first, last)
+        vm.heap.arrays[d][FIRST] = UNDEF
+        vm.heap.arrays[d][LAST] = UNDEF
+    } else if !ok && vm.heap.arrays[d][HANDLED] == FALSE {
+        let prev = vm.jobs.last_rejected
+        if prev == UNDEF { vm.jobs.rejected = p }
+        else { let i = vm.job_data(prev); vm.heap.arrays[i][LAST] = p }
+        vm.heap.arrays[d][FIRST] = prev
+        vm.jobs.last_rejected = p
+    }
+}
+
+priv fn Vm.promise_failure(mut vm: Vm, p: Value, e: Stop) fails { Stop } {
+    match e { .Throw(reason) => vm.promise_settle(p, false, reason), .Halt(_) => { fail e } }
+}
+
+fn Vm.promise_then(mut vm: Vm, p: Value, yes: Value, no: Value) -> Value fails { Stop } {
+    let child = vm.promise_new()?
+    let node = vm.job_node([UNDEF, Value.int(JOB_REACTION), p, child, yes, no])?
+    vm.promise_attach(p, node)
+    child
+}
+
+/// Append to the source's pending list or, for a settled source, to the runnable FIFO.
+priv fn Vm.promise_attach(mut vm: Vm, p: Value, node: Value) {
+    vm.promise_handled(p)
+    let d = vm.job_data(p)
+    if vm.heap.arrays[d][STATUS] != UNDEF { vm.append_jobs(node, node) }
+    else {
+        let tail = vm.heap.arrays[d][LAST]
+        if tail == UNDEF { vm.heap.arrays[d][FIRST] = node }
+        else { let i = vm.job_data(tail); vm.heap.arrays[i][0] = node }
+        vm.heap.arrays[d][LAST] = node
+    }
+}
+
+priv fn Vm.promise_get(mut vm: Vm, o: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
+    let k = vm.key_of_text(move Text.Latin1(std.bytes.of_str(name)))?
+    vm.get(o, k)?
+}
+
+/// Read `then` once, synchronously, but run a callable then in its own job.
+fn Vm.promise_resolve(mut vm: Vm, p: Value, x: Value) needs { hb.Host } fails { Stop } {
+    if p == x {
+        let e = vm.error(.Type, "promise self resolution")
+        vm.promise_failure(p, e)?
+        return
+    }
+    if x.is_obj() {
+        vm.root(x)
+        let then = match try vm.promise_get(x, "then") {
+            .Ok(f) => f
+            .Err(e) => { vm.promise_failure(p, e)?; return }
+        }
+        if vm.is_callable(then) {
+            match try vm.job_node([UNDEF, Value.int(JOB_THENABLE), p, then, x]) {
+                .Ok(job) => vm.append_jobs(job, job)
+                .Err(e) => vm.promise_failure(p, e)?
+            }
+            return
+        }
+    }
+    vm.promise_settle(p, true, x)
+}
+
+@derive(Copy)
+priv struct PromiseCap { promise: Value, resolve: Value, reject: Value }
+
+/// The constructor can supply arbitrary functions, or even return a non-Promise object.
+/// Keep the capture executor alive across construction even if the constructor drops it.
+priv fn Vm.promise_capability(mut vm: Vm, ctor: Value) -> PromiseCap needs { hb.Host } fails { Stop } {
+    if ctor == vm.jobs.ctor {
+        let promise = vm.promise_new()?
+        let (resolve, reject) = vm.promise_pair(promise)?
+        vm.root(promise); vm.root(resolve); vm.root(reject)
+        return PromiseCap { promise, resolve, reject }
+    }
+    let exec = vm.promise_callback(CAPTURE_PAIR, [UNDEF, UNDEF])?
+    vm.root(exec)
+    let promise = vm.construct(ctor, ctor, [exec])?
+    vm.root(promise)
+    let i = vm.job_data(exec)
+    let resolve = vm.heap.funcs[i].bound[0]
+    let reject = vm.heap.funcs[i].bound[1]
+    if !vm.is_callable(resolve) || !vm.is_callable(reject) { fail vm.error(.Type, "not a function") }
+    PromiseCap { promise, resolve, reject }
+}
+
+priv fn Vm.promise_from(mut vm: Vm, ctor: Value, x: Value) -> Value needs { hb.Host } fails { Stop } {
+    if x.is_obj() && vm.class_of(x) == .Promise && vm.get(x, K_CONSTRUCTOR)? == ctor { return x }
+    if ctor == vm.jobs.ctor {
+        let p = vm.promise_new()?
+        vm.root(p)
+        vm.promise_resolve(p, x)?
+        return p
+    }
+    let cap = vm.promise_capability(ctor)?
+    let _ = vm.call(cap.resolve, UNDEF, [x])?
+    cap.promise
+}
+
+priv fn Vm.promise_species(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    let ctor = vm.get(receiver, K_CONSTRUCTOR)?
+    if ctor == UNDEF { return vm.jobs.ctor }
+    if !ctor.is_obj() { fail vm.error(.Type, "not an object") }
+    vm.root(ctor)
+    let species = vm.get(ctor, K_SPECIES)?
+    if species == UNDEF || species == NULL { return vm.jobs.ctor }
+    if !vm.is_constructor(species) { fail vm.error(.Type, "not a constructor") }
+    vm.root(species)
+    species
+}
+
+priv fn Vm.promise_callback(mut vm: Vm, index: u8, move captures: Vec<Value>) -> Value fails { Stop } {
+    let f = Func { code: NO_ID, native: PROMISE | index.to_u16(), cells: [], this: UNDEF, target: UNDEF, bound: move captures, home: UNDEF }
+    let cb = try { vm.heap.add_func(vm.protos.function, move f)? } catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    let length = if index == RESTORE || index == RETHROW { 0i32 } else if index == CAPTURE_PAIR { 2i32 } else { 1i32 }
+    vm.constant(cb, "length", Value.int(length), PF_CONFIG)?
+    let empty = vm.new_text(move Text.Latin1([]))?
+    vm.constant(cb, "name", empty, PF_CONFIG)?
+    cb
+}
+
+/// Both functions share one cell. Consume its promise before a getter can re-enter.
+/// A thenable job gets a fresh pair even though the original pair is already spent.
+fn Vm.promise_pair(mut vm: Vm, p: Value) -> (Value, Value) fails { Stop } {
+    let cell = try { vm.heap.add_cell(p)? } catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    let yes = vm.promise_callback(RESOLVER, [cell])?
+    let no = vm.promise_callback(REJECTER, [cell])?
+    (yes, no)
+}
+
+priv fn Vm.promise_complete(mut vm: Vm, f: Value, ok: bool, x: Value) needs { hb.Host } fails { Stop } {
+    let i = vm.heap.funcs[vm.job_data(f)].bound[0].id().to_u64()
+    let p = vm.heap.cells[i]
+    if p == UNDEF { return }
+    vm.root(p)
+    vm.heap.cells[i] = UNDEF
+    if ok { vm.promise_resolve(p, x)? } else { vm.promise_settle(p, false, x) }
+}
+
+priv fn Vm.promise_executor(mut vm: Vm, p: Value, f: Value, receiver: Value) needs { hb.Host } fails { Stop } {
+    let (yes, no) = vm.promise_pair(p)?
+    vm.root(no)
+    if (try vm.call(f, receiver, [yes, no])) is .Err(e) {
+        match e {
+            .Throw(reason) => vm.promise_complete(no, false, reason)?
+            .Halt(_) => { fail e }
+        }
+    }
+}
+
+fn Vm.promise_job(mut vm: Vm, d: u64) needs { hb.Host } fails { Stop } {
+    let source = vm.heap.arrays[d][2]
+    if vm.heap.arrays[d][1] == Value.int(JOB_THENABLE) {
+        let then = vm.heap.arrays[d][3]
+        let receiver = vm.heap.arrays[d][4]
+        vm.promise_executor(source, then, receiver)?
+        return
+    }
+    let child = vm.heap.arrays[d][3]
+    let ok = vm.promise_status(source) == TRUE
+    let v = vm.promise_result(source)
+    let handler = if ok { vm.heap.arrays[d][4] } else { vm.heap.arrays[d][5] }
+    if vm.is_callable(handler) {
+        match try vm.call(handler, UNDEF, [v]) {
+            .Ok(x) => { ok = true; v = x }
+            .Err(.Throw(x)) => { ok = false; v = x }
+            .Err(.Halt(h)) => { fail Stop.Halt(h) }
+        }
+    }
+    if child == UNDEF {
+        let callback = if ok { vm.heap.arrays[d][6] } else { vm.heap.arrays[d][7] }
+        let _ = vm.call(callback, UNDEF, [v])?
+    } else if ok { vm.promise_resolve(child, v)? }
+    else { vm.promise_settle(child, false, v) }
+}
+
+priv fn Vm.invoke_then(mut vm: Vm, receiver: Value, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
+    let then = vm.promise_get(receiver, "then")?
+    vm.call(then, receiver, args)?
+}
+
+priv fn Vm.finally_handler(mut vm: Vm, ctor: Value, f: Value, x: Value, ok: bool) -> Value needs { hb.Host } fails { Stop } {
+    let cleanup = vm.call(f, UNDEF, [])?
+    vm.root(cleanup)
+    let gate = vm.promise_from(ctor, cleanup)?
+    let restore = vm.promise_callback(if ok { RESTORE } else { RETHROW }, [x])?
+    vm.root(restore)
+    vm.invoke_then(gate, [restore])?
+}
+
+/// Promise.any uses the intrinsic prototype directly, even after the global is replaced.
+priv fn Vm.aggregate_failure(mut vm: Vm, values: Value) -> Value fails { Stop } {
+    let error = vm.new_object(.Error, vm.jobs.aggregate_proto)?
+    vm.constant(error, "errors", values, PF_METHOD)?
+    error
+}
+
+priv fn Vm.aggregate_error(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let fallback = vm.jobs.aggregate_proto
+    let proto = vm.new_proto(c.new_target, fallback)?
+    let error = vm.new_error(proto, .None)?
+    vm.root(error)
+    let message = vm.arg(c, 1)
+    if message != UNDEF {
+        let s = vm.to_string(message)?
+        vm.constant(error, "message", s, PF_METHOD)?
+    }
+    let options = vm.arg(c, 2)
+    if options.is_obj() {
+        let key = vm.key_of("cause")?
+        if vm.has(options, key)? {
+            let cause = vm.get(options, key)?
+            vm.put(error, key, cause, PF_METHOD)?
+        }
+    }
+    let values = vm.new_array([])?
+    vm.root(values)
+    let input = vm.arg(c, 0)
+    let it = vm.iter_open(input)?
+    let index = 0u64
+    while true {
+        let .Some(x) = vm.iter_next(it)? else { break }
+        let mark = vm.roots.len()
+        vm.root(x)
+        vm.tick()?
+        let key = vm.array_index_key(index) catch { e => fail vm.iter_close_throw(it, e) }
+        let _ = vm.define(values, key, x, PF_DATA) catch { e => fail vm.iter_close_throw(it, e) }
+        vm.roots.truncate(mark)
+        index += 1
+    }
+    vm.constant(error, "errors", values, PF_METHOD)?
+    error
+}
+
+/// Shared [remaining, values, resolve, reject, kind]. One extra count belongs
+/// to the iterator: a user-defined then may call its handler before iteration ends.
+priv fn Vm.all_done(mut vm: Vm, state: Value) needs { hb.Host } fails { Stop } {
+    let d = vm.job_data(state)
+    let remaining = vm.heap.arrays[d][0].as_num() - 1.0
+    vm.heap.arrays[d][0] = Value.num(remaining)
+    if remaining == 0.0 {
+        let values = vm.heap.arrays[d][1]
+        let any = vm.heap.arrays[d][4].as_int() == ANY.to_i32()
+        let callback = if any { vm.heap.arrays[d][3] } else { vm.heap.arrays[d][2] }
+        let result = if any { vm.aggregate_failure(values)? } else { values }
+        let _ = vm.call(callback, UNDEF, [result])?
+    }
+}
+
+priv fn Vm.all_element(mut vm: Vm, f: Value, x: Value, rejected: bool) needs { hb.Host } fails { Stop } {
+    let i = vm.job_data(f)
+    let cell = vm.heap.funcs[i].bound[0].id().to_u64()
+    let state = vm.heap.cells[cell]
+    if state == UNDEF { return }
+    vm.root(state)
+    vm.heap.cells[cell] = UNDEF
+    let index = vm.heap.funcs[i].bound[1].as_num().to_u64()
+    let d = vm.job_data(state)
+    let values = vm.heap.arrays[d][1]
+    let value = x
+    if vm.heap.arrays[d][4].as_int() == SETTLED.to_i32() {
+        value = vm.new_object(.Object, vm.protos.object)?
+        vm.root(value)
+        let status = if rejected { "rejected" } else { "fulfilled" }
+        let s = vm.new_text(move Text.Latin1(std.bytes.of_str(status)))?
+        vm.constant(value, "status", s, PF_DATA)?
+        vm.constant(value, if rejected { "reason" } else { "value" }, x, PF_DATA)?
+    }
+    let k = vm.array_index_key(index)?
+    let _ = vm.define(values, k, value, PF_DATA)?
+    vm.all_done(state)?
+}
+
+priv fn Vm.all_add(mut vm: Vm, state: Value, ctor: Value, resolve: Value, x: Value, index: u32) needs { hb.Host } fails { Stop } {
+    vm.root(x)
+    vm.tick()?
+    if index == std.u32.MAX { fail vm.error(.Range, "too many promise elements") }
+    let p = vm.call(resolve, ctor, [x])?
+    vm.root(p)
+    let d = vm.job_data(state)
+    let kind = vm.heap.arrays[d][4].as_int().to_u8()
+    let yes = vm.heap.arrays[d][2]
+    let no = vm.heap.arrays[d][3]
+    if kind != RACE {
+        // allSettled's two callbacks must claim the same slot, even on a hostile thenable.
+        let cell = vm.heap.add_cell(state) catch { Full {} => fail vm.full() }
+        let slot = Value.num(index.to_f64())
+        let record = vm.promise_callback(ALL_ELEMENT, [cell, slot])?
+        vm.root(record)
+        if kind == ANY { no = record } else { yes = record }
+        if kind == SETTLED {
+            no = vm.promise_callback(SETTLED_REJECT, [cell, slot])?
+            vm.root(no)
+        }
+        let count = vm.heap.arrays[d][0].as_num()
+        vm.heap.arrays[d][0] = Value.num(count + 1.0)
+    }
+    let _ = vm.invoke_then(p, [yes, no])?
+}
+
+priv fn Vm.all_iterate(mut vm: Vm, kind: u8, ctor: Value, cap: PromiseCap, input: Value) needs { hb.Host } fails { Stop } {
+    let resolve = vm.promise_get(ctor, "resolve")?
+    if !vm.is_callable(resolve) { fail vm.error(.Type, "not a function") }
+    vm.root(resolve)
+    let it = vm.iter_open(input)?
+    let values = if kind == RACE { UNDEF } else { vm.new_array([])? }
+    let state = vm.job_node([Value.int(1), values, cap.resolve, cap.reject, Value.int(kind.to_i32())])?
+    vm.root(state)
+    let mark = vm.roots.len()
+    let index = 0u32
+    while true {
+        let .Some(x) = vm.iter_next(it)? else { break }
+        if (try vm.all_add(state, ctor, resolve, x, index)) is .Err(e) { fail vm.iter_close_throw(it, e) }
+        vm.roots.truncate(mark)
+        index += 1
+    }
+    if kind != RACE { vm.all_done(state)? }
+}
+
+priv fn Vm.promise_combine(mut vm: Vm, kind: u8, ctor: Value, input: Value) -> Value needs { hb.Host } fails { Stop } {
+    let cap = vm.promise_capability(ctor)?
+    if (try vm.all_iterate(kind, ctor, cap, input)) is .Err(e) {
+        let .Throw(reason) = e else { fail e }
+        let _ = vm.call(cap.reject, UNDEF, [reason])?
+    }
+    cap.promise
+}
+
+pub fn promise_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let x = vm.arg(c, 0)
+    if (index == 1 || index == 2 || index == 6 || index == RACE || index == ANY || index == SETTLED) && !c.this.is_obj() {
+        fail vm.error(.Type, "not an object")
+    }
+    match index {
+        0 => {
+            if c.new_target == UNDEF { fail vm.error(.Type, "must be called with new") }
+            if !vm.is_callable(x) { fail vm.error(.Type, "not a function") }
+            let fallback = vm.jobs.proto
+            let proto = vm.new_proto(c.new_target, fallback)?
+            let p = vm.promise_with_proto(proto)?
+            vm.root(p)
+            vm.promise_executor(p, x, UNDEF)?
+            p
+        }
+        1 => vm.promise_from(c.this, x)?
+        2 => {
+            if c.this == vm.jobs.ctor { let p = vm.promise_new()?; vm.promise_settle(p, false, x); return p }
+            let cap = vm.promise_capability(c.this)?
+            let _ = vm.call(cap.reject, UNDEF, [x])?
+            cap.promise
+        }
+        3 => {
+            if !c.this.is_obj() || vm.class_of(c.this) != .Promise { fail vm.error(.Type, "Promise object expected") }
+            let ctor = vm.promise_species(c.this)?
+            let no = vm.arg(c, 1)
+            if ctor == vm.jobs.ctor { return vm.promise_then(c.this, x, no)? }
+            let cap = vm.promise_capability(ctor)?
+            let node = vm.job_node([UNDEF, Value.int(JOB_REACTION), c.this, UNDEF, x, no, cap.resolve, cap.reject])?
+            vm.promise_attach(c.this, node)
+            cap.promise
+        }
+        4 => vm.invoke_then(c.this, [UNDEF, x])?
+        5 => {
+            if !c.this.is_obj() { fail vm.error(.Type, "not an object") }
+            let ctor = vm.promise_species(c.this)?
+            if !vm.is_callable(x) { return vm.invoke_then(c.this, [x, x])? }
+            let yes = vm.promise_callback(FINALLY_OK, [x, ctor])?
+            let no = vm.promise_callback(FINALLY_ERR, [x, ctor])?
+            vm.root(yes); vm.root(no)
+            vm.invoke_then(c.this, [yes, no])?
+        }
+        6 | 15 | 16 | 17 => vm.promise_combine(index, c.this, x)?
+        7 | 8 => { vm.promise_complete(c.callee, index == RESOLVER, x)?; UNDEF }
+        9 | 10 => {
+            let i = vm.job_data(c.callee)
+            let f = vm.heap.funcs[i].bound[0]
+            let ctor = vm.heap.funcs[i].bound[1]
+            vm.finally_handler(ctor, f, x, index == FINALLY_OK)?
+        }
+        11 => vm.heap.funcs[vm.job_data(c.callee)].bound[0]
+        12 => { fail Stop.Throw(vm.heap.funcs[vm.job_data(c.callee)].bound[0]) }
+        13 | 18 => { vm.all_element(c.callee, x, index == SETTLED_REJECT)?; UNDEF }
+        14 => c.this
+        19 => {
+            let i = vm.job_data(c.callee)
+            if vm.heap.funcs[i].bound[0] != UNDEF || vm.heap.funcs[i].bound[1] != UNDEF {
+                fail vm.error(.Type, "resolving function already set")
+            }
+            let reject = vm.arg(c, 1)
+            vm.heap.funcs[i].bound[0] = x
+            vm.heap.funcs[i].bound[1] = reject
+            UNDEF
+        }
+        20 => vm.aggregate_error(c)?
+        _ => { fail vm.unsupported("Promise method") }
+    }
+}

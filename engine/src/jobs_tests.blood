@@ -1,0 +1,146 @@
+namespace hb
+
+layer hb.JobTestHost: hb.Host {
+    fn write(stream: u8, bytes: [u8]) { let _ = (stream, bytes.len()) }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { let _ = (specifier.len(), referrer.len()); .None }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let x = vm.arg(c, 0)
+        match id {
+            0 => x
+            1 => { fail Stop.Throw(x) }
+            2 => { fail Stop.Halt(.Steps) }
+            3 => {
+                provide { hb.JobTestHost } { assert (try vm.pump_jobs(1)).is_err() }
+                vm.queue_job(x, [x])?
+                UNDEF
+            }
+            4 => {
+                let no = vm.arg(c, 1)
+                provide { hb.JobTestHost } {
+                    let _ = vm.call(x, UNDEF, [Value.int(42)])?
+                    let _ = vm.call(no, UNDEF, [Value.int(-1)])?
+                }
+                fail Stop.Throw(Value.int(-2))
+            }
+            5 => {
+                provide { hb.JobTestHost } {
+                    let _ = vm.call(x, UNDEF, [Value.int(61)])?
+                    let _ = vm.call(x, UNDEF, [Value.int(55)])?
+                }
+                UNDEF
+            }
+            _ => { fail Stop.Halt(.Internal) }
+        }
+    }
+}
+
+/// Fuel belongs to the eval and its subsequent job slices.
+fn job_test_vm(steps: u64) -> Vm needs { hb.Host } fails { EvalError } {
+    let vm = Vm.new(Limits { steps, gc_stress: true })
+    let _ = vm.eval([], "jobs.js", false)?
+    vm
+}
+
+fn Vm.job_test_fn(mut vm: Vm, id: u32) -> Value needs { hb.Host } fails { Stop } {
+    let name = "job$id"
+    vm.host_fn(name, 1, id)?
+    let global = vm.global_object
+    let key = vm.key_of_text(move Text.Latin1(std.bytes.of_str(name)))?
+    vm.get(global, key)?
+}
+
+test "jobs: a slice counts reactions, including missing handlers, in FIFO order" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let p = vm.promise_new()?
+        let a = vm.promise_then(p, UNDEF, UNDEF)?
+        let b = vm.promise_then(p, UNDEF, UNDEF)?
+        let nested = vm.promise_then(a, UNDEF, UNDEF)?
+        vm.promise_settle(p, true, Value.int(21))
+        let late = vm.promise_then(p, UNDEF, UNDEF)?
+        for v in [a, b, late, nested] { vm.root(v) }
+        let mark = vm.roots.len()
+        assert vm.pump_jobs(0)? == JobSlice { ran: 0, more: true }
+        for v in [a, b, late, nested] {
+            assert vm.promise_status(v) == UNDEF
+            let slice = vm.pump_jobs(1)?
+            assert slice.ran == 1 && slice.more == (v != nested)
+            assert vm.promise_status(v) == TRUE && vm.promise_result(v) == Value.int(21)
+            assert vm.roots.len() == mark
+        }
+        assert vm.pump_jobs(8)? == JobSlice { ran: 0, more: false }
+    }
+}
+
+test "jobs: recursive pumping is refused and replenishing work yields" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let repeat = vm.job_test_fn(3)?
+        vm.queue_job(repeat, [repeat])?
+        assert vm.pump_jobs(3)? == JobSlice { ran: 3, more: true }
+        assert vm.pump_jobs(5)? == JobSlice { ran: 5, more: true }
+    }
+}
+
+test "jobs: a raw callback throw consumes only that job and restores the pump" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let throwing = vm.job_test_fn(1)?
+        let p = vm.promise_new()?
+        vm.root(p)
+        let mark = vm.roots.len()
+        let (resolve, _) = vm.promise_pair(p)?
+        vm.queue_job(throwing, [Value.int(13)])?
+        vm.queue_job(resolve, [Value.int(71)])?
+        let .Err(.Thrown(x)) = try vm.pump_jobs(2) else { assert false; return }
+        assert x == Value.int(13) && vm.roots.len() == mark && vm.promise_status(p) == UNDEF
+        assert vm.pump_jobs(2)? == JobSlice { ran: 1, more: false }
+        assert vm.promise_result(p) == Value.int(71)
+    }
+}
+
+test "jobs: a halt in a handler is never a rejection" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let stop = vm.job_test_fn(2)?
+        let p = vm.promise_new()?
+        let child = vm.promise_then(p, stop, UNDEF)?
+        vm.root(child)
+        vm.promise_settle(p, true, TRUE)
+        let .Err(.Halted(h)) = try vm.run_jobs() else { assert false; return }
+        assert h == .Steps && vm.promise_status(child) == UNDEF && !vm.jobs.running
+    }
+}
+
+test "jobs: each dequeue checks fuel before removing the next reaction" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(1)?
+        let p = vm.promise_new()?
+        let first = vm.promise_then(p, UNDEF, UNDEF)?
+        let second = vm.promise_then(p, UNDEF, UNDEF)?
+        vm.root(first); vm.root(second)
+        vm.promise_settle(p, true, Value.int(12))
+        assert vm.pump_jobs(0)? == JobSlice { ran: 0, more: true }
+        let .Err(.Halted(h)) = try vm.pump_jobs(2) else { assert false; return }
+        assert h == .Steps && !vm.jobs.running
+        assert vm.promise_status(first) == TRUE && vm.promise_status(second) == UNDEF
+        assert vm.pump_jobs(0)?.more
+    }
+}
+
+test "jobs: pending cycles die, queued nodes keep their source, child and value" {
+    let vm = Vm.new(Limits { gc_stress: true })
+    let dead = vm.promise_new()?
+    let orphan = vm.promise_then(dead, UNDEF, UNDEF)?
+    let p = vm.promise_new()?
+    let child = vm.promise_then(p, UNDEF, UNDEF)?
+    let result = vm.new_object(.Object, NULL)?
+    vm.promise_settle(p, true, result)
+    vm.heap.begin()
+    vm.jobs.mark(mut vm.heap)
+    vm.heap.finish()
+    assert !vm.heap.is_live(dead) && !vm.heap.is_live(orphan)
+    assert vm.heap.is_live(p) && vm.heap.is_live(child) && vm.heap.is_live(result)
+}

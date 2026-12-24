@@ -1,0 +1,235 @@
+namespace hb
+
+priv fn Vm.test_method(mut vm: Vm, receiver: Value, name: str, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
+    let key = vm.key_of_text(move Text.Latin1(std.bytes.of_str(name)))?
+    let f = vm.get(receiver, key)?
+    let result = vm.call(f, receiver, args)?
+    vm.root(result)
+    result
+}
+
+test "Promise: constructor runs now and ignores reject and throw after resolve" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let ctor = vm.jobs.ctor
+        let executor = vm.job_test_fn(4)?
+        assert (try vm.call(ctor, UNDEF, [executor])).is_err()
+        assert (try vm.construct(ctor, ctor, [NULL])).is_err()
+        let p = vm.construct(ctor, ctor, [executor])?
+        vm.root(p)
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == Value.int(42)
+        assert vm.test_method(ctor, "resolve", [p])? == p
+        let rejected = vm.test_method(ctor, "reject", [p])?
+        assert rejected != p && vm.promise_status(rejected) == FALSE && vm.promise_result(rejected) == p
+    }
+}
+
+test "Promise: the resolving pair is spent before a then getter re-enters reject" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let p = vm.promise_new()?
+        vm.root(p)
+        let (yes, no) = vm.promise_pair(p)?
+        let obj = vm.new_object(.Object, NULL)?
+        let key = vm.key_of_text(move Text.Latin1(std.bytes.of_str("then")))?
+        assert vm.heap.put_accessor(obj.id(), key, no, UNDEF, PF_CONFIG)?
+        let _ = vm.call(yes, UNDEF, [obj])?
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == obj
+        assert vm.jobs.head == UNDEF
+    }
+}
+
+test "Promise: thenable calls are jobs, using a fresh resolving pair" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let then = vm.job_test_fn(4)?
+        let obj = vm.new_object(.Object, NULL)?
+        vm.constant(obj, "then", then, PF_DATA)?
+        let p = vm.promise_new()?
+        vm.root(p)
+        let (yes, no) = vm.promise_pair(p)?
+        vm.root(no)
+        let _ = vm.call(yes, UNDEF, [obj])?
+        let _ = vm.call(no, UNDEF, [Value.int(19)])?
+        let child = vm.test_method(p, "then", [])?
+        assert vm.promise_status(p) == UNDEF
+        assert vm.pump_jobs(1)? == JobSlice { ran: 1, more: true }
+        assert vm.promise_status(p) == TRUE && vm.promise_result(p) == Value.int(42)
+        assert vm.promise_status(child) == UNDEF
+        vm.run_jobs()?
+        assert vm.promise_result(child) == Value.int(42)
+    }
+}
+
+test "Promise: handler throws reject the child, and a later catch can recover" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let throwing = vm.job_test_fn(1)?
+        let identity = vm.job_test_fn(0)?
+        let ctor = vm.jobs.ctor
+        let p = vm.test_method(ctor, "resolve", [Value.int(61)])?
+        let child = vm.test_method(p, "then", [throwing])?
+        let forwarded = vm.test_method(child, "then", [FALSE, NULL])?
+        assert vm.pump_jobs(2)? == JobSlice { ran: 2, more: false }
+        assert vm.jobs.rejected == forwarded && vm.promise_result(forwarded) == Value.int(61)
+        let recovered = vm.test_method(forwarded, "catch", [identity])?
+        vm.run_jobs()?
+        assert vm.promise_status(recovered) == TRUE && vm.promise_result(recovered) == Value.int(61)
+    }
+}
+
+test "Promise: unhandled rejections are reported in order only at the checkpoint" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let ctor = vm.jobs.ctor
+        let identity = vm.job_test_fn(0)?
+        let _ = vm.test_method(ctor, "reject", [Value.int(1)])?
+        let handled = vm.test_method(ctor, "reject", [Value.int(2)])?
+        let _ = vm.test_method(ctor, "reject", [Value.int(3)])?
+        let _ = vm.test_method(handled, "catch", [identity])?
+        assert vm.pump_jobs(5)? == JobSlice { ran: 1, more: false }
+        for expected in [1i32, 3i32] {
+            let .Err(.Thrown(x)) = try vm.run_jobs() else { assert false; return }
+            assert x == Value.int(expected)
+        }
+        vm.run_jobs()?
+    }
+}
+
+test "Promise: finally restores the value or reason unless cleanup throws" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let ok = vm.job_test_fn(0)?
+        let throwing = vm.job_test_fn(1)?
+        let ctor = vm.jobs.ctor
+        let yes = vm.test_method(ctor, "resolve", [Value.int(45)])?
+        let no = vm.test_method(ctor, "reject", [Value.int(67)])?
+        let keep = vm.test_method(yes, "finally", [ok])?
+        let propagate = vm.test_method(no, "finally", [ok])?
+        let override = vm.test_method(yes, "finally", [throwing])?
+        let _ = vm.test_method(propagate, "catch", [ok])?
+        let _ = vm.test_method(override, "catch", [ok])?
+        vm.run_jobs()?
+        assert vm.promise_status(keep) == TRUE && vm.promise_result(keep) == Value.int(45)
+        assert vm.promise_status(propagate) == FALSE && vm.promise_result(propagate) == Value.int(67)
+        assert vm.promise_status(override) == FALSE && vm.promise_result(override) == UNDEF
+    }
+}
+
+test "Promise: all preserves input order when the first element settles last" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let ctor = vm.jobs.ctor
+        let empty = vm.new_array([])?
+        let done = vm.test_method(ctor, "all", [empty])?
+        assert vm.promise_status(done) == TRUE && vm.heap.length(vm.promise_result(done).id()) == 0
+        let pending = vm.promise_new()?
+        vm.root(pending)
+        let input = vm.new_array([pending, Value.int(3)])?
+        let all = vm.test_method(ctor, "all", [input])?
+        vm.run_jobs()?
+        assert vm.promise_status(all) == UNDEF
+        vm.promise_settle(pending, true, Value.int(9))
+        vm.run_jobs()?
+        let values = vm.promise_result(all)
+        assert vm.promise_status(all) == TRUE && vm.heap.length(values.id()) == 2
+        assert vm.get(values, Key { raw: 0x8000_0000u32 })? == Value.int(9)
+        assert vm.get(values, Key { raw: 0x8000_0001u32 })? == Value.int(3)
+    }
+}
+
+test "Promise: all ignores duplicate synchronous callbacks before iteration finishes" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let ctor = vm.jobs.ctor
+        let identity = vm.job_test_fn(0)?
+        let twice = vm.job_test_fn(5)?
+        vm.constant(ctor, "resolve", identity, PF_METHOD)?
+        let sync = vm.new_object(.Object, NULL)?
+        vm.constant(sync, "then", twice, PF_DATA)?
+        let pending = vm.promise_new()?
+        vm.root(pending)
+        let input = vm.new_array([sync, pending])?
+        let all = vm.test_method(ctor, "all", [input])?
+        assert vm.promise_status(all) == UNDEF
+        vm.promise_settle(pending, true, Value.int(77))
+        vm.run_jobs()?
+        let result = vm.promise_result(all)
+        assert vm.promise_status(all) == TRUE
+        assert vm.get(result, Key { raw: 0x8000_0000u32 })? == Value.int(61)
+        assert vm.get(result, Key { raw: 0x8000_0001u32 })? == Value.int(77)
+    }
+}
+
+test "Promise: an empty race stays pending while any rejects and allSettled fulfills" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let ctor = vm.jobs.ctor
+        let empty = vm.new_array([])?
+        vm.root(empty)
+        let race = vm.test_method(ctor, "race", [empty])?
+        let any = vm.test_method(ctor, "any", [empty])?
+        let settled = vm.test_method(ctor, "allSettled", [empty])?
+        let .Err(.Thrown(error)) = try vm.run_jobs() else { assert false; return }
+        assert vm.promise_status(race) == UNDEF
+        assert vm.promise_status(any) == FALSE && vm.promise_result(any) == error
+        assert vm.promise_status(settled) == TRUE && vm.heap.length(vm.promise_result(settled).id()) == 0
+    }
+}
+
+test "Promise: allSettled shares one guard between the two callbacks for each input" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            Promise.resolve = x => x;
+            let finish, result;
+            const pending = new Promise(resolve => { finish = resolve });
+            Promise.allSettled([{ then(yes, no) { no(17); yes(18) } }, pending])
+              .then(items => { result = items });
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "start.js", false)?
+        vm.run_jobs()?
+        assert vm.eval(std.bytes.of_str("result"), "pending.js", false)? == UNDEF
+        let _ = vm.eval(std.bytes.of_str("finish(5)"), "finish.js", false)?
+        vm.run_jobs()?
+        let check = "result.length === 2 && result[0].reason === 17 && result[1].value === 5"
+        assert vm.eval(std.bytes.of_str(check), "result.js", false)? == TRUE
+    }
+}
+
+test "Promise: any collects reasons in input order using the original AggregateError" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            const original = AggregateError;
+            AggregateError = null;
+            let reject, result;
+            const first = new Promise((yes, no) => { reject = no });
+            Promise.any([first, Promise.reject(4)]).catch(e => { result = e });
+            Promise.resolve().then(() => reject(9));
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "start.js", false)?
+        vm.run_jobs()?
+        let check = "result.constructor === original && result.errors[0] === 9 && result.errors[1] === 4"
+        assert vm.eval(std.bytes.of_str(check), "check.js", false)? == TRUE
+    }
+}
+
+test "Promise: then keeps custom species callbacks alive after the constructor returns" {
+    provide { hb.JobTestHost } {
+        let vm = job_test_vm(0)?
+        let src = r#"
+            let result;
+            function Box(executor) {
+                executor(x => { result = x }, x => { result = -x });
+            }
+            const p = Promise.resolve(6);
+            p.constructor = { [Symbol.species]: Box };
+            const child = p.then(x => { throw x + 1 });
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "species.js", false)?
+        vm.run_jobs()?
+        let check = "result === -7 && child.constructor === Box"
+        assert vm.eval(std.bytes.of_str(check), "check.js", false)? == TRUE
+    }
+}

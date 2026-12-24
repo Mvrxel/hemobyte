@@ -1,0 +1,65 @@
+/// Emitter: synchronous for-of and for-in.
+namespace hb
+
+fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
+    if (n.flags & NF_ASYNC) != 0u16 { fail e.unsupported(n.at, "for await-of loops") }
+    let close = n.kind == .ForOf
+    let head = e.get(n.a)
+    let target = n.a
+    if head.kind == .Var {
+        let d = e.get(e.item(head.a, 0u32))
+        // Sloppy for (var x = init in source) runs init once, before source.
+        if d.b != NO_ID { e.declarator(d, head.op)? }
+        target = d.a
+    }
+
+    // A closure made by the subject must keep its own uninitialized loop bindings.
+    let iter = e.alloc()?
+    let mark = e.f.top
+    e.enter(scope)?
+    let source = e.value(n.b)?
+    e.at = n.at
+    e.op3(.IterOpen, iter, source, if close { 0u8 } else { 1u8 })
+    e.leave(scope)
+    e.f.top = mark
+
+    // Reuse done and value as the completion kind and payload when leaving the loop.
+    let k = e.alloc_many(2u32)?
+    let value = k + 1u8
+    if close { e.push_ctl(.Finally, k) }
+    e.push_loop()
+    let top = e.here()
+    let _ = e.op(.Poll, 0u8, 0u8, 0u8, 0i32)
+    e.op3(.IterNext, value, iter, k)
+    let exhausted = e.op(.JumpTrue, k, 0u8, 0u8, 0i32)
+
+    // A failed step does not close the iterator. Binding the value can itself throw.
+    let start = e.here()
+    let locals = e.f.top
+    e.enter(scope)?
+    e.target(target, value, head.kind == .Var)?
+    e.statement(n.c)?
+    e.leave(scope)
+    e.f.top = locals
+    e.at = n.at
+    e.jump_to(top)
+
+    if close {
+        e.handler(start, e.here(), value)
+        e.op3(.IterClose, iter, 1u8, 0u8)
+        e.op1(.Throw, value, 0i32)
+    }
+    // Same-loop continue goes straight to the next step. Break falls into close;
+    // returns and jumps past the loop arrive via the surrounding finally control.
+    e.pop_ctl(top)
+    if close {
+        let c = e.f.ctl.pop() ?? Ctl.empty()
+        if !c.entries.is_empty() {
+            e.op1(.LoadInt, k, C_NORMAL)
+            e.patch_all(c.entries, e.here())
+        }
+        e.op3(.IterClose, iter, 0u8, 0u8)
+        e.resume_exits(c)?
+    }
+    e.patch(exhausted)
+}

@@ -1,0 +1,134 @@
+namespace embed
+
+test "capture owns each write and drains both streams in order" {
+    provide { Capture } {
+        let source = std.bytes.of_str("line 1\n")
+        hb.Host.write(1u8, source)
+        source[5] = '2'
+        hb.Host.write(2u8, source)
+        let lines = Output.take()
+        assert lines.len() == 2u64
+        assert lines[0].stream == 1u8 && std.bytes.cmp(lines[0].bytes, "line 1\n") == .Equal
+        assert lines[1].stream == 2u8 && std.bytes.cmp(lines[1].bytes, "line 2\n") == .Equal
+        assert Output.take().is_empty()
+    }
+}
+
+test "example survives a callback error and interruption before draining JS output" {
+    provide { std.sys.Stdio.Capture, Capture } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000u64 })
+        assert run(mut vm)? == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("value: 42.0\ncaught: TypeError: expected numeric units\n")
+        assert out.ends_with("interrupted\ncaptured: before 6\ncaptured: after 7 49\n")
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "an alias keeps its full tool ID after replacement, including under GC stress" {
+    provide { Capture } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        vm.host_fn("quote", 1u32, QUOTE)?
+        let src = std.bytes.of_str("let saved = quote; saved.name === 'quote' && saved.length === 1")
+        assert vm.eval(move src, "save.js", false)? == hb.TRUE
+        vm.host_fn("quote", 0u32, 42u32)?  // same low bits as QUOTE
+        let bad = try vm.eval(std.bytes.of_str("try { quote({units: 1}) } catch (e) {}"), "bad.js", false)
+        assert bad is .Err(.Halted(.Unsupported { .. }))
+        let chain = std.bytes.of_str("let a = saved({units: 2.5}); saved({units: a.total}, 0).total")
+        assert vm.eval(move chain, "saved.js", false)?.as_num() == 122.5
+    }
+}
+
+test "a callback can reject non-data without invoking getters and JS can catch the error" {
+    provide { Capture } {
+        let vm = hb.Vm.new(hb.Limits {})
+        vm.host_fn("quote", 1u32, QUOTE)?
+        let src = r#"
+            function check(order) {
+                try { return quote(order).total } catch (e) { return e.name }
+            }
+            let reads = 0;
+            check({get units() { reads++; return 5 }}) === 'TypeError' && reads === 0 &&
+                check() === 'TypeError' && check({}) === 'TypeError' && check({units: NaN}) === 'RangeError' &&
+                check({units: -1}) === 'RangeError' && check({units: 10001}) === 'RangeError' &&
+                check({units: 0}) === 0 && check({units: 10000}) === 70000
+        "#
+        assert vm.eval(std.bytes.of_str(src), "validate.js", false)? == hb.TRUE
+    }
+}
+
+test "registration supports index names and unsigned lengths, rejects fixed globals and is not a constructor" {
+    provide { Capture } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let refused = try vm.host_fn("undefined", 1u32, QUOTE)
+        assert refused is .Err(.Throw(_))
+        vm.host_fn("17", 0xffff_ffffu32, QUOTE)?
+        let src = std.bytes.of_str("let f = globalThis[17]; undefined === void 0 && f.name === '17' && f.length === 4294967295 && f({units: 3}).total === 21")
+        assert vm.eval(move src, "metadata.js", false)? == hb.TRUE
+        let construct = try vm.eval(std.bytes.of_str("new f({units: 2})"), "construct.js", false)
+        assert construct is .Err(.Thrown(_))
+    }
+}
+
+test "registration propagates allocation failure" {
+    let vm = hb.Vm.new(hb.Limits { memory_bytes: 1u64 })
+    let result = try vm.host_fn("quote", 1u32, QUOTE)
+    assert result is .Err(.Throw(_))
+}
+
+test "eval returns the final expression and keeps globals local to one VM" {
+    provide { Capture } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let declaration = vm.eval(std.bytes.of_str("var units = 7;"), "setup.js", false)?
+        assert declaration == hb.UNDEF
+        let value = vm.eval(std.bytes.of_str("units / 2"), "calc.js", false)?
+        assert value.is_num() && value.as_num() == 3.5
+        let other = hb.Vm.new(hb.Limits {})
+        let unseen = try other.eval(std.bytes.of_str("units"), "other.js", false)
+        assert unseen is .Err(.Thrown(_))
+        assert Output.take().is_empty()
+    }
+}
+
+test "throw keeps preceding writes and assignments and allows another eval" {
+    provide { Capture } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str("var n = 4;"), "init.js", false)?
+        let script = std.bytes.of_str("print('old', n); n = 9; throw 'retry'; print('unreachable');")
+        let result = try vm.eval(move script, "update.js", false)
+        assert result is .Err(.Thrown(_))
+        if result is .Err(e) { assert vm.describe(e) == "\"retry\"" }
+        let value = vm.eval(std.bytes.of_str("console.log('new', n); n + 1"), "next.js", false)?
+        assert value.is_num() && value.as_num() == 10.0
+        let lines = Output.take()
+        assert lines.len() == 2u64
+        assert lines[0].stream == 1u8 && std.bytes.cmp(lines[0].bytes, "old 4\n") == .Equal
+        assert lines[1].stream == 1u8 && std.bytes.cmp(lines[1].bytes, "new 9\n") == .Equal
+    }
+}
+
+test "a lexical redeclaration fails before any output and leaves the binding intact" {
+    provide { Capture } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str("let rate = 5;"), "first.js", false)?
+        let bad = try vm.eval(std.bytes.of_str("print('early'); let rate = 8;"), "second.js", false)
+        assert bad.is_err()
+        if bad is .Err(e) { assert vm.describe(e).starts_with("SyntaxError:") }
+        assert Output.take().is_empty()
+        let value = vm.eval(std.bytes.of_str("rate"), "third.js", false)?
+        assert value.is_num() && value.as_num() == 5.0
+    }
+}
+
+test "step exhaustion halts the loop and the next eval gets fresh steps" {
+    provide { Capture } {
+        let vm = hb.Vm.new(hb.Limits { steps: 100u64 })
+        let loop_src = std.bytes.of_str("var i = 0; while (i < 10000) i = i + 1; print('finished');")
+        let stopped = try vm.eval(move loop_src, "long.js", false)
+        assert stopped is .Err(.Halted(.Steps))
+        assert Output.take().is_empty()
+        let short = std.bytes.of_str("var j = 0; while (j < 3) j = j + 1; j")
+        let value = vm.eval(move short, "short.js", false)?
+        assert value.is_num() && value.as_num() == 3.0
+    }
+}

@@ -37,6 +37,7 @@ UPSTREAM = {
     "proxy_for_in.js": ["stdout"],
     "stack_overflow.js": ["error_type"],
     "string_spread.js": ["stdout"],
+    "symbol-replace-limit.js": ["stdout"],
     "system_modules.mjs": ["exit", "stdout", "error"],
 }
 
