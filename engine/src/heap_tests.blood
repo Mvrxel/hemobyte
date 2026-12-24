@@ -246,6 +246,7 @@ test "collect: when nothing dies, the recomputed bytes equal the charged bytes" 
     h.charge(h.objs[o.id().to_u64()].slots.cap() * 8u64)?
     let _k = h.retain(p)?
     let _k2 = h.retain(o)?
+    let _k3 = h.retain(t)?                          // otherwise it dies once the rope is flat
     let charged = h.bytes
     collect(mut h, [])
     assert h.bytes == charged
@@ -802,6 +803,7 @@ test "weak: an entry lives as long as its key and keeps nothing alive for the ke
         h.collection_put(d, symbol, kept)?
         let live: Vec<Value> = [m, s]
         for i in 0u64..100u64 { if i % 3u64 == 0u64 { live.push(keys[i]) } }
+        live.push(symbol)
         collect(mut h, live)
         for i in 0u64..100u64 {
             let alive = i % 3u64 == 0u64
@@ -815,10 +817,13 @@ test "weak: an entry lives as long as its key and keeps nothing alive for the ke
             assert h.collection_get(d, k) is .None && h.collection_get(e, k) is .None
         }
         let charged = h.bytes
-        collect(mut h, [m, s])
+        collect(mut h, [m, s, symbol])
         assert h.bytes < charged && h.collections[d].size == 1u32 && h.collections[e].size == 0u32 && h.collections[e].entries.cap() == 0u64
+        assert h.collection_get(d, symbol) is .Some(v) && v == kept && h.is_live(kept)
+        collect(mut h, [m])
+        assert !h.is_live(kept) && h.collections[d].entries.cap() == 0u64 && h.collection_get(d, h.add_symbol(UNDEF)?) is .None
         collect(mut h, [])
-        assert !h.is_live(m) && !h.is_live(kept) && h.collections[d].entries.cap() == 0u64
+        assert !h.is_live(m)
     }
 }
 
@@ -870,9 +875,10 @@ test "weak: random graphs keep exactly what a repeated search reaches" {
         let all: Vec<Value> = []
         let edges: Vec<(u64, u64)> = []
         let weak: Vec<(u64, u64, u64)> = []      // map, key, value
-        for i in 0u64..n { all.push(if i % 4u64 == 0u64 { h.add_collection(.WeakMap, NULL)? } else { plain_object(mut h)? }) }
+        for i in 0u64..n { all.push(if i % 4u64 == 0u64 { h.add_collection(.WeakMap, NULL)? } else if i % 4u64 == 1u64 { h.add_symbol(UNDEF)? } else { plain_object(mut h)? }) }
         for _ in 0u64..pick(mut r, n) {
             let (a, b) = (pick(mut r, n), pick(mut r, n))
+            if all[a].is_sym() { continue }
             edges.push((a, b))
             link(mut h, all[a], all[b])
         }
@@ -900,5 +906,99 @@ test "weak: random graphs keep exactly what a repeated search reaches" {
                 assert if reached[w.1] { found is .Some(v) && v == all[w.2] } else { found is .None }
             }
         }
+    }
+}
+
+test "names: a property, a live string, a stored key, a value or a handle keeps one, and nothing else does" {
+    for stress in [false, true] {
+        let h = Heap.new(0u64)
+        h.stress = stress
+        let o = plain_object(mut h)?
+        let property = h.key(text(mut h, "property")?)?
+        let own = h.add_symbol(text(mut h, "own")?)?
+        let spelling = text(mut h, "spelling")?
+        let cached = h.key(spelling)?
+        let stored = h.key(text(mut h, "stored")?)?
+        let value = h.add_symbol(text(mut h, "value")?)?
+        let held = h.add_symbol(text(mut h, "held")?)?
+        let lost = h.key(text(mut h, "lost")?)?
+        let lost_symbol = h.add_symbol(text(mut h, "lost symbol")?)?
+        let _ = h.put_own(o.id(), property, value, PF_DATA)?
+        let _ = h.put_own(o.id(), own.sym_key(), TRUE, PF_DATA)?
+        let handle = h.retain(held)?
+        for _ in 0u32..2u32 {
+            h.begin()
+            h.mark_all([o, spelling])
+            h.mark_key(stored)
+            h.finish()
+        }
+        for (k, name) in [(property, "property"), (cached, "spelling"), (stored, "stored")] {
+            let v = h.key_value(k)?
+            assert units(mut h, v) == [c.to_u16() for c in std.bytes.of_str(name)] && h.key(text(mut h, name)?)? == k
+        }
+        for (v, name) in [(own, "own"), (value, "value"), (held, "held")] {
+            assert h.is_live(v) && units(mut h, h.description(v)) == [c.to_u16() for c in std.bytes.of_str(name)]
+        }
+        assert !h.is_live(lost_symbol) && h.marks.atoms.state[lost.raw.to_u64()] == 0u8
+        // Two new names take the free ids, unless ids are never reused.
+        let atoms = h.atoms.len()
+        let a = h.key(text(mut h, "new")?)?
+        let b = h.add_symbol(UNDEF)?
+        assert h.atoms.len() == (if stress { atoms + 2u64 } else { atoms }) && h.description(b) == UNDEF
+        assert h.find_own(o.id(), a) is .None && h.find_own(o.id(), b.sym_key()) is .None && h.key(text(mut h, "lost")?)? != a
+
+        // A Blood caller that may hold a Key stops all of it.
+        h.key_holders = 1u32
+        collect(mut h, [])
+        assert h.is_live(own) && h.is_live(b) && h.key(text(mut h, "stored")?)? == stored
+        h.key_holders = 0u32
+        h.release_handle(move handle)?
+        collect(mut h, [])
+        assert !h.is_live(own) && !h.is_live(held) && !h.is_live(b) && h.bytes - base() < 64u64
+    }
+}
+
+test "names: short-lived ones leave neither ids nor index entries behind" {
+    let h = Heap.new(0u64)
+    for round in 0u32..40u32 {
+        for n in 0u32..100u32 { let _ = h.key(text(mut h, "r${round}_$n")?)? }
+        collect(mut h, [])
+        let filled: u64 = 0u64
+        for a in h.atom_index { if a != 0u32 { filled += 1u64 } }
+        assert filled == Heap.new(0u64).atoms.len() - 16u64 && h.atoms.len() < 130u64     // 15 of the fixed atoms are symbols
+    }
+}
+
+test "names: random properties keep their names and values while ids are reused" {
+    let r: u64 = 88172645463325252
+    for stress in [false, true] {
+        let h = Heap.new(0u64)
+        h.stress = stress
+        let objs = [plain_object(mut h)? for _ in 0u32..6u32]
+        let want: Vec<Map<u64, i32>> = [Map.new() for _ in 0u32..6u32]     // name number to value, for each object
+        for step in 0i32..6000i32 {
+            let i = pick(mut r, 6u64)
+            // Few names at first, so shapes are shared, then many.
+            let n = pick(mut r, if step < 2000i32 { 12u64 } else { 4000u64 })
+            let k = h.key(text(mut h, "p$n")?)?
+            if pick(mut r, 3u64) == 0u64 {
+                let _ = h.delete_own(objs[i].id(), k)?
+                let _ = want[i].remove(n)
+            } else {
+                let _ = h.put_own(objs[i].id(), k, Value.int(step), PF_DATA)?
+                want[i].insert(n, step)
+            }
+            if step % 40i32 != 0i32 { continue }
+            collect(mut h, objs)
+            for o in 0u64..6u64 {
+                assert h.own_keys(objs[o].id(), 1u8).len() == want[o].len()
+                for at in 0u64..want[o].len() {
+                    let name = want[o].keys_view()[at]
+                    assert h.find_own(objs[o].id(), h.key(text(mut h, "p$name")?)?) is .Some(p) && p.value == Value.int(want[o].values_view()[at])
+                }
+            }
+        }
+        // About 4,000 names were used. Without reuse there would be a new atom for nearly every step.
+        assert stress || h.atoms.len() < 4200u64
     }
 }

@@ -8,7 +8,13 @@ namespace hb
 @derive(Copy)
 pub struct Site { key: Key, shape: u32, slot: u32, holder: u32, epoch: u32, next_shape: u32 }
 const SCRIPT_CELL: u32 = 0xffff_fffeu32
-const PLAIN_ARRAY: u64 = 0u64     // a site no instruction names, see find_plain_array
+// Sites that no instruction names. find_plain_array fills the first. Then get_known has WAYS for each of three keys.
+const PLAIN_ARRAY: u64 = 0u64
+const WAYS: u64 = 8u64
+const OPEN_SITES: u64 = 1u64
+const NEXT_SITES: u64 = OPEN_SITES + WAYS
+const RETURN_SITES: u64 = NEXT_SITES + WAYS
+const CODE_SITES: u64 = RETURN_SITES + WAYS     // the first that instructions can use
 
 /// func is the running closure's object id, or NO_ID. pc is the current instruction, dst an absolute stack slot.
 @derive(Copy)
@@ -83,9 +89,11 @@ pub service Host {
 pub enum EvalError { Compile(Diag, str), Thrown(Value), Halted(Halt) }
 
 /// Names the core itself uses, in the order of their K_ constants. Heap already holds keys 1 to 20, "value" among them.
-const CORE_NAMES: [str; 23] = [
+const CORE_NAMES: [str; 39] = [
     "prototype", "constructor", "name", "message", "stack", "toString", "valueOf", "undefined", "object", "function"
     "number", "string", "boolean", "symbol", "bigint", "get", "set", "writable", "enumerable", "configurable", "default", "", "raw"
+    "exec", "lastIndex", "source", "flags", "index", "input", "groups", "indices"
+    "hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"
 ]
 pub const K_PROTOTYPE: Key = Key { raw: 21u32 }
 pub const K_CONSTRUCTOR: Key = Key { raw: 22u32 }
@@ -105,6 +113,16 @@ const K_BIGINT: Key = Key { raw: 35u32 }
 const K_DEFAULT: Key = Key { raw: 41u32 }
 const K_EMPTY: Key = Key { raw: 42u32 }
 const K_RAW: Key = Key { raw: 43u32 }
+const K_EXEC: Key = Key { raw: 44u32 }
+const K_LAST_INDEX: Key = Key { raw: 45u32 }
+const K_SOURCE: Key = Key { raw: 46u32 }
+const K_FLAGS: Key = Key { raw: 47u32 }
+const K_INDEX: Key = Key { raw: 48u32 }
+const K_INPUT: Key = Key { raw: 49u32 }
+const K_GROUPS: Key = Key { raw: 50u32 }
+const K_INDICES: Key = Key { raw: 51u32 }
+/// The first of the eight flag names, in the order the flags getter reads them.
+const K_HAS_INDICES: Key = Key { raw: 52u32 }
 
 const WINDOW: u64 = 256u64
 
@@ -112,15 +130,20 @@ const WINDOW: u64 = 256u64
 
 pub fn Vm.new(limits: Limits) -> Vm {
     let vm = Vm {
-        stack: Vec.filled(1024u64, UNDEF), frames: [], sites: [Site { key: Key { raw: 0u32 }, shape: NO_ID, slot: 0u32, holder: NO_ID, epoch: 0u32, next_shape: NO_ID }], codes: [], roots: [], features: []
+        stack: Vec.filled(1024u64, UNDEF), frames: [], sites: [], codes: [], roots: [], features: []
         heap: Heap.new(0u64), limits
         protos: Protos { object: NULL, function: NULL, array: NULL, string: NULL, number: NULL, boolean: NULL, symbol: NULL, bigint: NULL, error: NULL, errors: Vec.filled(ERR_KINDS.len(), NULL) }
         global_object: UNDEF, thrower: UNDEF, lexicals: Map.new(), scripts: [], missing: Map.new(), missing_keys: []
         top: 0u64, high: 0u64, fuel: limits.fuel(), compile_fuel: limits.compile_fuel(), depth: 0u32, line: std.bytes.Bytes.new()
     }
+    for s in 0u64..CODE_SITES {
+        let key = if s >= RETURN_SITES { K_RETURN } else if s >= NEXT_SITES { K_NEXT } else { K_ITERATOR }
+        vm.sites.push(Site { key, shape: NO_ID, slot: 0u32, holder: NO_ID, epoch: 0u32, next_shape: NO_ID })
+    }
     // The realm is built before the limits apply, so nothing here can fail.
     let built = try vm.build()
     assert built is .Ok(_)
+    vm.heap.pin_atoms()
     if limits.memory_bytes != 0u64 {
         vm.heap.limit = limits.memory_bytes
         vm.heap.next_collect = std.num.min(vm.heap.next_collect, limits.memory_bytes / 2u64)
@@ -131,7 +154,7 @@ pub fn Vm.new(limits: Limits) -> Vm {
 
 fn Vm.build(mut vm: Vm) fails { Stop } {
     for name in CORE_NAMES { let _ = vm.key_of(name)? }
-    assert vm.key_of("raw")? == K_RAW
+    assert vm.key_of("raw")? == K_RAW && vm.key_of("sticky")?.raw == K_HAS_INDICES.raw + 7
     vm.protos.object = vm.plain(.Object, NULL)?
     vm.protos.function = vm.protos.object
     vm.protos.function = vm.native_value("", 0u32, FUNCTION_BASE | 5)?
@@ -161,6 +184,8 @@ pub struct PreparedScript { priv root: Handle }
 
 /// Compile script source without running any declarations or guest code.
 pub fn Vm.prepare(mut vm: Vm, move src: Vec<u8>, name: str) -> PreparedScript fails { EvalError } {
+    let held = vm.hold_keys()
+    defer { vm.heap.key_holders -= held }
     if vm.heap.wants_collect() { vm.collect() }
     vm.compile_fuel = vm.limits.compile_fuel()
     let (entry, _) = vm.compile_source(move src, name, false)?
@@ -174,6 +199,8 @@ pub fn Vm.prepare(mut vm: Vm, move src: Vec<u8>, name: str) -> PreparedScript fa
 /// Run against the current globals with a fresh step budget. Jobs remain for the host to pump.
 pub fn Vm.run_prepared(mut vm: Vm, script: PreparedScript) -> Value needs { hb.Host } fails { HandleError, EvalError } {
     let f = vm.heap.held(script.root)?
+    let held = vm.hold_keys()
+    defer { vm.heap.key_holders -= held }
     vm.begin_eval()?
     let entry = vm.closure_code(f)
     let result = try vm.run_script(entry)
@@ -185,6 +212,12 @@ pub fn Vm.release_prepared(mut vm: Vm, move script: PreparedScript) fails { Hand
     vm.heap.release_handle(move script.root)?
 }
 
+/// Inside JS, the host function that evaluates or prepares a script may hold a Key. Returns what to take off key_holders.
+fn Vm.hold_keys(mut vm: Vm) -> u32 {
+    let n = std.num.min(vm.depth, 1u32)
+    vm.heap.key_holders += n
+    n
+}
 fn Vm.begin_eval(mut vm: Vm) needs { hb.Host } fails { EvalError } {
     vm.cancelled = false
     vm.poll() catch { s => fail eval_stop(s) }
@@ -200,6 +233,8 @@ fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value fails
 
 /// Scripts run each time. A module name identifies one instance and outcome in this Vm.
 pub fn Vm.eval(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> Value needs { hb.Host } fails { EvalError } {
+    let held = vm.hold_keys()
+    defer { vm.heap.key_holders -= held }
     vm.begin_eval()?
     let result = if module { try vm.eval_module(move src, name) } else {
         let (entry, _) = vm.compile_source(move src, name, false)?
@@ -601,6 +636,8 @@ pub fn Vm.unbox(vm: Vm, o: Value) -> Value {
 @inline pub fn Vm.class_of(vm: Vm, v: Value) -> Class { if v.is_obj() { vm.heap.objs[v.id().to_u64()].class } else { .Host } }
 @inline pub fn Vm.is_callable(vm: Vm, v: Value) -> bool { v.is_obj() && vm.heap.objs[v.id().to_u64()].flags & OF_CALLABLE != 0u8 }
 
+/// Built-ins and host functions may keep a Key across Vm.call and Vm.construct. Outside JS, a host's Key is good until
+/// it next evaluates or prepares a script, runs jobs or calls Vm.enter.
 pub fn Vm.key_of_text(mut vm: Vm, move t: Text) -> Key fails { Stop } { let v = vm.new_text(move t)?; vm.string_key(v)? }
 fn Vm.string_key(mut vm: Vm, v: Value) -> Key fails { Stop } { vm.heap.key(v) catch { _ => fail vm.full() } }
 fn Vm.key_of(mut vm: Vm, name: str) -> Key fails { Stop } {
@@ -647,7 +684,8 @@ pub fn Vm.accessor(mut vm: Vm, o: Value, name: str, getter: u16, setter: Option<
     let _ = vm.heap.put_accessor(o.id(), k, g, s, PF_CONFIG) catch { _ => fail vm.full() }
 }
 fn Vm.put(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) fails { Stop } { let _ = vm.heap.put_own(o.id(), k, v, flags) catch { _ => fail vm.full() } }
-/// Standard names this build lacks on o. A read that misses on one halts as Unsupported, not undefined.
+/// Standard names this build lacks on o. A read that misses on one halts as Unsupported, not undefined. Only for use
+/// while the realm is built, because nothing else keeps these keys.
 pub fn Vm.missing(mut vm: Vm, o: Value, names: Vec<str>) fails { Stop } {
     for name in names {
         let k = vm.key_of(name)?
@@ -695,6 +733,8 @@ fn Vm.collect(mut vm: Vm) {
     vm.jobs.mark(mut vm.heap)
     vm.heap.mark_all(vm.protos.errors)
     for l in vm.lexicals.values_view() { vm.heap.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
+    for k in vm.lexicals.keys_view() { vm.heap.mark_key(Key { raw: k }) }
+    for s in vm.sites { vm.heap.mark_key(s.key) }
     let module_bytes = 0u64
     for m in vm.modules {
         vm.heap.mark(m.entry)
@@ -703,6 +743,7 @@ fn Vm.collect(mut vm: Vm) {
         vm.heap.mark(m.result)
         vm.heap.mark(m.meta)
         vm.heap.mark(m.completion)
+        for k in m.bindings.keys_view() { vm.heap.mark_key(Key { raw: k }) }
         module_bytes += m.heap_bytes()
     }
     for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }
@@ -733,6 +774,8 @@ fn Vm.drop_code(mut vm: Vm) {
         if live[c] || vm.codes[c].bytes == 0u64 { continue }
         freed += vm.codes[c].bytes
         scripts[vm.codes[c].script.to_u64()] = true
+        // The next collection may free these names.
+        for s in vm.codes[c].first_site..vm.codes[c].first_site + vm.codes[c].site_count { vm.sites[s.to_u64()].key = Key { raw: 0u32 } }
         // Without instructions, a use that should not exist traps.
         vm.codes[c] = move Code { ins: [], consts: [], children: [], captures: [], handlers: [], lines: [], name: UNDEF, script: 0u32, regs: 0u32, params: 0u32, length: 0u32, flags: 0u32 }
     }
@@ -762,8 +805,7 @@ fn Vm.find_free(mut vm: Vm) {
     trim(mut vm.codes)
     ranges.sort_unstable_by { a, b => a.0.cmp(b.0) }
     vm.free_sites.clear()
-    // PLAIN_ARRAY belongs to no function, so it is never free.
-    let end = PLAIN_ARRAY.to_u32() + 1u32
+    let end = CODE_SITES.to_u32()
     for r in ranges {
         if r.0 > end { vm.free_sites.push((end, r.0 - end)) }
         end = r.0 + r.1

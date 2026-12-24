@@ -10,6 +10,7 @@ priv const RX_ESCAPE: u16 = 5
 priv const RX_FLAGS: u16 = 6
 priv const RX_SOURCE: u16 = 7
 priv const RX_FLAG: u16 = 8
+// The names from K_HAS_INDICES on, in the same order.
 priv const RX_NAMES: [str; 8] = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]
 priv const RX_LETTERS: str = "dgimsuvy"
 
@@ -68,18 +69,6 @@ pub fn regexp_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
     }
 }
 
-priv fn rx_key(mut vm: Vm, name: str) -> Key fails { Stop } {
-    let k = vm.key_of_text(.Latin1(std.bytes.of_str(name)))?
-    let atom = vm.key_value(k)?
-    vm.root(atom)
-    k
-}
-
-priv fn rx_get(mut vm: Vm, obj: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
-    let k = rx_key(mut vm, name)?
-    vm.get(obj, k)?
-}
-
 priv fn rx_id(mut vm: Vm, obj: Value) -> u64 fails { Stop } {
     if !obj.is_obj() || vm.class_of(obj) != .RegExp { fail vm.error(.Type, "RegExp object expected") }
     vm.heap.objs[obj.id()].data.to_u64()
@@ -123,7 +112,7 @@ priv fn rx_compile(mut vm: Vm, pattern: Value, flags: Value) -> Value needs { hb
 /// A fresh object. Its matcher may be shared, because lastIndex and the other mutable state belong to the object.
 priv fn rx_new(mut vm: Vm, proto: Value, pattern: Value, matcher: Value) -> Value fails { Stop } {
     let obj = vm.heap.add_regexp(proto, pattern, matcher) catch { Full {} => fail vm.full() }
-    vm.constant(obj, "lastIndex", Value.int(0), PF_WRITE)?
+    vm.put(obj, K_LAST_INDEX, Value.int(0), PF_WRITE)?
     obj
 }
 
@@ -154,7 +143,7 @@ priv fn rx_construct(mut vm: Vm, target: Value, arg: Value, options: Value) -> V
     let branded = arg.is_obj() && vm.class_of(arg) == .RegExp
     let hook = if arg.is_obj() { vm.get(arg, K_MATCH)? } else { UNDEF }
     let like = if hook == UNDEF { branded } else { vm.truthy(hook) }
-    if target == UNDEF && like && options == UNDEF && rx_get(mut vm, arg, "constructor")? == vm.protos.regexp_ctor {
+    if target == UNDEF && like && options == UNDEF && vm.get(arg, K_CONSTRUCTOR)? == vm.protos.regexp_ctor {
         return arg
     }
     let flags = options
@@ -167,10 +156,10 @@ priv fn rx_construct(mut vm: Vm, target: Value, arg: Value, options: Value) -> V
         if options == UNDEF { matcher = vm.heap.regexps[id].matcher; vm.root(matcher) }
     } else {
         if like {
-            pattern = rx_get(mut vm, arg, "source")?
+            pattern = vm.get(arg, K_SOURCE)?
             vm.root(pattern)
             if options == UNDEF {
-                flags = rx_get(mut vm, arg, "flags")?
+                flags = vm.get(arg, K_FLAGS)?
                 vm.root(flags)
             }
         }
@@ -200,8 +189,7 @@ priv fn rx_recompile(mut vm: Vm, obj: Value, arg: Value, flags: Value) -> Value 
         rx_compile(mut vm, pattern, flags)?
     }
     vm.heap.replace_regexp(obj, pattern, matcher)
-    let k = rx_key(mut vm, "lastIndex")?
-    vm.set(obj, k, Value.int(0), true)?
+    vm.set(obj, K_LAST_INDEX, Value.int(0), true)?
     obj
 }
 
@@ -209,7 +197,7 @@ priv fn rx_recompile(mut vm: Vm, obj: Value, arg: Value, flags: Value) -> Value 
 pub fn regexp_exec(mut vm: Vm, receiver: Value, input: Value) -> Value needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
     defer { vm.roots.truncate(mark) }
-    let method = rx_get(mut vm, receiver, "exec")?
+    let method = vm.get(receiver, K_EXEC)?
     if !vm.is_callable(method) { return regexp_builtin_exec(mut vm, receiver, input)? }
     vm.root(method)
     let result = vm.call(method, receiver, [input])?
@@ -232,8 +220,7 @@ pub fn regexp_builtin_exec(mut vm: Vm, receiver: Value, input: Value) -> Value n
     let id = rx_id(mut vm, receiver)?
     let str = vm.to_string(input)?
     vm.root(str)
-    let key = rx_key(mut vm, "lastIndex")?
-    let last = vm.get(receiver, key)?
+    let last = vm.get(receiver, K_LAST_INDEX)?
     vm.root(last)
     // Even non-global regexps coerce lastIndex. Either conversion may call compile().
     let pos = if last.is_int() { last.as_int().to_f64() } else { vm.to_integer(last)? }
@@ -248,7 +235,7 @@ pub fn regexp_builtin_exec(mut vm: Vm, receiver: Value, input: Value) -> Value n
         .Miss | .Match => {
             if update {
                 let next = if end == .Match { work.caps[1].to_i32() } else { 0 }
-                vm.set(receiver, key, Value.int(next), true)?
+                vm.set(receiver, K_LAST_INDEX, Value.int(next), true)?
             }
             if end == .Miss { return NULL }
             rx_result(mut vm, id, str, work.caps)?
@@ -294,14 +281,14 @@ priv fn rx_result(mut vm: Vm, id: u64, str: Value, caps: [u32]) -> Value fails {
     }
     let groups = rx_groups(mut vm, id, matches)?
     let array = vm.new_array(move matches)?
-    vm.constant(array, "index", Value.int(caps[0].to_i32()), PF_DATA)?
-    vm.constant(array, "input", str, PF_DATA)?
-    vm.constant(array, "groups", groups, PF_DATA)?
+    vm.put(array, K_INDEX, Value.int(caps[0].to_i32()), PF_DATA)?
+    vm.put(array, K_INPUT, str, PF_DATA)?
+    vm.put(array, K_GROUPS, groups, PF_DATA)?
     if indices {
         let named = rx_groups(mut vm, id, pairs)?
         let offsets = vm.new_array(move pairs)?
-        vm.constant(offsets, "groups", named, PF_DATA)?
-        vm.constant(array, "indices", offsets, PF_DATA)?
+        vm.put(offsets, K_GROUPS, named, PF_DATA)?
+        vm.put(array, K_INDICES, offsets, PF_DATA)?
     }
     array
 }
@@ -310,7 +297,7 @@ priv fn rx_flags(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails {
     if !receiver.is_obj() { fail vm.error(.Type, "not an object") }
     let bytes: Vec<u8> = []
     for i in 0..RX_LETTERS.len() {
-        let v = rx_get(mut vm, receiver, RX_NAMES[i])?
+        let v = vm.get(receiver, Key { raw: K_HAS_INDICES.raw + i.to_u32() })?
         if vm.truthy(v) { bytes.push(RX_LETTERS.byte(i)) }
     }
     vm.new_text(.Latin1(move bytes))?
@@ -319,8 +306,8 @@ priv fn rx_flags(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails {
 priv fn rx_to_string(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
     if !receiver.is_obj() { fail vm.error(.Type, "not an object") }
     let out: Vec<u16> = []
-    for name in ["source", "flags"] {
-        let v = rx_get(mut vm, receiver, name)?
+    for key in [K_SOURCE, K_FLAGS] {
+        let v = vm.get(receiver, key)?
         vm.root(v)
         let s = vm.to_string(v)?
         let text = vm.text(s)

@@ -42,8 +42,8 @@ pub struct RegexpData { pattern: Value, matcher: Value }
 
 /// What is known about string id i without its units. left NO_ID: texts[i] holds the units.
 /// Otherwise the string is left followed by right, two string ids, and texts[i] is empty.
-/// key is the cached Key.raw, 0 until Heap.key first computes it. Once set it stays for the string's life; symbol.blood
-/// reads it.
+/// key is the cached Key.raw, 0 until Heap.key first computes it. Once set it stays for the string's life, and the string
+/// keeps that atom alive; symbol.blood reads it.
 @derive(Copy)
 struct Str { len: u32, left: u32, right: u32, key: u32 }
 
@@ -59,7 +59,9 @@ pub struct Heap {
     atoms: Vec<Value>          // Key.raw below 2^31 indexes this. Entry 0 is unused, so Key 0 is never a real key.
     atom_hash: Vec<u32>        // parallel to atoms
     atom_index: Vec<u32>       // open addressing, power of two, 0 is empty. Holds string atoms only.
-    symbols: Symbols           // a symbol's value and key are its atom id, so symbols live as long as the heap
+    symbols: Symbols           // a symbol's value and key are its atom id
+    pinned: u32 = 0            // atoms below this are never freed, so constants such as K_LENGTH stay valid
+    key_holders: u32 = 0       // Blood callers that may hold a Key no collection can see. While there are any, no atom is freed.
     proto_shapes: Map<u64, u32>  // (shape_group << 32) | prototype Value.raw to the shape of an object with no properties
     /// (parent shape << 36) | (flags << 32) | Key.raw to the child shape. Weak. object.blood adds entries and charges MAP_BYTES.
     transitions: Map<u64, u32>
@@ -75,11 +77,12 @@ pub struct Heap {
 struct Slots { state: Vec<u8>, free: Vec<u32> }
 
 /// Kept apart from the arenas so a payload can be read while colours are written.
-struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, bigs: Slots, matchers: Slots, gray: Vec<u64>, color: u8
+struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, bigs: Slots, matchers: Slots, atoms: Slots, gray: Vec<u64>, color: u8
     weak: Vec<u32> = []    // each WeakMap and WeakSet this collection reached, as its Obj.data
 }
 
-/// The values of WeakMap entries whose key is not reached yet. heads[object id] starts the list for that key.
+/// The values of WeakMap entries whose key is not reached yet. heads[object id] starts the list for that key. Atom ids
+/// follow the object ids, for symbol keys.
 /// heads is empty until a collection finds the first such entry.
 struct Waits { heads: Vec<u32> = [], items: Vec<Wait> = [] }
 @derive(Copy)
@@ -122,6 +125,7 @@ const GRAY_SHAPE: u64 = 3u64
 const GRAY_PAIR: u64 = 4u64
 const GRAY_BIG: u64 = 5u64
 const GRAY_MATCHER: u64 = 6u64
+const GRAY_ATOM: u64 = 7u64
 const STR_BYTES: u64 = std.mem.size_of<Text>() + std.mem.size_of<Str>()
 const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
 
@@ -131,14 +135,18 @@ pub fn Heap.new(memory_bytes: u64) -> Heap {
     let h = Heap {
         objs: [], shapes: [], cells: [], texts: [], arrays: [], funcs: [], pairs: [], bigs: [], iters: [], collections: [], regexps: [], matchers: [], buffers: [], views: []
         strs: [], atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(256u64, 0u32), symbols: Symbols.new(), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
-        marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), bigs: Slots.new(), matchers: Slots.new(), gray: [], color: 1u8 }
+        marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), bigs: Slots.new(), matchers: Slots.new(), atoms: Slots { state: [0u8], free: [] }, gray: [], color: 1u8 }
         handles: [], free_arrays: [], free_funcs: [], free_iters: [], free_collections: [], free_regexps: [], free_buffers: [], free_views: [], free_handles: [], serial: std.sync.next_unique_id()
         proto_epoch: 0u32, bytes: 0u64, limit: std.u64.MAX, next_collect: std.num.min(MIN_GROWTH, limit / 2u64), stress: false
     }
     let _ = try h.add_fixed_atoms()   // cannot fail: the limit applies only from here on
+    h.pin_atoms()
     h.limit = limit
     h
 }
+
+/// Never free the atoms that exist now. Precondition: none has been freed yet.
+fn Heap.pin_atoms(mut h: Heap) { h.pinned = h.atoms.len().to_u32() }
 
 /// In the order of the K_ constants.
 fn Heap.add_fixed_atoms(mut h: Heap) fails { Full } {
@@ -303,16 +311,21 @@ fn Heap.atom(mut h: Heap, v: Value) -> u32 fails { Full } {
         at = (at + 1u64) & mask
     }
     h.charge(ATOM_BYTES)?
-    let a = h.atoms.len().to_u32()
-    h.atoms.push(v)
-    h.atom_hash.push(hash)
+    let a = h.put_atom(v, hash)
     h.atom_index[at] = a
-    if h.atoms.len() * 2u64 > h.atom_index.len() { h.grow_atoms() }
+    if h.atoms.len() * 2u64 > h.atom_index.len() { h.index_atoms(h.atom_index.len() * 2u64) }
     a
 }
 
-fn Heap.grow_atoms(mut h: Heap) {
-    let size = h.atom_index.len() * 2u64
+/// Give v an atom id. The caller has charged it.
+fn Heap.put_atom(mut h: Heap, v: Value, hash: u32) -> u32 {
+    let a = h.marks.atoms.put(mut h.atoms, h.marks.color, v)
+    if a.to_u64() == h.atom_hash.len() { h.atom_hash.push(hash) } else { h.atom_hash[a.to_u64()] = hash }
+    a
+}
+
+/// Rebuild the index with room for size entries, a power of two and at least twice atoms.len().
+fn Heap.index_atoms(mut h: Heap, size: u64) {
     let index: Vec<u32> = Vec.filled(size, 0u32)
     for a in 1u64..h.atoms.len() {
         if !h.atoms[a].is_str() { continue }
@@ -523,6 +536,7 @@ pub fn Heap.is_live(h: Heap, v: Value) -> bool {
     if v.is_obj() { return h.marks.objs.state[i] != 0u8 }
     if v.is_str() { return h.marks.strs.state[i] != 0u8 }
     if v.is_big() { return h.marks.bigs.state[i] != 0u8 }
+    if v.is_sym() { return h.marks.atoms.state[i] != 0u8 }
     if v.raw >> 48u64 != TAG_CELL { return true }
     if v.raw & MATCHER_BIT != 0u64 { return h.marks.matchers.state[i] != 0u8 }
     if v.raw & PAIR_BIT != 0u64 { h.marks.pairs.state[i] != 0u8 } else { h.marks.cells.state[i] != 0u8 }
@@ -531,15 +545,15 @@ pub fn Heap.is_live(h: Heap, v: Value) -> bool {
 pub fn Heap.begin(mut h: Heap) {
     h.marks.color = 3u8 - h.marks.color
     h.code_marks.clear()
-    // Atoms are never freed in this version.
-    for a in h.atoms { h.marks.value(a) }
-    for v in h.symbols.text.values_view() { h.marks.value(v) }
+    let keep = if h.key_holders > 0u32 { h.atoms.len() } else { h.pinned.to_u64() }
+    for a in 1u64..keep { if h.marks.atoms.state[a] != 0u8 { h.marks.key(Key { raw: a.to_u32() }) } }
     for s in h.handles { h.marks.value(s.v) }
     for s in h.pending { h.marks.value(s.promise); h.marks.value(s.resolve); h.marks.value(s.reject) }
 }
 
 @inline pub fn Heap.mark(mut h: Heap, v: Value) { h.marks.value(v) }
-pub fn Heap.mark_key(mut h: Heap, k: Key) { if k.raw < INDEX_BIT { h.marks.value(h.atoms[k.raw.to_u64()]) } }
+/// Every Key stored outside the heap needs this in each collection. One in a shape, or cached in a live string, does not.
+pub fn Heap.mark_key(mut h: Heap, k: Key) { h.marks.key(k) }
 /// After finish: did a live function use this code? The caller must also keep the children of every code it keeps.
 pub fn Heap.code_live(h: Heap, code: u32) -> bool { code.to_u64() < h.code_marks.len() && h.code_marks[code.to_u64()] }
 pub fn Heap.mark_all(mut h: Heap, vs: [Value]) { for v in vs { h.marks.value(v) } }
@@ -566,12 +580,16 @@ fn Marks.value(mut m: Marks, v: Value) {
         else { Marks.id(mut m.cells, mut m.gray, m.color, GRAY_CELL, v.id()) }
     }
     else if tag == TAG_BIG { Marks.id(mut m.bigs, mut m.gray, m.color, GRAY_BIG, v.id()) }
+    else if tag == TAG_SYM { m.key(v.sym_key()) }
 }
+/// Key 0 marks a deleted property.
+@inline
+fn Marks.key(mut m: Marks, k: Key) { if k.raw != 0u32 && k.raw < INDEX_BIT { Marks.id(mut m.atoms, mut m.gray, m.color, GRAY_ATOM, k.raw) } }
 
 /// Traces from the marked roots, frees the rest and recomputes bytes from what is left. Only drop_code_bytes and
 /// buffer.blood ever subtract.
 pub fn Heap.finish(mut h: Heap) {
-    let bytes: u64 = h.code_bytes + ((h.atoms.len() - 1u64) * ATOM_BYTES) + (h.handles.len() * std.mem.size_of<Held>())
+    let bytes: u64 = h.code_bytes + (h.handles.len() * std.mem.size_of<Held>())
     bytes += vec_bytes(h.pending)
     let waits = Waits {}
     bytes += h.trace(waits)
@@ -618,16 +636,23 @@ fn Heap.trace(mut h: Heap, waits: Waits) -> u64 {
                 Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, s.left)
                 Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, s.right)
             }
+            h.marks.key(Key { raw: s.key })
         } else if kind == GRAY_CELL {
             bytes += 8u64
             h.marks.value(h.cells[i])
         } else if kind == GRAY_SHAPE {
             bytes += h.shapes[i].heap_bytes()
             h.marks.value(h.shapes[i].proto)
+            for k in h.shapes[i].keys { h.marks.key(k) }
         } else if kind == GRAY_PAIR {
             bytes += 16u64
             h.marks.value(h.pairs[i].0)
             h.marks.value(h.pairs[i].1)
+        } else if kind == GRAY_ATOM {
+            bytes += ATOM_BYTES
+            let v = h.atoms[i]
+            h.marks.value(if v.is_sym() { h.description(v) } else { v })
+            if waits.heads.len() > 0u64 { h.marks.wake(waits, h.objs.len() + i) }
         } else if kind == GRAY_BIG {
             bytes += BIG_SLOT + big_bytes(h.bigs[i])
         } else {
@@ -643,8 +668,8 @@ fn Heap.trace_weak(mut h: Heap, d: u64, mut waits: Waits) {
     for e in h.collections[d].entries {
         if e.value.raw >> 48u64 < TAG_CELL { continue }
         if !h.marks.is_dead(e.key) { h.marks.value(e.value); continue }
-        if waits.heads.len() == 0u64 { waits.heads = Vec.filled(h.objs.len(), NO_ID) }
-        let k = e.key.id().to_u64()
+        if waits.heads.len() == 0u64 { waits.heads = Vec.filled(h.objs.len() + h.atoms.len(), NO_ID) }
+        let k = e.key.id().to_u64() + (if e.key.is_sym() { h.objs.len() } else { 0u64 })
         waits.items.push(Wait { value: e.value, next: waits.heads[k] })
         waits.heads[k] = (waits.items.len() - 1u64).to_u32()
     }
@@ -656,8 +681,11 @@ fn Marks.wake(mut m: Marks, waits: Waits, id: u64) {
         at = waits.items[at.to_u64()].next
     }
 }
-/// Is k a key that nothing has reached? Only objects can be: symbols are never freed in this version.
-fn Marks.is_dead(m: Marks, k: Value) -> bool { k.is_obj() && m.objs.state[k.id().to_u64()] != m.color }
+/// Is k a weak key, an object or a symbol, that nothing has reached?
+fn Marks.is_dead(m: Marks, k: Value) -> bool {
+    let i = k.id().to_u64()
+    (k.is_obj() && m.objs.state[i] != m.color) || (k.is_sym() && m.atoms.state[i] != m.color)
+}
 
 /// After tracing: remove the entries of dead keys, before their ids can be reused. Returns the bytes of the collection.
 fn Heap.drop_dead(mut h: Heap, d: u64) -> u64 {
@@ -767,6 +795,20 @@ fn Heap.sweep(mut h: Heap) {
     for i in 0u64..h.pairs.len() { let _ = h.marks.pairs.reap(i, color, stress) }
     for i in 0u64..h.bigs.len() { if h.marks.bigs.reap(i, color, stress) { h.bigs[i] = std.bigint.BigInt.zero() } }
     for i in 0u64..h.matchers.len() { if h.marks.matchers.reap(i, color, stress) { h.matchers[i] = move Regexp.empty() } }
+    // The registry comes first: a freed id would look like any other symbol's.
+    let at = h.symbols.registry.len()
+    while at > 0u64 {
+        at -= 1u64     // removing moves the last entry, already checked, into the hole
+        if h.marks.is_dead(Key { raw: h.symbols.registry.values_view()[at] }.symbol()) { let _ = h.symbols.registry.remove(h.symbols.registry.keys_view()[at]) }
+    }
+    let names_died = false
+    for i in 1u64..h.atoms.len() {
+        if h.marks.atoms.reap(i, color, stress) {
+            if h.atoms[i].is_sym() { let _ = h.symbols.text.remove(i.to_u32()) } else { names_died = true }
+            h.atoms[i] = UNDEF
+        }
+    }
+    if names_died { h.index_atoms(h.atom_index.len()) }
     let shapes_died = false
     for i in 0u64..h.shapes.len() {
         if h.marks.shapes.reap(i, color, stress) {
@@ -775,7 +817,7 @@ fn Heap.sweep(mut h: Heap) {
         }
     }
     if shapes_died {
-        // A live shape keeps its prototype alive, so dropping dead shapes also drops every dead prototype id.
+        // A live shape keeps its prototype and keys alive, so dropping dead shapes also drops every dead id in both maps.
         let protos: Map<u64, u32> = Map.new()
         for i in 0u64..h.proto_shapes.len() {
             let s = h.proto_shapes.values_view()[i]

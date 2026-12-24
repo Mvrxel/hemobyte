@@ -710,6 +710,20 @@ test "appends survive collections that free code, reuse its sites and follow pro
     }
 }
 
+test "iteration keeps its own sites when a collection frees those of functions" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str("(o => o.gone)({})"), "gone.js", false)?
+        vm.collect()
+        // Enough names to cover the sites of all three lookups if they counted as free.
+        let src = std.bytes.Bytes.new()
+        src.push_str("(o => [")
+        for i in 0..30 { src.push_str("o.p$i, ") }
+        src.push_str("])({}); let [a, b] = [1, 2], [[c]] = new Map([[3, 4]]); a + b + c")
+        assert vm.eval(std.bytes.Bytes.into_vec(move src), "names.js", false)? == hb.Value.int(6)
+    }
+}
+
 test "literals kept in registers for a loop do not lower the limit on arguments" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits {})
@@ -757,5 +771,134 @@ test "a literal compiles once, only when it runs, and its matcher goes with its 
             """
             assert vm.eval(std.bytes.of_str(copy), "c.js", false)? == hb.TRUE
         }
+    }
+}
+
+/// How many names and symbols are in use.
+priv fn names(vm: hb.Vm) -> u64 {
+    let n: u64 = 0u64
+    for s in vm.heap.marks.atoms.state { if s != 0u8 { n += 1u64 } }
+    n
+}
+
+test "names from finished scripts are freed, and those a closure, a global or a let still uses are not" {
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { gc_stress })
+            let _ = vm.eval(std.bytes.of_str("let kept = [], early = 1; const label = Symbol.for('label'); kept.push({[label]: 7});"), "a.js", false)?
+            let base: u64 = 0u64
+            for i in 0..60 {
+                // Each script has its own names: in its code, made while it runs, as a symbol and in the registry.
+                let src = "(function () { let o = {a$i: 1, ['b' + $i]: 2, [Symbol('c$i')]: 3}; Symbol.for('d$i'); return o.missing$i === undefined && Object.keys(o).length })()"
+                assert vm.eval(std.bytes.of_str(src), "t$i.js", false)? == hb.Value.int(2i32)
+                if i % 20 == 0 { let _ = vm.eval(std.bytes.of_str("kept.push(function (o) { return o.used$i })"), "k$i.js", false)? }
+                vm.heap.next_collect = 0u64
+                if i == 41 { base = names(vm) }
+            }
+            assert names(vm) <= base + 12u64      // what the last scripts leave for the next collections
+            let check = "[0, 20, 40].map((n, i) => kept[i + 1]({['used' + n]: n + 1})).join() + kept[0][Symbol.for('label')] + early"
+            let _ = vm.eval(std.bytes.of_str("print($check)"), "z.js", false)?
+            assert Captured.take() == std.bytes.of_str("1,21,4171\n")
+        }
+    }
+}
+
+priv layer Keeper: hb.Host {
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    /// Holds a new name while a callback or another script runs, then uses it.
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id == 0u32 { return hb.Value.num(names(vm).to_f64()) }
+        let k = vm.key_of_text(hb.Text.Latin1(std.bytes.of_str("only the host has this")))?
+        let (o, f) = (vm.arg(c, 0u32), vm.arg(c, 1u32))
+        vm.heap.next_collect = 0u64
+        provide { Keeper } {
+            match id {
+                1u32 => { let _ = vm.call(f, hb.UNDEF, [])? }
+                2u32 => { let _ = vm.construct(f, f, [])? }
+                4u32 => {
+                    let script = vm.prepare(std.bytes.of_str("churn()"), "in.js") catch { _ => fail vm.error(.Type, "prepare") }
+                    vm.heap.next_collect = 0u64
+                    let _ = vm.run_prepared(script) catch { _ => fail vm.error(.Type, "run") }
+                }
+                _ => { let _ = vm.eval(std.bytes.of_str("churn()"), "in.js", false) catch { _ => fail vm.error(.Type, "eval") } }
+            }
+            vm.get(o, k)?
+        }
+    }
+}
+
+test "a host function's Key stays good while it calls, constructs and evaluates code that makes names" {
+    for gc_stress in [false, true] {
+        provide { Keeper } {
+            let vm = hb.Vm.new(hb.Limits { gc_stress })
+            for id in 1u32..5u32 { vm.host_fn("host$id", 2u32, id)? }
+            // The object gets the property, under a name spelled at run time, only while the host is waiting.
+            let _ = vm.eval(std.bytes.of_str(r#"
+                var o;
+                function churn() {
+                    for (let i = 0; i < 300; i++) ({['x' + i]: Symbol()});
+                    o[['only', 'the', 'host', 'has', 'this'].join(' ')] = 5;
+                    return o;
+                }
+            "#), "a.js", false)?
+            for id in 1u32..5u32 {
+                assert vm.eval(std.bytes.of_str("o = {}; host$id(o, churn)"), "b.js", false)? == hb.Value.int(5i32)
+            }
+        }
+    }
+}
+
+test "names are freed while a callback runs, but not those its built-in uses afterwards" {
+    provide { Keeper } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        vm.host_fn("count", 0u32, 0u32)?
+        let _ = vm.eval(std.bytes.of_str(r#"
+            var extra;
+            function work() { const before = count(); for (let i = 0; i < 200; i++) ({['n' + i]: i}); extra = count() - before; }
+            function steps(next) { return {[Symbol.iterator]: () => ({next, return: next})}; }
+        "#), "a.js", false)?
+        for form in [
+            "[0].forEach(work)", "[0, 1].reduce(work)", "[0].flatMap(work)", "[0, 1].sort(work)", "Array.from([0], work)", "Array.fromAsync([0], work)"
+            "new Uint8Array(1).forEach(work)", "new Uint8Array(2).reduce(work)", "new Uint8Array(2).sort(work)", "Uint8Array.from([0], work)"
+            "new Set([0]).forEach(work)", "new Map().getOrInsertComputed(0, work)", "Map.groupBy([0], work)", "Object.groupBy([0], work)"
+            "'a'.replace('a', work)", "'a'.replace(/a/, work)", "'a'.search({[Symbol.search]: work})", "new Promise(work)", "Promise.try(work)"
+            "Reflect.apply(work, null, [])", "new Proxy(work, {})()", "new Proxy(work, {apply: work})()"
+            "new (new Proxy(work, {construct() { work(); return {}; }}))()", "for (const x of {[Symbol.iterator]() { work(); return {next: () => ({done: true})}; }});"
+            "let turn = 0; for (const x of steps(() => { if (turn++ === 1) work(); return {}; })) break;"
+            "for (const x of steps(() => { work(); return {done: true} }));", "for (const x of (function* () { work() })());"
+            "(function* () { yield* steps(() => { work(); return {done: true} }) })().next()"
+            "(async () => { for await (const x of steps(() => { work(); return {done: true} })); })()"
+            "(async function* () { yield* {[Symbol.asyncIterator]: () => ({next: () => { work(); return {done: true} }})} })().next()"
+            "[0].values().map(work).next()", "[0].values().forEach(work)", "[0, 1].values().reduce(work)"
+            "Iterator.from({next() { work(); return {done: true}; }}).next()", "Promise.resolve().then(work)", "Promise.resolve().finally(work)"
+        ] {
+            let _ = vm.eval(std.bytes.of_str("extra = 1000; { $form }"), "b.js", false)?
+            vm.run_jobs()?
+            assert vm.eval(b"extra < 20", "b.js", false)? == hb.TRUE
+        }
+        // Each result reports the names that Symbol.replace reads from it. Only the second is after a callback.
+        let read = vm.eval(std.bytes.of_str(r#"
+            var names = [], n = 0, rx = {flags: 'g', exec() {
+                const second = n++ === 1;
+                return n > 2 ? null : new Proxy({}, {get(o, k) { if (second) names.push(k); return k === '0' ? 'b' : k === 'length' ? 1 : undefined; }});
+            }};
+            RegExp.prototype[Symbol.replace].call(rx, 'abcb', work);
+            names.join() === '0,length,0,' + ['in', 'dex'].join('') + ',' + ['gro', 'ups'].join('')
+        "#), "c.js", false)?
+        assert read == hb.TRUE
+        // zipKeyed keeps the names of columns whose properties are gone, from the moment it opens them.
+        let zipped = vm.eval(std.bytes.of_str(r#"
+            var name = (n) => ['col', 'umn', n].join('');
+            var from = {get [name(1)]() { delete from[name(1)]; return {[Symbol.iterator]() { work(); return [5].values(); }}; }, [name(2)]: [6], 7: [8]};
+            var zip = Iterator.zipKeyed(from);
+            from = null;
+            work();
+            var row = zip.next().value;
+            Object.keys(row).join() === '7,' + name(1) + ',' + name(2) && row[name(1)] + row[name(2)] === 11
+        "#), "d.js", false)?
+        assert zipped == hb.TRUE
     }
 }

@@ -6,7 +6,7 @@ priv fn sym_reads(mut h: Heap, v: Value, s: str) -> bool {
     if !v.is_str() { return false }
     h.text(v).eq(Text.from_utf8(std.bytes.of_str(s)) ?? Text.Latin1([]))
 }
-priv fn sym_collect(mut h: Heap) { h.begin(); h.finish() }
+priv fn sym_collect(mut h: Heap, roots: [Value]) { h.begin(); h.mark_all(roots); h.finish() }
 
 test "each well-known key names its own symbol" {
     let h = Heap.new(0u64)
@@ -73,23 +73,25 @@ test "descriptions and the registry survive collections and atom growth, and the
     let h = Heap.new(0u64)
     h.stress = true
     let app = h.symbol_for(sym_str(mut h, "app")?)?
-    let kept: Vec<Value> = []
+    let kept: Vec<Value> = [app]
     for i in 0u64..400u64 {
         let v = sym_str(mut h, "n$i")?
         // Strings and symbols alternate, so growing the index must tell them apart.
-        if i % 2u64 == 0u64 { kept.push(h.add_symbol(v)?) } else { let _ = h.key(v)? }
-        if i % 50u64 == 0u64 { sym_collect(mut h) }
+        if i % 2u64 == 0u64 { v = h.add_symbol(v)? } else { let _ = h.key(v)? }
+        kept.push(v)
+        if i % 50u64 == 0u64 { sym_collect(mut h, kept) }
     }
-    sym_collect(mut h)
+    sym_collect(mut h, kept)
     let bytes = h.bytes
-    sym_collect(mut h)
+    sym_collect(mut h, kept)
     assert h.bytes == bytes && h.atoms.len() == h.atom_hash.len()
     let atoms = h.atoms.len()
     for i in 0u64..200u64 {
         let even = i * 2u64
         let odd = even + 1u64
-        assert sym_reads(mut h, h.description(kept[i]), "n$even")
+        assert sym_reads(mut h, h.description(kept[even + 1u64]), "n$even")
         let k = h.key(sym_str(mut h, "n$odd")?)?
+        assert h.key(kept[odd + 1u64])? == k
         let spelled = h.key_value(k)?
         assert sym_reads(mut h, spelled, "n$odd")
     }
@@ -100,10 +102,9 @@ test "charges match what the collector counts, and a refusal registers nothing" 
     let h = Heap.new(0u64)
     let name = sym_str(mut h, "limit")?
     let _ = h.key(name)?
-    let _ = h.add_symbol(UNDEF)?
-    let _ = h.add_symbol(name)?
+    let roots = [name, h.add_symbol(UNDEF)?, h.add_symbol(name)?]
     let charged = h.bytes
-    sym_collect(mut h)
+    sym_collect(mut h, roots)
     assert h.bytes == charged
     let atoms = h.atoms.len()
     h.limit = h.bytes + ATOM_BYTES + MAP_BYTES     // enough for a symbol but not for its registry entry too
@@ -111,4 +112,43 @@ test "charges match what the collector counts, and a refusal registers nothing" 
     h.limit = std.u64.MAX
     let v = h.symbol_for(name)?
     assert h.symbol_name(v) == name && h.symbol_for(name)? == v
+}
+
+test "the registry keeps its identity while anything leads to the symbol, and forgets it afterwards" {
+    for stress in [false, true] {
+        for way in 0u32..3u32 {
+            let h = Heap.new(0u64)
+            h.stress = stress
+            let o = h.add_object(.Object, NULL, NO_ID)?
+            let made: Vec<Value> = []
+            for i in 0u32..12u32 { made.push(h.symbol_for(sym_str(mut h, "app$i")?)?) }
+            // Every third stays reachable: as a value, as a property key or through a host's handle.
+            let roots: Vec<Value> = [o]
+            let handles: Vec<Handle> = []
+            for i in 0u64..12u64 {
+                if i % 3u64 != 0u64 { continue }
+                match way {
+                    0u32 => roots.push(made[i])
+                    1u32 => { let _ = h.put_own(o.id(), made[i].sym_key(), TRUE, PF_DATA)? }
+                    _ => handles.push(h.retain(made[i])?)
+                }
+            }
+            for _ in 0u32..2u32 {
+                sym_collect(mut h, roots)
+                assert h.symbols.registry.len() == 4u64 && h.symbols.text.len() == 19u64
+                for i in 0u64..12u64 {
+                    assert h.is_live(made[i]) == (i % 3u64 == 0u64)
+                    if i % 3u64 == 0u64 { assert h.symbol_for(sym_str(mut h, "app$i")?)? == made[i] && sym_reads(mut h, h.symbol_name(made[i]), "app$i") }
+                }
+            }
+            // A symbol in a dead one's place is not registered. A name whose symbol died registers a new one.
+            let other = h.add_symbol(sym_str(mut h, "app1")?)?
+            assert h.symbol_name(other) == UNDEF
+            let again = h.symbol_for(sym_str(mut h, "app1")?)?
+            assert again != other && h.symbol_name(again) != UNDEF && h.symbol_for(sym_str(mut h, "app1")?)? == again
+            for x in move handles { h.release_handle(move x)? }
+            sym_collect(mut h, [])
+            assert h.symbols.registry.len() == 0u64 && h.symbols.text.len() == 15u64 && sym_reads(mut h, h.description(K_ITERATOR.symbol()), "Symbol.iterator")
+        }
+    }
 }
