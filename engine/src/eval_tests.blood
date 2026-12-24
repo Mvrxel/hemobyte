@@ -6,8 +6,10 @@ priv layer EvalTestHost: hb.Host {
     fn seed() -> u64 { 0 }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { let _ = (specifier.len(), referrer.len()); .None }
     fn call(mut vm: Vm, id: u32, c: Call) -> Value fails { Stop } {
-        let _ = (id, c.argc)
-        fail vm.unsupported("unexpected host call")
+        assert id == 1
+        let o = vm.new_object(.Object, vm.protos.object)?
+        let _ = vm.text(vm.arg(c, 0)).len()
+        o
     }
 }
 
@@ -89,6 +91,44 @@ test "sources that do not fit cannot fill the heap past its limit" {
         vm.heap.next_collect = std.u64.MAX
         let again = "let s = ' '.repeat(600000); s += s; ' '.repeat(1500000); eval(s + '6 * 7') + Function(s + 'return 1')()"
         assert vm.eval(std.bytes.of_str(again), "again.js", false)? == Value.int(43)
+    }
+}
+
+test "reading many live ropes cannot fill the heap past its limit" {
+    provide { EvalTestHost } {
+        for gc_stress in [false, true] {
+            let vm = Vm.new(Limits { memory_bytes: 2000000, gc_stress })
+            let src = r#"
+                let half = "a".repeat(1024), ropes = [], seen = {}, refused = 0;
+                while (half.length < 500000) half += half;
+                for (let i = 0; i < 12; i++) ropes.push(half + "end " + i);
+                const reads = [s => s.charCodeAt(0), s => s < "b", s => Number(s), s => seen[s], s => s.replace(/z/g, ""), s => RegExp(s), s => "x".replace("x", () => s < "b")];
+                for (const read of reads) for (const s of ropes) try { read(s); } catch (e) { if (e instanceof InternalError) refused++; }
+                // The trace of an error has the names of functions, and errors are made without a limit.
+                for (const value of ropes) try { Object.defineProperty(() => null.x, "name", { value })(); } catch (e) {}
+                // The read fails, not what comes after it. The handler still has room.
+                let after = "";
+                try { ropes[11].charCodeAt(0); after = "went on"; } catch (e) { after = "caught " + [e.name].join(); }
+                let log = [];
+                Promise.resolve(ropes[11]).then(Number).then(() => log.push("read"), e => log.push(e.name));
+                Promise.resolve(ropes[10]).then(BigInt).then(() => log.push("read"), e => log.push(e.name));
+                Promise.resolve("7").then(Number).then(n => log.push(n));
+            "#
+            let _ = vm.eval(std.bytes.of_str(src), "ropes.js", false)?
+            assert vm.heap.bytes <= 2000000u64
+            vm.run_jobs()?
+            let check = "refused > 60 && after === 'caught InternalError' && log.join() === 'InternalError,SyntaxError,7' && ropes[11].length === 1024 * 512 + 6"
+            assert vm.eval(std.bytes.of_str(check), "check.js", false)? == TRUE
+            // Memory the script gives up is enough for the next read.
+            let again = "let one = ropes[11]; ropes = null; one.charCodeAt(1024 * 512 + 5) === 49 && one.charCodeAt(0) === 97"
+            assert vm.eval(std.bytes.of_str(again), "again.js", false)? == TRUE
+            // The collection after a host function reads its argument keeps the object that it returns.
+            vm.host_fn("wrap", 1, 1)?
+            let _ = vm.eval(b"one = half = null", "drop.js", false)?
+            vm.collect()
+            let fresh = "one = 'x'.repeat(400000) + 'y'.repeat(400000); let rest = 'z'.repeat(500000), o = wrap(one); o.mark = 5; [{}, {}].length + o.mark"
+            assert vm.eval(std.bytes.of_str(fresh), "fresh.js", false)? == Value.int(7)
+        }
     }
 }
 

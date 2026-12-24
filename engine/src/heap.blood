@@ -51,6 +51,10 @@ pub struct RegexpData { pattern: Value, matcher: Value, realm: u16 = 0 }
 @derive(Copy)
 struct Str { len: u32, left: u32, right: u32, key: u32 }
 
+/// A rope whose text was built past the limit, and the two strings it can go back to.
+@derive(Copy)
+struct Loan { id: u32, left: u32, right: u32 }
+
 pub struct Heap {
     objs: Vec<Obj>, shapes: Vec<Shape>, cells: Vec<Value>, texts: Vec<Text>
     arrays: Vec<Vec<Value>>    // Obj.data of a Class.Array; HOLE marks an absent element
@@ -77,6 +81,9 @@ pub struct Heap {
     waiters: AtomicWaiters = AtomicWaiters {}
     proto_epoch: u32, bytes: u64, limit: u64, next_collect: u64
     code_bytes: u64 = 0        // the part of bytes that belongs to loaded scripts, which the core frees
+    loans: Vec<Loan> = []      // at most two, until the next collection
+    evicted: bool = false      // the last collection found no room for them
+    lifted: u64 = std.u64.MAX  // the limit from before Vm.error lifted it, which text of ropes still has to respect
     stress: bool               // collect at every safe point and never reuse an id, so a missing root is caught
 }
 
@@ -260,8 +267,8 @@ pub fn Heap.flat(h: Heap, v: Value) -> view Text {
     h.texts[v.id().to_u64()]
 }
 
-/// Cannot fail: join already refused a string larger than the room left, so this overshoots by at most one string
-/// and the next charge fails.
+/// Cannot fail. A script can hold many ropes that each fit alone, so text built past the limit is only lent: the next
+/// collection keeps it if it fits by then. A caller needs at most two texts at once, so a third loan ends the first.
 fn Heap.flatten(mut h: Heap, id: u32) {
     let len = h.strs[id.to_u64()].len.to_u64()
     let narrow: Vec<u8> = Vec.with_capacity(len)
@@ -293,10 +300,27 @@ fn Heap.flatten(mut h: Heap, id: u32) {
         }
     }
     let t: Text = if is_wide { .Utf16(move wide) } else { .Latin1(move narrow) }
+    if h.bytes + t.heap_bytes() > std.num.min(h.limit, h.lifted) {
+        if h.loans.len() == 2 { h.end_loan(h.loans[0]); h.loans = [h.loans[1]] }
+        h.loans.push(Loan { id, left: h.strs[id.to_u64()].left, right: h.strs[id.to_u64()].right })
+        h.next_collect = 0u64
+    }
     h.bytes += t.heap_bytes()
     h.texts[id.to_u64()] = move t
     h.strs[id.to_u64()].left = NO_ID
     h.strs[id.to_u64()].right = NO_ID
+}
+
+/// Turn a string back into a rope. No collection has run since the loan, so both parts still exist.
+fn Heap.end_loan(mut h: Heap, s: Loan) {
+    h.bytes -= h.texts[s.id.to_u64()].heap_bytes()
+    h.texts[s.id.to_u64()] = Text.Latin1([])
+    h.strs[s.id.to_u64()].left = s.left
+    h.strs[s.id.to_u64()].right = s.right
+}
+fn Heap.end_loans(mut h: Heap) {
+    for s in h.loans { h.end_loan(s) }
+    h.loans.clear()
 }
 
 /// The key for a string: an index key when it spells 0..2^31-1, else its atom. Precondition: is_str.
@@ -304,6 +328,8 @@ pub fn Heap.key(mut h: Heap, v: Value) -> Key fails { Full } {
     let i = v.id().to_u64()
     if h.strs[i].key != 0u32 { return Key { raw: h.strs[i].key } }
     if h.strs[i].left != NO_ID { h.flatten(v.id()) }
+    // An atom needs its text for good.
+    for s in h.loans { if s.id == v.id() { fail Full {} } }
     let raw = match h.texts[i].array_index() {
         .Some(n) if n < INDEX_BIT => INDEX_BIT | n
         _ => h.atom(v)?
@@ -654,6 +680,7 @@ pub fn Heap.is_live(h: Heap, v: Value) -> bool {
 
 pub fn Heap.begin(mut h: Heap) {
     h.marks.color = 3u8 - h.marks.color
+    h.evicted = false
     h.code_marks.clear()
     let keep = if h.key_holders > 0u32 { h.atoms.len() } else { h.pinned.to_u64() }
     for a in 1u64..keep { if h.marks.atoms.state[a] != 0u8 { h.marks.key(Key { raw: a.to_u32() }) } }
@@ -729,10 +756,30 @@ pub fn Heap.finish(mut h: Heap) {
     for d in h.marks.weak { bytes += h.drop_dead(d.to_u64()) }
     h.marks.weak.clear()
     h.clear_weak_refs()
+    if h.loans.len() > 0 { bytes = h.settle(bytes, waits) }
     h.sweep()
     bytes += (h.proto_shapes.len() + h.transitions.len() + h.symbols.text.len() + h.symbols.registry.len()) * MAP_BYTES
     h.bytes = bytes
     h.schedule()
+}
+
+/// After tracing: keep the lent texts if `bytes`, which includes them, is within the limit. Otherwise the strings are ropes
+/// again and their parts stay alive. Returns the new total.
+fn Heap.settle(mut h: Heap, bytes: u64, waits: Waits) -> u64 {
+    if bytes <= h.limit { h.loans.clear(); return bytes }
+    h.evicted = true
+    let parts: Vec<u32> = []
+    let left = bytes
+    for s in h.loans {
+        if h.marks.strs.state[s.id.to_u64()] != h.marks.color { continue }
+        left -= h.texts[s.id.to_u64()].heap_bytes()
+        parts.push(s.left)
+        parts.push(s.right)
+    }
+    // One may be part of another, so none may look flat when its parts are marked.
+    h.end_loans()
+    for id in parts { Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, id) }
+    left + h.trace(waits)
 }
 
 /// Collect again once the heap doubles, but before half the remaining room is used, and never for less than 1/32
