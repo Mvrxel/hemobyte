@@ -22,4 +22,31 @@ All workers start at `115166e` on separate orbs. Each returns its own staged pat
 | D `T-01a2a8a2-c9d6-7468-a70a-f3959e531460` | Timings | Verify outputs before counting and record individual interleaved samples |
 | Lead `T-01a2a8a4-15b7-7013-8ac3-d27155e340fa` | Reference study | Agree on shared interfaces before any engine code |
 
-At 15:24 UTC, 7 h 51 min remain, 0/30 rounds. [Native reference checks](docs/oracles.md) found eight known QuickJS language failures and ten unexpected NG mode failures. The native counts are not comparable. Hardware cycles/instructions are unavailable here; software task-clock and Valgrind work. Next: validate the combined runners, including negative controls, and save a coordinator-machine baseline before implementing the engine. No experiments rejected yet.
+Phase 1 cleared at `0782971`. The common smoke suite ran 2,074 modes: QuickJS 2,045 pass, 29 unsupported; NG 2,038 pass, 7 fail, 29 unsupported. No crashes or timeouts. The pins agreed on 2,000 generated programs. The expanded suite at `f747978` has 86 shared cases and 14 [known differences](docs/differential.md). [Native suites](docs/oracles.md) use different selections. The [eight-workload reference baseline](results/README.md) was measured on the coordinator. Hardware cycles/instructions are unavailable; software task-clock and Valgrind work.
+
+## Phase 2: first execution
+
+At 15:49 UTC, 7 h 26 min remain, 0/30 rounds. `f747978` joined the independent GitHub and Amp main histories. The coordinator pushes verified commits to both `origin` (Amp) and `github` (Mvrxel/hemobyte). Recheck their heads before resuming. The value, text and numeric package passes 13 tests. No working VM yet. No performance experiments accepted or rejected.
+
+The first target is running arithmetic, variables, loops, functions, output and errors in a register interpreter. The coordinator owns the CLI and integration. Use `blood build --release shell.main -o build/hemobyte` when the VM and CLI land. Run the full supported checks before timing. First measure startup, loop, int, float and call with the same flags as the reference baseline. Profile the dominant paths before choosing dispatch experiments.
+
+| Owner | Assignment and boundary |
+|---|---|
+| Lead | Compiler, register VM, calls, errors and native dispatch. Owns optimization. |
+| C | Delivered value representation. Next: BigInt arithmetic. |
+| A, B, D | RegExp over Text, test262 controls, profiling respectively. |
+| `T-01a2a8af-38da-71b6-b125-deba7f91a733` | Blood contract probes complete: no outstanding views across host reentry. |
+| `T-01a2a8af-5940-74b6-b8a5-b317423d9b9c` | Heap, atoms, ropes, memory accounting and collection. |
+| `T-01a2a8af-61c3-7046-a3ce-d38b257fd5ae` | Shapes, dense and sparse elements and property rules over the heap. |
+| `T-01a2a8b6-0b64-75af-8f50-1e19c3eee29f` | Lexer; parser supplies expression and module context. |
+| `T-01a2a8b6-18f3-7324-ab27-00df7ee98b39` | UTF-16 strings and Latin-1 storage delivered. |
+| `T-01a2a8b6-21e8-7516-a0f8-7c8d803f12d4` | Numeric input, coercions and special values. |
+| `T-01a2a8b6-2f89-737a-81f7-30da422251d4` | Numeric output, including decimal, radix and precision. |
+| `T-01a2a8b6-3715-70b0-9506-bb3a59ddb732` | QuickJS value inspection over heap and text primitives. |
+| `T-01a2a8af-7cd7-70af-b670-b8e054d8cb38` | Scope cases delivered. Next: UTC date operations. |
+| `T-01a2a8af-6c19-7004-a617-0c7eda4fb98e` | Promise fixtures delivered. Next: agent-task harness. |
+| `T-01a2a8af-4165-74f9-afaa-8490c36241ba` | Synchronous typed host prototype. |
+| `T-01a2a8af-49e3-7522-aac1-7407e351799d` | Resumable host prototype. Next: URI operations. |
+| `T-01a2a8af-7408-71c9-b729-870f20c4033c` | Milestone evaluation: retain handles and code explicitly; bound async work. |
+
+Both embedding prototypes passed host-only tests. Prefer a typed host for synchronous calls, with a bounded job pump and single-use pending tickets for asynchronous work. Validate with live JavaScript before committing to a public API. Keep independent comparison separate from optimization and published results.

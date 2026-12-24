@@ -19,4 +19,8 @@ Amp runs the executable setup hook on fresh provisioning and the resume hook on 
 
 Setup creates a temporary package with `blood new`, runs `blood test` and `blood run`, compiles a C smoke test with `clang-19 -O3`, runs it under Valgrind and checks the measurement tools. Rerun setup to verify a warm environment. `perf stat -e task-clock true` probes software counter access. Use Callgrind when hardware counters are unavailable. See `blood guide` and `blood guide std` for the pinned language and library reference.
 
-The engine and the CLI are separate Blood packages. The release command for the workspace is `blood build --release shell.main -o build/hemobyte`. The runners take the executable path, so the same tests can target a candidate or a saved build.
+## Check the engine
+
+The engine is a Blood package with no host capabilities. Run `blood test --release` inside `engine/` to exercise its current components. The parser and interpreter are in development. There is no runnable CLI on this revision yet.
+
+Run `tools/references.sh` to build [the reference engines](docs/references.md). The [conformance runner](docs/conformance.md), [differential checks](docs/differential.md) and [benchmark harness](docs/benchmark.md) take an executable path, so the same workloads can target a candidate or a saved build. See [measured results](results/README.md) for the first baseline.

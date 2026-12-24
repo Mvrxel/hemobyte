@@ -32,7 +32,7 @@ An engine is any command that takes a JavaScript path as its last argument, runs
 | `load` | `startup`; `parse`, which compiles 465 KB of source without running it | `print` |
 | `micro` | loop, integer and double arithmetic, calls, closures, properties, arrays, typed arrays, strings | ES5, plus typed arrays for one workload |
 | `real` | JSON, sorting, collections, classes, generators, BigInt, promises, regular expressions, an interpreter | ES2022 |
-| `octane` | Richards, DeltaBlue, Crypto, RayTrace, EarleyBoyer, RegExp, Splay, NavierStokes | ES5, `Date.now` or `performance.now` |
+| `octane` | Richards, DeltaBlue, Crypto, RayTrace, EarleyBoyer, RegExp, Splay, NavierStokes | ES5, `Date.now` |
 
 `loop`, `int`, `float` and `call` use only functions, `var`, numbers and `print`, so an early engine can run them.
 
