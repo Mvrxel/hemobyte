@@ -153,22 +153,48 @@ priv fn json_quote(mut out: JsonBuffer, t: Text, cancelled: () -> bool) fails { 
     if u < 128 { u.to_u8() } else { 0 }
 }
 
-priv fn json_space(t: Text, mut i: u64, cancelled: () -> bool) -> u8 fails { JsonError } {
+priv fn json_space(t: Text, mut i: u64, extended: bool, cancelled: () -> bool) -> u8 fails { JsonError } {
     let next = i + JSON_CHUNK
     while i < t.len() {
         json_check(i, mut next, cancelled)?
         let c = json_ascii(t, i)
-        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return c }
-        i += 1
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || (extended && (c == 11 || c == 12)) {
+            i += 1
+            continue
+        }
+        if !extended || c != '/' { return c }
+        let start = i
+        match json_ascii(t, i + 1) {
+            '/' => {
+                i += 2
+                while i < t.len() {
+                    json_check(i, mut next, cancelled)?
+                    let u = t.unit(i)
+                    i += 1
+                    if u == 10 || u == 13 || u == 0x2028 || u == 0x2029 { break }
+                }
+            }
+            '*' => {
+                i += 2
+                while i < t.len() && !(json_ascii(t, i) == '*' && json_ascii(t, i + 1) == '/') {
+                    json_check(i, mut next, cancelled)?
+                    i += 1
+                }
+                if i == t.len() { fail JsonError.Syntax("unexpected end of comment", start) }
+                i += 2
+            }
+            _ => return c
+        }
     }
     0
 }
 
-priv fn json_escape(t: Text, mut i: u64) -> u16 fails { JsonError } {
+priv fn json_escape(t: Text, mut i: u64, quote: u8, extended: bool) -> u16 fails { JsonError } {
     let c = json_ascii(t, i)
     i += 1
     match c {
-        '"' | '/' | '\\' => c.to_u16()
+        _ if c == quote || c == '/' || c == '\\' => c.to_u16()
+        'v' if extended => 11
         'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9
         'u' => {
             let u: u16 = 0
@@ -184,7 +210,8 @@ priv fn json_escape(t: Text, mut i: u64) -> u16 fails { JsonError } {
 }
 
 /// rawJSON checks escapes without allocating a second copy of the text.
-priv fn json_string(t: Text, mut i: u64, limit: u64, decode: bool, cancelled: () -> bool) -> Text fails { JsonError } {
+priv fn json_string(t: Text, mut i: u64, limit: u64, decode: bool, cancelled: () -> bool, extended: bool = false) -> Text fails { JsonError } {
+    let quote = json_ascii(t, i)
     i += 1
     let start = i
     let out = JsonBuffer { limit }
@@ -194,7 +221,7 @@ priv fn json_string(t: Text, mut i: u64, limit: u64, decode: bool, cancelled: ()
         json_check(i, mut next, cancelled)?
         let c = t.unit(i)
         i += 1
-        if c == 34 {
+        if c == quote.to_u16() {
             if !decode { return .Latin1([]) }
             if escaped { return json_finish(move out) }
             return t.slice(start, i - 1)
@@ -202,8 +229,7 @@ priv fn json_string(t: Text, mut i: u64, limit: u64, decode: bool, cancelled: ()
         if c < 32 { fail JsonError.Syntax("Bad control character in string literal", i - 1) }
         if c == 92 {
             if i == t.len() { break }
-            if !decode { let _ = json_escape(t, mut i)?; continue }
-            if !escaped {
+            if decode && !escaped {
                 let copy_next = start + JSON_CHUNK
                 for j in start..i - 1 {
                     json_check(j, mut copy_next, cancelled)?
@@ -211,7 +237,9 @@ priv fn json_string(t: Text, mut i: u64, limit: u64, decode: bool, cancelled: ()
                 }
                 escaped = true
             }
-            out.put(json_escape(t, mut i)?)?
+            if extended && json_ascii(t, i) == '\n' { i += 1; continue }
+            let u = json_escape(t, mut i, quote, extended)?
+            if decode { out.put(u)? }
         } else if escaped { out.put(c)? }
     }
     // QuickJS reports an unterminated string at its opening quote.
@@ -226,15 +254,19 @@ priv fn json_digits(t: Text, mut i: u64, cancelled: () -> bool) fails { JsonErro
     }
 }
 
-priv fn json_scan_number(t: Text, mut i: u64, cancelled: () -> bool) fails { JsonError } {
-    if json_ascii(t, i) == '-' { i += 1 }
+@cold
+priv fn json_bad_digit(t: Text, i: u64) -> JsonError {
+    // The reference writes one UTF-8 byte with %c, including a NUL at EOF.
+    if i == t.len() || t.unit(i) == 0 { return JsonError.Syntax("Unexpected token '", i) }
     let first = json_ascii(t, i)
-    if !std.text.is_ascii_digit(first) {
-        // The reference writes one UTF-8 byte with %c, including a NUL at EOF.
-        if i == t.len() || t.unit(i) == 0 { fail JsonError.Syntax("Unexpected token '", i) }
-        let c = if first == 0 { "�" } else { std.text.from_utf8_lossy([first]) }
-        fail JsonError.Syntax("Unexpected token '$c'", i)
-    }
+    let c = if first == 0 { "�" } else { std.text.from_utf8_lossy([first]) }
+    JsonError.Syntax("Unexpected token '$c'", i)
+}
+
+priv fn json_scan_number(t: Text, mut i: u64, cancelled: () -> bool, extended: bool = false) fails { JsonError } {
+    if json_ascii(t, i) == '-' || (extended && json_ascii(t, i) == '+') { i += 1 }
+    let first = json_ascii(t, i)
+    if !std.text.is_ascii_digit(first) && !(extended && first == '.') { fail json_bad_digit(t, i) }
     if first == '0' && std.text.is_ascii_digit(json_ascii(t, i + 1)) { fail JsonError.Syntax("Unexpected number", i) }
     json_digits(t, mut i, cancelled)?
     if json_ascii(t, i) == '.' {
@@ -250,9 +282,10 @@ priv fn json_scan_number(t: Text, mut i: u64, cancelled: () -> bool) fails { Jso
     }
 }
 
-priv fn json_number(t: Text, mut i: u64, cancelled: () -> bool) -> Value fails { JsonError } {
+priv fn json_number(t: Text, mut i: u64, cancelled: () -> bool, extended: bool = false) -> Value fails { JsonError } {
+    if extended && json_ext_number(t, mut i, cancelled)? is .Some(v) { return v }
     let start = i
-    json_scan_number(t, mut i, cancelled)?
+    json_scan_number(t, mut i, cancelled, extended)?
     let x = if t is .Latin1(b) { std.num.parse_f64_bytes(b[start..i]) ?? std.f64.NAN }
     else {
         let digits: Vec<u8> = Vec.with_capacity(i - start)
@@ -304,11 +337,13 @@ priv fn json_literal(t: Text, mut i: u64, name: str, v: Value) -> Value fails { 
 // QuickJS scans one token ahead. A malformed token takes precedence over a
 // missing delimiter or trailing data; valid input never needs this second scan.
 @cold
-priv fn json_expected(t: Text, at: u64, message: str, cancelled: () -> bool) fails { JsonError } {
+priv fn json_expected(t: Text, at: u64, message: str, extended: bool, cancelled: () -> bool) fails { JsonError } {
     let i = at
     let c = json_ascii(t, i)
-    if c == '"' { let _ = json_string(t, mut i, 0, false, cancelled)? }
-    else if c == '-' || std.text.is_ascii_digit(c) { json_scan_number(t, mut i, cancelled)? }
+    if c == '"' || (extended && c == '\'') { let _ = json_string(t, mut i, 0, false, cancelled, extended)? }
+    else if json_number_start(t, i, c, extended) {
+        if !extended || json_ext_number(t, mut i, cancelled)? is .None { json_scan_number(t, mut i, cancelled, extended)? }
+    }
     else if at < t.len() && t.unit(at) >= 128 { fail JsonError.Syntax("unexpected character", at) }
     fail JsonError.Syntax(message.clone(), at)
 }
@@ -368,7 +403,7 @@ priv struct JsonSource { value: Value, start: u32, end: u32 }
 priv fn json_slot(obj: Value, key: Key) -> u64 { (obj.id().to_u64() << 32u64) | key.raw.to_u64() }
 
 /// Attach each child immediately. The rooted result keeps all open containers live without an AST.
-priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool) -> Value needs { hb.Host } fails { Stop, JsonError } {
+priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool, extended: bool = false) -> Value needs { hb.Host } fails { Stop, JsonError } {
     vm.root(src)
     json_bulk(mut vm, vm.heap.text_len(src))?
     let limit = vm.heap.limit
@@ -388,11 +423,12 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
         let mark = vm.roots.len()
         let holder = root
         let key = K_EMPTY
-        let c = json_space(vm.text(src), mut i, cancelled)?
+        let c = json_space(vm.text(src), mut i, extended, cancelled)?
         if !stack.is_empty() {
             let at = stack.len() - 1
             let p = stack[at]
-            if c == (if p.array { ']' } else { '}' }) {
+            let close = if p.array { ']' } else { '}' }
+            if c == close {
                 // QuickJS json_parse_record_find scans up to eight entries first-to-last.
                 // Larger objects use a newest-first hash chain. Only the source lookup differs:
                 // the last definition always wins on the JS object itself.
@@ -408,23 +444,28 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
                 continue
             }
             if p.count != 0 {
-                if c != ',' { json_expected(vm.text(src), i, if p.array { "expecting ']'" } else { "expecting '}'" }, cancelled)? }
+                if c != ',' { json_expected(vm.text(src), i, if p.array { "expecting ']'" } else { "expecting '}'" }, extended, cancelled)? }
                 i += 1
-                c = json_space(vm.text(src), mut i, cancelled)?
+                c = json_space(vm.text(src), mut i, extended, cancelled)?
+                if extended && c == close { continue }
             }
             holder = p.obj
             if p.array { key = vm.array_index_key(p.count)? }
             else {
-                if c != '"' { json_expected(vm.text(src), i, "expecting property name", cancelled)? }
-                let name = json_string(vm.text(src), mut i, limit, true, cancelled)?
-                if json_space(vm.text(src), mut i, cancelled)? != ':' { json_expected(vm.text(src), i, "expecting ':'", cancelled)? }
+                let name = if extended && json_ident(c) && !std.text.is_ascii_digit(c) {
+                    json_ext_key(vm.text(src), mut i, cancelled)?
+                } else {
+                    if c != '"' && !(extended && c == '\'') { json_expected(vm.text(src), i, "expecting property name", extended, cancelled)? }
+                    json_string(vm.text(src), mut i, limit, true, cancelled, extended)?
+                }
+                if json_space(vm.text(src), mut i, extended, cancelled)? != ':' { json_expected(vm.text(src), i, "expecting ':'", extended, cancelled)? }
                 i += 1
                 key = vm.key_of_text(move name)?
                 if track && p.count < 8 {
                     let slot = json_slot(holder, key)
                     if records.lookup(slot) is .Some(old) { duplicates.push((slot, old)) }
                 }
-                c = json_space(vm.text(src), mut i, cancelled)?
+                c = json_space(vm.text(src), mut i, extended, cancelled)?
             }
             stack[at].count += 1
         }
@@ -436,15 +477,19 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
                 i += 1
                 if c == '[' { vm.new_array([])? } else { vm.new_object(.Object, vm.protos.object)? }
             }
-            '"' => {
-                let s = json_string(vm.text(src), mut i, limit, true, cancelled)?
+            _ if c == '"' || (extended && c == '\'') => {
+                let s = json_string(vm.text(src), mut i, limit, true, cancelled, extended)?
                 vm.new_text(move s)?
             }
             'n' => json_literal(vm.text(src), mut i, "null", NULL)?
             't' => json_literal(vm.text(src), mut i, "true", TRUE)?
             'f' => json_literal(vm.text(src), mut i, "false", FALSE)?
-            _ if c == '-' || std.text.is_ascii_digit(c) => json_number(vm.text(src), mut i, cancelled)?
-            _ => fail json_unexpected(vm.text(src), i)
+            'I' if extended => json_literal(vm.text(src), mut i, "Infinity", Value.num(std.f64.INFINITY))?
+            'N' if extended => json_literal(vm.text(src), mut i, "NaN", Value.num(std.f64.NAN))?
+            _ => {
+                if !json_number_start(vm.text(src), i, c, extended) { fail json_unexpected(vm.text(src), i) }
+                json_number(vm.text(src), mut i, cancelled, extended)?
+            }
         }
         json_root(mut vm, v)
         if holder != UNDEF {
@@ -467,8 +512,8 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
             stack.push(JsonParent { obj: v, array: c == '[', dup_mark: duplicates.len() })
         }
     }
-    let _ = json_space(vm.text(src), mut i, cancelled)?
-    if i != vm.text(src).len() { json_expected(vm.text(src), i, "unexpected data at the end", cancelled)? }
+    let _ = json_space(vm.text(src), mut i, extended, cancelled)?
+    if i != vm.text(src).len() { json_expected(vm.text(src), i, "unexpected data at the end", extended, cancelled)? }
     if !track { return result }
     json_revive(mut vm, root, reviver, src, records)?
 }

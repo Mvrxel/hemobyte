@@ -1,0 +1,62 @@
+/// QuickJS std.parseExtJSON. Only this entry point enables the extended grammar;
+/// JSON.parse, rawJSON and imported JSON modules use the strict reader.
+namespace hb
+
+pub fn parse_ext_json(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let src = vm.to_string(vm.arg(c, 0))?
+    let enabled = vm.limits.interruptible
+    json_parse(mut vm, src, UNDEF, || { enabled && Host.cancelled() }, true) catch {
+        JsonError.Syntax(msg, at) => fail Stop.Throw(json_syntax(mut vm, src, "<input>", c.callee, msg, at)?)
+        JsonError.Internal(msg) => fail vm.error(.Internal, msg)
+        JsonError.Cancelled => fail vm.cancel_turn()
+        _ => ?
+    }
+}
+
+priv fn json_ext_key(t: Text, mut i: u64, cancelled: () -> bool) -> Text fails { JsonError } {
+    let start = i
+    let next = i + JSON_CHUNK
+    while json_ident(json_ascii(t, i)) {
+        json_check(i, mut next, cancelled)?
+        i += 1
+    }
+    t.slice(start, i)
+}
+
+priv fn json_number_start(t: Text, i: u64, c: u8, extended: bool) -> bool {
+    c == '-' || std.text.is_ascii_digit(c) || (extended && (c == '+' || (c == '.' && std.text.is_ascii_digit(json_ascii(t, i + 1)))))
+}
+
+/// Signed Infinity and NaN are number tokens, unlike the unsigned identifiers.
+/// Leave decimal tokens, including fractions with no integer part, to the shared scanner.
+priv fn json_ext_number(t: Text, mut i: u64, cancelled: () -> bool) -> Option<Value> fails { JsonError } {
+    let sign = json_ascii(t, i)
+    let start = if sign == '+' || sign == '-' { i + 1 } else { i }
+    let first = json_ascii(t, start)
+    if first == 'I' || first == 'N' {
+        let name = if first == 'I' { "Infinity" } else { "NaN" }
+        for j in 0..name.len() {
+            if json_ascii(t, start + j) != name.byte(j) { fail json_bad_digit(t, start) }
+        }
+        i = start + name.len()
+        let x = if first == 'I' { std.f64.INFINITY } else { std.f64.NAN }
+        return .Some(Value.num(if sign == '-' { -x } else { x }))
+    }
+    if first != '0' { return .None }
+    let radix: u32 = match std.text.ascii_lower(json_ascii(t, start + 1)) {
+        'x' => 16, 'o' => 8, 'b' => 2, _ => return .None
+    }
+    i = start + 2
+    let next = i + JSON_CHUNK
+    let digits = i
+    while num_digit(json_ascii(t, i)) < radix {
+        json_check(i, mut next, cancelled)?
+        if i == digits && json_ascii(t, i) == '0' { digits += 1 }
+        i += 1
+    }
+    if i == start + 2 { fail json_bad_digit(t, i) }
+    // Limit the non-interruptible conversion to one double's worth of significant binary digits.
+    let x = if digits == i { 0.0 } else if i - digits > 1024 { std.f64.INFINITY }
+            else { radix_number(t, digits, radix, false) }
+    .Some(Value.num(if sign == '-' { -x } else { x }))
+}

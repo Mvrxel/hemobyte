@@ -40,7 +40,59 @@ class StandardModule(unittest.TestCase):
         self.check('-e', '''
             globalThis.__shellStd = { puts() { print('wrong') } };
             import('std').then(m => m.puts(Object.keys(m).sort().join(',')));
-        ''', out='exit,gc,loadFile,loadScript,printf,puts,sprintf')
+        ''', out='exit,gc,loadFile,loadScript,parseExtJSON,printf,puts,sprintf')
+
+    def test_parse_ext_json(self):
+        (self.cwd / 'main.js').write_text(r'''
+            import {parseExtJSON as parse, gc} from 'std';
+            let calls = 0;
+            const source = {toString() {
+                gc(); calls++;
+                return "\f{/*x*/$a2:[0b101,-0O10,+0x20,+.5,],//π\u2028true:'a\\\nb\\v',__proto__:42,x:1,'x':2,}";
+            }};
+            const obj = parse(source, () => calls++);
+            print(parse.name, parse.length, calls, Object.getPrototypeOf(obj) === Object.prototype);
+            print(JSON.stringify(obj));
+            print(parse('[Infinity,+Infinity,-Infinity,NaN,+NaN,-NaN,.1,-.2]').join(','), 1 / parse('-0x0'));
+            for (const s of ['/*x*/1', '\v0', '\f0', '"\\v"', '"a\\\nb"', "'x'", '{x:1}', '[1,]', '{"x":1,}',
+                             '0b1', '-0o2', '0xff', '+1', '.1', '-.2', 'Infinity', '+NaN']) {
+                parse(s);
+                for (const f of [JSON.parse, JSON.rawJSON]) {
+                    try { f(s); print('accepted', s) } catch(e) { if (!(e instanceof SyntaxError)) throw e }
+                }
+            }
+        ''')
+        self.check('-m', 'main.js', engines=(HB, QJS), out='parseExtJSON 1 1 true\n'
+                   '{"$a2":[5,-8,32,0.5],"true":"ab\\u000b","__proto__":42,"x":2}\n'
+                   'Infinity,Infinity,-Infinity,NaN,NaN,NaN,0.1,-0.2 -Infinity\n')
+
+    def test_parse_ext_json_errors(self):
+        (self.cwd / 'main.js').write_text(r'''
+            import {parseExtJSON as parse} from 'std';
+            let touched = false;
+            for (const s of ['/*', '[1,,]', '{0:1}', '{π:1}', '{x:01}', '[0b2]', '1.', "'\\x41'", '1\0',
+                             '{x:(touched=true)}', '{key:\n /* 😀 */ +}']) {
+                try { print('accepted', parse(s)) } catch(e) {
+                    if (!(e instanceof SyntaxError) || e.fileName !== '<input>' || !e.stack.includes('parseExtJSON (native)')) throw e;
+                    print(e.lineNumber, e.columnNumber, e.message);
+                }
+            }
+            try { parse(Symbol()) } catch(e) { print(e.name) }
+            const token = {};
+            try { parse({toString() { throw token }}) } catch(e) { print(e === token, touched, parse('true')) }
+        ''')
+        self.check('-m', 'main.js', engines=(HB, QJS), out=
+                   "1 1 unexpected end of comment\n1 4 unexpected token: ','\n1 2 expecting property name\n"
+                   "1 2 unexpected character\n1 4 Unexpected number\n1 4 Unexpected token '2'\n"
+                   "1 3 Unterminated fractional number\n1 3 Bad escaped character\n1 2 unexpected data at the end\n"
+                   "1 4 unexpected token: '('\n2 11 Unexpected token '}'\nTypeError\ntrue false true\n")
+
+    def test_parse_ext_json_shares_step_limit(self):
+        (self.cwd / 'main.js').write_text('''
+            import {parseExtJSON} from 'std';
+            try { parseExtJSON('/*' + 'x'.repeat(20000) + '*/1') } catch (e) { print('caught') }
+        ''')
+        self.check('--steps', '100', '-m', 'main.js', code=1, err='InternalError: interrupted\n')
 
     def test_static_and_dynamic_identity_and_puts(self):
         (self.cwd / 'main.js').write_text('''
