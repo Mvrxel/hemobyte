@@ -1,0 +1,109 @@
+/// One realm per session. Queue owned messages, never guest values or C pointers.
+namespace hbc
+
+priv const DATA: hb.DataLimits = hb.DataLimits { bytes: 8192, nodes: 1024, depth: 12 }
+priv struct Pending { ticket: hb.HostTicket, tool: u32, args: str }
+priv service Outbox { fn take() -> Vec<Pending> }
+
+// The host is never called back while the VM is on the stack.
+priv layer Capture: hb.Host, Outbox {
+    let queue: std.sync.Mutex<Vec<Pending>> = std.sync.Mutex.new(Vec.new<Pending>())
+    fn take() -> Vec<Pending> { queue.with { mut q => std.mem.take(mut q) } }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let args = vm.snapshot_args(c, DATA)?
+        let (promise, ticket) = vm.host_pending()?
+        queue.with { mut q => q.push(Pending { ticket, tool: id, args: std.json.encode(args) }) }
+        promise
+    }
+}
+
+struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None }
+struct Session {
+    tools: Vec<str>, active: Option<hb.AgentRun> = .None
+    messages: std.VecDeque<Message> = std.VecDeque.new()
+    tickets: Map<u32, hb.HostTicket> = Map.new(), delivered: u32 = 0
+}
+
+fn Session.start(source: [u8], input: std.json.Value, move tools: Vec<str>) -> Option<Session> {
+    if tools.len() > 16 { return .None }
+    let bindings: Vec<hb.AgentTool> = []
+    for i in 0..tools.len() {
+        let name = tools[i]
+        if name.is_empty() || name.len() > 64 { return .None }
+        for j in 0..i { if tools[j] == name { return .None } }
+        bindings.push(hb.AgentTool { name: name.clone(), id: i.to_u32() })
+    }
+    let s = Session { tools: move tools }
+    let limits = hb.Limits { memory_bytes: 16_777_216, stack_slots: 8192, native_depth: 64,
+                             steps: 100_000, pending_calls: 8 }
+    provide { Capture } {
+        let task = hb.AgentRun.start_module(limits, 32, bindings, source.to_vec(), "task.mjs", "default", input, DATA)
+        s.advance(move task)
+    }
+    .Some(move s)
+}
+
+fn Session.reply(mut s: Session, call: u32, reject: bool, value: std.json.Value) -> bool {
+    let .Some(ticket) = s.tickets.remove(call) else { return false }
+    let .Some(task) = s.active.take() else { return false }
+    provide { Capture } {
+        let delivered = try task.settle(ticket) { mut vm => try {
+            let v = vm.import_data(value, DATA)?
+            if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
+        } }
+        if delivered.is_err() {
+            task.abort()
+            s.finish(failure(.Script("invalid internal ticket")))
+        } else { s.advance(move task) }
+    }
+    true
+}
+
+fn Session.cancel(mut s: Session) -> bool {
+    let .Some(task) = s.active.take() else { return false }
+    task.abort()
+    s.finish(failure(.Cancelled))
+    true
+}
+
+priv fn failure(reason: hb.AgentFailure) -> Message {
+    let (name, text) = match reason {
+        .Cancelled => ("cancelled", "")
+        .CallLimit => ("call_limit", "")
+        .Steps => ("steps", "")
+        .Stalled => ("stalled", "")
+        .Script(s) => ("script", s[0u64..s.floor_char_boundary(std.num.min(1024u64, s.len()))].clone())
+    }
+    Message { kind: .Failed, name, data: std.json.encode(text) }
+}
+
+// Completion invalidates both dispatched tickets and any calls not yet pulled.
+priv fn Session.finish(mut s: Session, move message: Message) {
+    s.tickets.clear()
+    s.messages.clear()
+    s.messages.push_back(move message)
+}
+
+priv fn Session.advance(mut s: Session, move task: hb.AgentRun) needs { hb.Host, Outbox } {
+    while task.state() is .Ready { task.pump(16) }
+    if task.state() is .Waiting(_) {
+        for item in move Outbox.take() {
+            s.messages.push_back(Message { kind: .Call, name: s.tools[item.tool.to_u64()].clone(),
+                                           data: move item.args, ticket: .Some(item.ticket) })
+        }
+        s.active = .Some(move task)
+        return
+    }
+    if task.state() is .Failed(reason) { s.finish(failure(reason)); return }
+    let answer = task.finish { (mut vm, value) -> Message =>
+        try { Message { kind: .Done, data: vm.snapshot_data(value, DATA)?.encode() } } catch {
+            hb.Stop.Throw(e) => failure(.Script(vm.describe(.Thrown(e))))
+            hb.Stop.Halt(h) => failure(.Script(vm.describe(.Halted(h))))
+        }
+    }
+    s.finish(answer ?? failure(.Script("missing result")))
+}

@@ -1,0 +1,56 @@
+/// A handle is valid only on its creating thread, until hb_release.
+namespace hbc
+
+@repr(C, u32)
+@derive(Copy)
+pub enum Kind { Invalid, Call, Done, Failed, Waiting, Closed }
+@repr(C)
+pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 = 0 }
+
+/// Invalid host input returns zero. A guest failure produces a Failed event.
+@export("hb_start") pub fn start(source: [u8], input: [u8], tools: [u8]) -> u64 {
+    if source.len() > 32768 || input.len() > 65536 || tools.len() > 8192 { return 0 }
+    if !std.bytes.is_valid_utf8(source) { return 0 }
+    let arg = std.json.Value.parse_bytes(input) ?? return 0
+    let names = std.json.decode_bytes<Vec<str>>(tools) ?? return 0
+    let .Some(s) = Session.start(source, arg, move names) else { return 0 }
+    let .Ok(handle) = std.hot.try_box_new<Session>(move s) else { return 0 }
+    handle
+}
+
+/// Short buffers report the required sizes without copying or consuming anything.
+@export("hb_next") pub fn next(handle: u64, mut name: [u8], mut data: [u8]) -> Event {
+    let event = std.hot.try_with_box_mut<Session, Event>(handle) { mut s =>
+        let .Some(msg) = s.messages.front() else {
+            return Event { kind: if s.active.is_some() { Kind.Waiting } else { Kind.Closed } }
+        }
+        let call = if msg.ticket.is_some() { s.delivered + 1 } else { 0u32 }
+        let e = Event { kind: msg.kind, call, name_len: msg.name.len(), data_len: msg.data.len() }
+        if name.len() < e.name_len || data.len() < e.data_len { return move e }
+        for i in 0..e.name_len { name[i] = std.text.byte(msg.name, i) }
+        for i in 0..e.data_len { data[i] = std.text.byte(msg.data, i) }
+        if msg.ticket is .Some(ticket) {
+            s.delivered = call
+            s.tickets.insert(call, ticket)
+        }
+        let _ = s.messages.pop_front()
+        move e
+    }
+    event ?? Event { kind: .Invalid }
+}
+
+@export("hb_reply") pub fn reply(handle: u64, call: u32, reject: bool, json: [u8]) -> bool {
+    if json.len() > 65536 { return false }
+    let value = std.json.Value.parse_bytes(json) ?? return false
+    let accepted = std.hot.try_with_box_mut<Session, bool>(handle) { mut s => s.reply(call, reject, value) }
+    accepted ?? false
+}
+
+@export("hb_cancel") pub fn cancel(handle: u64) -> bool {
+    let accepted = std.hot.try_with_box_mut<Session, bool>(handle) { mut s => s.cancel() }
+    accepted ?? false
+}
+
+@export("hb_release") pub fn release(handle: u64) -> bool {
+    std.hot.try_box_drop<Session>(handle)
+}

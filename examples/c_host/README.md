@@ -1,0 +1,22 @@
+# Run a JavaScript module from C
+
+This prototype embeds Hemobyte in a trusted process. The C host pulls messages and owns all I/O. Only the invoice example needs SQLite 3.38+ with JSON support. Build on Linux from the workspace root:
+
+```sh
+mkdir -p build
+blood build --release hemobyte-c --emit cdylib --emit-header build/hemobyte.h -o build/libhemobyte.so
+cc -std=c11 -Ibuild examples/c_host/test.c -Lbuild -lhemobyte -pthread -Wl,-rpath,'$ORIGIN' -o build/c-test
+build/c-test
+cc -std=c11 -Ibuild examples/c_host/invoices.c -Lbuild -lhemobyte -lsqlite3 -Wl,-rpath,'$ORIGIN' -o build/c-invoices
+build/c-invoices < examples/c_host/invoices.mjs
+```
+
+Call `blood_thread_enter()` first. Check `blood_last_trap_code()` immediately after each `hb_*` call. Keep a session on the thread that created it. Release every handle before `blood_thread_leave()`.
+
+1. `hb_start` takes UTF-8 module source, a JSON input and a JSON array of tool names. It calls the default export with the input. Zero means the host request failed. A guest error yields a handle with a `Failed` message.
+2. `hb_next` copies a UTF-8 name and a JSON payload into caller-owned buffers. Lengths count bytes, without terminators. If either buffer is too short, neither changes and the message stays queued. Pass `(NULL, 0)` for both buffers to query sizes.
+3. `Call` carries a tool name, an argument array and a session-local call ID. Authorize each request in the host. Use `hb_reply` once with that ID, a rejection flag and a JSON value. Replies can arrive in any order. `Waiting` means a reply is needed before more work can run.
+4. `Done` carries the result. `Failed` carries a failure code and a JSON string. The next read returns `Closed`. `hb_cancel` discards a waiting run and queues `Failed` with code `cancelled`. The host still owns any work it dispatched.
+5. `hb_release` drops the session, even while waiting. Stale or wrong-thread handles return `Invalid` from `hb_next` and false from the other operations.
+
+Start and reply pump jobs synchronously under fixed engine limits. Cancellation works between calls. Use a separate process if you need fault isolation or a hard deadline.
