@@ -34,10 +34,12 @@ pub fn regexp_install(mut vm: Vm) fails { Stop } {
     vm.species(ctor)?
     vm.link(ctor, proto)?
     regexp_symbols_install(mut vm, proto)?
+    regexp_legacy_install(mut vm, ctor)?
 }
 
 pub fn regexp_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
     if index >= 128 { return regexp_symbols_call(mut vm, index, c)? }
+    if index >= 16 { return regexp_legacy_call(mut vm, index, c)? }
     let arg = vm.arg(c, 0)
     let flags = vm.arg(c, 1)
     match index.to_u16() {
@@ -70,9 +72,9 @@ pub fn regexp_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
     }
 }
 
-/// Whether v is the built-in function `id`. Closures and bound functions have the id 0.
+/// Whether v is this realm's built-in function `id`. Closures and bound functions have the id 0.
 fn rx_native(vm: Vm, v: Value, id: u16) -> bool {
-    vm.class_of(v) == .Function && vm.heap.funcs[vm.heap.objs[v.id()].data.to_u64()].native == id
+    vm.class_of(v) == .Function && vm.heap.funcs[vm.heap.objs[v.id()].data.to_u64()].native == id && vm.realm_of(v) == vm.realm
 }
 
 /// Whether matching rx runs only built-in code: its one own property is a writable lastIndex, and RegExp.prototype still
@@ -201,16 +203,23 @@ priv fn rx_construct(mut vm: Vm, target: Value, arg: Value, options: Value) -> V
     }
     vm.root(pattern)
     let proto = vm.protos.regexp
-    if target != UNDEF && target != vm.protos.regexp_ctor {
+    let derived = target != UNDEF && target != vm.protos.regexp_ctor
+    if derived {
         proto = vm.new_proto(target, proto)?
         vm.root(proto)
     }
     if matcher == UNDEF { matcher = rx_compile(mut vm, pattern, flags)? }
-    rx_new(mut vm, proto, pattern, matcher)?
+    let obj = rx_new(mut vm, proto, pattern, matcher)?
+    if derived {
+        let o = obj.id().to_u64()
+        vm.heap.objs[o].flags = vm.heap.objs[o].flags | OF_DERIVED
+    }
+    obj
 }
 
 priv fn rx_recompile(mut vm: Vm, obj: Value, arg: Value, flags: Value) -> Value needs { hb.Host } fails { Stop } {
     let _ = rx_id(mut vm, obj)?
+    if rx_derived(vm, obj) { fail vm.error(.Type, "RegExp object of another class") }
     let pattern = arg
     let matcher = if arg.is_obj() && vm.class_of(arg) == .RegExp {
         if flags != UNDEF { fail vm.error(.Type, "flags must be undefined") }
@@ -272,6 +281,7 @@ pub fn regexp_builtin_exec(mut vm: Vm, receiver: Value, input: Value) -> Value n
                 vm.set(receiver, K_LAST_INDEX, Value.int(next), true)?
             }
             if end == .Miss { return NULL }
+            rx_matched(mut vm, id, rx_derived(vm, receiver), str, work.caps)
             rx_result(mut vm, id, str, work.caps)?
         }
     }

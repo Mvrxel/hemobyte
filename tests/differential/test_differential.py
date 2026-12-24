@@ -37,6 +37,7 @@ UPSTREAM = {
     "error_messages.js": ["stdout"],
     "eval_completion.js": ["stdout"],
     "for-await-errors.js": ["stdout"],
+    "function_positions.js": ["stdout"],
     "generator_messages.js": ["stdout"],
     "host_globals.js": ["stdout"],
     "iterator_prototype.js": ["exit", "stdout", "error"],

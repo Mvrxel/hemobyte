@@ -1,4 +1,4 @@
-/// One JavaScript realm: its state, the embedding interface, errors and collection.
+/// A JavaScript engine: its state, the embedding interface, errors and collection.
 namespace hb
 
 /// A property name with a cache for the last shape seen.
@@ -21,7 +21,7 @@ const CODE_SITES: u64 = RETURN_SITES + WAYS     // the first that instructions c
 /// func is the running closure's object id, or NO_ID, and data its entry in Heap.funcs. pc is the current instruction.
 @derive(Copy)
 pub struct Frame { code: u32, func: u32, data: u32, base: u32, pc: u32, flags: u32, new_target: Value }
-const FF_NEW: u32 = 1u32        // construct: the result is an object
+const FF_NEW: u32 = 1u32        // called by construct_at
 const FF_ENTRY: u32 = 2u32      // called from Blood, which wants the result
 
 pub struct Protos {
@@ -42,6 +42,7 @@ pub struct Protos {
     shared_array_buffer: Value = UNDEF, shared_array_buffer_ctor: Value = UNDEF
     typed: [Value; 12] = [UNDEF; 12], typed_ctors: [Value; 12] = [UNDEF; 12]
     disposable_stack: Value = UNDEF, async_disposable_stack: Value = UNDEF
+    promise: Value = UNDEF, promise_ctor: Value = UNDEF, aggregate_error: Value = UNDEF, async_function: Value = UNDEF
     temporal: [Value; 8] = [UNDEF; 8], temporal_ctors: [Value; 8] = [UNDEF; 8]
     intl: [Value; 14] = [UNDEF; 14]
 }
@@ -66,6 +67,7 @@ pub struct Vm {
     // Ids to use again, and unused (start, count) ranges of sites. Vm.drop_code finds them.
     free_codes: Vec<u32> = [], free_scripts: Vec<u32> = [], free_sites: Vec<(u32, u32)> = []
     missing: Map<u64, bool>, missing_keys: Vec<bool>   // standard names this build lacks: (object << 32 | key), and which keys occur
+    realms: Vec<Realm>, realm: u16 = 0u16   // all but the running one, whose entry is empty; the running one's index
     top: u64           // first stack slot no frame uses
     high: u64          // highest top since the last collection; slots from there on are UNDEF
     fuel: u64          // steps left in this eval
@@ -77,6 +79,7 @@ pub struct Vm {
     kept: Value = UNDEF     // WeakRef targets until the script and its queued jobs finish
     call_budget: CallBudget = .Unlimited
     agent_site: AgentSite = .None
+    last_match: LastMatch = LastMatch {}
     line: std.bytes.Bytes
 }
 
@@ -146,7 +149,7 @@ pub fn Vm.new(limits: Limits) -> Vm {
     let vm = Vm {
         stack: Vec.filled(1024u64, UNDEF), frames: [], sites: [], codes: [], roots: [], features: []
         heap: Heap.new(0u64), limits
-        protos: Protos { object: NULL, function: NULL, array: NULL, string: NULL, number: NULL, boolean: NULL, symbol: NULL, bigint: NULL, error: NULL, errors: Vec.filled(ERR_KINDS.len(), NULL) }
+        protos: Protos.new(), realms: [Realm { protos: Protos.new() }]
         global_object: UNDEF, thrower: UNDEF, lexicals: Map.new(), scripts: [], missing: Map.new(), missing_keys: []
         top: 0u64, high: 0u64, fuel: limits.fuel(), compile_fuel: limits.compile_fuel(), depth: 0u32, line: std.bytes.Bytes.new()
     }
@@ -223,7 +226,9 @@ pub fn Vm.run_prepared(mut vm: Vm, script: PreparedScript) -> Value needs { hb.H
     defer { vm.heap.key_holders -= held }
     vm.begin_eval()?
     let entry = vm.closure_code(f)
+    let from = vm.switch_realm(vm.realm_of(f))
     let result = try vm.run_script(entry)
+    let _ = vm.switch_realm(from)
     vm.end_eval(move result)?
 }
 
@@ -297,9 +302,10 @@ pub fn Vm.describe(mut vm: Vm, e: EvalError) -> str {
 pub fn EvalError.is_unsupported(e: EvalError) -> bool {
     match e { .Compile(d, _) => d.kind == .Unsupported, .Thrown(_) => false, .Halted(h) => h is .Unsupported { .. } }
 }
+fn Script.shown_name(s: Script) -> view str { if s.generated { "<input>" } else { s.name } }
 fn Script.push_place(s: Script, mut out: std.bytes.Bytes, at: u32) {
     let (line, col) = line_col(s.src, at)
-    out.push_str(if s.generated { "<input>" } else { s.name })
+    out.push_str(s.shown_name())
     out.push_str(":")
     out.push_u64(line.to_u64())
     out.push_str(":")
@@ -422,7 +428,7 @@ fn Proto.heap_bytes(p: Proto) -> u64 {
 fn Vm.load_code(mut vm: Vm, move p: Proto, tree: Tree, mut strings: Vec<Value>) -> Loaded fails { Full } {
     let texts = tree.texts.view_of()
     let bytes = p.heap_bytes()
-    let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags, source_at, source_end, evals } = move p
+    let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags, at, source_at, source_end, evals } = move p
     let own: Vec<Site> = Vec.with_capacity(sites.len())
     for s in sites {
         let v = vm.source_text(texts, mut strings, s)?
@@ -441,7 +447,7 @@ fn Vm.load_code(mut vm: Vm, move p: Proto, tree: Tree, mut strings: Vec<Value>) 
     let shown = if name == NO_ID { vm.key_text(K_EMPTY) } else { vm.source_text(texts, mut strings, name)? }
     let code = Code {
         ins: move ins, consts: move consts, children: move children, captures: move captures, handlers: move handlers, lines: move lines
-        name: shown, script: 0u32, regs, params, length, flags, source_at, source_end, site_count: own.len().to_u32(), bytes, evals: move evals
+        name: shown, script: 0u32, regs, params, length, flags: flags | (vm.realm.to_u32() << 16u32), at, source_at, source_end, site_count: own.len().to_u32(), bytes, evals: move evals
     }
     Loaded { code: move code, sites: move own }
 }
@@ -691,7 +697,7 @@ pub fn Vm.native(mut vm: Vm, o: Value, name: str, length: u32, id: u16) fails { 
     vm.constant(o, name, f, PF_METHOD)?
 }
 pub fn Vm.native_value(mut vm: Vm, name: str, length: u32, id: u16) -> Value fails { Stop } {
-    let f = Func { code: NO_ID, native: id, cells: [], this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
+    let f = Func { code: NO_ID, native: id, realm: vm.realm, cells: [], this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
     let v = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail vm.full() }
     vm.put(v, K_LENGTH, Value.num(length.to_f64()), PF_CONFIG)?
     let k = vm.key_of(name)?
@@ -743,7 +749,17 @@ pub fn Vm.missing(mut vm: Vm, o: Value, names: Vec<str>) fails { Stop } {
 
 // Collection
 
-/// Precondition: every live value is on the stack below top, in roots, or reachable from the realm.
+fn mark_realm(mut h: Heap, protos: Protos, global_object: Value, thrower: Value, lexicals: Map<u32, Lexical>, last: LastMatch) {
+    h.mark_all(protos.values())
+    h.mark(global_object)
+    h.mark(thrower)
+    h.mark(last.text)
+    h.mark(last.input)
+    for l in lexicals.values_view() { h.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
+    for k in lexicals.keys_view() { h.mark_key(Key { raw: k }) }
+}
+
+/// Precondition: every live value is on the stack below top, in roots, or reachable from a realm.
 @cold
 pub fn Vm.collect(mut vm: Vm) {
     vm.agent_site = .None // code and promise ids can be reused after collection
@@ -757,30 +773,10 @@ pub fn Vm.collect(mut vm: Vm) {
         if f.func != NO_ID { vm.heap.mark(Value { raw: (TAG_OBJ << 48u64) | f.func.to_u64() }) }
         vm.heap.mark(f.new_target)
     }
-    let p = vm.protos
-    for v in [p.object, p.function, p.array, p.string, p.number, p.boolean, p.symbol, p.bigint, p.date, vm.global_object, vm.thrower] { vm.heap.mark(v) }
-    for v in [p.iterator, p.iterator_ctor, p.array_ctor, p.array_iterator, p.array_values, p.string_iterator, p.map, p.set, p.map_iterator, p.set_iterator] { vm.heap.mark(v) }
-    vm.heap.mark(p.iterator_helper)
-    vm.heap.mark(p.iterator_wrap)
-    vm.heap.mark(p.generator)
-    vm.heap.mark(p.generator_function)
-    vm.heap.mark(p.async_generator)
-    vm.heap.mark(p.async_generator_function)
-    for v in [p.weak_map, p.weak_set, p.weak_ref, p.finalization_registry, vm.kept] { vm.heap.mark(v) }
-    for v in [p.regexp, p.regexp_ctor, p.regexp_iterator] { vm.heap.mark(v) }
-    for v in [p.array_buffer, p.array_buffer_ctor, p.data_view, p.eval] { vm.heap.mark(v) }
-    for v in [p.shared_array_buffer, p.shared_array_buffer_ctor] { vm.heap.mark(v) }
-    vm.heap.mark_all(p.typed)
-    vm.heap.mark_all(p.typed_ctors)
-    vm.heap.mark(p.disposable_stack)
-    vm.heap.mark(p.async_disposable_stack)
-    vm.heap.mark_all(p.temporal)
-    vm.heap.mark_all(p.temporal_ctors)
-    vm.heap.mark_all(p.intl)
+    mark_realm(mut vm.heap, vm.protos, vm.global_object, vm.thrower, vm.lexicals, vm.last_match)
+    for r in vm.realms { mark_realm(mut vm.heap, r.protos, r.global_object, r.thrower, r.lexicals, r.last_match) }
+    vm.heap.mark(vm.kept)
     vm.jobs.mark(mut vm.heap)
-    vm.heap.mark_all(vm.protos.errors)
-    for l in vm.lexicals.values_view() { vm.heap.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
-    for k in vm.lexicals.keys_view() { vm.heap.mark_key(Key { raw: k }) }
     for s in vm.sites { vm.heap.mark_key(s.key) }
     let module_bytes = 0u64
     for m in vm.modules {

@@ -6,23 +6,17 @@ namespace hb
 pub struct Jobs {
     head: Value = UNDEF, tail: Value = UNDEF, running: bool = false
     rejected: Value = UNDEF, last_rejected: Value = UNDEF
-    ctor: Value = UNDEF, proto: Value = UNDEF
-    aggregate_proto: Value = UNDEF, async_proto: Value = UNDEF
 }
 
 pub fn Jobs.mark(j: Jobs, mut h: Heap) {
     h.mark(j.head)
     h.mark(j.rejected)
-    h.mark(j.ctor)
-    h.mark(j.proto)
-    h.mark(j.aggregate_proto)
-    h.mark(j.async_proto)
 }
 
 @derive(Copy, Eq, Show)
 pub struct JobSlice { ran: u32, more: bool }
 
-/// All nodes start with next, kind. Values never escape as guest arrays.
+/// All nodes start with next, Vm.job_kind(kind). Values never escape as guest arrays.
 priv const JOB_CALL: i32 = 0
 const JOB_REACTION: i32 = 1
 const JOB_THENABLE: i32 = 2
@@ -36,6 +30,9 @@ const JOB_DISPOSE: i32 = 9
 const JOB_DEFER: i32 = 10
 const JOB_FINALIZE: i32 = 11
 
+/// The second item of a job made in the running realm, which the job will run in. A registry's plain JOB_FINALIZE means
+/// realm 0, where it only calls the callback, and that brings its own.
+@inline fn Vm.job_kind(vm: Vm, kind: i32) -> Value { Value.int((vm.realm.to_i32() << 8) | kind) }
 @inline fn Vm.job_data(vm: Vm, v: Value) -> u64 { vm.heap.objs[v.id().to_u64()].data.to_u64() }
 
 fn Vm.job_node(mut vm: Vm, move items: Vec<Value>) -> Value fails { Stop } {
@@ -52,7 +49,7 @@ fn Vm.append_jobs(mut vm: Vm, first: Value, last: Value) {
 }
 
 pub fn Vm.queue_job(mut vm: Vm, f: Value, move args: Vec<Value>) fails { Stop } {
-    let items: Vec<Value> = [UNDEF, Value.int(JOB_CALL), f]
+    let items: Vec<Value> = [UNDEF, vm.job_kind(JOB_CALL), f]
     items.append_copy(args)
     let job = vm.job_node(move items)?
     vm.append_jobs(job, job)
@@ -67,23 +64,27 @@ priv fn Vm.run_job(mut vm: Vm) needs { hb.Host } fails { Stop } {
     vm.jobs.head = vm.heap.arrays[d][0]
     if vm.jobs.head == UNDEF { vm.jobs.tail = UNDEF }
     vm.heap.arrays[d][0] = UNDEF
-    if vm.heap.arrays[d][1] == Value.int(JOB_MODULE) { return vm.module_job(d)? }
-    if vm.heap.arrays[d][1] == Value.int(JOB_IMPORT) { return vm.import_job(job)? }
-    if vm.heap.arrays[d][1] == Value.int(JOB_DEFER) { return vm.defer_job(d)? }
-    if vm.heap.arrays[d][1] == Value.int(JOB_FINALIZE) { return vm.finalize_job(job, d)? }
-    if vm.heap.arrays[d][1] == Value.int(JOB_CALL) {
+    let tag = vm.heap.arrays[d][1].as_int()
+    let kind = tag & 255
+    let from = vm.switch_realm((tag >> 8).to_u16())
+    defer { let _ = vm.switch_realm(from) }
+    if kind == JOB_MODULE { return vm.module_job(d)? }
+    if kind == JOB_IMPORT { return vm.import_job(job)? }
+    if kind == JOB_DEFER { return vm.defer_job(d)? }
+    if kind == JOB_FINALIZE { return vm.finalize_job(job, d)? }
+    if kind == JOB_CALL {
         let f = vm.heap.arrays[d][2]
         let args = vm.heap.arrays[d][3u64..vm.heap.arrays[d].len()].to_vec()
         let _ = vm.enter(f, UNDEF, args)?
-    } else if vm.heap.arrays[d][1] == Value.int(JOB_ASYNC) {
+    } else if kind == JOB_ASYNC {
         vm.async_resume(d)?
-    } else if vm.heap.arrays[d][1] == Value.int(JOB_SYNC_STEP) {
+    } else if kind == JOB_SYNC_STEP {
         vm.sync_step_job(d)?
-    } else if vm.heap.arrays[d][1] == Value.int(JOB_ASYNC_GENERATOR) {
+    } else if kind == JOB_ASYNC_GENERATOR {
         vm.generator_drain(vm.heap.arrays[d][3], vm.heap.arrays[d][2])?
-    } else if vm.heap.arrays[d][1] == Value.int(JOB_DISPOSE) {
+    } else if kind == JOB_DISPOSE {
         vm.stack_resume(d)?
-    } else if vm.heap.arrays[d][1] == Value.int(JOB_ARRAY_FROM_ASYNC) {
+    } else if kind == JOB_ARRAY_FROM_ASYNC {
         vm.array_async_resume(job, d)?
     } else {
         vm.promise_job(d)?

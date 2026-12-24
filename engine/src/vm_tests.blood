@@ -1125,3 +1125,65 @@ test "matching an unmodified RegExp obeys step and memory limits, and collects w
         assert std.text.from_utf8_lossy(Captured.take()) == "18000\n"
     }
 }
+
+test "RegExp accessors describe the last match in their own Vm, however it was made" {
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { gc_stress })
+            let other = hb.Vm.new(hb.Limits {})
+            let state = """
+                var names = ["lastMatch", "lastParen", "leftContext", "rightContext", "$$1", "$$2", "$$9", "input"]
+                var state = () => { try { return names.map(n => RegExp[n]).join("|") } catch (e) { return e.name } }
+            """
+            let _ = vm.eval(std.bytes.of_str(state), "a.js", false)?
+            let _ = other.eval(std.bytes.of_str(state), "a.js", false)?
+            // Each case starts from the match of p in "opq", which one that finds nothing must leave alone.
+            let _ = vm.eval(std.bytes.of_str("""
+                var start = "p|p|o|q|p|||opq", within = []
+                var cases = [
+                    [() => /(a)(x)?/.exec("zab"), "a||z|b|a|||zab"], [() => /b/.test("abc"), "b||a|c||||abc"], [() => /x/.test("abc"), start]
+                    , [() => /(1)(2)(3)(4)(5)(6)(7)(8)(9)(a)/.exec("x123456789ay"), "123456789a|a|x|y|1|2|9|x123456789ay"]
+                    , [() => /(1)(2)(3)(4)(5)(6)(7)(8)(9)(a)(b)/.exec("x123456789aby"), "123456789ab|b|x|y|1|2|9|x123456789aby"]
+                    , [() => "abc".split(/(?:)/), "||ab|c||||abc"], [() => "xabcb".split(/(b)/, 1), "b|b|xa|cb|b|||xabcb"], [() => "a1b".split(/(\\d)/), "1|1|a|b|1|||a1b"]
+                    , [() => "xyz".split(/$/), start], [() => "xyz".split(/y/, 0), start], [() => "".split(/(q)?/), "|||||||"]
+                    , [() => "a1b2".replace(/([a-z])(\\d)/g, () => { within.push(state()); return "" }), "b2|2|a1||b|2||a1b2"]
+                    , [() => "a1b2".replace(/([a-z])/, "$$1"), "a|a||1b2|a|||a1b2"], [() => "a1b2".match(/\\d/g), "2||a1b|||||a1b2"]
+                    , [() => "zz".match(/q/g), start], [() => "a1b".search(/1/), "1||a|b||||a1b"], [() => [..."x1y2".matchAll(/(\\d)/g)], "2|2|x1y||2|||x1y2"]
+                ]
+                var proto = RegExp.prototype, flags = Object.getOwnPropertyDescriptor(proto, "flags")
+                for (const get of [flags.get, function () { return flags.get.call(this) }]) {
+                    // Any other getter turns the direct scans off.
+                    Object.defineProperty(proto, "flags", { get })
+                    for (const [run, want] of cases) {
+                        /(p)/.exec("opq")
+                        run()
+                        if (state() !== want) print(run, state(), want)
+                    }
+                }
+                Object.defineProperty(proto, "flags", flags)
+                print(within.length, new Set(within).size, within[0])
+            """), "b.js", false)?
+            assert std.text.from_utf8_lossy(Captured.take()) == "4 1 b2|2|a1||b|2||a1b2\n"
+            // The input is its own value. A RegExp made through another constructor empties the rest, even in a scan.
+            let _ = vm.eval(std.bytes.of_str("""
+                /(p)/.exec("opq")
+                RegExp.input = { toString() { /(k)/.exec("jkl"); return 7 } }
+                print(state(), RegExp.$$_ === "7")
+                const like = Reflect.construct(RegExp, ["(a)", "g"], Object.defineProperty(function () {}.bind(), "prototype", { value: proto }))
+                for (const use of [() => like.exec("b"), () => like.exec("ab"), () => "ab".replace(like, "$$1"), () => "ab".match(like)]) { /(p)/.exec("opq"); use(); print(state()) }
+                RegExp.input = "set"
+                print(RegExp.input, state())
+                for (const cab of [["c", "ab"].join("")]) cab.split(like)     // nothing else keeps this string
+                print(state())
+                RegExp.input = ["o", "wn"].join("")
+                try { like.compile({ toString() { print("too late") } }) } catch (e) { print(e.name) }
+                try { (class extends RegExp {}).input = 1 } catch (e) { print(e.name) }
+            """), "c.js", false)?
+            assert std.text.from_utf8_lossy(Captured.take()) == "k|k|j|l|k|||7 true\np|p|o|q|p|||opq\nTypeError\nTypeError\nTypeError\nset TypeError\na|a|c|b|a|||cab\nTypeError\nTypeError\n"
+            vm.collect()
+            let _ = vm.eval(std.bytes.of_str("print(state())"), "d.js", false)?
+            let _ = other.eval(std.bytes.of_str("print(state())"), "d.js", false)?
+            assert std.text.from_utf8_lossy(Captured.take()) == "a|a|c|b|a|||own\n|||||||\n"
+        }
+    }
+}

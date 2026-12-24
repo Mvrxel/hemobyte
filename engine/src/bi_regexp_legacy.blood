@@ -1,0 +1,75 @@
+/// RegExp.$1 and the other accessors on the constructor, as the proposal regexp-legacy-features defines them for Annex B.
+/// They describe the last successful match in the realm. A match stores offsets, and only a read makes a string.
+namespace hb
+
+/// A RegExp whose new.target was not %RegExp%. A match by one empties the accessors, and `compile` refuses it.
+const OF_DERIVED: u8 = 128u8
+
+priv const RXL_BASE: u16 = 13u16 << 8
+priv const RXL_INPUT: u16 = 16
+priv const RXL_SET_INPUT: u16 = 17
+priv const RXL_LEFT: u16 = 18
+priv const RXL_RIGHT: u16 = 19
+priv const RXL_MATCH: u16 = 20      // $1 to $9 follow, then lastParen
+priv const RXL_LAST_PAREN: u16 = 30
+
+/// text is the string that was searched. RegExp.input starts as that string, but a script can assign another.
+/// Both are UNDEF once emptied. caps holds the offsets of the match, of groups 1 to 9, and of the last group if it is later.
+struct LastMatch { text: Value = UNDEF, input: Value = UNDEF, groups: u64 = 1, caps: [u32; 22] = [0; 22] }
+
+fn regexp_legacy_install(mut vm: Vm, ctor: Value) fails { Stop } {
+    vm.last_match = LastMatch { text: vm.key_text(K_EMPTY), input: vm.key_text(K_EMPTY) }
+    for name in ["input", "$$_"] { vm.accessor(ctor, name, RXL_BASE | RXL_INPUT, .Some(RXL_BASE | RXL_SET_INPUT))? }
+    for (name, alias, index) in [("lastMatch", "$&", RXL_MATCH), ("lastParen", "$+", RXL_LAST_PAREN), ("leftContext", "$`", RXL_LEFT), ("rightContext", "$'", RXL_RIGHT)] {
+        vm.accessor(ctor, name, RXL_BASE | index, .None)?
+        vm.accessor(ctor, alias, RXL_BASE | index, .None)?
+    }
+    for n in 1u16..=9 { vm.accessor(ctor, "$$${n}", RXL_BASE | (RXL_MATCH + n), .None)? }
+}
+
+fn regexp_legacy_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.this != vm.protos.regexp_ctor { fail vm.error(.Type, "not the RegExp constructor") }
+    let index = index.to_u16()
+    if index == RXL_SET_INPUT {
+        let arg = vm.arg(c, 0)
+        let input = vm.to_string(arg)?
+        vm.last_match.input = input
+        return UNDEF
+    }
+    let text = if index == RXL_INPUT { vm.last_match.input } else { vm.last_match.text }
+    if text == UNDEF { fail vm.error(.Type, "the last match was by a RegExp of another class") }
+    if index == RXL_INPUT { return text }
+    let caps = vm.last_match.caps
+    let last = vm.last_match.groups - 1
+    let (start, end) = match index {
+        RXL_LEFT => (0u32, caps[0])
+        RXL_RIGHT => (caps[1], vm.heap.text_len(text).to_u32())
+        _ => {
+            let i = if index == RXL_LAST_PAREN { std.num.min(last, 10) } else { (index - RXL_MATCH).to_u64() }
+            // Without groups lastParen is empty, not the match.
+            if i > last || (i == 0 && index != RXL_MATCH) { (0u32, 0u32) } else { (caps[i * 2], caps[i * 2 + 1]) }
+        }
+    }
+    if start == RE_NONE || end == RE_NONE { return vm.key_text(K_EMPTY) }
+    rxs_slice(mut vm, text, start.to_u64(), end.to_u64())?
+}
+
+fn rx_derived(vm: Vm, rx: Value) -> bool { vm.heap.objs[rx.id()].flags & OF_DERIVED != 0 }
+
+/// Every successful match of the matcher `id` in s ends here, after lastIndex is written.
+fn rx_matched(mut vm: Vm, id: u64, derived: bool, s: Value, caps: [u32]) {
+    if derived {
+        vm.last_match.text = UNDEF
+        vm.last_match.input = UNDEF
+        return
+    }
+    let groups = vm.heap.matcher(id).groups.to_u64()
+    vm.last_match.text = s
+    vm.last_match.input = s
+    vm.last_match.groups = groups
+    for i in 0..std.num.min(groups, 10) * 2 { vm.last_match.caps[i] = caps[i] }
+    if groups > 10 {
+        vm.last_match.caps[20] = caps[groups * 2 - 2]
+        vm.last_match.caps[21] = caps[groups * 2 - 1]
+    }
+}

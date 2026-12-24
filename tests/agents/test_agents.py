@@ -138,7 +138,7 @@ class AgentTasks(unittest.TestCase):
 
     @unittest.skipUnless(agents.NATIVE.is_file(), 'build agent_host.main first')
     def test_native_unsupported_uses_the_vm_signal_without_replaying_effects(self):
-        events, errors = self.native('refresh();\n(function () {}).fileName', status=2)
+        events, errors = self.native('refresh();\neval("eval(0);".repeat(257))', status=2)
         self.assertTrue(errors.startswith('UnsupportedError:'))
         self.assertIn('custom.js:2:', errors)
         self.assertEqual([e[0] for e in events], ['call'])

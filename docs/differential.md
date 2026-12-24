@@ -79,7 +79,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `for-await-errors.js` | Does not close on a failed step; closes on a rejected sync value or binding error | Also closes on a failed step |
 | `array_from_iterator.js` | Reads the iterator once and does not close after `next` throws | Reads it twice and closes it |
 | `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
-| `bigint_messages.js` | Has its own `BigInt.prototype.toLocaleString` | Inherits it from `Object.prototype`, and words four of these error messages differently |
+| `bigint_messages.js` | Has its own `BigInt.prototype.toLocaleString`, spells the index type in a `charCodeAt` error `bigint` | Inherits the method from `Object.prototype`, spells the type `BigInt` and words several other errors differently |
 | `bytes-static.mjs` | Byte indices on an immutable buffer are neither writable nor configurable | Reports both attributes as true |
 | `computed_key_order.js` | Converts the key, then evaluates the value | The reverse, against the specification |
 | `constructor_keys.js` | Built-in constructors list all their static properties before `prototype` | Adds some after it, such as `Array.fromAsync` and `RegExp.escape`; also has different statics on `Set`, `Promise` and `Error` |
@@ -94,6 +94,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `dynamic-error-order.js` | Missing, invalid and unlinked imports reject between two chained promise callbacks | The second callback runs before all three rejection handlers |
 | `eval_completion.js` | An empty `catch` block completes an eval's `try` statement with `undefined`, as the specification says | Keeps the value from the `try` block |
 | `error_messages.js` | `'missing' is not defined` | `missing is not defined` |
+| `function_positions.js` | Places a class without a constructor at its closing `}`, an accessor at `get` or `set`, and code compiled in parentheses after the `(`; columns count code points | Places them one or a few columns away, and columns count UTF-8 bytes |
 | `generator_messages.js` | A primitive delegated `return` result gives `iterator must return an object`; `new f()` with a name getter gives `not a constructor` | `not an object` and `f is not a constructor` |
 | `host_globals.js` | No `queueMicrotask`, `navigator`, `DOMException` or `btoa` | Has them |
 | `iterator_prototype.js`, `iterator_receivers.js` | A reentrant `length` getter leaves the outer call able to read index 0 | The outer call throws `TypeError`; the read-only error also differs |
@@ -141,6 +142,8 @@ Both pins also leave the specification in these programs, and hemobyte follows i
 | `class C { prototype = 1 }` | `SyntaxError` | Defines the field. Only a static field may not have this name |
 
 Node agrees with the pins on such assignments. SpiderMonkey, JavaScriptCore and engine262 follow the specification. Both pins exclude the test262 cases for it (`S11.13.1_A6*` and `S11.13.2_A6*`) in `test262.conf`. They also exclude `assign-to-global-undefined.js`, where strict `x = (globalThis.x = 1)` must throw `ReferenceError`. Hemobyte assigns there, as the pins, V8, SpiderMonkey and JavaScriptCore do.
+
+Neither pin has `RegExp.$1`, `RegExp.input` or the other accessors that describe the last match, and both skip `legacy-regexp` in test262. Hemobyte follows the [proposal](https://github.com/tc39/proposal-regexp-legacy-features), and `spec/regexp_legacy.js` shows the difference. A RegExp made by a subclass empties the accessors when it matches, so reading them throws `TypeError`, and its `compile` throws too. Both pins and V8 let `compile` through. V8 also has the accessors, but a subclass updates them there, assigning to a read-only one does nothing, and a match counts even if writing `lastIndex` then throws.
 
 `cases/number` leaves out three inputs where both pins agree and hemobyte prints what Node prints instead. For some powers of two the pins give more digits than the specification allows: `2 ** -24` is `5.9604644775390625e-8` there and `5.960464477539063e-8` in hemobyte. The other two need more than 20 significant digits, where the specification permits either result and hemobyte rounds exactly. `Number("9007199254740993.0000000000000000000000000000001")` gives `9007199254740992` in the pins and `9007199254740994` in hemobyte, and `parseFloat` of 2 to the 1024 minus 2 to the 970 gives `Number.MAX_VALUE` and `Infinity`. `cases/full/numbers.js` still mismatches on six `Math.cbrt` results, which are one bit off in the pins and correctly rounded in hemobyte.
 

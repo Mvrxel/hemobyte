@@ -1,0 +1,84 @@
+/// Several realms in one Vm. Each has its own global object, built-ins, script-level names and modules. They share the
+/// heap, property names, symbols, the job queue and every limit. A function runs in the realm that created it.
+namespace hb
+
+/// The running realm's parts are the Vm's own fields, where built-ins read them. Vm.realms holds those of the others.
+struct Realm {
+    protos: Protos, global_object: Value = UNDEF, thrower: Value = UNDEF
+    last_match: LastMatch = LastMatch {}
+    lexicals: Map<u32, Lexical> = Map.new(), module_ids: Map<(str, ModuleFormat), u32> = Map.new()
+}
+
+/// Build another realm and return its id. It lives as long as the Vm. A failure leaves only garbage.
+/// This can collect, so root what only the caller knows.
+pub fn Vm.new_realm(mut vm: Vm) -> u16 fails { Stop } {
+    if vm.heap.wants_collect() { vm.collect() }
+    let id = vm.realms.len()
+    if id > std.u16.MAX.to_u64() { fail vm.full() }
+    let known = vm.missing.len()
+    vm.realms.push(Realm { protos: Protos.new() })
+    let from = vm.switch_realm(id.to_u16())
+    let built = try vm.build()
+    let _ = vm.switch_realm(from)
+    if built is .Err(_) {
+        vm.realms.truncate(id)
+        // Other objects can get the ids in these entries.
+        while vm.missing.len() > known { let k = vm.missing.keys_view()[known]; let _ = vm.missing.remove(k) }
+        // A half-built realm has no prototype for its error.
+        fail vm.full()
+    }
+    id.to_u16()
+}
+
+/// Make `to` the running realm and return the one that was. Calls into JS switch by themselves. A host uses this to
+/// install its functions, and switches back before it returns.
+@inline pub fn Vm.switch_realm(mut vm: Vm, to: u16) -> u16 {
+    let from = vm.realm
+    if from != to { vm.exchange_realm(from, to) }
+    from
+}
+@inline(never)
+fn Vm.exchange_realm(mut vm: Vm, from: u16, to: u16) {
+    let i = to.to_u64()
+    std.mem.swap(mut vm.protos, mut vm.realms[i].protos)
+    std.mem.swap(mut vm.global_object, mut vm.realms[i].global_object)
+    std.mem.swap(mut vm.thrower, mut vm.realms[i].thrower)
+    std.mem.swap(mut vm.last_match, mut vm.realms[i].last_match)
+    std.mem.swap(mut vm.lexicals, mut vm.realms[i].lexicals)
+    std.mem.swap(mut vm.module_ids, mut vm.realms[i].module_ids)
+    // Entry i now holds what belongs to `from`, whose own entry was empty.
+    vm.realms.swap(i, from.to_u64())
+    vm.realm = to
+}
+
+/// The realm that created the function f.
+@inline fn Vm.realm_of(vm: Vm, f: Value) -> u16 { vm.heap.funcs[vm.func_data(f.id())].realm }
+
+/// What another realm has in place of the running realm's intrinsic v.
+@cold fn Vm.counterpart(vm: Vm, realm: u16, v: Value) -> Value {
+    let mine = vm.protos.values()
+    for i in 0u64..mine.len() { if mine[i] == v { return vm.realms[realm.to_u64()].protos.values()[i] } }
+    v
+}
+
+fn Protos.new() -> Protos {
+    Protos { object: NULL, function: NULL, array: NULL, string: NULL, number: NULL, boolean: NULL, symbol: NULL, bigint: NULL, error: NULL, errors: Vec.filled(ERR_KINDS.len(), NULL) }
+}
+/// Every intrinsic, in the same order for each realm.
+fn Protos.values(p: Protos) -> Vec<Value> {
+    let all = [
+        p.object, p.function, p.array, p.string, p.number, p.boolean, p.symbol, p.bigint, p.error, p.date, p.eval
+        p.iterator, p.iterator_ctor, p.array_ctor, p.array_iterator, p.array_values, p.string_iterator
+        p.iterator_helper, p.iterator_wrap, p.generator, p.generator_function, p.async_generator, p.async_generator_function
+        p.map, p.set, p.map_iterator, p.set_iterator, p.weak_map, p.weak_set, p.weak_ref, p.finalization_registry, p.regexp, p.regexp_ctor, p.regexp_iterator
+        p.array_buffer, p.array_buffer_ctor, p.shared_array_buffer, p.shared_array_buffer_ctor, p.data_view
+        p.disposable_stack, p.async_disposable_stack, p.promise, p.promise_ctor, p.aggregate_error, p.async_function
+    ].to_vec()
+    all.append_copy(p.errors)
+    all.append_copy(p.typed.to_vec())
+    all.append_copy(p.typed_ctors.to_vec())
+    all.append_copy(p.temporal.to_vec())
+    all.append_copy(p.temporal_ctors.to_vec())
+    all.append_copy(p.intl.to_vec())
+    all
+}

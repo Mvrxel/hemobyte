@@ -38,9 +38,9 @@ Every selected test produces a result for each mode, and `total` counts all five
 A missing language feature is a failure. A test is unsupported only when:
 
 - the engine writes `UnsupportedError: reason` first on stderr and exits 2
-- the test calls a `$262` hook that the engine lacks, such as `createRealm`
+- the test calls a `$262` hook that the engine lacks, such as `agent.start`
 - the test is in an `intl402` directory and the engine has no `Intl`
-- the test requires a main thread that can block, or one that cannot, and this engine's is the other kind
+- the runner cannot verify the main-thread blocking mode required by `CanBlockIsTrue` or `CanBlockIsFalse`
 - the test has a flag that the runner does not know
 - a raw negative test gives no evidence of its error phase
 - `selections.yaml` gives a reason that a QuickJS test cannot run, such as a native module
@@ -54,11 +54,17 @@ A missing language feature is a failure. A test is unsupported only when:
 - Resolve relative imports against the importing file, through symbolic links.
 - Support indirect `eval` for module tests, which load the harness that way.
 
-An engine can define `$262` to enable more tests. The runner fills in only the hooks that are missing.
+An engine can define `$262` to enable more tests, always or only when it is given `--test262` first. The runner passes that option to an engine that accepts it, and fills in only the hooks that are missing. `hemobyte --test262` provides `createRealm`, `evalScript`, `global`, `gc`, `detachArrayBuffer` and `IsHTMLDDA`, in new realms too.
+
+Each test realm also provides `$262.AbstractModuleSource`. Static and dynamic source imports of `<module source>` return the same synthetic source object within a realm. The constructor has no global binding.
 
 ## How a test262 test runs
 
 Each mode of each test gets a new process, session and empty working directory. It has a 1 GiB data limit, a 16 MiB output limit and `TZ=America/Los_Angeles`, which QuickJS's own runner also uses.
+
+A zero-timeout `Atomics.wait` on a shared `Int32Array` checks whether the main thread can block. A `timed-out` result confirms it can, and a `TypeError` from the call confirms it cannot. If the default host cannot demonstrate blocking, the runner also probes `--test262 --can-block` on shells that accept `--test262`.
+
+The runner uses the verified blocking host for `CanBlockIsTrue` and tests including `atomicsHelper.js`, whose `safeBroadcast` calls `Atomics.wait` on the main thread. `CanBlockIsFalse` takes precedence and stays on the default host. The runner leaves the upstream helper intact. A missing `$262.agent` method reports unsupported when called, so a test that needs only `monotonicNow` can still run without `start`.
 
 A script is one file: `"use strict"` in strict mode, then the harness, a begin marker, the test and an end marker. Without the end marker a test cannot pass, so an engine that stops early and exits 0 fails. A module test is imported unchanged after a module that loads the harness. Raw tests run from their original file, and pass only if the engine was first seen to report exceptions correctly.
 
@@ -91,3 +97,5 @@ The wrapper run agrees with `run-test262` on every result both runners judged. I
 ## Results file
 
 The default is `build/conformance/ENGINE.SELECTION.json`. It records the engine's SHA-256, detected host features, reference revisions and a summary. `results` holds one object on each line with `test`, `mode`, `outcome` and `reason`. Results are sorted and contain no timings, so `diff` compares two engines or two runs.
+
+`host.options` gives the default engine arguments. `host.agent` lists the host's own callable agent methods before the harness loads. If the alternate blocking probe succeeds, `blocking_host` records that configuration and each result that used it includes its `options`.

@@ -4,6 +4,7 @@
 See docs/conformance.md for the engine contract and the meaning of each outcome.
 """
 import argparse
+import copy
 import functools
 import hashlib
 import json
@@ -126,7 +127,18 @@ class Runner:
         self.engine, self.timeout, self.scratch, self.quickjs_tests = engine, timeout, scratch, quickjs
         self.lock = threading.Lock()
         self.mirrors = {}
-        self.host = self.probe()
+        self.options = ['--test262']  # hemobyte defines $262 only when asked
+        if self.source('print("yes");') != Run(0, ['yes'], ''):
+            self.options = []
+        self.host = self.probe(self.can_block())
+        self.blocking = None
+        if self.options and self.host['can_block'] is not True:
+            # Share the mirror cache and its lock, never the options used by parallel tests.
+            candidate = copy.copy(self)
+            candidate.options = [*self.options, '--can-block']
+            if candidate.can_block() is True:
+                candidate.host = candidate.probe(True)
+                self.blocking = candidate
 
     def execute(self, file, module=False, cwd=None):
         """Run one file in a new process, session and working directory."""
@@ -134,7 +146,7 @@ class Runner:
               tempfile.TemporaryFile(dir=self.scratch) as out, tempfile.TemporaryFile(dir=self.scratch) as err):
             process = subprocess.Popen(
                 ['prlimit', f'--data={DATA_LIMIT}', f'--fsize={OUTPUT_LIMIT}', '--core=0',
-                 str(self.engine), *(['-m'] if module else []), str(file)],
+                 str(self.engine), *self.options, *(['-m'] if module else []), str(file)],
                 cwd=cwd or empty, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
                 # Some staging Date tests assume California time. QuickJS's run-test262 sets the same zone.
                 env={'PATH': '/usr/bin:/bin', 'HOME': empty, 'LANG': 'C.UTF-8', 'TZ': 'America/Los_Angeles'})
@@ -160,7 +172,24 @@ class Runner:
             file.flush()
             return self.execute(file.name, module)
 
-    def probe(self):
+    def can_block(self):
+        # A missing wait method or a failed buffer allocation can also throw TypeError.
+        run = self.source('''
+            var view = new Int32Array(new SharedArrayBuffer(4));
+            if (typeof Atomics.wait === "function") {
+                var status;
+                try { status = Atomics.wait(view, 0, 0, 0); }
+                catch (e) { if (e instanceof TypeError) print("cannot-block"); }
+                if (status === "timed-out") print("can-block");
+            }
+        ''')
+        if run == Run(0, ['can-block'], ''):
+            return True
+        if run == Run(0, ['cannot-block'], ''):
+            return False
+        return None
+
+    def probe(self, can_block):
         """Learn what this engine's host provides, and whether its exit status can be believed."""
         def thrown(text, negative):
             return judge(self.source(f'print("{BEGIN}");\n{text}'), negative)[0] == 'pass'
@@ -168,11 +197,20 @@ class Runner:
         def provides(expression):
             return 'yes' in self.source(f'if (typeof {expression} !== "undefined") print("yes");').lines
 
-        blocks = self.source('print(Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0));')
+        # Inspect the host before HOST_SHIM fills missing methods and atomicsHelper wraps getReport.
+        agent = self.source('''
+            if (typeof $262 === "object" && $262.agent) {
+                Object.getOwnPropertyNames($262.agent).forEach(function (key) {
+                    if (typeof $262.agent[key] === "function") print(key);
+                });
+            }
+        ''')
         return {
+            'options': self.options,
+            'agent': sorted(agent.lines) if agent.status == 0 else [],
             'reports_exceptions': thrown('throw new TypeError("x");', {'phase': 'runtime', 'type': 'TypeError'})
                                   and thrown('var var;', {'phase': 'parse', 'type': 'SyntaxError'}),
-            'can_block': True if 'timed-out' in blocks.lines else False if blocks.error.startswith('TypeError') else None,
+            'can_block': can_block,
             'Intl': provides('Intl'),
             'IsHTMLDDA': 'yes' in self.source('if ("IsHTMLDDA" in $262) print("yes");').lines,
             'AbstractModuleSource': provides('$262.AbstractModuleSource'),
@@ -188,8 +226,11 @@ class Runner:
             return self.mirrors[directory]
 
     def run(self, path):
-        """Return [(mode, outcome, reason)] with one entry for each way the file must run."""
-        return self.run_quickjs(path) if path.parent == QUICKJS else self.run_test262(path)
+        """Record the alternate host only on modes that actually used it."""
+        runner, runs = (self, self.run_quickjs(path)) if path.parent == QUICKJS else self.run_test262(path)
+        extra = {'options': runner.options} if runner is not self else {}
+        return [{'test': identity(path), 'mode': mode, 'outcome': outcome, 'reason': reason, **extra}
+                for mode, outcome, reason in runs]
 
     def run_quickjs(self, path):
         entry = self.quickjs_tests[path.name]
@@ -218,7 +259,7 @@ class Runner:
         source = path.read_bytes()
         metadata = FRONTMATTER.search(source)
         if not metadata:
-            return [('unknown', 'fail', 'no test262 metadata')]
+            return self, [('unknown', 'fail', 'no test262 metadata')]
         metadata = yaml.load(metadata[1].decode().replace('\r\n', '\n').replace('\r', '\n'), yaml.CSafeLoader)
         flags = set(metadata.get('flags') or ())
         negative = metadata.get('negative')
@@ -226,18 +267,26 @@ class Runner:
         modes = (['raw'] if 'raw' in flags else ['module'] if 'module' in flags else
                  ['strict'] if 'onlyStrict' in flags else ['sloppy'] if 'noStrict' in flags else ['sloppy', 'strict'])
 
-        if reason := self.unsupported(path, source, flags, negative):
-            return [(mode, 'unsupported', reason) for mode in modes]
+        # Even unflagged tests can use safeBroadcast, which checks a shared view with Atomics.wait.
+        runner = self
+        if (self.blocking and 'CanBlockIsFalse' not in flags and
+                ('CanBlockIsTrue' in flags or 'atomicsHelper.js' in includes)):
+            runner = self.blocking
+        if reason := runner.unsupported(path, source, flags, negative):
+            return self, [(mode, 'unsupported', reason) for mode in modes]
         if 'raw' in flags:
-            return [('raw', *self.trusted(judge(self.execute(path, 'module' in flags), negative,
-                                                'async' in flags, raw=True)))]
-        return [(mode, *self.run_mode(path, source, mode, includes, negative, 'async' in flags)) for mode in modes]
+            run = runner.execute(path, 'module' in flags)
+            return runner, [('raw', *runner.trusted(judge(run, negative, 'async' in flags, raw=True)))]
+        return runner, [(mode, *runner.run_mode(path, source, mode, includes, negative, 'async' in flags))
+                        for mode in modes]
 
     def unsupported(self, path, source, flags, negative):
         if unknown := flags - FLAGS:
             return f'unknown test262 flags {sorted(unknown)}'
         if 'intl402' in path.relative_to(ROOT).parts and not self.host['Intl']:
             return 'the engine has no Intl (ECMA-402)'
+        if self.host['can_block'] is None and flags & {'CanBlockIsTrue', 'CanBlockIsFalse'}:
+            return 'unknown main-thread blocking capability'
         if 'CanBlockIsTrue' in flags and self.host['can_block'] is False:
             return 'the main thread cannot block'
         if 'CanBlockIsFalse' in flags and self.host['can_block']:
@@ -393,8 +442,7 @@ def main():
     try:
         runner = Runner(engine, options.timeout, scratch, config['quickjs'])
         with ThreadPoolExecutor(options.jobs) as pool:
-            results = [{'test': identity(path), 'mode': mode, 'outcome': outcome, 'reason': reason}
-                       for path, runs in zip(files, pool.map(runner.run, files)) for mode, outcome, reason in runs]
+            results = [row for rows in pool.map(runner.run, files) for row in rows]
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -406,6 +454,8 @@ def main():
         'references': revisions, 'summary': summary, 'seconds': round(time.monotonic() - started, 1),
         'not_tests': [identity(path) for path in fixtures],
     }
+    if runner.blocking:
+        report['blocking_host'] = runner.blocking.host
     with output.open('w') as file:  # one result on each line, so two reports can be compared with diff
         file.write(json.dumps(report, indent=1)[:-2] + ',\n "results": [\n')
         file.write(',\n'.join('  ' + json.dumps(result) for result in results) + '\n ]\n}\n')

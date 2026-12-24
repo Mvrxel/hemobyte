@@ -9,7 +9,7 @@ pub fn module_id(specifier: str, referrer: str) -> str {
     std.path.normalize(std.path.join(base, specifier))
 }
 
-/// Names are VM keys, never tree-local text ids. Zero denotes a namespace, not the string "*".
+/// Names are VM keys. Zero requests the namespace or source object, according to the phase.
 @derive(Copy)
 struct RequestName { request: u32, name: u32 }
 @derive(Copy)
@@ -17,11 +17,11 @@ enum ExportTarget { Slot(u32), From(RequestName) }
 
 // Only requests go through format selection. An entry passed to eval is always source code.
 @derive(Copy, Eq, Hash)
-enum ModuleFormat { Script, JsonBySuffix, Json, Text, Bytes }
+enum ModuleFormat { Script, JsonBySuffix, Json, Text, Bytes, HostSource }
 
 // Cache by explicit type, not by the decoder selected from the file name.
 fn ModuleFormat.cache_type(format: ModuleFormat) -> ModuleFormat {
-    if format == .JsonBySuffix { .Script } else { format }
+    if format is .JsonBySuffix | .HostSource { .Script } else { format }
 }
 
 fn attribute_spelling(t: Text) -> str {
@@ -83,8 +83,7 @@ fn Vm.module_plan(mut vm: Vm, move tree: Tree, mut strings: Vec<Value>) -> Modul
     let aliases: Map<u32, RequestName> = Map.new()
     for i in imports {
         let name = match i.name {
-            .Source => { continue } // A source request fails before any export can be linked.
-            .Namespace => 0u32
+            .Source | .Namespace => 0u32
             .Default => K_DEFAULT.raw
             .Named(n) => vm.module_key(texts, mut strings, n)?
         }
@@ -116,11 +115,11 @@ fn Vm.module_plan(mut vm: Vm, move tree: Tree, mut strings: Vec<Value>) -> Modul
 @derive(Copy)
 enum ModuleState { Ready, Running(u32), Waiting, Done, Thrown, Halted(Halt) }
 
-/// Eager and deferred requests link to the same module and live exports.
+/// All phases share one module record, but import different bindings.
 @derive(Copy)
-struct ModuleEdge { index: u32, deferred: bool }
+struct ModuleEdge { index: u32, phase: ImportPhase }
 
-/// entry owns the code and its captured cells, or the synthetic default cell. space is a cell too: re-exporting
+/// entry owns the code and its captured cells, or a synthetic default or source cell. space is a cell too: re-exporting
 /// a namespace by several paths must resolve to the same binding.
 struct Module {
     id: str, format: ModuleFormat, entry: Value, space: Value, deferred_space: Value = UNDEF
@@ -192,7 +191,7 @@ fn Vm.script_entry(mut vm: Vm, move src: Vec<u8>, id: str) -> (Value, ModulePlan
         let cell = vm.heap.add_cell(initial) catch { _ => fail eval_stop(vm.full()) }
         cells.push(cell.id())
     }
-    let f = Func { code, native: 0, cells: move cells, this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
+    let f = Func { code, native: 0, realm: vm.realm, cells: move cells, this: UNDEF, target: UNDEF, bound: [], home: UNDEF }
     let entry = vm.heap.add_func(vm.protos.function, move f) catch { _ => fail eval_stop(vm.full()) }
     (entry, move plan)
 }
@@ -230,13 +229,17 @@ fn Vm.add_module(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleForm
         let cell = vm.data_entry(move src, format, id) catch { s => fail eval_stop(s) }
         (cell, ModulePlan {})
     }
-    let space = vm.heap.add_cell(UNINIT) catch { _ => fail eval_stop(vm.full()) }
-    let m = Module { id: move id, format, entry, space, deps: Vec.with_capacity(plan.requests.len()), cycle: vm.modules.len().to_u32() }
+    vm.cache_module(move id, format, entry, plan.requests.len()) catch { s => fail eval_stop(s) }
+    plan
+}
+
+fn Vm.cache_module(mut vm: Vm, move id: str, format: ModuleFormat, entry: Value, requests: u64) fails { Stop } {
+    let space = vm.heap.add_cell(UNINIT) catch { _ => fail vm.full() }
+    let m = Module { id: move id, format, entry, space, deps: Vec.with_capacity(requests), cycle: vm.modules.len().to_u32() }
     if format != .Script { m.state = .Done }
-    vm.heap.charge(m.heap_bytes()) catch { _ => fail eval_stop(vm.full()) }
+    vm.charge(m.heap_bytes())?
     vm.module_ids.insert((m.id.clone(), format.cache_type()), vm.modules.len().to_u32())
     vm.modules.push(move m)
-    plan
 }
 
 /// Each module is registered and rooted before compiling any of its dependencies.
@@ -249,7 +252,7 @@ fn Vm.load_graph(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleForm
     root.visiting = true
     plans.push(move root)
     let pending: Vec<(u64, ModuleEdge)> = []
-    let has_source = false
+    let missing_source = false
     let i = first
     loop {
         let j = vm.modules[i].deps.len()
@@ -274,12 +277,13 @@ fn Vm.load_graph(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleForm
             plans.push(move plan)
             next
         }
-        let edge = ModuleEdge { index, deferred: phase == .Deferred }
+        let edge = ModuleEdge { index, phase }
         // A source request loads only its target. A later ordinary request for
         // the same module must still visit its dependencies exactly once.
         let target = index.to_u64()
-        if phase == .Source { has_source = true }
-        else if target >= first && !plans[target - first].visiting {
+        if phase == .Source {
+            if vm.modules[target].format != .HostSource { missing_source = true }
+        } else if target >= first && !plans[target - first].visiting {
             plans[target - first].visiting = true
             pending.push((i, edge))
             i = target
@@ -288,7 +292,7 @@ fn Vm.load_graph(mut vm: Vm, move src: Vec<u8>, move id: str, format: ModuleForm
         vm.modules[i].deps.push(edge)
     }
     // Missing modules and parse failures precede the source binding's link error.
-    if has_source { fail eval_stop(vm.no_module_source()) }
+    if missing_source { fail eval_stop(vm.no_module_source()) }
     vm.link_graph(first, plans, plans[i - first].unknown_key) catch { s => fail eval_stop(s) }
 }
 
@@ -312,6 +316,14 @@ fn Vm.publish_binding(mut vm: Vm, mut queue: Vec<Binding>, module: u32, name: u3
     queue.push(Binding { module, name, cell: value })
 }
 
+/// An import and every re-export of it must refer to the very same cell.
+fn Vm.phase_cell(mut vm: Vm, edge: ModuleEdge, mut spaces: Set<(u32, bool)>) -> u32 fails { Stop } {
+    if edge.phase == .Source { return vm.modules[edge.index.to_u64()].entry.id() }
+    let deferred = edge.phase == .Deferred
+    let _ = spaces.insert((edge.index, deferred))
+    vm.namespace_cell(edge.index.to_u64(), deferred)?
+}
+
 fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan], unknown: Option<str>) fails { Stop } {
     let queue: Vec<Binding> = []
     let edges: Map<u64, Vec<(u32, u32)>> = Map.new()
@@ -333,8 +345,7 @@ fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan], unknown: Option<st
                     let edge = vm.modules[i].deps[from.request.to_u64()]
                     let dep = edge.index
                     if from.name == 0 {
-                        let _ = spaces.insert((dep, edge.deferred))
-                        cell = vm.namespace_cell(dep.to_u64(), edge.deferred)?
+                        cell = vm.phase_cell(edge, mut spaces)?
                     } else if dep.to_u64() < first {
                         let .Some(c) = vm.modules[dep.to_u64()].bindings.lookup(from.name) else { continue }
                         cell = c
@@ -388,10 +399,7 @@ fn Vm.link_graph(mut vm: Vm, first: u64, plans: [ModulePlan], unknown: Option<st
         for (slot, from) in plan.imports {
             if from.request.to_u64() >= vm.modules[i].deps.len() { break }
             let edge = vm.modules[i].deps[from.request.to_u64()]
-            let cell = if from.name == 0 {
-                let _ = spaces.insert((edge.index, edge.deferred))
-                vm.namespace_cell(edge.index.to_u64(), edge.deferred)?
-            } else { vm.required_export(edge.index, from.name)? }
+            let cell = if from.name == 0 { vm.phase_cell(edge, mut spaces)? } else { vm.required_export(edge.index, from.name)? }
             if slot != NO_ID { vm.heap.funcs[data].cells[slot.to_u64()] = cell }
         }
         if unknown is .Some(_) { continue }

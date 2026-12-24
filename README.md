@@ -37,7 +37,7 @@ JSON, text and byte modules export only `default`. `import data from './data.jso
 
 `import defer * as ns from './dep.mjs'` and `await import.defer('./dep.mjs')` link the graph immediately and wait for dependencies with top-level `await`. Synchronous bodies run on the first export lookup or enumeration. Reading a symbol or `then` does not trigger evaluation. Neither pinned QuickJS engine accepts this syntax.
 
-`import source x from './dep.mjs'` and `import.source('./dep.mjs')` request a module source object. The shell has no source-object provider. A valid JavaScript module raises `SyntaxError` in this phase without running the module body.
+`import source x from './dep.mjs'` and `import.source('./dep.mjs')` request a module source object. A valid JavaScript module raises `SyntaxError` in this phase without running the module body. Only `--test262` supplies a synthetic source object for the suite's `<module source>` specifier.
 
 The shell provides a subset of QuickJS's `std` and `os` modules. Use `std.puts` for plain output, `std.printf` for formatted output and `std.sprintf` to return the formatted string. `std.loadFile` reads a file and `std.loadScript` runs a global script. Paths resolve relative to the calling script and can include `..`. `std.gc` collects garbage and `std.exit` terminates the process. The shell also exposes `setTimeout`, `clearTimeout` and `sleepAsync` as globals and through `os`. For example:
 
@@ -58,6 +58,8 @@ The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, ex
 `Temporal` supports ISO dates, durations, instants and zoned date-times. For example, `build/hemobyte -e 'print(Temporal.ZonedDateTime.from("2024-03-10T01:30-05:00[America/New_York]").add({hours:1}).toString())'` prints `2024-03-10T03:30:00-04:00[America/New_York]`. The default zone is UTC. Named zones use the bundled [tzdb 2026f](docs/tzdata-license.txt) rather than the system database. Run `python3 tools/tzdata.py` to regenerate the pinned data.
 
 Use `Intl` for localized numbers, dates, durations, lists, plural rules, collation and text segmentation. For example, `build/hemobyte -e 'print(new Intl.NumberFormat("de-DE").format(1234.5))'` prints `1.234,5`. Locale coverage varies by operation. Check `supportedLocalesOf` before choosing a locale. The engine ships [Unicode](docs/unicode-license.txt) and CLDR tables and does not require ICU at run time.
+
+Full locale data is the default. To [build a smaller workspace](docs/intl-subset.md), run `python3 tools/intl_subset.py --output build/mini fr-CA zh-Hant` and build your host inside `build/mini`.
 
 ## Call Blood from JavaScript
 

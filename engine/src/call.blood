@@ -8,6 +8,15 @@ fn Vm.call_other(mut vm: Vm, at: u64, argc: u32, new_target: Value) -> Value nee
     if vm.class_of(f) == .Proxy { return vm.proxy_invoke(f, at, argc, new_target)? }
     if vm.class_of(f) != .Function { fail vm.error(.Type, "not a function") }
     let data = vm.heap.objs[f.id().to_u64()].data.to_u64()
+    if vm.heap.funcs[data].realm != vm.realm {
+        // A closure's return leaves top at its own slot, below the registers of a frame that called it.
+        let top = vm.top
+        let from = vm.switch_realm(vm.heap.funcs[data].realm)
+        let r = try vm.call_other(at, argc, new_target)
+        let _ = vm.switch_realm(from)
+        vm.top = top
+        return r?
+    }
     if vm.heap.funcs[data].code != NO_ID {
         let floor = vm.frames.len()
         vm.push_frame(vm.heap.funcs[data].code, f.id(), at, argc, FF_ENTRY | (if new_target == UNDEF { 0u32 } else { FF_NEW }), new_target)?
@@ -117,26 +126,34 @@ fn Vm.construct_at(mut vm: Vm, at: u64, argc: u32, new_target: Value) -> Value n
         let proto = vm.new_proto(new_target, fallback)?
         vm.stack[at + 1u64] = vm.plain(.Object, proto)?
     }
-    vm.call_other(at, argc, new_target)?
+    let r = vm.call_other(at, argc, new_target)?
+    // This is the caller's check, so its errors belong to the caller's realm.
+    if code == NO_ID || r.is_obj() { r } else { vm.constructor_result(vm.codes[code.to_u64()].flags, r, vm.stack[at + 1u64])? }
 }
-/// The prototype for an object that `new_target` constructs.
+/// The prototype for an object that `new_target` constructs. fallback is an intrinsic of the running realm. new_target's
+/// own realm supplies the one that is used.
 pub fn Vm.new_proto(mut vm: Vm, new_target: Value, fallback: Value) -> Value needs { hb.Host } fails { Stop } {
     if !new_target.is_obj() { return fallback }
     let p = vm.get(new_target, K_PROTOTYPE)?
     if p.is_obj() { return p }
-    // Even with one realm, GetFunctionRealm must detect a proxy revoked by the prototype getter.
+    // GetFunctionRealm. The prototype getter can have revoked a proxy, which fails here.
     let f = new_target
     loop {
-        match vm.class_of(f) {
-            .Proxy => f = vm.proxy_pair(f)?.0
-            .Function => f = vm.heap.funcs[vm.func_data(f.id())].target
-            _ => return fallback
-        }
+        if vm.class_of(f) == .Proxy { f = vm.proxy_pair(f)?.0; continue }
+        if vm.class_of(f) != .Function { return fallback }
+        let target = vm.heap.funcs[vm.func_data(f.id())].target
+        if target.is_obj() { f = target; continue }
+        let realm = vm.realm_of(f)
+        return if realm == vm.realm { fallback } else { vm.counterpart(realm, fallback) }
     }
 }
 
 pub fn Vm.species_constructor(mut vm: Vm, obj: Value, fallback: Value) -> Value needs { hb.Host } fails { Stop } {
     let ctor = vm.get(obj, K_CONSTRUCTOR)?
+    vm.species_of(ctor, fallback)?
+}
+/// The same, once obj.constructor has been read.
+fn Vm.species_of(mut vm: Vm, ctor: Value, fallback: Value) -> Value needs { hb.Host } fails { Stop } {
     if ctor == UNDEF { return fallback }
     if !ctor.is_obj() { fail vm.error(.Type, "not an object") }
     vm.root(ctor)
@@ -230,6 +247,7 @@ fn Vm.call_native(mut vm: Vm, id: u16, c: Call) -> Value needs { hb.Host } fails
         48u16 => intl_collator_call(mut vm, index, c)?
         49u16 => intl_display_call(mut vm, index, c)?
         50u16 => intl_duration_call(mut vm, index, c)?
+        51u16 => module_source_call(mut vm, index, c)?
         255u16 => host_call(mut vm, c)?
         _ => { fail vm.unsupported("native function ${id}") }
     }

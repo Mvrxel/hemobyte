@@ -1,0 +1,221 @@
+/// Several realms in one Vm. test262's createRealm files cover the language rules; these cover what they cannot reach.
+namespace realm_tests
+
+priv layer Realms: hb.Host {
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(specifier: str, _referrer: str) -> Option<Vec<u8>> {
+        if specifier == "./sync.js" { .Some(b"globalThis.list = []") }
+        else if specifier == "./m.js" { .Some(b"globalThis.runs = (globalThis.runs ?? 0) + 1; export const list = []; export const tick = await 7;") } else { .None }
+    }
+    /// 1: the global object of a new realm, which gets a script() of its own. 2: script(source) in the callee's realm.
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id == 1 {
+            let realm = vm.new_realm()?
+            let from = vm.switch_realm(realm)
+            let global = vm.global_object
+            let made = try vm.host_fn("script", 1, 2)
+            let _ = vm.switch_realm(from)
+            made?
+            return global
+        }
+        let bytes = std.bytes.Bytes.new()
+        vm.text(vm.arg(c, 0)).push_utf8(mut bytes)
+        provide { Realms } { vm.eval_nested_script(std.bytes.Bytes.into_vec(move bytes), "in.js")? }
+    }
+}
+
+priv fn realm_vm(limits: hb.Limits) -> hb.Vm needs { hb.Host } fails { hb.EvalError, hb.Stop } {
+    let vm = hb.Vm.new(limits)
+    vm.host_fn("realm", 0, 1)?
+    let _ = vm.eval(b"var bad = []; function check(name, ok) { if (ok !== true) bad.push(name) }", "check.js", false)?
+    vm
+}
+/// Run src and its jobs, then return the names of the checks that failed.
+priv fn failures(mut vm: hb.Vm, src: str) -> str needs { hb.Host } {
+    if (try vm.eval(std.bytes.of_str(src), "t.js", false)) is .Err(e) { return vm.describe(e) }
+    if (try vm.run_jobs()) is .Err(e) { return vm.describe(e) }
+    match try vm.eval(b"bad.join()", "bad.js", false) {
+        .Ok(v) => { let out = std.bytes.Bytes.new(); vm.text(v).push_utf8(mut out); std.text.from_utf8_lossy(out.view_of()) }
+        .Err(e) => vm.describe(e)
+    }
+}
+
+test "realm: every intrinsic constructor builds with the prototype of new.target's realm" {
+    provide { Realms } {
+        let vm = realm_vm(hb.Limits {})?
+        // An intrinsic that Protos.values leaves out would keep this realm's prototype.
+        assert failures(mut vm, r#"
+            const other = realm(), target = new other.Function();
+            target.prototype = null;
+            const special = {AggregateError: [[]], Promise: [() => {}], DataView: [new ArrayBuffer(8)], WeakRef: [{}], FinalizationRegistry: [() => {}],
+                PlainDate: [2000, 1, 1], PlainDateTime: [2000, 1, 1], PlainYearMonth: [2000, 1], PlainMonthDay: [1, 1], Instant: [0n], ZonedDateTime: [0n, 'UTC'],
+                Locale: ['en'], DisplayNames: ['en', {type: 'region'}]};
+            const lists = [[globalThis, other], [Temporal, other.Temporal], [Intl, other.Intl]];
+            for (const f of [function*(){}, async function(){}, async function*(){}]) {
+                const name = Object.getPrototypeOf(f).constructor.name;
+                const make = (g) => g.Object.getPrototypeOf(g.eval(`(${f})`)).constructor;
+                lists.push([{[name]: make(globalThis)}, {[name]: make(other)}]);
+            }
+            let count = 0;
+            for (const [mine, theirs] of lists) for (const name of Object.getOwnPropertyNames(mine)) {
+                const C = mine[name];
+                if (typeof C !== 'function' || !C.prototype || C === check || ['Symbol', 'BigInt'].includes(name)) continue;
+                count++;
+                const o = Reflect.construct(C, special[name] ?? [], target);
+                check(name, Object.getPrototypeOf(o) === theirs[name].prototype && C.prototype !== theirs[name].prototype);
+            }
+            check('count ' + count, count > 60);
+        "#) == ""
+    }
+}
+
+test "realm: code, results and errors belong to the function's realm through every kind of call and suspension" {
+    for gc_stress in [false, true] {
+        provide { Realms } {
+            let vm = realm_vm(hb.Limits { gc_stress })?
+            assert failures(mut vm, r#"
+                const other = realm();
+                other.script(`
+                    var kind = 'other'; let hidden = [1];
+                    function own() { return [this === globalThis, kind, hidden, arguments] }
+                    function fail() { null.x }
+                    function* steps() { try { yield []; fail() } catch (e) { yield e } return {} }
+                    async function later(p) { try { await p } catch { await 0 } const list = [hidden]; for await (const x of [1]) list.push(x); return list }
+                    async function* stream() { await 0; yield []; fail() }
+                    class Base {} class Bad extends Base { constructor() { return 1 } }
+                `);
+                var kind = 'mine';
+                const theirs = (v, name = 'Array') => v instanceof other[name] && !(v instanceof globalThis[name]);
+                const [sloppy, name, hidden, args] = other.own();
+                check('globals', sloppy && name === 'other' && hidden[0] === 1 && other.hidden === undefined);
+                check('result', theirs(other.own()) && theirs(hidden) && theirs(args, 'Object'));
+                check('callback', [3, 1, 2].sort((a, b) => { other.own(); return a - b }).join() === '1,2,3' && kind === 'mine');
+                check('foreign callback', [1].map(other.own)[0][1] === 'other' && [1].map(other.own) instanceof Array);
+                check('getter', Object.defineProperty({}, 'x', {get: other.own}).x[1] === 'other');
+                check('bound', other.own.bind(null)()[1] === 'other' && other.own.call()[0] === true && Reflect.apply(other.own, null, [])[1] === 'other');
+                check('proxy', new Proxy(other.own, {})()[1] === 'other');
+                try { other.fail() } catch (e) { check('error', theirs(e, 'TypeError')) }
+                try { new other.Map().get.call({}) } catch (e) { check('native error', theirs(e, 'TypeError')) }
+                try { new (other.script('Bad')) } catch (e) { check('construct error', e instanceof TypeError) }
+                check('prototype', theirs(other.fail.prototype, 'Object') && theirs(other.steps.prototype, 'Object'));
+                check('species', Object.assign([1], {constructor: other.Array}).map(x => x) instanceof Array);
+                check('Object', theirs(Reflect.construct(Object, [], other.Object), 'Object'));
+
+                // Resume with this realm's next, both ways.
+                const next = Object.getPrototypeOf(function*(){}.prototype).next, it = other.steps();
+                const first = next.call(it), second = next.call(it), third = next.call(it);
+                check('generator', theirs(first, 'Object') && theirs(first.value) && theirs(second.value, 'TypeError') && third.done && theirs(third.value, 'Object'));
+                check('own generator', other.script('Object.getPrototypeOf(steps.prototype).next').call((function*() { yield [] })()).value instanceof Array);
+
+                let release;
+                const gate = new Promise((_, no) => release = no), late = other.later(gate);
+                check('promise', theirs(late, 'Promise'));
+                release(1);
+                late.then(v => check('async', theirs(v) && v.length === 2 && v[0] === hidden));
+                other.script('let settle; const self = new Promise(f => settle = f); settle(self); self').catch(e => check('resolver', theirs(e, 'TypeError')));
+                const asyncNext = Object.getPrototypeOf((async function*(){}).prototype).next, s = other.stream();
+                asyncNext.call(s).then(r => check('stream', theirs(r, 'Object') && theirs(r.value)));
+                asyncNext.call(s).catch(e => check('stream error', theirs(e, 'TypeError')));
+                Promise.resolve().then(() => check('realm after jobs', kind === 'mine' && [] instanceof Array));
+
+                // The same array index site sees both realms' array shapes.
+                const fill = (a) => { for (let i = 0; i < 4; i++) a[i] = i; return a };
+                for (let i = 0; i < 3; i++) check('fill', fill([]).join() + fill(new other.Array()).join() === '0,1,2,30,1,2,3');
+                Object.defineProperty(other.Array.prototype, 2, {set(v) { this.caught = v }, configurable: true});
+                check('setter', fill(new other.Array()).caught === 2 && fill([]).caught === undefined);
+                delete other.Array.prototype[2];
+
+                // These loops skip the call to a built-in next, but only to one of this realm.
+                for (const make of ['[1].entries()', 'new Map([[1, 2]])', 'new Set([1]).entries()']) for (const pair of other.script(make)) check(make, theirs(pair));
+                try { for (const x of {[Symbol.iterator]: () => ({next: other.script('[].values().next')})}) break } catch (e) { check('next error', theirs(e, 'TypeError')) }
+                check('iteration', other.script('(a) => [...a, a.map(x => x)]')([1])[1].constructor === Array);
+                const re = other.script('/a/g'); RegExp.prototype.exec = other.RegExp.prototype.exec;
+                check('exec', theirs('a'.match(/a/)) && theirs(re.exec('a')) && other.RegExp.prototype[Symbol.replace].call(/a/, 'a', 'b') === 'b');
+                // Intl keeps a symbol of its own for each realm.
+                const legacy = (g) => { const o = Object.create(g.Intl.NumberFormat.prototype); g.Intl.NumberFormat.call(o); return Object.getOwnPropertySymbols(o)[0] };
+                check('Intl', legacy(other) === legacy(other) && legacy(other) !== legacy(globalThis) && legacy(other).description === 'IntlLegacyConstructedSymbol');
+                check('names', other.Symbol.for('k') === Symbol.for('k') && other.Symbol.iterator === Symbol.iterator);
+            "#) == ""
+            assert vm.realm == 0
+        }
+    }
+}
+
+test "realm: each realm loads its own module instance" {
+    provide { Realms } {
+        let vm = realm_vm(hb.Limits {})?
+        assert failures(mut vm, r#"
+            const other = realm(), load = other.script("(name) => import(name)");
+            Promise.all([import('./m.js'), import('./m.js'), load('./m.js'), load('./m.js'), load('./sync.js')]).then(([a, b, c, d]) => {
+                check('instances', a === b && c === d && a !== c && a.tick === 7 && c.tick === 7);
+                check('realms', a.list instanceof Array && c.list instanceof other.Array && runs === 1 && other.runs === 1);
+                check('synchronous', other.list instanceof other.Array && typeof list === 'undefined');
+            }).catch(e => check(String(e)));
+        "#) == ""
+    }
+}
+
+test "realm: halts, prepared scripts and host switches leave the right realm running" {
+    provide { Realms } {
+        let vm = realm_vm(hb.Limits { steps: 200_000 })?
+        assert failures(mut vm, "var kind = 'mine', other = realm(); other.script(\"var kind = 'other'; function spin() { for (;;); } function deep(f) { return f(f) }\")") == ""
+        assert (try vm.eval(b"other.spin()", "spin.js", false)) is .Err(.Halted(.Steps))
+        assert vm.realm == 0 && failures(mut vm, "check('after halt', kind === 'mine')") == ""
+        // Every such call nests on the native stack, so the nesting limit must stop it.
+        assert failures(mut vm, "function deep(f) { return other.deep(f) } try { deep(deep); check('deep') } catch (e) { check('overflow', /stack overflow/.test(e.message)) }") == ""
+
+        let from = vm.switch_realm(1)
+        assert from == 0
+        let script = vm.prepare(b"kind", "kind.js")?
+        let _ = vm.switch_realm(from)
+        let v = vm.run_prepared(script)?
+        let out = std.bytes.Bytes.new()
+        vm.text(v).push_utf8(mut out)
+        assert out.view_of() == b"other" && vm.realm == 0
+    }
+}
+
+test "realm: a realm that does not fit is an ordinary error, and the others keep working" {
+    for gc_stress in [false, true] {
+        provide { Realms } {
+            let vm = realm_vm(hb.Limits { memory_bytes: 4_000_000, gc_stress })?
+            assert failures(mut vm, r#"
+                const made = [];
+                let error;
+                for (let i = 0; i < 100 && !error; i++) try { made.push(realm()) } catch (e) { error = e }
+                check('limit', made.length > 1 && error instanceof InternalError && error.message === 'out of memory');
+                check('kept', made.every((g, i) => g.script('var id = ' + i + '; id') === i) && made.every((g, i) => g.id === i));
+            "#) == ""
+            let realms = vm.realms.len()
+            let known = vm.missing.len()
+            assert (try vm.new_realm()) is .Err(.Throw(_))
+            assert vm.realms.len() == realms && vm.missing.len() == known && vm.realm == 0
+        }
+    }
+}
+
+test "realm: a new realm leaves the shapes of existing objects alone" {
+    provide { Realms } {
+        let vm = realm_vm(hb.Limits {})?
+        let _ = vm.eval(b"var o = {a: 1, b: 2}; delete o.a", "t.js", false)?
+        let _ = vm.new_realm()?
+        let v = vm.eval(b"o.c = 3; o", "t.js", false)?
+        assert std.json.encode(vm.snapshot_data(v, hb.DataLimits {})?) == "{\"b\":2,\"c\":3}"
+    }
+}
+
+test "realm: legacy RegExp captures stay in the matching realm across collection" {
+    provide { Realms } {
+        let vm = realm_vm(hb.Limits { gc_stress: true })?
+        assert failures(mut vm, r#"
+            /(local)/.exec('my local text');
+            const other = realm();
+            check('empty', other.RegExp.$1 === '');
+            other.script("/(foreign)/.exec('foreign text')");
+            check('mine', RegExp.$1 === 'local' && RegExp.input === 'my local text');
+            check('theirs', other.RegExp.$1 === 'foreign' && other.RegExp.input === 'foreign text');
+        "#) == ""
+    }
+}

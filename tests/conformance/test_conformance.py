@@ -38,7 +38,7 @@ CONTROLS = {
     'isolation-1': ('pass', ''),
     'isolation-2': ('pass', ''),
     'loops': ('timeout', ''),
-    'host-hook': ('unsupported', '$262.createRealm'),
+    'host-hook': ('unsupported', '$262.agent.start'),
     'detach-buffer': ('pass', ''),
     'unknown-flag': ('unsupported', 'fromTheFuture'),
     'dynamic-import': ('pass', ''),
@@ -83,6 +83,8 @@ class ConformanceTest(unittest.TestCase):
         self.assertEqual({name for name, _ in actual}, set(CONTROLS))
         for (name, mode), result in actual.items():
             outcome, reason = CONTROLS[name]
+            if name == 'host-hook' and 'start' in report.get('blocking_host', report['host'])['agent']:
+                outcome, reason = 'pass', ''
             if isinstance(outcome, tuple):
                 outcome = outcome[mode == 'strict']
             self.assertEqual(result['outcome'], outcome, result)
@@ -90,6 +92,47 @@ class ConformanceTest(unittest.TestCase):
         self.assertEqual(report['not_tests'], ['tests/conformance/controls/value_FIXTURE.js'])
         self.assertEqual(sum(report['summary'][o] for o in ('pass', 'fail', 'unsupported', 'crash', 'timeout')),
                          report['summary']['total'])
+
+    def test_missing_agent_without_opt_in(self):
+        status, rows = self.fake('[[ $1 == --test262 ]] && exit 1; exec "$REAL" "$@"',
+                                 'tests/conformance/controls/host-hook.js')
+        self.assertEqual(status, 0)
+        self.assert_all(rows, 'unsupported', '$262.agent.start')
+
+    def test_blocking_and_nonblocking_cases_share_a_run(self):
+        # The helper checks waitability on main before calling the missing broadcast hook.
+        wait = 'test262/test/built-ins/Atomics/wait/'
+        status, rows = self.fake(r'''
+            [[ $1 == --test262 ]] || exit 1
+            shift
+            body='throw new TypeError()'
+            if [[ $1 == --can-block ]]; then
+                shift
+                body='return view[i] === value ? "timed-out" : "not-equal"'
+            fi
+            exec "$REAL" -e "var \$262 = {agent: {start: function () {}}};
+                Atomics.wait = function(view, i, value) { $body }; $(cat "$1")"
+        ''', wait + 'false-for-timeout.js', wait + 'cannot-suspend-throws.js', wait + 'false-for-timeout-agent.js')
+        self.assertEqual(status, 0, rows)
+        self.assertEqual(len(rows), 6)
+        for row in rows:
+            if row['test'].endswith('cannot-suspend-throws.js'):
+                self.assertNotIn('options', row)
+            else:
+                self.assertEqual(row['options'], ['--test262', '--can-block'])
+            if row['test'].endswith('-agent.js'):
+                self.assert_all([row], 'unsupported', '$262.agent.broadcast')
+            else:
+                self.assert_all([row], 'pass')
+
+    def test_unverified_wait_never_qualifies_for_either_flag(self):
+        wait = 'test262/test/built-ins/Atomics/wait/'
+        status, rows = self.fake('''
+            if [[ $2 == --can-block ]]; then echo can-block; exit 1; fi
+            exec "$REAL" -e "Atomics.wait = undefined; $(cat "${!#}")"
+        ''', wait + 'false-for-timeout.js', wait + 'cannot-suspend-throws.js')
+        self.assertEqual(status, 0)
+        self.assert_all(rows, 'unsupported', 'unknown main-thread blocking capability')
 
     def test_exit_status_follows_failures(self):
         self.assertEqual(conformance(ENGINE, 'tests/conformance/controls/pass.js')[0].returncode, 0)

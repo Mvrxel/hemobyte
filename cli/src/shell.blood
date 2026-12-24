@@ -31,6 +31,7 @@ pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Ra
         if id >= WORKER && id <= WORKER_SET { provide { shell.Output } { return worker_call(mut vm, id, c)? } }
         if (id >= GC && id <= SPRINTF) || id == PARSE_EXT_JSON { provide { shell.Output } { return standard_call(mut vm, id, c)? } }
         if id >= FILE_OPEN && id <= FILE_LAST { provide { shell.Output } { return file_call(mut vm, id, c)? } }
+        if id >= CREATE_REALM && id <= DETACH { provide { shell.Output } { return test262_call(mut vm, id, c)? } }
         fail vm.unsupported("host function")
     }
     fn write(stream: u8, bytes: [u8]) {
@@ -42,7 +43,7 @@ pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Ra
     }
 }
 
-priv fn helpers(mut vm: hb.Vm, args: [str]) needs { Ports } fails { hb.Stop } {
+priv fn helpers(mut vm: hb.Vm, args: [str], test262: bool) needs { Ports } fails { hb.Stop } {
     let values: Vec<hb.Value> = Vec.with_capacity(args.len())
     for arg in args {
         let text = hb.Text.from_utf8(std.bytes.of_str(arg)) catch { _ => fail vm.error(.Type, "invalid argument encoding") }
@@ -56,10 +57,11 @@ priv fn helpers(mut vm: hb.Vm, args: [str]) needs { Ports } fails { hb.Stop } {
     vm.constant(vm.global_object, "performance", performance, hb.PF_DATA)?
     install_os(mut vm)?
     install_standard(mut vm)?
+    if test262 { let _ = install_test262(mut vm)? }
 }
 
-fn shell_init(mut vm: hb.Vm, args: [str]) -> bool needs { hb.Host, std.sys.Stdio, Ports } {
-    if (try helpers(mut vm, args)) is .Err(s) {
+fn shell_init(mut vm: hb.Vm, args: [str], test262: bool = false) -> bool needs { hb.Host, std.sys.Stdio, Ports } {
+    if (try helpers(mut vm, args, test262)) is .Err(s) {
         let e = match s { .Throw(v) => hb.EvalError.Thrown(v), .Halt(h) => hb.EvalError.Halted(h) }
         std.sys.Stdio.eprintln(vm.describe(e))
         return false
@@ -73,11 +75,11 @@ fn shell_init(mut vm: hb.Vm, args: [str]) -> bool needs { hb.Host, std.sys.Stdio
     true
 }
 
-priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio, Timers, Pipes, std.sys.Clock, ExitStatus, Ports, Workers, SharedArena, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files } {
+priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, test262: bool, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio, Timers, Pipes, std.sys.Clock, ExitStatus, Ports, Workers, SharedArena, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files } {
     // The shell uses tickets only for sleepAsync. Leave the embedding default intact.
     let vm = hb.Vm.new(hb.Limits { pending_calls: std.u32.MAX })
     defer { vm.heap.retire_resources(); drain_files(mut vm) }
-    if !shell_init(mut vm, args) { return 1 }
+    if !shell_init(mut vm, args, test262) { return 1 }
     vm.limits.steps = steps
     if (try vm.eval(move source, name, module)) is .Err(e) {
         if ExitStatus.get() is .Some(code) { return code }
@@ -102,7 +104,7 @@ priv fn run(move source: Vec<u8>, name: str, module: bool, steps: u64, args: [st
     0
 }
 
-const USAGE: str = "usage: hemobyte [--steps N] [--allow-write] (FILE | - | -e CODE | -m FILE | --script FILE) [ARG ...]"
+const USAGE: str = "usage: hemobyte [--steps N] [--allow-write] [--test262] (FILE | - | -e CODE | -m FILE | --script FILE) [ARG ...]"
 
 priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("hemobyte: ${message}")
@@ -121,9 +123,13 @@ pub fn main() -> u8 {
         }
         let first: u64 = 0
         let steps: u64 = 0
+        let test262 = false
         while first < args.len() {
             if args[first] == "--allow-write" {
                 Files.allow_write()
+                first += 1
+            } else if args[first] == "--test262" {
+                test262 = true
                 first += 1
             } else if args[first] == "--steps" && first + 1 < args.len() && steps == 0 {
                 steps = std.num.parse_u64(args[first + 1]) ?? 0
@@ -134,7 +140,7 @@ pub fn main() -> u8 {
         if first == args.len() { return error(USAGE) }
         if args[first] == "-e" {
             if first + 1 == args.len() { return error(USAGE) }
-            return run(std.bytes.of_str(args[first + 1]), "<cmdline>", false, steps, args[first + 2..])
+            return run(std.bytes.of_str(args[first + 1]), "<cmdline>", false, steps, test262, args[first + 2..])
         }
         let module = args[first] == "-m" || args[first] == "--module"
         if module || args[first] == "--script" { first += 1 }
@@ -142,7 +148,7 @@ pub fn main() -> u8 {
         let path = args[first].clone()
         if path == "-" {
             match try std.sys.Stdio.read_all_bytes(2147483647) {
-                .Ok(data) => run(std.bytes.Bytes.into_vec(move data), "<stdin>", module, steps, args[first..]),
+                .Ok(data) => run(std.bytes.Bytes.into_vec(move data), "<stdin>", module, steps, test262, args[first..]),
                 .Err(_) => error("cannot read standard input")
             }
         } else {
@@ -150,7 +156,7 @@ pub fn main() -> u8 {
             match try std.sys.Fs.read(path) {
                 .Ok(data) => {
                     let name = std.sys.Fs.resolve(path) catch { _ => path.clone() }
-                    run(move data, name, module, steps, args[first..])
+                    run(move data, name, module, steps, test262, args[first..])
                 },
                 .Err(_) => error("cannot read ${path}")
             }
