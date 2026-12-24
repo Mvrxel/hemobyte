@@ -1,9 +1,8 @@
-/// Property storage for ordinary objects and arrays. Runs no JS: accessors are returned, never called.
-/// Proxies, typed arrays and string indexes are not stored here; the core answers for them before it asks.
+/// Property storage for ordinary objects, arrays and boxed strings. Accessors are returned, never called.
 namespace hb
 
-/// Where a property lives. slot indexes objs[holder].slots. It is NO_ID for a dense array's elements and for the
-/// length of any array, which must change through put_own or set_length.
+/// Where a property lives. slot indexes objs[holder].slots. It is NO_ID for dense elements, array length
+/// and string indices. Those properties must never enter a slot cache.
 /// With PF_ACCESSOR in flags, the getter and setter are h.pairs[value.id()].
 @derive(Copy)
 pub struct Prop { holder: u32, slot: u32, flags: u8, value: Value }
@@ -189,6 +188,34 @@ fn Heap.compact(mut h: Heap, id: u32, d: u64) {
 
 // Lookup
 
+/// Primitive wrappers keep their payload in a traced cell. String indices share its text.
+pub fn Heap.add_box(mut h: Heap, class: Class, proto: Value, v: Value) -> Value fails { Full } {
+    let payload = h.add_cell(v)?
+    let o = h.add_object(class, proto, payload.id())?
+    if class == .String { h.add_slot(o.id(), K_LENGTH, Value.num(h.text_len(v).to_f64()), 0)? }
+    o
+}
+
+fn Heap.string_length(h: Heap, id: u32) -> u64 {
+    let o = h.objs[id.to_u64()]
+    if o.class == .String && o.data != NO_ID { h.text_len(h.cells[o.data.to_u64()]) } else { 0 }
+}
+
+/// MAX_TEXT is below INDEX_BIT, so every in-range index has the immediate key representation.
+pub fn Heap.string_index(h: Heap, id: u32, k: Key) -> bool {
+    k.raw >= INDEX_BIT && (k.raw - INDEX_BIT).to_u64() < h.string_length(id)
+}
+
+/// Resolve an own descriptor, materializing a single UTF-16 unit only when requested.
+pub fn Heap.get_own(mut h: Heap, id: u32, k: Key) -> Option<Prop> fails { Full } {
+    if !h.string_index(id, k) { return h.find_own(id, k) }
+    let n = (k.raw - INDEX_BIT).to_u64()
+    let v = h.cells[h.objs[id.to_u64()].data.to_u64()]
+    let unit = h.text(v).slice(n, n + 1)
+    .Some(Prop { holder: id, slot: NO_ID, flags: PF_ENUM, value: h.add_text(move unit)? })
+}
+
+/// Stored properties only. Use get_own for a possible string index.
 pub fn Heap.find_own(h: Heap, id: u32, k: Key) -> Option<Prop> {
     let i = id.to_u64()
     if h.is_dense(id) {
@@ -210,7 +237,7 @@ pub fn Heap.find_own(h: Heap, id: u32, k: Key) -> Option<Prop> {
     .Some(Prop { holder: id, slot, flags: h.shapes[s].flags[slot.to_u64()], value: h.objs[i].slots[slot.to_u64()] })
 }
 
-/// Own, then the prototype chain.
+/// Stored properties along the prototype chain. Does not materialize string indices.
 pub fn Heap.find(h: Heap, id: u32, k: Key) -> Option<Prop> {
     let at = id
     loop {
@@ -256,7 +283,11 @@ pub fn Heap.own_keys(h: Heap, id: u32, which: u8) -> Vec<Key> {
         }
     }
     if !sorted { indexes.sort_by { (a: (u32, Key), b: (u32, Key)) -> std.Ordering => a.0.cmp(b.0) } }
-    let out: Vec<Key> = [x.1 for x in indexes]
+    // All stored indices of a string follow the immutable ones, even after a deletion and reinsertion.
+    let units = if which & 1u8 != 0u8 { h.string_length(id) } else { 0u64 }
+    let out: Vec<Key> = Vec.with_capacity(units + indexes.len() + names.len() + symbols.len())
+    for n in 0u64..units { out.push(Key { raw: INDEX_BIT | n.to_u32() }) }
+    for x in indexes { out.push(x.1) }
     out.append_copy(names)
     out.append_copy(symbols)
     out
@@ -288,6 +319,12 @@ pub fn Heap.put_accessor(mut h: Heap, id: u32, k: Key, getter: Value, setter: Va
 /// v is the value or the getter, and w the setter.
 fn Heap.put(mut h: Heap, id: u32, k: Key, v: Value, w: Value, flags: u8) -> bool fails { Full } {
     let i = id.to_u64()
+    if h.string_index(id, k) {
+        if flags != PF_ENUM || !v.is_str() || h.text_len(v) != 1 { return false }
+        let source = h.cells[h.objs[i].data.to_u64()]
+        let unit = h.text(source).unit((k.raw - INDEX_BIT).to_u64())
+        return unit == h.text(v).unit(0)
+    }
     let fixed = h.objs[i].flags & OF_FIXED != 0u8
     let index: Option<u32> = if h.objs[i].class == .Array { h.key_index(k) } else { .None }
     if h.objs[i].class == .Array && k == K_LENGTH { return h.put_length(id, v, flags)? }
@@ -355,6 +392,10 @@ pub fn Heap.define(mut h: Heap, id: u32, k: Key, d: Desc) -> bool fails { Full }
     let value = UNDEF
     let pair = (UNDEF, UNDEF)
     let accessor = d.has & (DH_GET | DH_SET) != 0u8
+    if h.string_index(id, k) {
+        if accessor || (flags ^ PF_ENUM) & d.has != 0 { return false }
+        return d.has & DH_VALUE == 0 || h.put_own(id, k, d.value, PF_ENUM)?
+    }
     if h.find_own(id, k) is .Some(p) {
         flags = flags | (p.flags & PF_DATA & ~d.has)
         if p.flags & PF_ACCESSOR == 0u8 { value = p.value }
@@ -375,6 +416,7 @@ pub fn Heap.define(mut h: Heap, id: u32, k: Key, d: Desc) -> bool fails { Full }
 /// False when the property is not configurable. True when absent.
 pub fn Heap.delete_own(mut h: Heap, id: u32, k: Key) -> bool fails { Full } {
     let i = id.to_u64()
+    if h.string_index(id, k) { return false }
     if h.is_dense(id) {
         if k == K_LENGTH { return false }
         if k.raw >= INDEX_BIT {
