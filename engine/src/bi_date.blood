@@ -1,0 +1,304 @@
+/// Family 14. Local time is always UTC, including construction and zone-less ISO input.
+/// Only Host.now_ms supplies epoch milliseconds. Never consult the OS clock or timezone.
+/// Locale methods use QuickJS's fixed non-Intl format. Parse ISO and the English Date
+/// strings emitted here, not QuickJS's full implementation-defined legacy grammar.
+namespace hb
+
+priv const DATE_BASE: u16 = 14u16 << 8u16
+priv const DATE_GET: u8 = 16
+priv const DATE_SET: u8 = 24
+priv const DATE_WEEKDAYS: str = "SunMonTueWedThuFriSat"
+priv const DATE_MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+// FullYear, Month and Date stop at the day; clock setters stop at the millisecond.
+priv fn date_set_arity(field: u8) -> u32 {
+    if field < 3 { 3 - field.to_u32() } else { 7 - field.to_u32() }
+}
+
+pub fn date_install(mut vm: Vm) fails { Stop } {
+    // Date.prototype itself has no [[DateValue]].
+    let proto = vm.new_object(.Object, vm.protos.object)?
+    vm.protos.date = proto
+    let ctor = vm.constructor("Date", 7, DATE_BASE, proto)?
+    vm.native(ctor, "now", 0, DATE_BASE | 1)?
+    vm.native(ctor, "parse", 1, DATE_BASE | 2)?
+    vm.native(ctor, "UTC", 7, DATE_BASE | 3)?
+    vm.native(proto, "valueOf", 0, DATE_BASE | 4)?
+    vm.native(proto, "toString", 0, DATE_BASE | 9)?
+    vm.native(proto, "toUTCString", 0, DATE_BASE | 8)?
+    let key = vm.key_of_text(.Latin1(std.bytes.of_str("toUTCString")))?
+    let .Some(utc) = vm.heap.find_own(proto.id(), key) else { fail vm.error(.Internal, "missing toUTCString") }
+    vm.constant(proto, "toGMTString", utc.value, PF_METHOD)?
+    vm.native(proto, "toISOString", 0, DATE_BASE | 6)?
+    vm.native(proto, "toDateString", 0, DATE_BASE | 10)?
+    vm.native(proto, "toTimeString", 0, DATE_BASE | 11)?
+    vm.native(proto, "toLocaleString", 0, DATE_BASE | 12)?
+    vm.native(proto, "toLocaleDateString", 0, DATE_BASE | 13)?
+    vm.native(proto, "toLocaleTimeString", 0, DATE_BASE | 14)?
+    vm.native(proto, "getTimezoneOffset", 0, DATE_BASE | 15)?
+    vm.native(proto, "getTime", 0, DATE_BASE | 4)?
+    vm.native(proto, "getYear", 0, DATE_BASE | 31)?
+    let names: [str; 8] = ["FullYear", "Month", "Date", "Hours", "Minutes", "Seconds", "Milliseconds", "Day"]
+    for i in 0..names.len() {
+        for zone in ["", "UTC"] {
+            vm.native(proto, "get${zone}${names[i]}", 0, DATE_BASE | (DATE_GET.to_u16() + i.to_u16()))?
+        }
+    }
+    vm.native(proto, "setTime", 1, DATE_BASE | 5)?
+    for field in [6u8, 5, 4, 3, 2, 1, 0] {
+        if field == 0 { vm.native(proto, "setYear", 1, DATE_BASE | 32)? }
+        for zone in ["", "UTC"] {
+            vm.native(proto, "set${zone}${names[field.to_u64()]}", date_set_arity(field), DATE_BASE | (DATE_SET + field).to_u16())?
+        }
+    }
+    vm.native(proto, "toJSON", 1, DATE_BASE | 7)?
+}
+
+priv fn date_abbr(t: Text, mut i: u64, names: str) -> Option<i32> {
+    for n in 0..names.len() / 3 {
+        let j = n * 3
+        if iso_char(t, i) == names.byte(j) && iso_char(t, i + 1) == names.byte(j + 1)
+            && iso_char(t, i + 2) == names.byte(j + 2) {
+            i += 3
+            return .Some(n.to_i32())
+        }
+    }
+    .None
+}
+
+// toUTCString prints "Thu, 01 Jan 1970 ... GMT"; toString prints "Thu Jan 01 1970 ... GMT+0000".
+priv fn date_printed(t: Text) -> Option<f64> {
+    let i: u64 = 0
+    let _ = date_abbr(t, mut i, DATE_WEEKDAYS)?
+    let utc = iso_take(t, mut i, ',')
+    if !iso_take(t, mut i, ' ') { return .None }
+    let day: i32 = 0
+    if utc {
+        day = iso_digits(t, mut i, 2)?
+        if !iso_take(t, mut i, ' ') { return .None }
+    }
+    let month = date_abbr(t, mut i, DATE_MONTHS)?
+    if !iso_take(t, mut i, ' ') { return .None }
+    if !utc {
+        day = iso_digits(t, mut i, 2)?
+        if !iso_take(t, mut i, ' ') { return .None }
+    }
+    if day < 1 || day > 31 { return .None }
+    let negative = iso_take(t, mut i, '-')
+    let year = iso_digits(t, mut i, 4)?
+    for _ in 0..2 {
+        if !std.text.is_ascii_digit(iso_char(t, i)) { break }
+        year = year * 10 + iso_digits(t, mut i, 1)?
+    }
+    if negative {
+        if year == 0 { return .None }
+        year = -year
+    }
+    let days = make_day(year.to_f64(), month.to_f64(), day.to_f64())
+    if iso_char(t, i) == 0 { return .Some(time_clip(make_date(days, 0.0))) }
+    if !iso_take(t, mut i, ' ') { return .None }
+    let hour = iso_digits(t, mut i, 2)?
+    if !iso_take(t, mut i, ':') { return .None }
+    let minute = iso_digits(t, mut i, 2)?
+    if !iso_take(t, mut i, ':') { return .None }
+    let second = iso_digits(t, mut i, 2)?
+    if hour > 24 || minute > 59 || second > 59 || (hour == 24 && minute + second != 0) { return .None }
+    let gmt: [u8; 4] = [' ', 'G', 'M', 'T']
+    for c in gmt { if !iso_take(t, mut i, c) { return .None } }
+    let offset: i32 = 0
+    let sign = iso_char(t, i)
+    if sign == '+' || sign == '-' {
+        i += 1
+        let h = iso_digits(t, mut i, 2)?
+        let m = iso_digits(t, mut i, 2)?
+        if h > 23 || m > 59 { return .None }
+        offset = h * 60 + m
+        if sign == '-' { offset = -offset }
+    }
+    if iso_char(t, i) != 0 { return .None }
+    let time = make_time(hour.to_f64(), minute.to_f64(), second.to_f64(), 0.0)
+    .Some(time_clip(make_date(days, time)) - offset.to_f64() * 60000.0)
+}
+
+priv fn date_parse(t: Text) -> f64 {
+    let first = iso_char(t, 0)
+    if first >= 'A' && first <= 'Z' { date_printed(t) ?? std.f64.NAN }
+    else { date_parse_iso(t) }
+}
+
+priv fn date_components(mut vm: Vm, c: Call) -> f64 needs { hb.Host } fails { Stop } {
+    let args: [f64; 7] = [0.0; 7]
+    let n = std.num.min(c.argc, 7)
+    for i in 0..n {
+        let v = vm.arg(c, i)
+        args[i.to_u64()] = vm.to_number(v)?
+    }
+    date_utc(args[0..n.to_u64()])
+}
+
+priv fn date_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF {
+        return vm.new_text(date_string(Host.now_ms(), 9))?
+    }
+    vm.root(c.new_target)
+    let t = if c.argc == 0 {
+        Host.now_ms()
+    } else if c.argc == 1 {
+        let v = vm.arg(c, 0)
+        if v.is_obj() && vm.class_of(v) == .Date {
+            vm.unbox(v).as_num()
+        } else {
+            let p = vm.to_primitive(v, 0)?
+            if p.is_str() { date_parse(vm.text(p)) }
+            else { vm.root(p); vm.to_number(p)? }
+        }
+    } else { date_components(mut vm, c)? }
+    // GetPrototypeFromConstructor runs after argument conversion, including its side effects.
+    let key = vm.key_of_text(.Latin1(std.bytes.of_str("prototype")))?
+    let p = vm.get(c.new_target, key)?
+    let proto = if p.is_obj() { p } else { vm.protos.date }
+    vm.box_value(.Date, proto, Value.num(time_clip(t)))?
+}
+
+// Generic: a borrowed toJSON must honor the receiver's own conversion and toISOString.
+priv fn date_json(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    let obj = vm.to_object(receiver)?
+    vm.root(obj)
+    let v = vm.to_primitive(obj, 1)?
+    if v.is_num() && !v.as_num().is_finite() { return NULL }
+    let key = vm.key_of_text(.Latin1(std.bytes.of_str("toISOString")))?
+    let method = vm.get(obj, key)?
+    if !vm.is_callable(method) { fail vm.error(.Type, "object needs toISOString method") }
+    vm.root(method)
+    vm.call(method, obj, [])?
+}
+
+priv fn date_store(mut vm: Vm, obj: Value, t: f64) -> Value {
+    let v = Value.num(time_clip(t))
+    let cell = vm.heap.objs[obj.id().to_u64()].data
+    vm.heap.cells[cell.to_u64()] = v
+    v
+}
+
+priv fn date_set_fields(mut vm: Vm, c: Call, old: f64, field: u8, legacy: bool) -> Value needs { hb.Host } fails { Stop } {
+    vm.root(c.this)
+    let n = std.num.min(c.argc, if legacy { 1 } else { date_set_arity(field) })
+    let args: [f64; 4] = [std.f64.NAN; 4]
+    // Coercion can re-enter JS. Even a NaN argument or invalid date must not skip later conversions.
+    for i in 0..n {
+        let v = vm.arg(c, i)
+        args[i.to_u64()] = vm.to_number(v)?
+    }
+    let t = old
+    if legacy {
+        // Annex B setYear reads the date after conversion, unlike setFullYear.
+        t = vm.unbox(c.this).as_num()
+        let y = args[0].trunc()
+        if y >= 0.0 && y < 100.0 { args[0] = y + 1900.0 }
+    }
+    if t.is_nan() && field != 0 { return Value.num(std.f64.NAN) }
+    let .Some(f) = date_fields(if t.is_nan() { 0.0 } else { t }) else { return Value.num(std.f64.NAN) }
+    let a: [f64; 7] = [f.year.to_f64(), f.month.to_f64(), f.day.to_f64(), f.hour.to_f64(),
+        f.minute.to_f64(), f.second.to_f64(), f.millisecond.to_f64()]
+    // The first parameter is required. Omitting it is equivalent to supplying undefined.
+    for i in 0..std.num.max(n.to_u64(), 1) { a[field.to_u64() + i] = args[i] }
+    let day = make_day(a[0], a[1], a[2])
+    let time = make_time(a[3], a[4], a[5], a[6])
+    date_store(mut vm, c.this, make_date(day, time))
+}
+
+priv fn date_two(mut out: std.bytes.Bytes, n: i32) {
+    out.push_byte('0' + (n / 10).to_u8())
+    out.push_byte('0' + (n % 10).to_u8())
+}
+
+priv fn date_string(t: f64, index: u8) -> Text {
+    let .Some(f) = date_fields(t) else { return .Latin1(std.bytes.of_str("Invalid Date")) }
+    let out = std.bytes.Bytes.with_capacity(36)
+    let locale = index >= 12
+    let has_time = index != 10 && index != 13
+    if index != 11 && index != 14 {
+        if locale {
+            date_two(mut out, f.month + 1)
+            out.push_byte('/')
+            date_two(mut out, f.day)
+            out.push_byte('/')
+        } else {
+            let wd = f.weekday.to_u64() * 3
+            let m = f.month.to_u64() * 3
+            out.push_bytes(DATE_WEEKDAYS[wd..wd + 3])
+            if index == 8 {
+                out.push_str(", ")
+                date_two(mut out, f.day)
+            }
+            out.push_byte(' ')
+            out.push_bytes(DATE_MONTHS[m..m + 3])
+            if index != 8 {
+                out.push_byte(' ')
+                date_two(mut out, f.day)
+            }
+            out.push_byte(' ')
+        }
+        if f.year < 0 { out.push_byte('-') }
+        let y = f.year.abs()
+        if y < 1000 { out.push_byte('0') }
+        if y < 100 { out.push_byte('0') }
+        if y < 10 { out.push_byte('0') }
+        out.push_u64(y.to_u64())
+        if has_time { out.push_str(if locale { ", " } else { " " }) }
+    }
+    if has_time {
+        date_two(mut out, if locale { (f.hour + 11) % 12 + 1 } else { f.hour })
+        out.push_byte(':')
+        date_two(mut out, f.minute)
+        out.push_byte(':')
+        date_two(mut out, f.second)
+        if locale { out.push_str(if f.hour < 12 { " AM" } else { " PM" }) }
+        else { out.push_str(if index == 8 { " GMT" } else { " GMT+0000" }) }
+    }
+    .Latin1(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn date_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    match index {
+        0 => { return date_construct(mut vm, c)? }
+        1 => { return Value.num(time_clip(Host.now_ms())) }
+        2 => {
+            let v = vm.arg(c, 0)
+            let s = vm.to_string(v)?
+            return Value.num(date_parse(vm.text(s)))
+        }
+        3 => { return Value.num(date_components(mut vm, c)?) }
+        7 => { return date_json(mut vm, c.this)? }
+        _ => {}
+    }
+    if !c.this.is_obj() || vm.class_of(c.this) != .Date { fail vm.error(.Type, "not a Date object") }
+    let value = vm.unbox(c.this)
+    let t = value.as_num()
+    if index >= DATE_GET && index < DATE_SET {
+        let .Some(f) = date_fields(t) else { return value }
+        let fields: [i32; 8] = [f.year, f.month, f.day, f.hour, f.minute, f.second, f.millisecond, f.weekday]
+        return Value.int(fields[(index - DATE_GET).to_u64()])
+    }
+    if index >= DATE_SET && index < DATE_SET + 7 {
+        return date_set_fields(mut vm, c, t, index - DATE_SET, false)?
+    }
+    match index {
+        4 => value
+        5 => {
+            vm.root(c.this)
+            let v = vm.arg(c, 0)
+            let next = vm.to_number(v)?
+            date_store(mut vm, c.this, next)
+        }
+        6 => {
+            let .Some(iso) = date_to_iso(t) else { fail vm.error(.Range, "Date value is NaN") }
+            vm.new_text(move iso)?
+        }
+        8 | 9 | 10 | 11 | 12 | 13 | 14 => vm.new_text(date_string(t, index))?
+        15 => if t.is_nan() { value } else { Value.int(0) }
+        31 => if date_fields(t) is .Some(f) { Value.int(f.year - 1900) } else { value }
+        32 => date_set_fields(mut vm, c, t, 0, true)?
+        _ => fail vm.unsupported("Date")
+    }
+}

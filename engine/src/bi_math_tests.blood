@@ -1,0 +1,112 @@
+namespace hb
+
+priv layer MathTestHost: hb.Host {
+    fn write(stream: u8, bytes: [u8]) { let _ = (stream, bytes.len()) }
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { let _ = (specifier.len(), referrer.len()); .None }
+    fn call(mut vm: Vm, id: u32, c: Call) -> Value fails { Stop } {
+        let _ = (id, c.argc)
+        fail vm.unsupported("unexpected host call")
+    }
+}
+
+priv fn math_test(op: MathOp, args: Vec<f64>) -> f64 fails { Stop } {
+    let vm = Vm.new(Limits {})
+    let base = vm.stack.len().to_u32()
+    for x in args { vm.stack.push(Value.num(x)) }
+    let c = Call { this: UNDEF, new_target: UNDEF, base, argc: args.len().to_u32() }
+    provide { MathTestHost } { math_call(mut vm, op.tag().to_u8(), c)?.as_num() }
+}
+
+test "Math.round breaks ties upward without rounding the input first" {
+    assert math_test(.Round, [0.49999999999999994])? == 0.0
+    assert math_test(.Round, [0.5])? == 1.0
+    assert math_test(.Round, [-0.5])?.to_bits() == 0x8000_0000_0000_0000
+    assert math_test(.Round, [-0.5000000000000001])? == -1.0
+    assert math_test(.Round, [-2.5])? == -2.0
+    assert math_test(.Round, [4503599627370495.5])? == 4503599627370496.0
+    assert math_test(.Round, [std.f64.NEG_INFINITY])? == std.f64.NEG_INFINITY
+}
+
+test "Math unary methods preserve the required zero sign" {
+    let preserve: Vec<MathOp> = [.Floor, .Ceil, .Round, .Sqrt, .Asin, .Atan, .Sin, .Tan, .Trunc, .Sign,
+        .Sinh, .Tanh, .Asinh, .Atanh, .Expm1, .Log1p, .Cbrt, .F16round, .Fround]
+    for op in preserve {
+        assert math_test(op, [-0.0])?.to_bits() == 0x8000_0000_0000_0000
+        assert math_test(op, [0.0])?.to_bits() == 0
+        assert math_test(op, [std.f64.NAN])?.is_nan()
+    }
+    assert math_test(.Abs, [-0.0])?.to_bits() == 0
+    assert math_test(.Sign, [std.f64.NEG_INFINITY])? == -1.0
+    assert math_test(.Log, [-0.0])? == std.f64.NEG_INFINITY
+}
+
+test "Math domain and infinity rules" {
+    let inf = std.f64.INFINITY
+    assert math_test(.Acos, [-1.0])? == std.f64.PI
+    assert math_test(.Cos, [inf])?.is_nan() && math_test(.Sqrt, [-1.0])?.is_nan()
+    assert math_test(.Exp, [-inf])?.to_bits() == 0 && math_test(.Expm1, [-inf])? == -1.0
+    assert math_test(.Cosh, [-inf])? == inf && math_test(.Tanh, [-inf])? == -1.0
+    assert math_test(.Log1p, [-1.0])? == -inf && math_test(.Log, [-1.0])?.is_nan()
+    assert math_test(.Log2, [std.f64.from_bits(1)])? == -1074.0
+    assert math_test(.Log10, [1000.0])? == 3.0
+}
+
+test "Math variadics distinguish empty, NaN, infinite and mixed-zero inputs" {
+    let inf = std.f64.INFINITY
+    let nan = std.f64.NAN
+    assert math_test(.Min, [])? == inf && math_test(.Max, [])? == -inf
+    assert math_test(.Min, [-0.0, 0.0])?.to_bits() == 0x8000_0000_0000_0000
+    assert math_test(.Max, [0.0, -0.0])?.to_bits() == 0
+    assert math_test(.Min, [-inf, nan])?.is_nan() && math_test(.Max, [nan, inf])?.is_nan()
+    assert math_test(.Hypot, [])?.to_bits() == 0 && math_test(.Hypot, [-0.0])?.to_bits() == 0
+    assert math_test(.Hypot, [nan, 3.0, -inf])? == inf && math_test(.Hypot, [inf, nan])? == inf
+    assert math_test(.Hypot, [-3.0, 4.0, 12.0])? == 13.0
+    for scale in [600.0f64.exp2(), (-600.0f64).exp2()] {
+        assert math_test(.Hypot, [3.0 * scale, 4.0 * scale])? == 5.0 * scale
+    }
+}
+
+test "Math binary methods use the first argument as ordinate or base" {
+    assert (math_test(.Atan2, [1.0, -2.0])? - 2.677945044588987).abs() < 1e-15
+    assert math_test(.Atan2, [-0.0, -1.0])? == -std.f64.PI
+    assert math_test(.Atan2, [1.0, 0.0])? == std.f64.HALF_PI
+    assert math_test(.Atan2, [-1.0, std.f64.INFINITY])?.to_bits() == 0x8000_0000_0000_0000
+    assert math_test(.Pow, [2.0, 3.0])? == 8.0
+    assert math_test(.Pow, [-0.0, -3.0])? == std.f64.NEG_INFINITY
+    assert math_test(.Pow, [-1.0, std.f64.INFINITY])?.is_nan()
+    assert math_test(.Pow, [std.f64.NAN, 0.0])? == 1.0
+}
+
+test "Math converts to uint32 before counting or multiplying" {
+    assert math_test(.Imul, [4294967295.75, 7.0])? == -7.0
+    assert math_test(.Imul, [2147483647.0, 2147483647.0])? == 1.0
+    assert math_test(.Imul, [-3.75, -5.5])? == 15.0
+    assert math_test(.Imul, [std.f64.INFINITY, 8.0])? == 0.0
+    assert math_test(.Clz32, [4294967296.0])? == 32.0
+    assert math_test(.Clz32, [4294967304.5])? == 28.0
+    assert math_test(.Clz32, [-1.0])? == 0.0
+}
+
+test "Math.f16round and fround round directly to nearest even" {
+    assert math_test(.F16round, [1.00048828125])? == 1.0
+    assert math_test(.F16round, [1.0004882812500002])? == 1.0009765625
+    assert math_test(.F16round, [65519.99999999999])? == 65504.0
+    assert math_test(.F16round, [65520.0])? == std.f64.INFINITY
+    assert math_test(.F16round, [-2.98023223876953125e-8])?.to_bits() == 0x8000_0000_0000_0000
+    assert math_test(.Fround, [16777217.0])? == 16777216.0
+}
+
+test "Math inverse hyperbolics preserve tiny arguments and handle domain boundaries" {
+    let tiny = std.f64.from_bits(1)
+    assert math_test(.Asinh, [-tiny])? == -tiny && math_test(.Atanh, [tiny])? == tiny
+    assert math_test(.Acosh, [1.0])?.to_bits() == 0
+    assert (math_test(.Acosh, [1.0000000000000002])? - 2.1073424255447017e-8).abs() < 1e-23
+    assert (math_test(.Asinh, [-1.5])? + 1.1947632172871094).abs() < 1e-15
+    assert (math_test(.Atanh, [0.5])? - 0.5493061443340548).abs() < 1e-15
+    assert math_test(.Acosh, [-2.0])?.is_nan() && math_test(.Atanh, [1.01])?.is_nan()
+    assert math_test(.Atanh, [-1.0])? == std.f64.NEG_INFINITY
+    assert (math_test(.Acosh, [std.f64.MAX])? - 710.4758600739439).abs() < 1e-12
+    assert (math_test(.Asinh, [std.f64.MIN])? + 710.4758600739439).abs() < 1e-12
+}

@@ -1,9 +1,6 @@
 /// One JavaScript realm: its state, the embedding interface, errors and collection.
 namespace hb
 
-/// In the order of ERR_KINDS.
-const ERROR_NAMES: [str; 8] = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "InternalError"]
-
 /// A property name with a cache for the last shape seen.
 /// holder NO_ID: slots[slot] of the object itself, or of the object after it changes to next_shape.
 /// Otherwise slots[slot] of that prototype, while Heap.proto_epoch still equals epoch.
@@ -20,7 +17,7 @@ const FF_ENTRY: u32 = 2u32      // called from Blood, which wants the result
 
 pub struct Protos {
     object: Value, function: Value, array: Value, string: Value, number: Value, boolean: Value, symbol: Value, bigint: Value
-    error: Value, errors: Vec<Value>
+    error: Value, errors: Vec<Value>, date: Value = UNDEF
 }
 
 @derive(Copy)
@@ -45,6 +42,10 @@ pub struct Vm {
 /// Everything outside the engine. An embedder provides one layer.
 pub service Host {
     fn write(stream: u8, bytes: [u8])      // 1 stdout, 2 stderr
+    fn now_ms() -> f64
+    fn seed() -> u64
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>>
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop }
 }
 
 pub enum EvalError { Compile(Diag), Thrown(Value), Halted(Halt) }
@@ -79,13 +80,17 @@ pub fn Vm.new(limits: Limits) -> Vm {
     let vm = Vm {
         stack: Vec.filled(1024u64, UNDEF), frames: [], sites: [], codes: [], roots: [], features: []
         heap: Heap.new(0u64), limits
-        protos: Protos { object: NULL, function: NULL, array: NULL, string: NULL, number: NULL, boolean: NULL, symbol: NULL, bigint: NULL, error: NULL, errors: [] }
+        protos: Protos { object: NULL, function: NULL, array: NULL, string: NULL, number: NULL, boolean: NULL, symbol: NULL, bigint: NULL, error: NULL, errors: Vec.filled(ERR_KINDS.len(), NULL) }
         global_object: UNDEF, thrower: UNDEF, lexicals: Map.new(), scripts: [], missing: Map.new(), missing_keys: []
         top: 0u64, high: 0u64, fuel: 0u64, depth: 0u32, line: std.bytes.Bytes.new()
     }
     // The realm is built before the limits apply, so nothing here can fail.
-    let _ = try vm.build()
-    if limits.memory_bytes != 0u64 { vm.heap.limit = limits.memory_bytes }
+    let built = try vm.build()
+    assert built is .Ok(_)
+    if limits.memory_bytes != 0u64 {
+        vm.heap.limit = limits.memory_bytes
+        vm.heap.next_collect = std.num.min(vm.heap.next_collect, limits.memory_bytes / 2u64)
+    }
     vm.heap.stress = limits.gc_stress
     vm
 }
@@ -94,22 +99,20 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
     for name in CORE_NAMES { let _ = vm.key_of(name)? }
     assert vm.key_of("")? == K_EMPTY
     vm.protos.object = vm.plain(.Object, NULL)?
-    vm.protos.function = vm.plain(.Object, vm.protos.object)?
+    vm.protos.function = vm.protos.object
+    vm.protos.function = vm.native_value("", 0u32, FUNCTION_BASE | 5)?
     vm.protos.array = vm.new_array_with(vm.protos.object, [])?
-    for name in ["string", "number", "boolean", "symbol", "bigint"] {
-        let v = vm.plain(.Object, vm.protos.object)?
-        match name { "string" => { vm.protos.string = v }, "number" => { vm.protos.number = v }, "boolean" => { vm.protos.boolean = v }, "symbol" => { vm.protos.symbol = v }, _ => { vm.protos.bigint = v } }
-    }
+    vm.protos.boolean = vm.box_value(.Boolean, vm.protos.object, FALSE)?
+    vm.protos.number = vm.box_value(.Number, vm.protos.object, Value.int(0))?
+    let empty = vm.key_text(K_EMPTY)
+    // Unlike other string wrappers, String.prototype has a configurable length.
+    let cell = vm.heap.add_cell(empty) catch { _ => fail vm.full() }
+    vm.protos.string = vm.heap.add_object(.String, vm.protos.object, cell.id()) catch { _ => fail vm.full() }
+    vm.put(vm.protos.string, K_LENGTH, Value.int(0), PF_CONFIG)?
+    vm.protos.symbol = vm.plain(.Object, vm.protos.object)?
+    vm.protos.bigint = vm.plain(.Object, vm.protos.object)?
+    vm.protos.error = vm.plain(.Object, vm.protos.object)?
     vm.global_object = vm.plain(.Object, vm.protos.object)?
-    for i in 0u64..ERROR_NAMES.len() {
-        let proto = if i == 0u64 { vm.protos.object } else { vm.protos.error }
-        let e = vm.plain(.Object, proto)?
-        if i == 0u64 { vm.protos.error = e }
-        vm.protos.errors.push(e)
-        let name = vm.new_text(Text.Latin1(std.bytes.of_str(ERROR_NAMES[i])))?
-        vm.constant(e, "name", name, PF_METHOD)?
-        vm.constant(e, "message", vm.key_text(K_EMPTY), PF_METHOD)?
-    }
     vm.thrower = vm.native_value("", 0u32, 1u16)?
     vm.global("globalThis", vm.global_object)?
     vm.constant(vm.global_object, "undefined", UNDEF, 0u8)?
@@ -238,10 +241,13 @@ pub fn Vm.error(mut vm: Vm, kind: ErrKind, msg: str) -> Stop {
 pub fn Vm.new_error(mut vm: Vm, proto: Value, move message: Option<Text>) -> Value fails { Stop } {
     let e = vm.plain(.Error, proto)?
     if message is .Some(t) { let m = vm.new_text(t.clone())?; vm.constant(e, "message", m, PF_METHOD)? }
+    vm.capture_stack(e)?
+    e
+}
+fn Vm.capture_stack(mut vm: Vm, e: Value) fails { Stop } {
     let trace = vm.backtrace()
     let s = vm.new_text(move trace)?
     vm.constant(e, "stack", s, PF_METHOD)?
-    e
 }
 /// One line per running function, innermost first.
 fn Vm.backtrace(mut vm: Vm) -> Text {
@@ -389,7 +395,7 @@ fn Vm.collect(mut vm: Vm) {
         vm.heap.mark(f.new_target)
     }
     let p = vm.protos
-    for v in [p.object, p.function, p.array, p.string, p.number, p.boolean, p.symbol, p.bigint, vm.global_object, vm.thrower] { vm.heap.mark(v) }
+    for v in [p.object, p.function, p.array, p.string, p.number, p.boolean, p.symbol, p.bigint, p.date, vm.global_object, vm.thrower] { vm.heap.mark(v) }
     vm.heap.mark_all(vm.protos.errors)
     for l in vm.lexicals.values_view() { vm.heap.mark(Value { raw: (TAG_CELL << 48u64) | l.cell.to_u64() }) }
     for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }

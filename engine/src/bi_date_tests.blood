@@ -1,0 +1,157 @@
+namespace hb
+
+priv layer DateTestClock: hb.Host {
+    fn write(stream: u8, bytes: [u8]) { let _ = (stream, bytes.len()) }
+    fn now_ms() -> f64 { -1.0 }
+    fn seed() -> u64 { 0 }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { let _ = (specifier.len(), referrer.len()); .None }
+    fn call(mut vm: Vm, id: u32, c: Call) -> Value fails { Stop } {
+        let _ = (id, c.argc)
+        fail vm.unsupported("unexpected Date test host call")
+    }
+}
+
+priv fn date_prop(mut vm: Vm, obj: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
+    let key = vm.key_of_text(.Latin1(std.bytes.of_str(name)))?
+    vm.get(obj, key)?
+}
+
+priv fn date_method(mut vm: Vm, obj: Value, name: str, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    vm.root(obj)
+    for arg in args { vm.root(arg) }
+    let f = date_prop(mut vm, obj, name)?
+    vm.root(f)
+    vm.call(f, obj, args)?
+}
+
+priv fn date_test_ctor(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
+    if vm.protos.date == UNDEF { date_install(mut vm)? }
+    let global = vm.global_object
+    date_prop(mut vm, global, "Date")?
+}
+
+test "Date function and zero-argument construction use the supplied epoch clock" {
+    provide { DateTestClock } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let ctor = date_test_ctor(mut vm)?
+        assert date_prop(mut vm, ctor, "length")?.as_num() == 7.0
+        assert date_method(mut vm, ctor, "now", [])?.as_num() == -1.0
+        let text = vm.call(ctor, UNDEF, [Value.int(0)])?
+        assert vm.text(text).eq(Text.from_utf8("Wed Dec 31 1969 23:59:59 GMT+0000")?)
+        let d = vm.construct(ctor, ctor, [])?
+        vm.root(d)
+        assert date_method(mut vm, d, "getTime", [])?.as_num() == -1.0
+        let utc = date_prop(mut vm, d, "toUTCString")?
+        vm.root(utc)
+        assert utc == date_prop(mut vm, d, "toGMTString")?
+        let s = date_method(mut vm, d, "toUTCString", [])?
+        assert vm.text(s).eq(Text.from_utf8("Wed, 31 Dec 1969 23:59:59 GMT")?)
+        assert date_method(mut vm, ctor, "parse", [s])?.as_num() == -1000.0
+        let locale = date_method(mut vm, d, "toLocaleString", [])?
+        assert vm.text(locale).eq(Text.from_utf8("12/31/1969, 11:59:59 PM")?)
+        let proto = vm.protos.date
+        assert (try date_method(mut vm, proto, "valueOf", [])) is .Err(.Throw(_))
+    }
+}
+
+test "Date.parse and string construction read printed years without the 1900 adjustment" {
+    provide { DateTestClock } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let ctor = date_test_ctor(mut vm)?
+        for t in [-8640000000000000.0f64, -62198755200000.0, -62167219200000.0, -60841756800000.0,
+            0.0, 253402300800000.0, 8640000000000000.0] {
+            let mark = vm.roots.len()
+            defer vm.roots.truncate(mark)
+            let d = vm.construct(ctor, ctor, [Value.num(t)])?
+            vm.root(d)
+            for name in ["toString", "toUTCString", "toDateString"] {
+                let s = date_method(mut vm, d, name, [])?
+                vm.root(s)
+                assert date_method(mut vm, ctor, "parse", [s])?.as_num() == t
+                let copy = vm.construct(ctor, ctor, [s])?
+                assert date_method(mut vm, copy, "getTime", [])?.as_num() == t
+            }
+        }
+        let bad = vm.new_text(Text.from_utf8("Wed, 31 Dec 1969 24:00:01 GMT")?)?
+        assert date_method(mut vm, ctor, "parse", [bad])?.as_num().is_nan()
+    }
+}
+
+test "Date.UTC and local construction share the UTC-only zone and numeric defaults" {
+    provide { DateTestClock } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let ctor = date_test_ctor(mut vm)?
+        assert date_method(mut vm, ctor, "UTC", [])?.as_num().is_nan()
+        let args = [Value.int(99), Value.int(11), Value.int(31), Value.int(24)]
+        assert date_method(mut vm, ctor, "UTC", args)?.as_num() == 946684800000.0
+        let d = vm.construct(ctor, ctor, args)?
+        vm.root(d)
+        assert date_method(mut vm, d, "getFullYear", [])?.as_num() == 2000.0
+        assert date_method(mut vm, d, "getUTCDay", [])?.as_num() == 6.0
+        assert date_method(mut vm, d, "getTimezoneOffset", [])?.as_num() == 0.0
+        assert date_method(mut vm, d, "setYear", [Value.int(42)])?.as_num() == -883612800000.0
+        assert date_method(mut vm, d, "getYear", [])?.as_num() == 42.0
+    }
+}
+
+test "Date.parse and copy construction preserve expanded years and independent time slots" {
+    provide { DateTestClock } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let ctor = date_test_ctor(mut vm)?
+        let input = vm.new_text(Text.from_utf8("+010000-02-28T23:00:00.050-01:00")?)?
+        vm.root(input)
+        assert date_method(mut vm, ctor, "parse", [input])?.as_num() == 253407398400050.0
+        let d = vm.construct(ctor, ctor, [input])?
+        vm.root(d)
+        let copy = vm.construct(ctor, ctor, [d])?
+        vm.root(copy)
+        assert date_method(mut vm, d, "setTime", [Value.num(-1.7)])?.as_num() == -1.0
+        let json = date_method(mut vm, copy, "toJSON", [])?
+        assert vm.text(json).eq(Text.from_utf8("+010000-02-29T00:00:00.050Z")?)
+        assert date_method(mut vm, copy, "valueOf", [])?.as_num() == 253407398400050.0
+    }
+}
+
+test "Borrowed Date.toJSON dispatches through the receiver and skips ISO for nonfinite numbers" {
+    provide { DateTestClock } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let ctor = date_test_ctor(mut vm)?
+        let proto = vm.protos.date
+        let json = date_prop(mut vm, proto, "toJSON")?
+        vm.root(json)
+        let obj = vm.new_object(.Object, vm.protos.object)?
+        vm.root(obj)
+        let utc = date_prop(mut vm, ctor, "UTC")?
+        vm.constant(obj, "valueOf", utc, PF_METHOD)?
+        assert vm.call(json, obj, [])? == NULL
+        let now = date_prop(mut vm, ctor, "now")?
+        vm.constant(obj, "valueOf", now, PF_METHOD)?
+        assert (try vm.call(json, obj, [])) is .Err(.Throw(_))
+        vm.constant(obj, "toISOString", now, PF_METHOD)?
+        assert vm.call(json, obj, [])?.as_num() == -1.0
+    }
+}
+
+test "Date field setters balance overflow, retain omitted fields and recover invalid years" {
+    provide { DateTestClock } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let ctor = date_test_ctor(mut vm)?
+        let d = vm.construct(ctor, ctor, [Value.int(-1)])?
+        vm.root(d)
+        let leap = [Value.int(12), Value.int(1), Value.int(29)]
+        assert date_method(mut vm, d, "setUTCFullYear", leap)?.as_num() == -61783344000001.0
+        assert date_method(mut vm, d, "setUTCMonth", [Value.int(14)])?.as_num() == -61749302400001.0
+        assert date_method(mut vm, d, "setUTCDate", [Value.int(0)])?.as_num() == -61751808000001.0
+        let clock = [Value.int(25), Value.int(1), Value.int(2), Value.int(3)]
+        assert date_method(mut vm, d, "setUTCHours", clock)?.as_num() == -61751804337997.0
+        assert date_method(mut vm, d, "getMilliseconds", [])?.as_num() == 3.0
+        assert date_method(mut vm, d, "setUTCSeconds", [Value.int(3), UNDEF])?.as_num().is_nan()
+        assert date_method(mut vm, d, "setUTCDate", [Value.int(1)])?.as_num().is_nan()
+        assert date_method(mut vm, d, "toJSON", [])? == NULL
+        assert (try date_method(mut vm, d, "toISOString", [])) is .Err(.Throw(_))
+        assert date_method(mut vm, d, "setUTCFullYear", [Value.int(42)])?.as_num() == -60841756800000.0
+        assert date_method(mut vm, d, "setUTCMinutes", [])?.as_num().is_nan()
+    }
+}

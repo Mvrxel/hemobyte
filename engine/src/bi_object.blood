@@ -1,0 +1,503 @@
+/// Object constructor, statics and Object.prototype. Native family 1.
+namespace hb
+
+priv const OBJECT_ID: u16 = 1u16 << 8u16
+
+pub fn object_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.protos.object
+    let ctor = vm.constructor("Object", 1, OBJECT_ID, proto)?
+    vm.native(ctor, "create", 2, OBJECT_ID | 1)?
+    vm.native(ctor, "getPrototypeOf", 1, OBJECT_ID | 2)?
+    vm.native(ctor, "setPrototypeOf", 2, OBJECT_ID | 3)?
+    vm.native(ctor, "defineProperty", 3, OBJECT_ID | 4)?
+    vm.native(ctor, "defineProperties", 2, OBJECT_ID | 5)?
+    vm.native(ctor, "getOwnPropertyNames", 1, OBJECT_ID | 6)?
+    vm.native(ctor, "getOwnPropertySymbols", 1, OBJECT_ID | 7)?
+    vm.native(ctor, "groupBy", 2, OBJECT_ID | 8)?
+    vm.native(ctor, "keys", 1, OBJECT_ID | 9)?
+    vm.native(ctor, "values", 1, OBJECT_ID | 10)?
+    vm.native(ctor, "entries", 1, OBJECT_ID | 11)?
+    vm.native(ctor, "isExtensible", 1, OBJECT_ID | 12)?
+    vm.native(ctor, "preventExtensions", 1, OBJECT_ID | 13)?
+    vm.native(ctor, "getOwnPropertyDescriptor", 2, OBJECT_ID | 14)?
+    vm.native(ctor, "getOwnPropertyDescriptors", 1, OBJECT_ID | 15)?
+    vm.native(ctor, "is", 2, OBJECT_ID | 16)?
+    vm.native(ctor, "assign", 2, OBJECT_ID | 17)?
+    vm.native(ctor, "seal", 1, OBJECT_ID | 18)?
+    vm.native(ctor, "freeze", 1, OBJECT_ID | 19)?
+    vm.native(ctor, "isSealed", 1, OBJECT_ID | 20)?
+    vm.native(ctor, "isFrozen", 1, OBJECT_ID | 21)?
+    vm.native(ctor, "fromEntries", 1, OBJECT_ID | 22)?
+    vm.native(ctor, "hasOwn", 2, OBJECT_ID | 23)?
+    vm.native(proto, "toString", 0, OBJECT_ID | 24)?
+    vm.native(proto, "toLocaleString", 0, OBJECT_ID | 25)?
+    vm.native(proto, "valueOf", 0, OBJECT_ID | 26)?
+    vm.native(proto, "hasOwnProperty", 1, OBJECT_ID | 27)?
+    vm.native(proto, "isPrototypeOf", 1, OBJECT_ID | 28)?
+    vm.native(proto, "propertyIsEnumerable", 1, OBJECT_ID | 29)?
+    vm.accessor(proto, "__proto__", OBJECT_ID | 30, .Some(OBJECT_ID | 31))?
+    vm.native(proto, "__defineGetter__", 2, OBJECT_ID | 32)?
+    vm.native(proto, "__defineSetter__", 2, OBJECT_ID | 33)?
+    vm.native(proto, "__lookupGetter__", 1, OBJECT_ID | 34)?
+    vm.native(proto, "__lookupSetter__", 1, OBJECT_ID | 35)?
+}
+
+priv fn object_key(mut vm: Vm, name: str) -> Key fails { Stop } {
+    vm.key_of_text(move Text.Latin1(std.bytes.of_str(name)))?
+}
+
+// Test the native identity, not the mutable global or Object.prototype.constructor.
+priv fn is_object_constructor(vm: Vm, target: Value) -> bool {
+    if vm.class_of(target) != .Function { return false }
+    let data = vm.heap.objs[target.id().to_u64()].data
+    if data == NO_ID { return false }
+    let f = vm.heap.funcs[data.to_u64()]
+    f.code == NO_ID && f.native == OBJECT_ID && !f.target.is_obj()
+}
+
+priv fn object_construct(mut vm: Vm, target: Value, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    if target != UNDEF && !is_object_constructor(vm, target) {
+        vm.root(target)
+        let key = object_key(mut vm, "prototype")?
+        let proto = vm.get(target, key)?
+        return vm.new_object(.Object, if proto.is_obj() { proto } else { vm.protos.object })?
+    }
+    if v == NULL || v == UNDEF { return vm.new_object(.Object, vm.protos.object)? }
+    vm.to_object(v)?
+}
+
+priv fn object_create(mut vm: Vm, proto: Value, properties: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !proto.is_obj() && proto != NULL { fail vm.error(.Type, "not a prototype") }
+    let o = vm.new_object(.Object, proto)?
+    if properties != UNDEF {
+        vm.root(o)
+        object_define_properties(mut vm, o, properties)?
+    }
+    o
+}
+
+// Heap operations below describe ordinary storage. Do not silently bypass exotic hooks.
+priv fn ordinary_properties(mut vm: Vm, o: Value) fails { Stop } {
+    if vm.class_of(o) is .Proxy | .TypedArray { fail vm.unsupported("exotic object properties") }
+    vm.settle(o.id())?
+}
+
+priv fn object_proto(mut vm: Vm, o: Value) -> Value fails { Stop } {
+    if vm.class_of(o) == .Proxy { fail vm.unsupported("proxy prototype") }
+    let shape = vm.heap.objs[o.id().to_u64()].shape
+    vm.heap.shapes[shape.to_u64()].proto
+}
+
+priv fn object_set_proto(mut vm: Vm, o: Value, proto: Value) fails { Stop } {
+    if o == UNDEF || o == NULL || (!proto.is_obj() && proto != NULL) { fail vm.error(.Type, "not an object") }
+    if !o.is_obj() || object_proto(mut vm, o)? == proto { return }
+    if o == vm.protos.object { fail vm.error(.Type, "prototype is immutable") }
+    if !object_extensible(vm, o) { fail vm.error(.Type, "object is not extensible") }
+    let ok = vm.heap.set_proto(o.id(), proto) catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    if !ok { fail vm.error(.Type, "circular prototype chain") }
+}
+
+priv fn object_is_prototype(mut vm: Vm, receiver: Value, v: Value) -> Value fails { Stop } {
+    if !v.is_obj() { return FALSE }
+    let needle = vm.to_object(receiver)?
+    let o = v
+    while o.is_obj() {
+        o = object_proto(mut vm, o)?
+        if o == needle { return TRUE }
+    }
+    FALSE
+}
+
+priv fn object_tag(mut vm: Vm, v: Value) -> Value fails { Stop } {
+    // Built-in tags only, until the VM exposes Symbol.toStringTag.
+    let name = if v == NULL { "Null" } else if v == UNDEF { "Undefined" } else {
+        let o = vm.to_object(v)?
+        match vm.class_of(o) {
+            .Proxy => fail vm.unsupported("proxy object tag")
+            .Array => "Array"
+            .Function | .Native | .Bound => "Function"
+            .Error => "Error"
+            .Boolean => "Boolean"
+            .Number => "Number"
+            .String => "String"
+            .Symbol => "Symbol"
+            .BigInt => "BigInt"
+            .Arguments => "Arguments"
+            .Date => "Date"
+            .RegExp => "RegExp"
+            .Map => "Map"
+            .Set => "Set"
+            .WeakMap => "WeakMap"
+            .WeakSet => "WeakSet"
+            .Generator => "Generator"
+            .Promise => "Promise"
+            .ArrayBuffer => "ArrayBuffer"
+            .DataView => "DataView"
+            .TypedArray | .Iterator => fail vm.unsupported("exotic object tag")
+            _ => if vm.is_callable(o) { "Function" } else { "Object" }
+        }
+    }
+    vm.new_text(move Text.Latin1(std.bytes.of_str("[object $name]")))?
+}
+
+priv fn object_own(mut vm: Vm, o: Value, k: Key) -> Option<Prop> fails { Stop } {
+    vm.own(o.id(), k)?
+}
+
+// Presence and attribute tests do not need to allocate a character string.
+priv fn object_flags(vm: Vm, o: Value, k: Key) -> Option<u8> {
+    if vm.heap.string_index(o.id(), k) { return .Some(PF_ENUM) }
+    let .Some(p) = vm.heap.find_own(o.id(), k) else { return .None }
+    .Some(p.flags)
+}
+
+priv fn object_enum_value(mut vm: Vm, o: Value, k: Key) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let .Some(p) = object_own(mut vm, o, k)? else { return .None }
+    if p.flags & PF_ENUM == 0 { return .None }
+    if p.flags & PF_ACCESSOR == 0 { return .Some(p.value) }
+    .Some(vm.get(o, k)?)
+}
+
+priv fn object_list(mut vm: Vm, v: Value, index: u8) -> Value needs { hb.Host } fails { Stop } {
+    let o = vm.to_object(v)?
+    vm.root(o)
+    ordinary_properties(mut vm, o)?
+    if index == 6 || index == 7 || index == 9 {
+        let which: u8 = match index { 6 => 1, 7 => 2, _ => 5 }
+        let keys = vm.own_keys(o, which)?
+        let items: Vec<Value> = Vec.with_capacity(keys.len())
+        for k in keys { items.push(vm.key_value(k)?) }
+        return vm.new_array(move items)?
+    }
+    // Values and entries check enumerability at the time of each read.
+    let keys = vm.own_keys(o, 1)?
+    let items: Vec<Value> = []
+    for k in keys {
+        let .Some(value) = object_enum_value(mut vm, o, k)? else { continue }
+        let item = if index == 11 { vm.new_array([vm.key_value(k)?, value])? } else { value }
+        vm.root(item)
+        items.push(item)
+    }
+    vm.new_array(move items)?
+}
+
+priv fn object_assign(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let target = vm.to_object(vm.arg(c, 0))?
+    vm.root(target)
+    ordinary_properties(mut vm, target)?
+    for i in 1u32..c.argc {
+        let v = vm.arg(c, i)
+        if v == NULL || v == UNDEF { continue }
+        let source = vm.to_object(v)?
+        vm.root(source)
+        ordinary_properties(mut vm, source)?
+        // QuickJS snapshots enumerable names for ordinary assignment sources.
+        let keys = vm.own_keys(source, 7)?
+        for k in keys {
+            let value = vm.get(source, k)?
+            vm.root(value)
+            vm.set(target, k, value, true)?
+        }
+    }
+    target
+}
+
+priv fn object_extensible(vm: Vm, o: Value) -> bool {
+    o.is_obj() && (vm.heap.objs[o.id().to_u64()].flags & OF_FIXED) == 0
+}
+
+priv fn object_read_desc(mut vm: Vm, obj: Value) -> Desc needs { hb.Host } fails { Stop } {
+    if !obj.is_obj() { fail vm.error(.Type, "not an object") }
+    let d = Desc { has: 0, flags: 0 }
+    // Descriptor fields may be inherited accessors. Both read order and the
+    // distinction between absent and explicitly undefined are observable.
+    for (name, bit) in [("enumerable", PF_ENUM), ("configurable", PF_CONFIG), ("value", DH_VALUE),
+                        ("writable", PF_WRITE), ("get", DH_GET), ("set", DH_SET)] {
+        let k = object_key(mut vm, name)?
+        if !vm.has(obj, k)? { continue }
+        let v = vm.get(obj, k)?
+        d.has = d.has | bit
+        if bit & PF_DATA != 0 {
+            if vm.truthy(v) { d.flags = d.flags | bit }
+        } else {
+            vm.root(v)
+            if bit == DH_VALUE { d.value = v }
+            else if bit == DH_GET {
+                if v != UNDEF && !vm.is_callable(v) { fail vm.error(.Type, "invalid getter") }
+                d.getter = v
+            } else {
+                if v != UNDEF && !vm.is_callable(v) { fail vm.error(.Type, "invalid setter") }
+                d.setter = v
+            }
+        }
+    }
+    if d.has & (DH_GET | DH_SET) != 0 && d.has & (DH_VALUE | PF_WRITE) != 0 {
+        fail vm.error(.Type, "cannot have setter/getter and value or writable")
+    }
+    d
+}
+
+priv fn object_apply(mut vm: Vm, o: Value, k: Key, desc: Desc) needs { hb.Host } fails { Stop } {
+    ordinary_properties(mut vm, o)?
+    let d = desc
+    if k == K_LENGTH && vm.class_of(o) == .Array && d.has & DH_VALUE != 0 {
+        // Two conversions, even if the first one runs JS and changes the array.
+        let n = to_uint32(vm.to_number(d.value)?)
+        if vm.to_number(d.value)? != n.to_f64() { fail vm.error(.Range, "invalid array length") }
+        d.value = Value.num(n.to_f64())
+    }
+    let ok = vm.heap.define(o.id(), k, d) catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    if !ok {
+        if !object_extensible(vm, o) && object_flags(vm, o, k).is_none() {
+            fail vm.error(.Type, "object is not extensible")
+        }
+        fail vm.error(.Type, "property is not configurable")
+    }
+}
+
+priv fn object_define_properties(mut vm: Vm, o: Value, properties: Value) needs { hb.Host } fails { Stop } {
+    if !o.is_obj() { fail vm.error(.Type, "not an object") }
+    let source = vm.to_object(properties)?
+    vm.root(source)
+    ordinary_properties(mut vm, source)?
+    // QuickJS fetches all descriptor objects first, but converts and applies
+    // them one at a time. A bad later descriptor leaves earlier writes intact.
+    let keys = vm.own_keys(source, 3)?
+    let entries: Vec<(Key, Value)> = []
+    for k in keys {
+        if object_enum_value(mut vm, source, k)? is .Some(v) {
+            vm.root(v)
+            entries.push((k, v))
+        }
+    }
+    for (k, v) in entries {
+        let d = object_read_desc(mut vm, v)?
+        object_apply(mut vm, o, k, d)?
+    }
+}
+
+priv fn object_descriptor(mut vm: Vm, o: Value, k: Key) -> Value fails { Stop } {
+    ordinary_properties(mut vm, o)?
+    let .Some(p) = object_own(mut vm, o, k)? else { return UNDEF }
+    let d = vm.new_object(.Object, vm.protos.object)?
+    if p.flags & PF_ACCESSOR != 0 {
+        let pair = vm.heap.pairs[p.value.id().to_u64()]
+        vm.constant(d, "get", pair.0, PF_DATA)?
+        vm.constant(d, "set", pair.1, PF_DATA)?
+    } else {
+        vm.constant(d, "value", p.value, PF_DATA)?
+        vm.constant(d, "writable", Value.bool(p.flags & PF_WRITE != 0), PF_DATA)?
+    }
+    vm.constant(d, "enumerable", Value.bool(p.flags & PF_ENUM != 0), PF_DATA)?
+    vm.constant(d, "configurable", Value.bool(p.flags & PF_CONFIG != 0), PF_DATA)?
+    d
+}
+
+priv fn object_descriptors(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
+    let o = vm.to_object(v)?
+    vm.root(o)
+    ordinary_properties(mut vm, o)?
+    let keys = vm.own_keys(o, 3)?
+    let result = vm.new_object(.Object, vm.protos.object)?
+    vm.root(result)
+    for k in keys {
+        let d = object_descriptor(mut vm, o, k)?
+        if d != UNDEF {
+            vm.root(d)
+            if !vm.define(result, k, d, PF_DATA)? { fail vm.error(.Type, "property is not configurable") }
+        }
+    }
+    result
+}
+
+priv fn object_lock(mut vm: Vm, o: Value, index: u8) needs { hb.Host } fails { Stop } {
+    if !o.is_obj() { return }
+    ordinary_properties(mut vm, o)?
+    vm.heap.prevent_extensions(o.id()) catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    if index == 13 { return }
+    let keys = vm.own_keys(o, 3)?
+    for k in keys {
+        let .Some(flags) = object_flags(vm, o, k) else { continue }
+        let lock = if index == 19 && flags & PF_ACCESSOR == 0 { PF_CONFIG | PF_WRITE } else { PF_CONFIG }
+        if flags & lock != 0 { object_apply(mut vm, o, k, Desc { has: lock, flags: 0 })? }
+    }
+}
+
+priv fn object_locked(mut vm: Vm, o: Value, frozen: bool) -> bool needs { hb.Host } fails { Stop } {
+    if !o.is_obj() { return true }
+    ordinary_properties(mut vm, o)?
+    if object_extensible(vm, o) { return false }
+    let mask = if frozen { PF_CONFIG | PF_WRITE } else { PF_CONFIG }
+    let keys = vm.own_keys(o, 3)?
+    for k in keys {
+        if object_flags(vm, o, k) is .Some(flags) && flags & mask != 0 { return false }
+    }
+    true
+}
+
+priv fn object_legacy_accessor(mut vm: Vm, c: Call, index: u8) -> Value needs { hb.Host } fails { Stop } {
+    let o = vm.to_object(c.this)?
+    vm.root(o)
+    let f = vm.arg(c, 1)
+    if index <= 33 && !vm.is_callable(f) { fail vm.error(.Type, "not a function") }
+    let k = vm.to_key(vm.arg(c, 0))?
+    if index <= 33 {
+        let flags = PF_ENUM | PF_CONFIG
+        let has = flags | (if index == 32 { DH_GET } else { DH_SET })
+        object_apply(mut vm, o, k, Desc { has, flags, getter: f, setter: f })?
+        return UNDEF
+    }
+    let at = o
+    while at.is_obj() {
+        ordinary_properties(mut vm, at)?
+        if object_own(mut vm, at, k)? is .Some(p) {
+            if p.flags & PF_ACCESSOR == 0 { return UNDEF }
+            let pair = vm.heap.pairs[p.value.id().to_u64()]
+            return if index == 34 { pair.0 } else { pair.1 }
+        }
+        at = object_proto(mut vm, at)?
+    }
+    UNDEF
+}
+
+priv fn object_index(mut vm: Vm, i: u32) -> Key fails { Stop } {
+    if i < 0x8000_0000u32 { return Key { raw: 0x8000_0000u32 | i } }
+    vm.key_of_text(move num_to_text(i.to_f64()))?
+}
+
+priv fn object_add_entry(mut vm: Vm, result: Value, pair: Value) needs { hb.Host } fails { Stop } {
+    if !pair.is_obj() { fail vm.error(.Type, "not an object") }
+    let key = vm.get(pair, object_index(mut vm, 0)?)?
+    vm.root(key)
+    let value = vm.get(pair, object_index(mut vm, 1)?)?
+    vm.root(value)
+    // Key conversion follows both reads. Define, rather than assign, even for __proto__.
+    let k = vm.to_key(key)?
+    if !vm.define(result, k, value, PF_DATA)? { fail vm.error(.Type, "property is not configurable") }
+}
+
+priv fn object_add_group(mut vm: Vm, result: Value, callback: Value, item: Value, i: u32) needs { hb.Host } fails { Stop } {
+    let key = vm.call(callback, UNDEF, [item, Value.num(i.to_f64())])?
+    vm.root(key)
+    let k = vm.to_key(key)?
+    let group = vm.get(result, k)?
+    if group == UNDEF {
+        group = vm.new_array([])?
+        vm.root(group)
+        if !vm.define(result, k, group, PF_DATA)? { fail vm.error(.Type, "property is not configurable") }
+    }
+    let n = vm.heap.length(group.id())
+    let at = object_index(mut vm, n)?
+    vm.set(group, at, item, true)?
+    vm.set(group, K_LENGTH, Value.num(n.to_f64() + 1.0), true)?
+}
+
+// Until the VM exposes @@iterator, support the built-in array and string
+// iterators only. Array iteration observes changes to length and reads holes.
+priv fn object_collect(mut vm: Vm, source: Value, callback: Option<Value>) -> Value needs { hb.Host } fails { Stop } {
+    if callback is .Some(f) && !vm.is_callable(f) { fail vm.error(.Type, "not a function") }
+    let input = if source.is_obj() && vm.class_of(source) == .String { vm.unbox(source) } else { source }
+    if !input.is_str() && !(input.is_obj() && vm.class_of(input) == .Array) {
+        if input.is_obj() && vm.class_of(input) is .Map | .Set | .Iterator | .Generator | .Proxy | .TypedArray | .Arguments {
+            fail vm.unsupported("Object iterator")
+        }
+        fail vm.error(.Type, "value is not iterable")
+    }
+    let result = vm.new_object(.Object, if callback.is_some() { NULL } else { vm.protos.object })?
+    vm.root(result)
+    let i: u32 = 0
+    let pos: u64 = 0
+    loop {
+        let item = if input.is_str() {
+            let t = vm.text(input)
+            if pos >= t.len() { break }
+            let start = pos
+            pos += 1
+            if t.unit(start) >> 10 == 0x36 && pos < t.len() && t.unit(pos) >> 10 == 0x37 { pos += 1 }
+            let part = t.slice(start, pos)
+            vm.new_text(move part)?
+        } else {
+            if i >= vm.heap.length(input.id()) { break }
+            vm.get(input, object_index(mut vm, i)?)?
+        }
+        vm.root(item)
+        match callback {
+            .Some(f) => object_add_group(mut vm, result, f, item, i)?
+            .None => object_add_entry(mut vm, result, item)?
+        }
+        i += 1
+    }
+    result
+}
+
+pub fn object_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let a = vm.arg(c, 0)
+    let b = vm.arg(c, 1)
+    match index {
+        0 => object_construct(mut vm, c.new_target, a)?
+        1 => object_create(mut vm, a, b)?
+        2 => {
+            if a == NULL || a == UNDEF { fail vm.error(.Type, "not an object") }
+            let o = vm.to_object(a)?
+            object_proto(mut vm, o)?
+        }
+        3 => { object_set_proto(mut vm, a, b)?; a }
+        4 => {
+            if !a.is_obj() { fail vm.error(.Type, "not an object") }
+            let k = vm.to_key(b)?
+            let desc = vm.arg(c, 2)
+            let d = object_read_desc(mut vm, desc)?
+            object_apply(mut vm, a, k, d)?
+            a
+        }
+        5 => { object_define_properties(mut vm, a, b)?; a }
+        6 | 7 | 9 | 10 | 11 => object_list(mut vm, a, index)?
+        8 => object_collect(mut vm, a, .Some(b))?
+        12 => {
+            if a.is_obj() { ordinary_properties(mut vm, a)? }
+            Value.bool(object_extensible(vm, a))
+        }
+        13 | 18 | 19 => { object_lock(mut vm, a, index)?; a }
+        14 | 23 => {
+            let o = vm.to_object(a)?
+            vm.root(o)
+            let k = vm.to_key(b)?
+            if index == 14 { return object_descriptor(mut vm, o, k)? }
+            ordinary_properties(mut vm, o)?
+            Value.bool(object_flags(vm, o, k).is_some())
+        }
+        15 => object_descriptors(mut vm, a)?
+        16 => Value.bool(if a.is_num() && b.is_num() { num_same(a.as_num(), b.as_num(), false) } else { vm.strict_eq(a, b) })
+        17 => object_assign(mut vm, c)?
+        20 | 21 => Value.bool(object_locked(mut vm, a, index == 21)?)
+        22 => object_collect(mut vm, a, .None)?
+        24 => object_tag(mut vm, c.this)?
+        25 => {
+            let k = object_key(mut vm, "toString")?
+            let f = vm.get(c.this, k)?
+            vm.root(f)
+            vm.call(f, c.this, [])?
+        }
+        26 => vm.to_object(c.this)?
+        27 | 29 => {
+            // Unlike Object.hasOwn, these methods convert the key first.
+            let k = vm.to_key(a)?
+            let o = vm.to_object(c.this)?
+            ordinary_properties(mut vm, o)?
+            let .Some(flags) = object_flags(vm, o, k) else { return FALSE }
+            Value.bool(index == 27 || flags & PF_ENUM != 0)
+        }
+        28 => object_is_prototype(mut vm, c.this, a)?
+        30 => {
+            let o = vm.to_object(c.this)?
+            object_proto(mut vm, o)?
+        }
+        31 => {
+            if c.this == NULL || c.this == UNDEF { fail vm.error(.Type, "not an object") }
+            if a == NULL || a.is_obj() { object_set_proto(mut vm, c.this, a)? }
+            UNDEF
+        }
+        32 | 33 | 34 | 35 => object_legacy_accessor(mut vm, c, index)?
+        _ => fail vm.unsupported("Object native")
+    }
+}

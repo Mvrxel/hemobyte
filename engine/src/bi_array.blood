@@ -1,0 +1,623 @@
+/// Array built-ins. Only reads that skip holes use HasProperty before Get.
+namespace hb
+
+priv const ARRAY_FAMILY: u16 = 3u16 << 8u16
+priv const ARRAY_MAX_SAFE: u64 = 9007199254740991
+
+@derive(Copy, Eq)
+priv enum ArrayOp {
+    At, With, Concat, Every, Some, ForEach, Map, Filter, Reduce, ReduceRight, Fill
+    Find, FindIndex, FindLast, FindLastIndex, IndexOf, LastIndexOf, Includes
+    Join, ToString, ToLocaleString, Pop, Push, Shift, Unshift, Reverse, ToReversed
+    Sort, ToSorted, Slice, Splice, ToSpliced, CopyWithin, FlatMap, Flat
+}
+
+// The first four native indices belong to the constructor and its statics.
+priv const ARRAY_METHODS: [(str, u32, ArrayOp); 35] = [
+    ("at", 1, .At), ("with", 2, .With), ("concat", 1, .Concat)
+    ("every", 1, .Every), ("some", 1, .Some), ("forEach", 1, .ForEach)
+    ("map", 1, .Map), ("filter", 1, .Filter), ("reduce", 1, .Reduce), ("reduceRight", 1, .ReduceRight)
+    ("fill", 1, .Fill), ("find", 1, .Find), ("findIndex", 1, .FindIndex)
+    ("findLast", 1, .FindLast), ("findLastIndex", 1, .FindLastIndex)
+    ("indexOf", 1, .IndexOf), ("lastIndexOf", 1, .LastIndexOf), ("includes", 1, .Includes)
+    ("join", 1, .Join), ("toString", 0, .ToString), ("toLocaleString", 0, .ToLocaleString)
+    ("pop", 0, .Pop), ("push", 1, .Push), ("shift", 0, .Shift), ("unshift", 1, .Unshift)
+    ("reverse", 0, .Reverse), ("toReversed", 0, .ToReversed), ("sort", 1, .Sort), ("toSorted", 1, .ToSorted)
+    ("slice", 2, .Slice), ("splice", 2, .Splice), ("toSpliced", 2, .ToSpliced)
+    ("copyWithin", 2, .CopyWithin), ("flatMap", 1, .FlatMap), ("flat", 0, .Flat)
+]
+
+pub fn array_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.protos.array
+    let ctor = vm.constructor("Array", 1, ARRAY_FAMILY, proto)?
+    vm.native(ctor, "isArray", 1, ARRAY_FAMILY | 1)?
+    vm.native(ctor, "from", 1, ARRAY_FAMILY | 2)?
+    vm.native(ctor, "of", 0, ARRAY_FAMILY | 3)?
+    vm.missing(ctor, ["fromAsync"])?
+    for i in 0..ARRAY_METHODS.len() {
+        let (name, arity, _) = ARRAY_METHODS[i]
+        vm.native(proto, name, arity, ARRAY_FAMILY | (4 + i.to_u16()))?
+    }
+    vm.missing(proto, ["values", "keys", "entries"])?
+}
+
+pub fn array_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    match index {
+        0 => return vm.array_constructor(c)?
+        1 => return Value.bool(vm.array_is_array(arg)?)
+        2 => return vm.array_from(c)?
+        3 => return vm.array_of(c)?
+        _ => {}
+    }
+    let i = (index - 4).to_u64()
+    if i >= ARRAY_METHODS.len() { fail vm.unsupported("Array method") }
+    let op = ARRAY_METHODS[i].2
+    if op is .Sort | .ToSorted && arg != UNDEF && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+    let o = vm.to_object(c.this)?
+    if o != c.this { vm.root(o) }
+    if op == .ToString { return vm.array_to_string(o)? }
+    if op == .Concat { return vm.array_concat(o, c)? }
+    let len = vm.array_len(o)?
+    match op {
+        .At | .With => vm.array_at(o, len, c, op)?
+        .Push | .Unshift => vm.array_push(o, len, c, op == .Unshift)?
+        .Pop | .Shift => vm.array_pop(o, len, op == .Shift)?
+        .Slice => {
+            let start = vm.array_bound(arg, len, 0)?
+            let end = vm.array_bound(vm.arg(c, 1), len, len)?
+            vm.array_slice(o, start, std.num.max(end, start) - start)?
+        }
+        .IndexOf | .LastIndexOf | .Includes => vm.array_search(o, len, c, op)?
+        .Join | .ToLocaleString => vm.array_join(o, len, arg, op == .ToLocaleString)?
+        .Every | .Some | .ForEach | .Map | .Filter | .Reduce | .ReduceRight |
+        .Find | .FindIndex | .FindLast | .FindLastIndex => vm.array_visit(o, len, c, op)?
+        .Reverse | .ToReversed => vm.array_reverse(o, len, op == .ToReversed)?
+        .Sort | .ToSorted => vm.array_sort(o, len, arg, op == .ToSorted)?
+        .Splice | .ToSpliced => vm.array_splice(o, len, c, op == .ToSpliced)?
+        .FlatMap | .Flat => vm.array_flat(o, len, c, op == .FlatMap)?
+        .Fill | .CopyWithin => {
+            let to = if op == .CopyWithin { vm.array_bound(arg, len, 0)? } else { 0u64 }
+            let from = vm.array_bound(vm.arg(c, 1), len, 0)?
+            let end = vm.array_bound(vm.arg(c, 2), len, len)?
+            if op == .Fill {
+                for k in from..end { vm.array_write(o, k, arg)? }
+            } else if end > from {
+                let count = std.num.min(end - from, len - to)
+                vm.array_move(o, to, from, count, from < to && to < from + count)?
+            }
+            o
+        }
+        .Concat | .ToString => fail vm.unsupported("Array method")
+    }
+}
+
+// A getter may return the only reference to a value. Hold it across the next
+// re-entrant operation; loops drop their temporary roots once the value is stored.
+priv fn Vm.array_hold(mut vm: Vm, v: Value) {
+    if v.raw >> 48u64 >= TAG_CELL { vm.root(v) }
+}
+
+priv fn Vm.array_is_array(mut vm: Vm, v: Value) -> bool fails { Stop } {
+    if !v.is_obj() { return false }
+    match vm.class_of(v) {
+        .Array => true
+        .Proxy => fail vm.unsupported("IsArray on Proxy")
+        _ => false
+    }
+}
+
+priv fn Vm.array_index_key(mut vm: Vm, i: u64) -> Key fails { Stop } {
+    if i < 0x8000_0000 { return Key { raw: 0x8000_0000u32 | i.to_u32() } }
+    vm.key_of_text(.Latin1(std.bytes.of_str("$i")))?
+}
+
+priv fn Vm.array_name(mut vm: Vm, s: str) -> Key fails { Stop } { vm.key_of_text(.Latin1(std.bytes.of_str(s)))? }
+
+priv fn Vm.array_get(mut vm: Vm, o: Value, i: u64, skip_holes: bool) -> Value needs { hb.Host } fails { Stop } {
+    let key = vm.array_index_key(i)?
+    if skip_holes && !vm.has(o, key)? { return HOLE }
+    let v = vm.get(o, key)?
+    vm.array_hold(v)
+    v
+}
+
+priv fn Vm.array_define(mut vm: Vm, o: Value, i: u64, v: Value) needs { hb.Host } fails { Stop } {
+    let key = vm.array_index_key(i)?
+    if !vm.define(o, key, v, PF_DATA)? { fail vm.error(.Type, "cannot define array element") }
+}
+
+priv fn Vm.array_write(mut vm: Vm, o: Value, i: u64, v: Value) needs { hb.Host } fails { Stop } {
+    let key = vm.array_index_key(i)?
+    if v != HOLE { vm.set(o, key, v, true)? }
+    else if !vm.delete(o, key)? { fail vm.error(.Type, "cannot delete array element") }
+}
+
+priv fn array_clamp(x: f64, high: u64) -> u64 {
+    if !(x > 0.0) { return 0 }
+    if x >= high.to_f64() { high } else { x.to_u64() }
+}
+
+priv fn Vm.array_len(mut vm: Vm, o: Value) -> u64 needs { hb.Host } fails { Stop } {
+    let key = vm.array_name("length")?
+    let v = vm.get(o, key)?
+    if v.is_num() { return array_clamp(v.as_num(), ARRAY_MAX_SAFE) }
+    let mark = vm.roots.len()
+    vm.array_hold(v)
+    let n = vm.to_integer(v)?
+    vm.roots.truncate(mark)
+    array_clamp(n, ARRAY_MAX_SAFE)
+}
+
+priv fn Vm.array_set_len(mut vm: Vm, o: Value, n: u64) needs { hb.Host } fails { Stop } {
+    let key = vm.array_name("length")?
+    vm.set(o, key, Value.num(n.to_f64()), true)?
+}
+
+priv fn Vm.array_relative(mut vm: Vm, arg: Value, len: u64) -> f64 needs { hb.Host } fails { Stop } {
+    let n = vm.to_integer(arg)?
+    if n < 0.0 { len.to_f64() + n } else { n }
+}
+
+priv fn Vm.array_bound(mut vm: Vm, arg: Value, len: u64, fallback: u64) -> u64 needs { hb.Host } fails { Stop } {
+    if arg == UNDEF { fallback } else { array_clamp(vm.array_relative(arg, len)?, len) }
+}
+
+priv fn Vm.array_new(mut vm: Vm, n: u64) -> Value needs { hb.Host } fails { Stop } {
+    if n > 0xffff_ffff { fail vm.error(.Range, "invalid array length") }
+    let result = vm.new_array([])?
+    vm.root(result)
+    // Do not allocate n HOLE slots: a legal length can be 2^32 - 1.
+    if n != 0 { vm.array_set_len(result, n)? }
+    result
+}
+
+// Until the VM exposes well-known symbols, use the default species. The
+// constructor lookup still runs at the specified point and can throw.
+priv fn Vm.array_species(mut vm: Vm, o: Value, n: u64) -> Value needs { hb.Host } fails { Stop } {
+    if vm.array_is_array(o)? {
+        let key = vm.array_name("constructor")?
+        let ctor = vm.get(o, key)?
+        if ctor != UNDEF && !ctor.is_obj() { fail vm.error(.Type, "not a constructor") }
+    }
+    vm.array_new(n)?
+}
+
+priv fn Vm.array_constructor(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target != UNDEF {
+        vm.root(c.new_target)
+        let key = vm.array_name("prototype")?
+        let proto = vm.get(c.new_target, key)?
+        if proto.is_obj() && proto != vm.protos.array { fail vm.unsupported("Array subclass prototype") }
+    }
+    let first = vm.arg(c, 0)
+    if c.argc == 1 && first.is_num() {
+        let n = first.as_num()
+        if !(n >= 0.0 && n <= 4294967295.0) || n.to_u64().to_f64() != n { fail vm.error(.Range, "invalid array length") }
+        return vm.array_new(n.to_u64())?
+    }
+    vm.new_array([vm.arg(c, i) for i in 0u32..c.argc])?
+}
+
+priv fn Vm.array_static_result(mut vm: Vm, ctor: Value, n: Option<u64>) -> Value needs { hb.Host } fails { Stop } {
+    if !vm.is_callable(ctor) { return vm.array_new(n ?? 0u64)? }
+    let args: Vec<Value> = if n is .Some(len) { [Value.num(len.to_f64())] } else { [] }
+    let result = vm.construct(ctor, ctor, args)?
+    vm.root(result)
+    result
+}
+
+priv fn Vm.array_of(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let len = c.argc.to_u64()
+    let result = vm.array_static_result(c.this, .Some(len))?
+    for i in 0..len { vm.array_define(result, i, vm.arg(c, i.to_u32()))? }
+    vm.array_set_len(result, len)?
+    result
+}
+
+priv fn Vm.array_from(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let items = vm.arg(c, 0)
+    let map = vm.arg(c, 1)
+    let this_arg = vm.arg(c, 2)
+    if map != UNDEF && !vm.is_callable(map) { fail vm.error(.Type, "not a function") }
+    let o = vm.to_object(items)?
+    if o != items { vm.root(o) }
+    let class = vm.class_of(o)
+    if class is .Map | .Set | .Iterator | .Generator | .Proxy { fail vm.unsupported("Array.from iterator") }
+    // Built-in array iterators re-read length, array-likes capture it once,
+    // and the built-in string iterator yields code points, not code units.
+    let live = class is .Array | .TypedArray
+    let text = if items.is_str() { items } else if class == .String { vm.unbox(o) } else { UNDEF }
+    let len = if text.is_str() { vm.text(text).len() } else if live { 0u64 } else { vm.array_len(o)? }
+    let result = vm.array_static_result(c.this, if live || text.is_str() { .None } else { .Some(len) })?
+    let mark = vm.roots.len()
+    let pos = 0u64
+    let k = 0u64
+    while pos < (if live { vm.array_len(o)? } else { len }) {
+        let v = UNDEF
+        if text.is_str() {
+            let s = vm.text(text)
+            let start = pos
+            pos += 1
+            if s.unit(start) >> 10 == 54 && pos < len && s.unit(pos) >> 10 == 55 { pos += 1 }
+            let piece = s.slice(start, pos)
+            v = vm.new_text(move piece)?
+            vm.root(v)
+        } else {
+            v = vm.array_get(o, pos, false)?
+            pos += 1
+        }
+        if map != UNDEF {
+            v = vm.call(map, this_arg, [v, Value.num(k.to_f64())])?
+            vm.array_hold(v)
+        }
+        vm.array_define(result, k, v)?
+        vm.roots.truncate(mark)
+        k += 1
+    }
+    vm.array_set_len(result, k)?
+    result
+}
+
+priv fn Vm.array_at(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Value needs { hb.Host } fails { Stop } {
+    let at = vm.array_relative(vm.arg(c, 0), len)?
+    if at < 0.0 || at >= len.to_f64() {
+        if op == .With { fail vm.error(.Range, "invalid array index") }
+        return UNDEF
+    }
+    if op == .At { return vm.array_get(o, at.to_u64(), false)? }
+    let result = vm.array_new(len)?
+    let mark = vm.roots.len()
+    for i in 0..len {
+        let v = if i == at.to_u64() { vm.arg(c, 1) } else { vm.array_get(o, i, false)? }
+        vm.array_define(result, i, v)?
+        vm.roots.truncate(mark)
+    }
+    result
+}
+
+priv fn Vm.array_move(mut vm: Vm, o: Value, to: u64, from: u64, count: u64, backward: bool) needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    for k in 0..count {
+        let i = if backward { count - k - 1 } else { k }
+        let v = vm.array_get(o, from + i, true)?
+        vm.array_write(o, to + i, v)?
+        vm.roots.truncate(mark)
+    }
+}
+
+priv fn Vm.array_push(mut vm: Vm, o: Value, len: u64, c: Call, front: bool) -> Value needs { hb.Host } fails { Stop } {
+    let count = c.argc.to_u64()
+    if len + count > ARRAY_MAX_SAFE { fail vm.error(.Type, "Array too long") }
+    if front && count != 0 { vm.array_move(o, count, 0, len, true)? }
+    let start = if front { 0u64 } else { len }
+    for k in 0..count { vm.array_write(o, start + k, vm.arg(c, k.to_u32()))? }
+    vm.array_set_len(o, len + count)?
+    Value.num((len + count).to_f64())
+}
+
+priv fn Vm.array_pop(mut vm: Vm, o: Value, len: u64, front: bool) -> Value needs { hb.Host } fails { Stop } {
+    if len == 0 { vm.array_set_len(o, 0)?; return UNDEF }
+    let last = len - 1
+    let v = vm.array_get(o, if front { 0u64 } else { last }, false)?
+    if front { vm.array_move(o, 0, 1, last, false)? }
+    vm.array_write(o, last, HOLE)?
+    vm.array_set_len(o, last)?
+    v
+}
+
+priv fn Vm.array_copy_present(mut vm: Vm, result: Value, to: u64, o: Value, from: u64, n: u64) needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    for k in 0..n {
+        let v = vm.array_get(o, from + k, true)?
+        if v != HOLE { vm.array_define(result, to + k, v)? }
+        vm.roots.truncate(mark)
+    }
+}
+
+priv fn Vm.array_slice(mut vm: Vm, o: Value, start: u64, count: u64) -> Value needs { hb.Host } fails { Stop } {
+    let result = vm.array_species(o, count)?
+    vm.array_copy_present(result, 0, o, start, count)?
+    vm.array_set_len(result, count)?
+    result
+}
+
+priv fn Vm.array_concat(mut vm: Vm, o: Value, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let result = vm.array_species(o, 0)?
+    let n = 0u64
+    for k in 0u64..=c.argc.to_u64() {
+        let v = if k == 0 { o } else { vm.arg(c, k.to_u32() - 1) }
+        let spread = vm.array_is_array(v)?
+        let count = if spread { vm.array_len(v)? } else { 1u64 }
+        if n + count > ARRAY_MAX_SAFE { fail vm.error(.Type, "Array too long") }
+        if spread { vm.array_copy_present(result, n, v, 0, count)? } else { vm.array_define(result, n, v)? }
+        n += count
+    }
+    vm.array_set_len(result, n)?
+    result
+}
+
+priv fn Vm.array_reverse(mut vm: Vm, o: Value, len: u64, copy: bool) -> Value needs { hb.Host } fails { Stop } {
+    let result = if copy { vm.array_new(len)? } else { o }
+    let count = if copy { len } else { len / 2 }
+    let mark = vm.roots.len()
+    for lo in 0..count {
+        let hi = len - lo - 1
+        if copy {
+            let v = vm.array_get(o, hi, false)?
+            vm.array_define(result, lo, v)?
+        } else {
+            let left = vm.array_get(o, lo, true)?
+            let right = vm.array_get(o, hi, true)?
+            if left != HOLE || right != HOLE {
+                vm.array_write(o, lo, right)?
+                vm.array_write(o, hi, left)?
+            }
+        }
+        vm.roots.truncate(mark)
+    }
+    result
+}
+
+priv fn Vm.array_splice(mut vm: Vm, o: Value, len: u64, c: Call, copy: bool) -> Value needs { hb.Host } fails { Stop } {
+    let start = vm.array_bound(vm.arg(c, 0), len, 0)?
+    let remove = match c.argc {
+        0 => 0u64
+        1 => len - start
+        _ => array_clamp(vm.to_integer(vm.arg(c, 1))?, len - start)
+    }
+    let add = if c.argc > 2 { (c.argc - 2).to_u64() } else { 0u64 }
+    let size = len - remove + add
+    if size > ARRAY_MAX_SAFE { fail vm.error(.Type, "Array too long") }
+    if copy {
+        let result = vm.array_new(size)?
+        let mark = vm.roots.len()
+        for i in 0..size {
+            let v = if i < start { vm.array_get(o, i, false)? }
+                else if i < start + add { vm.arg(c, (i - start).to_u32() + 2) }
+                else { vm.array_get(o, i - add + remove, false)? }
+            vm.array_define(result, i, v)?
+            vm.roots.truncate(mark)
+        }
+        return result
+    }
+    let result = vm.array_slice(o, start, remove)?
+    if add != remove {
+        vm.array_move(o, start + add, start + remove, len - start - remove, add > remove)?
+        let k = len
+        while k > size { k -= 1; vm.array_write(o, k, HOLE)? }
+    }
+    for i in 0..add { vm.array_write(o, start + i, vm.arg(c, i.to_u32() + 2))? }
+    vm.array_set_len(o, size)?
+    result
+}
+
+priv fn Vm.array_search(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Value needs { hb.Host } fails { Stop } {
+    let includes = op == .Includes
+    let miss = if includes { FALSE } else { Value.int(-1) }
+    if len == 0 { return miss }
+    let target = vm.arg(c, 0)
+    let reverse = op == .LastIndexOf
+    let from = if reverse && c.argc < 2 { (len - 1).to_f64() } else { vm.array_relative(vm.arg(c, 1), len)? }
+    if reverse && from < 0.0 { return miss }
+    let start = array_clamp(from, if reverse { len - 1 } else { len })
+    let count = if reverse { start + 1 } else { len - start }
+    let mark = vm.roots.len()
+    for k in 0..count {
+        let i = if reverse { start - k } else { start + k }
+        let v = vm.array_get(o, i, !includes)?
+        if v != HOLE && vm.strict_eq(target, v) { return if includes { TRUE } else { Value.num(i.to_f64()) } }
+        if includes && target.is_num() && v.is_num() && num_same(target.as_num(), v.as_num(), true) { return TRUE }
+        vm.roots.truncate(mark)
+    }
+    miss
+}
+
+priv fn Vm.array_visit(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Value needs { hb.Host } fails { Stop } {
+    let callback = vm.arg(c, 0)
+    let second = vm.arg(c, 1)
+    if !vm.is_callable(callback) { fail vm.error(.Type, "not a function") }
+    let reverse = op is .ReduceRight | .FindLast | .FindLastIndex
+    let find_index = op is .FindIndex | .FindLastIndex
+    let find = find_index || op is .Find | .FindLast
+    let reduce = op is .Reduce | .ReduceRight
+    let result = match op {
+        .Map => vm.array_species(o, len)?
+        .Filter => vm.array_species(o, 0)?
+        .Reduce | .ReduceRight => if c.argc >= 2 { second } else { HOLE }
+        .Some => FALSE
+        .Every => TRUE
+        .FindIndex | .FindLastIndex => Value.int(-1)
+        _ => UNDEF
+    }
+    let mark = vm.roots.len()
+    let next = 0u64
+    for k in 0..len {
+        let i = if reverse { len - k - 1 } else { k }
+        let value = vm.array_get(o, i, !find)?
+        if value == HOLE { continue }
+        let index = Value.num(i.to_f64())
+        if reduce {
+            result = if result == HOLE { value } else { vm.call(callback, UNDEF, [result, value, index, o])? }
+            vm.roots.truncate(mark)
+            vm.array_hold(result)
+            continue
+        }
+        // QuickJS passes the original receiver to find*, the boxed object elsewhere.
+        let r = vm.call(callback, second, [value, index, if find { c.this } else { o }])?
+        match op {
+            .Map => { vm.array_hold(r); vm.array_define(result, i, r)? }
+            .Filter => if vm.truthy(r) { vm.array_define(result, next, value)?; next += 1 }
+            .Some => if vm.truthy(r) { return TRUE }
+            .Every => if !vm.truthy(r) { return FALSE }
+            _ => if find && vm.truthy(r) { return if find_index { index } else { value } }
+        }
+        vm.roots.truncate(mark)
+    }
+    if result == HOLE { fail vm.error(.Type, "empty array") }
+    result
+}
+
+priv fn Vm.array_to_string(mut vm: Vm, o: Value) -> Value needs { hb.Host } fails { Stop } {
+    let key = vm.array_name("join")?
+    let join = vm.get(o, key)?
+    if vm.is_callable(join) {
+        vm.root(join)
+        return vm.call(join, o, [])?
+    }
+    // The fallback is intrinsic, independent of a replaced Object.prototype.toString.
+    let tag = match vm.class_of(o) {
+        .Array => "Array"
+        .Arguments => "Arguments"
+        .Function | .Native | .Bound => "Function"
+        .Number => "Number"
+        .Boolean => "Boolean"
+        .String => "String"
+        .Error => "Error"
+        .Date => "Date"
+        .RegExp => "RegExp"
+        .Object => "Object"
+        _ => fail vm.unsupported("Array.toString fallback tag")
+    }
+    vm.new_text(.Latin1(std.bytes.of_str("[object $tag]")))?
+}
+
+// Write each code unit once, widening the prefix only when the first wide
+// piece arrives. A JS conversion can collect, so no Text view survives one.
+priv struct ArrayJoin { bytes: Vec<u8> = [], units: Vec<u16> = [] }
+
+priv fn ArrayJoin.append(mut b: ArrayJoin, t: Text) -> bool {
+    if b.units.len() + b.bytes.len() + t.len() > 1073741823 { return false }
+    match t {
+        .Latin1(s) => {
+            if b.units.is_empty() { b.bytes.append_copy(s) }
+            else { for u in s { b.units.push(u.to_u16()) } }
+        }
+        .Utf16(s) => {
+            if !b.bytes.is_empty() {
+                b.units.reserve(b.bytes.len() + s.len())
+                for u in b.bytes { b.units.push(u.to_u16()) }
+                b.bytes = []
+            }
+            b.units.append_copy(s)
+        }
+    }
+    true
+}
+
+priv fn Vm.array_join(mut vm: Vm, o: Value, len: u64, arg: Value, locale: bool) -> Value needs { hb.Host } fails { Stop } {
+    let sep = if arg == UNDEF || locale { Text.Latin1([',']) } else {
+        let s = vm.to_string(arg)?
+        vm.text(s).to_owned()
+    }
+    let b = ArrayJoin {}
+    let mark = vm.roots.len()
+    for i in 0..len {
+        if i != 0 && !b.append(sep) { fail vm.error(.Internal, "string too long") }
+        let v = vm.array_get(o, i, false)?
+        if v != NULL && v != UNDEF {
+            if locale {
+                let key = vm.array_name("toLocaleString")?
+                let f = vm.get(v, key)?
+                vm.array_hold(f)
+                v = vm.call(f, v, [])?
+                vm.array_hold(v)
+            }
+            let s = vm.to_string(v)?
+            if !b.append(vm.text(s)) { fail vm.error(.Internal, "string too long") }
+        }
+        vm.roots.truncate(mark)
+    }
+    if b.units.is_empty() { vm.new_text(.Latin1(move b.bytes))? } else { vm.new_text(.Utf16(move b.units))? }
+}
+
+@derive(Copy)
+priv struct ArrayLevel { source: Value, len: u64, next: u64 = 0, mark: u64 }
+
+priv fn Vm.array_flat(mut vm: Vm, o: Value, len: u64, c: Call, map: bool) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    let this_arg = vm.arg(c, 1)
+    if map && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+    let depth = if map || arg == UNDEF { 1u64 } else { array_clamp(vm.to_integer(arg)?, ARRAY_MAX_SAFE) }
+    let result = vm.array_species(o, 0)?
+    // Keep a stack rather than recursing on the Blood stack for flat(Infinity).
+    let levels: Vec<ArrayLevel> = [ArrayLevel { source: o, len, mark: vm.roots.len() }]
+    let n = 0u64
+    while !levels.is_empty() {
+        let top = levels.len() - 1
+        let level = levels[top]
+        if level.next == level.len {
+            vm.roots.truncate(level.mark)
+            levels.truncate(top)
+            continue
+        }
+        levels[top].next += 1
+        let mark = vm.roots.len()
+        let v = vm.array_get(level.source, level.next, true)?
+        if v == HOLE { continue }
+        if map && top == 0 {
+            v = vm.call(arg, this_arg, [v, Value.num(level.next.to_f64()), o])?
+            vm.array_hold(v)
+        }
+        if top < depth && vm.array_is_array(v)? {
+            if levels.len() >= 1024 { fail vm.error(.Internal, "stack overflow") }
+            levels.push(ArrayLevel { source: v, len: vm.array_len(v)?, mark })
+        } else {
+            if n >= ARRAY_MAX_SAFE { fail vm.error(.Type, "Array too long") }
+            vm.array_define(result, n, v)?
+            vm.roots.truncate(mark)
+            n += 1
+        }
+    }
+    result
+}
+
+priv struct ArraySortKey { ready: bool = false, text: Text = .Latin1([]) }
+
+priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) -> Value needs { hb.Host } fails { Stop } {
+    let result = if copy { vm.array_new(len)? } else { o }
+    let values: Vec<Value> = []
+    let order: Vec<u64> = []
+    let keys: Vec<ArraySortKey> = []
+    let undef = 0u64
+    // No writes until all gets and comparisons succeed. array_get roots the
+    // entire snapshot, even if the comparator removes the original elements.
+    for i in 0..len {
+        let v = vm.array_get(o, i, !copy)?
+        if v == HOLE { continue }
+        if v == UNDEF { undef += 1; continue }
+        vm.charge(16)?
+        if cmp == UNDEF {
+            vm.charge(std.mem.size_of<ArraySortKey>())?
+            keys.push(ArraySortKey {})
+        }
+        order.push(values.len())
+        values.push(v)
+    }
+    let mark = vm.roots.len()
+    // Vec.sort_by is stable. Like QuickJS, convert each slot lazily at most once.
+    order.sort_by { a, b =>
+        let d = 0.0
+        if cmp == UNDEF {
+            for i in [a, b] {
+                if !keys[i].ready {
+                    let s = vm.to_string(values[i])?
+                    keys[i].text = vm.text(s).to_owned()
+                    keys[i].ready = true
+                }
+            }
+            d = keys[a].text.cmp(keys[b].text).to_f64()
+        } else {
+            let r = vm.call(cmp, UNDEF, [values[a], values[b]])?
+            vm.array_hold(r)
+            d = vm.to_number(r)?
+            vm.roots.truncate(mark)
+        }
+        if d < 0.0 { std.Ordering.Less } else if d > 0.0 { .Greater } else { .Equal }
+    }?
+    for i in 0..len {
+        let v = if i < order.len() { values[order[i]] } else if i < order.len() + undef { UNDEF } else { HOLE }
+        if copy { vm.array_define(result, i, v)? } else { vm.array_write(result, i, v)? }
+    }
+    result
+}

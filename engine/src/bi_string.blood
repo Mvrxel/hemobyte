@@ -1,0 +1,595 @@
+/// String natives. The core owns String.prototype, boxed length and indexed properties.
+namespace hb
+
+priv const STRING_BASE: u16 = 4u16 << 8
+priv const STR_FROM_CHAR: u8 = 1
+priv const STR_FROM_POINT: u8 = 2
+priv const STR_RAW: u8 = 3
+priv const STR_AT: u8 = 4
+priv const STR_CHAR_CODE: u8 = 5
+priv const STR_CHAR: u8 = 6
+priv const STR_CONCAT: u8 = 7
+priv const STR_POINT: u8 = 8
+priv const STR_IS_WELL: u8 = 9
+priv const STR_TO_WELL: u8 = 10
+priv const STR_INDEX: u8 = 11
+priv const STR_LAST: u8 = 12
+priv const STR_INCLUDES: u8 = 13
+priv const STR_ENDS: u8 = 14
+priv const STR_STARTS: u8 = 15
+priv const STR_SPLIT: u8 = 16
+priv const STR_SUBSTRING: u8 = 17
+priv const STR_SUBSTR: u8 = 18
+priv const STR_SLICE: u8 = 19
+priv const STR_REPEAT: u8 = 20
+priv const STR_REPLACE: u8 = 21
+priv const STR_REPLACE_ALL: u8 = 22
+priv const STR_PAD_END: u8 = 23
+priv const STR_PAD_START: u8 = 24
+priv const STR_TRIM: u8 = 25
+priv const STR_TRIM_END: u8 = 26
+priv const STR_TRIM_START: u8 = 27
+priv const STR_VALUE: u8 = 28
+priv const STR_LOWER: u8 = 29
+priv const STR_UPPER: u8 = 30
+priv const STR_HTML: u8 = 31
+
+/// Annex B method, element and optional attribute.
+priv const STRING_HTML: [(str, str, str); 13] = [
+    ("anchor", "a", "name"), ("big", "big", ""), ("blink", "blink", ""), ("bold", "b", ""),
+    ("fixed", "tt", ""), ("fontcolor", "font", "color"), ("fontsize", "font", "size"),
+    ("italics", "i", ""), ("link", "a", "href"), ("small", "small", ""), ("strike", "strike", ""),
+    ("sub", "sub", ""), ("sup", "sup", "")
+]
+
+pub fn string_install(mut vm: Vm) fails { Stop } {
+    let p = vm.protos.string
+    let ctor = vm.constructor("String", 1, STRING_BASE, p)?
+    vm.native(ctor, "fromCharCode", 1, STRING_BASE | STR_FROM_CHAR.to_u16())?
+    vm.native(ctor, "fromCodePoint", 1, STRING_BASE | STR_FROM_POINT.to_u16())?
+    vm.native(ctor, "raw", 1, STRING_BASE | STR_RAW.to_u16())?
+    let methods: Vec<(str, u32, u8)> = [
+        ("at", 1, STR_AT), ("charCodeAt", 1, STR_CHAR_CODE), ("charAt", 1, STR_CHAR),
+        ("concat", 1, STR_CONCAT), ("codePointAt", 1, STR_POINT),
+        ("isWellFormed", 0, STR_IS_WELL), ("toWellFormed", 0, STR_TO_WELL),
+        ("indexOf", 1, STR_INDEX), ("lastIndexOf", 1, STR_LAST), ("includes", 1, STR_INCLUDES),
+        ("endsWith", 1, STR_ENDS), ("startsWith", 1, STR_STARTS), ("split", 2, STR_SPLIT),
+        ("substring", 2, STR_SUBSTRING), ("substr", 2, STR_SUBSTR), ("slice", 2, STR_SLICE),
+        ("repeat", 1, STR_REPEAT), ("replace", 2, STR_REPLACE), ("replaceAll", 2, STR_REPLACE_ALL),
+        ("padEnd", 1, STR_PAD_END), ("padStart", 1, STR_PAD_START), ("trim", 0, STR_TRIM),
+        ("trimEnd", 0, STR_TRIM_END), ("trimStart", 0, STR_TRIM_START),
+        ("toString", 0, STR_VALUE), ("valueOf", 0, STR_VALUE),
+        ("toLowerCase", 0, STR_LOWER), ("toUpperCase", 0, STR_UPPER),
+        ("toLocaleLowerCase", 0, STR_LOWER), ("toLocaleUpperCase", 0, STR_UPPER)
+    ]
+    for (name, length, index) in methods {
+        let id = STRING_BASE | index.to_u16()
+        if index == STR_TRIM_END || index == STR_TRIM_START {
+            let alias = if index == STR_TRIM_END { "trimRight" } else { "trimLeft" }
+            let f = vm.native_value(name, length, id)?
+            vm.constant(p, name, f, PF_METHOD)?
+            vm.constant(p, alias, f, PF_METHOD)?
+        } else { vm.native(p, name, length, id)? }
+    }
+    for i in 0..STRING_HTML.len() {
+        let (name, _, attr) = STRING_HTML[i]
+        vm.native(p, name, if attr == "" { 0 } else { 1 }, STRING_BASE | (STR_HTML + i.to_u8()).to_u16())?
+    }
+    vm.missing(p, ["match", "matchAll", "search", "normalize", "localeCompare"])?
+}
+
+/// Temporary output owns code units, never a heap view across JS calls. Grow wide only once.
+priv struct StringOut { bytes: Vec<u8> = [], units: Vec<u16> = [], limit: u64 }
+@derive(Copy, Eq, Show)
+priv enum StringOverflow { Length, Memory }
+
+priv fn StringOut.put(mut out: StringOut, u: u16) fails { StringOverflow } {
+    let n = out.bytes.len() + out.units.len() + 1
+    if n > MAX_TEXT { fail .Length }
+    let narrow = out.units.is_empty() && u <= 255
+    if out.limit != 0 && (if narrow { n } else { 2 * n }) > out.limit { fail .Memory }
+    if narrow {
+        out.bytes.push(u.to_u8())
+    } else {
+        if out.units.is_empty() {
+            out.units.reserve(n)
+            for b in out.bytes { out.units.push(b.to_u16()) }
+            out.bytes = []
+        }
+        out.units.push(u)
+    }
+}
+
+priv fn StringOut.span(mut out: StringOut, s: Text, start: u64, end: u64) fails { StringOverflow } {
+    for i in start..end { out.put(s.unit(i))? }
+}
+
+priv fn StringOut.ascii(mut out: StringOut, s: str) fails { StringOverflow } {
+    for i in 0..s.len() { out.put(s.byte(i).to_u16())? }
+}
+
+priv fn StringOut.point(mut out: StringOut, cp: u32) fails { StringOverflow } {
+    if cp < 0x10000 {
+        out.put(cp.to_u16())?
+    } else {
+        out.put(0xd800 + ((cp - 0x10000) >> 10).to_u16())?
+        out.put(0xdc00 + (cp & 0x3ff).to_u16())?
+    }
+}
+
+priv fn StringOut.finish(move out: StringOut) -> Text {
+    if out.units.is_empty() { .Latin1(move out.bytes) } else { .Utf16(move out.units) }
+}
+
+priv fn string_html(mut vm: Vm, index: u64, s: Value, a: Value) -> Value needs { hb.Host } fails { Stop, StringOverflow } {
+    let (_, tag, attr) = STRING_HTML[index]
+    let out = StringOut { limit: vm.limits.memory_bytes }
+    out.ascii("<")?
+    out.ascii(tag)?
+    if attr != "" {
+        // QuickJS checks the attribute argument for null and undefined too.
+        if a == NULL || a == UNDEF { fail vm.error(.Type, "null or undefined are forbidden") }
+        let v = vm.to_string(a)?
+        let t = vm.text(v)
+        out.ascii(" ")?
+        out.ascii(attr)?
+        out.ascii("=\"")?
+        for i in 0..t.len() {
+            let u = t.unit(i)
+            if u == 34 { out.ascii("&quot;")? } else { out.put(u)? }
+        }
+        out.ascii("\"")?
+    }
+    out.ascii(">")?
+    let content = vm.text(s)
+    out.span(content, 0, content.len())?
+    out.ascii("</")?
+    out.ascii(tag)?
+    out.ascii(">")?
+    vm.new_text(out.finish())?
+}
+
+/// Returns a lone surrogate unchanged, just like codePointAt.
+priv fn string_point(t: Text, i: u64) -> u32 {
+    let hi = t.unit(i)
+    if std.utf16.is_high_surrogate(hi) && i + 1 < t.len() {
+        let lo = t.unit(i + 1)
+        if std.utf16.is_low_surrogate(lo) { return std.utf16.surrogate_scalar(hi, lo) }
+    }
+    hi.to_u32()
+}
+
+priv fn string_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let v = vm.arg(c, 0)
+    if c.new_target != UNDEF { vm.root(c.new_target) }
+    if c.new_target == UNDEF && v.raw >> 48 == TAG_SYM { fail vm.unsupported("String(Symbol)") }
+    let s = if c.argc == 0 { vm.new_text(.Latin1([]))? } else { vm.to_string(v)? }
+    if c.new_target == UNDEF { return s }
+    vm.root(s)
+    let key = vm.key_of_text(.Latin1(b"prototype"))?
+    let p = vm.get(c.new_target, key)?
+    vm.box_value(.String, if p.is_obj() { p } else { vm.protos.string }, s)?
+}
+
+priv fn string_codes(mut vm: Vm, c: Call, points: bool) -> Value needs { hb.Host } fails { Stop, StringOverflow } {
+    let out = StringOut { limit: vm.limits.memory_bytes }
+    for i in 0..c.argc {
+        let x = vm.to_number(vm.arg(c, i))?
+        if points {
+            if !(x >= 0.0 && x <= 1114111.0 && x == x.trunc()) { fail vm.error(.Range, "invalid code point") }
+            out.point(x.to_u32())?
+        } else {
+            out.put(to_uint32(x).to_u16())?
+        }
+    }
+    vm.new_text(out.finish())?
+}
+
+priv fn string_append(mut vm: Vm, mut out: StringOut, v: Value) needs { hb.Host } fails { Stop, StringOverflow } {
+    let s = if v.is_str() { v } else { vm.to_string(v)? }
+    let t = vm.text(s)
+    out.span(t, 0, t.len())?
+}
+
+priv fn string_raw(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop, StringOverflow } {
+    let template = vm.to_object(vm.arg(c, 0))?
+    vm.root(template)
+    let raw_key = vm.key_of_text(.Latin1(b"raw"))?
+    let raw_value = vm.get(template, raw_key)?
+    let raw = vm.to_object(raw_value)?
+    vm.root(raw)
+    let length = vm.get(raw, K_LENGTH)?
+    vm.root(length)
+    let n = std.num.min(vm.to_integer(length)?.to_u64(), 9007199254740991u64)
+    let out = StringOut { limit: vm.limits.memory_bytes }
+    for i in 0..n {
+        if i > 0 && i < c.argc.to_u64() { string_append(mut vm, mut out, vm.arg(c, i.to_u32()))? }
+        let key = if i < 0x8000_0000 { Key { raw: 0x8000_0000u32 | i.to_u32() } }
+            else { vm.key_of_text(num_to_text(i.to_f64()))? }
+        let part = vm.get(raw, key)?
+        if part.is_obj() || part.raw >> 48 >= TAG_SYM { vm.root(part) }
+        string_append(mut vm, mut out, part)?
+    }
+    vm.new_text(out.finish())?
+}
+
+priv fn string_character(mut vm: Vm, op: u8, s: Value, pos: f64) -> Value fails { Stop } {
+    let n = vm.text(s).len().to_f64()
+    let i = if op == STR_AT && pos < 0.0 { n + pos } else { pos }
+    if i < 0.0 || i >= n {
+        if op == STR_CHAR { return vm.new_text(.Latin1([]))? }
+        if op == STR_CHAR_CODE { return Value.num(std.f64.NAN) }
+        return UNDEF
+    }
+    let j = i.to_u64()
+    if op == STR_CHAR_CODE { return Value.int(vm.text(s).unit(j).to_i32()) }
+    if op == STR_POINT { return Value.int(string_point(vm.text(s), j).to_i32()) }
+    let t = vm.text(s).slice(j, j + 1)
+    vm.new_text(move t)?
+}
+
+/// The VM already applied ToIntegerOrInfinity. Conversion to u64 saturates at zero.
+priv fn string_position(x: f64, n: u64, relative: bool) -> u64 {
+    if relative && x < 0.0 { (n.to_f64() + x).to_u64() } else { std.num.min(x.to_u64(), n) }
+}
+
+priv fn string_range(op: u8, n: u64, a: f64, b: f64) -> (u64, u64) {
+    let start = string_position(a, n, op != STR_SUBSTRING)
+    if op == STR_SUBSTR { return (start, start + string_position(b, n - start, false)) }
+    let end = string_position(b, n, op == STR_SLICE)
+    if op == STR_SUBSTRING && end < start { (end, start) } else { (start, end) }
+}
+
+priv fn string_matches(s: Text, q: Text, pos: u64) -> bool {
+    if q.len() > s.len() - pos { return false }
+    for i in 0..q.len() { if s.unit(pos + i) != q.unit(i) { return false } }
+    true
+}
+
+priv fn string_search(op: u8, s: Text, q: Text, pos: f64) -> Value {
+    let n = s.len()
+    let at = if op == STR_LAST && pos.is_nan() { n } else { string_position(pos, n, false) }
+    if op == STR_STARTS { return Value.bool(string_matches(s, q, at)) }
+    if op == STR_ENDS { return Value.bool(q.len() <= at && string_matches(s, q, at - q.len())) }
+    if op == STR_LAST {
+        if q.len() > n { return Value.int(-1) }
+        let i = std.num.min(at, n - q.len())
+        while !string_matches(s, q, i) {
+            if i == 0 { return Value.int(-1) }
+            i -= 1
+        }
+        return Value.int(i.to_i32())
+    }
+    let found = s.find(q, at)
+    if op == STR_INCLUDES { return Value.bool(found.is_some()) }
+    if found is .Some(i) { Value.int(i.to_i32()) } else { Value.int(-1) }
+}
+
+priv fn string_space(u: u16) -> bool {
+    u == 0xfeff || (u <= 0x3000 && u != 0x85 && std.text.is_whitespace(std.text.Char(u.to_u32())))
+}
+
+priv fn string_trim(s: Text, op: u8) -> Text {
+    let start: u64 = 0
+    let end = s.len()
+    if op != STR_TRIM_END { while start < end && string_space(s.unit(start)) { start += 1 } }
+    if op != STR_TRIM_START { while start < end && string_space(s.unit(end - 1)) { end -= 1 } }
+    s.slice(start, end)
+}
+
+priv fn string_split(mut vm: Vm, s: Value, sep: Value, limit: Value) -> Value needs { hb.Host } fails { Stop } {
+    let cap = if limit == UNDEF { std.u32.MAX } else { to_uint32(vm.to_number(limit)?) }
+    if sep == UNDEF { return vm.new_array(if cap == 0 { [] } else { [s] })? }
+    // Even a zero limit cannot suppress the separator's ToString side effects.
+    let separator = vm.to_string(sep)?
+    if cap == 0 { return vm.new_array([])? }
+    let q = vm.text(separator).to_owned()
+    let n = vm.text(s).len()
+    let items: Vec<Value> = []
+    let start: u64 = 0
+    while items.len() < cap.to_u64() {
+        if q.len() == 0 && start == n { break }
+        let end = if q.len() == 0 { start + 1 } else { vm.text(s).find(q, start) ?? n }
+        let t = vm.text(s).slice(start, end)
+        items.push(vm.new_text(move t)?)
+        if end == n { break }
+        start = end + q.len()
+    }
+    vm.new_array(move items)?
+}
+
+priv fn string_fill(s: Text, pattern: Text, size: u64, before: bool, limit: u64) -> Text fails { StringOverflow } {
+    let extra = size - s.len()
+    let wide = s is .Utf16(_) || pattern is .Utf16(_) && extra >= pattern.len()
+    if limit != 0 && (if wide { size * 2 } else { size }) > limit { fail .Memory }
+    let out = StringOut { limit }
+    if wide { out.units.reserve(size) } else { out.bytes.reserve(size) }
+    if !before { out.span(s, 0, s.len())? }
+    let left = extra
+    while left > 0 {
+        let n = std.num.min(left, pattern.len())
+        out.span(pattern, 0, n)?
+        left -= n
+    }
+    if before { out.span(s, 0, s.len())? }
+    out.finish()
+}
+
+priv fn string_pad(mut vm: Vm, s: Value, size: u64, fill: Value, before: bool) -> Value needs { hb.Host } fails { Stop, StringOverflow } {
+    if size <= vm.text(s).len() { return s }
+    let pattern: Text = if fill == UNDEF {
+        .Latin1([32])
+    } else {
+        let v = vm.to_string(fill)?
+        vm.text(v).to_owned()
+    }
+    if pattern.len() == 0 { return s }
+    if size > MAX_TEXT { fail vm.error(.Range, "invalid string length") }
+    let limit = vm.limits.memory_bytes
+    let t = string_fill(vm.text(s), pattern, size, before, limit)?
+    vm.new_text(move t)?
+}
+
+priv fn string_substitute(mut out: StringOut, s: Text, start: u64, end: u64, replacement: Text) fails { StringOverflow } {
+    let i: u64 = 0
+    while i < replacement.len() {
+        let u = replacement.unit(i)
+        i += 1
+        if u == 36 && i < replacement.len() {
+            match replacement.unit(i) {
+                36 => out.put(36)?       // $$
+                38 => out.span(s, start, end)?  // $&
+                96 => out.span(s, 0, start)?    // $`
+                39 => out.span(s, end, s.len())?  // $'
+                _ => { out.put(u)?; continue }
+            }
+            i += 1
+        } else { out.put(u)? }
+    }
+}
+
+priv fn string_replace(mut vm: Vm, s: Value, a: Value, b: Value, all: bool) -> Value needs { hb.Host } fails { Stop, StringOverflow } {
+    let search = vm.to_string(a)?
+    vm.root(search)
+    let callback = vm.is_callable(b)
+    let replacement: Text = if callback { .Latin1([]) } else {
+        let v = vm.to_string(b)?
+        vm.text(v).to_owned()
+    }
+    let q = vm.text(search).to_owned()
+    let n = vm.text(s).len()
+    let out = StringOut { limit: vm.limits.memory_bytes }
+    let start: u64 = 0
+    let next: u64 = 0
+    while next <= n {
+        let .Some(pos) = vm.text(s).find(q, next) else {
+            if next == 0 { return s }
+            break
+        }
+        out.span(vm.text(s), start, pos)?
+        start = pos + q.len()
+        if callback {
+            let v = vm.call(b, UNDEF, [search, Value.int(pos.to_i32()), s])?
+            if v.is_obj() || v.raw >> 48 >= TAG_SYM { vm.root(v) }
+            string_append(mut vm, mut out, v)?
+        } else {
+            string_substitute(mut out, vm.text(s), pos, start, replacement)?
+        }
+        if !all { break }
+        // An empty search matches at each boundary, including after the last unit.
+        next = if q.len() == 0 { start + 1 } else { start }
+    }
+    out.span(vm.text(s), start, n)?
+    vm.new_text(out.finish())?
+}
+
+priv fn string_well_formed(s: Text) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let cp = string_point(s, i)
+        if cp >= 0xd800 && cp <= 0xdfff { return false }
+        i += if cp > 0xffff { 2 } else { 1 }
+    }
+    true
+}
+
+priv fn string_cased(cp: u32) -> bool {
+    std.slice.partition_point(STR_CASED, { x => x <= cp }) % 2 == 1
+}
+
+/// Only apply pairs known to QuickJS (Unicode 17). Blood's tables also contain Unicode 18.
+priv fn string_simple_case(cp: u32, upper: bool) -> u32 {
+    let ch = std.text.Char(cp)
+    let mapped = if upper { std.text.upper_char(ch) } else { std.text.lower_char(ch) }
+    if cp < 128 || cp == mapped || (string_cased(cp) && string_cased(mapped)) { mapped } else { cp }
+}
+
+/// Final_Sigma considers the first non-Case_Ignorable code point in each direction.
+priv fn string_cased_neighbor(s: Text, start: u64, before: bool) -> bool {
+    let i = start
+    while if before { i > 0 } else { i < s.len() } {
+        if before {
+            i -= 1
+            if i > 0 && std.utf16.is_low_surrogate(s.unit(i)) && std.utf16.is_high_surrogate(s.unit(i - 1)) { i -= 1 }
+        }
+        let cp = string_point(s, i)
+        if std.slice.partition_point(STR_CASE_IGNORABLE, { x => x <= cp }) % 2 == 0 { return string_cased(cp) }
+        if !before { i += if cp > 0xffff { 2 } else { 1 } }
+    }
+    false
+}
+
+/// Blood supplies simple mappings. Unicode SpecialCasing also expands some letters.
+priv fn StringOut.upper(mut out: StringOut, cp: u32) fails { StringOverflow } {
+    if cp >= 0x1f80 && cp <= 0x1faf {
+        // Greek vowels with iota subscript or prosgegrammeni share the same expansion.
+        let bases: [u16; 3] = [0x1f08, 0x1f28, 0x1f68]
+        out.put(bases[((cp - 0x1f80) >> 4).to_u64()] + (cp & 7).to_u16())?
+        out.put(0x399)?
+        return
+    }
+    let expansion = match cp {
+        0xdf => "SS"
+        0x149 => "ʼN"
+        0x1f0 => "J̌"
+        0x390 | 0x1fd3 => "Ϊ́"
+        0x3b0 | 0x1fe3 => "Ϋ́"
+        0x587 => "ԵՒ"
+        0x1e96 => "H̱"
+        0x1e97 => "T̈"
+        0x1e98 => "W̊"
+        0x1e99 => "Y̊"
+        0x1e9a => "Aʾ"
+        0x1f50 => "Υ̓"
+        0x1f52 => "Υ̓̀"
+        0x1f54 => "Υ̓́"
+        0x1f56 => "Υ̓͂"
+        0x1fb2 => "ᾺΙ"
+        0x1fb3 | 0x1fbc => "ΑΙ"
+        0x1fb4 => "ΆΙ"
+        0x1fb6 => "Α͂"
+        0x1fb7 => "Α͂Ι"
+        0x1fc2 => "ῊΙ"
+        0x1fc3 | 0x1fcc => "ΗΙ"
+        0x1fc4 => "ΉΙ"
+        0x1fc6 => "Η͂"
+        0x1fc7 => "Η͂Ι"
+        0x1fd2 => "Ϊ̀"
+        0x1fd6 => "Ι͂"
+        0x1fd7 => "Ϊ͂"
+        0x1fe2 => "Ϋ̀"
+        0x1fe4 => "Ρ̓"
+        0x1fe6 => "Υ͂"
+        0x1fe7 => "Ϋ͂"
+        0x1ff2 => "ῺΙ"
+        0x1ff3 | 0x1ffc => "ΩΙ"
+        0x1ff4 => "ΏΙ"
+        0x1ff6 => "Ω͂"
+        0x1ff7 => "Ω͂Ι"
+        0xfb00 => "FF"
+        0xfb01 => "FI"
+        0xfb02 => "FL"
+        0xfb03 => "FFI"
+        0xfb04 => "FFL"
+        0xfb05 | 0xfb06 => "ST"
+        0xfb13 => "ՄՆ"
+        0xfb14 => "ՄԵ"
+        0xfb15 => "ՄԻ"
+        0xfb16 => "ՎՆ"
+        0xfb17 => "ՄԽ"
+        _ => { out.point(string_simple_case(cp, true))?; return }
+    }
+    for c: u32 in expansion.chars() { out.point(c)? }
+}
+
+priv fn string_transform(s: Text, op: u8, limit: u64) -> Text fails { StringOverflow } {
+    let out = StringOut { limit }
+    let i: u64 = 0
+    while i < s.len() {
+        let cp = string_point(s, i)
+        i += if cp > 0xffff { 2 } else { 1 }
+        if cp >= 0xd800 && cp <= 0xdfff {
+            out.put(if op == STR_TO_WELL { 0xfffd } else { cp.to_u16() })?
+        } else if op == STR_TO_WELL {
+            out.point(cp)?
+        } else if op == STR_LOWER {
+            if cp == 0x130 { out.put(105)?; out.put(0x307)? }
+            else if cp == 0x3a3 && string_cased_neighbor(s, i - 1, true) && !string_cased_neighbor(s, i, false) { out.put(0x3c2)? }
+            else { out.point(string_simple_case(cp, false))? }
+        } else {
+            out.upper(cp)?
+        }
+    }
+    out.finish()
+}
+
+priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails { Stop, StringOverflow } {
+    let a = vm.arg(c, 0)
+    let b = vm.arg(c, 1)
+    match op {
+        0 => return string_construct(mut vm, c)?
+        STR_FROM_CHAR | STR_FROM_POINT => return string_codes(mut vm, c, op == STR_FROM_POINT)?
+        STR_RAW => return string_raw(mut vm, c)?
+        STR_VALUE => {
+            if c.this.is_str() { return c.this }
+            if c.this.is_obj() && vm.class_of(c.this) == .String { return vm.unbox(c.this) }
+            fail vm.error(.Type, "not a string")
+        }
+        _ => {}
+    }
+    let pattern_method = op == STR_SPLIT || op == STR_REPLACE || op == STR_REPLACE_ALL
+    if c.this == UNDEF || c.this == NULL {
+        fail vm.error(.Type, if pattern_method { "cannot convert to object" } else { "null or undefined are forbidden" })
+    }
+    let regex = a.is_obj() && vm.class_of(a) == .RegExp
+    if regex && pattern_method { fail vm.unsupported("RegExp split or replacement") }
+    let s = vm.to_string(c.this)?
+    if s != c.this { vm.root(s) }
+    if op >= STR_HTML && (op - STR_HTML).to_u64() < STRING_HTML.len() {
+        return string_html(mut vm, (op - STR_HTML).to_u64(), s, a)?
+    }
+    let limit = vm.limits.memory_bytes
+    match op {
+        STR_AT | STR_CHAR | STR_CHAR_CODE | STR_POINT => {
+            let pos = vm.to_integer(a)?
+            string_character(mut vm, op, s, pos)?
+        }
+        STR_SLICE | STR_SUBSTRING | STR_SUBSTR => {
+            let x = vm.to_integer(a)?
+            let y = if b == UNDEF { std.f64.INFINITY } else { vm.to_integer(b)? }
+            let t = vm.text(s)
+            let (from, to) = string_range(op, t.len(), x, y)
+            let result = t.slice(from, to)
+            vm.new_text(move result)?
+        }
+        STR_INDEX | STR_LAST | STR_INCLUDES | STR_STARTS | STR_ENDS => {
+            if regex && op != STR_INDEX && op != STR_LAST { fail vm.error(.Type, "regexp not supported") }
+            let search = vm.to_string(a)?
+            let q = vm.text(search).to_owned()
+            let pos = if b == UNDEF && op == STR_ENDS { std.f64.INFINITY } else { vm.to_number(b)? }
+            string_search(op, vm.text(s), q, pos)
+        }
+        STR_SPLIT => string_split(mut vm, s, a, b)?
+        STR_REPLACE | STR_REPLACE_ALL => string_replace(mut vm, s, a, b, op == STR_REPLACE_ALL)?
+        STR_TRIM | STR_TRIM_START | STR_TRIM_END => {
+            let t = string_trim(vm.text(s), op)
+            vm.new_text(move t)?
+        }
+        STR_CONCAT => {
+            let out = StringOut { limit }
+            let t = vm.text(s)
+            out.span(t, 0, t.len())?
+            for i in 0..c.argc { string_append(mut vm, mut out, vm.arg(c, i))? }
+            vm.new_text(out.finish())?
+        }
+        STR_REPEAT => {
+            let count = vm.to_integer(a)?
+            if count < 0.0 || !count.is_finite() { fail vm.error(.Range, "invalid repeat count") }
+            let n = vm.text(s).len()
+            if n == 0 || count == 1.0 { return s }
+            if count == 0.0 { return vm.new_text(.Latin1([]))? }
+            if count > (MAX_TEXT / n).to_f64() { fail .Length }
+            let t = vm.text(s)
+            let result = string_fill(t, t, n * count.to_u64(), false, limit)?
+            vm.new_text(move result)?
+        }
+        STR_PAD_END | STR_PAD_START => {
+            let size = vm.to_integer(a)?.to_u64()
+            string_pad(mut vm, s, size, b, op == STR_PAD_START)?
+        }
+        STR_IS_WELL => Value.bool(string_well_formed(vm.text(s)))
+        STR_TO_WELL | STR_UPPER | STR_LOWER => {
+            let t = string_transform(vm.text(s), op, limit)?
+            vm.new_text(move t)?
+        }
+        _ => fail vm.unsupported("String")
+    }
+}
+
+pub fn string_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    string_run(mut vm, index, c) catch {
+        StringOverflow.Length => fail vm.error(.Range, "string too long")
+        StringOverflow.Memory => fail vm.error(.Internal, "out of memory")
+        _ => ?
+    }
+}

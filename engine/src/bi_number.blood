@@ -1,0 +1,140 @@
+/// Number, Boolean and the global numeric functions. Native family 5.
+namespace hb
+
+priv const NUMBER_BASE: u16 = 5u16 << 8
+priv const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0
+
+priv const NUM_EXPONENTIAL: u8 = 10
+priv const NUM_FIXED: u8 = 11
+priv const NUM_PRECISION: u8 = 12
+priv const NUM_STRING: u8 = 13
+priv const NUM_LOCALE: u8 = 14
+priv const NUM_VALUE: u8 = 15
+
+priv fn number_global(mut vm: Vm, name: str, length: u32, index: u16) -> Value fails { Stop } {
+    let f = vm.native_value(name, length, NUMBER_BASE | index)?
+    vm.global(name, f)?
+    f
+}
+
+pub fn number_install(mut vm: Vm) fails { Stop } {
+    let parse_int = number_global(mut vm, "parseInt", 2, 2)?
+    let parse_float = number_global(mut vm, "parseFloat", 1, 3)?
+    let _ = number_global(mut vm, "isNaN", 1, 4)?
+    let _ = number_global(mut vm, "isFinite", 1, 5)?
+
+    // QuickJS lists these methods before the prototype's constructor property.
+    let np = vm.protos.number
+    let bp = vm.protos.boolean
+    vm.native(np, "toExponential", 1, NUMBER_BASE | NUM_EXPONENTIAL.to_u16())?
+    vm.native(np, "toFixed", 1, NUMBER_BASE | NUM_FIXED.to_u16())?
+    vm.native(np, "toPrecision", 1, NUMBER_BASE | NUM_PRECISION.to_u16())?
+    vm.native(np, "toString", 1, NUMBER_BASE | NUM_STRING.to_u16())?
+    vm.native(np, "toLocaleString", 0, NUMBER_BASE | NUM_LOCALE.to_u16())?
+    vm.native(np, "valueOf", 0, NUMBER_BASE | NUM_VALUE.to_u16())?
+    vm.native(bp, "toString", 0, NUMBER_BASE | 16)?
+    vm.native(bp, "valueOf", 0, NUMBER_BASE | 17)?
+    let number = vm.constructor("Number", 1, NUMBER_BASE, np)?
+    let _ = vm.constructor("Boolean", 1, NUMBER_BASE | 1, bp)?
+
+    // Each pair starts with the same function object, but either property can be replaced.
+    vm.constant(number, "parseInt", parse_int, PF_METHOD)?
+    vm.constant(number, "parseFloat", parse_float, PF_METHOD)?
+    vm.native(number, "isNaN", 1, NUMBER_BASE | 6)?
+    vm.native(number, "isFinite", 1, NUMBER_BASE | 7)?
+    vm.native(number, "isInteger", 1, NUMBER_BASE | 8)?
+    vm.native(number, "isSafeInteger", 1, NUMBER_BASE | 9)?
+
+    vm.constant(number, "MAX_VALUE", Value.num(std.f64.MAX), 0)?
+    vm.constant(number, "MIN_VALUE", Value.num(std.f64.from_bits(1)), 0)?
+    vm.constant(number, "NaN", Value.num(std.f64.NAN), 0)?
+    vm.constant(number, "NEGATIVE_INFINITY", Value.num(std.f64.NEG_INFINITY), 0)?
+    vm.constant(number, "POSITIVE_INFINITY", Value.num(std.f64.INFINITY), 0)?
+    vm.constant(number, "EPSILON", Value.num(std.f64.EPSILON), 0)?
+    vm.constant(number, "MAX_SAFE_INTEGER", Value.num(MAX_SAFE_INTEGER), 0)?
+    vm.constant(number, "MIN_SAFE_INTEGER", Value.num(-MAX_SAFE_INTEGER), 0)?
+}
+
+priv fn number_or_boolean(mut vm: Vm, boolean: bool, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target != UNDEF { vm.root(c.new_target) }
+    let arg = vm.arg(c, 0)
+    let value = if boolean { Value.bool(vm.truthy(arg)) }
+        else if c.argc == 0 { Value.int(0) }
+        else { Value.num(vm.to_number(arg)?) }
+    if c.new_target == UNDEF { return value }
+
+    // GetPrototypeFromConstructor runs after coercion, including for a derived new.target.
+    let key = vm.key_of_text(.Latin1(std.bytes.of_str("prototype")))?
+    let proto = vm.get(c.new_target, key)?
+    if boolean {
+        vm.box_value(.Boolean, if proto.is_obj() { proto } else { vm.protos.boolean }, value)?
+    } else {
+        vm.box_value(.Number, if proto.is_obj() { proto } else { vm.protos.number }, value)?
+    }
+}
+
+priv fn number_format(mut vm: Vm, index: u8, x: f64, arg: Value) -> Text needs { hb.Host } fails { Stop } {
+    // Without Intl, QuickJS ignores all toLocaleString arguments.
+    if index == NUM_LOCALE { return num_to_text(x) }
+    if arg == UNDEF {
+        if index == NUM_EXPONENTIAL { return num_to_exponential(x, .None) }
+        if index == NUM_FIXED { return num_to_fixed(x, 0) }
+        return num_to_text(x)
+    }
+    let n = vm.to_integer(arg)?
+    if index == NUM_STRING {
+        if n < 2.0 || n > 36.0 { fail vm.error(.Range, "radix must be between 2 and 36") }
+        return num_to_radix(x, n.to_u32())
+    }
+    // Only toFixed checks the digit range even for a nonfinite receiver.
+    if index != NUM_FIXED && !x.is_finite() { return num_to_text(x) }
+    if n < 0.0 || n > 100.0 || (index == NUM_PRECISION && n == 0.0) {
+        fail vm.error(.Range, "invalid number of digits")
+    }
+    match index {
+        NUM_EXPONENTIAL => num_to_exponential(x, .Some(n.to_u32()))
+        NUM_FIXED => num_to_fixed(x, n.to_u32())
+        _ => num_to_precision(x, n.to_u32())
+    }
+}
+
+pub fn number_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 || index == 1 { return number_or_boolean(mut vm, index == 1, c)? }
+    let arg = vm.arg(c, 0)
+    match index {
+        2 => {
+            let s = vm.to_string(arg)?
+            // Radix conversion can run JS and collect the string just produced.
+            vm.root(s)
+            let radix = vm.arg(c, 1)
+            let base = to_int32(vm.to_number(radix)?)
+            Value.num(text_parse_int(vm.text(s), base))
+        }
+        3 => {
+            let s = vm.to_string(arg)?
+            Value.num(text_parse_float(vm.text(s)))
+        }
+        4 => Value.bool(vm.to_number(arg)?.is_nan())
+        5 => Value.bool(vm.to_number(arg)?.is_finite())
+        6 => Value.bool(arg.is_num() && arg.as_num().is_nan())
+        7 => Value.bool(arg.is_num() && arg.as_num().is_finite())
+        8 | 9 => {
+            if !arg.is_num() { return FALSE }
+            let x = arg.as_num()
+            Value.bool(x.is_finite() && x.trunc() == x && (index == 8 || x.abs() <= MAX_SAFE_INTEGER))
+        }
+        NUM_EXPONENTIAL | NUM_FIXED | NUM_PRECISION | NUM_STRING | NUM_LOCALE | NUM_VALUE => {
+            let v = if c.this.is_obj() && vm.class_of(c.this) == .Number { vm.unbox(c.this) } else { c.this }
+            if !v.is_num() { fail vm.error(.Type, "not a number") }
+            if index == NUM_VALUE { return v }
+            let t = number_format(mut vm, index, v.as_num(), arg)?
+            vm.new_text(move t)?
+        }
+        16 | 17 => {
+            let v = if c.this.is_obj() && vm.class_of(c.this) == .Boolean { vm.unbox(c.this) } else { c.this }
+            if v != TRUE && v != FALSE { fail vm.error(.Type, "not a boolean") }
+            if index == 17 { v } else { vm.to_string(v)? }
+        }
+        _ => fail vm.unsupported("unknown Number or Boolean method")
+    }
+}

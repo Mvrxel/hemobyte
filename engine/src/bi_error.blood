@@ -1,0 +1,99 @@
+/// Native family 8. The first eight indices also select a prototype in ErrKind order.
+namespace hb
+
+priv const ERROR_BASE: u16 = 8u16 << 8u16
+priv const ERROR_STRING: u8 = 8u8
+priv const ERROR_IS_ERROR: u8 = 9u8
+
+pub fn error_install(mut vm: Vm) fails { Stop } {
+    let names = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "InternalError"]
+    let base = vm.protos.error
+    let ctor = UNDEF
+    let empty = vm.new_text(move Text.Latin1([]))?
+    vm.native(base, "toString", 0, ERROR_BASE | ERROR_STRING.to_u16())?
+    for i in 0u64..names.len() {
+        let proto = if i == 0 { base } else { vm.new_object(.Object, base)? }
+        vm.protos.errors[i] = proto
+        let name = vm.new_text(move Text.Latin1(std.bytes.of_str(names[i])))?
+        vm.constant(proto, "name", name, PF_METHOD)?
+        vm.constant(proto, "message", empty, PF_METHOD)?
+        let f = vm.constructor(names[i], 1, ERROR_BASE | i.to_u16(), proto)?
+        if i == 0 {
+            ctor = f
+            vm.native(f, "isError", 1, ERROR_BASE | ERROR_IS_ERROR.to_u16())?
+        } else {
+            // Derived constructors inherit static methods from Error itself.
+            try { let _ = vm.heap.set_proto(f.id(), ctor)? }
+            catch { Full {} => fail vm.error(.Internal, "out of memory") }
+        }
+    }
+}
+
+priv fn error_construct(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    // A plain call uses the built-in's fixed prototype. A subclass can supply its own.
+    let proto = vm.protos.errors[index.to_u64()]
+    if c.new_target != UNDEF {
+        vm.root(c.new_target)
+        let key = vm.key_of_text(move Text.Latin1(b"prototype"))?
+        let p = vm.get(c.new_target, key)?
+        if p.is_obj() { proto = p }
+    }
+    let o = vm.new_object(.Error, proto)?
+    vm.root(o)
+    let message = vm.arg(c, 0)
+    if message != UNDEF {
+        let text = vm.to_string(message)?
+        vm.constant(o, "message", text, PF_METHOD)?
+    }
+    let options = vm.arg(c, 1)
+    if options.is_obj() {
+        let key = vm.key_of_text(move Text.Latin1(b"cause"))?
+        // An inherited or explicitly undefined cause counts; an absent one does not.
+        if vm.has(options, key)? {
+            let cause = vm.get(options, key)?
+            vm.constant(o, "cause", cause, PF_METHOD)?
+        }
+    }
+    vm.capture_stack(o)?
+    o
+}
+
+priv fn error_field(mut vm: Vm, o: Value, field: str, fallback: str) -> Value needs { hb.Host } fails { Stop } {
+    let key = vm.key_of_text(move Text.Latin1(std.bytes.of_str(field)))?
+    let v = vm.get(o, key)?
+    if v == UNDEF { return vm.new_text(move Text.Latin1(std.bytes.of_str(fallback)))? }
+    if v.is_str() { return v }
+    vm.root(v)
+    vm.to_string(v)?
+}
+
+/// Unlike show(), this generic method observes getters and conversions in order.
+priv fn error_to_string(mut vm: Vm, o: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !o.is_obj() { fail vm.error(.Type, "not an object") }
+    vm.root(o)
+    let name = error_field(mut vm, o, "name", "Error")?
+    vm.root(name)
+    let msg = error_field(mut vm, o, "message", "")?
+    let n = vm.heap.text_len(name)
+    let m = vm.heap.text_len(msg)
+    if n == 0 { return msg }
+    if m == 0 { return name }
+    if n + m + 2 > MAX_TEXT { fail vm.error(.Internal, "string too long") }
+    let sep = vm.new_text(move Text.Latin1(b": "))?
+    try {
+        let prefix = vm.heap.join(name, sep)?
+        vm.heap.join(prefix, msg)?
+    } catch { Full {} => fail vm.error(.Internal, "out of memory") }
+}
+
+pub fn error_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index < ERROR_STRING { return error_construct(mut vm, index, c)? }
+    match index {
+        ERROR_STRING => error_to_string(mut vm, c.this)?
+        ERROR_IS_ERROR => {
+            let v = vm.arg(c, 0)
+            Value.bool(v.is_obj() && vm.class_of(v) == .Error)
+        }
+        _ => { fail vm.unsupported("Error") }
+    }
+}

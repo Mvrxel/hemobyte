@@ -1,0 +1,72 @@
+namespace hb
+
+test "JSON preserves surrogate pairs and escapes only unpaired halves" {
+    let text = Text.Utf16([0xd800, 97, 0xdffd, 0xd83d, 0xde03, 0x2028, 0x2029, 0xdc00])
+    let out = JsonBuffer { limit: 0 }
+    json_quote(mut out, text)?
+    let quoted = json_finish(move out)
+    let expected: Vec<u16> = [34, 92, 117, 100, 56, 48, 48, 97, 92, 117, 100, 102, 102, 100,
+        0xd83d, 0xde03, 0x2028, 0x2029, 92, 117, 100, 99, 48, 48, 34]
+    assert quoted.len() == expected.len()
+    for j in 0..expected.len() { assert quoted.unit(j) == expected[j] }
+    let i: u64 = 0
+    let decoded = json_string(quoted, mut i, 0)?
+    assert i == quoted.len() && decoded.len() == text.len()
+    for j in 0..text.len() { assert decoded.unit(j) == text.unit(j) }
+}
+
+test "JSON decodes all escapes including NUL and compacts Latin-1" {
+    let i: u64 = 0
+    let s = json_string(.Latin1(std.bytes.of_str("\"\\u0000\\u00fF\\/\\\\\\\"\\b\\t\\n\\f\\r\"")), mut i, 0)?
+    let .Latin1(bytes) = s else { assert false; return }
+    let expected: Vec<u8> = [0, 255, 47, 92, 34, 8, 9, 10, 12, 13]
+    assert bytes == expected
+    let out = JsonBuffer { limit: 0 }
+    json_quote(mut out, s)?
+    let .Latin1(b) = json_finish(move out) else { assert false; return }
+    let encoded = std.bytes.of_str("\"\\u0000")
+    encoded.push(255)
+    encoded.push_str("/\\\\\\\"\\b\\t\\n\\f\\r\"")
+    assert b == encoded
+}
+
+test "JSON rejects malformed strings and numeric tokens" {
+    let strings: Vec<str> = ["\"", "\"\n\"", "\"\\", "\"\\v\"", "\"\\x00\"", "\"\\u123\"", "\"\\u00g0\"", "\"\\u{1}\""]
+    for s in strings {
+        let i: u64 = 0
+        assert (try json_string(.Latin1(std.bytes.of_str(s)), mut i, 0)).is_err()
+    }
+    let numbers: Vec<str> = ["+1", "-", "-01", "00", ".1", "2.", "2.e1", "1e", "1e-", "1E+"]
+    for s in numbers {
+        let i: u64 = 0
+        assert (try json_number(.Latin1(std.bytes.of_str(s)), mut i)).is_err()
+    }
+}
+
+test "JSON numbers round to binary64, including overflows and negative zero" {
+    let cases: Vec<(str, f64)> = [("-0", -0.0), ("-1e-9999", -0.0), ("5e-324", std.f64.from_bits(1)),
+        ("1e+9999", std.f64.INFINITY), ("-0.125E2", -12.5), ("9007199254740993", 9007199254740992.0)]
+    for (s, x) in cases {
+        let i: u64 = 0
+        let n = json_number(.Latin1(std.bytes.of_str(s)), mut i)?
+        assert i == s.len() && n.as_num().to_bits() == x.to_bits()
+        let units: Vec<u16> = [0x1234]
+        for j in 0..s.len() { units.push(s.byte(j).to_u16()) }
+        units.push(0x0130)
+        i = 1
+        let wide = json_number(.Utf16(move units), mut i)?
+        assert i == s.len() + 1 && wide.as_num().to_bits() == x.to_bits()
+    }
+}
+
+test "JSON bounds quoting before widening or escaping and accepts the exact limit" {
+    let out = JsonBuffer { limit: 8 }
+    json_quote(mut out, .Latin1([0]))?
+    assert json_finish(move out).len() == 8
+    let small = JsonBuffer { limit: 7 }
+    assert (try json_quote(mut small, .Latin1([0]))).is_err()
+    let wide = JsonBuffer { limit: 7 }
+    assert (try json_quote(mut wide, .Utf16([97, 98, 0x100]))).is_err()
+    json_room(0, 1073741823, true)?
+    assert (try json_room(0, 1073741824, false)).is_err()
+}

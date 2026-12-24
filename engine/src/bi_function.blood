@@ -1,0 +1,106 @@
+namespace hb
+
+const FUNCTION_BASE: u16 = 2u16 << 8u16
+
+pub fn function_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.protos.function
+    vm.native(proto, "call", 1, FUNCTION_BASE | 1)?
+    vm.native(proto, "apply", 2, FUNCTION_BASE | 2)?
+    vm.native(proto, "bind", 1, FUNCTION_BASE | 3)?
+    vm.native(proto, "toString", 0, FUNCTION_BASE | 4)?
+    vm.missing(proto, ["caller", "arguments", "fileName", "lineNumber", "columnNumber"])?
+    let _ = vm.constructor("Function", 1, FUNCTION_BASE, proto)?
+}
+
+pub fn function_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { fail vm.unsupported("Function constructor") }
+    if index == 5 { return UNDEF } // Function.prototype itself is callable.
+    if !vm.is_callable(c.this) { fail vm.error(.Type, "not a function") }
+    match index {
+        1 => {
+            let args = function_tail(vm, c)
+            vm.call(c.this, vm.arg(c, 0), args)?
+        }
+        2 => function_apply(mut vm, c)?
+        3 => function_bind(mut vm, c)?
+        4 => function_to_string(mut vm, c.this)?
+        _ => { fail vm.unsupported("Function.prototype") }
+    }
+}
+
+// A stack view cannot survive re-entry into the VM. The original slots remain rooted.
+priv fn function_tail(vm: Vm, c: Call) -> Vec<Value> {
+    if c.argc <= 1 { return [] }
+    [vm.arg(c, i) for i in 1u32..c.argc]
+}
+
+priv fn function_apply(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let receiver = vm.arg(c, 0)
+    let list = vm.arg(c, 1)
+    if list == UNDEF || list == NULL { return vm.call(c.this, receiver, [])? }
+    if !list.is_obj() { fail vm.error(.Type, "not a object") }
+
+    let key = vm.key_of_text(.Latin1(std.bytes.of_str("length")))?
+    let length = vm.get(list, key)?
+    vm.root(length)
+    let n = vm.to_integer(length)?
+    if n <= 0.0 { return vm.call(c.this, receiver, [])? }
+    // QuickJS's build_arg_list checks JS_MAX_LOCAL_VARS before reading any indexes.
+    if n > 65534.0 { fail vm.error(.Range, "too many arguments in function call (only 65534 allowed)") }
+    let args: Vec<Value> = Vec.with_capacity(n.to_u64())
+    for i in 0u32..n.to_u32() {
+        let v = vm.get(list, Key { raw: 0x8000_0000u32 | i })?
+        if v.raw >= (TAG_CELL << 48u64) { vm.root(v) }
+        args.push(v)
+    }
+    vm.call(c.this, receiver, args)?
+}
+
+priv fn bound_length(length: Value, count: u32) -> Value {
+    if !length.is_num() { return Value.int(0) }
+    let n = length.as_num().trunc()
+    if n > count.to_f64() { Value.num(n - count.to_f64()) } else { Value.int(0) }
+}
+
+priv fn function_bind(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if vm.class_of(c.this) == .Proxy { fail vm.unsupported("bind on Proxy") }
+    // Snapshot [[Prototype]] before either getter can change it. No own 'prototype'.
+    let shape = vm.heap.objs[c.this.id().to_u64()].shape
+    let proto = vm.heap.shapes[shape.to_u64()].proto
+    let args = function_tail(vm, c)
+    let count = args.len().to_u32()
+    let f = Func { code: NO_ID, native: 0, cells: [], this: vm.arg(c, 0), target: c.this, bound: move args, home: UNDEF }
+    let bound = try { vm.heap.add_func(proto, move f)? } catch { Full {} => fail vm.error(.Internal, "out of memory") }
+    vm.root(bound)
+
+    vm.settle(c.this.id())?
+    let length = if vm.heap.find_own(c.this.id(), K_LENGTH).is_some() { vm.get(c.this, K_LENGTH)? } else { UNDEF }
+    vm.constant(bound, "length", bound_length(length, count), PF_CONFIG)?
+    let name_key = vm.key_of_text(.Latin1(std.bytes.of_str("name")))?
+    let name = vm.get(c.this, name_key)?
+    let prefix = Text.Latin1(std.bytes.of_str("bound "))
+    let text = if name.is_str() { prefix.concat(vm.text(name)) } else { move prefix }
+    let value = vm.new_text(move text)?
+    vm.constant(bound, "name", value, PF_CONFIG)?
+    bound
+}
+
+priv fn function_to_string(mut vm: Vm, target: Value) -> Value needs { hb.Host } fails { Stop } {
+    let class = vm.class_of(target)
+    if class == .Function {
+        let data = vm.heap.objs[target.id().to_u64()].data
+        if vm.heap.funcs[data.to_u64()].code != NO_ID { fail vm.unsupported("Function source text") }
+    }
+    let prefix = Text.Latin1(std.bytes.of_str("function "))
+    if class != .Proxy {
+        let key = vm.key_of_text(.Latin1(std.bytes.of_str("name")))?
+        let name = vm.get(target, key)?
+        if name != UNDEF {
+            vm.root(name)
+            let value = vm.to_string(name)?
+            prefix = prefix.concat(vm.text(value))
+        }
+    }
+    let text = prefix.concat(.Latin1(std.bytes.of_str("() {\n    [native code]\n}")))
+    vm.new_text(move text)?
+}

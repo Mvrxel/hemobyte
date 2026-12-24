@@ -1,0 +1,595 @@
+/// JSON operates on JS code units, including lone surrogates. Neither side transcodes through UTF-8.
+namespace hb
+
+priv const JSON_MAX_TEXT: u64 = 1073741823
+/// Keep nesting bounded even when a reviver or replacer keeps producing new objects.
+priv const JSON_MAX_DEPTH: u64 = 4096
+priv const JSON_INDEX: u32 = 0x8000_0000
+
+priv struct JsonError { kind: ErrKind = .Syntax, msg: str }
+
+/// Grow as Latin-1 until the first wide unit. The result moves directly into the heap.
+priv struct JsonBuffer { bytes: Vec<u8> = [], units: Vec<u16> = [], limit: u64 }
+
+priv fn json_room(limit: u64, len: u64, wide: bool) fails { JsonError } {
+    if len > JSON_MAX_TEXT { fail JsonError { kind: .Internal, msg: "string too long" } }
+    if limit != 0 && len > (if wide { limit / 2 } else { limit }) {
+        fail JsonError { kind: .Internal, msg: "out of memory" }
+    }
+}
+
+priv fn JsonBuffer.put(mut out: JsonBuffer, c: u16) fails { JsonError } {
+    if out.units.is_empty() && c <= 255 {
+        json_room(out.limit, out.bytes.len() + 1, false)?
+        out.bytes.push(c.to_u8())
+        return
+    }
+    json_room(out.limit, out.bytes.len() + out.units.len() + 1, true)?
+    if !out.bytes.is_empty() {
+        out.units.reserve(out.bytes.len() + 1)
+        for b in out.bytes { out.units.push(b.to_u16()) }
+        out.bytes = []
+    }
+    out.units.push(c)
+}
+
+priv fn JsonBuffer.append(mut out: JsonBuffer, b: [u8]) fails { JsonError } {
+    json_room(out.limit, out.bytes.len() + out.units.len() + b.len(), !out.units.is_empty())?
+    if out.units.is_empty() { out.bytes.push_bytes(b) }
+    else { for c in b { out.units.push(c.to_u16()) } }
+}
+
+priv fn json_finish(move out: JsonBuffer) -> Text {
+    if out.units.is_empty() { .Latin1(move out.bytes) } else { .Utf16(move out.units) }
+}
+
+priv fn json_quote(mut out: JsonBuffer, t: Text) fails { JsonError } {
+    out.put(34)?
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.unit(i)
+        i += 1
+        match c {
+            8 => out.append("\\b")?, 9 => out.append("\\t")?, 10 => out.append("\\n")?
+            12 => out.append("\\f")?, 13 => out.append("\\r")?, 34 => out.append("\\\"")?
+            92 => out.append("\\\\")?
+            _ => {
+                if c >= 0xd800 && c <= 0xdbff && i < t.len() && t.unit(i) >= 0xdc00 && t.unit(i) <= 0xdfff {
+                    out.put(c)?
+                    out.put(t.unit(i))?
+                    i += 1
+                } else if c < 32 || (c >= 0xd800 && c <= 0xdfff) {
+                    out.append("\\u")?
+                    let hex = "0123456789abcdef"
+                    for n in 0u16..4 { out.put(hex.byte(((c >> (12 - 4 * n)) & 15).to_u64()).to_u16())? }
+                } else { out.put(c)? }
+            }
+        }
+    }
+    out.put(34)?
+}
+
+/// Only called for ASCII grammar tokens. Zero does not match any of them.
+@inline priv fn json_ascii(t: Text, i: u64) -> u8 {
+    if i >= t.len() { return 0 }
+    let u = t.unit(i)
+    if u < 128 { u.to_u8() } else { 0 }
+}
+
+priv fn json_space(t: Text, mut i: u64) -> u8 {
+    while i < t.len() {
+        let c = json_ascii(t, i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return c }
+        i += 1
+    }
+    0
+}
+
+priv fn json_escape(t: Text, mut i: u64) -> u16 fails { JsonError } {
+    let c = json_ascii(t, i)
+    i += 1
+    match c {
+        '"' | '/' | '\\' => c.to_u16()
+        'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9
+        'u' => {
+            let u: u16 = 0
+            for j in i..i + 4 {
+                let .Some(d) = std.enc.hex_nibble(json_ascii(t, j)) else { fail JsonError { msg: "Bad Unicode escape" } }
+                u = u * 16 + d.to_u16()
+            }
+            i += 4
+            u
+        }
+        _ => fail JsonError { msg: "Bad escaped character" }
+    }
+}
+
+/// i points at the opening quote. The common unescaped case needs just one slice.
+priv fn json_string(t: Text, mut i: u64, limit: u64) -> Text fails { JsonError } {
+    i += 1
+    let start = i
+    let out = JsonBuffer { limit }
+    let escaped = false
+    while i < t.len() {
+        let c = t.unit(i)
+        i += 1
+        if c == 34 {
+            if escaped { return json_finish(move out) }
+            return t.slice(start, i - 1)
+        }
+        if c < 32 { fail JsonError { msg: "Bad control character in string literal" } }
+        if c == 92 {
+            if !escaped {
+                for j in start..i - 1 { out.put(t.unit(j))? }
+                escaped = true
+            }
+            out.put(json_escape(t, mut i)?)?
+        } else if escaped { out.put(c)? }
+    }
+    fail JsonError { msg: "Unexpected end of JSON input" }
+}
+
+priv fn json_digits(t: Text, mut i: u64) fails { JsonError } {
+    let start = i
+    while std.text.is_ascii_digit(json_ascii(t, i)) { i += 1 }
+    if i == start { fail JsonError { msg: "expecting a digit" } }
+}
+
+priv fn json_number(t: Text, mut i: u64) -> Value fails { JsonError } {
+    let start = i
+    if json_ascii(t, i) == '-' { i += 1 }
+    if json_ascii(t, i) == '0' {
+        i += 1
+        if std.text.is_ascii_digit(json_ascii(t, i)) { fail JsonError { msg: "Unexpected number" } }
+    } else { json_digits(t, mut i)? }
+    if json_ascii(t, i) == '.' { i += 1; json_digits(t, mut i)? }
+    if json_ascii(t, i) == 'e' || json_ascii(t, i) == 'E' {
+        i += 1
+        if json_ascii(t, i) == '+' || json_ascii(t, i) == '-' { i += 1 }
+        json_digits(t, mut i)?
+    }
+    let x = if t is .Latin1(b) { std.num.parse_f64_bytes(b[start..i]) ?? std.f64.NAN }
+    else {
+        let digits: Vec<u8> = Vec.with_capacity(i - start)
+        for j in start..i { digits.push(t.unit(j).to_u8()) }
+        std.num.parse_f64_bytes(digits) ?? std.f64.NAN
+    }
+    if x.is_nan() { fail JsonError { msg: "invalid JSON number" } }
+    Value.num(x)
+}
+
+priv fn json_literal(t: Text, mut i: u64, name: str, v: Value) -> Value fails { JsonError } {
+    for j in 0..name.len() {
+        if json_ascii(t, i) != name.byte(j) { fail JsonError { msg: "unexpected token" } }
+        i += 1
+    }
+    v
+}
+
+priv fn json_root(mut vm: Vm, v: Value) {
+    if v.raw >= TAG_CELL << 48u64 { vm.root(v) }
+}
+
+priv fn json_pin_key(mut vm: Vm, key: Key) fails { Stop } {
+    if key.raw < JSON_INDEX {
+        let name = vm.key_value(key)?
+        vm.root(name)
+    }
+}
+
+priv fn json_key(mut vm: Vm, name: str) -> Key fails { Stop } {
+    let k = vm.key_of_text(.Latin1(std.bytes.of_str(name)))?
+    json_pin_key(mut vm, k)?
+    k
+}
+
+/// Array positions in a JSON input fit the immediate index range: each takes at least two units.
+@inline priv fn json_index(i: u64) -> Key { Key { raw: JSON_INDEX | i.to_u32() } }
+
+priv fn json_define(mut vm: Vm, holder: Value, key: Key, v: Value) needs { hb.Host } fails { Stop } {
+    if !vm.define(holder, key, v, PF_DATA)? { fail vm.error(.Type, "cannot define JSON property") }
+}
+
+@derive(Copy)
+priv struct JsonParent { obj: Value, array: bool, count: u64 = 0, dup_mark: u64 }
+
+/// Only a reviver needs these spans, to supply context.source for still-unmodified primitives.
+@derive(Copy)
+priv struct JsonSource { value: Value, start: u32, end: u32 }
+
+priv fn json_slot(obj: Value, key: Key) -> u64 { (obj.id().to_u64() << 32u64) | key.raw.to_u64() }
+
+/// Attach each child immediately. The rooted result keeps all open containers live without an AST.
+priv fn json_parse(mut vm: Vm, input: Value, reviver: Value) -> Value needs { hb.Host } fails { Stop, JsonError } {
+    let src = vm.to_string(input)?
+    vm.root(src)
+    let limit = vm.limits.memory_bytes
+    let track = vm.is_callable(reviver)
+    let records: Map<u64, JsonSource> = Map.new()
+    let duplicates: Vec<(u64, JsonSource)> = []
+    let stack: Vec<JsonParent> = []
+    let i: u64 = 0
+    let result = UNDEF
+    let root = UNDEF
+    let empty = Key { raw: 0 }
+    if track {
+        root = vm.new_object(.Object, vm.protos.object)?
+        vm.root(root)
+        empty = json_key(mut vm, "")?
+    }
+    while result == UNDEF || !stack.is_empty() {
+        let mark = vm.roots.len()
+        let holder = root
+        let key = empty
+        let c = json_space(vm.text(src), mut i)
+        if !stack.is_empty() {
+            let at = stack.len() - 1
+            let p = stack[at]
+            if c == (if p.array { ']' } else { '}' }) {
+                // QuickJS json_parse_record_find scans up to eight entries first-to-last.
+                // Larger objects use a newest-first hash chain. Only the source lookup differs:
+                // the last definition always wins on the JS object itself.
+                while duplicates.len() > p.dup_mark {
+                    let last = duplicates.len() - 1
+                    let (slot, old) = duplicates[last]
+                    if p.count <= 8 { records.insert(slot, old) }
+                    duplicates.truncate(last)
+                }
+                i += 1
+                stack.truncate(at)
+                continue
+            }
+            if p.count != 0 {
+                if c != ',' { fail JsonError { msg: "expecting ',' or end of container" } }
+                i += 1
+                c = json_space(vm.text(src), mut i)
+            }
+            holder = p.obj
+            if p.array { key = json_index(p.count) }
+            else {
+                if c != '"' { fail JsonError { msg: "expecting property name" } }
+                let name = json_string(vm.text(src), mut i, limit)?
+                if json_space(vm.text(src), mut i) != ':' { fail JsonError { msg: "expecting ':'" } }
+                i += 1
+                key = vm.key_of_text(move name)?
+                if track && p.count < 8 {
+                    let slot = json_slot(holder, key)
+                    if records.lookup(slot) is .Some(old) { duplicates.push((slot, old)) }
+                }
+                c = json_space(vm.text(src), mut i)
+            }
+            stack[at].count += 1
+        }
+        let start = i
+        let v = match c {
+            '[' | '{' => {
+                if stack.len() >= JSON_MAX_DEPTH { fail vm.error(.Internal, "stack overflow") }
+                i += 1
+                if c == '[' { vm.new_array([])? } else { vm.new_object(.Object, vm.protos.object)? }
+            }
+            '"' => {
+                let s = json_string(vm.text(src), mut i, limit)?
+                vm.new_text(move s)?
+            }
+            'n' => json_literal(vm.text(src), mut i, "null", NULL)?
+            't' => json_literal(vm.text(src), mut i, "true", TRUE)?
+            'f' => json_literal(vm.text(src), mut i, "false", FALSE)?
+            _ if c == '-' || std.text.is_ascii_digit(c) => json_number(vm.text(src), mut i)?
+            _ => {
+                if i == vm.text(src).len() { fail JsonError { msg: "Unexpected end of JSON input" } }
+                fail JsonError { msg: "unexpected token" }
+            }
+        }
+        json_root(mut vm, v)
+        if holder != UNDEF {
+            // With a reviver the source records keep original values, even if a callback
+            // overwrites a later sibling. Otherwise only the result needs a lasting root.
+            let keep = if track { vm.roots.len() } else { mark }
+            json_pin_key(mut vm, key)?
+            json_define(mut vm, holder, key, v)?
+            vm.roots.truncate(keep)
+        }
+        if result == UNDEF { result = v }
+        if track {
+            if limit != 0 && records.len() >= limit / 32 { fail vm.error(.Internal, "out of memory") }
+            records.insert(json_slot(holder, key), JsonSource { value: v, start: start.to_u32(), end: i.to_u32() })
+        }
+        if c == '[' || c == '{' {
+            stack.push(JsonParent { obj: v, array: c == '[', dup_mark: duplicates.len() })
+        }
+    }
+    let _ = json_space(vm.text(src), mut i)
+    if i != vm.text(src).len() { fail JsonError { msg: "unexpected data at the end" } }
+    if !track { return result }
+    json_revive(mut vm, root, empty, reviver, src, records)?
+}
+
+/// Snapshot the key order or array length, never the values. Getters and callbacks may change them.
+priv struct JsonMembers {
+    obj: Value, mark: u64, array: bool, len: u64, keys: Vec<Key> = [], pos: u64 = 0
+}
+
+priv fn json_length(mut vm: Vm, obj: Value, length: Key) -> u64 needs { hb.Host } fails { Stop } {
+    let v = vm.get(obj, length)?
+    // A genuine array's length is a uint32. Never wrap an index into the immediate key range.
+    let n = v.as_num().to_u64()
+    if n > JSON_INDEX.to_u64() { fail vm.error(.Internal, "array too long") }
+    n
+}
+
+priv fn json_members(mut vm: Vm, obj: Value, mark: u64, length: Key, list_len: Option<u64>) -> JsonMembers needs { hb.Host } fails { Stop } {
+    if vm.class_of(obj) == .Array {
+        let n = json_length(mut vm, obj, length)?
+        return JsonMembers { obj, mark, array: true, len: n }
+    }
+    if list_len is .Some(n) { return JsonMembers { obj, mark, array: false, len: n } }
+    let keys = vm.own_keys(obj, 5)?
+    // A callback may remove every remaining key before we get to it.
+    for k in keys { json_pin_key(mut vm, k)? }
+    JsonMembers { obj, mark, array: false, len: keys.len(), keys: move keys }
+}
+
+priv fn JsonMembers.next(mut m: JsonMembers, list: [Key]) -> Key {
+    let i = m.pos
+    m.pos += 1
+    if m.array { json_index(i) } else if !list.is_empty() { list[i] } else { m.keys[i] }
+}
+
+priv struct JsonVisit { members: JsonMembers, key: Key, original: bool }
+
+priv fn json_same(mut vm: Vm, v: Value, old: Value) -> bool {
+    if v.is_num() && old.is_num() { return num_same(v.as_num(), old.as_num(), false) }
+    vm.strict_eq(v, old)
+}
+
+/// Postorder traversal. Only descend with source information while the entire path still matches.
+priv fn json_revive(mut vm: Vm, root: Value, empty: Key, reviver: Value, src: Value, records: Map<u64, JsonSource>) -> Value needs { hb.Host } fails { Stop } {
+    let source = json_key(mut vm, "source")?
+    let length = json_key(mut vm, "length")?
+    let first = JsonMembers { obj: root, mark: vm.roots.len(), array: false, len: 1, keys: [empty] }
+    let stack: Vec<JsonVisit> = [JsonVisit { members: move first, key: empty, original: true }]
+    loop {
+        let at = stack.len() - 1
+        let mark = vm.roots.len()
+        let v = UNDEF
+        let key = empty
+        let span: Option<JsonSource> = .None
+        if stack[at].members.pos == stack[at].members.len {
+            key = stack[at].key
+            v = stack[at].members.obj
+            mark = stack[at].members.mark
+            stack.truncate(at)
+        } else {
+            let obj = stack[at].members.obj
+            key = stack[at].members.next([])
+            v = vm.get(obj, key)?
+            json_root(mut vm, v)
+            if stack[at].original && records.lookup(json_slot(obj, key)) is .Some(old) && json_same(mut vm, v, old.value) {
+                span = .Some(old)
+            }
+            if v.is_obj() {
+                if stack.len() > JSON_MAX_DEPTH { fail vm.error(.Internal, "stack overflow") }
+                let members = json_members(mut vm, v, mark, length, .None)?
+                stack.push(JsonVisit { members: move members, key, original: span.is_some() })
+                continue
+            }
+        }
+        let holder = stack[stack.len() - 1].members.obj
+        let context = vm.new_object(.Object, vm.protos.object)?
+        vm.root(context)
+        if span is .Some(old) {
+            let raw = vm.text(src).slice(old.start.to_u64(), old.end.to_u64())
+            let text = vm.new_text(move raw)?
+            vm.root(text)
+            json_define(mut vm, context, source, text)?
+        }
+        let name = vm.key_value(key)?
+        vm.root(name)
+        let updated = vm.call(reviver, holder, [name, v, context])?
+        if stack.len() == 1 { return updated }
+        if updated == UNDEF { let _ = vm.delete(holder, key)? }
+        else {
+            json_root(mut vm, updated)
+            // InternalizeJSONProperty ignores a normal refusal, but propagates abrupt completion.
+            let _ = vm.define(holder, key, updated, PF_DATA)?
+        }
+        vm.roots.truncate(mark)
+        continue
+    }
+}
+
+/// Replacer arrays name properties even when inherited or non-enumerable. Keep first occurrence order.
+priv fn json_list(mut vm: Vm, replacer: Value, length: Key) -> Vec<Key> needs { hb.Host } fails { Stop } {
+    let n = json_length(mut vm, replacer, length)?
+    let keys: Vec<Key> = []
+    let seen: Set<u32> = Set.new()
+    for i in 0..n {
+        let mark = vm.roots.len()
+        let item = vm.get(replacer, json_index(i))?
+        if !item.is_str() && !item.is_num() {
+            if !item.is_obj() { continue }
+            let class = vm.class_of(item)
+            if class != .Number && class != .String { continue }
+        }
+        json_root(mut vm, item)
+        let name = vm.to_string(item)?
+        vm.root(name)
+        let k = vm.to_key(name)?
+        vm.roots.truncate(mark)
+        if seen.insert(k.raw) {
+            json_pin_key(mut vm, k)?
+            keys.push(k)
+        }
+    }
+    move keys
+}
+
+priv fn json_gap(mut vm: Vm, space: Value) -> Text needs { hb.Host } fails { Stop } {
+    let v = space
+    if v.is_obj() {
+        let class = vm.class_of(v)
+        if class == .Number { v = Value.num(vm.to_number(v)?) }
+        else if class == .String { v = vm.to_string(v)? }
+    }
+    if v.is_str() {
+        let t = vm.text(v)
+        return t.slice(0, std.num.min(t.len(), 10))
+    }
+    if v.is_num() && v.as_num() > 0.0 { return .Latin1(Vec.filled(std.num.min(v.as_num().to_u64(), 10), ' ')) }
+    .Latin1([])
+}
+
+priv struct JsonStyle {
+    length: Key, to_json: Key, replacer: Value, list: Vec<Key>, list_len: Option<u64>, gap: Text
+}
+
+/// Get has already run. toJSON precedes the replacer; only then do we unbox or omit the value.
+priv fn json_prepare(mut vm: Vm, style: JsonStyle, holder: Value, key: Key, value: Value) -> Value needs { hb.Host } fails { Stop } {
+    let v = value
+    let name = UNDEF
+    if v.is_obj() || v.raw >> 48u64 == TAG_BIG {
+        vm.root(v)
+        let f = vm.get(v, style.to_json)?
+        if vm.is_callable(f) {
+            vm.root(f)
+            name = vm.key_value(key)?
+            vm.root(name)
+            v = vm.call(f, v, [name])?
+        }
+    }
+    if style.replacer != UNDEF {
+        json_root(mut vm, v)
+        if name == UNDEF { name = vm.key_value(key)?; vm.root(name) }
+        v = vm.call(style.replacer, holder, [name, v])?
+    }
+    if v.is_obj() {
+        if vm.is_callable(v) { return UNDEF }
+        match vm.class_of(v) {
+            .Number => { vm.root(v); return Value.num(vm.to_number(v)?) }
+            .String => { vm.root(v); return vm.to_string(v)? }
+            .Boolean | .BigInt => v = vm.unbox(v)
+            _ => return v
+        }
+    }
+    if v.raw >> 48u64 == TAG_BIG { fail vm.error(.Type, "Do not know how to serialize a BigInt") }
+    if v.raw >> 48u64 == TAG_SYM { return UNDEF }
+    v
+}
+
+priv fn json_indent(mut out: JsonBuffer, gap: Text, depth: u64) fails { JsonError } {
+    if gap.len() == 0 { return }
+    out.put(10)?
+    for _ in 0..depth {
+        match gap {
+            .Latin1(b) => out.append(b)?
+            .Utf16(u) => { for c in u { out.put(c)? } }
+        }
+    }
+}
+
+priv struct JsonWrite { members: JsonMembers, emitted: bool = false }
+
+/// Only objects on the current path are cycles. Siblings may serialize the same object again.
+priv fn json_write(mut vm: Vm, style: JsonStyle, mut stack: Vec<JsonWrite>, mut out: JsonBuffer, v: Value) needs { hb.Host } fails { Stop, JsonError } {
+    if v.is_obj() {
+        for frame in stack {
+            if frame.members.obj == v { fail vm.error(.Type, "circular reference") }
+        }
+        if stack.len() >= JSON_MAX_DEPTH { fail vm.error(.Internal, "stack overflow") }
+        let mark = vm.roots.len()
+        vm.root(v)
+        let members = json_members(mut vm, v, mark, style.length, style.list_len)?
+        if members.array {
+            // Even a dense array of zeros needs two units per item plus the final bracket.
+            json_room(out.limit, 2 * members.len + 1, false)?
+            out.append("[")?
+        } else { out.append("{")? }
+        stack.push(JsonWrite { members: move members })
+    } else if v.is_str() { json_quote(mut out, vm.text(v))? }
+    else if v == TRUE { out.append("true")? }
+    else if v == FALSE { out.append("false")? }
+    else if v.is_num() && v.as_num().is_finite() {
+        let .Latin1(b) = num_to_text(v.as_num()) else { fail Stop.Halt(.Internal) }
+        out.append(b)?
+    } else { out.append("null")? }
+}
+
+priv fn json_stringify(mut vm: Vm, value: Value, replacer: Value, space: Value) -> Value needs { hb.Host } fails { Stop, JsonError } {
+    let length = json_key(mut vm, "length")?
+    let to_json = json_key(mut vm, "toJSON")?
+    let empty = json_key(mut vm, "")?
+    let callback = if vm.is_callable(replacer) { replacer } else { UNDEF }
+    let list: Vec<Key> = []
+    let list_len: Option<u64> = .None
+    if callback == UNDEF && replacer.is_obj() && vm.class_of(replacer) == .Array {
+        list = json_list(mut vm, replacer, length)?
+        list_len = .Some(list.len())
+    }
+    let gap = json_gap(mut vm, space)?
+    let style = JsonStyle { length, to_json, replacer: callback, list: move list, list_len, gap: move gap }
+    let out = JsonBuffer { limit: vm.limits.memory_bytes }
+    let stack: Vec<JsonWrite> = []
+    let base = vm.roots.len()
+    let wrapper = UNDEF
+    if callback != UNDEF {
+        wrapper = vm.new_object(.Object, vm.protos.object)?
+        vm.root(wrapper)
+        json_define(mut vm, wrapper, empty, value)?
+    }
+    let root = json_prepare(mut vm, style, wrapper, empty, value)?
+    if root == UNDEF { return UNDEF }
+    vm.roots.truncate(base)
+    json_write(mut vm, style, mut stack, mut out, root)?
+    while !stack.is_empty() {
+        let at = stack.len() - 1
+        let array = stack[at].members.array
+        if stack[at].members.pos == stack[at].members.len {
+            if stack[at].emitted { json_indent(mut out, style.gap, at)? }
+            out.append(if array { "]" } else { "}" })?
+            vm.roots.truncate(stack[at].members.mark)
+            stack.truncate(at)
+            continue
+        }
+        let holder = stack[at].members.obj
+        let key = stack[at].members.next(style.list)
+        let mark = vm.roots.len()
+        let raw = vm.get(holder, key)?
+        let v = json_prepare(mut vm, style, holder, key, raw)?
+        vm.roots.truncate(mark)
+        if !array && v == UNDEF { continue }
+        if stack[at].emitted { out.append(",")? }
+        stack[at].emitted = true
+        json_indent(mut out, style.gap, stack.len())?
+        if !array {
+            let name = vm.key_value(key)?
+            json_quote(mut out, vm.text(name))?
+            out.append(if style.gap.len() != 0 { ": " } else { ":" })?
+        }
+        json_write(mut vm, style, mut stack, mut out, v)?
+    }
+    vm.new_text(json_finish(move out))?
+}
+
+pub fn json_install(mut vm: Vm) fails { Stop } {
+    let json = vm.new_object(.Object, vm.protos.object)?
+    vm.native(json, "parse", 2, 7u16 << 8u16)?
+    vm.native(json, "stringify", 3, (7u16 << 8u16) | 1)?
+    vm.missing(json, ["isRawJSON", "rawJSON"])?
+    vm.global("JSON", json)?
+}
+
+pub fn json_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let value = vm.arg(c, 0)
+    let callback = vm.arg(c, 1)
+    let space = vm.arg(c, 2)
+    try {
+        match index {
+            0 => json_parse(mut vm, value, callback)?
+            1 => json_stringify(mut vm, value, callback, space)?
+            _ => fail vm.unsupported("JSON")
+        }
+    } catch {
+        JsonError { kind, msg } => fail vm.error(kind, msg)
+        _ => ?
+    }
+}

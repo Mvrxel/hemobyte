@@ -1,0 +1,123 @@
+/// Math methods in QuickJS own-property order. The enum tag is the low byte of the native id.
+namespace hb
+
+@derive(Copy, std.Name, std.Variants, std.EnumTag)
+priv enum MathOp {
+    Min, Max, Abs, Floor, Ceil, Round, Sqrt, Acos, Asin, Atan, Atan2, Cos, Exp, Log, Pow, Sin, Tan
+    Trunc, Sign, Cosh, Sinh, Tanh, Acosh, Asinh, Atanh, Expm1, Log1p, Log2, Log10, Cbrt, Hypot
+    F16round, Fround, Imul, Clz32
+}
+
+priv const MATH_LN2: f64 = 0.6931471805599453
+
+pub fn math_install(mut vm: Vm) fails { Stop } {
+    let math = vm.new_object(.Object, vm.protos.object)?
+    for op in MathOp.values() {
+        let length: u32 = if op is .Min | .Max | .Atan2 | .Pow | .Hypot | .Imul { 2 } else { 1 }
+        vm.native(math, op.name(), length, (6u16 << 8) | op.tag().to_u16())?
+    }
+    // Requires per-VM random state and the iterable protocol, respectively.
+    vm.missing(math, ["random", "sumPrecise"])?
+    vm.constant(math, "E", Value.f64(std.f64.E), 0)?
+    vm.constant(math, "LN10", Value.f64(2.302585092994046), 0)?
+    vm.constant(math, "LN2", Value.f64(MATH_LN2), 0)?
+    vm.constant(math, "LOG2E", Value.f64(1.4426950408889634), 0)?
+    vm.constant(math, "LOG10E", Value.f64(0.4342944819032518), 0)?
+    vm.constant(math, "PI", Value.f64(std.f64.PI), 0)?
+    vm.constant(math, "SQRT1_2", Value.f64(0.7071067811865476), 0)?
+    vm.constant(math, "SQRT2", Value.f64(1.4142135623730951), 0)?
+    vm.global("Math", math)?
+}
+
+/// Ties go toward +infinity. Adding 0.5 first would round the double just below 0.5 up to 1.
+priv fn math_round(x: f64) -> f64 {
+    let whole = x.trunc()
+    let fraction = x - whole
+    if fraction >= 0.5 { whole + 1.0 } else if fraction < -0.5 { whole - 1.0 } else { whole }
+}
+
+// Use log1p near acosh(1) and asinh(0). Above 2^28 the correction to log(2x) is below
+// one ulp, and splitting the log keeps the largest finite inputs from overflowing.
+priv const MATH_LARGE: f64 = 268_435_456.0
+
+priv fn math_acosh(x: f64) -> f64 {
+    if x < 1.0 { return std.f64.NAN }
+    if x >= MATH_LARGE { return x.ln() + MATH_LN2 }
+    let d = x - 1.0
+    (d + (d * (x + 1.0)).sqrt()).log1p()
+}
+
+priv fn math_asinh(x: f64) -> f64 {
+    let a = x.abs()
+    if a >= MATH_LARGE { return (a.ln() + MATH_LN2).copysign(x) }
+    let square = a * a
+    (a + square / (1.0 + (1.0 + square).sqrt())).log1p().copysign(x)
+}
+
+priv fn math_atanh(x: f64) -> f64 {
+    let a = x.abs()
+    if a > 1.0 { return std.f64.NAN }
+    (0.5 * (2.0 * a / (1.0 - a)).log1p()).copysign(x)
+}
+
+@inline priv fn math_arg(mut vm: Vm, c: Call, i: u32) -> f64 needs { hb.Host } fails { Stop } {
+    let v = vm.arg(c, i)
+    if v.is_num() { v.as_num() } else { vm.to_number(v)? }
+}
+
+pub fn math_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let .Some(op) = MathOp.at(index.to_u64()) else { fail vm.unsupported("Math") }
+    if c.argc == 0 {
+        if op is .Min { return Value.f64(std.f64.INFINITY) }
+        if op is .Max { return Value.f64(std.f64.NEG_INFINITY) }
+        if op is .Hypot { return Value.int(0) }
+    }
+    let x = math_arg(mut vm, c, 0)?
+    let result = match op {
+        .Min | .Max | .Hypot => {
+            let r = if op is .Hypot { x.abs() } else { x }
+            // Do not stop at NaN or infinity: later conversions may run JS or throw.
+            for i in 1..c.argc {
+                let y = math_arg(mut vm, c, i)?
+                r = if op is .Min { r.minimum(y) } else if op is .Max { r.maximum(y) } else { r.hypot(y) }
+            }
+            r
+        }
+        .Abs => x.abs()
+        .Floor => x.floor()
+        .Ceil => x.ceil()
+        .Round => math_round(x)
+        .Sqrt => x.sqrt()
+        .Acos => x.acos()
+        .Asin => x.asin()
+        .Atan => x.atan()
+        .Atan2 => x.atan2(math_arg(mut vm, c, 1)?)
+        .Cos => x.cos()
+        .Exp => x.exp()
+        .Log => x.ln()
+        .Pow => num_pow(x, math_arg(mut vm, c, 1)?)
+        .Sin => x.sin()
+        .Tan => x.tan()
+        .Trunc => x.trunc()
+        .Sign => if x == 0.0 { x } else { x.signum() }
+        .Cosh => x.cosh()
+        .Sinh => x.sinh()
+        .Tanh => x.tanh()
+        .Acosh => math_acosh(x)
+        .Asinh => math_asinh(x)
+        .Atanh => math_atanh(x)
+        .Expm1 => x.expm1()
+        .Log1p => x.log1p()
+        .Log2 => x.log2()
+        .Log10 => x.log10()
+        .Cbrt => x.cbrt()
+        .F16round => x.to_f16().to_f64()
+        .Fround => x.to_f32().to_f64()
+        .Imul => {
+            let y = math_arg(mut vm, c, 1)?
+            return Value.int(to_int32(x).wrapping_mul(to_int32(y)))
+        }
+        .Clz32 => return Value.int(to_uint32(x).leading_zeros().to_i32())
+    }
+    Value.num(result)
+}
