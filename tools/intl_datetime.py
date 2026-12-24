@@ -29,6 +29,9 @@ def data(locale, rules):
     cal = read(dates / 'ca-gregorian.json')['main'][locale]['dates']['calendars']['gregorian']
     names = read(dates / 'timeZoneNames.json')['main'][locale]['dates']['timeZoneNames']
     periods = cal['dayPeriods']['format']
+    # Patterns ask for the abbreviated AM and PM. This package has the root's Latin ones for Korean and Pashto,
+    # where the XML inherits the wide names, as ICU 78.3's data shows.
+    half = periods['wide' if locale.split('-')[0] in ('ko', 'ps') else 'abbreviated']
     utc = names['zone']['Etc']['UTC']
     formats = cal['dateTimeFormats']
     # The clock of the style patterns. A quoted h is text, as in fr-CA's HH 'h' mm.
@@ -36,7 +39,7 @@ def data(locale, rules):
     row = ['h12' if 'h' in clock else 'h23',
            names['gmtFormat'], names['gmtZeroFormat'], utc['short']['standard'],
            utc.get('long', utc['short'])['standard'],
-           formats['intervalFormats']['intervalFormatFallback'], periods['wide']['am'], periods['wide']['pm']]
+           formats['intervalFormats']['intervalFormatFallback'], half['am'], half['pm']]
     for key in ('dateFormats', 'timeFormats', 'dateTimeFormats'):
         row.extend(cal[key][style] for style in STYLES)
     for width in WIDTHS:
