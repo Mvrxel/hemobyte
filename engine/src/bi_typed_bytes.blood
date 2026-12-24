@@ -1,0 +1,158 @@
+/// Uint8Array's six text codecs. Keep partial writes on a decoding error, and count read
+/// characters only through the last complete chunk when the destination fills up.
+namespace hb
+
+@derive(Copy, Eq)
+priv enum LastChunk { Loose, Strict, Stop }
+
+priv fn Vm.uint8_option(mut vm: Vm, opts: Value, key: str) -> Value needs { hb.Host } fails { Stop } {
+    let k = vm.key_of(key)?
+    vm.get(opts, k)?
+}
+
+priv fn Vm.uint8_url(mut vm: Vm, opts: Value) -> bool needs { hb.Host } fails { Stop } {
+    if opts == UNDEF { return false }
+    if !opts.is_obj() { fail vm.error(.Type, "options must be an object") }
+    let v = vm.uint8_option(opts, "alphabet")?
+    if v == UNDEF { return false }
+    if !v.is_str() { fail vm.error(.Type, "expected string for alphabet") }
+    if vm.text(v).eq(.Latin1(std.bytes.of_str("base64"))) { return false }
+    if vm.text(v).eq(.Latin1(std.bytes.of_str("base64url"))) { return true }
+    fail vm.error(.Type, "invalid alphabet")
+}
+
+priv fn Vm.uint8_last(mut vm: Vm, opts: Value) -> LastChunk needs { hb.Host } fails { Stop } {
+    if opts == UNDEF { return .Loose }
+    let v = vm.uint8_option(opts, "lastChunkHandling")?
+    if v == UNDEF { return .Loose }
+    if !v.is_str() { fail vm.error(.Type, "expected string for lastChunkHandling") }
+    if vm.text(v).eq(.Latin1(std.bytes.of_str("loose"))) { return .Loose }
+    if vm.text(v).eq(.Latin1(std.bytes.of_str("strict"))) { return .Strict }
+    if vm.text(v).eq(.Latin1(std.bytes.of_str("stop-before-partial"))) { return .Stop }
+    fail vm.error(.Type, "invalid lastChunkHandling option")
+}
+
+priv fn Vm.uint8_encode(mut vm: Vm, o: Value, hex: bool, opts: Value) -> Value needs { hb.Host } fails { Stop } {
+    let url = !hex && vm.uint8_url(opts)?
+    let omit = false
+    if !hex && opts != UNDEF {
+        let v = vm.uint8_option(opts, "omitPadding")?
+        omit = vm.truthy(v)
+    }
+    let alphabet: std.enc.Base64 = if url { if omit { .UrlNoPad } else { .Url } }
+        else if omit { .StandardNoPad } else { .Standard }
+    let r = vm.typed_range(o)?
+    let n = if hex { 2 * r.len } else { std.enc.base64_encoded_len(r.len, alphabet) }
+    if n > MAX_TEXT { fail vm.error(.Range, "output too large") }
+    let bytes = vm.heap.buffers[r.buffer].bytes[r.from..r.from + r.len]
+    let s = if hex { std.enc.hex_str(bytes) } else { std.enc.base64_str(bytes, alphabet) }
+    vm.new_text(.Latin1(std.bytes.of_str(s)))?
+}
+
+priv fn uint8_hex(t: Text, limit: u64, mut bytes: Vec<u8>) -> Option<u64> {
+    if t.len() % 2 != 0 { return .None }
+    for i in 0..std.num.min(t.len() / 2, limit) {
+        let a = t.unit(2 * i)
+        let b = t.unit(2 * i + 1)
+        if a > 127 || b > 127 { return .None }
+        let .Some(hi) = std.enc.hex_nibble(a.to_u8()) else { return .None }
+        let .Some(lo) = std.enc.hex_nibble(b.to_u8()) else { return .None }
+        bytes.push((hi << 4) | lo)
+    }
+    .Some(2 * bytes.len())
+}
+
+priv fn uint8_digit(u: u16, url: bool) -> u32 {
+    if u >= 65 && u <= 90 { return u.to_u32() - 65 }
+    if u >= 97 && u <= 122 { return u.to_u32() - 97 + 26 }
+    if u >= 48 && u <= 57 { return u.to_u32() - 48 + 52 }
+    if u == (if url { 45u16 } else { 43u16 }) { return 62 }
+    if u == (if url { 95u16 } else { 47u16 }) { return 63 }
+    64
+}
+
+/// A whole-string RFC 4648 decoder cannot report the input offset before a partial
+/// chunk or preserve complete chunks when a later one is malformed.
+priv fn uint8_base64(t: Text, url: bool, last: LastChunk, limit: u64, mut bytes: Vec<u8>) -> Option<u64> {
+    let read = 0u64
+    let acc = 0u32
+    let digits = 0u64
+    let pads = 0u64
+    for i in 0..t.len() {
+        if bytes.len() == limit { return .Some(read) }
+        let u = t.unit(i)
+        if u == 9 || u == 10 || u == 12 || u == 13 || u == 32 { continue }
+        if u == 61 {
+            if digits < 2 || digits + pads >= 4 { return .None }
+            pads += 1
+            continue
+        }
+        let d = uint8_digit(u, url)
+        if pads != 0 || d == 64 { return .None }
+        if digits > limit - bytes.len() { return .Some(read) }
+        acc = (acc << 6) | d
+        digits += 1
+        if digits == 4 {
+            bytes.push((acc >> 16).to_u8())
+            bytes.push((acc >> 8).to_u8())
+            bytes.push(acc.to_u8())
+            acc = 0
+            digits = 0
+            read = i + 1
+        }
+    }
+    if digits == 0 { return .Some(t.len()) }
+    if digits + pads < 4 {
+        if last == .Stop { return .Some(read) }
+        if last == .Strict || pads != 0 || digits == 1 { return .None }
+    }
+    if digits == 2 {
+        if last == .Strict && acc & 15 != 0 { return .None }
+        bytes.push((acc >> 4).to_u8())
+    } else {
+        if last == .Strict && acc & 3 != 0 { return .None }
+        bytes.push((acc >> 10).to_u8())
+        bytes.push((acc >> 2).to_u8())
+    }
+    .Some(t.len())
+}
+
+fn typed_bytes_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    let hex = index % 2 != 0
+    let set = index >= 68
+    if index >= 66 {
+        if vm.class_of(c.this) != .TypedArray { fail vm.error(.Type, "not a Uint8Array") }
+        let view = vm.typed_view(c.this)?
+        if view.kind != .Uint8 { fail vm.error(.Type, "not a Uint8Array") }
+        if !set { return vm.uint8_encode(c.this, hex, arg)? }
+        let id = vm.buffer_data(view.buffer)?
+        vm.buffer_mutable(id)?
+    }
+    if !arg.is_str() { fail vm.error(.Type, "expected string") }
+    let opts = if hex { UNDEF } else { vm.arg(c, 1) }
+    let url = vm.uint8_url(opts)?
+    let last = vm.uint8_last(opts)?
+    // Option getters can detach or resize the receiver. No JS runs from here to the copy.
+    let limit = if set { vm.typed_range(c.this)?.len } else { MAX_BUFFER }
+    let bytes: Vec<u8> = []
+    let read = if hex { uint8_hex(vm.text(arg), limit, mut bytes) }
+        else { uint8_base64(vm.text(arg), url, last, limit, mut bytes) }
+    let length = bytes.len()
+    if set {
+        let r = vm.typed_range(c.this)?
+        let dest = vm.heap.buffers[r.buffer].bytes.slice_mut(r.from, r.from + length)
+        let _ = dest.copy_from(bytes)
+    }
+    let .Some(n) = read else { fail vm.error(.Syntax, if hex { "invalid hex string" } else { "invalid base64 string" }) }
+    if set {
+        let result = vm.new_object(.Object, vm.protos.object)?
+        vm.constant(result, "read", Value.num(n.to_f64()), PF_DATA)?
+        vm.constant(result, "written", Value.num(length.to_f64()), PF_DATA)?
+        return result
+    }
+    let buffer = vm.heap.attach_buffer(vm.protos.array_buffer, move bytes) catch { _ => fail vm.full() }
+    let view = View { buffer, offset: 0, length, kind: .Uint8 }
+    let proto = vm.protos.typed[ViewKind.Uint8.typed_index()]
+    vm.heap.add_view(.TypedArray, proto, view) catch { _ => fail vm.full() }
+}

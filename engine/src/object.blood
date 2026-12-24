@@ -1,4 +1,4 @@
-/// Property storage for ordinary objects, arrays and boxed strings. Accessors are returned, never called.
+/// Property storage for ordinary objects, arrays, boxed strings and typed arrays. Accessors are returned, never called.
 namespace hb
 
 /// Where a property lives. slot indexes objs[holder].slots. It is NO_ID for dense elements, shared variables, array
@@ -15,6 +15,13 @@ pub const DH_SET: u8 = 64u8
 /// A property descriptor. A field whose bit is not in `has` was absent; its content is ignored.
 @derive(Copy)
 pub struct Desc { has: u8, flags: u8, value: Value = UNDEF, getter: Value = UNDEF, setter: Value = UNDEF }
+
+/// An element of a typed array: byte `at` of h.buffers[buffer]. Ask again after anything that can run JS.
+/// flags: PF_DATA, or only PF_ENUM when the buffer is immutable.
+@derive(Copy)
+pub struct ElementPlace { kind: ViewKind, buffer: u64, at: u64, flags: u8 }
+/// Whether d asks for nothing but the attributes the element has.
+pub fn ElementPlace.allows(e: ElementPlace, d: Desc) -> bool { d.has & (DH_GET | DH_SET) == 0u8 && (d.flags ^ e.flags) & d.has & PF_DATA == 0u8 }
 
 const DELETED: Key = Key { raw: 0u32 }
 /// Objects with more properties than this stop sharing shapes. Each shared shape copies its parent's keys.
@@ -209,8 +216,39 @@ pub fn Heap.string_index(h: Heap, id: u32, k: Key) -> bool {
     k.raw >= INDEX_BIT && (k.raw - INDEX_BIT).to_u64() < h.string_length(id)
 }
 
-/// Resolve an own descriptor, materializing a single UTF-16 unit only when requested.
+/// Whether k is a numeric name of a typed array, valid index or not. Such a name is never an ordinary property, and a
+/// lookup for it never goes on to the prototype.
+@inline pub fn Heap.is_numeric(h: Heap, id: u32, k: Key) -> bool {
+    h.objs[id.to_u64()].class == .TypedArray && (k.raw >= INDEX_BIT || h.canonical(k))
+}
+/// CanonicalNumericIndexString for an atom: a string that a number converts to, or "-0".
+fn Heap.canonical(h: Heap, k: Key) -> bool {
+    let v = h.atoms[k.raw.to_u64()]
+    if !v.is_str() { return false }
+    let t = h.flat(v)
+    if t.len() == 0u64 { return false }
+    // Most names are method names. The rest start with a digit, -, I or N.
+    let c = t.unit(0u64)
+    if (c < 48u16 || c > 57u16) && c != 45u16 && c != 73u16 && c != 78u16 { return false }
+    t.eq(Text.Latin1(std.bytes.of_str("-0"))) || t.eq(num_to_text(text_to_num(t)))
+}
+/// Where element k of a typed array is now. None: k is no valid index, or id is not a typed array.
+/// Buffers hold less than 2^31 bytes, so an index that is an atom is always out of range.
+pub fn Heap.element_place(h: Heap, id: u32, k: Key) -> Option<ElementPlace> {
+    let o = h.objs[id.to_u64()]
+    if o.class != .TypedArray || k.raw < INDEX_BIT { return .None }
+    let n = (k.raw - INDEX_BIT).to_u64()
+    let .Some(r) = h.view_range(Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }) else { return .None }
+    if n >= r.len { return .None }
+    let kind = h.views[o.data.to_u64()].kind
+    .Some(ElementPlace { kind, buffer: r.buffer, at: r.from + n * kind.width(), flags: if h.buffers[r.buffer].immutable { PF_ENUM } else { PF_DATA } })
+}
+
+/// Resolve an own descriptor, materializing a string's UTF-16 unit or a typed array's element only when requested.
 pub fn Heap.get_own(mut h: Heap, id: u32, k: Key) -> Option<Prop> fails { Full } {
+    if h.element_place(id, k) is .Some(e) {
+        return .Some(Prop { holder: id, slot: NO_ID, flags: e.flags, value: h.load_element(e.kind, e.buffer, e.at, true)? })
+    }
     if !h.string_index(id, k) { return h.find_own(id, k) }
     let n = (k.raw - INDEX_BIT).to_u64()
     let v = h.cells[h.objs[id.to_u64()].data.to_u64()]
@@ -221,7 +259,7 @@ pub fn Heap.get_own(mut h: Heap, id: u32, k: Key) -> Option<Prop> fails { Full }
 /// What an array entry, or the slot of a data property, reads as.
 @inline fn Heap.element(h: Heap, v: Value) -> Value { if v.raw >> 48u64 == TAG_CELL { h.cells[v.id().to_u64()] } else { v } }
 
-/// Stored properties only. Use get_own for a possible string index.
+/// Stored properties only. Use get_own for a possible string index or typed array element.
 pub fn Heap.find_own(h: Heap, id: u32, k: Key) -> Option<Prop> {
     let i = id.to_u64()
     if h.is_dense(id) {
@@ -293,7 +331,9 @@ pub fn Heap.own_keys(h: Heap, id: u32, which: u8) -> Vec<Key> {
     }
     if !sorted { indexes.sort_by { (a: (u32, Key), b: (u32, Key)) -> std.Ordering => a.0.cmp(b.0) } }
     // All stored indices of a string follow the immutable ones, even after a deletion and reinsertion.
-    let units = if which & 1u8 != 0u8 { h.string_length(id) } else { 0u64 }
+    let units: u64 = if which & 1u8 == 0u8 { 0u64 }
+        else if h.objs[i].class == .TypedArray { match h.view_range(Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }) { .Some(r) => r.len, .None => 0u64 } }
+        else { h.string_length(id) }
     let out: Vec<Key> = Vec.with_capacity(units + indexes.len() + names.len() + symbols.len())
     for n in 0u64..units { out.push(Key { raw: INDEX_BIT | n.to_u32() }) }
     for x in indexes { out.push(x.1) }
@@ -335,6 +375,8 @@ fn Heap.put(mut h: Heap, id: u32, k: Key, v: Value, w: Value, flags: u8) -> bool
         let unit = h.text(source).unit((k.raw - INDEX_BIT).to_u64())
         return unit == h.text(v).unit(0)
     }
+    // Storing an element can run JS first, so that is Vm.define_element.
+    if h.is_numeric(id, k) { return false }
     let fixed = h.objs[i].flags & OF_FIXED != 0u8
     let index: Option<u32> = if h.objs[i].class is .Array | .Arguments { h.key_index(k) } else { .None }
     if h.objs[i].class == .Array && k == K_LENGTH { return h.put_length(id, v, flags)? }
@@ -430,7 +472,7 @@ pub fn Heap.define(mut h: Heap, id: u32, k: Key, d: Desc) -> bool fails { Full }
 /// False when the property is not configurable. True when absent.
 pub fn Heap.delete_own(mut h: Heap, id: u32, k: Key) -> bool fails { Full } {
     let i = id.to_u64()
-    if h.string_index(id, k) { return false }
+    if h.string_index(id, k) || h.element_place(id, k) is .Some(_) { return false }
     if h.is_dense(id) {
         if k == K_LENGTH && h.objs[i].class == .Array { return false }
         if k.raw >= INDEX_BIT {

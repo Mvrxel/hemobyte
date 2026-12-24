@@ -10,6 +10,7 @@ pub struct Full {}
 ///   arrays: Array, Arguments, and Promise for its private values. A promise is made by add_array and then given its class.
 ///   funcs: Function. iters: Iterator. collections: Map and Set. regexps: RegExp.
 ///   buffers: ArrayBuffer. views: TypedArray and DataView.
+///   pairs: Proxy (target, handler), both UNDEF after revocation.
 ///   cells: Boolean, Number, String, Symbol, BigInt and Date, where the wrapped primitive is kept.
 pub struct Obj { shape: u32, data: u32, class: Class, flags: u8, slots: Vec<Value> }
 pub const OF_FIXED: u8 = 1u8      // not extensible
@@ -340,9 +341,9 @@ pub fn Heap.add_shape(mut h: Heap, move s: Shape) -> u32 fails { Full } {
     h.marks.shapes.put(mut h.shapes, h.marks.color, move s)
 }
 
-/// Classes where a name can mean more than a slot: an array's length, the names a closure stores late and a typed
-/// array's numeric names. An access cache checks only the shape, so these classes share none with other objects.
-fn shape_group(class: Class) -> u64 { match class { .Array => 1u64, .Function => 2u64, .TypedArray => 3u64, _ => 0u64 } }
+/// An access cache checks only the shape. Keep special names (length, lazy function properties, numeric
+/// elements) and proxy traps separate from ordinary slots, even when the shape is empty.
+fn shape_group(class: Class) -> u64 { match class { .Array => 1u64, .Function => 2u64, .TypedArray => 3u64, .Proxy => 4u64, _ => 0u64 } }
 
 /// The shape of an object with this class, this prototype and no properties. Marks the prototype OF_PROTO.
 pub fn Heap.proto_shape(mut h: Heap, class: Class, proto: Value) -> u32 fails { Full } {
@@ -579,7 +580,7 @@ fn Heap.schedule(mut h: Heap) {
     h.next_collect = h.bytes + std.num.min(std.num.max(h.bytes, MIN_GROWTH), room)
 }
 
-/// Except for cells, the entry belongs to this one object, so it has no colour of its own and free_data frees it.
+/// Except for cells and pairs, the entry belongs to this one object, so it has no colour of its own and free_data frees it.
 /// A class that starts using data must be added here and in free_data; until then it stops here.
 fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
     match class {
@@ -611,6 +612,10 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64) -> u64 {
         .RegExp => { h.marks.value(h.regexps[d].pattern); h.regexps[d].re.heap_bytes() }
         .ArrayBuffer => h.buffers[d].heap_bytes()
         .TypedArray | .DataView => { h.marks.value(h.views[d].buffer); std.mem.size_of<View>() }
+        .Proxy => {
+            Marks.id(mut h.marks.pairs, mut h.marks.gray, h.marks.color, GRAY_PAIR, d.to_u32())
+            0u64
+        }
         .Boolean | .Number | .String | .Symbol | .BigInt | .Date => {
             // The cell is counted and traced when it leaves the gray list.
             Marks.id(mut h.marks.cells, mut h.marks.gray, h.marks.color, GRAY_CELL, d.to_u32())
@@ -636,8 +641,8 @@ fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
         }
         .ArrayBuffer => { h.buffers[d.to_u64()].bytes = []; if !h.stress { h.free_buffers.push(d) } }
         .TypedArray | .DataView => { if !h.stress { h.free_views.push(d) } }
-        // Cells have a colour, so sweep frees this one. Freeing it here too would hand its id out twice.
-        .Boolean | .Number | .String | .Symbol | .BigInt | .Date => {}
+        // Cells and pairs have their own colours and are swept separately.
+        .Boolean | .Number | .String | .Symbol | .BigInt | .Date | .Proxy => {}
         _ => { assert false }
     }
 }

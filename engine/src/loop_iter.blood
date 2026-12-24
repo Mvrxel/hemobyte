@@ -6,8 +6,7 @@ pub fn Vm.loop_open(mut vm: Vm, source: Value, for_in: bool) -> Value needs { hb
     if for_in {
         if source == NULL || source == UNDEF { return UNDEF }
         let owner = vm.to_object(source)?
-        vm.enum_prepare(owner)?
-        return vm.for_in_open(owner) catch { _ => fail vm.full() }
+        return vm.for_in_open(owner)?
     }
     let mark = vm.roots.len()
     defer vm.roots.truncate(mark)
@@ -57,68 +56,81 @@ pub fn Vm.loop_close(mut vm: Vm, record: Value, pending_throw: bool) needs { hb.
 priv const ENUM_KEYS: u8 = 4
 priv const ENUM_DENSE: u8 = 5
 
-priv fn Heap.enum_snapshot(mut h: Heap, owner: Value, seen: Value) -> Value fails { Full } {
-    let keys = h.own_keys(owner.id(), 1)
+priv fn Vm.enum_snapshot(mut vm: Vm, owner: Value, seen: Value) -> Value needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer vm.roots.truncate(mark)
+    vm.root(owner)
+    vm.root(seen)
+    let keys = vm.own_keys(owner, 1)?
     let items: Vec<Value> = [owner, seen]
     for k in keys {
-        if h.find_own(seen.id(), k) is .Some(_) { continue }
-        let _ = h.put_own(seen.id(), k, UNDEF, PF_DATA)?
-        if h.string_index(owner.id(), k) || (h.find_own(owner.id(), k) is .Some(p) && p.flags & PF_ENUM != 0) {
-            items.push(Value.int(k.raw.to_i32()))
-        }
+        // Query every proxy descriptor before shadowing filters out visited keys.
+        let flags = object_flags(mut vm, owner, k)?
+        if vm.heap.find_own(seen.id(), k) is .Some(_) { continue }
+        vm.put(seen, k, UNDEF, PF_DATA)?
+        if flags is .Some(bits) && bits & PF_ENUM != 0 { items.push(Value.int(k.raw.to_i32())) }
     }
-    h.add_array(NULL, move items)?
+    vm.new_array_with(NULL, move items)?
 }
 
-priv fn Vm.for_in_open(mut vm: Vm, owner: Value) -> Value fails { Full } {
+priv fn Vm.for_in_open(mut vm: Vm, owner: Value) -> Value needs { hb.Host } fails { Stop } {
     let o = vm.heap.objs[owner.id().to_u64()]
+    if o.class == .TypedArray && vm.heap.shapes[o.shape.to_u64()].keys.is_empty() {
+        let bound = match vm.heap.view_range(owner) { .Some(r) => r.len, .None => 0u64 }
+        return vm.heap.add_iter(NULL, Iter { target: owner, index: 0, serial: bound, kind: ENUM_DENSE }) catch { _ => fail vm.full() }
+    }
     if o.class == .Array && o.flags & OF_SLOW == 0 && vm.heap.shapes[o.shape.to_u64()].keys.is_empty() {
         let elements = vm.heap.arrays[o.data.to_u64()].view_of()
         let dense = for v in elements { if v == HOLE { break false } } else { true }
         if dense {
             let bound = elements.len()
-            return vm.heap.add_iter(NULL, Iter { target: owner, index: 0, serial: bound, kind: ENUM_DENSE })?
+            return vm.heap.add_iter(NULL, Iter { target: owner, index: 0, serial: bound, kind: ENUM_DENSE }) catch { _ => fail vm.full() }
         }
     }
-    let seen = vm.heap.add_object(.Object, NULL, NO_ID)?
-    let target = vm.heap.enum_snapshot(owner, seen)?
-    vm.heap.add_iter(NULL, Iter { target, index: 2, serial: 0, kind: ENUM_KEYS })?
+    let seen = vm.new_object(.Object, NULL)?
+    let target = vm.enum_snapshot(owner, seen)?
+    vm.heap.add_iter(NULL, Iter { target, index: 2, serial: 0, kind: ENUM_KEYS }) catch { _ => fail vm.full() }
 }
 
-priv fn Vm.enum_prepare(mut vm: Vm, owner: Value) fails { Stop } {
-    match vm.class_of(owner) {
-        .Function => vm.settle(owner.id())?
-        .Proxy => fail vm.unsupported("for-in on Proxy")
-        .TypedArray => fail vm.unsupported("for-in on typed arrays")
-        _ => {}
+// QuickJS probes for an enumerable prototype before walking the chain. Proxies observe both passes.
+priv fn Vm.enum_has_more(mut vm: Vm, owner: Value) -> bool needs { hb.Host } fails { Stop } {
+    let at = owner
+    let hops = 0u32
+    loop {
+        at = object_proto(mut vm, at)?
+        if !at.is_obj() { return false }
+        if vm.class_of(at) == .Proxy {
+            if hops >= vm.limits.native_depth { fail vm.error(.Internal, "stack overflow") }
+            hops += 1
+        }
+        let mark = vm.roots.len()
+        defer vm.roots.truncate(mark)
+        vm.root(at)
+        if !vm.own_keys(at, 5)?.is_empty() { return true }
     }
 }
 
-priv fn Vm.for_in_next(mut vm: Vm, d: u64) -> Option<Value> fails { Stop } {
+priv fn Vm.for_in_next(mut vm: Vm, d: u64) -> Option<Value> needs { hb.Host } fails { Stop } {
     let it = vm.heap.iters[d]
     if it.target == UNDEF { return .None }
     if it.kind == ENUM_DENSE {
         while it.index < it.serial {
             let k = Key { raw: INDEX_BIT | it.index.to_u32() }
             it.index += 1
-            if vm.heap.find_own(it.target.id(), k) is .Some(_) {
+            if vm.heap.element_place(it.target.id(), k) is .Some(_) || vm.heap.find_own(it.target.id(), k) is .Some(_) {
                 vm.heap.iters[d].index = it.index
                 return .Some(vm.key_value(k)?)
             }
         }
         // QuickJS only materializes a fast array's visited set if a prototype has keys.
+        if !vm.enum_has_more(it.target)? { vm.heap.iters[d].target = UNDEF; return .None }
         let parent = vm.proto_of(it.target.id())
-        let proto = parent
-        while proto.is_obj() {
-            vm.enum_prepare(proto)?
-            if !vm.heap.own_keys(proto.id(), 5).is_empty() { break }
-            proto = vm.proto_of(proto.id())
-        }
-        if !proto.is_obj() { vm.heap.iters[d].target = UNDEF; return .None }
+        if !parent.is_obj() { vm.heap.iters[d].target = UNDEF; return .None }
         let seen = vm.new_object(.Object, NULL)?
         for k in vm.heap.own_keys(it.target.id(), 1) { vm.put(seen, k, UNDEF, PF_DATA)? }
-        let target = vm.heap.enum_snapshot(parent, seen) catch { _ => fail vm.full() }
-        it = Iter { target, index: 2, serial: 0, kind: ENUM_KEYS }
+        let target = vm.enum_snapshot(parent, seen)?
+        it = Iter { target, index: 2, serial: 1, kind: ENUM_KEYS }
+        vm.heap.iters[d] = it
     }
     loop {
         let items = vm.heap.objs[it.target.id().to_u64()].data.to_u64()
@@ -126,16 +138,24 @@ priv fn Vm.for_in_next(mut vm: Vm, d: u64) -> Option<Value> fails { Stop } {
         while it.index < vm.heap.arrays[items].len() {
             let k = Key { raw: vm.heap.arrays[items][it.index].as_int().to_u32() }
             it.index += 1
-            if vm.heap.string_index(owner.id(), k) || vm.heap.find_own(owner.id(), k) is .Some(_) {
+            if object_flags(mut vm, owner, k)?.is_some() {
                 vm.heap.iters[d] = it
                 return .Some(vm.key_value(k)?)
             }
         }
-        let proto = vm.proto_of(owner.id())
+        if it.serial == 0 {
+            if !vm.enum_has_more(owner)? { vm.heap.iters[d].target = UNDEF; return .None }
+            it.serial = 1
+        }
+        if vm.class_of(owner) == .Proxy {
+            if it.serial > vm.limits.native_depth.to_u64() { fail vm.error(.Internal, "stack overflow") }
+            it.serial += 1
+        }
+        let proto = object_proto(mut vm, owner)?
         if !proto.is_obj() { vm.heap.iters[d].target = UNDEF; return .None }
-        vm.enum_prepare(proto)?
         let seen = vm.heap.arrays[items][1]
-        it.target = vm.heap.enum_snapshot(proto, seen) catch { _ => fail vm.full() }
+        it.target = vm.enum_snapshot(proto, seen)?
         it.index = 2
+        vm.heap.iters[d] = it
     }
 }

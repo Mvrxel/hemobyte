@@ -18,6 +18,7 @@ fn Vm.settle(mut vm: Vm, id: u32) fails { Stop } {
 }
 /// An own property. String indexes are made on demand.
 fn Vm.own(mut vm: Vm, id: u32, k: Key) -> Option<Prop> fails { Stop } {
+    if vm.heap.objs[id.to_u64()].class == .Proxy { fail vm.unsupported("raw property lookup on Proxy") }
     if vm.heap.objs[id.to_u64()].flags & OF_LAZY != 0u8 && (k == K_LENGTH || k == K_NAME || k == K_PROTOTYPE) { vm.settle(id)? }
     let prop = vm.heap.get_own(id, k) catch { _ => fail vm.full() }
     if prop is .Some(p) && p.value == UNINIT {
@@ -67,11 +68,13 @@ fn Vm.char_at(mut vm: Vm, s: Value, i: u64) -> Value fails { Stop } {
 pub fn Vm.get_from(mut vm: Vm, o: Value, k: Key, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
     let at = o
     while at.is_obj() {
+        if vm.class_of(at) == .Proxy { return vm.proxy_get(at, k, receiver)? }
         if vm.own(at.id(), k)? is .Some(p) {
             if p.flags & PF_ACCESSOR == 0u8 { return p.value }
             let getter = vm.heap.pairs[p.value.id().to_u64()].0
             return if getter == UNDEF { UNDEF } else { vm.call(getter, receiver, [])? }
         }
+        if vm.heap.is_numeric(at.id(), k) { return UNDEF }
         at = vm.proto_of(at.id())
     }
     vm.absent(o, k)?
@@ -91,10 +94,10 @@ fn Vm.absent(mut vm: Vm, o: Value, k: Key) -> Value fails { Stop } {
     UNDEF
 }
 
-/// What an assignment did. None: stored a value. Called: a setter did the work, so what it changed must not be cached.
+/// None: stored in a slot or array. Called: a setter, typed array or proxy handled the write, so do not cache it.
 /// The others say why nothing happened, for strict code.
 @derive(Copy, Eq)
-enum Refusal { None, Called, ReadOnly, Fixed, NoSetter }
+enum Refusal { None, Called, ReadOnly, Fixed, NoSetter, Immutable, Proxy }
 
 /// Assign with `receiver` as the object that gains the property. False when refused.
 pub fn Vm.set_to(mut vm: Vm, o: Value, k: Key, v: Value, receiver: Value) -> bool needs { hb.Host } fails { Stop } { vm.assign(o, k, v, receiver)? is .None | .Called }
@@ -103,6 +106,14 @@ fn Vm.assign(mut vm: Vm, o: Value, k: Key, v: Value, receiver: Value) -> Refusal
     let at = o
     while at.is_obj() {
         if vm.heap.objs[at.id().to_u64()].flags & OF_MODULE != 0 { return .ReadOnly }
+        if vm.class_of(at) == .Proxy { return if vm.proxy_set(at, k, v, receiver)? { .Called } else { .Proxy } }
+        if vm.heap.is_numeric(at.id(), k) {
+            if vm.heap.buffers[vm.view_buffer(at)].immutable { return .Immutable }
+            if at == receiver { vm.store_numeric(at, k, v)?; return .Called }
+            // An index out of range swallows the write, also when only inherited. One in range is like any data property.
+            if vm.heap.element_place(at.id(), k) is .None { return .Called }
+            break
+        }
         if vm.own(at.id(), k)? is .Some(p) {
             if p.flags & PF_ACCESSOR != 0u8 {
                 let setter = vm.heap.pairs[p.value.id().to_u64()].1
@@ -116,7 +127,14 @@ fn Vm.assign(mut vm: Vm, o: Value, k: Key, v: Value, receiver: Value) -> Refusal
         at = vm.proto_of(at.id())
     }
     if !receiver.is_obj() { return .Fixed }
+    if vm.class_of(receiver) == .Proxy { return if vm.proxy_write(receiver, k, v)? { .Called } else { .Proxy } }
     let id = receiver.id()
+    if vm.heap.is_numeric(id, k) {
+        let .Some(e) = vm.heap.element_place(id, k) else { return .Fixed }
+        if e.flags & PF_WRITE == 0u8 { return .ReadOnly }
+        vm.store_numeric(receiver, k, v)?
+        return .Called
+    }
     let flags = PF_DATA
     let present = false
     if at.is_obj() && at == receiver { if vm.own(id, k)? is .Some(p) { flags = p.flags; present = true } }
@@ -153,6 +171,7 @@ fn Vm.set_from(mut vm: Vm, from: Value, k: Key, v: Value, o: Value, strict: bool
     let r = vm.assign(from, k, v, o)?
     if r is .None | .Called || !strict { return r }
     if !o.is_obj() && r == .Fixed { fail vm.error(.Type, "not an object") }
+    if r == .Fixed && vm.heap.is_numeric(o.id(), k) { fail vm.error(.Type, "cannot create numeric index in typed array") }
     vm.refuse(r, k)?
     r
 }
@@ -160,6 +179,8 @@ fn Vm.refuse(mut vm: Vm, r: Refusal, k: Key) fails { Stop } {
     match r {
         .Fixed => { fail vm.error(.Type, "object is not extensible") }
         .NoSetter => { fail vm.error(.Type, "no setter for property") }
+        .Immutable => { fail vm.error(.Type, "ArrayBuffer is immutable") }
+        .Proxy => { fail vm.error(.Type, "proxy: cannot set property") }
         _ => {
             let out = std.bytes.Bytes.new()
             let name = vm.key_value(k)?
@@ -170,8 +191,47 @@ fn Vm.refuse(mut vm: Vm, r: Refusal, k: Key) fails { Stop } {
     }
 }
 
+/// Element i of a typed array as it is now. UNDEF when i is out of range or the view has lost its bytes.
+pub fn Vm.element_get(mut vm: Vm, o: Value, i: u64) -> Value fails { Stop } {
+    if i >= INDEX_BIT.to_u64() { return UNDEF }
+    let .Some(e) = vm.heap.element_place(o.id(), Key { raw: INDEX_BIT | i.to_u32() }) else { return UNDEF }
+    vm.heap.load_element(e.kind, e.buffer, e.at, true) catch { _ => fail vm.full() }
+}
+/// The place in Heap.buffers of the buffer a typed array or DataView looks at.
+@inline fn Vm.view_buffer(vm: Vm, o: Value) -> u64 {
+    vm.heap.objs[vm.heap.views[vm.heap.objs[o.id().to_u64()].data.to_u64()].buffer.id().to_u64()].data.to_u64()
+}
+/// TypedArraySetElement: convert v, which can run JS, then store it if i is in range by then. TypeError, before
+/// converting, when the buffer is immutable.
+pub fn Vm.element_set(mut vm: Vm, o: Value, i: u64, v: Value) needs { hb.Host } fails { Stop } {
+    let kind = vm.heap.views[vm.heap.objs[o.id().to_u64()].data.to_u64()].kind
+    if vm.heap.buffers[vm.view_buffer(o)].immutable { fail vm.error(.Type, "ArrayBuffer is immutable") }
+    let bits = vm.element_bits(kind, v)?
+    if i >= INDEX_BIT.to_u64() { return }
+    if vm.heap.element_place(o.id(), Key { raw: INDEX_BIT | i.to_u32() }) is .Some(e) { vm.heap.store_element(kind, e.buffer, e.at, true, bits) }
+}
+/// Assign to any numeric name of a typed array. v converts even when no element has that name.
+fn Vm.store_numeric(mut vm: Vm, o: Value, k: Key, v: Value) needs { hb.Host } fails { Stop } {
+    vm.element_set(o, if k.raw >= INDEX_BIT { (k.raw - INDEX_BIT).to_u64() } else { std.u64.MAX }, v)?
+}
+/// Object.defineProperty for a numeric name of a typed array. False when k is out of range, or d asks for an attribute
+/// no element has. The checks come before the value converts. An immutable element only accepts the value it has.
+pub fn Vm.define_element(mut vm: Vm, o: Value, k: Key, d: Desc) -> bool needs { hb.Host } fails { Stop } {
+    let .Some(e) = vm.heap.element_place(o.id(), k) else { return false }
+    if !e.allows(d) { return false }
+    if d.has & DH_VALUE == 0u8 { return true }
+    if e.flags & PF_WRITE == 0u8 {
+        let now = vm.heap.load_element(e.kind, e.buffer, e.at, true) catch { _ => fail vm.full() }
+        return vm.heap.same(d.value, now)
+    }
+    vm.store_numeric(o, k, d.value)?
+    true
+}
+
 /// Define an own data property. False when refused.
 pub fn Vm.define(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) -> bool needs { hb.Host } fails { Stop } {
+    if vm.class_of(o) == .Proxy { return vm.proxy_define(o, k, Desc { has: DH_VALUE | PF_DATA, flags, value: v })? }
+    if vm.heap.is_numeric(o.id(), k) { return vm.define_element(o, k, Desc { has: DH_VALUE | PF_DATA, flags, value: v })? }
     vm.settle(o.id())?
     vm.heap.put_own(o.id(), k, v, flags) catch { _ => fail vm.full() }
 }
@@ -179,17 +239,29 @@ pub fn Vm.has(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { St
     let at = o
     while at.is_obj() {
         if vm.heap.objs[at.id().to_u64()].flags & OF_MODULE != 0 { return vm.heap.find_own(at.id(), k) is .Some(_) }
+        if vm.class_of(at) == .Proxy { return vm.proxy_has(at, k)? }
         if vm.own(at.id(), k)? is .Some(_) { return true }
+        if vm.heap.is_numeric(at.id(), k) { return false }
         at = vm.proto_of(at.id())
     }
     false
 }
 pub fn Vm.delete(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
+    if vm.class_of(o) == .Proxy { return vm.proxy_delete(o, k)? }
     vm.settle(o.id())?
     vm.heap.delete_own(o.id(), k) catch { _ => fail vm.full() }
 }
+/// False for a typed array whose length can change: its elements would come and go.
+pub fn Vm.prevent_extensions(mut vm: Vm, o: Value) -> bool needs { hb.Host } fails { Stop } {
+    if vm.class_of(o) == .Proxy { return vm.proxy_prevent_extensions(o)? }
+    if vm.class_of(o) == .TypedArray && vm.heap.buffers[vm.view_buffer(o)].max != NO_MAX { return false }
+    vm.settle(o.id())?
+    vm.heap.prevent_extensions(o.id()) catch { _ => fail vm.full() }
+    true
+}
 /// Own keys in spec order. which: 1 strings, 2 symbols, 4 enumerable only.
 pub fn Vm.own_keys(mut vm: Vm, o: Value, which: u8) -> Vec<Key> needs { hb.Host } fails { Stop } {
+    if vm.class_of(o) == .Proxy { return vm.proxy_keys(o, which)? }
     vm.settle(o.id())?
     vm.heap.own_keys(o.id(), which)
 }
@@ -202,6 +274,7 @@ fn Vm.load_field(mut vm: Vm, o: Value, s: u64) -> Value needs { hb.Host } fails 
     if !o.is_obj() { return vm.get(o, k)? }
     let at = o
     while at.is_obj() {
+        if vm.class_of(at) == .Proxy { return vm.proxy_get(at, k, o)? }
         if vm.own(at.id(), k)? is .Some(p) {
             if p.flags & PF_ACCESSOR != 0u8 { return vm.get_from(at, k, o)? }
             let shape = vm.heap.objs[o.id().to_u64()].shape
@@ -212,6 +285,7 @@ fn Vm.load_field(mut vm: Vm, o: Value, s: u64) -> Value needs { hb.Host } fails 
             }
             return p.value
         }
+        if vm.heap.is_numeric(at.id(), k) { return UNDEF }
         at = vm.proto_of(at.id())
     }
     vm.absent(o, k)?
@@ -220,7 +294,7 @@ fn Vm.load_field(mut vm: Vm, o: Value, s: u64) -> Value needs { hb.Host } fails 
 /// r[a].S = v
 fn Vm.store_field(mut vm: Vm, o: Value, s: u64, v: Value, strict: bool) needs { hb.Host } fails { Stop } {
     let site = vm.sites[s]
-    if !o.is_obj() { return vm.set(o, site.key, v, strict)? }
+    if !o.is_obj() || vm.class_of(o) == .Proxy { return vm.set(o, site.key, v, strict)? }
     let i = o.id().to_u64()
     if vm.heap.objs[i].flags & OF_MODULE != 0 { return vm.set(o, site.key, v, strict)? }
     let before = vm.heap.objs[i].shape

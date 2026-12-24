@@ -36,11 +36,16 @@ UPSTREAM = {
     "math_sum_precise.js": ["stdout"],
     "print_values.js": ["stdout"],
     "proxy_for_in.js": ["stdout"],
+    "proxy_for_in_parent.js": ["stdout"],
+    "proxy_integrity.js": ["stdout"],
     "spread_failed_step.js": ["stdout"],
     "stack_overflow.js": ["error_type"],
     "string_spread.js": ["stdout"],
     "symbol-replace-limit.js": ["stdout"],
     "system_modules.mjs": ["exit", "stdout", "error"],
+    "typed_index_immutable.js": ["stdout"],
+    "typed_index_messages.js": ["stdout"],
+    "view_out_of_bounds.js": ["stdout"],
 }
 
 # A parser that reports a syntax error only when execution reaches the statement.

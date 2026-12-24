@@ -73,6 +73,8 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `bigint_messages.js` | Has its own `BigInt.prototype.toLocaleString` | Inherits it from `Object.prototype`, and words four of these error messages differently |
 | `computed_key_order.js` | Converts the key, then evaluates the value | The reverse, against the specification |
 | `proxy_for_in.js` | Checks each key again before visiting it | Checks once, and also reads the prototype |
+| `proxy_for_in_parent.js` | Probes the parent when own keys run out, skips a deleted key, then visits inherited `c` | Probes earlier, visits the deleted key and can miss `c` |
+| `proxy_integrity.js` | Checks extensibility before listing keys for `isSealed` and `isFrozen` | Checks it after inspecting the descriptors |
 | `stack_overflow.js` | `InternalError` | `RangeError` |
 | `spread_failed_step.js` | A failing iterator step ends spread without calling `return` | Calls `return` |
 | `print_values.js` | `print(-0)` gives `-0`, `print(1n)` gives `1n`, objects are inspected | Uses `ToString`, and stops at a NUL |
@@ -84,6 +86,9 @@ The JSON report holds the outcome, differences, notes and full observation of ev
 | `math_sum_precise.js` | Returns positive infinity when adding 125 ones to `-Number.MAX_VALUE` | Correctly rounds to `-Number.MAX_VALUE` |
 | `symbol-replace-limit.js` | Throws `RangeError` above 65,534 replacement callback arguments, including the position, input and optional groups | Calls the replacement with 65,535 arguments |
 | `system_modules.mjs` | `std` | `qjs:std` |
+| `typed_index_immutable.js` | A typed array on an immutable buffer has read-only elements, and strict writes throw before the value converts | Elements look writable, and strict writes convert the value and are ignored |
+| `typed_index_messages.js` | `NaN` is a numeric name of a typed array, so assigning to it stores nothing; `for-in` lists an inherited index out of range | Stores a property named `NaN`; skips that index. Words several of these errors differently |
+| `view_out_of_bounds.js` | A `DataView` outside its buffer reports length and offset 0, and every stored NaN has the same bits | The getters throw `TypeError`, and a NaN keeps its sign and payload |
 
 Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding, and a block function named `arguments` need not replace the arguments object. Report these separately from agreement with `qjs`.
 

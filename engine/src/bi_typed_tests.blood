@@ -1,0 +1,78 @@
+namespace hb
+
+test "TypedArray: overlapping set reads original bytes even across element sizes" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const a = Uint8Array.of(1, 2, 3, 4, 0, 0, 0, 0);
+            const b = new Uint16Array(a.buffer);
+            b.set(a.subarray(0, 4));
+            const wide = b.join();
+            a.set(b, 3);
+            wide === '1,2,3,4' && a.join() === '1,0,2,1,2,3,4,0'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "overlap", false)? == TRUE
+    }
+}
+
+test "TypedArray: iterator next observes live ranges, ignores shadow length, and stays done" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let b = vm.heap.add_buffer(vm.protos.array_buffer, 6, 12)?
+        vm.root(b)
+        let ctor = vm.protos.typed_ctors[3]
+        let a = vm.construct(ctor, ctor, [b, Value.int(2)])?
+        vm.root(a)
+        vm.constant(a, "length", Value.int(0), PF_DATA)?
+        let it = vm.iter_open(a)?
+        assert vm.iter_next(it)? is .Some(v) && v.as_num() == 0.0
+        vm.heap.resize_buffer(b, 1)?
+        assert (try vm.iter_next(it)) is .Err(.Throw(_))
+        vm.heap.resize_buffer(b, 8)?
+        vm.element_set(a, 1, Value.int(17))?
+        assert vm.iter_next(it)? is .Some(v) && v.as_num() == 17.0
+        vm.heap.resize_buffer(b, 6)?
+        assert vm.iter_next(it)? is .None
+        vm.heap.resize_buffer(b, 10)?
+        assert vm.iter_next(it)? is .None
+        let other = vm.iter_open(a)?
+        let _ = vm.heap.detach_buffer(b)
+        assert (try vm.iter_next(other)) is .Err(.Throw(_))
+    }
+}
+
+test "TypedArray: ephemeral iterated objects, mapper results and BigInts survive collection" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const items = { [Symbol.iterator]() {
+                let i = 0;
+                return { next() { return i < 3 ? {value: {x: ++i}} : {done: true}; } };
+            } };
+            const a = Uint16Array.from(items, (v, i) => ({valueOf() { return v.x * 3 + i; }}));
+            const b = BigInt64Array.from(a, x => BigInt(x)).filter(x => x !== 7n);
+            b.constructor = {get [Symbol.species]() { return BigUint64Array; }};
+            const c = b.map(x => x + 1n).toSorted((x, y) => x > y ? -1 : x < y ? 1 : 0);
+            const d = c.reduce((acc, x) => ({sum: acc.sum + x}), {sum: 0n});
+            c.join() === '12,4' && d.sum === 16n && c instanceof BigUint64Array
+        "#
+        assert vm.eval(std.bytes.of_str(src), "gc", false)? == TRUE
+    }
+}
+
+test "TypedArray: same-kind copies preserve noncanonical NaN and negative zero bits" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const u = Uint32Array.of(0, 0x7fc01122, 0x80000000, 0xffc03344, 0);
+            const f = new Float32Array(u.buffer, 4, 3);
+            const a = new Float32Array(f), b = f.slice(), c = new Float32Array(3);
+            c.set(f);
+            const raw = x => new Uint32Array(x.buffer).join();
+            const expected = u.subarray(1, 4).join();
+            raw(a) === expected && raw(b) === expected && raw(c) === expected &&
+                raw(f.toReversed()) === u.subarray(1, 4).toReversed().join()
+        "#
+        assert vm.eval(std.bytes.of_str(src), "bits", false)? == TRUE
+    }
+}

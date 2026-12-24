@@ -1,0 +1,85 @@
+/// DataView. Native family 19.
+namespace hb
+
+priv const VIEW_ID: u16 = 19u16 << 8
+priv const VIEW_GET: u16 = 16   // plus a position in VIEW_ELEMENTS
+priv const VIEW_SET: u16 = 32
+priv const VIEW_ELEMENTS: [(str, ViewKind); 11] = [
+    ("Int8", .Int8), ("Uint8", .Uint8), ("Int16", .Int16), ("Uint16", .Uint16), ("Int32", .Int32), ("Uint32", .Uint32)
+    ("BigInt64", .BigInt64), ("BigUint64", .BigUint64), ("Float16", .Float16), ("Float32", .Float32), ("Float64", .Float64)
+]
+
+pub fn view_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.new_object(.Object, vm.protos.object)?
+    vm.protos.data_view = proto
+    vm.accessor(proto, "buffer", VIEW_ID | 1, .None)?
+    vm.accessor(proto, "byteLength", VIEW_ID | 2, .None)?
+    vm.accessor(proto, "byteOffset", VIEW_ID | 3, .None)?
+    for i in 0..VIEW_ELEMENTS.len() { vm.native(proto, "get${VIEW_ELEMENTS[i].0}", 1, VIEW_ID | VIEW_GET | i.to_u16())? }
+    for i in 0..VIEW_ELEMENTS.len() { vm.native(proto, "set${VIEW_ELEMENTS[i].0}", 2, VIEW_ID | VIEW_SET | i.to_u16())? }
+    let _ = vm.constructor("DataView", 1, VIEW_ID, proto)?
+    vm.tag(proto, "DataView")?
+}
+
+priv fn view_new(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "must be called with new") }
+    let buffer = vm.arg(c, 0)
+    let b = vm.buffer_data(buffer)?
+    let offset = vm.to_index(vm.arg(c, 1))?
+    vm.buffer_attached(b)?
+    let end = vm.heap.buffers[b].bytes.len()
+    if offset > end { fail vm.error(.Range, "invalid byteOffset") }
+    let length = if vm.heap.buffers[b].max == NO_MAX { end - offset } else { TRACKS }
+    if vm.arg(c, 2) != UNDEF {
+        length = vm.to_index(vm.arg(c, 2))?
+        if length > end - offset { fail vm.error(.Range, "invalid byteLength") }
+    }
+    let fallback = vm.protos.data_view
+    let proto = vm.new_proto(c.new_target, fallback)?
+    // Both conversions and the prototype getter can have detached or resized the buffer.
+    vm.buffer_attached(b)?
+    let view = vm.heap.add_view(.DataView, proto, View { buffer, offset, length, kind: .Bytes }) catch { _ => fail vm.full() }
+    if vm.heap.view_range(view) is .None { fail vm.error(.Range, "invalid byteOffset or byteLength") }
+    view
+}
+
+/// Precondition: v is a TypedArray or DataView.
+priv fn Vm.view_data(vm: Vm, v: Value) -> View { vm.heap.views[vm.heap.objs[v.id().to_u64()].data.to_u64()] }
+
+/// Where this view's element at byte pos starts, as (buffer, at). Good until the next call that can run JS.
+priv fn view_place(mut vm: Vm, this: Value, pos: u64, kind: ViewKind) -> (u64, u64) fails { Stop } {
+    let view = vm.view_data(this)
+    vm.buffer_attached(vm.buffer_data(view.buffer)?)?
+    let range = vm.heap.view_range(this)
+    // QuickJS checks pos against the length the view was given before it checks the view against its buffer.
+    let length = if view.length != TRACKS { view.length } else if range is .Some(r) { r.len } else { 0 }
+    if pos + kind.width() > length { fail vm.error(.Range, "out of bound") }
+    let .Some(r) = range else { fail vm.error(.Type, "out of bound") }
+    (r.buffer, r.from + pos)
+}
+
+pub fn view_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 { return view_new(mut vm, c)? }
+    let method = index >= VIEW_GET.to_u8()
+    if vm.class_of(c.this) != .DataView { fail vm.error(.Type, if method { "DataView object expected" } else { "not a DataView" }) }
+    if !method {
+        let view = vm.view_data(c.this)
+        if index == 1 { return view.buffer }
+        let .Some(r) = vm.heap.view_range(c.this) else { return Value.int(0) }
+        return Value.num((if index == 2 { r.len } else { view.offset }).to_f64())
+    }
+    let kind = VIEW_ELEMENTS[(index & 15).to_u64()].1
+    let set = index >= VIEW_SET.to_u8()
+    if set { vm.buffer_mutable(vm.buffer_data(vm.view_data(c.this).buffer)?)? }
+    let pos = vm.to_index(vm.arg(c, 0))?
+    if !set {
+        let little = vm.truthy(vm.arg(c, 1))
+        let (buffer, at) = view_place(mut vm, c.this, pos, kind)?
+        return vm.heap.load_element(kind, buffer, at, little) catch { _ => fail vm.full() }
+    }
+    let bits = vm.element_bits(kind, vm.arg(c, 1))?
+    let little = vm.truthy(vm.arg(c, 2))
+    let (buffer, at) = view_place(mut vm, c.this, pos, kind)?
+    vm.heap.store_element(kind, buffer, at, little, bits)
+    UNDEF
+}

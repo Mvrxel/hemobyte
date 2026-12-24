@@ -1,0 +1,533 @@
+/// Family 20. All twelve concrete prototypes inherit the same methods and accessors.
+namespace hb
+
+priv const TYPED: u16 = 20u16 << 8
+priv const TYPED_KINDS: [(str, ViewKind); 12] = [
+    ("Int8Array", .Int8), ("Uint8Array", .Uint8), ("Uint8ClampedArray", .Uint8C)
+    ("Int16Array", .Int16), ("Uint16Array", .Uint16), ("Int32Array", .Int32), ("Uint32Array", .Uint32)
+    ("BigInt64Array", .BigInt64), ("BigUint64Array", .BigUint64)
+    ("Float16Array", .Float16), ("Float32Array", .Float32), ("Float64Array", .Float64)
+]
+
+@derive(Copy, Eq)
+priv enum TypedOp {
+    Length, At, With, Buffer, ByteLength, ByteOffset, Set, Values, Keys, Entries, CopyWithin
+    Every, Some, ForEach, Map, Filter, Reduce, ReduceRight, Fill, Find, FindIndex, FindLast, FindLastIndex
+    Reverse, ToReversed, Slice, Subarray, Sort, ToSorted, Join, ToLocaleString, IndexOf, LastIndexOf, Includes
+}
+
+// 0..12 are constructor indices, 12..16 are the abstract constructor, from, of and @@toStringTag.
+priv const TYPED_OPS: [(str, u32, TypedOp); 34] = [
+    ("length", 0, .Length), ("at", 1, .At), ("with", 2, .With), ("buffer", 0, .Buffer)
+    ("byteLength", 0, .ByteLength), ("byteOffset", 0, .ByteOffset), ("set", 1, .Set)
+    ("values", 0, .Values), ("keys", 0, .Keys), ("entries", 0, .Entries), ("copyWithin", 2, .CopyWithin)
+    ("every", 1, .Every), ("some", 1, .Some), ("forEach", 1, .ForEach), ("map", 1, .Map), ("filter", 1, .Filter)
+    ("reduce", 1, .Reduce), ("reduceRight", 1, .ReduceRight), ("fill", 1, .Fill), ("find", 1, .Find)
+    ("findIndex", 1, .FindIndex), ("findLast", 1, .FindLast), ("findLastIndex", 1, .FindLastIndex)
+    ("reverse", 0, .Reverse), ("toReversed", 0, .ToReversed), ("slice", 2, .Slice), ("subarray", 2, .Subarray)
+    ("sort", 1, .Sort), ("toSorted", 1, .ToSorted), ("join", 1, .Join), ("toLocaleString", 0, .ToLocaleString)
+    ("indexOf", 1, .IndexOf), ("lastIndexOf", 1, .LastIndexOf), ("includes", 1, .Includes)
+]
+
+fn ViewKind.typed_index(kind: ViewKind) -> u64 {
+    assert kind != .Bytes
+    let i = 0u64
+    while TYPED_KINDS[i].1 != kind { i += 1 }
+    i
+}
+
+priv fn ViewKind.typed_big(kind: ViewKind) -> bool { kind is .BigInt64 | .BigUint64 }
+
+// Unlike Vm.constructor the abstract constructor isn't global. Concrete constructors inherit
+// from it instead of Function.prototype, and put BYTES_PER_ELEMENT before prototype.
+priv fn Vm.typed_link(mut vm: Vm, ctor: Value, proto: Value) fails { Stop } {
+    let id = ctor.id().to_u64()
+    vm.heap.objs[id].flags = vm.heap.objs[id].flags | OF_CTOR
+    vm.put(ctor, K_PROTOTYPE, proto, 0)?
+    vm.put(proto, K_CONSTRUCTOR, ctor, PF_METHOD)?
+}
+
+pub fn typed_install(mut vm: Vm) fails { Stop } {
+    let base = vm.native_value("TypedArray", 0, TYPED | 12)?
+    vm.native(base, "from", 1, TYPED | 13)?
+    vm.native(base, "of", 0, TYPED | 14)?
+    vm.species(base)?
+    let shared = vm.new_object(.Object, vm.protos.object)?
+    for i in 0..TYPED_OPS.len() {
+        let (name, arity, op) = TYPED_OPS[i]
+        let id = TYPED + 16 + i.to_u16()
+        if op is .Length | .Buffer | .ByteLength | .ByteOffset {
+            vm.accessor(shared, name, id, .None)?
+        } else {
+            let method = vm.native_value(name, arity, id)?
+            vm.constant(shared, name, method, PF_METHOD)?
+            if op == .Values { vm.symbol_value(shared, K_ITERATOR, method, PF_METHOD)? }
+        }
+    }
+    let tag = vm.native_value("get [Symbol.toStringTag]", 0, TYPED | 15)?
+    let _ = vm.heap.put_accessor(shared.id(), K_TO_STRING_TAG, tag, UNDEF, PF_CONFIG) catch { _ => fail vm.full() }
+    vm.typed_link(base, shared)?
+    let .Some(string) = vm.heap.find_own(vm.protos.array.id(), K_TO_STRING) else { fail vm.error(.Internal, "missing Array.prototype.toString") }
+    vm.put(shared, K_TO_STRING, string.value, PF_METHOD)?
+    for i in 0..TYPED_KINDS.len() {
+        let (name, kind) = TYPED_KINDS[i]
+        let proto = vm.new_object(.Object, shared)?
+        let ctor = vm.native_value(name, 3, TYPED | i.to_u16())?
+        let _ = vm.heap.set_proto(ctor.id(), base) catch { _ => fail vm.full() }
+        let size = Value.int(kind.width().to_i32())
+        vm.constant(ctor, "BYTES_PER_ELEMENT", size, 0)?
+        vm.constant(proto, "BYTES_PER_ELEMENT", size, 0)?
+        if kind == .Uint8 {
+            vm.native(ctor, "fromBase64", 1, TYPED | 64)?
+            vm.native(ctor, "fromHex", 1, TYPED | 65)?
+            vm.native(proto, "toBase64", 0, TYPED | 66)?
+            vm.native(proto, "toHex", 0, TYPED | 67)?
+            vm.native(proto, "setFromBase64", 1, TYPED | 68)?
+            vm.native(proto, "setFromHex", 1, TYPED | 69)?
+        }
+        vm.typed_link(ctor, proto)?
+        vm.protos.typed[i] = proto
+        vm.protos.typed_ctors[i] = ctor
+        vm.global(name, ctor)?
+    }
+}
+
+/// The receiver check must precede the arena lookup. A view's metadata is immutable;
+/// its live range, unlike the metadata, must be fetched again after JS can run.
+fn Vm.typed_view(mut vm: Vm, o: Value) -> View fails { Stop } {
+    if vm.class_of(o) != .TypedArray { fail vm.error(.Type, "not a TypedArray") }
+    vm.heap.views[vm.heap.objs[o.id().to_u64()].data.to_u64()]
+}
+
+fn Vm.typed_range(mut vm: Vm, o: Value) -> ViewRange fails { Stop } {
+    let .Some(r) = vm.heap.view_range(o) else { fail vm.error(.Type, "ArrayBuffer is detached or resized") }
+    r
+}
+
+priv fn Vm.typed_new(mut vm: Vm, proto: Value, kind: ViewKind, length: u64) -> Value fails { Stop } {
+    if length > MAX_BUFFER / kind.width() { fail vm.error(.Range, "invalid array buffer length") }
+    let buffer = vm.heap.add_buffer(vm.protos.array_buffer, length * kind.width(), NO_MAX) catch { _ => fail vm.full() }
+    let view = View { buffer, offset: 0, length, kind }
+    vm.heap.add_view(.TypedArray, proto, view) catch { _ => fail vm.full() }
+}
+
+priv fn Vm.typed_buffer(mut vm: Vm, c: Call, proto: Value, kind: ViewKind) -> Value needs { hb.Host } fails { Stop } {
+    let buffer = vm.arg(c, 0)
+    let width = kind.width()
+    let offset = vm.to_index(vm.arg(c, 1))?
+    if offset % width != 0 { fail vm.error(.Range, "invalid offset") }
+    let size = vm.arg(c, 2)
+    let length = if size == UNDEF { TRACKS } else { vm.to_index(size)? }
+    let id = vm.buffer_data(buffer)?
+    vm.buffer_attached(id)?
+    let end = vm.heap.buffers[id].bytes.len()
+    if length == TRACKS {
+        if offset > end { fail vm.error(.Range, "invalid offset") }
+        if vm.heap.buffers[id].max == NO_MAX {
+            if end % width != 0 { fail vm.error(.Range, "invalid length") }
+            length = (end - offset) / width
+        }
+    } else if offset + length * width > end { fail vm.error(.Range, "invalid length") }
+    let view = View { buffer, offset, length, kind }
+    vm.heap.add_view(.TypedArray, proto, view) catch { _ => fail vm.full() }
+}
+
+priv fn Vm.typed_constructor(mut vm: Vm, c: Call, i: u64) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "must be called with new") }
+    let src = vm.arg(c, 0)
+    let kind = TYPED_KINDS[i].1
+    let fallback = vm.protos.typed[i]
+    if !src.is_obj() {
+        let n = vm.to_index(src)?
+        let proto = vm.new_proto(c.new_target, fallback)?
+        return vm.typed_new(proto, kind, n)?
+    }
+    let proto = vm.new_proto(c.new_target, fallback)?
+    vm.root(proto)
+    match vm.class_of(src) {
+        .ArrayBuffer => vm.typed_buffer(c, proto, kind)?
+        .TypedArray => {
+            let n = vm.typed_range(src)?.len
+            let out = vm.typed_new(proto, kind, n)?
+            // Unlike set, the typed-array constructor rejects mixed content even at length zero.
+            if vm.typed_view(src)?.kind.typed_big() != kind.typed_big() {
+                fail vm.error(.Type, "Cannot mix BigInt and other types, use explicit conversions")
+            }
+            vm.typed_copy(out, 0, src, 0, n, false)?
+            out
+        }
+        _ => {
+            let (items, n) = vm.typed_items(src)?
+            let out = vm.typed_new(proto, kind, n)?
+            vm.root(out)
+            vm.typed_write_items(out, 0, items, n, UNDEF, UNDEF)?
+            out
+        }
+    }
+}
+
+/// Iterables are exhausted before allocating the result or running any mapper. Array-like
+/// sources, in contrast, read each element only when that element is about to be converted.
+priv fn Vm.typed_items(mut vm: Vm, src: Value) -> (Value, u64) needs { hb.Host } fails { Stop } {
+    let method = vm.iter_method(src)?
+    if method == UNDEF {
+        let o = vm.to_object(src)?
+        vm.root(o)
+        return (o, vm.array_len(o)?)
+    }
+    let it = vm.iter_open_with(src, method)?
+    let items = vm.new_array([])?
+    vm.root(items)
+    let n = 0u64
+    let mark = vm.roots.len()
+    while vm.iter_next(it)? is .Some(v) {
+        vm.root(v)
+        let key = vm.array_index_key(n)?
+        let ok = vm.define(items, key, v, PF_DATA) catch { e => fail vm.iter_close_throw(it, e) }
+        if !ok { fail vm.error(.Type, "cannot define array element") }
+        vm.roots.truncate(mark)
+        n += 1
+    }
+    (items, n)
+}
+
+priv fn Vm.typed_write_items(mut vm: Vm, out: Value, offset: u64, items: Value, len: u64, map: Value, this: Value) needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    for i in 0..len {
+        let key = vm.array_index_key(i)?
+        let v = vm.get(items, key)?
+        vm.root(v)
+        if map != UNDEF {
+            v = vm.call(map, this, [v, Value.num(i.to_f64())])?
+            vm.root(v)
+        }
+        vm.element_set(out, offset + i, v)?
+        vm.roots.truncate(mark)
+    }
+}
+
+/// The constructor can be arbitrary JS. Validate the returned *internal* length, never a
+/// user-defined length property, and keep the new receiver rooted for the caller's writes.
+priv fn Vm.typed_create(mut vm: Vm, ctor: Value, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
+    let out = vm.construct(ctor, ctor, args)?
+    vm.root(out)
+    let _ = vm.typed_view(out)?
+    let r = vm.typed_range(out)?
+    // Only subarray passes a buffer and offset instead of a length. It never writes.
+    if args.len() == 1 {
+        vm.buffer_mutable(r.buffer)?
+        if r.len < args[0].as_num().to_u64() { fail vm.error(.Type, "TypedArray length is too small") }
+    }
+    out
+}
+
+priv fn Vm.typed_static(mut vm: Vm, c: Call, from: bool) -> Value needs { hb.Host } fails { Stop } {
+    // QuickJS checks constructability at the actual construction, after collecting from's items.
+    if from {
+        let map = vm.arg(c, 1)
+        if map != UNDEF && !vm.is_callable(map) { fail vm.error(.Type, "not a function") }
+        let (items, n) = vm.typed_items(vm.arg(c, 0))?
+        let out = vm.typed_create(c.this, [Value.num(n.to_f64())])?
+        vm.typed_write_items(out, 0, items, n, map, vm.arg(c, 2))?
+        return out
+    }
+    let out = vm.typed_create(c.this, [Value.num(c.argc.to_f64())])?
+    for i in 0..c.argc { vm.element_set(out, i.to_u64(), vm.arg(c, i))? }
+    out
+}
+
+priv fn Vm.typed_species(mut vm: Vm, o: Value, kind: ViewKind, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
+    let fallback = vm.protos.typed_ctors[kind.typed_index()]
+    let ctor = vm.species_constructor(o, fallback)?
+    // QuickJS converts each value on write. A mapper can produce BigInts for a BigInt species.
+    vm.typed_create(ctor, args)?
+}
+
+/// No JS in this loop. set and copyWithin read the original elements even on overlap;
+/// slice with an aliasing species constructor explicitly copies forward instead.
+priv fn Vm.typed_copy(mut vm: Vm, out: Value, to: u64, src: Value, from: u64, count: u64, slice: bool) fails { Stop } {
+    if count == 0 { return }
+    let input = vm.typed_view(src)?.kind
+    let output = vm.typed_view(out)?.kind
+    if input.typed_big() != output.typed_big() {
+        fail vm.error(.Type, if input.typed_big() { "cannot convert bigint to number" } else { "cannot convert to bigint" })
+    }
+    let s = vm.typed_range(src)?
+    let d = vm.typed_range(out)?
+    assert from + count <= s.len && to + count <= d.len
+    let start = s.from + from * input.width()
+    let end = start + count * input.width()
+    let dest = d.from + to * output.width()
+    let overlap = !slice && s.buffer == d.buffer && dest < end && start < dest + count * output.width()
+    let reverse = overlap && dest > start
+    let snapshot: Vec<u8> = if overlap && input.width() != output.width() {
+        vm.charge(end - start)?
+        vm.heap.buffers[s.buffer].bytes[start..end].to_vec()
+    } else { [] }
+    for k in 0..count {
+        let i = if reverse { count - k - 1 } else { k }
+        let pos = i * input.width()
+        let bits = if snapshot.is_empty() { load_bits(vm.heap.buffers[s.buffer].bytes, start + pos, input, true) }
+            else { load_bits(snapshot, pos, input, true) }
+        // Preserve the exact encoding for identical types (including NaN payloads).
+        // Both BigInt kinds truncate to the same low 64 bits.
+        if input != output && !input.typed_big() {
+            let v = vm.heap.element_value(input, bits) catch { _ => fail vm.full() }
+            bits = number_bits(output, v.as_num())
+        }
+        vm.heap.store_element(output, d.buffer, dest + i * output.width(), true, bits)
+    }
+}
+
+priv fn Vm.typed_set(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let off = vm.to_integer(vm.arg(c, 1))?
+    if off < 0.0 { fail vm.error(.Range, "invalid array length") }
+    // A source length getter may shrink the destination. The range check uses the
+    // initial length, but every subsequent store rechecks the live view after conversion.
+    let len = vm.typed_range(c.this)?.len
+    let src = vm.to_object(vm.arg(c, 0))?
+    vm.root(src)
+    let typed = vm.class_of(src) == .TypedArray
+    let n = if typed { vm.typed_range(src)?.len } else { vm.array_len(src)? }
+    if n > len || off > (len - n).to_f64() { fail vm.error(.Range, "invalid array length") }
+    if typed { vm.typed_copy(c.this, off.to_u64(), src, 0, n, false)? }
+    else { vm.typed_write_items(c.this, off.to_u64(), src, n, UNDEF, UNDEF)? }
+    UNDEF
+}
+
+priv fn Vm.typed_part(mut vm: Vm, c: Call, view: View, sub: bool) -> Value needs { hb.Host } fails { Stop } {
+    let len = if vm.heap.view_range(c.this) is .Some(r) { r.len }
+        else if sub { 0u64 } else { fail vm.error(.Type, "ArrayBuffer is detached or resized") }
+    let start = vm.array_bound(vm.arg(c, 0), len, 0)?
+    let end = vm.array_bound(vm.arg(c, 1), len, len)?
+    let n = std.num.max(start, end) - start
+    let size = Value.num(n.to_f64())
+    if sub {
+        let offset = Value.num((view.offset + start * view.kind.width()).to_f64())
+        if view.length == TRACKS && vm.arg(c, 1) == UNDEF {
+            return vm.typed_species(c.this, view.kind, [view.buffer, offset])?
+        }
+        return vm.typed_species(c.this, view.kind, [view.buffer, offset, size])?
+    }
+    let out = vm.typed_species(c.this, view.kind, [size])?
+    if n != 0 {
+        let now = vm.typed_range(c.this)?.len
+        if now > start { vm.typed_copy(out, 0, c.this, start, std.num.min(n, now - start), true)? }
+    }
+    out
+}
+
+priv fn Vm.typed_mutate(mut vm: Vm, c: Call, kind: ViewKind, len: u64, fill: bool) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    let first = if fill { vm.element_bits(kind, arg)? } else { vm.array_bound(arg, len, 0)? }
+    let from = vm.array_bound(vm.arg(c, 1), len, 0)?
+    let end = vm.array_bound(vm.arg(c, 2), len, len)?
+    let r = vm.typed_range(c.this)?
+    let stop = std.num.min(end, r.len)
+    if fill {
+        for i in from..stop { vm.heap.store_element(kind, r.buffer, r.from + i * kind.width(), true, first) }
+    } else if from < stop && first < r.len {
+        let n = std.num.min(stop - from, std.num.min(len, r.len) - first)
+        vm.typed_copy(c.this, first, c.this, from, n, false)?
+    }
+    c.this
+}
+
+priv fn Vm.typed_with(mut vm: Vm, c: Call, kind: ViewKind, len: u64) -> Value needs { hb.Host } fails { Stop } {
+    let index = vm.array_relative(vm.arg(c, 0), len)?
+    let bits = vm.element_bits(kind, vm.arg(c, 1))?
+    let now = if vm.heap.view_range(c.this) is .Some(r) { r.len } else { 0u64 }
+    if index < 0.0 || index >= now.to_f64() { fail vm.error(.Range, "invalid array index") }
+    let proto = vm.protos.typed[kind.typed_index()]
+    let out = vm.typed_new(proto, kind, len)?
+    vm.root(out)
+    vm.typed_copy(out, 0, c.this, 0, std.num.min(now, len), false)?
+    // When the source shrinks during coercion, missing elements convert from undefined.
+    if now < len {
+        let missing = vm.element_bits(kind, UNDEF)?
+        let r = vm.typed_range(out)?
+        for i in now..len { vm.heap.store_element(kind, r.buffer, i * kind.width(), true, missing) }
+    }
+    if index < len.to_f64() {
+        let r = vm.typed_range(out)?
+        vm.heap.store_element(kind, r.buffer, index.to_u64() * kind.width(), true, bits)
+    }
+    out
+}
+
+priv fn Vm.typed_reverse(mut vm: Vm, o: Value, kind: ViewKind, len: u64, copy: bool) -> Value fails { Stop } {
+    let proto = vm.protos.typed[kind.typed_index()]
+    let out = if copy { vm.typed_new(proto, kind, len)? } else { o }
+    let src = vm.typed_range(o)?
+    let dst = vm.typed_range(out)?
+    let count = if copy { len } else { len / 2 }
+    for i in 0..count {
+        let a = src.from + i * kind.width()
+        let b = dst.from + (len - i - 1) * kind.width()
+        let x = load_bits(vm.heap.buffers[src.buffer].bytes, a, kind, true)
+        if !copy {
+            let y = load_bits(vm.heap.buffers[src.buffer].bytes, b, kind, true)
+            vm.heap.store_element(kind, src.buffer, a, true, y)
+        }
+        vm.heap.store_element(kind, dst.buffer, b, true, x)
+    }
+    out
+}
+
+/// Snapshot only the length. Each callback observes the current element, even when an
+/// earlier callback detached the buffer and every remaining element is now undefined.
+priv fn Vm.typed_visit(mut vm: Vm, c: Call, kind: ViewKind, len: u64, op: TypedOp) -> Value needs { hb.Host } fails { Stop } {
+    let f = vm.arg(c, 0)
+    let second = vm.arg(c, 1)
+    if !vm.is_callable(f) { fail vm.error(.Type, "not a function") }
+    let reverse = op is .ReduceRight | .FindLast | .FindLastIndex
+    let reduce = op is .Reduce | .ReduceRight
+    let result = match op {
+        .Map => vm.typed_species(c.this, kind, [Value.num(len.to_f64())])?
+        .Reduce | .ReduceRight => if c.argc >= 2 { second } else { HOLE }
+        .Every => TRUE
+        .Some => FALSE
+        .FindIndex | .FindLastIndex => Value.int(-1)
+        _ => UNDEF
+    }
+    let kept: Vec<Value> = []
+    let mark = vm.roots.len()
+    for k in 0..len {
+        let i = if reverse { len - k - 1 } else { k }
+        let index = Value.num(i.to_f64())
+        let v = vm.element_get(c.this, i)?
+        vm.root(v)
+        if reduce {
+            result = if result == HOLE { v } else { vm.call(f, UNDEF, [result, v, index, c.this])? }
+            vm.roots.truncate(mark)
+            vm.root(result)
+            continue
+        }
+        let next = vm.call(f, second, [v, index, c.this])?
+        match op {
+            .Map => { vm.root(next); vm.element_set(result, i, next)? }
+            .Filter => if vm.truthy(next) {
+                vm.charge(8)?
+                kept.push(v)
+                if v.is_big() { mark += 1 }
+            }
+            .Every => if !vm.truthy(next) { return FALSE }
+            .Some => if vm.truthy(next) { return TRUE }
+            .Find | .FindLast => if vm.truthy(next) { return v }
+            .FindIndex | .FindLastIndex => if vm.truthy(next) { return index }
+            _ => {}
+        }
+        vm.roots.truncate(mark)
+    }
+    if result == HOLE { fail vm.error(.Type, "empty array") }
+    if op == .Filter {
+        result = vm.typed_species(c.this, kind, [Value.num(kept.len().to_f64())])?
+        for i in 0..kept.len() { vm.element_set(result, i, kept[i])? }
+    }
+    result
+}
+
+/// Numeric, with -0 before +0 and NaNs last. Equal elements retain their original order.
+priv fn Vm.typed_order(vm: Vm, a: Value, b: Value) -> std.Ordering {
+    if a.is_big() { return vm.heap.big(a).cmp(vm.heap.big(b)) }
+    let x = a.as_num()
+    let y = b.as_num()
+    if x.is_nan() { return if y.is_nan() { .Equal } else { .Greater } }
+    if y.is_nan() || x < y { return .Less }
+    if x > y { return .Greater }
+    if x == 0.0 { return y.to_bits().cmp(x.to_bits()) }
+    .Equal
+}
+
+priv fn Vm.typed_sort(mut vm: Vm, c: Call, kind: ViewKind, len: u64, copy: bool) -> Value needs { hb.Host } fails { Stop } {
+    let cmp = vm.arg(c, 0)
+    let proto = vm.protos.typed[kind.typed_index()]
+    let out = if copy { vm.typed_new(proto, kind, len)? } else { c.this }
+    vm.root(out)
+    // Keep raw encodings alongside JS values: a sort need not canonicalize NaN payloads.
+    let src = vm.typed_range(c.this)?
+    vm.charge(len * 16)?
+    let elements: Vec<(Value, u64)> = []
+    for i in 0..len {
+        let bits = load_bits(vm.heap.buffers[src.buffer].bytes, src.from + i * kind.width(), kind, true)
+        let value = vm.heap.element_value(kind, bits) catch { _ => fail vm.full() }
+        if value.is_big() { vm.root(value) }
+        elements.push((value, bits))
+    }
+    let mark = vm.roots.len()
+    elements.sort_by { a, b =>
+        if cmp == UNDEF { vm.typed_order(a.0, b.0) } else {
+            let v = vm.call(cmp, UNDEF, [a.0, b.0])?
+            vm.root(v)
+            let d = vm.to_number(v)?
+            vm.roots.truncate(mark)
+            if d < 0.0 { std.Ordering.Less } else if d > 0.0 { .Greater } else { .Equal }
+        }
+    }?
+    if vm.heap.view_range(out) is .Some(r) {
+        for i in 0..std.num.min(len, r.len) {
+            vm.heap.store_element(kind, r.buffer, r.from + i * kind.width(), true, elements[i].1)
+        }
+    }
+    out
+}
+
+pub fn typed_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index < 12 { return vm.typed_constructor(c, index.to_u64())? }
+    if index == 12 { fail vm.error(.Type, "cannot be called") }
+    if index == 13 || index == 14 { return vm.typed_static(c, index == 13)? }
+    if index >= 64 && index <= 69 { return typed_bytes_call(mut vm, index, c)? }
+    let o = c.this
+    if index == 15 {
+        if vm.class_of(o) != .TypedArray { return UNDEF }
+        let kind = vm.typed_view(o)?.kind
+        return vm.new_text(.Latin1(std.bytes.of_str(TYPED_KINDS[kind.typed_index()].0)))?
+    }
+    let i = (index - 16).to_u64()
+    if i >= TYPED_OPS.len() { fail vm.unsupported("TypedArray function") }
+    let op = TYPED_OPS[i].2
+    let arg = vm.arg(c, 0)
+    if op == .Sort && arg != UNDEF && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+    let view = vm.typed_view(o)?
+    let kind = view.kind
+    if op is .Set | .Fill | .CopyWithin | .Reverse | .Sort {
+        let id = vm.buffer_data(view.buffer)?
+        vm.buffer_mutable(id)?
+    }
+    match op {
+        .Buffer => return view.buffer
+        .Length | .ByteLength | .ByteOffset => {
+            let .Some(r) = vm.heap.view_range(o) else { return Value.int(0) }
+            let n = if op == .ByteOffset { r.from } else if op == .ByteLength { r.len * kind.width() } else { r.len }
+            return Value.num(n.to_f64())
+        }
+        .Set => return vm.typed_set(c)?
+        .Slice | .Subarray => return vm.typed_part(c, view, op == .Subarray)?
+        _ => {}
+    }
+    let .Some(r) = vm.heap.view_range(o) else {
+        fail vm.error(.Type, if op is .At | .With { "ArrayBuffer is detached" } else { "ArrayBuffer is detached or resized" })
+    }
+    let len = r.len
+    if op == .ToSorted && arg != UNDEF && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+    match op {
+        .At => {
+            let n = vm.array_relative(arg, len)?
+            if n < 0.0 || n >= len.to_f64() { UNDEF } else { vm.element_get(o, n.to_u64())? }
+        }
+        .With => vm.typed_with(c, kind, len)?
+        .Keys => iterator_call(mut vm, 0, c)?
+        .Values => iterator_call(mut vm, 1, c)?
+        .Entries => iterator_call(mut vm, 2, c)?
+        .Join | .ToLocaleString => vm.array_join(o, len, arg, op == .ToLocaleString)?
+        .IndexOf => vm.array_search(o, len, c, .IndexOf)?
+        .LastIndexOf => vm.array_search(o, len, c, .LastIndexOf)?
+        .Includes => vm.array_search(o, len, c, .Includes)?
+        .Fill | .CopyWithin => vm.typed_mutate(c, kind, len, op == .Fill)?
+        .Reverse | .ToReversed => vm.typed_reverse(o, kind, len, op == .ToReversed)?
+        .Sort | .ToSorted => vm.typed_sort(c, kind, len, op == .ToSorted)?
+        .Every | .Some | .ForEach | .Map | .Filter | .Reduce | .ReduceRight |
+        .Find | .FindIndex | .FindLast | .FindLastIndex => vm.typed_visit(c, kind, len, op)?
+        _ => fail vm.unsupported("TypedArray method")
+    }
+}

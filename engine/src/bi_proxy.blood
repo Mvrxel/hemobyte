@@ -1,0 +1,317 @@
+/// Proxy and Proxy.revocable, native family 21. The proxy has no ordinary own storage.
+namespace hb
+
+priv const PROXY_ID: u16 = 21u16 << 8u16
+
+pub fn proxy_install(mut vm: Vm) fails { Stop } {
+    // Proxy is a constructor without a .prototype property.
+    let ctor = vm.native_value("Proxy", 2, PROXY_ID)?
+    let i = ctor.id().to_u64()
+    vm.heap.objs[i].flags = vm.heap.objs[i].flags | OF_CTOR
+    vm.native(ctor, "revocable", 2, PROXY_ID | 1)?
+    vm.global("Proxy", ctor)?
+}
+
+pub fn proxy_call(mut vm: Vm, index: u8, c: Call) -> Value fails { Stop } {
+    if index == 2 {
+        // The revoker owns this reference, independent of how it is called.
+        let f = vm.func_data(c.callee.id())
+        let proxy = vm.heap.funcs[f].home
+        if proxy != UNDEF {
+            vm.heap.funcs[f].home = UNDEF
+            let data = vm.heap.objs[proxy.id().to_u64()].data
+            vm.heap.pairs[data.to_u64()] = (UNDEF, UNDEF)
+        }
+        return UNDEF
+    }
+    if index == 0 && c.new_target == UNDEF { fail vm.error(.Type, "must be called with new") }
+    let target = vm.arg(c, 0)
+    let handler = vm.arg(c, 1)
+    if !target.is_obj() || !handler.is_obj() { fail vm.error(.Type, "not an object") }
+    if !(vm.class_of(target) is .Object | .Function | .Array | .Proxy) { fail vm.unsupported("exotic Proxy target") }
+    let pair = vm.heap.add_pair(target, handler) catch { _ => fail vm.full() }
+    let proxy = vm.heap.add_object(.Proxy, NULL, pair.id()) catch { _ => fail vm.full() }
+    // Both capabilities survive revocation, even though the pair does not.
+    if vm.is_callable(target) {
+        let flags = if vm.is_constructor(target) { OF_CALLABLE | OF_CTOR } else { OF_CALLABLE }
+        vm.heap.objs[proxy.id().to_u64()].flags = flags
+    }
+    if index == 0 { return proxy }
+    let revoke = vm.native_value("", 0, PROXY_ID | 2)?
+    let f = vm.func_data(revoke.id())
+    vm.heap.funcs[f].home = proxy
+    let result = vm.new_object(.Object, vm.protos.object)?
+    vm.constant(result, "proxy", proxy, PF_DATA)?
+    vm.constant(result, "revoke", revoke, PF_DATA)?
+    result
+}
+
+fn Vm.proxy_pair(mut vm: Vm, proxy: Value) -> (Value, Value) fails { Stop } {
+    let data = vm.heap.objs[proxy.id().to_u64()].data
+    let pair = vm.heap.pairs[data.to_u64()]
+    if pair.0 == UNDEF { fail vm.error(.Type, "revoked proxy") }
+    pair
+}
+
+@derive(Copy)
+priv struct Trap { target: Value, handler: Value, method: Value, mark: u64 }
+
+priv fn Vm.proxy_leave(mut vm: Vm, mark: u64) {
+    vm.roots.truncate(mark)
+    vm.depth -= 1u32
+}
+
+priv fn Vm.proxy_trap(mut vm: Vm, proxy: Value, name: str) -> Trap needs { hb.Host } fails { Stop } {
+    // A target can inherit from its own proxy, even with no JS trap on the stack.
+    if vm.depth >= vm.limits.native_depth { fail vm.error(.Internal, "stack overflow") }
+    let mark = vm.roots.len()
+    vm.depth += 1u32
+    errdefer vm.proxy_leave(mark)
+    let (target, handler) = vm.proxy_pair(proxy)?
+    // A getter for the method can revoke this proxy and collect both values.
+    vm.root(proxy)
+    vm.root(target)
+    vm.root(handler)
+    let key = vm.key_of(name)?
+    let method = vm.get(handler, key)?
+    if method == NULL { method = UNDEF }
+    if method != UNDEF && !vm.is_callable(method) { fail vm.error(.Type, "not a function") }
+    vm.root(method)
+    Trap { target, handler, method, mark }
+}
+
+fn Vm.proxy_invoke(mut vm: Vm, proxy: Value, at: u64, argc: u32, new_target: Value) -> Value needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, if new_target == UNDEF { "apply" } else { "construct" })?
+    defer vm.proxy_leave(trap.mark)
+    if !vm.is_callable(proxy) { fail vm.error(.Type, "not a function") }
+    // Keep the original receiver, arguments and newTarget in the caller's live slots.
+    let receiver = vm.stack[at + 1u64]
+    let start = at + 2u64
+    let args = vm.stack[start..start + argc.to_u64()].to_vec()
+    if trap.method == UNDEF {
+        if new_target == UNDEF { return vm.call(trap.target, receiver, args)? }
+        return vm.construct(trap.target, new_target, args)?
+    }
+    let list = vm.new_array(move args)?
+    if new_target == UNDEF { return vm.call(trap.method, trap.handler, [trap.target, receiver, list])? }
+    let result = vm.call(trap.method, trap.handler, [trap.target, list, new_target])?
+    if !result.is_obj() { fail vm.error(.Type, "not an object") }
+    result
+}
+
+fn Vm.proxy_proto(mut vm: Vm, proxy: Value) -> Value needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "getPrototypeOf")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return object_proto(mut vm, trap.target)? }
+    let result = vm.call(trap.method, trap.handler, [trap.target])?
+    if result != NULL && !result.is_obj() { fail vm.error(.Type, "proxy: inconsistent prototype") }
+    vm.root(result)
+    if !vm.is_extensible(trap.target)? && object_proto(mut vm, trap.target)? != result {
+        fail vm.error(.Type, "proxy: inconsistent prototype")
+    }
+    result
+}
+
+fn Vm.proxy_set_proto(mut vm: Vm, proxy: Value, proto: Value) -> bool needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "setPrototypeOf")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return object_try_set_proto(mut vm, trap.target, proto)? }
+    if !vm.truthy(vm.call(trap.method, trap.handler, [trap.target, proto])?) { return false }
+    if !vm.is_extensible(trap.target)? && object_proto(mut vm, trap.target)? != proto {
+        fail vm.error(.Type, "proxy: inconsistent prototype")
+    }
+    true
+}
+
+fn Vm.proxy_get(mut vm: Vm, proxy: Value, k: Key, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "get")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return vm.get_from(trap.target, k, receiver)? }
+    let key = vm.key_value(k)?
+    let result = vm.call(trap.method, trap.handler, [trap.target, key, receiver])?
+    // Always inspect the target *after* the trap. It may just have frozen the property.
+    vm.root(result)
+    if object_own_desc(mut vm, trap.target, k)? is .Some(p) && p.flags & PF_CONFIG == 0 {
+        if p.has & DH_GET != 0 {
+            if p.getter == UNDEF && result != UNDEF { fail vm.error(.Type, "proxy: inconsistent get") }
+        } else if p.flags & PF_WRITE == 0 && !vm.heap.same(p.value, result) {
+            fail vm.error(.Type, "proxy: inconsistent get")
+        }
+    }
+    result
+}
+
+fn Vm.proxy_set(mut vm: Vm, proxy: Value, k: Key, value: Value, receiver: Value) -> bool needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "set")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return vm.set_to(trap.target, k, value, receiver)? }
+    let key = vm.key_value(k)?
+    if !vm.truthy(vm.call(trap.method, trap.handler, [trap.target, key, value, receiver])?) { return false }
+    if object_own_desc(mut vm, trap.target, k)? is .Some(p) && p.flags & PF_CONFIG == 0 {
+        if p.has & DH_SET != 0 {
+            if p.setter == UNDEF { fail vm.error(.Type, "proxy: inconsistent set") }
+        } else if p.flags & PF_WRITE == 0 && !vm.heap.same(p.value, value) {
+            fail vm.error(.Type, "proxy: inconsistent set")
+        }
+    }
+    true
+}
+
+fn Vm.proxy_has(mut vm: Vm, proxy: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "has")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return vm.has(trap.target, k)? }
+    let key = vm.key_value(k)?
+    let result = vm.truthy(vm.call(trap.method, trap.handler, [trap.target, key])?)
+    if !result && !vm.proxy_can_hide(trap.target, k)? { fail vm.error(.Type, "proxy: inconsistent has") }
+    result
+}
+
+fn Vm.proxy_delete(mut vm: Vm, proxy: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "deleteProperty")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return vm.delete(trap.target, k)? }
+    let key = vm.key_value(k)?
+    let result = vm.truthy(vm.call(trap.method, trap.handler, [trap.target, key])?)
+    if result && !vm.proxy_can_hide(trap.target, k)? { fail vm.error(.Type, "proxy: inconsistent deleteProperty") }
+    result
+}
+
+priv fn Vm.proxy_can_hide(mut vm: Vm, target: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
+    let .Some(p) = object_own_desc(mut vm, target, k)? else { return true }
+    p.flags & PF_CONFIG != 0 && vm.is_extensible(target)?
+}
+
+fn Vm.is_extensible(mut vm: Vm, o: Value) -> bool needs { hb.Host } fails { Stop } {
+    if vm.class_of(o) != .Proxy { return object_extensible(vm, o) }
+    let trap = vm.proxy_trap(o, "isExtensible")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return vm.is_extensible(trap.target)? }
+    let result = vm.truthy(vm.call(trap.method, trap.handler, [trap.target])?)
+    if result != vm.is_extensible(trap.target)? { fail vm.error(.Type, "proxy: inconsistent isExtensible") }
+    result
+}
+
+fn Vm.proxy_prevent_extensions(mut vm: Vm, proxy: Value) -> bool needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "preventExtensions")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return vm.prevent_extensions(trap.target)? }
+    let result = vm.truthy(vm.call(trap.method, trap.handler, [trap.target])?)
+    if result && vm.is_extensible(trap.target)? { fail vm.error(.Type, "proxy: inconsistent preventExtensions") }
+    result
+}
+
+// OrdinarySet writes through the receiver's descriptor methods, not its set trap.
+fn Vm.proxy_write(mut vm: Vm, receiver: Value, k: Key, value: Value) -> bool needs { hb.Host } fails { Stop } {
+    let has = DH_VALUE | PF_DATA
+    if vm.proxy_own(receiver, k)? is .Some(d) {
+        if d.flags & PF_WRITE == 0 { return false }
+        has = DH_VALUE
+    }
+    vm.proxy_define(receiver, k, Desc { has, flags: PF_DATA, value })?
+}
+
+fn Vm.proxy_own(mut vm: Vm, proxy: Value, k: Key) -> Option<Desc> needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "getOwnPropertyDescriptor")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return object_own_desc(mut vm, trap.target, k)? }
+    let key = vm.key_value(k)?
+    let result = vm.call(trap.method, trap.handler, [trap.target, key])?
+    if result == UNDEF {
+        if !vm.proxy_can_hide(trap.target, k)? { fail vm.error(.Type, "proxy: inconsistent getOwnPropertyDescriptor") }
+        return .None
+    }
+    if !result.is_obj() { fail vm.error(.Type, "proxy: inconsistent getOwnPropertyDescriptor") }
+    vm.root(result)
+    // Descriptor getters can replace the property. Compare with the snapshot, not the new state.
+    let old = object_own_desc(mut vm, trap.target, k)?
+    if old is .Some(p) { vm.root(p.value); vm.root(p.getter); vm.root(p.setter) }
+    let extensible = vm.is_extensible(trap.target)?
+    let d = object_read_desc(mut vm, result)?
+    d.has = if d.has & (DH_GET | DH_SET) != 0 { DH_GET | DH_SET | PF_ENUM | PF_CONFIG } else { DH_VALUE | PF_DATA }
+    if !vm.proxy_compatible(old, extensible, d) { fail vm.error(.Type, "proxy: inconsistent getOwnPropertyDescriptor") }
+    .Some(d)
+}
+
+fn Vm.proxy_define(mut vm: Vm, proxy: Value, k: Key, d: Desc) -> bool needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "defineProperty")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return object_try_define(mut vm, trap.target, k, d)? }
+    let key = vm.key_value(k)?
+    let desc = object_desc_value(mut vm, d)?
+    if !vm.truthy(vm.call(trap.method, trap.handler, [trap.target, key, desc])?) { return false }
+    let old = object_own_desc(mut vm, trap.target, k)?
+    if old is .Some(p) { vm.root(p.value); vm.root(p.getter); vm.root(p.setter) }
+    let extensible = vm.is_extensible(trap.target)?
+    if !vm.proxy_compatible(old, extensible, d) { fail vm.error(.Type, "proxy: inconsistent defineProperty") }
+    true
+}
+
+// Validate *all* keys, even for callers that will only use strings or symbols.
+priv fn Vm.proxy_key_list(mut vm: Vm, proxy: Value) -> Vec<Key> needs { hb.Host } fails { Stop } {
+    let trap = vm.proxy_trap(proxy, "ownKeys")?
+    defer vm.proxy_leave(trap.mark)
+    if trap.method == UNDEF { return vm.own_keys(trap.target, 3)? }
+    let list = vm.call(trap.method, trap.handler, [trap.target])?
+    if !list.is_obj() { fail vm.error(.Type, "proxy: ownKeys must return an object") }
+    vm.root(list)
+    let n = vm.array_len(list)?
+    if n > 0x7fff_ffffu64 { fail vm.full() }
+    vm.charge(n * (MAP_BYTES + std.mem.size_of<Key>()))?
+    let keys: Vec<Key> = []
+    for i in 0u64..n {
+        vm.tick()?
+        let v = vm.get(list, Key { raw: INDEX_BIT | i.to_u32() })?
+        if !v.is_str() && !v.is_sym() { fail vm.error(.Type, "proxy: properties must be strings or symbols") }
+        keys.push(if v.is_sym() { v.sym_key() } else { vm.string_key(v)? })
+    }
+    // Finish reading the array-like before checking duplicates: a later getter may throw.
+    let seen: Set<u32> = Set.new()
+    for k in keys { if !seen.insert(k.raw) { fail vm.error(.Type, "proxy: duplicate property") } }
+    let extensible = vm.is_extensible(trap.target)?
+    let _ = vm.proxy_pair(proxy)?
+    let actual = vm.own_keys(trap.target, 3)?
+    let required = 0u64
+    for k in actual {
+        let _ = vm.proxy_pair(proxy)?
+        let .Some(d) = object_own_desc(mut vm, trap.target, k)? else { continue }
+        if extensible && d.flags & PF_CONFIG != 0 { continue }
+        if !seen.contains(k.raw) { fail vm.error(.Type, "proxy: target property must be present in proxy ownKeys") }
+        required += 1
+    }
+    if !extensible && required != n { fail vm.error(.Type, "proxy: property not present in target were returned by non extensible proxy") }
+    keys
+}
+
+fn Vm.proxy_keys(mut vm: Vm, proxy: Value, which: u8) -> Vec<Key> needs { hb.Host } fails { Stop } {
+    let keys = vm.proxy_key_list(proxy)?
+    if which == 3 { return keys }
+    let result: Vec<Key> = []
+    for k in keys {
+        let symbol = k.raw < INDEX_BIT && vm.heap.atoms[k.raw.to_u64()].is_sym()
+        if which & (if symbol { 2u8 } else { 1u8 }) == 0 { continue }
+        if which & 4 != 0 {
+            let .Some(d) = vm.proxy_own(proxy, k)? else { continue }
+            if d.flags & PF_ENUM == 0 { continue }
+        }
+        result.push(k)
+    }
+    result
+}
+
+// A trap cannot claim a stricter lock than the target actually has, even if
+// an ordinary defineProperty would be allowed to make that change.
+priv fn Vm.proxy_compatible(mut vm: Vm, old: Option<Desc>, extensible: bool, d: Desc) -> bool {
+    let fixed = d.has & PF_CONFIG != 0 && d.flags & PF_CONFIG == 0
+    let .Some(p) = old else { return extensible && !fixed }
+    if p.flags & PF_CONFIG != 0 { return !fixed }
+    if (p.flags ^ d.flags) & d.has & (PF_CONFIG | PF_ENUM) != 0 { return false }
+    if p.has & DH_GET != 0 {
+        if d.has & (DH_VALUE | PF_WRITE) != 0 { return false }
+        if d.has & DH_GET != 0 && d.getter != p.getter { return false }
+        return d.has & DH_SET == 0 || d.setter == p.setter
+    }
+    if d.has & (DH_GET | DH_SET) != 0 { return false }
+    if (p.flags ^ d.flags) & d.has & PF_WRITE != 0 { return false }
+    p.flags & PF_WRITE != 0 || d.has & DH_VALUE == 0 || vm.heap.same(p.value, d.value)
+}
