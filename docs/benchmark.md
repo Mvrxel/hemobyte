@@ -32,15 +32,56 @@ An engine is any command that takes a JavaScript path as its last argument, runs
 | `load` | `startup`; `parse`, which compiles 465 KB of source without running it | `print` |
 | `micro` | loop, integer and double arithmetic, calls, closures, properties, arrays, typed arrays, strings | ES5, plus typed arrays for one workload |
 | `real` | JSON, sorting, collections, classes, generators, BigInt, promises, regular expressions, an interpreter | ES2022 |
+| `app` | `compiler`, `agent` and `cleanup`, described below | ES2023, without the features listed below |
+| `roots` | Throw during object spread or string addition, with a nonthrowing control | ES2018 |
 | `octane` | Richards, DeltaBlue, Crypto, RayTrace, EarleyBoyer, RegExp, Splay, NavierStokes | ES5, `Date.now` |
 
 `loop`, `int`, `float` and `call` use only functions, `var`, numbers and `print`, so an early engine can run them.
+
+`app` and `roots` aren't in the default selection, so default results stay comparable with older ones. `all` includes both and now has 34 workloads. To repeat an older 28-workload `all` run, pass `--workload load --workload micro --workload real --workload octane`.
 
 Octane contains the programs behind the bench-v8 figures in Bellard's changelog. `fetch` downloads them at a pinned revision and checks their hashes. They stay out of Git because `deltablue.js` is under the GPL. We run fixed iteration counts, not Octane's fixed time, so **these results are not Octane scores**.
 
 ## A run counts only if its answer is right
 
 A run must exit with 0 before the timeout and print exactly the expected text. V8 supplied the expected answers in [`workloads.json`](../bench/workloads.json), and both reference engines agree with them. One bad run rejects the engine on that workload, including its earlier correct runs. The JSON keeps the bad run with its output. If an engine's files change during the measurement, all its results are rejected.
+
+## The `app` programs resemble whole applications
+
+| Workload | What it does | What it checks about itself |
+|---|---|---|
+| `compiler` | Scans, parses, minifies and compiles six variants of a 100-line program in a JavaScript subset, then runs the bytecode. Reports the position of errors in broken programs. | Compiling the minified source gives the same source and bytecode |
+| `agent` | Takes 100 support tickets through a loop: render a prompt from templates, read tool calls from a scripted reply, repair and validate them, run them as promises, and trim the transcript. | Every prompt, answer and report goes into a hash |
+| `cleanup` | Repairs 704 damaged JSON lines, unifies keys, dates, numbers and Unicode text, redacts secrets, merges duplicates and writes canonical JSON. | Cleaning the result again changes nothing |
+
+No program needs `fetch`, a clock or the network. On the recorded orb, single runs take about 80 to 170 ms on `qjs`. To check only the answers, without useful timings:
+
+```sh
+tools/references.sh quickjs quickjs-ng
+blood build --release shell.main -o build/hemobyte
+python3 tools/benchmark.py run --workload app --rounds 1 --warmups 0 --memory-rounds 0 \
+    --engine 'qjs=build/qjs --script' \
+    --engine 'qjs-ng=build/qjs-ng --script' \
+    --engine hemobyte=build/hemobyte
+```
+
+It exits with 0 when every engine gives the expected answers. Name one program, as in `--workload cleanup`, to check it alone. To compare an answer with V8, which none of these engines share code with, use Node:
+
+```sh
+node -e '
+const fs = require("fs"), name = process.argv[1];
+let output = "";
+globalThis.print = (...values) => { output += values.join(" ") + "\n"; };
+(0, eval)(fs.readFileSync(`bench/${name}.js`, "utf8"));
+process.on("exit", () => {
+    const { expect } = JSON.parse(fs.readFileSync("bench/workloads.json")).workloads.find(w => w.name === name);
+    console.log(name, output === expect ? "matches" : "DIFFERS");
+});' cleanup
+```
+
+**These programs avoid what hemobyte didn't support at `d03bd46`**: `async` functions, generators, `super`, private names, tagged templates, typed arrays and `Function`. `agent` chains promises instead of using `await`. A good result here says nothing about those features. `async`, `generators`, `classes`, `sort` and `typed-array` cover most of them.
+
+**PsychoScript isn't comparable on this group.** Besides its different host, it answers only `agent`. It refuses the cyclic objects in `compiler`, and its `normalize("NFC")` leaves some letters in `cleanup` decomposed.
 
 ## What the numbers mean
 
@@ -69,9 +110,25 @@ python3 tools/benchmark.py run --engine 'qjs=build/qjs --script' \
 
 The adapter puts `const print = console.log;` before each program and reads the answer from the outcome's `logs`. It rejects an outcome that isn't `ok`, is truncated, or has a value or warnings. The adapted source is written and hashed before timing starts.
 
-**These times aren't equivalent to the others.** They include PsychoScript's benchmark tools setup, its confined host, strict code and the JSON outcome. The report says so, and leaves adapted engines out of "Shared". PsychoScript answered 17 of 28 workloads: it has no constructor-function prototypes or private class fields, and it limits source to 256 KiB.
+**These times aren't equivalent to the others.** They include PsychoScript's benchmark tools setup, its confined host, strict code and the JSON outcome. The report says so, and leaves adapted engines out of "Shared". PsychoScript answered 18 of 31 workloads: it has no constructor-function prototypes, private class fields or cyclic objects, and it limits source to 256 KiB.
 
 To add another adapter, add an entry to `ADAPTERS` with the source to prepend and a function that turns standard output into the printed text.
+
+## Reuse one context across evaluations
+
+`tools/reuse.py` uses the same interleaved timing, memory sampling and analysis as `tools/benchmark.py`. Each process initializes one VM, then evaluates a fresh copy of the same script 20,000 times (small) or 128 times with a 1 MiB comment (large). The large input isolates source retention and scanning, not complex parsing. A global counter advances on each call and every third result is thrown. The harness checks the sum of the returned and thrown integers, the number of throws and a final call to a function that predates the loop.
+
+```sh
+tools/references.sh quickjs quickjs-ng
+bench/reuse/build.sh
+bench/reuse/build.sh first 87adcad
+bench/reuse/build.sh previous 4e9ee40
+bench/reuse/build.sh current .
+python3 tools/reuse.py qjs=build/reuse/qjs qjs-ng=build/reuse/qjs-ng \
+    first=build/reuse/first previous=build/reuse/previous current=build/reuse/current
+```
+
+The C host links only against the two references. The Blood host calls `Vm.eval` directly, with the CLI's host functions from each revision. PsychoScript has no equivalent host in this test. For ordinary CLI programs that catch exceptions within one script, pass `--workload roots` to `tools/benchmark.py run`.
 
 ## Check the harness
 
