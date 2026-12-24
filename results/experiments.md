@@ -6,7 +6,7 @@ One line per experiment: the idea, the measured result, and the commit or the re
 
 | # | Idea | Result | Outcome |
 |---|---|---|---|
-| 1 | Object values as raw pointers | The property read has one load and two compares fewer than a word index into a flat arena. A standalone loop over 10,000 objects took 9.0 and 8.4 ns a lap against 9.5 and 9.4, and 13.0 and 12.7 for today's layout (worker's orb) | Dropped. Blood 0.0.22 would make every embedder allow FFI and provide `std.Unsafe`, and copying a heap would have to relocate each pointer. The word index goes on to an engine build |
+| 1 | Object values as raw pointers | Against a word index into a flat arena, a property read skips loading the arena's length and address and two bounds checks, and adds a null check. A standalone loop over 10,000 objects took 9.0 and 8.4 ns a lap against 9.5 and 9.4, and 13.0 and 12.7 for today's layout (worker's orb) | Dropped. Blood 0.0.22 would make every embedder allow FFI and provide `std.Unsafe`, and copying a heap would have to relocate each pointer. The word index goes on to an engine build |
 | 2 | Link without merging string constants (`-Wl,-O0`), as a test only | Startup memory 11.2 to 8.3 MiB (worker's orb). About 8 MiB of the startup peak is pages of our own binary, because the realm's names sit scattered between Intl texts | Not a candidate itself. The Intl tables are being packed in the source instead |
 
 ## What the last phase dropped or held
