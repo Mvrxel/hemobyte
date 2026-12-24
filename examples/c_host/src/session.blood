@@ -6,11 +6,11 @@ priv struct Pending { ticket: hb.HostTicket, tool: u32, args: str }
 priv service Outbox { fn take() -> Vec<Pending> }
 
 // The host is never called back while the VM is on the stack.
-priv layer Capture: hb.Host, Outbox {
+priv layer Capture(files: taskmap.Task): hb.Host, Outbox {
     let queue: std.sync.Mutex<Vec<Pending>> = std.sync.Mutex.new(Vec.new<Pending>())
     fn take() -> Vec<Pending> { queue.with { mut q => std.mem.take(mut q) } }
     fn write(_stream: u8, _bytes: [u8]) {}
-    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { files.load(specifier, referrer) }
     fn now_ms() -> f64 { 0.0 }
     fn seed() -> u64 { 1 }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
@@ -28,7 +28,7 @@ struct Session {
     tickets: Map<u32, hb.HostTicket> = Map.new(), delivered: u32 = 0
 }
 
-fn Session.start(source: [u8], input: std.json.Value, move tools: Vec<str>) -> Option<Session> {
+fn Session.start(files: taskmap.Task, input: std.json.Value, move tools: Vec<str>) -> Option<Session> {
     if tools.len() > 16 { return .None }
     let bindings: Vec<hb.AgentTool> = []
     for i in 0..tools.len() {
@@ -40,17 +40,17 @@ fn Session.start(source: [u8], input: std.json.Value, move tools: Vec<str>) -> O
     let s = Session { tools: move tools }
     let limits = hb.Limits { memory_bytes: 16_777_216, stack_slots: 8192, native_depth: 64,
                              steps: 100_000, pending_calls: 8 }
-    provide { Capture } {
-        let task = hb.AgentRun.start_module(limits, 32, bindings, source.to_vec(), "task.mjs", "default", input, DATA)
+    provide { Capture(files) } {
+        let task = hb.AgentRun.start_module(limits, 32, bindings, files.source(), files.entry, files.export_name, input, DATA)
         s.advance(move task)
     }
     .Some(move s)
 }
 
-fn Session.reply(mut s: Session, call: u32, reject: bool, value: std.json.Value) -> bool {
+fn Session.reply(mut s: Session, files: taskmap.Task, call: u32, reject: bool, value: std.json.Value) -> bool {
     let .Some(ticket) = s.tickets.remove(call) else { return false }
     let .Some(task) = s.active.take() else { return false }
-    provide { Capture } {
+    provide { Capture(files) } {
         let delivered = try task.settle(ticket) { mut vm => try {
             let v = vm.import_data(value, DATA)?
             if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }

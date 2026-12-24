@@ -101,6 +101,42 @@ static void cancelled_and_stale(void) {
     CHECK(hb_release(h));
 }
 
+static void modules(void) {
+    /* The static dependency runs before dispatch; the dynamic one loads after a reply. */
+    uint8_t task[] = "{\"entry\":\"app/main\",\"export\":\"quote\",\"modules\":{"
+        "\"app/main\":\"import {n} from '../lib'; export async function quote(x) {"
+        "const y = await ask(n+x); return (await import('./rate')).default * y; }\","
+        "\"lib\":\"export const n = 3\",\"app/rate\":\"export default 7\"}}";
+    uint64_t h = hb_start_task(BYTES(task), BYTES("2"), BYTES("[\"ask\"]"));
+    CHECK(h != 0);
+    memset(task, 0, sizeof task);
+    uint32_t call = expect(h, hbc_Kind_Call, "ask", "[5]");
+    CHECK(hb_reply(h, call, false, BYTES("6")));
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+
+    /* Bad host requests have no session. A missing import is a guest error. */
+    CHECK(!hb_start_task(BYTES("{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"\",\"a\":\"\"}}"),
+                         BYTES("0"), BYTES("[]")));
+    CHECK(!hb_start_task(BYTES("{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"\",\"../b\":\"\"}}"),
+                         BYTES("0"), BYTES("[]")));
+    h = hb_start_task(BYTES("{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":"
+                      "\"import './examples/c_host/invoices.mjs'; export function run() { return ask(); }\"}}"),
+                      BYTES("null"), BYTES("[\"ask\"]"));
+    CHECK(h != 0);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+
+    h = hb_start_task(BYTES("{\"entry\":\"app/main\",\"export\":\"run\",\"modules\":{\"app/main\":"
+                      "\"export async function run() { return (await import(await ask())).default; }\"}}"),
+                      BYTES("null"), BYTES("[\"ask\"]"));
+    CHECK(h != 0);
+    call = expect(h, hbc_Kind_Call, "ask", "[]");
+    CHECK(hb_reply(h, call, false, BYTES("\"./rate\"")));
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+}
+
 int main(void) {
     CHECK(blood_thread_enter() == 0);
     CHECK(!hb_start(BYTES(""), BYTES("x"), BYTES("[]")));
@@ -110,6 +146,7 @@ int main(void) {
     ownership();
     settle();
     cancelled_and_stale();
+    modules();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));

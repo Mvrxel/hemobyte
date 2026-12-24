@@ -7,33 +7,48 @@ pub enum Kind { Invalid, Call, Done, Failed, Waiting, Closed }
 @repr(C)
 pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 = 0 }
 
+// The same immutable sources back both initial linking and later import() jobs.
+priv struct Run { files: taskmap.Task, session: Session }
+
 /// Invalid host input returns zero. A guest failure produces a Failed event.
 @export("hb_start") pub fn start(source: [u8], input: [u8], tools: [u8]) -> u64 {
-    if source.len() > 32768 || input.len() > 65536 || tools.len() > 8192 { return 0 }
-    if !std.bytes.is_valid_utf8(source) { return 0 }
+    if source.len() > 32768 || !std.bytes.is_valid_utf8(source) { return 0 }
+    begin(taskmap.Task.single(source, "task.mjs", "default"), input, tools)
+}
+
+@export("hb_start_task") pub fn start_task(manifest: [u8], input: [u8], tools: [u8]) -> u64 {
+    if manifest.len() > 65536 { return 0 }
+    let opts = std.json.ParseOptions { max_depth: 2, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(manifest, opts) ?? return 0
+    let .Some(files) = taskmap.Task.parse(doc.to_value()) else { return 0 }
+    begin(move files, input, tools)
+}
+
+priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8]) -> u64 {
+    if input.len() > 65536 || tools.len() > 8192 { return 0 }
     let arg = std.json.Value.parse_bytes(input) ?? return 0
     let names = std.json.decode_bytes<Vec<str>>(tools) ?? return 0
-    let .Some(s) = Session.start(source, arg, move names) else { return 0 }
-    let .Ok(handle) = std.hot.try_box_new<Session>(move s) else { return 0 }
+    let .Some(session) = Session.start(files, arg, move names) else { return 0 }
+    let .Ok(handle) = std.hot.try_box_new<Run>(Run { files: move files, session: move session }) else { return 0 }
     handle
 }
 
 /// Short buffers report the required sizes without copying or consuming anything.
 @export("hb_next") pub fn next(handle: u64, mut name: [u8], mut data: [u8]) -> Event {
-    let event = std.hot.try_with_box_mut<Session, Event>(handle) { mut s =>
-        let .Some(msg) = s.messages.front() else {
-            return Event { kind: if s.active.is_some() { Kind.Waiting } else { Kind.Closed } }
+    let event = std.hot.try_with_box_mut<Run, Event>(handle) { mut run =>
+        let .Some(msg) = run.session.messages.front() else {
+            return Event { kind: if run.session.active.is_some() { Kind.Waiting } else { Kind.Closed } }
         }
-        let call = if msg.ticket.is_some() { s.delivered + 1 } else { 0u32 }
+        let call = if msg.ticket.is_some() { run.session.delivered + 1 } else { 0u32 }
         let e = Event { kind: msg.kind, call, name_len: msg.name.len(), data_len: msg.data.len() }
         if name.len() < e.name_len || data.len() < e.data_len { return move e }
         for i in 0..e.name_len { name[i] = std.text.byte(msg.name, i) }
         for i in 0..e.data_len { data[i] = std.text.byte(msg.data, i) }
         if msg.ticket is .Some(ticket) {
-            s.delivered = call
-            s.tickets.insert(call, ticket)
+            run.session.delivered = call
+            run.session.tickets.insert(call, ticket)
         }
-        let _ = s.messages.pop_front()
+        let _ = run.session.messages.pop_front()
         move e
     }
     event ?? Event { kind: .Invalid }
@@ -42,15 +57,17 @@ pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 =
 @export("hb_reply") pub fn reply(handle: u64, call: u32, reject: bool, json: [u8]) -> bool {
     if json.len() > 65536 { return false }
     let value = std.json.Value.parse_bytes(json) ?? return false
-    let accepted = std.hot.try_with_box_mut<Session, bool>(handle) { mut s => s.reply(call, reject, value) }
+    let accepted = std.hot.try_with_box_mut<Run, bool>(handle) { mut run =>
+        run.session.reply(run.files, call, reject, value)
+    }
     accepted ?? false
 }
 
 @export("hb_cancel") pub fn cancel(handle: u64) -> bool {
-    let accepted = std.hot.try_with_box_mut<Session, bool>(handle) { mut s => s.cancel() }
+    let accepted = std.hot.try_with_box_mut<Run, bool>(handle) { mut run => run.session.cancel() }
     accepted ?? false
 }
 
 @export("hb_release") pub fn release(handle: u64) -> bool {
-    std.hot.try_box_drop<Session>(handle)
+    std.hot.try_box_drop<Run>(handle)
 }

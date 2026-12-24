@@ -60,16 +60,20 @@ static bool drive(sqlite3 *db, uint64_t run) {
     }
 }
 
-int main(void) {
-    uint8_t source[32769];
+int main(int argc, char **argv) {
+    bool bundled = argc == 2 && !strcmp(argv[1], "--task");
+    if (argc != 1 && !bundled) return 2;
+    uint8_t source[65537];
     size_t n = fread(source, 1, sizeof source, stdin);
     if (ferror(stdin) || n == sizeof source || blood_thread_enter() != 0) return 1;
     sqlite3 *db = NULL;
     bool ok = false;
     if (sqlite3_open(":memory:", &db) == SQLITE_OK &&
         sqlite3_exec(db, "CREATE TABLE reports(path TEXT PRIMARY KEY, rows TEXT)", NULL, NULL, NULL) == SQLITE_OK) {
-        uint64_t run = hb_start(source, n, LITERAL("{\"month\":\"2026-11\"}"),
-                                LITERAL("[\"exportInvoices\",\"saveReport\"]"));
+        static const char tools[] = "[\"exportInvoices\",\"saveReport\"]";
+        uint64_t run = bundled
+            ? hb_start_task(source, n, LITERAL("\"2026-11\""), LITERAL(tools))
+            : hb_start(source, n, LITERAL("{\"month\":\"2026-11\"}"), LITERAL(tools));
         if (!blood_last_trap_code() && run) {
             ok = drive(db, run);
             bool released = hb_release(run);
