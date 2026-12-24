@@ -394,7 +394,7 @@ priv fn json_define(mut vm: Vm, holder: Value, key: Key, v: Value) needs { hb.Ho
 }
 
 @derive(Copy)
-priv struct JsonParent { obj: Value, array: bool, count: u64 = 0, dup_mark: u64 }
+priv struct JsonParent { obj: Value, array: bool, count: u64 = 0 }
 
 /// Only a reviver needs these spans, to supply context.source for still-unmodified primitives.
 @derive(Copy)
@@ -410,7 +410,6 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
     defer { vm.heap.limit = limit }
     let track = vm.is_callable(reviver)
     let records: Map<u64, JsonSource> = Map.new()
-    let duplicates: Vec<(u64, JsonSource)> = []
     let stack: Vec<JsonParent> = []
     let i: u64 = 0
     let result = UNDEF
@@ -429,15 +428,6 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
             let p = stack[at]
             let close = if p.array { ']' } else { '}' }
             if c == close {
-                // QuickJS json_parse_record_find scans up to eight entries first-to-last.
-                // Larger objects use a newest-first hash chain. Only the source lookup differs:
-                // the last definition always wins on the JS object itself.
-                while duplicates.len() > p.dup_mark {
-                    let last = duplicates.len() - 1
-                    let (slot, old) = duplicates[last]
-                    if p.count <= 8 { records.insert(slot, old) }
-                    duplicates.truncate(last)
-                }
                 i += 1
                 stack.truncate(at)
                 vm.heap.limit += std.mem.size_of<JsonParent>()
@@ -461,10 +451,6 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
                 if json_space(vm.text(src), mut i, extended, cancelled)? != ':' { json_expected(vm.text(src), i, "expecting ':'", extended, cancelled)? }
                 i += 1
                 key = vm.key_of_text(move name)?
-                if track && p.count < 8 {
-                    let slot = json_slot(holder, key)
-                    if records.lookup(slot) is .Some(old) { duplicates.push((slot, old)) }
-                }
                 c = json_space(vm.text(src), mut i, extended, cancelled)?
             }
             stack[at].count += 1
@@ -503,13 +489,14 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
         if result == UNDEF { result = v }
         if track {
             let before = records.len()
+            // CreateJSONParseRecord uses the last definition, even when two spellings have the same value.
             records.insert(json_slot(holder, key), JsonSource { value: v, start: start.to_u32(), end: i.to_u32() })
             if records.len() != before { json_hold(mut vm, MAP_BYTES)? }
             if vm.roots.len() != mark { json_hold(mut vm, std.mem.size_of<Value>())? }
         }
         if c == '[' || c == '{' {
             json_hold(mut vm, std.mem.size_of<JsonParent>())?
-            stack.push(JsonParent { obj: v, array: c == '[', dup_mark: duplicates.len() })
+            stack.push(JsonParent { obj: v, array: c == '[' })
         }
     }
     let _ = json_space(vm.text(src), mut i, extended, cancelled)?
