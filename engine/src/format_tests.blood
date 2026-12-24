@@ -1,0 +1,199 @@
+/// Expected texts come from pinned qjs and Node, never from this code. The two agree on every value here
+/// except where a comment says otherwise.
+namespace hb
+
+priv fn fmt_str(t: Text) -> str {
+    match t {
+        .Latin1(b) => b.to_str() ?? "not ASCII"
+        .Utf16(_) => "not Latin1"
+    }
+}
+
+/// Spreads a seed over all bit patterns (splitmix64).
+@overflow(wrap)
+priv fn fmt_bits(seed: u64) -> u64 {
+    let z = seed * 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+test "num_to_text: whole numbers and special values" {
+    assert fmt_str(num_to_text(0.0)) == "0"
+    assert fmt_str(num_to_text(-0.0)) == "0"
+    assert fmt_str(num_to_text(-7.0)) == "-7"
+    assert fmt_str(num_to_text(4294967296.0)) == "4294967296"
+    assert fmt_str(num_to_text(9007199254740991.0)) == "9007199254740991"
+    assert fmt_str(num_to_text(9007199254740992.0)) == "9007199254740992"
+    assert fmt_str(num_to_text(9007199254740994.0)) == "9007199254740994"
+    assert fmt_str(num_to_text(1152921504606846976.0)) == "1152921504606847000"
+    assert fmt_str(num_to_text(std.f64.NAN)) == "NaN"
+    assert fmt_str(num_to_text(std.f64.INFINITY)) == "Infinity"
+    assert fmt_str(num_to_text(std.f64.NEG_INFINITY)) == "-Infinity"
+}
+
+test "num_to_text: exponents start at 1e21 and below 1e-6" {
+    assert fmt_str(num_to_text(123456789012345680000.0)) == "123456789012345680000"
+    assert fmt_str(num_to_text(999999999999999900000.0)) == "999999999999999900000"
+    assert fmt_str(num_to_text(1e21)) == "1e+21"
+    assert fmt_str(num_to_text(-1.5e300)) == "-1.5e+300"
+    assert fmt_str(num_to_text(0.000001)) == "0.000001"
+    assert fmt_str(num_to_text(0.00000123)) == "0.00000123"
+    assert fmt_str(num_to_text(0.00000099)) == "9.9e-7"
+    assert fmt_str(num_to_text(-1e-7)) == "-1e-7"
+}
+
+test "num_to_text: fewest digits that read back" {
+    assert fmt_str(num_to_text(0.1)) == "0.1"
+    assert fmt_str(num_to_text(0.1 + 0.2)) == "0.30000000000000004"
+    assert fmt_str(num_to_text(1.0 / 3.0)) == "0.3333333333333333"
+    assert fmt_str(num_to_text(-123.456)) == "-123.456"
+    assert fmt_str(num_to_text(1e23)) == "1e+23"
+    assert fmt_str(num_to_text(1.0000000000000001e23)) == "1.0000000000000001e+23"
+    assert fmt_str(num_to_text(9.999999999999997e22)) == "9.999999999999997e+22"
+    assert fmt_str(num_to_text(5e-324)) == "5e-324"
+    assert fmt_str(num_to_text(2.225073858507201e-308)) == "2.225073858507201e-308"
+    assert fmt_str(num_to_text(2.2250738585072014e-308)) == "2.2250738585072014e-308"
+    assert fmt_str(num_to_text(std.f64.MAX)) == "1.7976931348623157e+308"
+}
+
+// Deliberate difference from QuickJS. The doubles just below a power of two are half as far apart as those
+// above. QuickJS tries only the nearest text of each length; when that lands on the narrow side and misses, it
+// goes on to 17 digits, as in 5.6843418860808015e-14, though a text on the wide side reads back.
+// ECMA-262 requires the fewest digits, and Node prints these. It affects 54 powers of two and their negatives.
+test "num_to_text: powers of two follow the spec, not QuickJS" {
+    assert fmt_str(num_to_text(std.f64.from_bits(0x3d30_0000_0000_0000))) == "5.684341886080802e-14"
+    assert fmt_str(num_to_text(7.120236347223045e-307)) == "7.120236347223045e-307"
+    assert fmt_str(num_to_text(7.291122019556398e-304)) == "7.291122019556398e-304"
+    assert fmt_str(num_to_text(8.209073602596753e-289)) == "8.209073602596753e-289"
+}
+
+test "num_to_text: any double reads back, and one digit fewer does not" (seed: u64) {
+    for i in 0..400 {
+        let x = std.f64.from_bits(fmt_bits(seed * 400 + i + 1))
+        if !x.is_finite() { continue }
+        assert std.num.parse_f64(fmt_str(num_to_text(x)))?.to_bits() == x.to_bits()
+        let digits: u32 = 0
+        for c in fmt_str(num_to_exponential(x, .None)).chars() {
+            if c == 'e' { break }
+            if c >= '0' && c <= '9' { digits += 1 }
+        }
+        if digits > 1 { assert std.num.parse_f64(fmt_str(num_to_precision(x, digits - 1)))? != x }
+    }
+}
+
+test "num_to_fixed: rounding and layout" {
+    assert fmt_str(num_to_fixed(0.0, 2)) == "0.00"
+    assert fmt_str(num_to_fixed(-0.0, 2)) == "0.00"
+    assert fmt_str(num_to_fixed(123.456, 0)) == "123"
+    // Exact halves go away from zero. 1.005, 1.45 and 9.995 are really below the half.
+    assert fmt_str(num_to_fixed(0.5, 0)) == "1"
+    assert fmt_str(num_to_fixed(2.5, 0)) == "3"
+    assert fmt_str(num_to_fixed(-2.5, 0)) == "-3"
+    assert fmt_str(num_to_fixed(0.49999999999999994, 0)) == "0"
+    assert fmt_str(num_to_fixed(1.005, 2)) == "1.00"
+    assert fmt_str(num_to_fixed(1.45, 1)) == "1.4"
+    assert fmt_str(num_to_fixed(9.995, 2)) == "9.99"
+    assert fmt_str(num_to_fixed(9.5, 0)) == "10"
+    assert fmt_str(num_to_fixed(0.96, 1)) == "1.0"
+    assert fmt_str(num_to_fixed(-1e-7, 2)) == "-0.00"
+    assert fmt_str(num_to_fixed(0.1, 20)) == "0.10000000000000000555"
+    assert fmt_str(num_to_fixed(5e-324, 3)) == "0.000"
+    assert fmt_str(num_to_fixed(999999999999999900000.0, 1)) == "999999999999999868928.0"
+    assert fmt_str(num_to_fixed(1e21, 2)) == "1e+21"
+    assert fmt_str(num_to_fixed(std.f64.NAN, 2)) == "NaN"
+    assert fmt_str(num_to_fixed(std.f64.NEG_INFINITY, 2)) == "-Infinity"
+}
+
+test "num_to_exponential: rounding and layout" {
+    assert fmt_str(num_to_exponential(0.0, .Some(2))) == "0.00e+0"
+    assert fmt_str(num_to_exponential(25.0, .Some(0))) == "3e+1"
+    assert fmt_str(num_to_exponential(12345.0, .Some(3))) == "1.235e+4"
+    assert fmt_str(num_to_exponential(-1.5e-9, .Some(0))) == "-1e-9"
+    assert fmt_str(num_to_exponential(99.99, .Some(1))) == "1.0e+2"
+    assert fmt_str(num_to_exponential(5e-324, .Some(20))) == "4.94065645841246544177e-324"
+    assert fmt_str(num_to_exponential(std.f64.MAX, .Some(20))) == "1.79769313486231570815e+308"
+    assert fmt_str(num_to_exponential(std.f64.INFINITY, .Some(3))) == "Infinity"
+    assert fmt_str(num_to_exponential(-0.0, .None)) == "0e+0"
+    assert fmt_str(num_to_exponential(12345.0, .None)) == "1.2345e+4"
+    assert fmt_str(num_to_exponential(0.00015, .None)) == "1.5e-4"
+    assert fmt_str(num_to_exponential(-1e21, .None)) == "-1e+21"
+}
+
+test "num_to_precision: rounding and layout" {
+    assert fmt_str(num_to_precision(0.0, 3)) == "0.00"
+    assert fmt_str(num_to_precision(0.000001, 2)) == "0.0000010"
+    assert fmt_str(num_to_precision(1e-7, 2)) == "1.0e-7"
+    assert fmt_str(num_to_precision(99.99, 3)) == "100"
+    assert fmt_str(num_to_precision(999.9, 3)) == "1.00e+3"
+    assert fmt_str(num_to_precision(123456.0, 6)) == "123456"
+    assert fmt_str(num_to_precision(123456.0, 2)) == "1.2e+5"
+    assert fmt_str(num_to_precision(1e21, 22)) == "1000000000000000000000"
+    assert fmt_str(num_to_precision(0.1, 21)) == "0.100000000000000005551"
+    assert fmt_str(num_to_precision(25.0, 1)) == "3e+1"
+    assert fmt_str(num_to_precision(-1.25, 2)) == "-1.3"
+    assert fmt_str(num_to_precision(std.f64.NEG_INFINITY, 5)) == "-Infinity"
+}
+
+// Node prints the last digits of non-terminating radix fractions differently, so qjs is the source here.
+test "num_to_radix: digits and layout" {
+    assert fmt_str(num_to_radix(-0.0, 2)) == "0"
+    assert fmt_str(num_to_radix(-255.5, 16)) == "-ff.8"
+    assert fmt_str(num_to_radix(9007199254740991.0, 36)) == "2gosa7pa2gv"
+    assert fmt_str(num_to_radix(9007199254740992.0, 3)) == "1121202011211211122211100012101120"
+    assert fmt_str(num_to_radix(1e21, 16)) == "3635c9adc5dea00000"
+    assert fmt_str(num_to_radix(1e21, 7)) == "5135235413265003023000000"
+    assert fmt_str(num_to_radix(1e21, 10)) == "1e+21"
+    assert fmt_str(num_to_radix(1e-7, 16)) == "0.000001ad7f29abcaf48"
+    assert fmt_str(num_to_radix(0.1, 2)) == "0.0001100110011001100110011001100110011001100110011001101"
+    assert fmt_str(num_to_radix(0.1, 3)) == "0.0022002200220022002200220022002201"
+    assert fmt_str(num_to_radix(1.0 / 3.0, 3)) == "0.1"
+    assert fmt_str(num_to_radix(123.456, 36)) == "3f.gez4w97ry"
+    assert fmt_str(num_to_radix(std.f64.PI, 36)) == "3.53i5ab8p5f"
+    // A half never ends in an odd radix, so every length is a tie. The digits that make an even integer win.
+    assert fmt_str(num_to_radix(1.5, 3)) == "1.111111111111111111111111111111111"
+    assert fmt_str(num_to_radix(2.5, 3)) == "2.111111111111111111111111111111112"
+    // 6^34 is halfway between these two doubles. It reads back as the first, whose mantissa is even.
+    assert fmt_str(num_to_radix(8338590849833284.0 * 34359738368.0, 6)) == "10000000000000000000000000000000000"
+    assert fmt_str(num_to_radix(8338590849833285.0 * 34359738368.0, 6)) == "10000000000000000000010000000000000"
+    assert fmt_str(num_to_radix(std.f64.NAN, 2)) == "NaN"
+    assert fmt_str(num_to_radix(std.f64.NEG_INFINITY, 36)) == "-Infinity"
+}
+
+test "num_to_radix: extremes" {
+    let max = fmt_str(num_to_radix(std.f64.MAX, 36))
+    assert max.starts_with("1a1e4vngail000") && max.len() == 199
+    let min = fmt_str(num_to_radix(5e-324, 2))
+    assert min.starts_with("0.000") && min.ends_with("0001") && min.len() == 1076
+}
+
+// The same difference from QuickJS as in base 10. It prints one digit more for both, ending in 200211 and 1112.
+test "num_to_radix: powers of two follow the spec, not QuickJS" {
+    let x = std.f64.from_bits(0x3d30_0000_0000_0000)
+    assert fmt_str(num_to_radix(x, 3)) == "0.0000000000000000000000000001022002222200021021212120021220022"
+    assert fmt_str(num_to_radix(0.5, 3)) == "0.1111111111111111111111111111111112"
+}
+
+test "num_to_radix: binary radixes read back exactly" (seed: u64) {
+    for i in 0..50 {
+        // Exponents from -60 to 60, where the sum below is exact.
+        let bits = fmt_bits(seed * 50 + i + 1)
+        let x = std.f64.from_bits((bits & 0x800f_ffff_ffff_ffff) | ((bits >> 52) % 121 + 963) << 52)
+        for radix in [2u32, 4, 8, 16, 32] {
+            let text = fmt_str(num_to_radix(x, radix))
+            let value: f64 = 0.0
+            let unit: f64 = 1.0
+            let dot = false
+            for c in text.chars() {
+                if c == '-' { continue }
+                if c == '.' {
+                    dot = true
+                    continue
+                }
+                value = value * radix.to_f64() + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_f64()
+                if dot { unit *= radix.to_f64() }
+            }
+            assert value / unit == x.abs() && text.starts_with("-") == (x < 0.0)
+        }
+    }
+}

@@ -1,61 +1,151 @@
-/// Numbers as JavaScript text, matching QuickJS. Every result is ASCII.
+/// Numbers as JavaScript text, matching QuickJS except for some powers of two, where it prints more digits
+/// than ECMA-262 allows. Every result is ASCII and -0 prints as zero.
+/// Callers check digit counts and radixes, since only they can throw RangeError.
 namespace hb
 
-/// Number::toString in base 10. Both zeros print "0".
+/// Whole numbers below this are exact, so all their digits print.
+priv const FMT_EXACT: f64 = 9007199254740992.0
+
+/// Number::toString in base 10.
 pub fn num_to_text(x: f64) -> Text {
     let out: Vec<u8> = Vec.with_capacity(24)
-    if !push_sign(mut out, x) { return .Latin1(out) }
+    if !fmt_sign(mut out, x) { return .Latin1(out) }
     let a = x.abs()
-    if a < 9007199254740992.0 && a == a.trunc() {
+    if a < FMT_EXACT && a == a.trunc() {
         out.push_u64(a.to_u64())
         return .Latin1(out)
     }
     let d: [u8; 32] = [0; 32]
-    let (n, point) = shortest(a, mut d)
+    let (n, point) = fmt_shortest(a, mut d)
     if point > -6 && point <= 21 {
-        push_plain(mut out, d[..n], point, std.num.max(n.to_i64() - point, 0))
+        fmt_plain(mut out, d[..n], point, std.num.max(n.to_i64() - point, 0))
     } else {
-        push_exponential(mut out, d[..n], point, n)
+        fmt_exponential(mut out, d[..n], point, n)
+    }
+    .Latin1(out)
+}
+
+/// Number.prototype.toString(radix): the fewest digits that read back as x, never an exponent.
+/// Precondition: 2 <= radix <= 36.
+pub fn num_to_radix(x: f64, radix: u32) -> Text {
+    if radix == 10 { return num_to_text(x) }
+    let out: Vec<u8> = []
+    if !fmt_sign(mut out, x) { return .Latin1(out) }
+    let a = x.abs()
+    if a < FMT_EXACT && a == a.trunc() {
+        fmt_whole(mut out, a.to_u64(), radix.to_u64())
+        return .Latin1(out)
+    }
+    let even = a.to_bits() & 1 == 0
+    let r = Ratio.new(a, radix)
+    let d: Vec<u8> = []
+    let odd = false
+    loop {
+        let v = r.next()
+        d.push(v)
+        odd = (v & 1 == 1) != (odd && radix & 1 == 1)
+        Ratio.mul(mut r.below, radix)
+        Ratio.mul(mut r.above, radix)
+        // Cutting here errs by num / den, rounding up by rest / den. Either may already read back as x.
+        let rest = r.rest()
+        let down = Ratio.fits(r.num, r.below, even)
+        let up = Ratio.fits(rest, r.above, even)
+        if down || up {
+            let nearer = Ratio.cmp(rest, r.num)
+            if up && (!down || nearer is .Less || nearer is .Equal && odd) { r.round_up(mut d) }
+            break
+        }
+    }
+    fmt_plain(mut out, d, r.point, std.num.max(d.len().to_i64() - r.point, 0))
+    .Latin1(out)
+}
+
+/// Number.prototype.toFixed. Halves round away from zero. Precondition: digits <= 100.
+pub fn num_to_fixed(x: f64, digits: u32) -> Text {
+    if x.abs() >= 1e21 { return num_to_text(x) }
+    let out: Vec<u8> = []
+    if !fmt_sign(mut out, x) { return .Latin1(out) }
+    let frac = digits.to_i64()
+    let r = Ratio.new(x.abs(), 10)
+    let d = r.take(r.point + frac)
+    fmt_plain(mut out, d, r.point, frac)
+    .Latin1(out)
+}
+
+/// Number.prototype.toExponential. digits .None: as many as needed. Precondition: digits <= 100.
+pub fn num_to_exponential(x: f64, digits: Option<u32>) -> Text {
+    let out: Vec<u8> = []
+    if !fmt_sign(mut out, x) { return .Latin1(out) }
+    if digits is .Some(f) {
+        let r = Ratio.new(x.abs(), 10)
+        let d = r.take(f.to_i64() + 1)
+        fmt_exponential(mut out, d, r.point, f.to_u64() + 1)
+    } else {
+        let d: [u8; 32] = [0; 32]
+        let (n, point) = fmt_shortest(x.abs(), mut d)
+        fmt_exponential(mut out, d[..n], point, n)
+    }
+    .Latin1(out)
+}
+
+/// Number.prototype.toPrecision. Halves round away from zero. Precondition: 1 <= digits <= 100.
+pub fn num_to_precision(x: f64, digits: u32) -> Text {
+    let out: Vec<u8> = []
+    if !fmt_sign(mut out, x) { return .Latin1(out) }
+    let sig = digits.to_i64()
+    let r = Ratio.new(x.abs(), 10)
+    let d = r.take(sig)
+    if r.point > -6 && r.point <= sig {
+        fmt_plain(mut out, d, r.point, sig - r.point)
+    } else {
+        fmt_exponential(mut out, d, r.point, digits.to_u64())
     }
     .Latin1(out)
 }
 
 /// Writes "-" for x below zero. Writes all of NaN or Infinity and returns false when x is not finite.
-priv fn push_sign(mut out: Vec<u8>, x: f64) -> bool {
+priv fn fmt_sign(mut out: Vec<u8>, x: f64) -> bool {
     if x < 0.0 { out.push_byte('-') }
     if x.is_finite() { return true }
     out.push_str(if x.is_nan() { "NaN" } else { "Infinity" })
     false
 }
 
+priv fn fmt_digit(mut out: Vec<u8>, v: u8) { out.push_byte(if v < 10 { v + '0' } else { v - 10 + 'a' }) }
+
+priv fn fmt_whole(mut out: Vec<u8>, n: u64, radix: u64) {
+    if n >= radix { fmt_whole(mut out, n / radix, radix) }
+    fmt_digit(mut out, (n % radix).to_u8())
+}
+
 /// Digits are values, not characters, most significant first. (d, point) means 0.d0d1d2... * radix^point,
 /// and digits outside d are zero.
-priv fn push_digit(mut out: Vec<u8>, d: [u8], i: i64) {
-    let v: u8 = if i >= 0 && i.to_u64() < d.len() { d[i.to_u64()] } else { 0 }
-    out.push_byte(if v < 10 { v + '0' } else { v - 10 + 'a' })
+priv fn fmt_digit_at(d: [u8], i: i64) -> u8 {
+    if i >= 0 && i.to_u64() < d.len() { d[i.to_u64()] } else { 0 }
 }
 
 /// Positional notation with exactly `frac` digits after the dot.
-priv fn push_plain(mut out: Vec<u8>, d: [u8], point: i64, frac: i64) {
+priv fn fmt_plain(mut out: Vec<u8>, d: [u8], point: i64, frac: i64) {
     if point <= 0 { out.push_byte('0') }
-    for i in 0..point { push_digit(mut out, d, i) }
+    for i in 0..point { fmt_digit(mut out, fmt_digit_at(d, i)) }
     if frac > 0 { out.push_byte('.') }
-    for i in point..point + frac { push_digit(mut out, d, i) }
+    for i in point..point + frac { fmt_digit(mut out, fmt_digit_at(d, i)) }
 }
 
 /// Exponential notation with exactly `sig` significant digits.
-priv fn push_exponential(mut out: Vec<u8>, d: [u8], point: i64, sig: u64) {
-    push_digit(mut out, d, 0)
+priv fn fmt_exponential(mut out: Vec<u8>, d: [u8], point: i64, sig: u64) {
+    fmt_digit(mut out, fmt_digit_at(d, 0))
     if sig > 1 { out.push_byte('.') }
-    for i in 1..sig.to_i64() { push_digit(mut out, d, i) }
+    for i in 1..sig.to_i64() { fmt_digit(mut out, fmt_digit_at(d, i)) }
     out.push_byte('e')
     if point > 0 { out.push_byte('+') }
     out.push_i64(point - 1)
 }
 
-/// The fewest decimal digits that read back as x, nearest to x among those. x is finite and above zero.
+/// The fewest decimal digits that read back as x, nearest to x among those. x is finite and not negative.
 /// Returns how many digits it left in d, without trailing zeros, and their point.
-priv fn shortest(x: f64, mut d: [u8]) -> (u64, i64) {
+priv fn fmt_shortest(x: f64, mut d: [u8]) -> (u64, i64) {
+    if x == 0.0 { return (0, 1) }
     // The std writer owns the hard part. Its layout is not JavaScript's, so take the digits back out.
     let end: u64 = 0
     std.json.put_f64(mut d, mut end, x)
@@ -81,4 +171,140 @@ priv fn shortest(x: f64, mut d: [u8]) -> (u64, i64) {
     }
     while d[n - 1] == 0 { n -= 1 }
     (n, point)
+}
+
+/// Long division for exact digits. The number is num / den * radix^point with num < den, so each step
+/// of num * radix / den gives the next digit. Big integers are little-endian without high zeros.
+/// below and above are half the gaps to the neighbouring doubles, over den.
+priv struct Ratio { num: Vec<u32>, den: Vec<u32>, below: Vec<u32>, above: Vec<u32>, radix: u32, point: i64 }
+
+/// x is finite and not negative.
+priv fn Ratio.new(x: f64, radix: u32) -> Ratio {
+    let bits = x.to_bits()
+    if bits == 0 { return Ratio { num: [], den: [1], below: [], above: [], radix, point: 1 } }
+    let field = bits >> 52
+    let frac = bits & 0x000f_ffff_ffff_ffff
+    // x = m * 2^e
+    let m = if field == 0 { frac } else { frac | 0x0010_0000_0000_0000 }
+    let e = std.num.max(field, 1).to_i64() - 1075
+    // From the highest bit alone, point is right or one too low. 1e-9 keeps rounding from making it too high.
+    let log2 = 63 - m.leading_zeros().to_i64() + e
+    let point = (log2.to_f64() / std.f64.log2(radix.to_f64()) - 1e-9).floor().to_i64() + 1
+    // Everything is times four, so half a gap stays whole. Below a power of two the gap is half as wide.
+    let below: u64 = if frac == 0 && field > 1 { 1 } else { 2 }
+    let r = Ratio {
+        num: Ratio.big(m * 4, e, radix, -point)
+        den: Ratio.big(4, -e, radix, point)
+        below: Ratio.big(below, e, radix, -point)
+        above: Ratio.big(2, e, radix, -point)
+        radix
+        point
+    }
+    if !(Ratio.cmp(r.num, r.den) is .Less) {
+        Ratio.mul(mut r.den, radix)
+        r.point += 1
+    }
+    r
+}
+
+priv fn Ratio.next(mut r: Ratio) -> u8 {
+    Ratio.mul(mut r.num, r.radix)
+    let v: u8 = 0
+    while !(Ratio.cmp(r.num, r.den) is .Less) {
+        Ratio.sub(mut r.num, r.den)
+        v += 1
+    }
+    v
+}
+
+priv fn Ratio.rest(r: Ratio) -> Vec<u32> {
+    let rest = r.den.clone()
+    Ratio.sub(mut rest, r.num)
+    rest
+}
+
+/// The first n digits, halves rounded up. Drops trailing zeros it knows of. Rounding up may raise point.
+priv fn Ratio.take(mut r: Ratio, n: i64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    if n < 0 { return d }
+    while d.len().to_i64() < n && !r.num.is_empty() { d.push(r.next()) }
+    if !(Ratio.cmp(r.num, r.rest()) is .Less) { r.round_up(mut d) }
+    d
+}
+
+priv fn Ratio.round_up(mut r: Ratio, mut d: Vec<u8>) {
+    while d.len() > 0 && d[d.len() - 1].to_u32() == r.radix - 1 { d.truncate(d.len() - 1) }
+    if d.is_empty() {
+        d.push(1)
+        r.point += 1
+    } else {
+        d[d.len() - 1] += 1
+    }
+}
+
+/// A tie between two doubles reads back as the one with the even mantissa.
+priv fn Ratio.fits(err: Vec<u32>, gap: Vec<u32>, even: bool) -> bool {
+    match Ratio.cmp(err, gap) {
+        .Less => true
+        .Equal => even
+        .Greater => false
+    }
+}
+
+/// v * 2^shift * radix^power, where a negative shift or power counts as zero.
+priv fn Ratio.big(v: u64, shift: i64, radix: u32, power: i64) -> Vec<u32> {
+    let s = std.num.max(shift, 0).to_u64()
+    let a: Vec<u32> = []
+    for _ in 0..s / 32 { a.push(0) }
+    a.push(v.to_u32())
+    a.push((v >> 32).to_u32())
+    Ratio.trim(mut a)
+    Ratio.mul(mut a, 1u32 << (s % 32).to_u32())
+    let f: u64 = 1
+    for _ in 0..power {
+        if f * radix.to_u64() > 0xffff_ffff {
+            Ratio.mul(mut a, f.to_u32())
+            f = 1
+        }
+        f *= radix.to_u64()
+    }
+    Ratio.mul(mut a, f.to_u32())
+    a
+}
+
+priv fn Ratio.trim(mut a: Vec<u32>) {
+    while a.len() > 0 && a[a.len() - 1] == 0 { a.truncate(a.len() - 1) }
+}
+
+/// Precondition: f > 0.
+priv fn Ratio.mul(mut a: Vec<u32>, f: u32) {
+    let carry: u64 = 0
+    for limb in mut a {
+        let t = limb.to_u64() * f.to_u64() + carry
+        limb = t.to_u32()
+        carry = t >> 32
+    }
+    if carry > 0 { a.push(carry.to_u32()) }
+}
+
+/// Precondition: b <= a.
+priv fn Ratio.sub(mut a: Vec<u32>, b: Vec<u32>) {
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let y: u64 = if i < b.len() { b[i].to_u64() } else { 0 }
+        let t = 0x1_0000_0000 + a[i].to_u64() - y - borrow
+        a[i] = t.to_u32()
+        borrow = 1 - (t >> 32)
+    }
+    Ratio.trim(mut a)
+}
+
+priv fn Ratio.cmp(a: Vec<u32>, b: Vec<u32>) -> Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    .Equal
 }
