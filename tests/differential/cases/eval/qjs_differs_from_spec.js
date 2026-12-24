@@ -32,3 +32,20 @@ t("block function in catch", "number,function", () => { let r; try { throw 1; } 
 t("function in catch", "number,function", () => { let r; try { throw 1; } catch (f) { eval("function f() {}"); r = typeof f; } return [r, typeof f]; });
 t("var in catch", "2,", () => { let r; try { throw 1; } catch (f) { eval("var f = 2"); r = f; } return [r, f]; });
 t("let behind a catch parameter", "SyntaxError", () => { let e; try { throw 1; } catch (e) { eval("var e"); } });
+
+// A function expression's own name is outside the function, so a variable that an eval adds hides it.
+t("own name", "number,number", () => (function me() { eval("var me = 1"); return [typeof me, (() => typeof me)()]; })());
+t("own name, assigned", "3", () => (function me() { eval("var me = 1"); me += 2; return me; })());
+t("own name, then delete", "true,function", () => (function me() { eval("var me = 1"); return [delete me, typeof me]; })());
+t("own name in defaults", "number,number", () => (function me(a = eval("var me = 1"), b = typeof me) { return [typeof me, b]; })());
+
+// An assignment finds its variable before the right side runs, whatever the right side adds or deletes.
+t("assignment", "2,1", () => { let x = 0; const inner = (function () { x = (eval("var x = 2"), 1); return x; })(); return [inner, x]; });
+t("compound assignment", "2,12", () => { let x = 3; const inner = (function () { x *= (eval("var x = 2"), 4); return x; })(); return [inner, x]; });
+t("default in a pattern", "2,1", () => { let x = 0; const inner = (function () { [x = (eval("var x = 2"), 1)] = []; return x; })(); return [inner, x]; });
+t("deleted variable", "1,0", () => { let x = 0; const inner = (function () { eval("var x = 5"); x = (delete x, 1); return x; })(); return [inner, x]; });
+t("deleted property of with", "2,0", () => { let x = 0; const o = { x: 1 }; with (o) eval("x = (delete o.x, 2)"); return [o.x, x]; });
+
+// The object of `with` is the receiver of a function found in it. An added variable has none.
+t("receiver in with", "true", () => { const o = { f() { return this === o; } }; with (o) return eval("f()"); });
+t("receiver of an added function", "undefined", () => { with ({}) return (function () { eval("var f = function () { 'use strict'; return typeof this; }"); return f(); })(); });

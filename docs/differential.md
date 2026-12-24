@@ -101,6 +101,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `locale_compare.js` | Returns the difference between the first unequal NFC code points, e.g. 64157 for `ﬃ` vs `ffi` | Returns the sign of the difference, here 1 |
 | `loop_iterators.js` | Skips the deleted `b` in `for-in` | Visits `b` from the prototype |
 | `math_sum_precise.js` | Returns positive infinity when adding 125 ones to `-Number.MAX_VALUE` | Correctly rounds to `-Number.MAX_VALUE` |
+| `restricted_writes.js` | Assigning to `caller` or `arguments` of a sloppy function throws `TypeError`, as the specification says | Ignores the write |
 | `shell-helpers.js` | `performance.now` is writable and configurable | The property is read-only and nonconfigurable |
 | `symbol-replace-limit.js` | Throws `RangeError` above 65,534 replacement callback arguments, including the position, input and optional groups | Calls the replacement with 65,535 arguments |
 | `system_modules.mjs` | `std` | `qjs:std` |
@@ -132,10 +133,18 @@ Both pins also leave the specification in these programs, and hemobyte follows i
 | `eval("function f() {} var f")` or `eval("var f")` after `eval("var f = 5")` | Resets `f` to undefined | Keeps the value |
 | A block function in an eval inside `with (o)` or `catch (f)` | Sets `o.f` or the catch parameter | Sets the function's variable |
 | `eval("var f")` inside `catch (f)` | Creates no variable outside | Creates it and rejects a conflicting `let f` |
+| `eval("var f = 1")` in a function expression named `f` | The function still reads itself as `f`; only later evals see the variable | The variable hides the name |
+| `x = (eval("var x"), 1)`, or a right side that deletes `x` | Looks `x` up after the right side | Assigns to the `x` that was there before |
+| `eval("f()")` inside `with (o)`, where `f` is `o.f` | Calls it without a receiver | Calls it on `o` |
+| `f()` for an `f` that an eval added to a function inside `with` | The receiver is the engine's own object of added variables | No receiver |
+
+Node agrees with the pins on such assignments. SpiderMonkey, JavaScriptCore and engine262 follow the specification. Both pins exclude the test262 cases for it (`S11.13.1_A6*` and `S11.13.2_A6*`) in `test262.conf`. They also exclude `assign-to-global-undefined.js`, where strict `x = (globalThis.x = 1)` must throw `ReferenceError`. Hemobyte assigns there, as the pins, V8, SpiderMonkey and JavaScriptCore do.
 
 `cases/number` leaves out three inputs where both pins agree and hemobyte prints what Node prints instead. For some powers of two the pins give more digits than the specification allows: `2 ** -24` is `5.9604644775390625e-8` there and `5.960464477539063e-8` in hemobyte. The other two need more than 20 significant digits, where the specification permits either result and hemobyte rounds exactly. `Number("9007199254740993.0000000000000000000000000000001")` gives `9007199254740992` in the pins and `9007199254740994` in hemobyte, and `parseFloat` of 2 to the 1024 minus 2 to the 970 gives `Number.MAX_VALUE` and `Infinity`. `cases/full/numbers.js` still mismatches on six `Math.cbrt` results, which are one bit off in the pins and correctly rounded in hemobyte.
 
 `cases/jobs/async-generator-errors.js` also records a shared quirk. When `await` encounters a native promise whose `constructor` getter throws, both pins and hemobyte reject the ordinary async function's outer promise without running its surrounding `catch` or `finally`. In an async generator they throw at the suspension point, so `catch` and `finally` run.
+
+`cases/objects/23_restricted_functions.js` records another. The specification makes `f.caller` and `f.arguments` throw `TypeError` for every function. For a plain sloppy function both pins and hemobyte give `undefined`, so code that only reads them keeps running.
 
 Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding. Report these separately from agreement with `qjs`.
 

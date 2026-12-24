@@ -77,3 +77,4 @@ t("this", () => (function ({ a, b = this.k + a }) { return b; }).call({ k: 5 }, 
 t("name inference", () => (function ({ a, f = () => a, g = class {} }) { return [f.name, g.name]; })({}));
 t("same name key", () => (function ({ a: b, b: a = b }) { return [a, b]; })({ a: 1 }));
 t("dup", () => { try { return (0, eval)("(function ({ a, b: a }) {})"); } catch (e) { return e.name; } });
+t("own name and a var", () => (function f(a = 1) { const before = typeof f; var f = 2; return [before, f]; })());
