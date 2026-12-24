@@ -14,7 +14,7 @@ build/c-invoices --task < examples/task_map/invoices.json
 
 `hb_start_task` takes a JSON module map instead of the single source passed to `hb_start`. The [invoice task](../task_map/invoices.json) names the entry file and export. It imports a grouping helper statically, then loads its reporter with `import()` after the first tool reply. Both commands above produce the same trace. Input and grants stay separate from the map.
 
-The manifest can use up to 65,536 encoded bytes, 32 files and 32,768 UTF-8 bytes of module text in total. Each key is a canonical relative path of up to 128 ASCII letters, digits, `_`, `-`, `.` and `/`. Use `./` and `../` relative to the importing file, or an exact key. The loader has no filesystem or network fallback. The export name takes 1 to 64 UTF-8 bytes.
+By default the manifest can use up to 65,536 encoded bytes, 32 files and 32,768 UTF-8 bytes of module text in total. Each key is a canonical relative path of up to 128 ASCII letters, digits, `_`, `-`, `.` and `/`. Use `./` and `../` relative to the importing file, or an exact key. The loader has no filesystem or network fallback. The export name takes 1 to 64 UTF-8 bytes.
 
 Call `blood_thread_enter()` first. Check `blood_last_trap_code()` immediately after each `hb_*` call. Keep a session on the thread that created it. Release every handle before `blood_thread_leave()`.
 
@@ -69,13 +69,44 @@ The example links one program and runs it for November and December. The host au
 
 ## Set limits before starting
 
-`taskmap_RunPolicy p = hb_default_policy();` gives the C defaults and shared adapter ceilings. Lower fields such as `p.max_calls = 16; p.pending_calls = 4;` to match [Python's defaults](../stream_host/README.md#limits-and-tradeoffs). Pass `&p` as the last argument to `hb_start_with_policy` or `hb_start_task_with_policy`. The session copies the policy. `hb_effective_limits(handle)` reports the limits, including pending calls capped at total calls, without consuming an event. Invalid policies return a zero handle.
+`taskmap_RunPolicy p = hb_default_policy();` gives the C defaults and the ceilings for the policy and options entry points. Lower fields such as `p.max_calls = 16; p.pending_calls = 4;` to match [Python's defaults](../stream_host/README.md#limits-and-tradeoffs). Pass `&p` as the last argument to `hb_start_with_policy` or `hb_start_task_with_policy`. The session copies the policy. `hb_effective_limits(handle)` reports the limits, including pending calls capped at total calls, without consuming an event. Invalid policies return a zero handle.
 
 A task can declare minima such as `"requires":{"max_calls":17}` alongside `entry`, `export` and `modules`. A valid task that needs more than the host allows produces `Failed` with code `requirements` before linking, even if a dependency would issue a call at top level. The task cannot grant itself limits. Runtime limits still apply if it underestimates its needs.
 
 The optional `"required_tools":["exportInvoices","saveReport"]` lists up to 16 distinct names matching `[A-Za-z][A-Za-z0-9_]{0,47}`. An invalid list makes the manifest invalid. `hb_start_task` and `hb_prepare_task` check each name against the host's explicit grants before linking. A missing name produces `Failed` with code `requirements`. Names are case-sensitive. Omitting the list is equivalent to `[]`.
 
 The list neither adds nor removes grants. Authorize each `Call` separately. If the task omits a tool it later needs, it can still fail after earlier writes.
+
+## Opt into larger C budgets
+
+Start with `hb_default_profile()` and raise only the fields your application needs. For example, a host can admit a 40 KiB rules bundle and a 9 KiB string without changing its grants:
+
+```c
+hbc_Profile p = hb_default_profile();
+p.source_bytes = 40 * 1024;
+p.manifest_bytes = 96 * 1024;
+p.options.limits.data_bytes = 9 * 1024;
+p.options.limits.steps = 100001;
+hbc_Preparation prep = hb_prepare_task_with_profile(manifest, manifest_len, tools, tools_len, &p);
+```
+
+For a single run, use `hb_start_with_profile` or `hb_start_task_with_profile` with `&p` in place of the options pointer. To supply a clock, seed or interruption token as well, use `hb_start_profile_with_context` or `hb_start_task_profile_with_context` and pass the context pointer after `&p`.
+
+A prepared program copies the limits for every run. `hb_effective_limits` still reports the nine execution and transfer limits. `hb_native_profile()` returns the highest accepted settings:
+
+| Field | Default | Native maximum |
+| --- | ---: | ---: |
+| `source_bytes` (single source or sum of all decoded modules) | 32 KiB | 256 KiB |
+| `manifest_bytes` (encoded JSON) | 64 KiB | 2 MiB |
+| `json_bytes` (encoded input or reply) | 64 KiB | 1 MiB |
+| `options.limits.data_bytes` | 8 KiB | 128 KiB |
+| `options.limits.data_nodes` | 1,024 | 16,384 |
+| `options.limits.data_depth` | 12 | 32 |
+| `options.limits.steps` | 100,000 | 1,000,000 |
+
+The input, each argument list, each reply and the result each have a fresh data budget. Bytes count decoded UTF-8 keys, strings and number spellings. An oversized encoded reply returns false without spending its call ID. A valid reply exceeding the decoded budget consumes the ID and fails the run.
+
+Values above the maxima reject the host request. A task's `requires` only checks minima before linking. A manifest cannot supply a profile. Existing entry points, Python framing, grants, module count, call limits, heap and stack ceilings stay unchanged.
 
 ## Keep identifiers exact
 

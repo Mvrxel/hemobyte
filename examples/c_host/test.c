@@ -261,6 +261,137 @@ static void policy(void) {
     CHECK(!hb_start_task_with_policy(BYTES(task), BYTES("0"), BYTES("[]"), &p));
 }
 
+static void profile_sources(void) {
+    hbc_Profile p = hb_default_profile();
+    CHECK(p.source_bytes == 32768 && p.manifest_bytes == 65536 && p.json_bytes == 65536);
+    CHECK(p.options.limits.steps == 100000 && p.options.limits.data_bytes == 8192 && !p.options.exact_integers);
+    uint8_t src[40961];
+    memset(src, ' ', sizeof src);
+    memcpy(src, BYTES("export default x => x"));
+    uint64_t h = hb_start(src, 32768, BYTES("42"), BYTES("[]"));
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+    CHECK(!hb_start(src, 32769, BYTES("42"), BYTES("[]")));
+    CHECK(!hb_start_with_profile(src, 40960, BYTES("42"), BYTES("[]"), &p));
+    p.source_bytes = 40960;
+    CHECK(!hb_start_with_profile(src, 40961, BYTES("42"), BYTES("[]"), &p));
+    h = hb_start_with_profile(src, 40960, BYTES("42"), BYTES("[]"), &p);
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+
+    /* Two 20 KiB modules. Count decoded source separately from the JSON envelope. */
+    uint8_t m[65538];
+    int n = snprintf((char *)m, sizeof m, "{\"entry\":\"app\",\"export\":\"run\",\"modules\":{"
+                     "\"app\":\"%-20480s\",\"rules\":\"%-20480s\"}}",
+                     "import {rate} from './rules'; export function run(x){return x*rate}", "export const rate=7");
+    CHECK(n > 40960 && n < 65536);
+    memset(m + n, ' ', sizeof m - n);
+    CHECK(!hb_start_task(m, n, BYTES("6"), BYTES("[]")));
+    p.source_bytes--;
+    CHECK(!hb_start_task_with_profile(m, n, BYTES("6"), BYTES("[]"), &p));
+    p.source_bytes++;
+    CHECK(!hb_start_task_with_profile(m, 65537, BYTES("6"), BYTES("[]"), &p));
+    p.manifest_bytes = 65537;
+    CHECK(!hb_start_task_with_profile(m, 65538, BYTES("6"), BYTES("[]"), &p));
+    h = hb_start_task_with_profile(m, 65537, BYTES("6"), BYTES("[]"), &p);
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+    hbc_Preparation prep = hb_prepare_task_with_profile(m, 65537, BYTES("[]"), &p);
+    CHECK(prep.program && !prep.failure);
+    h = hb_start_prepared(prep.program, BYTES("6"));
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+    CHECK(hb_release_program(prep.program));
+}
+
+static void profile_data(void) {
+    const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"export function run(x){return ask(x)}\"}}";
+    uint8_t json[65538], data[9220], name[3];
+    memset(json, ' ', sizeof json);
+    memset(json + 1, 'x', 9216);
+    json[0] = json[9217] = '"';
+    hbc_Profile p = hb_default_profile();
+    uint64_t h = hb_start_task(BYTES(task), json, 9218, BYTES("[\"ask\"]"));
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+    p.options.limits.data_bytes = 9215;
+    h = hb_start_task_with_profile(BYTES(task), json, 9218, BYTES("[\"ask\"]"), &p);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+    p.options.limits.data_bytes = 9216;
+    CHECK(!hb_start_task_with_profile(BYTES(task), json, 65537, BYTES("[\"ask\"]"), &p));
+    p.json_bytes = 65537;
+    hbc_Preparation prep = hb_prepare_task_with_profile(BYTES(task), BYTES("[\"ask\"]"), &p);
+    CHECK(prep.program && !prep.failure);
+    p = hb_default_profile();
+    CHECK(!hb_start_prepared(prep.program, json, 65538));
+    h = hb_start_prepared(prep.program, json, 65537);
+    CHECK(h && hb_effective_limits(h).data_bytes == 9216);
+    hbc_Event e = hb_next(h, name, sizeof name, data, sizeof data);
+    CHECK(e.kind == hbc_Kind_Call && e.name_len == 3 && !memcmp(name, "ask", 3));
+    CHECK(e.data_len == 9220 && data[0] == '[' && !memcmp(data + 1, json, 9218) && data[9219] == ']');
+    CHECK(!hb_reply(h, e.call, false, json, 65538));
+    CHECK(hb_reply(h, e.call, false, json, 65537));
+    e = hb_next(h, NULL, 0, data, sizeof data);
+    CHECK(e.kind == hbc_Kind_Done && e.data_len == 9218 && !memcmp(data, json, 9218));
+    CHECK(hb_release(h));
+    CHECK(hb_release_program(prep.program));
+}
+
+static void profile_authority(void) {
+    const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"requires\":{\"steps\":100001},"
+                        "\"modules\":{\"a\":\"await save(); export function run(){return 42}\"}}";
+    hbc_Profile p = hb_default_profile();
+    uint64_t h = hb_start_task_with_profile(BYTES(task), BYTES("0"), BYTES("[\"save\"]"), &p);
+    expect(h, hbc_Kind_Failed, "requirements", "\"\"");
+    CHECK(hb_release(h));
+    p.options.limits.steps++;
+    CHECK(!hb_start_task_with_options(BYTES(task), BYTES("0"), BYTES("[\"save\"]"), &p.options));
+    h = hb_start_task_with_profile(BYTES(task), BYTES("0"), BYTES("[\"save\"]"), &p);
+    CHECK(h && hb_effective_limits(h).steps == 100001);
+    uint32_t id = expect(h, hbc_Kind_Call, "save", "[]");
+    CHECK(hb_reply(h, id, false, BYTES("0")));
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+
+    /* Neither an extra manifest field nor an input object grants a larger budget. */
+    CHECK(!hb_start_task_with_profile(BYTES("{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"\"},"
+                                             "\"profile\":{\"source_bytes\":262144}}"), BYTES("0"), BYTES("[]"), &p));
+    h = hb_start_with_profile(BYTES("export default p=>{p.data_bytes=131072;return 'x'.repeat(9216)}"),
+                              BYTES("{}"), BYTES("[]"), &p);
+    expect(h, hbc_Kind_Failed, "script", "\"RangeError: data too large\"");
+    CHECK(hb_release(h));
+    /* Each iteration costs a step, so the default budget stops this loop and a larger one lets it finish. */
+    const char loop[] = "export default ()=>{for(let i=0;i<100000;i++){} return 42}";
+    h = hb_start(BYTES(loop), BYTES("0"), BYTES("[]"));
+    expect(h, hbc_Kind_Failed, "steps", "\"\"");
+    CHECK(hb_release(h));
+    p.options.limits.steps = 200000;
+    h = hb_start_with_profile(BYTES(loop), BYTES("0"), BYTES("[]"), &p);
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+    p = hb_native_profile();
+    h = hb_start_with_profile(BYTES("export default x=>x"), BYTES("42"), BYTES("[]"), &p);
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+    hbc_RunContext ctx = {.epoch_ms = 1234, .seed = 7};
+    h = hb_start_profile_with_context(BYTES("export default ()=>Date.now()"), BYTES("0"), BYTES("[]"), &p, &ctx);
+    expect(h, hbc_Kind_Done, "", "1234");
+    CHECK(hb_release(h));
+    ctx.attempt = hb_new_attempt();
+    CHECK(ctx.attempt && hb_interrupt(ctx.attempt));
+    h = hb_start_task_profile_with_context(BYTES(task), BYTES("0"), BYTES("[\"save\"]"), &p, &ctx);
+    expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
+    CHECK(hb_release(h));
+    uint64_t *fields[] = {&p.source_bytes, &p.manifest_bytes, &p.json_bytes, &p.options.limits.steps,
+                          &p.options.limits.data_bytes, &p.options.limits.data_depth, &p.options.limits.data_nodes};
+    for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+        ++*fields[i];
+        CHECK(!hb_start_with_profile(BYTES("export default x=>x"), BYTES("0"), BYTES("[]"), &p));
+        --*fields[i];
+    }
+}
+
 static void preparation(void) {
     const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"requires\":{\"max_calls\":1},\"modules\":{"
         "\"a\":\"let n=0; export function run(x) { return [++n,x] }\"}}";
@@ -627,6 +758,9 @@ int main(void) {
     modules();
     required_tools();
     policy();
+    profile_sources();
+    profile_data();
+    profile_authority();
     preparation();
     prepared_runs();
     exact_integers();

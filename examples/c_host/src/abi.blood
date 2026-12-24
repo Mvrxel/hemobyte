@@ -60,8 +60,20 @@ priv fn program_limits(id: u64) -> taskmap.RunPolicy {
 }
 
 @export("hb_start_with_context") pub fn start_with_context(source: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, context: RunContext) -> u64 {
-    if source.len() > 32768 || !std.bytes.is_valid_utf8(source) { return 0 }
-    begin(taskmap.Task.single(source, "task.mjs", "default"), input, tools, options, context)
+    start_source(source, input, tools, Profile.legacy(options) ?? return 0, context)
+}
+
+@export("hb_start_with_profile") pub fn start_with_profile(source: [u8], input: [u8], tools: [u8], profile: Profile) -> u64 {
+    start_profile_with_context(source, input, tools, profile, RunContext {})
+}
+
+@export("hb_start_profile_with_context") pub fn start_profile_with_context(source: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+    start_source(source, input, tools, profile.checked() ?? return 0, context)
+}
+
+priv fn start_source(source: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+    if source.len() > profile.source_bytes || !std.bytes.is_valid_utf8(source) { return 0 }
+    begin(taskmap.Task.single(source, "task.mjs", "default"), input, tools, profile, context)
 }
 
 @export("hb_start_task") pub fn start_task(manifest: [u8], input: [u8], tools: [u8]) -> u64 {
@@ -82,21 +94,33 @@ priv fn program_limits(id: u64) -> taskmap.RunPolicy {
 }
 
 @export("hb_start_task_with_context") pub fn start_task_with_context(manifest: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, context: RunContext) -> u64 {
-    let .Some(files) = parse_task(manifest) else { return 0 }
-    begin(move files, input, tools, options, context)
+    start_manifest(manifest, input, tools, Profile.legacy(options) ?? return 0, context)
 }
 
-priv fn parse_task(manifest: [u8]) -> Option<taskmap.Task> {
-    if manifest.len() > 65536 { return .None }
+@export("hb_start_task_with_profile") pub fn start_task_with_profile(manifest: [u8], input: [u8], tools: [u8], profile: Profile) -> u64 {
+    start_task_profile_with_context(manifest, input, tools, profile, RunContext {})
+}
+
+@export("hb_start_task_profile_with_context") pub fn start_task_profile_with_context(manifest: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+    start_manifest(manifest, input, tools, profile.checked() ?? return 0, context)
+}
+
+priv fn start_manifest(manifest: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+    let .Some(files) = parse_task(manifest, profile) else { return 0 }
+    begin(move files, input, tools, profile, context)
+}
+
+priv fn parse_task(manifest: [u8], profile: Profile) -> Option<taskmap.Task> {
+    if manifest.len() > profile.manifest_bytes { return .None }
     let opts = std.json.ParseOptions { max_depth: 2, surrogates: .Reject }
     let doc = std.json.Doc.parse_bytes_with(manifest, opts) ?? return .None
-    taskmap.Task.parse(doc.to_value())
+    taskmap.Task.parse(doc.to_value(), profile.source_bytes)
 }
 
-priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], options: taskmap.RunOptions, context: RunContext) -> u64 {
-    if input.len() > 65536 || !valid_epoch(context.epoch_ms) { return 0 }
+priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+    if input.len() > profile.json_bytes || !valid_epoch(context.epoch_ms) { return 0 }
     let arg = std.json.Value.parse_bytes(input) ?? return 0
-    let .Some(config) = Config.new(move files, tools, options) else { return 0 }
+    let .Some(config) = Config.new(move files, tools, profile) else { return 0 }
     if !bind_attempt(context.attempt) { return 0 }
     let session = Session.start(config, arg, context)
     register(.Single(move config), move session)
@@ -118,8 +142,16 @@ priv fn register(move owner: Owner, move session: Session) -> u64 {
 }
 
 @export("hb_prepare_task_with_options") pub fn prepare_task_with_options(manifest: [u8], tools: [u8], options: taskmap.RunOptions) -> Preparation {
-    let .Some(files) = parse_task(manifest) else { return Preparation {} }
-    let .Some(config) = Config.new(move files, tools, options) else { return Preparation {} }
+    prepare(manifest, tools, Profile.legacy(options) ?? return Preparation {})
+}
+
+@export("hb_prepare_task_with_profile") pub fn prepare_task_with_profile(manifest: [u8], tools: [u8], profile: Profile) -> Preparation {
+    prepare(manifest, tools, profile.checked() ?? return Preparation {})
+}
+
+priv fn prepare(manifest: [u8], tools: [u8], profile: Profile) -> Preparation {
+    let .Some(files) = parse_task(manifest, profile) else { return Preparation {} }
+    let .Some(config) = Config.new(move files, tools, profile) else { return Preparation {} }
     match config.prepare() {
         .Ok(image) => {
             let .Ok(id) = std.hot.try_box_new<Program>(Program { config: move config, image: move image }) else { return Preparation {} }
@@ -143,9 +175,10 @@ priv fn register(move owner: Owner, move session: Session) -> u64 {
 }
 
 @export("hb_start_prepared_with_context") pub fn start_prepared_with_context(program: u64, input: [u8], context: RunContext) -> u64 {
-    if input.len() > 65536 || !valid_epoch(context.epoch_ms) { return 0 }
-    let arg = std.json.Value.parse_bytes(input) ?? return 0
+    if !valid_epoch(context.epoch_ms) { return 0 }
     let handle = std.hot.try_with_box_mut<Program, u64>(program) { mut p =>
+        if input.len() > p.config.json_bytes { return 0u64 }
+        let arg = std.json.Value.parse_bytes(input) ?? return 0u64
         if !bind_attempt(context.attempt) { return 0u64 }
         let session = Session.start_prepared(p.config, mut p.image, arg, context)
         let id = register(.Prepared(program), move session)
@@ -192,9 +225,9 @@ priv fn register(move owner: Owner, move session: Session) -> u64 {
 }
 
 priv fn deliver(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: Option<i64>) -> bool {
-    if json.len() > 65536 { return false }
-    let value = std.json.Value.parse_bytes(json) ?? return false
     let accepted = std.hot.try_with_box_mut<Run, bool>(handle) { mut run =>
+        if json.len() > run.session.json_bytes { return false }
+        let value = std.json.Value.parse_bytes(json) ?? return false
         run.session.check_interrupt()
         run.owner.reply(mut run.session, call, reject, value, epoch_ms)
     }
