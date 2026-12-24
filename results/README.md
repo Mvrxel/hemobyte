@@ -1,5 +1,23 @@
 # Performance history
 
+## Round 14: hold all three interpreter changes
+
+Keeping global lexical stores, string length and inherited string method lookups in the interpreter loop saves 30.1% on strings and 12.2% on the agent task against the matching build. Integer time rises 13.5%. The first change alone causes a 9.6% integer loss. Across ten workloads the combined candidate reaches 1.028× the control (95% interval 0.996–1.052×). Isolate string handling before trying again.
+
+| Median ms | Agent | String | Integer | Float | Call | Peak MiB | 10 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First | — | — | 57.44 | 52.13 | 43.03 | 10.52 | — |
+| Round 12 | 127.52 | 162.79 | 38.51 | 46.98 | 47.94 | 25.15 | 1.074× |
+| `b325f8c` | 117.35 | 167.29 | 38.57 | 45.56 | 47.52 | 25.65 | 1.096× |
+| Global stores | 112.02 | 166.81 | 42.26 | 45.87 | 47.36 | 25.53 | 1.066× |
+| Plus length | 108.03 | 148.40 | 42.99 | 51.59 | 47.52 | 25.60 | 1.076× |
+| Plus methods | 103.05 | 116.91 | 43.76 | 44.39 | 47.64 | 25.53 | 1.127× |
+| QuickJS | 66.86 | 83.80 | 88.35 | 104.94 | 29.66 | 11.53 | 1.000× |
+| QuickJS-NG | 70.80 | 86.20 | 83.45 | 87.33 | 32.72 | 18.16 | 0.960× |
+| PsychoScript (adapted) | 180.51 | 249.74 | 503.61 | 169.20 | 59.07 | 191.85 | — |
+
+Build `b325f8c` in release mode before changes and after applying each patch cumulatively: [stores](round14-1-global-let.patch.gz), [length](round14-2-string-length.patch.gz), [methods](round14-3-string-methods.patch.gz). `previous` in the [raw report](round14.json.gz) uses the combined round 12 patch on `27a2580`. Round 13 used a different host. The initial build verified seven tasks and PsychoScript nine. The starting load average was 1.01 after the guard run. No concurrent builds. All candidate shells retained every common differential outcome and passed the five mock tasks.
+
 ## Round 13: reuse storage across independent native tasks
 
 Recycling storage wins. Port that version to current main before including it in the public API. The fresh control compiles, installs the native tools and builds a realm every time. Both alternatives save an untouched starting VM. Reusing the allocations from a completed run saves another 34.1% versus a new clone. Each run starts with fresh guest and host state. Every host compares all 500 traces in each batch, then the harness checks the full trace against the task contract.
