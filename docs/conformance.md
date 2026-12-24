@@ -99,6 +99,23 @@ The wrapper run agrees with `run-test262` on every result both runners judged. I
 
 `run-test262` does not check the error phase, so the deliberate failures in [controls](../tests/conformance/controls) cover that instead.
 
+## Assertions behind a first failure
+
+A QuickJS test stops at its first failure, which hides everything after it. `tests/conformance/quickjs_assertions.py` runs the same files with their assertion helpers wrapped and every top-level test isolated, in the engine and in a reference, and reports each assertion whose outcome differs:
+
+```sh
+printf '#!/bin/sh\nexec "$(dirname "$0")/qjs" --experimental "$@"\n' > build/qjs-experimental && chmod +x build/qjs-experimental
+python3 tests/conformance/quickjs_assertions.py --engine build/hemobyte --reference build/qjs-experimental
+```
+
+It exits 1 if any outcome differs, and 2 if the reference itself fails an assertion. It has no list of expected differences, and does not use `tools/conformance.py` or change its results. The tests that are modules, such as `test_std.js`, are not covered.
+
+These differences are deliberate:
+
+- `test_weak_ref`: QuickJS frees an object with its last reference. The standard keeps a target alive until the end of the job that created or read its `WeakRef`, and hemobyte does the same.
+- `test_finalization_registry`: the registry itself is unreachable when `std.gc()` runs, so its callbacks need not run. They do not in V8 either.
+- `test_intl.js`: QuickJS orders dates as in English and checks some values that differ from CLDR. Hemobyte gives the same strings as V8, SpiderMonkey and JavaScriptCore.
+
 ## Results file
 
 The default is `build/conformance/ENGINE.SELECTION.json`. It records the engine's SHA-256, detected host features, reference revisions and a summary. `results` holds one object on each line with `test`, `mode`, `outcome` and `reason`. Results are sorted and contain no timings, so `diff` compares two engines or two runs.
