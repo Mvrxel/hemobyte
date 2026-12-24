@@ -1,0 +1,99 @@
+namespace hb
+
+priv fn big(s: str) -> std.bigint.BigInt fails { std.Malformed } { std.bigint.BigInt.parse(s)? }
+
+test "BigInt text follows StringToBigInt" {
+    let cases: Vec<(str, str)> = [
+        ("", "0"), (" \n", "0"), ("-0", "0"), ("\u{feff}+0012\u{2029}", "12"), ("-18446744073709551616", "-18446744073709551616")
+        ("0XfF", "255"), ("0b1${"0".repeat(64)}", "18446744073709551616"), ("0o2${"0".repeat(21)}", "18446744073709551616")
+    ]
+    for c in cases { assert big_to_text(big_parse(Text.from_utf8(c.0)?)?, 10)?.eq(Text.from_utf8(c.1)?) }
+    for s in ["-", "+-1", "0x", "0x-1", "-0x1", "0b2", "00x1", "1_0", "1n", "1.0", "1e3", "1 2", "1\0", "１"] {
+        assert (try { let _ = big_parse(Text.from_utf8(s)?)?; false } catch { std.Malformed { .. } => true, _ => ? })
+    }
+    assert big_to_text(big("-0xffffffffffffffffff")?, 36)?.eq(Text.from_utf8("-rombrbjfm2fe9r")?)
+}
+
+test "BigInt arithmetic carries across limbs and signs" {
+    let max = big("0xffffffffffffffff")?
+    let two64 = big("0x10000000000000000")?
+    let one = big("1")?
+    let minus = big("-1")?
+    assert big_add(max, one)? == two64
+    assert big_sub(two64, one)? == max
+    assert big_sub(big_neg(max)?, one)? == big_neg(two64)?
+    assert big_mul(max, big_neg(max)?)? == big("-0xfffffffffffffffe0000000000000001")?
+    // The first estimate of the quotient limb is 1 too high.
+    let a = big("0x7fffffffffffffff80000000000000000000000000000000")?
+    let b = big("0x80000000000000000000000000000001")?
+    assert big_div(a, b)? == big("0xfffffffffffffffe")?
+    assert big_rem(a, b)? == big("0x7fffffffffffffff0000000000000002")?
+    for c in [(7i64, 2i64, 3i64, 1i64), (-7, 2, -3, -1), (7, -2, -3, 1), (-7, -2, 3, -1), (-2147483648, -1, 2147483648, 0)] {
+        let a = std.bigint.BigInt.from_i64(c.0)
+        let b = std.bigint.BigInt.from_i64(c.1)
+        assert big_div(a, b)? == std.bigint.BigInt.from_i64(c.2)
+        assert big_rem(a, b)? == std.bigint.BigInt.from_i64(c.3)
+    }
+    assert big_pow(big("-3")?, big("41")?)? == big("-36472996377170786403")?
+    assert big_pow(minus, two64)? == one
+    assert big_pow(big("0")?, big("0")?)? == one
+}
+
+test "BigInt bits behave as infinite two's complement" {
+    let low = big("0xffffffffffffffff")?
+    let two64 = big("0x10000000000000000")?
+    let minus = big("-1")?
+    assert big_and(minus, low)? == low
+    assert big_and(big_neg(two64)?, low)?.is_zero()
+    assert big_or(big_neg(two64)?, low)? == minus
+    assert big_xor(minus, low)? == big_neg(two64)?
+    assert big_not(low)? == big_neg(two64)?
+    assert big_shr(big("-0x10000000000000001")?, big("64")?)? == big("-2")?
+    assert big_shr(minus, two64)? == minus
+    assert big_shl(minus, big("64")?)? == big_neg(two64)?
+    assert big_shl(big("-5")?, minus)? == big("-3")?
+    assert big_shr(big("5")?, big("-64")?)? == big("0x50000000000000000")?
+}
+
+test "BigInt compares exactly with Number" {
+    let above = big("9007199254740993")?   // 2^53 + 1, which Number rounds to 2^53
+    assert big_cmp_num(above, 9007199254740992.0) == .Some(.Greater)
+    assert big_cmp_num(above, 9007199254740994.0) == .Some(.Less)
+    assert big_cmp_num(big("-1")?, -0.5) == .Some(.Less)
+    assert big_cmp_num(big("-1")?, -1.5) == .Some(.Greater)
+    assert big_cmp_num(big("0")?, -0.0) == .Some(.Equal)
+    assert big_cmp_num(big("0x10000000000000000")?, 18446744073709551616.0) == .Some(.Equal)
+    assert big_cmp_num(above, std.f64.NEG_INFINITY) == .Some(.Greater)
+    assert big_cmp_num(above, std.f64.NAN) == .None
+    assert big_from_num(-18446744073709551616.0)? == big("-0x10000000000000000")?
+}
+
+test "BigInt errors and the size limit match QuickJS" {
+    let one = big("1")?
+    let two = big("2")?
+    let zero = big("0")?
+    let huge = big_shl(one, big("1048575")?)?
+    assert (try big_div(huge, zero)).err() == .Some(.DivideByZero)
+    assert (try big_rem(one, zero)).err() == .Some(.DivideByZero)
+    assert (try big_pow(two, big("-1")?)).err() == .Some(.NegativeExponent)
+    assert (try big_from_num(1.5)).err() == .Some(.NotInteger)
+    assert (try big_from_num(std.f64.INFINITY)).err() == .Some(.NotFinite)
+    // A shift may carry past the limit once. Nothing accepts that result as an operand.
+    assert huge.bit_len() == 1048576
+    assert (try big_add(huge, zero)).err() == .Some(.TooLarge)
+    assert (try big_shl(one, big("1048576")?)).err() == .Some(.TooLarge)
+    assert (try big_shl(one, huge)).err() == .Some(.TooLarge)
+    assert big_pow(two, big("1048574")?)?.bit_len() == 1048575
+    assert (try big_pow(two, big("1048575")?)).err() == .Some(.TooLarge)
+    // The most negative value that fits: its sign needs no extra limb.
+    let least = big_pow(big("-2")?, big("1048575")?)?
+    assert least == huge.neg()
+    assert big_not(least)?.bit_len() == 1048575
+    assert (try big_pow(two, big("1048577")?)).err() == .Some(.PowTooLarge)
+    assert (try big_pow(big("3")?, big("2147483648")?)).err() == .Some(.PowTooLarge)
+    assert (try big_pow(big("3")?, big("2147483647")?)).err() == .Some(.TooLarge)
+    let half = big_shl(one, big("524287")?)?
+    assert (try big_mul(half, half)).err() == .Some(.TooLarge)
+    assert big_parse(Text.from_utf8("0x${"f".repeat(262143)}")?)?.bit_len() == 1048572
+    assert (try { let _ = big_parse(Text.from_utf8("0x${"f".repeat(262144)}")?)?; false } catch { BigError.TooLarge => true, _ => ? })
+}
