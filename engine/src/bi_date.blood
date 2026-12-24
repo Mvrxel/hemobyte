@@ -1,7 +1,7 @@
 /// Family 14. Local time is always UTC, including construction and zone-less ISO input.
 /// Only Host.now_ms supplies epoch milliseconds. Never consult the OS clock or timezone.
-/// Locale methods use QuickJS's fixed non-Intl format. Parse ISO and the English Date
-/// strings emitted here, not QuickJS's full implementation-defined legacy grammar.
+/// Locale methods use QuickJS's fixed non-Intl format. Legacy input accepts English
+/// month names and numeric dates with an optional clock and explicit zone.
 namespace hb
 
 priv const DATE_BASE: u16 = 14u16 << 8u16
@@ -56,76 +56,176 @@ pub fn date_install(mut vm: Vm) fails { Stop } {
     vm.native(proto, "toJSON", 1, DATE_BASE | 7)?
 }
 
+priv fn date_word(t: Text, mut i: u64, word: str) -> bool {
+    for j in 0..word.len() {
+        if std.text.ascii_lower(iso_char(t, i + j)) != std.text.ascii_lower(word.byte(j)) { return false }
+    }
+    i += word.len()
+    true
+}
+
 priv fn date_abbr(t: Text, mut i: u64, names: str) -> Option<i32> {
     for n in 0..names.len() / 3 {
         let j = n * 3
-        if iso_char(t, i) == names.byte(j) && iso_char(t, i + 1) == names.byte(j + 1)
-            && iso_char(t, i + 2) == names.byte(j + 2) {
-            i += 3
+        if date_word(t, mut i, names[j..j + 3]) {
+            while std.text.is_ascii_alpha(iso_char(t, i)) { i += 1 }
             return .Some(n.to_i32())
         }
     }
     .None
 }
 
-// toUTCString prints "Thu, 01 Jan 1970 ... GMT"; toString prints "Thu Jan 01 1970 ... GMT+0000".
-priv fn date_printed(t: Text) -> Option<f64> {
-    let i: u64 = 0
-    let _ = date_abbr(t, mut i, DATE_WEEKDAYS)?
-    let utc = iso_take(t, mut i, ',')
-    if !iso_take(t, mut i, ' ') { return .None }
-    let day: i32 = 0
-    if utc {
-        day = iso_digits(t, mut i, 2)?
-        if !iso_take(t, mut i, ' ') { return .None }
-    }
-    let month = date_abbr(t, mut i, DATE_MONTHS)?
-    if !iso_take(t, mut i, ' ') { return .None }
-    if !utc {
-        day = iso_digits(t, mut i, 2)?
-        if !iso_take(t, mut i, ' ') { return .None }
-    }
-    if day < 1 || day > 31 { return .None }
-    let negative = iso_take(t, mut i, '-')
-    let year = iso_digits(t, mut i, 4)?
-    for _ in 0..2 {
-        if !std.text.is_ascii_digit(iso_char(t, i)) { break }
-        year = year * 10 + iso_digits(t, mut i, 1)?
-    }
-    if negative {
-        if year == 0 { return .None }
-        year = -year
-    }
-    let days = make_day(year.to_f64(), month.to_f64(), day.to_f64())
-    if iso_char(t, i) == 0 { return .Some(time_clip(make_date(days, 0.0))) }
-    if !iso_take(t, mut i, ' ') { return .None }
-    let hour = iso_digits(t, mut i, 2)?
-    if !iso_take(t, mut i, ':') { return .None }
-    let minute = iso_digits(t, mut i, 2)?
-    if !iso_take(t, mut i, ':') { return .None }
-    let second = iso_digits(t, mut i, 2)?
-    if hour > 24 || minute > 59 || second > 59 || (hour == 24 && minute + second != 0) { return .None }
-    let gmt: [u8; 4] = [' ', 'G', 'M', 'T']
-    for c in gmt { if !iso_take(t, mut i, c) { return .None } }
-    let offset: i32 = 0
-    let sign = iso_char(t, i)
-    if sign == '+' || sign == '-' {
+priv fn date_spaces(t: Text, mut i: u64) {
+    // NG accepts Unicode spacing, including the narrow space before AM/PM.
+    while i < t.len() {
+        let u = t.unit(i)
+        if u == 0x2028 || u == 0x2029 || !string_space(u) { break }
         i += 1
-        let h = iso_digits(t, mut i, 2)?
-        let m = iso_digits(t, mut i, 2)?
-        if h > 23 || m > 59 { return .None }
-        offset = h * 60 + m
-        if sign == '-' { offset = -offset }
     }
-    if iso_char(t, i) != 0 { return .None }
-    let time = make_time(hour.to_f64(), minute.to_f64(), second.to_f64(), 0.0)
-    .Some(time_clip(make_date(days, time)) - offset.to_f64() * 60000.0)
+}
+
+priv fn date_digits(t: Text, mut i: u64, limit: u64) -> Option<i32> {
+    let start = i
+    let value: i32 = 0
+    while std.text.is_ascii_digit(iso_char(t, i)) {
+        if i - start == limit { return .None }
+        value = value * 10 + (iso_char(t, i) - '0').to_i32()
+        i += 1
+    }
+    if i == start { .None } else { .Some(value) }
+}
+
+priv fn date_clock(t: Text, mut i: u64, h: i32) -> Option<f64> {
+    let hour = h
+    let minute = date_digits(t, mut i, 2)?
+    let second: i32 = 0
+    let ms: i32 = 0
+    if iso_take(t, mut i, ':') {
+        second = date_digits(t, mut i, 2)?
+        if iso_take(t, mut i, '.') || iso_take(t, mut i, ',') { ms = iso_milliseconds(t, mut i)? }
+    }
+    date_spaces(t, mut i)
+    if date_word(t, mut i, "pm") {
+        if hour < 12 { hour += 12 }
+    } else if date_word(t, mut i, "am") && hour == 12 { hour = 0 }
+    if hour > 24 || minute > 59 || second > 59 { return .None }
+    if hour == 24 && minute + second + ms != 0 { return .None }
+    .Some(make_time(hour.to_f64(), minute.to_f64(), second.to_f64(), ms.to_f64()))
+}
+
+// Zone names are fixed offsets, never rules from the machine's timezone database.
+priv fn date_zone(t: Text, mut i: u64) -> Option<i32> {
+    let zones: [(str, i32); 18] = [
+        ("gmt", 0), ("utc", 0), ("ut", 0), ("z", 0), ("edt", -4), ("est", -5),
+        ("cdt", -5), ("cst", -6), ("mdt", -6), ("mst", -7), ("pdt", -7), ("pst", -8),
+        ("wet", 0), ("west", 1), ("cet", 1), ("cest", 2), ("eet", 2), ("eest", 3)
+    ]
+    for zone in zones {
+        if date_word(t, mut i, zone.0) { return .Some(zone.1 * 60) }
+    }
+    .None
+}
+
+priv fn date_short_year(n: i32) -> i32 {
+    if n < 50 { n + 2000 } else if n < 100 { n + 1900 } else { n }
+}
+
+// Keep the unassigned numbers in order: they fill month, day, then short year,
+// skipping fields already identified by a month name or an unambiguous year.
+priv fn date_legacy(t: Text) -> Option<f64> {
+    let i: u64 = 0
+    let year: Option<i32> = .None
+    let month: i32 = 0
+    let parts: [i32; 3] = [0; 3]
+    let n: u64 = 0
+    let clock: Option<f64> = .None
+    let offset: i32 = 0
+    loop {
+        date_spaces(t, mut i)
+        let c = iso_char(t, i)
+        if c == 0 { break }
+        if c == '(' {
+            i += 1
+            let depth: u64 = 1
+            while depth > 0 {
+                let ch = iso_char(t, i)
+                if ch == 0 { return .None }
+                if ch == '(' { depth += 1 }
+                if ch == ')' { depth -= 1 }
+                i += 1
+            }
+        } else if c == '+' || c == '-' {
+            i += 1
+            let start = i
+            let v = date_digits(t, mut i, 9)?
+            if clock is .Some(_) {
+                let h = v
+                let m: i32 = 0
+                let width = i - start
+                while width > 4 { h /= 100; width -= 2 }
+                if width > 2 {
+                    m = h % 100
+                    h /= 100
+                } else if iso_take(t, mut i, ':') {
+                    m = iso_digits(t, mut i, 2)?
+                    if h > 23 || m > 59 { return .None }
+                }
+                if h <= 23 && m <= 59 {
+                    offset = (h * 60 + m) * (if c == '-' { -1 } else { 1 })
+                    continue
+                }
+            }
+            // Both pins read a signed integer that cannot be an offset as a year.
+            if c == '-' && v == 0 { return .None }
+            year = .Some(if c == '-' { -v } else { v })
+        } else if std.text.is_ascii_digit(c) {
+            let start = i
+            let v = date_digits(t, mut i, 9)?
+            if iso_take(t, mut i, ':') {
+                clock = .Some(date_clock(t, mut i, v)?)
+                continue
+            }
+            if year is .None && (i - start > 2 || v == 0 || v > 31) {
+                year = .Some(if i - start > 2 { v } else { date_short_year(v) })
+            } else {
+                if n == parts.len() { return .None }
+                parts[n] = v
+                n += 1
+            }
+        } else if date_abbr(t, mut i, DATE_MONTHS) is .Some(m) {
+            month = m + 1
+        } else if date_zone(t, mut i) is .Some(minutes) {
+            offset = minutes
+            continue
+        } else {
+            if year is .Some(_) || month != 0 || n != 0 { return .None }
+            let _ = date_abbr(t, mut i, DATE_WEEKDAYS)?
+        }
+        // A dash between date fields is a separator; after a space it starts a signed year.
+        while iso_take(t, mut i, '-') || iso_take(t, mut i, '/')
+            || iso_take(t, mut i, '.') || iso_take(t, mut i, ',') {}
+    }
+    if n == 0 && year is .None { return .None }
+    let next: u64 = 0
+    if month == 0 && n > 0 { month = parts[0]; next = 1 }
+    else if month == 0 { month = 1 }
+    let day: i32 = 1
+    if next < n { day = parts[next]; next += 1 }
+    if next < n {
+        if year is .Some(_) || n != next + 1 { return .None }
+        year = .Some(date_short_year(parts[next]))
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let days = make_day((year ?? 2001).to_f64(), (month - 1).to_f64(), day.to_f64())
+    // As for ISO input, the pins clip before subtracting the zone. Construction clips again.
+    .Some(time_clip(make_date(days, clock ?? 0.0)) - offset.to_f64() * 60000.0)
 }
 
 priv fn date_parse(t: Text) -> f64 {
-    let first = iso_char(t, 0)
-    if first >= 'A' && first <= 'Z' { date_printed(t) ?? std.f64.NAN }
-    else { date_parse_iso(t) }
+    if parse_iso(t) is .Some(epoch) { return epoch }
+    // Both QuickJS parsers inspect at most 127 input code units.
+    if t.len() > 127 { return date_legacy(t.slice(0, 127)) ?? std.f64.NAN }
+    date_legacy(t) ?? std.f64.NAN
 }
 
 priv fn date_components(mut vm: Vm, c: Call) -> f64 needs { hb.Host } fails { Stop } {
