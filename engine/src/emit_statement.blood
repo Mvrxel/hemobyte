@@ -35,8 +35,9 @@ fn Emitter.statement(mut e: Emitter, id: u32) fails { Diag } {
             } else { e.patch_all(other, e.here()) }
             e.pop_labels()
         }
-        .While => e.loop_of(NO_ID, NO_ID, n.a, NO_ID, n.b)?
+        .While => { let h = e.hold_literals(id)?; e.loop_of(NO_ID, NO_ID, n.a, NO_ID, n.b)?; e.release(h) }
         .DoWhile => {
+            let h = e.hold_literals(id)?
             e.push_loop()
             let top = e.here()
             let _ = e.op(.Poll, 0u8, 0u8, 0u8, 0i32)
@@ -46,8 +47,10 @@ fn Emitter.statement(mut e: Emitter, id: u32) fails { Diag } {
             e.branch(n.b, true, mut again)?
             e.patch_all(again, top)
             e.pop_ctl(continues)
+            e.release(h)
         }
         .Scoped => {
+            let h = e.hold_literals(n.a)?
             let l = e.get(n.a)
             if l.kind == .For {
                 e.enter(n.b)?
@@ -60,6 +63,7 @@ fn Emitter.statement(mut e: Emitter, id: u32) fails { Diag } {
                 e.dispose(resources)?
                 e.leave(n.b)
             } else { e.iteration(l, n.b)? }
+            e.release(h)
         }
         .Return => e.return_statement(n)?
         .Break | .Continue => e.jump_out(n)?
@@ -95,6 +99,45 @@ fn Emitter.declarator(mut e: Emitter, d: Node, op: Tok) fails { Diag } {
 }
 
 /// while and for. The test runs at the bottom, so each iteration takes one jump.
+/// Literals take no register from here up, so nested loops cannot use up the registers.
+const HOLD_BELOW: u32 = 64u32
+/// Load the literals a loop reads as operands into registers that last as long as the loop, so its body need not load them
+/// again each time around. Returns what release needs.
+fn Emitter.hold_literals(mut e: Emitter, id: u32) -> (u64, bool) fails { Diag } {
+    let before = (e.f.held.len(), e.f.held_all)
+    if !e.hold || e.f.held_all || e.f.top >= HOLD_BELOW { return before }
+    // Children come before parents and in source order, so the loop's nodes are the ones just before it.
+    let start = e.get(id).at
+    let skip = NO_ID   // where the nested function that is being passed over starts
+    e.f.held_all = true
+    for back in 1u32..id + 1u32 {
+        let n = e.get(id - back)
+        if n.at < start { break }
+        if skip != NO_ID && n.at >= skip { continue }
+        skip = if n.kind == .Func { e.tree.funs[n.a.to_u64()].at } else { NO_ID }
+        match n.kind {
+            .Binary => { e.hold(n.a)?; if e.immediate(binary_op(n.op), n.b) is .None { e.hold(n.b)? } }
+            .Index if e.literal_name(n.b) == NO_ID => e.hold(n.b)?
+            .Case if n.a != NO_ID => e.hold(n.a)?
+            .Assign if n.op == .Assign => { if e.get(n.a).kind is .Member | .Index { e.hold(n.b)? } }
+            .Assign if !(n.op is .AmpAmpAssign | .PipePipeAssign | .QQAssign) => { if e.immediate(binary_op(n.op), n.b) is .None { e.hold(n.b)? } }
+            _ => {}
+        }
+        // An inner loop can hold more of its own.
+        if e.f.held.len() - before.0 >= 16u64 || e.f.top >= HOLD_BELOW { e.f.held_all = false; break }
+    }
+    before
+}
+fn Emitter.hold(mut e: Emitter, id: u32) fails { Diag } {
+    let n = e.get(id)
+    if !(n.kind is .Num | .Str) { return }
+    let (op, imm) = e.load_of(n)
+    for h in e.f.held { if h.op == op && h.imm == imm { return } }
+    let r = e.alloc()?
+    e.op1(op, r, imm)
+    e.f.held.push(HeldLiteral { op, imm, r })
+}
+fn Emitter.release(mut e: Emitter, before: (u64, bool)) { e.f.held.truncate(before.0); e.f.held_all = before.1 }
 fn Emitter.loop_of(mut e: Emitter, init: u32, scope: u32, check: u32, update: u32, body: u32) fails { Diag } {
     let mark = e.f.top
     e.push_loop()

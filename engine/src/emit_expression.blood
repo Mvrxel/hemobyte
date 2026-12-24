@@ -12,9 +12,19 @@ fn Emitter.value(mut e: Emitter, id: u32) -> u8 fails { Diag } {
             return r
         }
     }
+    if n.kind is .Num | .Str {
+        let (op, imm) = e.load_of(n)
+        for h in e.f.held { if h.op == op && h.imm == imm { return h.r } }
+    }
     let target = if n.kind == .Assign || n.kind == .Update && (n.flags & NF_PREFIX) != 0u16 { e.direct(e.get(n.a)) } else { NO_ID }
     if target != NO_ID { e.discard(id)?; return target.to_u8() }
     e.fresh(id)?
+}
+/// The instruction that loads a number or string literal.
+fn Emitter.load_of(mut e: Emitter, n: Node) -> (Op, i32) {
+    if n.kind == .Str { return (.LoadConst, e.text(n.a)) }
+    let x = e.tree.nums[n.a.to_u64()]
+    match small_int(x) { .Some(i) => (.LoadInt, i), .None => (.LoadConst, e.constant(Value.num(x))) }
 }
 /// The value in a new register.
 fn Emitter.fresh(mut e: Emitter, id: u32) -> u8 fails { Diag } {
@@ -36,7 +46,7 @@ fn Emitter.into_free(mut e: Emitter, id: u32, dst: u8, free: u8) fails { Diag } 
 fn Emitter.operand(mut e: Emitter, id: u32, later: bool) -> u8 fails { Diag } {
     let mark = e.f.top
     let r = e.value(id)?
-    if !later || r.to_u32() >= mark { return r }
+    if !later || r.to_u32() >= mark || e.get(id).kind is .Num | .Str { return r }
     let t = e.alloc()?
     e.op3(.Move, t, r, 0u8)
     t
@@ -71,14 +81,7 @@ fn Emitter.expression(mut e: Emitter, id: u32, dst: u8) fails { Diag } {
     let n = e.get(id)
     let mark = e.f.top
     match n.kind {
-        .Num => {
-            let x = e.tree.nums[n.a.to_u64()]
-            match small_int(x) {
-                .Some(i) => e.op1(.LoadInt, dst, i)
-                .None => { let c = e.constant(Value.num(x)); e.op1(.LoadConst, dst, c) }
-            }
-        }
-        .Str => { let c = e.text(n.a); e.op1(.LoadConst, dst, c) }
+        .Num | .Str => { let (op, imm) = e.load_of(n); e.op1(op, dst, imm) }
         .Null => e.misc(dst, M_NULL)
         .True => e.misc(dst, M_TRUE)
         .False => e.misc(dst, M_FALSE)
@@ -324,16 +327,18 @@ fn Emitter.binary(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
     }
     e.apply(n, l, n.b, dst)?
 }
+/// The right operand of an operator that takes it in the instruction.
+fn Emitter.immediate(e: Emitter, op: Op, right: u32) -> Option<i32> {
+    let r = e.get(right)
+    if (op is .Add | .Sub) && r.kind == .Num { small_int(e.tree.nums[r.a.to_u64()]) } else { .None }
+}
 /// dst = r[l] op the expression `right`.
 fn Emitter.apply(mut e: Emitter, n: Node, l: u8, right: u32, dst: u8) fails { Diag } {
     let op = binary_op(n.op)
-    let r = e.get(right)
-    if (op is .Add | .Sub) && r.kind == .Num {
-        if small_int(e.tree.nums[r.a.to_u64()]) is .Some(i) {
-            e.at = n.at
-            let _ = e.op(if op == .Add { .AddInt } else { .SubInt }, dst, l, 0u8, i)
-            return
-        }
+    if e.immediate(op, right) is .Some(i) {
+        e.at = n.at
+        let _ = e.op(if op == .Add { .AddInt } else { .SubInt }, dst, l, 0u8, i)
+        return
     }
     let v = e.value(right)?
     e.at = n.at

@@ -250,8 +250,9 @@ fn Script.push_place(s: Script, mut out: std.bytes.Bytes, at: u32) {
 // Compilation
 
 fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> (u32, ModulePlan) fails { EvalError } {
+    // Keep the exact-length copy, not the caller's spare capacity, for the lifetime of any closure.
     let script = Script { name: name.clone(), src: src.clone() }
-    let (loaded, plan) = vm.compile(move src, module, script.heap_bytes(), NO_ID) catch { d => {
+    let (loaded, plan) = vm.compile(move src, script, module, NO_ID) catch { d => {
         if d.kind == .Steps { fail EvalError.Halted(.Steps) }
         let place = std.bytes.Bytes.new()
         script.push_place(mut place, d.at)
@@ -263,16 +264,22 @@ fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> 
 
 /// Parse, resolve, emit and verify. The last function is the program. Precondition: a safe point.
 /// A refusal leaves only unreachable strings and atoms, never partial code or sites.
-fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool, script_bytes: u64, params_end: u32) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, module: bool, params_end: u32) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
     // The work grows with the source, so its length pays for all of it at once, at the rate JSON.parse uses.
-    let steps = src.len() / 64u64
+    let steps = script.src.len() / 64u64
     if steps > vm.compile_fuel { fail Diag { kind: .Steps, msg: "interrupted", at: 0u32 } }
     vm.compile_fuel -= steps
     // Garbage must not take the room of the tree, which seldom needs more than 64 bytes for one of the source.
-    if vm.heap.stress || !vm.heap.fits(script_bytes + src.len() * 64u64) { vm.collect() }
+    let script_bytes = script.heap_bytes()
+    if vm.heap.stress || !vm.heap.fits(script_bytes + script.src.len() * 64u64) { vm.collect() }
     if !vm.heap.fits(script_bytes) { fail out_of_memory() }
-    let tree = parse_program(move src, module, params_end, vm.heap.limit - vm.heap.bytes - script_bytes)?
-    let (after, protos) = emit(move tree, module)?
+    let room = vm.heap.limit - vm.heap.bytes - script_bytes
+    let tree = parse_program(move src, module, params_end, room)?
+    let (after, protos) = emit(move tree, module) catch { d => {
+        if d.msg != TOO_MANY_REGISTERS { fail d }
+        let tree = parse_program(script.src.clone(), module, params_end, room)?
+        emit(move tree, module, false)?
+    } }
     let need = script_bytes + load_bytes(protos, after)
     if !vm.heap.fits(need) {
         vm.collect()
