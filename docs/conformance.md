@@ -23,6 +23,12 @@ Each full run covers the same 103,970 modes in 54,111 files. This selection excl
 | [Decorators and workers](../results/test262-joined26.json.gz) | 102,828 | 194 | 948 | 0 | 0 |
 | [Shared-heap realms](../results/test262-joined27.json.gz) | 103,570 | 162 | 238 | 0 | 0 |
 | [2219b26](../results/test262-2219b26.json.gz) | 103,938 | 32 | 0 | 0 | 0 |
+| [059b091](../results/test262-059b091.json.gz) | 103,948 | 22 | 0 | 0 | 0 |
+| [eb4e282](../results/test262-eb4e282.json.gz) | 103,953 | 17 | 0 | 0 | 0 |
+
+`eb4e282` gained five staging Function modes that check native function source and lost none. Sixteen of its 17 failures are in staging, mostly SpiderMonkey's `caller` and `arguments` extensions.
+
+`059b091` gained both modes of cross-realm `RegExp.prototype.compile`, JSON reviver source for repeated keys and three staging RegExp cases. No prior passes were lost. Of 22 remaining failures, 21 are in staging. The other is strict assignment to a missing global when the right side creates that global.
 
 The two intermediate runs used `1546c7c` plus [the worker patch](../results/test262-joined26.patch.gz) and `f9a40c0` plus [the realm patch](../results/test262-joined27.patch.gz), respectively. The latter lost two modes because `Function.prototype.toString` printed invalid accessor names. `2219b26` restored both, passed all 124 ShadowRealm modes and ran all 238 previously unsupported modes successfully. It retained every earlier pass. Of its 32 failures, 29 are in staging, two involve cross-realm `RegExp.prototype.compile` and one concerns assignment to an unresolved global.
 

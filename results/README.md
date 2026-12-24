@@ -1,5 +1,43 @@
 # Performance history
 
+## Round 25: constructors run in the main loop
+
+Caching property stores per site, writing top-level `let` bindings without a lookup and running constructors in the interpreter loop cut class time by 16.3% and total time by 3.5% against the matched control (1.036×, 95% interval 1.020–1.061×). Cached stores alone gave 1.026× (1.004–1.052). Adding the `let` change was level with stores alone (0.994×, 0.974–1.019). Strings took 4.7% longer, inside the noise. Select all three, then recheck them on current `main`.
+
+| Median ms | Classes | Agent | Compiler | Calls | Strings | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First | — | — | — | 52.27 | — | 10.37 | — |
+| Round 24 startup build | 300.40 | 138.52 | 312.80 | 32.23 | 144.14 | 30.43 | 0.797× |
+| Control (round 23 direct) | 205.52 | 138.50 | 168.30 | 33.51 | 138.16 | 31.82 | 0.954× |
+| Stores | 184.62 | 134.58 | 158.96 | 33.20 | 141.65 | 31.77 | 0.978× |
+| Plus `let` | 192.72 | 133.37 | 160.56 | 33.65 | 142.95 | 31.69 | 0.973× |
+| Plus frames | 172.05 | 135.43 | 158.65 | 32.68 | 144.60 | 31.85 | 0.988× |
+| QuickJS | 153.68 | 83.98 | 144.73 | 34.98 | 98.83 | 11.35 | 1.000× |
+| QuickJS-NG | 183.50 | 90.11 | 218.07 | 41.09 | 100.21 | 18.28 | 0.887× |
+| PsychoScript (adapted) | — | 255.21 | — | 80.26 | 406.77 | 191.74 | — |
+
+The round 24 build omits round 23's changes, so most of its gap is not the cost of its own patch. Apply [stores](round25-stores.patch.gz), [`let`](round25-lets.patch.gz) and [frames](round25-frames.patch.gz) in order after the round 23 direct version and build with `blood build --release --lto full shell.main`. All builds gave the same smoke and mock task outcomes, and the changed fixtures matched QuickJS. [Raw samples](round25.json.gz) cover ten workloads with 15 interleaved timings and three memory readings per verified pair. The first executable completed five of them and PsychoScript seven.
+
+### Timer callbacks no longer retain names
+
+`38035b9` lets a collection during a timer callback free property names and symbols. A loop that creates 1.2 million of each over 60 timer rounds peaked at 572.1 MiB on `059b091` and 12.8 MiB on `eb4e282`, the medians of three readings. QuickJS peaked at 4.0 MiB in one run. Builds were running, so its elapsed times are not a benchmark.
+
+## Round 24: faster cold starts did not consistently improve complete programs
+
+Deferring native function metadata saved 9.7%, 21.3% and 8.4% on startup across three code layouts. The eight-workload speed ratios against the matching controls were 1.019× (0.998–1.029), 1.033× (1.023–1.045) and 0.999× (0.988–1.015). Generators took 3.6%, 1.0% and 1.5% longer. Hold this version. It omitted round 23's changes to isolate initialization, so its 16.7% slowdown against the preceding experiment is not the cost of lazy metadata.
+
+| Median ms, original layout | Startup | Generators | Agent | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|
+| First | 1.02 | — | — | 2.78 | — |
+| Round 23 inline | 3.57 | 162.99 | 128.37 | 13.51 | 0.907× |
+| Control | 3.18 | 297.98 | 139.51 | 13.35 | 0.763× |
+| Lazy metadata | 2.87 | 308.67 | 135.67 | 13.28 | 0.777× |
+| QuickJS | 1.56 | 100.03 | 83.71 | 5.17 | 1.000× |
+| QuickJS-NG | 1.33 | 97.02 | 87.18 | 4.45 | 0.941× |
+| PsychoScript (adapted) | 1.97 | 222.85 | 247.94 | 37.50 | — |
+
+Build the round 23 expanded control with and without the [startup patch](round24-boot.patch.gz). For layouts 1 and 2, run [permute.py](round09-permute.py.gz) on `engine/src/interp.blood` with the corresponding seed before full LTO. All six builds agreed on the smoke, differential and five mock task outcomes. [Raw samples](round24.json.gz) include 15 interleaved timings and three memory readings per verified pair. The first executable and PsychoScript completed four and six tasks respectively.
+
 ## Round 23: direct generator steps hold up on the larger runtime
 
 Shapes, dense array ends and direct generator steps cut elapsed time by 14.9% against the same runtime without those changes (1.175×, 95% interval 1.158–1.188×). Direct steps alone saved 43.4% on generators without the earlier compiler and class regressions. Forcing inlining took 7.1% more time on calls than control and offered no overall benefit over the direct version. Keep the direct version. The larger runtime still took 7.5% longer than the older round 22 binary overall.
