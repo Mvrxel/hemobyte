@@ -19,47 +19,46 @@ fn CharSet.add_set(mut s: CharSet, other: CharSet) {
 }
 
 fn CharSet.normalize(mut s: CharSet) {
-    // Most sets are normal already. Writing to one could copy it.
-    let i: u64 = 1
-    while i < s.spans.len() && s.spans[i - 1].hi + 1 < s.spans[i].lo { i += 1 }
-    if i >= s.spans.len() { return }
-    // Most others join a few sorted ones, so merge neighboring runs until one is left.
-    while sorted_end(s.spans, 0) < s.spans.len() { s.spans = merged_runs(s.spans) }
-    let n: u64 = 0
-    for k in 0..s.spans.len() {
-        let x = s.spans[k]
-        if n > 0 && x.lo <= s.spans[n - 1].hi + 1 {
-            if x.hi > s.spans[n - 1].hi { s.spans[n - 1].hi = x.hi }
-        } else {
-            s.spans[n] = x
-            n += 1
-        }
-    }
-    s.spans.truncate(n)
+    // Most sets are one normal run already, and most others join a few.
+    let first = run_end(s.spans, 0)
+    while first < s.spans.len() { s.spans = merged_runs(s.spans, mut first) }
 }
 
-/// Where the sorted run that starts at `from` ends.
-priv fn sorted_end(spans: [Span], from: u64) -> u64 {
+/// Where the normal run that starts at `from` ends.
+priv fn run_end(spans: [Span], from: u64) -> u64 {
     let i = from + 1
-    while i < spans.len && spans[i - 1].lo <= spans[i].lo { i += 1 }
+    while i < spans.len && spans[i - 1].hi + 1 < spans[i].lo { i += 1 }
     std.num.min(i, spans.len)
 }
 
-/// Merges each odd sorted run with the one after it.
-priv fn merged_runs(spans: [Span]) -> Vec<Span> {
+/// Merges each odd normal run with the one after it. The first run ends at `first`, before and after.
+priv fn merged_runs(spans: [Span], mut first: u64) -> Vec<Span> {
     let out: Vec<Span> = Vec.with_capacity(spans.len)
-    while out.len() < spans.len {
-        let i = out.len()
-        let middle = sorted_end(spans, i)
+    let (i, middle): (u64, u64) = (0, first)
+    first = 0
+    while i < spans.len {
         let j = middle
-        let end = sorted_end(spans, middle)
-        while i < middle && j < end {
-            if spans[i].lo <= spans[j].lo { out.push(spans[i]); i += 1 } else { out.push(spans[j]); j += 1 }
+        let end = run_end(spans, middle)
+        out.push(spans[if j < end && spans[j].lo < spans[i].lo { j } else { i }])
+        while i < middle || j < end {
+            take_run(spans, mut i, middle, if j < end { spans[j].lo } else { CHAR_MAX }, mut out)
+            take_run(spans, mut j, end, if i < middle { spans[i].lo } else { CHAR_MAX }, mut out)
         }
-        for k in i..middle { out.push(spans[k]) }
-        for k in j..end { out.push(spans[k]) }
+        if first == 0 { first = out.len() }
+        i = end
+        middle = run_end(spans, end)
     }
     out
+}
+
+/// Moves the spans of a run that start by `stop`. None starts before the last of `out`, but some may touch it.
+@inline priv fn take_run(spans: [Span], mut at: u64, end: u64, stop: u32, mut out: Vec<Span>) {
+    let last = out.len() - 1
+    while at < end && spans[at].lo <= out[last].hi + 1 {
+        if spans[at].hi > out[last].hi { out[last].hi = spans[at].hi }
+        at += 1
+    }
+    while at < end && spans[at].lo <= stop { out.push(spans[at]); at += 1 }
 }
 
 fn CharSet.inverted(s: CharSet) -> CharSet {
@@ -108,17 +107,12 @@ fn CharSet.push_bits(s: CharSet, mut bits: Vec<u8>) {
 }
 
 /// JS has two Canonicalize operations: simple case folding with u or v, uppercasing without.
-/// Returns the first row of UNICODE_CASE and the one after the last.
-priv fn case_rows(unicode: bool) -> (u64, u64) {
-    if unicode { (UNICODE_CASE_FOLD, UNICODE_CASE.len / 4) } else { (0, UNICODE_CASE_FOLD) }
-}
-
 fn canonicalize(c: u32, unicode: bool) -> u32 {
     if c < 128 {
         if unicode { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
         return if c >= 'a' && c <= 'z' { c - 32 } else { c }
     }
-    let (lo, end) = case_rows(unicode)
+    let (lo, end): (u64, u64) = if unicode { (UNICODE_CASE_FOLD, UNICODE_CASE.len / 4) } else { (0, UNICODE_CASE_FOLD) }
     let hi = end
     while lo < hi {
         let mid = (lo + hi) / 2
@@ -127,71 +121,6 @@ fn canonicalize(c: u32, unicode: bool) -> u32 {
     if lo == end || UNICODE_CASE[lo * 4] > c { return c }
     let distance = c - UNICODE_CASE[lo * 4]
     if distance % UNICODE_CASE[lo * 4 + 3] == 0 { UNICODE_CASE[lo * 4 + 2] + distance } else { c }
-}
-
-/// The rows of UNICODE_CASE by image, first those without u or v and then those with.
-priv const CASE_BY_IMAGE: [u16; 393] = case_by_image()
-/// The last image of each of those rows and the ones before it, since images overlap.
-priv const CASE_IMAGE_REACH: [u32; 393] = case_image_reach()
-
-priv fn case_by_image() -> [u16; 393] {
-    let out: [u16; 393] = [0; 393]
-    for unicode in [false, true] {
-        let (from, to) = case_rows(unicode)
-        for row in from..to {
-            let i = row
-            while i > from && UNICODE_CASE[out[i - 1].to_u64() * 4 + 2] > UNICODE_CASE[row * 4 + 2] {
-                out[i] = out[i - 1]
-                i -= 1
-            }
-            out[i] = row.to_u16()
-        }
-    }
-    out
-}
-
-priv fn case_image_reach() -> [u32; 393] {
-    let out: [u32; 393] = [0; 393]
-    for unicode in [false, true] {
-        let (from, to) = case_rows(unicode)
-        let reach: u32 = 0
-        for i in from..to {
-            let row = CASE_BY_IMAGE[i].to_u64() * 4
-            reach = std.num.max(reach, UNICODE_CASE[row + 2] + UNICODE_CASE[row + 1] - UNICODE_CASE[row])
-            out[i] = reach
-        }
-    }
-    out
-}
-
-/// Adds the canonical form of every member to `out`, or with `back` what has a member as its canonical form.
-priv fn CharSet.map_case(s: CharSet, unicode: bool, back: bool, mut out: CharSet) {
-    let (next, to) = case_rows(unicode)
-    for x in s.spans {
-        // Rows that end before this span end before all later ones.
-        let end = to
-        while next < end {
-            let mid = (next + end) / 2
-            if (if back { CASE_IMAGE_REACH[mid] } else { UNICODE_CASE[mid * 4 + 1] }) < x.lo { next = mid + 1 } else { end = mid }
-        }
-        for i in next..to {
-            let row = (if back { CASE_BY_IMAGE[i].to_u64() } else { i }) * 4
-            let (here, there) = if back { (UNICODE_CASE[row + 2], UNICODE_CASE[row]) } else { (UNICODE_CASE[row], UNICODE_CASE[row + 2]) }
-            if here > x.hi { break }
-            let last = UNICODE_CASE[row + 1] - UNICODE_CASE[row]
-            if here + last < x.lo { continue }
-            let step = UNICODE_CASE[row + 3]
-            let lo = if x.lo > here { x.lo - here } else { 0 }
-            let hi = std.num.min(x.hi - here, last)
-            if step == 1 { out.add(there + lo, there + hi); continue }
-            let at = (lo + step - 1) / step * step
-            while at <= hi {
-                // Neighbors that differ only in case are often both in the span.
-                if there + at < x.lo || there + at > x.hi { out.add(there + at, there + at) }
-                at += step
-            }
-        }
-    }
 }
 
 /// Every character that some member equals once both are canonicalized. Needs a normalized set.
@@ -210,13 +139,39 @@ fn CharSet.close_case(s: CharSet, unicode: bool) -> CharSet {
         if unicode && ascii.has('k') { ascii.add(0x212a, 0x212a) }
         return ascii
     }
-    let out = s.clone()
-    // Canonical forms are fixed points, so one step reaches them and one more reaches all their sources.
-    s.map_case(unicode, false, mut out)
-    out.normalize()
-    let canonical = out.clone()
-    canonical.map_case(unicode, true, mut out)
-    out.normalize()
+    let out = CharSet { spans: Vec.with_capacity(s.spans.len() + 1) }
+    let far = CharSet.new()
+    let (next, to): (u64, u64) = if unicode { (UNICODE_PARTNERS_FOLD, UNICODE_PARTNERS.len / 4) } else { (0, UNICODE_PARTNERS_FOLD) }
+    for x in s.spans {
+        // Rows that end before this span end before all later ones, so the next row is often the one to start at.
+        let end = to
+        let mid = next
+        while next < end {
+            if UNICODE_PARTNERS[mid * 4 + 3] < x.lo { next = mid + 1 } else { end = mid }
+            mid = (next + end) / 2
+        }
+        // Paired neighbors widen the span, which keeps `out` sorted. Only partners elsewhere need merging.
+        let wide = x
+        for row in next..to {
+            let first = UNICODE_PARTNERS[row * 4]
+            if first > x.hi { break }
+            let last = UNICODE_PARTNERS[row * 4 + 1]
+            if last < x.lo { continue }
+            let partner = UNICODE_PARTNERS[row * 4 + 2]
+            let lo = std.num.max(x.lo, first) - first
+            let hi = std.num.min(x.hi, last) - first
+            if partner == first {
+                wide.lo = std.num.min(wide.lo, first + lo - lo % 2)
+                wide.hi = std.num.max(wide.hi, first + hi + 1 - hi % 2)
+            } else if partner + lo < x.lo || partner + hi > x.hi { far.add(partner + lo, partner + hi) }
+        }
+        let n = out.spans.len()
+        if n > 0 && wide.lo <= out.spans[n - 1].hi + 1 { out.spans[n - 1].hi = wide.hi } else { out.spans.push(wide) }
+    }
+    if !far.spans.is_empty() {
+        out.add_set(far)
+        out.normalize()
+    }
     out
 }
 
