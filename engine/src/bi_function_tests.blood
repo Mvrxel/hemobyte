@@ -22,6 +22,32 @@ test "Function.prototype is callable, its methods require a callable receiver" {
     }
 }
 
+test "computed property names reach class initializers once and survive collection" {
+    provide { FunctionTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            let log = '';
+            const sym = Symbol('key');
+            const key = { [Symbol.toPrimitive]() { log += 'K'; return sym; } };
+            const o = {
+                [key]: class extends (log += 'H', Object) {
+                    static seen = this.name;
+                    static { log += 'S'; }
+                },
+                get value() { return this[sym]; }, set value(v) { this[sym] = v; }
+            };
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "names.js", false)?
+        vm.collect()
+        let check = r#"
+            const d = Object.getOwnPropertyDescriptor(o, 'value');
+            log === 'KHS' && o.value.seen === '[key]' && o.value.name === '[key]' &&
+            d.get.name === 'get value' && d.set.name === 'set value'
+        "#
+        assert vm.eval(std.bytes.of_str(check), "after.js", false)? == TRUE
+    }
+}
+
 test "a closure keeps its original source across eval and collection" {
     provide { FunctionTestHost } {
         let vm = Vm.new(Limits { gc_stress: true })
@@ -62,6 +88,22 @@ test "dynamic functions cannot change their syntax boundaries or install caller 
     }
 }
 
+test "converted arguments survive the conversions after them, which stop at the first error" {
+    provide { FunctionTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            let log = "";
+            const arg = (name, text) => ({ toString() { log += name; Function(arg2, "return x")(1); return text + " ".repeat(40); } });
+            const arg2 = { toString() { return "x" + " ".repeat(40); } };
+            const f = Function(arg("a", "p"), arg("b", "q"), arg("c", "return p - q"));
+            try { Function(arg("d", "p"), { toString() { log += "e"; throw 1; } }, arg("f", "")); } catch (e) { log += e; }
+            f(50, 8) + log;
+        "#
+        assert vm.eval(std.bytes.of_str(src), "order.js", false)?.is_str()
+        assert vm.eval(b"f(50, 8) + log === '42abcde1'", "check.js", false)? == TRUE
+    }
+}
+
 test "dynamic source shares execution and allocation limits with its caller" {
     provide { FunctionTestHost } {
         let vm = Vm.new(Limits { steps: 50 })
@@ -70,9 +112,13 @@ test "dynamic source shares execution and allocation limits with its caller" {
         let looped = try vm.eval(b"for (;;) Function('return 1');", "loop.js", false)
         assert looped is .Err(.Halted(.Steps))
         let small = Vm.new(Limits { memory_bytes: 4000000, gc_stress: true })
-        let limited = "let p = ' '.repeat(1500000), oom = false; try { Function(p,p,p) } catch(e) { oom = e.name === 'InternalError' } oom"
+        let limited = "let p = ' '.repeat(1500000), oom = false, late = { toString() { oom = false; throw 1 } }; try { Function(p,p,p,late) } catch(e) { oom = e.name === 'InternalError' } oom"
         assert small.eval(std.bytes.of_str(limited), "memory.js", false)? == TRUE
         assert small.eval(b"Function('return 42')()", "ok.js", false)? == Value.int(42)
+        // Calls that wait for an argument hold no copy of their source, and compiling can reuse a converted string's room.
+        let nested = "p = ' '.repeat(500000); let d = 12, ran = 0; const o = { toString() { if (--d > 0) { Function('/*' + p + p + d + '*/', o); ran++ } return '' } }; Function('/*' + p + p + d + '*/', o); p = 0; ran"
+        assert small.eval(std.bytes.of_str(nested), "nested.js", false)? == Value.int(11)
+        assert small.eval(b"Function({ toString() { return ' '.repeat(2400000) } })()", "once.js", false)? == UNDEF
     }
 }
 

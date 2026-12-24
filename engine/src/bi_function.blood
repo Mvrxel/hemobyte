@@ -31,13 +31,24 @@ pub fn function_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } 
     }
 }
 
-/// Copy each argument before the next ToString can re-enter JS. The added newlines terminate line comments.
+/// The added newlines terminate line comments.
 priv fn dynamic_source(mut vm: Vm, c: Call, flags: u32) -> (Vec<u8>, u32) needs { hb.Host } fails { Stop } {
     let src = std.bytes.Bytes.new()
     if flags & CF_ASYNC != 0 { src.push_str("async ") }
     src.push_str(if flags & CF_GENERATOR != 0 { "function* anonymous(" } else { "function anonymous(" })
     let params = if c.argc == 0 { 0u32 } else { c.argc - 1u32 }
     let units = src.len() + 7u64 + (if params == 0 { 0u64 } else { params.to_u64() - 1u64 })
+    // Converting an argument can run JS, even another call of this function. Until all are converted, hold only the
+    // strings, which are charged. They take the arguments' slots, as a callee owns those.
+    for i in 0u32..c.argc {
+        let v = vm.to_string(vm.arg(c, i))?
+        vm.stack[(c.base + i).to_u64()] = v
+        let n = vm.heap.text_len(v)
+        units += n
+        if units > MAX_TEXT { fail vm.error(.Internal, "string too long") }
+        if units > vm.heap.limit { fail vm.full() }
+        vm.poll_steps(1u64 + n / 64u64)?
+    }
     let end = 0u32
     for i in 0u32..=params {
         if i == params {
@@ -45,13 +56,9 @@ priv fn dynamic_source(mut vm: Vm, c: Call, flags: u32) -> (Vec<u8>, u32) needs 
             src.push_str("\n) {\n")
             if c.argc == 0 { break }
         } else if i != 0 { src.push_byte(',') }
-        let v = vm.to_string(vm.arg(c, i))?
-        let n = vm.heap.text_len(v)
-        units += n
-        if units > MAX_TEXT { fail vm.error(.Internal, "string too long") }
-        if src.len() + n > vm.heap.limit { fail vm.full() }
-        vm.poll_steps(1u64 + n / 64u64)?
-        vm.text(v).push_utf8(mut src)
+        vm.push_source(vm.arg(c, i), mut src)?
+        // Compiling needs the room more.
+        vm.stack[(c.base + i).to_u64()] = UNDEF
     }
     src.push_str("\n}")
     (std.bytes.Bytes.into_vec(move src), end)
