@@ -58,6 +58,7 @@ pub struct Heap {
     marks: Marks, handles: Vec<Held>, free_arrays: Vec<u32>, free_funcs: Vec<u32>, free_iters: Vec<u32>, free_collections: Vec<u32>, free_regexps: Vec<u32>, free_buffers: Vec<u32>, free_views: Vec<u32>, free_handles: Vec<u32>, serial: u64
     pending: Vec<PendingCall> = [], free_pending: u32 = NO_ID, pending_count: u32 = 0
     proto_epoch: u32, bytes: u64, limit: u64, next_collect: u64
+    code_bytes: u64 = 0        // the part of bytes that belongs to loaded scripts, which the core frees
     stress: bool               // collect at every safe point and never reuse an id, so a missing root is caught
 }
 
@@ -154,9 +155,15 @@ fn Slots.put<T: std.Storable>(mut s: Slots, mut items: Vec<T>, color: u8, move x
 /// Account for n bytes. Fails past the limit and changes nothing.
 @inline
 pub fn Heap.charge(mut h: Heap, n: u64) fails { Full } {
-    if h.bytes > h.limit || n > h.limit - h.bytes { fail Full {} }
+    if !h.fits(n) { fail Full {} }
     h.bytes += n
 }
+
+/// Whether charging n bytes would succeed.
+@inline pub fn Heap.fits(h: Heap, n: u64) -> bool { h.bytes <= h.limit && n <= h.limit - h.bytes }
+/// Bytes of a loaded script. The caller has checked that they fit. Collections keep them until drop_code_bytes.
+fn Heap.add_code_bytes(mut h: Heap, n: u64) { h.bytes += n; h.code_bytes += n }
+fn Heap.drop_code_bytes(mut h: Heap, n: u64) { h.bytes -= n; h.code_bytes -= n; h.schedule() }
 
 fn Text.heap_bytes(t: Text) -> u64 { match t { .Latin1(b) => b.cap(), .Utf16(u) => u.cap() * 2u64 } }
 
@@ -523,9 +530,10 @@ fn Marks.value(mut m: Marks, v: Value) {
     else if tag == TAG_BIG { Marks.id(mut m.bigs, mut m.gray, m.color, GRAY_BIG, v.id()) }
 }
 
-/// Traces from the marked roots, frees the rest and recomputes bytes from what is left. Only buffer.blood ever subtracts.
+/// Traces from the marked roots, frees the rest and recomputes bytes from what is left. Only drop_code_bytes and
+/// buffer.blood ever subtract.
 pub fn Heap.finish(mut h: Heap) {
-    let bytes: u64 = ((h.atoms.len() - 1u64) * ATOM_BYTES) + (h.handles.len() * std.mem.size_of<Held>())
+    let bytes: u64 = h.code_bytes + ((h.atoms.len() - 1u64) * ATOM_BYTES) + (h.handles.len() * std.mem.size_of<Held>())
     bytes += vec_bytes(h.pending)
     while h.marks.gray.len() > 0u64 {
         let g = h.marks.gray[h.marks.gray.len() - 1u64]
@@ -561,10 +569,14 @@ pub fn Heap.finish(mut h: Heap) {
     h.sweep()
     bytes += (h.proto_shapes.len() + h.transitions.len() + h.symbols.text.len() + h.symbols.registry.len()) * MAP_BYTES
     h.bytes = bytes
-    // Collect again once the heap doubles, but before half the remaining room is used, and never for less than 1/32
-    // of the limit. See has_room.
-    let room = std.num.max((h.limit - std.num.min(bytes, h.limit)) / 2u64, h.limit / 32u64)
-    h.next_collect = bytes + std.num.min(std.num.max(bytes, MIN_GROWTH), room)
+    h.schedule()
+}
+
+/// Collect again once the heap doubles, but before half the remaining room is used, and never for less than 1/32
+/// of the limit. See has_room.
+fn Heap.schedule(mut h: Heap) {
+    let room = std.num.max((h.limit - std.num.min(h.bytes, h.limit)) / 2u64, h.limit / 32u64)
+    h.next_collect = h.bytes + std.num.min(std.num.max(h.bytes, MIN_GROWTH), room)
 }
 
 /// Except for cells, the entry belongs to this one object, so it has no colour of its own and free_data frees it.

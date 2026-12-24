@@ -30,6 +30,9 @@ pub struct Protos {
 @derive(Copy)
 struct Lexical { cell: u32, constant: bool }
 struct Script { name: str, src: Vec<u8> }
+fn Script.heap_bytes(s: Script) -> u64 { std.mem.size_of<Script>() + s.name.len() + s.src.cap() }
+/// A verified function that is not in the Vm yet. Site operands index its own sites, children the list it came in.
+struct Loaded { code: Code, sites: Vec<Site> }
 
 /// Fields belong to the core. Built-in files use only the functions below.
 pub struct Vm {
@@ -39,6 +42,8 @@ pub struct Vm {
     thrower: Value     // the getter and setter of `callee` on a strict arguments object
     lexicals: Map<u32, Lexical>, scripts: Vec<Script>
     modules: Vec<Module> = [], module_ids: Map<str, u32> = Map.new()
+    // Ids to use again, and unused (start, count) ranges of sites. Vm.drop_code finds them.
+    free_codes: Vec<u32> = [], free_scripts: Vec<u32> = [], free_sites: Vec<(u32, u32)> = []
     missing: Map<u64, bool>, missing_keys: Vec<bool>   // standard names this build lacks: (object << 32 | key), and which keys occur
     top: u64           // first stack slot no frame uses
     high: u64          // highest top since the last collection; slots from there on are UNDEF
@@ -194,48 +199,83 @@ fn Script.push_place(s: Script, mut out: std.bytes.Bytes, at: u32) {
 
 fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> (u32, ModulePlan) fails { EvalError } {
     let script = Script { name: name.clone(), src: src.clone() }
-    let compiled = vm.compile(move src, module) catch { d => {
+    let (loaded, plan) = vm.compile(move src, module, script.heap_bytes()) catch { d => {
         let place = std.bytes.Bytes.new()
         script.push_place(mut place, d.at)
         fail EvalError.Compile(move d, std.text.from_utf8_lossy(place.view_of()))
     } }
-    vm.scripts.push(move script)
-    compiled
+    let entry = vm.add_script(move script, move loaded)
+    (entry, move plan)
 }
 
-/// Functions and sites enter the Vm together at the end, so a refusal leaves only unreachable strings and atoms.
-fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool) -> (u32, ModulePlan) fails { Diag } {
+/// Parse, resolve, emit and verify. The last function is the program. Precondition: a safe point.
+/// A refusal leaves only unreachable strings and atoms, never partial code or sites.
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, module: bool, script_bytes: u64) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
     let tree = parse(move src, module)?
     let (after, protos) = emit(move tree, module)?
-    let codes: Vec<Code> = Vec.with_capacity(protos.len())
-    let sites: Vec<Site> = []
-    let strings: Vec<Value> = Vec.filled(after.texts.len(), UNDEF)
-    for p in move protos {
-        let code = vm.load_code(move p, mut sites, after.texts, mut strings) catch { _ => {
-            vm.heap.next_collect = 0u64
-            fail Diag { kind: .Limit, msg: "out of memory", at: 0u32 }
-        } }
-        if !code.verify(vm.sites.len() + sites.len()) { fail Diag { kind: .Unsupported, msg: "internal: refused by the bytecode verifier", at: 0u32 } }
-        codes.push(move code)
+    let need = script_bytes + load_bytes(protos, after.texts)
+    if !vm.heap.fits(need) {
+        vm.collect()
+        if !vm.heap.fits(need) { fail out_of_memory() }
     }
+    let strings: Vec<Value> = Vec.filled(after.texts.len(), UNDEF)
+    let loaded: Vec<Loaded> = Vec.with_capacity(protos.len())
+    let sites = vm.sites.len()
+    let retained = script_bytes
+    for p in move protos {
+        let x = vm.load_code(move p, after.texts, mut strings) catch { _ => fail out_of_memory() }
+        if !x.code.verify(x.sites.len()) { fail Diag { kind: .Unsupported, msg: "internal: refused by the bytecode verifier", at: 0u32 } }
+        sites += x.sites.len()
+        retained += x.code.bytes
+        loaded.push(move x)
+    }
+    // A site operand is an i32.
+    if sites > 2147483647u64 { fail out_of_memory() }
     let plan = if module { vm.module_plan(move after, mut strings)? } else { ModulePlan {} }
-    vm.sites.append_move(move sites)
-    vm.codes.append_move(move codes)
-    ((vm.codes.len() - 1u64).to_u32(), move plan)
+    // Export names can add atoms beyond those used by the instructions.
+    if !vm.heap.fits(retained) { fail out_of_memory() }
+    (move loaded, move plan)
+}
+fn out_of_memory() -> Diag { Diag { kind: .Limit, msg: "out of memory", at: 0u32 } }
+
+/// The most that loading these functions can charge. Atoms count as new.
+fn load_bytes(protos: Vec<Proto>, texts: [Text]) -> u64 {
+    let n: u64 = 0u64
+    let seen: Vec<bool> = Vec.filled(texts.len(), false)
+    for p in protos {
+        n += p.heap_bytes() + (p.sites.len() * ATOM_BYTES)
+        for t in p.sites { n += text_bytes(texts, mut seen, t) }
+        for c in p.consts {
+            if c.is_str() { n += text_bytes(texts, mut seen, c.id()) }
+            else if c.is_big() { n += BIG_SLOT + 8u64 + texts[c.id().to_u64()].len() }
+        }
+        if p.name != NO_ID { n += text_bytes(texts, mut seen, p.name) }
+    }
+    n
+}
+fn text_bytes(texts: [Text], mut seen: Vec<bool>, id: u32) -> u64 {
+    let i = id.to_u64()
+    if seen[i] { return 0u64 }
+    seen[i] = true
+    // The heap refuses a longer string at any limit.
+    if texts[i].len() > MAX_TEXT { return std.u64.MAX / 2u64 }
+    STR_BYTES + texts[i].heap_bytes()
+}
+fn Proto.heap_bytes(p: Proto) -> u64 {
+    std.mem.size_of<Code>() + ((p.ins.cap() + p.consts.cap() + p.lines.cap() + p.captures.cap()) * 8u64) + (p.children.cap() * 4u64)
+        + (p.handlers.cap() * std.mem.size_of<Handler>()) + (p.sites.len() * std.mem.size_of<Site>())
 }
 
-/// Prepare one function for the Vm: strings and keys become heap values, sites and children get their final ids.
-fn Vm.load_code(mut vm: Vm, move p: Proto, mut new_sites: Vec<Site>, texts: [Text], mut strings: Vec<Value>) -> Code fails { Full } {
+/// Prepare one function: its strings and keys become heap values.
+fn Vm.load_code(mut vm: Vm, move p: Proto, texts: [Text], mut strings: Vec<Value>) -> Loaded fails { Full } {
+    let bytes = p.heap_bytes()
     let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags } = move p
-    let first = vm.sites.len() + new_sites.len()
-    let first_code = vm.codes.len().to_u32()
+    let own: Vec<Site> = Vec.with_capacity(sites.len())
     for s in sites {
         let v = vm.source_text(texts, mut strings, s)?
         let key = vm.heap.key(v)?
-        new_sites.push(Site { key, shape: NO_ID, slot: 0u32, holder: NO_ID, epoch: 0u32, next_shape: NO_ID })
+        own.push(Site { key, shape: NO_ID, slot: 0u32, holder: NO_ID, epoch: 0u32, next_shape: NO_ID })
     }
-    if vm.sites.len() + new_sites.len() > 2147483647u64 { fail Full {} }
-    for i in 0u64..ins.len() { if ins[i].op.operands().imm == .Site { ins[i].imm += first.to_i32() } }
     for i in 0u64..consts.len() {
         if consts[i].is_str() { let v = vm.source_text(texts, mut strings, consts[i].id())?; consts[i] = v }
         else if consts[i].is_big() {
@@ -244,13 +284,53 @@ fn Vm.load_code(mut vm: Vm, move p: Proto, mut new_sites: Vec<Site>, texts: [Tex
             consts[i] = vm.heap.add_big(move x)?
         }
     }
-    for c in mut children { c += first_code }
     let shown = if name == NO_ID { vm.key_text(K_EMPTY) } else { vm.source_text(texts, mut strings, name)? }
-    vm.heap.charge((ins.len() * 8u64) + (consts.len() * 8u64) + (lines.len() * 8u64) + 200u64)?
-    Code {
+    let code = Code {
         ins: move ins, consts: move consts, children: move children, captures: move captures, handlers: move handlers, lines: move lines
-        name: shown, script: vm.scripts.len().to_u32(), regs, params, length, flags
+        name: shown, script: 0u32, regs, params, length, flags, site_count: own.len().to_u32(), bytes
     }
+    Loaded { code: move code, sites: move own }
+}
+
+/// Give a compiled script and its functions their ids. Returns the program's code id.
+fn Vm.add_script(mut vm: Vm, move script: Script, move loaded: Vec<Loaded>) -> u32 {
+    vm.heap.add_code_bytes(script.heap_bytes())
+    let id = vm.free_scripts.pop() ?? NO_ID
+    if id == NO_ID { id = vm.scripts.len().to_u32(); vm.scripts.push(move script) } else { vm.scripts[id.to_u64()] = move script }
+    let ids: Vec<u32> = Vec.with_capacity(loaded.len())
+    for x in move loaded {
+        let Loaded { code, sites } = move x
+        code.script = id
+        for c in mut code.children { c = ids[c.to_u64()] }
+        ids.push(vm.add_code(move code, sites))
+    }
+    ids[ids.len() - 1u64]
+}
+fn Vm.add_code(mut vm: Vm, move code: Code, sites: Vec<Site>) -> u32 {
+    vm.heap.add_code_bytes(code.bytes)
+    code.first_site = vm.place_sites(sites)
+    if code.first_site != 0u32 { for i in mut code.ins { if i.op.operands().imm == .Site { i.imm += code.first_site.to_i32() } } }
+    let id = vm.free_codes.pop() ?? NO_ID
+    if id != NO_ID { vm.codes[id.to_u64()] = move code; return id }
+    vm.codes.push(move code)
+    (vm.codes.len() - 1u64).to_u32()
+}
+/// A free range too small for these waits until the next collection finds it again.
+fn Vm.place_sites(mut vm: Vm, sites: Vec<Site>) -> u32 {
+    let n = sites.len().to_u32()
+    while vm.free_sites.len() > 0u64 {
+        let last = vm.free_sites.len() - 1u64
+        let (start, count) = vm.free_sites[last]
+        if count >= n {
+            vm.free_sites[last] = (start + n, count - n)
+            for i in 0u64..sites.len() { vm.sites[start.to_u64() + i] = sites[i] }
+            return start
+        }
+        vm.free_sites.truncate(last)
+    }
+    let start = vm.sites.len().to_u32()
+    vm.sites.append_copy(sites)
+    start
 }
 fn Vm.source_text(mut vm: Vm, texts: [Text], mut strings: Vec<Value>, id: u32) -> Value fails { Full } {
     let i = id.to_u64()
@@ -317,6 +397,7 @@ fn Code.place(code: Code, pc: u32) -> u32 {
 /// `fail vm.unsupported("RegExp lookbehind")`. JS cannot catch it.
 @cold
 pub fn Vm.unsupported(mut vm: Vm, feature: str) -> Stop {
+    for i in 0u64..vm.features.len() { if vm.features[i] == feature { return Stop.Halt(Halt.Unsupported { id: i.to_u32() }) } }
     vm.features.push(feature.clone())
     Stop.Halt(Halt.Unsupported { id: (vm.features.len() - 1u64).to_u32() })
 }
@@ -450,6 +531,71 @@ fn Vm.collect(mut vm: Vm) {
     for c in vm.codes { vm.heap.mark_all(c.consts); vm.heap.mark(c.name) }
     vm.heap.finish()
     vm.heap.bytes += module_bytes
+    vm.drop_code()
     // Shape ids can be reused, so no cache may outlive a collection.
     for i in 0u64..vm.sites.len() { if vm.sites[i].shape != SCRIPT_CELL { vm.sites[i].shape = NO_ID } }
+}
+
+/// Free every function that no live closure, running frame or kept function leads to, and the sources only those used.
+/// Precondition: Heap.finish just recorded the code of each live closure.
+fn Vm.drop_code(mut vm: Vm) {
+    let live: Vec<bool> = Vec.filled(vm.codes.len(), false)
+    let todo: Vec<u32> = []
+    for f in vm.frames { todo.push(f.code) }
+    for c in 0u32..vm.codes.len().to_u32() { if vm.heap.code_live(c) { todo.push(c) } }
+    while todo.len() > 0u64 {
+        let c = todo[todo.len() - 1u64].to_u64()
+        todo.truncate(todo.len() - 1u64)
+        if live[c] { continue }
+        live[c] = true
+        todo.append_copy(vm.codes[c].children)
+    }
+    let freed: u64 = 0u64
+    let scripts: Vec<bool> = Vec.filled(vm.scripts.len(), false)   // those that lost a function
+    for c in 0u64..live.len() {
+        if live[c] || vm.codes[c].bytes == 0u64 { continue }
+        freed += vm.codes[c].bytes
+        scripts[vm.codes[c].script.to_u64()] = true
+        // Without instructions, a use that should not exist traps.
+        vm.codes[c] = move Code { ins: [], consts: [], children: [], captures: [], handlers: [], lines: [], name: UNDEF, script: 0u32, regs: 0u32, params: 0u32, length: 0u32, flags: 0u32 }
+    }
+    if freed == 0u64 { return }
+    for c in vm.codes { if c.bytes != 0u64 { scripts[c.script.to_u64()] = false } }
+    for i in 0u64..scripts.len() {
+        if !scripts[i] { continue }
+        freed += vm.scripts[i].heap_bytes()
+        vm.scripts[i] = move Script { name: "", src: [] }
+        if !vm.heap.stress { vm.free_scripts.push(i.to_u32()) }
+    }
+    vm.heap.drop_code_bytes(freed)
+    if !vm.heap.stress { vm.find_free() }
+}
+/// Rebuild free_codes and free_sites from the functions that are left, and let go of tables that are mostly empty.
+fn Vm.find_free(mut vm: Vm) {
+    let ranges: Vec<(u32, u32)> = []
+    let len: u64 = 0u64
+    vm.free_codes.clear()
+    for i in 0u64..vm.codes.len() {
+        if vm.codes[i].bytes == 0u64 { vm.free_codes.push(i.to_u32()); continue }
+        len = i + 1u64
+        if vm.codes[i].site_count > 0u32 { ranges.push((vm.codes[i].first_site, vm.codes[i].site_count)) }
+    }
+    vm.free_codes.truncate(vm.free_codes.len() - (vm.codes.len() - len))
+    vm.codes.truncate(len)
+    trim(mut vm.codes)
+    ranges.sort_unstable_by { a, b => a.0.cmp(b.0) }
+    vm.free_sites.clear()
+    let end: u32 = 0u32
+    for r in ranges {
+        if r.0 > end { vm.free_sites.push((end, r.0 - end)) }
+        end = r.0 + r.1
+    }
+    vm.sites.truncate(end.to_u64())
+    trim(mut vm.sites)
+}
+fn trim<T: std.Storable>(mut v: Vec<T>) {
+    if v.cap() <= (v.len() * 4u64) + 64u64 { return }
+    let old = std.mem.take(mut v)
+    v.reserve(old.len())
+    for x in move old { v.push(move x) }
 }

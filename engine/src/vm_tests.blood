@@ -51,11 +51,42 @@ test "a script that fails to compile leaves nothing behind but its error text" {
             for _ in 0..3 { assert failure(mut vm, std.text.from_utf8_lossy(big.view_of())) == "InternalError: out of memory\n    at t.js:1:1" }
             assert first is .Err(e) && vm.describe(e).ends_with("\n    at first.js:2:9")
             assert second is .Err(e) && vm.describe(e).ends_with("\n    at second.js:1:35")
-            assert vm.scripts.len() == 1 && vm.codes.len() == codes && vm.sites.len() == sites
+            assert vm.scripts.len() == 1 && vm.codes.len() <= codes && vm.sites.len() <= sites
             assert vm.eval(std.bytes.of_str("add(41)"), "a.js", false)? == hb.Value.int(42i32)
             let _ = vm.eval(std.bytes.of_str("function late() { nothing }\nprint(add.name, add(1))"), "b.js", false)?
             assert Captured.take() == std.bytes.of_str("add 2\n")
             assert failure(mut vm, "late()").contains("at late (b.js:1:19)\n    at <eval> (t.js:1:")
+        }
+    }
+}
+
+/// Code after a comment that makes the source 700,000 bytes longer.
+fn padded(code: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("/*")
+    for _ in 0..70000 { b.push_str("0123456789") }
+    b.push_str("*/\n")
+    b.push_str(code)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "the memory limit covers a script for as long as something can use it" {
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { memory_bytes: 2000000, gc_stress })
+            let _ = vm.eval(padded("var a = () => missing"), "a.js", false)?
+            let _ = vm.eval(padded("var b = [() => () => missing]"), "b.js", false)?
+            assert (try vm.eval(padded("var c = 1"), "c.js", false)) is .Err(e) && vm.describe(e) == "InternalError: out of memory\n    at c.js:1:1"
+            // The inner function keeps its source after the outer one is gone.
+            let _ = vm.eval(std.bytes.of_str("a = 0; b = b[0]()"), "t.js", false)?
+            for i in 0..5 {
+                let _ = vm.eval(padded("var c = () => $i"), "c$i.js", false)?
+                assert vm.eval(std.bytes.of_str("var f = c; c = 0; f()"), "t.js", false)? == hb.Value.int(i.to_i32())
+                let _ = vm.eval(std.bytes.of_str("f = 0"), "t.js", false)?
+            }
+            assert failure(mut vm, "b()").contains("(b.js:2:")
+            // A script that throws is freed as well.
+            for _ in 0..5 { assert (try vm.eval(padded("throw 1"), "d.js", false)) is .Err(.Thrown(_)) }
         }
     }
 }
@@ -94,6 +125,40 @@ test "native recursion shares a depth budget with callbacks and releases it on t
         "#
         assert vm.eval(std.bytes.of_str(src), "cycles.js", false)? == hb.TRUE
         assert vm.eval(std.bytes.of_str("[1, 2].map(x => x + 1).join() === '2,3'"), "after.js", false)? == hb.TRUE
+    }
+}
+
+test "an operator that throws lets go of its operands, and natives around it keep theirs" {
+    let src = r#"
+        const bad = { valueOf() { throw this }, toString() { throw this } };
+        const text = i => "x".repeat(4096) + i, big = i => (1n << 32768n) + BigInt(i);
+        const failing = [
+            i => text(i) + bad, i => text(i) < bad, i => bad > text(i), i => big(i) - bad,
+            i => ({ ...{ pad: text(i), get x() { throw bad } } })
+        ];
+        function caught(f, n) { let k = 0; for (let i = 0; i < n; i++) { try { f(i) } catch (e) { if (e === bad) k++ } } return k }
+        function log(rounds) {
+            // map, JSON.parse and sort hold values of their own while the callbacks throw and catch.
+            const kept = [3, 1, 2].map(v => ({ v: "v" + v + caught(failing[v], rounds) }));
+            const read = JSON.parse('[{"a":[1,2]}]', (k, v) => { caught(failing[4], rounds); return v });
+            kept.sort((a, b) => caught(failing[0], rounds) && (a.v < b.v ? -1 : 1));
+            let order = "";
+            try { try { failing[3](0) } finally { order += "f" } } catch (e) { order += e === bad }
+            try { [1].forEach(() => failing[2](0)) } catch (e) { order += e === bad }
+            print(kept.map(o => o.v).join(), JSON.stringify(read), order);
+        }
+    "#
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { memory_bytes: 4000000 })
+        let _ = vm.eval(std.bytes.of_str(src), "a.js", false)?
+        // Each of these makes twice as much text or BigInt as fits, one value at a time.
+        let _ = vm.eval(std.bytes.of_str("print(failing.map(f => caught(f, 2000)).join()); log(2)"), "b.js", false)?
+        let stressed = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = stressed.eval(std.bytes.of_str(src), "a.js", false)?
+        let _ = stressed.eval(std.bytes.of_str("log(2)"), "b.js", false)?
+        let line = "v12,v22,v32 [{\"a\":[1,2]}] ftruetrue\n"
+        assert Captured.take() == std.bytes.of_str("2000,2000,2000,2000,2000\n$line$line")
+        assert vm.roots.len() == 0 && stressed.roots.len() == 0
     }
 }
 
