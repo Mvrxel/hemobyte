@@ -63,7 +63,7 @@ The [first measurements](results/README.md) put the engine at 1.172× QuickJS ov
 
 ## Live integration
 
-At 17:47 UTC, 5 h 28 min remain. Latest verified engine: `8684923`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
+At 17:59 UTC, 5 h 16 min remain. Latest verified engine: `13d8c36`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
 
 | Revision | Smoke pass / fail / unsupported | New behavior |
 |---|---:|---|
@@ -91,4 +91,10 @@ These smoke runs had zero crashes or timeouts. `9e8d054` passed 328 guarded test
 
 `8684923` passed 383 guarded tests and five mock tasks. Differential: 345 matched, 13 differed and 1 was unsupported. No smoke crashes or timeouts. With the buffer hook QuickJS passes 2,057 modes, NG passes 2,050 and fails 7, and each has 21 unsupported. Keep the spec-based close and disposal order even where a pin differs.
 
-Next: measure the lead's append outside the hot interpreter loop against the round 3 control. A and D own RegExp compilation and literal reuse, the sliding interpreter owner handles calls, and the lead handles integer operations. C handles eval, B arguments, heap name reclamation, Object constructor prototypes, Function `with`, lexer iterator helpers, and the Blood expert compiler budgets.
+[Round 5 of 30](results/README.md): accepted `9bb9556`. The lead's shortcut outside the hot loop saves 47.5% on arrays and 6.8% overall without a clear regression elsewhere. The agent and cleanup programs still take 3.2× and 7.1× QuickJS's time. Next: measure the lead's bit operations followed by loop literal reuse, including a short-loop control.
+
+`13d8c36` passed 394 guarded tests, 1,971 smoke modes (78 failed, 29 unsupported, zero crashes or timeouts), five mock workflows and 352 differential cases (12 mismatches, one unsupported). The shell exposes arguments and a monotonic clock. The Iterator and Date selections passed 2,650 modes, with 16 failures for `toTemporalInstant` and eight unsupported cross-realm hooks. Keep the singleton `sort` behavior required by test262 despite both pins accessing element zero.
+
+Current assignments: A and D own RegExp compilation and literal reuse, the sliding interpreter owner handles calls and the lead profiles the agent program. C handles eval, B arguments, heap name reclamation, Function `with`, lexer full test262, Number JSON modules and the Blood expert compiler budgets. Integrate the typed host's cooperative cancellation and new Promise methods next.
+
+Astra's two findings: fresh agent runs still pay to compile each time, and hosts duplicate the logic for moving tool data safely. Opus owners `T-01a2a92c-79ee-75dc-adaa-6732c1345469` and `T-01a2a92c-8234-737a-ad75-1b1a127b7965` compete on shared code vs fresh snapshots. The module and resumable host owners compare owned Blood values with bounded JSON bytes. Neither design may run guest code to read tool inputs.
