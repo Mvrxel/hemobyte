@@ -26,7 +26,20 @@ Call `blood_thread_enter()` first. Check `blood_last_trap_code()` immediately af
 
 On `Failed`, branch on the event name. The adapter maps typed run failures to `steps`, `call_limit`, `stalled`, `cancelled` or `script`. The first four carry `""`. `script` covers all other run failures, including unsupported features and data limits. Its JSON string is an untrusted diagnostic. A guest can throw `"step limit exceeded"` and still get `script`.
 
-Start and reply pump jobs synchronously. Cancellation works between calls. Use a separate process if you need fault isolation or a hard deadline.
+## Interrupt active JavaScript from another thread
+
+```sh
+cc -std=c11 -Ibuild examples/c_host/interrupt.c -Lbuild -lhemobyte -pthread -Wl,-rpath,'$ORIGIN' -o build/c-interrupt
+build/c-interrupt
+```
+
+The [supervisor](interrupt.c) interrupts a busy function during entry, then interrupts a second run inside `hb_reply`. Both report `cancelled`. It uses `hb_attempt_polls(token)` to wait for VM checkpoints without a timer. The count starts at zero, grows across replies and returns −1 for a retired or invalid token.
+
+1. Call `hb_new_attempt()` before each start. Check for zero. Pass **only the token** to a supervisor thread that also calls `blood_thread_enter()` and `blood_thread_leave()`. Keep the program and run on the VM thread.
+2. Pass the token last to `hb_start_prepared_attempt(program, input, len, token)`. For source or task maps, `hb_start_attempt` and `hb_start_task_attempt` take the corresponding `_with_options` arguments followed by the token. If you abandon a token or start returns zero, call `hb_release_attempt(token)` to discard it if still unused. Once bound, the run retires it automatically on completion or release.
+3. `hb_interrupt(token)` returns true for the first request that wins the race with completion, even before entry. A winning request gives one `Failed` event named `cancelled`. Repeated and late requests return false and cannot reach another run. A waiting run observes the request on `hb_next` or `hb_reply`, discarding queued calls and outstanding tickets. An already accepted reply can return true even if its job was interrupted. Check the terminal event.
+
+Interruption is cooperative. It neither undoes host I/O nor establishes a hard deadline. Use a separate process for fault isolation or a hard deadline. Do not call these functions from a signal handler.
 
 ## Prepare once and run with different inputs
 

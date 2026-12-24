@@ -431,6 +431,110 @@ static void exact_integers(void) {
     CHECK(hb_release(h));
 }
 
+static void cancelled(uint64_t h, uint64_t token) {
+    CHECK(h && !hb_interrupt(token));
+    CHECK(hb_attempt_polls(token) == -1);
+    expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
+    expect(h, hbc_Kind_Closed, "", "");
+    CHECK(hb_release(h));
+}
+
+typedef struct { uint64_t token; bool accepted; } Signal;
+
+static void *signal_attempt(void *arg) {
+    Signal *s = arg;
+    CHECK(!blood_thread_enter());
+    s->accepted = hb_interrupt(s->token);
+    CHECK(!blood_last_trap_code());
+    blood_thread_leave();
+    return NULL;
+}
+
+static void interruption(void) {
+    taskmap_RunOptions opts = {.limits = hb_default_policy(), .exact_integers = true};
+    const char task[] = "{\"entry\":\"m\",\"export\":\"run\",\"modules\":{\"m\":"
+        "\"let n=0; export function run(wait){ ++n; return wait ? ask(n) : n }\"}}";
+    const char tools[] = "[\"ask\"]";
+    uint64_t token = hb_new_attempt();
+    CHECK(token && hb_attempt_polls(token) == 0);
+    CHECK(!hb_start_task_attempt(BYTES(task), BYTES("{"), BYTES(tools), &opts, token));
+    CHECK(hb_release_attempt(token));
+    CHECK(!hb_release_attempt(token));
+    CHECK(!hb_interrupt(token));
+    CHECK(!hb_interrupt(0));
+    CHECK(!hb_interrupt(UINT64_MAX));
+    CHECK(!hb_start_task_attempt(BYTES(task), BYTES("true"), BYTES(tools), &opts, token));
+
+    /* A request before entry must win even over module initialization. */
+    token = hb_new_attempt();
+    CHECK(hb_interrupt(token));
+    CHECK(!hb_interrupt(token));
+    uint64_t h = hb_start_attempt(BYTES("await ask(1); export default x=>x"), BYTES("0"), BYTES(tools), &opts, token);
+    cancelled(h, token);
+
+    token = hb_new_attempt();
+    h = hb_start_task_attempt(BYTES(task), BYTES("true"), BYTES(tools), &opts, token);
+    CHECK(h && hb_attempt_polls(token) > 0);
+    CHECK(!hb_release_attempt(token));
+    CHECK(!hb_interrupt(h));
+    CHECK(!hb_release(token));
+    CHECK(!hb_start_task_attempt(BYTES(task), BYTES("true"), BYTES(tools), &opts, token));
+    CHECK(hb_interrupt(token));
+    /* No undispatched call escapes on the next read. */
+    expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
+    CHECK(hb_release(h));
+
+    hbc_Preparation p = hb_prepare_task_with_options(BYTES(task), BYTES(tools), &opts);
+    CHECK(p.program && !p.failure);
+    CHECK(!hb_start_prepared_attempt(p.program, BYTES("true"), 0));
+    CHECK(!hb_start_prepared_attempt(p.program, BYTES("true"), p.program));
+    token = hb_new_attempt();
+    CHECK(hb_interrupt(token));
+    h = hb_start_prepared_attempt(p.program, BYTES("true"), token);
+    cancelled(h, token);
+
+    token = hb_new_attempt();
+    h = hb_start_prepared_attempt(p.program, BYTES("true"), token);
+    uint32_t call = expect(h, hbc_Kind_Call, "ask", "[1]");
+    CHECK(hb_interrupt(token));
+    CHECK(!hb_reply(h, call, false, BYTES("1")));
+    cancelled(h, token);
+
+    uint64_t old = token;
+    token = hb_new_attempt();
+    h = hb_start_prepared_attempt(p.program, BYTES("true"), token);
+    CHECK(h && token != old && !hb_interrupt(old));
+    call = expect(h, hbc_Kind_Call, "ask", "[1]");
+    CHECK(hb_reply(h, call, false, BYTES("42")));
+    CHECK(!hb_interrupt(token));
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+
+    token = hb_new_attempt();
+    h = hb_start_prepared_attempt(p.program, BYTES("true"), token);
+    CHECK(hb_release(h));
+    CHECK(!hb_interrupt(token));
+
+    /* Each race has exactly one winner, regardless of thread scheduling. */
+    for (int i = 0; i < 64; ++i) {
+        Signal s = {.token = hb_new_attempt()};
+        CHECK(s.token);
+        pthread_t t;
+        CHECK(!pthread_create(&t, NULL, signal_attempt, &s));
+        h = hb_start_prepared_attempt(p.program, BYTES("false"), s.token);
+        CHECK(h);
+        CHECK(!pthread_join(t, NULL));
+        if (s.accepted) cancelled(h, s.token);
+        else {
+            expect(h, hbc_Kind_Done, "", "1");
+            expect(h, hbc_Kind_Closed, "", "");
+            CHECK(hb_release(h));
+        }
+        CHECK(!hb_start_prepared_attempt(p.program, BYTES("false"), s.token));
+    }
+    CHECK(hb_release_program(p.program));
+}
+
 int main(void) {
     CHECK(blood_thread_enter() == 0);
     CHECK(!hb_start(BYTES(""), BYTES("x"), BYTES("[]")));
@@ -447,6 +551,7 @@ int main(void) {
     preparation();
     prepared_runs();
     exact_integers();
+    interruption();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));

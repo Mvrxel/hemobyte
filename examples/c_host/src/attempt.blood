@@ -1,0 +1,96 @@
+/// Only this single-use token crosses threads. Never share a program, run or C pointer.
+namespace hbc
+
+priv struct Signal { stop: std.sync.Atomic<bool>, polls: std.sync.Atomic<i64> }
+priv struct Attempt { bound: bool = false, signal: std.sync.Shared<Signal> }
+
+priv fn dispose(move a: Attempt) { std.sync.Shared.release(move a.signal) }
+
+@export("hb_new_attempt") pub fn new_attempt() -> u64 {
+    let signal = Signal { stop: std.sync.Atomic.new(false), polls: std.sync.Atomic.new(0i64) }
+    let issued = std.hot.try_box_new_shared<Attempt>(Attempt { signal: std.sync.Shared.new(move signal) })
+    match move issued {
+        .Ok(id) => id
+        .Err(a) => { dispose(move a); 0 }
+    }
+}
+
+// A short exclusive lease serializes binding, signalling and retirement. Retry Busy:
+// mistaking a competing signal for a stale token could lose an accepted interruption.
+// No lease spans a VM call. The VM polls its own reference to the shared atomics.
+priv fn claim(id: u64) -> Option<(std.hot.BoxLease<Attempt>, Attempt)> {
+    let key = std.hot.box_key<Attempt>()
+    loop {
+        match std.hot.try_box_lease<Attempt>(id, key) {
+            .Claimed(pair) => return .Some(move pair)
+            .Invalid => return .None
+            .Busy => continue
+        }
+    }
+}
+
+fn bind_attempt(id: u64) -> bool {
+    if id == 0 { return true }
+    let .Some((lease, a)) = claim(id) else { return false }
+    let fresh = !a.bound
+    a.bound = true
+    std.hot.box_restore(move lease, move a)
+    fresh
+}
+
+@export("hb_interrupt") pub fn interrupt(attempt: u64) -> bool {
+    let .Some((lease, a)) = claim(attempt) else { return false }
+    let first = a.signal.with { s => !s.stop.swap(true, .Relaxed) }
+    std.hot.box_restore(move lease, move a)
+    first
+}
+
+/// Cumulative VM checkpoints, not a step or wall-clock budget. -1 after retirement.
+@export("hb_attempt_polls") pub fn attempt_polls(attempt: u64) -> i64 {
+    let .Some((lease, a)) = claim(attempt) else { return -1 }
+    let count = a.signal.with { s => s.polls.load(.Relaxed) }
+    std.hot.box_restore(move lease, move a)
+    count
+}
+
+/// A successful start owns the token until completion or release. Only unused
+/// tokens need explicit disposal, e.g. after invalid host input.
+@export("hb_release_attempt") pub fn release_attempt(attempt: u64) -> bool {
+    let .Some((lease, a)) = claim(attempt) else { return false }
+    if a.bound { std.hot.box_restore(move lease, move a); return false }
+    std.hot.box_retire(move lease)
+    dispose(move a)
+    true
+}
+
+// Retiring the slot decides the race: later signals fail even before hb_next.
+fn end_attempt(id: u64) -> bool {
+    if id == 0 { return false }
+    let .Some((lease, a)) = claim(id) else { return false }
+    std.hot.box_retire(move lease)
+    let stopped = a.signal.with { s => s.stop.load(.Relaxed) }
+    dispose(move a)
+    stopped
+}
+
+struct Watch { priv signal: Option<std.sync.Shared<Signal>> = .None }
+
+fn Watch.open(id: u64) -> Watch {
+    if id == 0 { return Watch {} }
+    let .Some((lease, a)) = claim(id) else { return Watch {} }
+    let signal = a.signal.share()
+    std.hot.box_restore(move lease, move a)
+    Watch { signal: .Some(move signal) }
+}
+
+fn Watch.close(move w: Watch) {
+    if move w.signal is .Some(signal) { std.sync.Shared.release(move signal) }
+}
+
+fn Watch.cancelled(w: Watch, poll: bool) -> bool {
+    let .Some(signal) = w.signal else { return false }
+    signal.with { s =>
+        if poll { let _ = s.polls.fetch_add(1, .Relaxed) }
+        s.stop.load(.Relaxed)
+    }
+}
