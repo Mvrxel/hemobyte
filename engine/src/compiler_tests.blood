@@ -51,6 +51,77 @@ test "wide classes reuse scratch registers and capture one table of keys" {
     }
 }
 
+test "wide decorated classes save computed keys and reuse decorator scratch registers" {
+    let src = std.bytes.Bytes.new()
+    src.push_str(r#"
+        let keys = 0, extras = 0, calls = 0, symbol = Symbol('last');
+        function wrap(v, c) {
+            if (keys !== 600) throw 'early';
+            calls++;
+            c.addInitializer(() => extras++);
+            if (c.kind === 'field') return x => x + 1;
+            return function() { return v.call(this) + 2; };
+        }
+        class C {
+    "#)
+    for i in 0..300 { src.push_str("static [keys++]() { return $i; } @wrap [keys++]() { return $i; } ") }
+    for _ in 0..300 { src.push_str("@wrap ") }
+    src.push_str(r#"
+            [symbol] = 5;
+        }
+        let o = new C();
+        keys === 600 && calls === 600 && extras === 600 && o[symbol] === 305 &&
+            C[0]() === 0 && C[598]() === 299 && o[1]() === 2 && o[599]() === 301
+    "#)
+    let (_, funcs) = emit(parse(src.view_of().to_vec(), false)?, false)?
+    for f in funcs {
+        assert f.regs < 24
+        if (f.flags & CF_FIELDS) != 0 { assert f.captures.len() == 1 }
+    }
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        assert vm.eval(std.bytes.Bytes.into_vec(move src), "wide-decorators.js", false)? == TRUE
+    }
+}
+
+test "wide class private decorator access survives replacement, eval and collection" {
+    let src = std.bytes.Bytes.new()
+    src.push_str(r#"
+        let access = {}, original;
+        function replace(v) { original = v; return class extends v {}; }
+        function save(v, c) {
+            access[c.kind] = c.access;
+            if (c.kind === 'method') return function() { return v.call(this) + 1; };
+            if (c.kind === 'getter') return function() { return v.call(this) + 3; };
+        }
+        class Base { static get n() { return 7; } }
+        @replace class C extends Base {
+    "#)
+    for i in 0..256 { src.push_str("#x$i = $i; ") }
+    src.push_str(r#"
+            @save static #f() { return 3; }
+            static get n() { return 42; }
+            static { this.fromBase = super.n; }
+            @save accessor #a = this.#x255;
+            @save #z = 4;
+            @save get #pair() { return this.#a + this.#z; }
+            @save set #pair(v) { this.#a = v; }
+            read() { return eval('this.#pair'); }
+        }
+        let o = new C();
+        access.setter.set(o, 10);
+        let first = o.read();
+        access.field.set(o, 5);
+        C.fromBase === 7 && access.method.has(original) && !access.method.has(C) &&
+            access.method.get(original)() === 4 && first === 17 && access.getter.get(o) === 18 &&
+            access.accessor.get(o) === 10 && access.accessor.get(new C()) === 255
+    "#)
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        assert vm.eval(std.bytes.Bytes.into_vec(move src), "wide-private.js", false)? == TRUE
+    }
+}
+
 test "wide loop scopes retain separate cells through eval, continue and finally" {
     let src = std.bytes.Bytes.new()
     src.push_str("let before, saved = [], trace = ''; outer: for (let i = 0, ")

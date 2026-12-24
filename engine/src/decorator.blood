@@ -1,0 +1,189 @@
+/// Class and element decorator application. Records and lists are private dense
+/// arrays, traced by the heap and never exposed to user code or array methods.
+namespace hb
+
+const DEC_METHOD: i32 = 0
+const DEC_GET: i32 = 1
+const DEC_SET: i32 = 2
+const DEC_ACCESSOR: i32 = 3
+const DEC_FIELD: i32 = 4
+const DEC_CLASS: i32 = 5
+const DEC_STATIC: i32 = 8
+
+priv fn Vm.dec_list(vm: Vm, list: Value) -> u64 { vm.heap.objs[list.id().to_u64()].data.to_u64() }
+
+priv fn Vm.add_initializer(mut vm: Vm, list: Value, f: Value) fails { Stop } {
+    let data = vm.dec_list(list)
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[data], 1u64) catch { _ => fail vm.full() }
+    vm.heap.arrays[data].push(f)
+}
+
+/// Native family 38. The closure's home holds its list, public key, lexical
+/// private-name cell or backing symbol, independent of the call receiver.
+priv fn Vm.decorator_builtin(mut vm: Vm, index: u16, name: str, length: u32, home: Value) -> Value fails { Stop } {
+    let f = vm.native_value(name, length, (38u16 << 8u16) | index)?
+    vm.heap.funcs[vm.func_data(f.id())].home = home
+    f
+}
+
+fn Vm.decorator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let home = vm.heap.funcs[vm.func_data(c.callee.id())].home
+    let obj = vm.arg(c, 0)
+    if index == 0 {
+        if home == UNDEF { fail vm.error(.Type, "decoration has finished") }
+        if !vm.is_callable(obj) { fail vm.error(.Type, "initializer is not callable") }
+        vm.add_initializer(home, obj)?
+        return UNDEF
+    }
+    if index >= 4 { return vm.private_access(if index == 4 { .GetPrivate } else { .SetPrivate }, c.this, home, obj)? }
+    if !obj.is_obj() { fail vm.error(.Type, "not an object") }
+    let value = vm.arg(c, 1)
+    if home.raw >> 48u64 == TAG_CELL {
+        let private = vm.heap.cells[home.id().to_u64()]
+        if index == 1 {
+            let brand = if private.raw >> 48u64 == TAG_CELL { vm.heap.pairs[private.id().to_u64()].0 } else { private }
+            return Value.bool(brand.is_sym() && vm.heap.find_own(obj.id(), brand.sym_key()).is_some())
+        }
+        return vm.private_access(if index == 2 { .GetPrivate } else { .SetPrivate }, obj, private, value)?
+    }
+    let key = vm.to_key(home)?
+    if index == 1 { return Value.bool(vm.has(obj, key)?) }
+    if index == 2 { return vm.get(obj, key)? }
+    vm.set(obj, key, value, true)?
+    UNDEF
+}
+
+priv fn Vm.decorator_context(mut vm: Vm, kind: i32, name: Value, cell: Value, is_static: bool, add: Value) -> Value fails { Stop } {
+    let ctx = vm.plain(.Object, vm.protos.object)?
+    let label = match kind {
+        DEC_METHOD => "method", DEC_GET => "getter", DEC_SET => "setter"
+        DEC_ACCESSOR => "accessor", DEC_FIELD => "field", _ => "class"
+    }
+    vm.constant(ctx, "kind", vm.key_text(vm.key_of(label)?), PF_DATA)?
+    if kind != DEC_CLASS {
+        let access = vm.plain(.Object, vm.protos.object)?
+        let key = if cell == UNDEF { name } else { cell }
+        if kind != DEC_SET { vm.constant(access, "get", vm.decorator_builtin(2, "", 1, key)?, PF_DATA)? }
+        if kind != DEC_METHOD && kind != DEC_GET { vm.constant(access, "set", vm.decorator_builtin(3, "", 2, key)?, PF_DATA)? }
+        vm.constant(access, "has", vm.decorator_builtin(1, "has", 1, key)?, PF_DATA)?
+        vm.constant(ctx, "access", access, PF_DATA)?
+        vm.constant(ctx, "static", Value.bool(is_static), PF_DATA)?
+        vm.constant(ctx, "private", Value.bool(cell != UNDEF), PF_DATA)?
+    }
+    vm.put(ctx, K_NAME, name, PF_DATA)?
+    vm.constant(ctx, "addInitializer", add, PF_DATA)?
+    ctx
+}
+
+priv fn Vm.accessor_value(mut vm: Vm, pair: Value) -> Value fails { Stop } {
+    let (get, set) = vm.heap.pairs[pair.id().to_u64()]
+    let o = vm.plain(.Object, vm.protos.object)?
+    vm.constant(o, "get", get, PF_DATA)?
+    vm.constant(o, "set", set, PF_DATA)?
+    o
+}
+
+priv fn Vm.replace_accessor(mut vm: Vm, pair: Value, result: Value, initializers: Value) needs { hb.Host } fails { Stop } {
+    if !result.is_obj() { fail vm.error(.Type, "accessor decorator must return an object or undefined") }
+    vm.root(result)
+    for part in ["get", "set", "init"] {
+        let f = vm.get(result, vm.key_of(part)?)?
+        if f == UNDEF { continue }
+        if !vm.is_callable(f) { fail vm.error(.Type, "accessor ${part} is not callable") }
+        if part == "get" { vm.heap.pairs[pair.id().to_u64()].0 = f }
+        else if part == "set" { vm.heap.pairs[pair.id().to_u64()].1 = f }
+        else { vm.add_initializer(initializers, f)? }
+    }
+}
+
+/// Keep names and homes on the original closures only. A returned callable
+/// may be an existing frozen function, a bound function, or even a proxy.
+priv fn Vm.decorated_method(mut vm: Vm, home: Value, name: Value, cell: Value, brand: Value, kind: i32, value: Value) needs { hb.Host } fails { Stop } {
+    if cell != UNDEF {
+        let at = cell.id().to_u64()
+        let descriptor = if kind == DEC_ACCESSOR { vm.heap.add_pair(brand, value) catch { _ => fail vm.full() } }
+            else { vm.private_descriptor(vm.heap.cells[at], brand, value, kind)? }
+        vm.heap.cells[at] = descriptor
+        return
+    }
+    let d = match kind {
+        DEC_GET => Desc { has: PF_ENUM | PF_CONFIG | DH_GET, flags: PF_CONFIG, getter: value }
+        DEC_SET => Desc { has: PF_ENUM | PF_CONFIG | DH_SET, flags: PF_CONFIG, setter: value }
+        DEC_ACCESSOR => {
+            let (get, set) = vm.heap.pairs[value.id().to_u64()]
+            Desc { has: PF_ENUM | PF_CONFIG | DH_GET | DH_SET, flags: PF_CONFIG, getter: get, setter: set }
+        }
+        _ => Desc { has: PF_DATA | DH_VALUE, flags: PF_METHOD, value }
+    }
+    vm.class_property(home, vm.to_key(name)?, d)?
+}
+
+fn Vm.decorate(mut vm: Vm, a: u64, home: Value, c: u64, flags: i32) needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    let kind = flags & 7i32
+    let list = vm.dec_list(vm.stack[a])
+    let pos = vm.heap.arrays[list].len() - 3u64
+    let raw = vm.heap.arrays[list][pos]
+    let cell = vm.heap.arrays[list][pos + 1u64]
+    let brand = vm.heap.arrays[list][pos + 2u64]
+    let key = if kind == DEC_CLASS && raw == UNDEF { K_EMPTY } else { vm.to_key(raw)? }
+    let name = vm.key_value(key)?
+    vm.root(name)
+    let extras = vm.new_array([])?
+    let transforms = vm.new_array([])?
+    vm.root(extras); vm.root(transforms)
+    let storage = UNDEF
+    if kind == DEC_ACCESSOR {
+        let description = if name.is_sym() { vm.heap.symbol_text(name) catch { _ => fail vm.full() } } else { name }
+        storage = vm.private_symbol(description)?
+        vm.root(storage)
+        let get = vm.decorator_builtin(4, "", 0, storage)?
+        let set = vm.decorator_builtin(5, "", 1, storage)?
+        vm.method_name(get, key, 1)?
+        vm.method_name(set, key, 2)?
+        let pair = vm.heap.add_pair(get, set) catch { _ => fail vm.full() }
+        vm.stack[c] = pair
+    } else if kind < DEC_ACCESSOR { vm.method_name(vm.stack[c], key, kind)? }
+    while pos != 0u64 {
+        pos -= 2u64
+        vm.poll_tick()?
+        let current = vm.roots.len()
+        let add = vm.decorator_builtin(0, "addInitializer", 1, extras)?
+        vm.root(add)
+        let ctx = vm.decorator_context(kind, name, cell, flags & DEC_STATIC != 0i32, add)?
+        let input = if kind == DEC_ACCESSOR { vm.accessor_value(vm.stack[c])? } else { vm.stack[c] }
+        let f = vm.heap.arrays[list][pos]
+        let receiver = vm.heap.arrays[list][pos + 1u64]
+        let called = try vm.call(f, receiver, [input, ctx])
+        vm.heap.funcs[vm.func_data(add.id())].home = UNDEF
+        let result = called?
+        if result != UNDEF {
+            if kind == DEC_ACCESSOR { vm.replace_accessor(vm.stack[c], result, transforms)? }
+            else if !vm.is_callable(result) { fail vm.error(.Type, "decorator must return a callable or undefined") }
+            else if kind == DEC_FIELD { vm.add_initializer(transforms, result)? }
+            else { vm.stack[c] = result }
+        }
+        vm.roots.truncate(current)
+    }
+    if kind <= DEC_ACCESSOR { vm.decorated_method(home, name, cell, brand, kind, vm.stack[c])? }
+    let state = vm.new_array([extras, transforms, storage])?
+    vm.stack[a] = state
+}
+
+/// Decorators run inside out. Their returned transforms compose outside in,
+/// while extra initializers run in registration order, after field definition.
+fn Vm.run_initializers(mut vm: Vm, state: Value, receiver: Value, c: u64, mode: i32) needs { hb.Host } fails { Stop } {
+    let item = vm.heap.arrays[vm.dec_list(state)][mode.to_u64()]
+    if mode == 2i32 { vm.stack[c] = item; return }
+    let data = vm.dec_list(item)
+    let count = vm.heap.arrays[data].len()
+    for i in 0u64..count {
+        vm.poll_tick()?
+        if mode == 0i32 { let _ = vm.call(vm.heap.arrays[data][i], receiver, [])? }
+        else {
+            let v = vm.call(vm.heap.arrays[data][count - 1u64 - i], receiver, [vm.stack[c]])?
+            vm.stack[c] = v
+        }
+    }
+}

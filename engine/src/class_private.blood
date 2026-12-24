@@ -5,10 +5,15 @@ namespace hb
 
 const PRIVATE_BIT: u64 = 0x1_0000_0000u64
 
+fn Vm.private_symbol(mut vm: Vm, description: Value) -> Value fails { Stop } {
+    let symbol = vm.heap.add_symbol(description) catch { _ => fail vm.full() }
+    vm.heap.atoms[symbol.id().to_u64()] = Value { raw: symbol.raw | PRIVATE_BIT }
+    symbol
+}
+
 fn Vm.private_instruction(mut vm: Vm, i: Ins, a: u64, b: u64, c: u64) needs { hb.Host } fails { Stop } {
     if i.op == .NewPrivate {
-        let symbol = vm.heap.add_symbol(vm.stack[b]) catch { _ => fail vm.full() }
-        vm.heap.atoms[symbol.id().to_u64()] = Value { raw: symbol.raw | PRIVATE_BIT }
+        let symbol = vm.private_symbol(vm.stack[b])?
         vm.stack[a] = symbol
         return
     }
@@ -28,19 +33,22 @@ fn Vm.private_instruction(mut vm: Vm, i: Ins, a: u64, b: u64, c: u64) needs { hb
         vm.heap.add_slot(id, name.sym_key(), vm.stack[c], PF_WRITE) catch { _ => fail vm.full() }
         return
     }
-    let obj = vm.stack[b]
-    let name = vm.stack[c]
-    if name.raw >> 48u64 == TAG_CELL { return vm.access_method(i.op, a, obj, name)? }
-    if i.op == .HasPrivate {
+    let v = vm.private_access(i.op, vm.stack[b], vm.stack[c], vm.stack[a])?
+    if i.op != .SetPrivate { vm.stack[a] = v }
+}
+
+fn Vm.private_access(mut vm: Vm, op: Op, obj: Value, name: Value, value: Value) -> Value needs { hb.Host } fails { Stop } {
+    if name.raw >> 48u64 == TAG_CELL { return vm.access_method(op, obj, name, value)? }
+    if op == .HasPrivate {
         if !obj.is_obj() { fail vm.error(.Type, "invalid 'in' operand") }
-        vm.stack[a] = Value.bool(name.is_sym() && vm.heap.find_own(obj.id(), name.sym_key()).is_some())
-        return
+        return Value.bool(name.is_sym() && vm.heap.find_own(obj.id(), name.sym_key()).is_some())
     }
     if !obj.is_obj() { fail vm.error(.Type, "not an object") }
     if !name.is_sym() { fail vm.error(.Type, "not a symbol") }
     let .Some(p) = vm.heap.find_own(obj.id(), name.sym_key()) else { fail vm.private_error(name, "does not exist") }
-    if i.op == .GetPrivate { vm.stack[a] = p.value }
-    else { vm.heap.objs[obj.id().to_u64()].slots[p.slot.to_u64()] = vm.stack[a] }
+    if op == .GetPrivate { return p.value }
+    vm.heap.objs[obj.id().to_u64()].slots[p.slot.to_u64()] = value
+    UNDEF
 }
 
 /// A method cell holds (brand, closure), or (brand, (getter, setter)). Both
@@ -57,33 +65,36 @@ fn Vm.private_descriptor(mut vm: Vm, old: Value, brand: Value, f: Value, kind: i
     vm.heap.add_pair(brand, body) catch { _ => fail vm.full() }
 }
 
-fn Vm.access_method(mut vm: Vm, op: Op, a: u64, obj: Value, descriptor: Value) needs { hb.Host } fails { Stop } {
+fn Vm.access_method(mut vm: Vm, op: Op, obj: Value, descriptor: Value, value: Value) -> Value needs { hb.Host } fails { Stop } {
     let d = vm.heap.pairs[descriptor.id().to_u64()]
     let method = d.1.is_obj()
     let access = if method { (d.1, UNDEF) } else { vm.heap.pairs[d.1.id().to_u64()] }
     if op == .HasPrivate {
         if !obj.is_obj() { fail vm.error(.Type, "invalid 'in' operand") }
         // QuickJS tests the getter binding, which is absent for a lone setter.
-        vm.stack[a] = Value.bool(access.0 != UNDEF && vm.heap.find_own(obj.id(), d.0.sym_key()).is_some())
-        return
+        return Value.bool(access.0 != UNDEF && vm.heap.find_own(obj.id(), d.0.sym_key()).is_some())
     }
     let f = if op == .GetPrivate { access.0 } else { access.1 }
     if f == UNDEF {
         let other = if op == .GetPrivate { access.1 } else { access.0 }
         // The public name is configurable. Suspended methods keep the original
         // name on their body closure, behind the wrapper used by start_frame.
+        if vm.class_of(other) != .Function { fail vm.error(.Type, "private member is read-only") }
         let data = vm.func_data(other.id())
         let code = vm.heap.funcs[data].code
         if code == NO_ID { code = vm.closure_code(vm.heap.funcs[data].this) }
+        if code == NO_ID { fail vm.error(.Type, "private member is read-only") }
         let name = vm.codes[code.to_u64()].name
+        if !name.is_str() { fail vm.error(.Type, "private member is read-only") }
         let k = vm.string_key(name)?
-        return vm.refuse(.ReadOnly, k)?
+        vm.refuse(.ReadOnly, k)?
     }
     if !obj.is_obj() { fail vm.error(.Type, "not an object") }
     if !vm.heap.find_own(obj.id(), d.0.sym_key()).is_some() { fail vm.error(.Type, "invalid brand on object") }
-    if method { vm.stack[a] = f }
-    else if op == .GetPrivate { let v = vm.call(f, obj, [])?; vm.stack[a] = v }
-    else { let _ = vm.call(f, obj, [vm.stack[a]])? }
+    if method { return f }
+    if op == .GetPrivate { return vm.call(f, obj, [])? }
+    let _ = vm.call(f, obj, [value])?
+    UNDEF
 }
 
 fn Vm.private_error(mut vm: Vm, name: Value, reason: str) -> Stop {

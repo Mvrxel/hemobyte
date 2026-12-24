@@ -648,6 +648,136 @@ priv fn h_print(mut vm: hb.Vm, src: str) -> str needs { hb.Host, Captured } {
     if out == "no error" { std.text.from_utf8_lossy(Captured.take()) } else { out }
 }
 
+test "decorator evaluation interleaves keys before application and orders all initializer phases" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let log = [], note = s => (log.push(s), s);
+            function d(tag) {
+                note(tag);
+                return (v, c) => {
+                    note('@' + tag);
+                    c.addInitializer(function() { note('+' + tag); });
+                    if (c.kind === 'field') return function(x) { note('=' + tag); return x + tag; };
+                };
+            }
+            @d('C') class C extends (note('base'), Object) {
+                @d('a') @d('b') [note('x')] = note('value');
+                @d('m') [note('method')]() {}
+                [note('plain')]() {}
+                @d('s') static x = note('static');
+                static { note('block'); }
+                @d('t') static m() {}
+                @d('u') accessor y = note('auto');
+            }
+            let c = new C(); print(log.join(' ')); print(c.x, C.x, c.y);
+        "#
+        assert h_print(mut vm, src) == "C base a b x m method plain s t u @t @m @u @s @b @a @C +t static =s +s block +C +m value =a =b +b +a auto +u\nvalueab statics auto\n"
+    }
+}
+
+test "decorator field transforms leave the receiver and later field values intact" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            function check() { return function(x) { return this === x; }; }
+            class C {
+                @check first = this; second = this;
+                @check static first = this; static second = this;
+            }
+            let c = new C(); print(c.first, c.second === c, C.first, C.second === C);
+        "#
+        assert h_print(mut vm, src) == "true true true true\n"
+    }
+}
+
+test "decorator replacements preserve receivers, lexical class identity and super" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let original, finished, method;
+            let ns = { wrap(v,c) {
+                print(this === ns, c.kind, c.name, v.name);
+                if (c.kind === 'class') {
+                    original = v; print(new v().f(), v.secret());
+                    c.addInitializer(function() { finished = this; });
+                    return class extends v {};
+                }
+                method = c.access;
+                return function replacement() { return v.call(this) + 1; };
+            }};
+            class Base { f() { return this.n; } static get tag() { return 12; } }
+            @ns.wrap class C extends Base {
+                n = 7; static #s() { return 4; } static secret() { return this.#s(); }
+                @(ns.wrap) f() { return super.f(); }
+                static get tag() { return 50; }
+                static x = C; static { this.y = this; this.fromBase = super.tag; }
+            }
+            let item = new C();
+            print(finished === C, C.x === C, C.y === C, original.x, method.get(item).name, item.f(), C.fromBase);
+        "#
+        assert h_print(mut vm, src) == "true method f f\ntrue class C C\n8 4\ntrue true true undefined replacement 8 12\n"
+    }
+}
+
+test "decorator access follows private replacements and auto accessor storage across collections" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let a, m, field, key = Symbol('s');
+            function wrap({ get, set }, c) {
+                if (c.private) a = c.access;
+                print(c.kind, c.name === key, c.private, get.name, set.length);
+                return {
+                    get get() { return function() { return get.call(this) + 2; }; },
+                    set(x) { set.call(this, x * 3); },
+                    init(x) { return x + 1; }
+                };
+            }
+            function save(v, c) {
+                if (c.kind === 'method') { m = c.access; return function() { return v.call(this) + 1; }; }
+                field = c.access;
+            }
+            class C {
+                @wrap accessor #value = 4; @wrap accessor [key] = 7;
+                @save #step() { return this.#value; } @save #field = 13;
+            }
+            let c = new C(), other = new C();
+        "#
+        assert h_print(mut vm, src) == "accessor false true get #value 1\naccessor true false get [s] 1\n"
+        let use = r#"
+            print(a.has(c), a.has({}), a.get(c), c[key], m.get(c).call(c), field.get(c));
+            a.set(c, 5); field.set(c, 8); c[key] = 10;
+            print(a.get(other), m.get(c).call(c), c[key], field.get(c), Reflect.ownKeys(c).length);
+            try { a.get({}); } catch (e) { print(e instanceof TypeError); }
+        "#
+        assert h_print(mut vm, use) == "true false 7 10 8 13\n7 18 32 8 0\ntrue\n"
+    }
+}
+
+test "decorators reject invalid returns and close addInitializer on success or throw" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let late, bad = () => null, called = 0;
+            function check(f) { try { f(); } catch (e) { if (e instanceof TypeError) called++; } }
+            function fail(v,c) { late = c.addInitializer; throw 17; }
+            function save(v,c) { late = c.addInitializer; check(() => late({})); }
+            @save class C {}
+            check(() => late(() => {}));
+            try { class A { @fail m() {} } } catch (e) { print(e); }
+            check(() => late(() => {}));
+            check(() => { @bad class A {} });
+            check(() => { class A { @bad field; } });
+            check(() => { class A { @bad get x() {} } });
+            check(() => { class A { @(() => ({init: 0})) accessor x; } });
+            check(() => { class A { @(() => Math.abs) #m() {} run() { this.#m = 1; } } new A().run(); });
+            print(called);
+        "#
+        assert h_print(mut vm, src) == "17\n8\n"
+    }
+}
+
 test "private class fields trace values and retain separate identities across evaluations" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })

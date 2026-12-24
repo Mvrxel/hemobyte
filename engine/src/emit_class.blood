@@ -4,6 +4,11 @@ namespace hb
 fn Emitter.class_value(mut e: Emitter, scope: Node, dst: u8, inferred: u32) fails { Diag } {
     let c = e.get(scope.a)
     e.at = c.at
+    let decorators = NO_ID
+    if c.op == .At {
+        let first = e.get(e.item(c.c, 0u32))
+        if first.kind == .Decorators && first.c == NO_ID { decorators = e.decorator_list(first)?.to_u32() }
+    }
     e.enter(scope.b)?
     let ctor = e.alloc()?
     let proto = e.alloc()?
@@ -19,11 +24,26 @@ fn Emitter.class_value(mut e: Emitter, scope: Node, dst: u8, inferred: u32) fail
     e.f.top = mark
     let instances = NO_ID
     let statics = NO_ID
+    let instance_brand = NO_ID
+    let static_brand = NO_ID
     for i in 0u32..c.d {
         let p = e.get(e.item(c.c, i))
         let is_static = p.flags & NF_STATIC != 0u16
-        if p.kind == .Field {
+        if p.kind == .Decorators {
+            if p.c == NO_ID { continue }
+            let elem = e.get(p.c)
+            if is_static { statics = elem.d } else { instances = elem.d }
+            e.prepare_element(p, elem)?
+        } else if p.kind == .Field {
             if is_static { statics = p.d } else { instances = p.d }
+            if p.flags & NF_METHOD != 0u16 {
+                if is_static { static_brand = p.c } else { instance_brand = p.c }
+            }
+            if p.a == NO_ID {
+                // A static block runs on the replacement but super uses the original class.
+                if p.c != NO_ID { e.put(e.locate(p.c), ctor)? }
+                continue
+            }
             if p.c != NO_ID {
                 let key = e.fresh(p.a)?
                 e.op3(if e.get(p.a).op == .Private { .NewPrivate } else { .ToKey }, key, key, 0u8)
@@ -31,8 +51,16 @@ fn Emitter.class_value(mut e: Emitter, scope: Node, dst: u8, inferred: u32) fail
                 e.put(loc, key)?
                 e.f.top = mark
             }
+        } else if c.op == .At {
+            if p.d != NO_ID {
+                let key = e.fresh(p.a)?
+                e.op3(.ToKey, key, key, 0u8)
+                e.put(e.locate(p.d), key)?
+                e.f.top = mark
+            }
         } else { e.method(p, if is_static { ctor } else { proto }, false)? }
     }
+    if c.op == .At { e.apply_elements(c, ctor, proto, instance_brand, static_brand)? }
     if instances != NO_ID {
         let init = e.alloc()?
         e.closure(instances, init)?
@@ -41,9 +69,16 @@ fn Emitter.class_value(mut e: Emitter, scope: Node, dst: u8, inferred: u32) fail
         e.put(loc, init)?
         e.f.top = mark
     }
-    // Both heritage and computed keys can still observe the uninitialized inner name.
+    let original = ctor
+    if decorators != NO_ID {
+        original = e.alloc()?
+        e.move_to(original, ctor)
+        e.decorate_class(c, ctor, decorators.to_u8(), static_brand, inferred)?
+    }
+    // Heritage, computed keys and decorators see the uninitialized inner name.
     if scope.d != NO_ID { let loc = e.locate(scope.d); e.put(loc, ctor)? }
-    if statics != NO_ID { e.run_static(statics, ctor)? }
+    if statics != NO_ID { e.run_static(statics, ctor, original)? }
+    if decorators != NO_ID { e.op3(.RunInitializers, decorators.to_u8(), ctor, 0u8) }
     e.leave(scope.b)
     e.move_to(dst, ctor)
 }
@@ -72,22 +107,30 @@ fn Emitter.run_fields(mut e: Emitter, ctor_scope: u32, receiver: u8) fails { Dia
     e.f.top = mark
 }
 
-fn Emitter.run_static(mut e: Emitter, fun: u32, ctor: u8) fails { Diag } {
+fn Emitter.run_static(mut e: Emitter, fun: u32, ctor: u8, home: u8) fails { Diag } {
     let base = e.alloc_many(2u32)?
     e.closure(fun, base)?
-    e.op3(.SetHome, base, ctor, 0u8)
+    e.op3(.SetHome, base, home, 0u8)
     e.move_to(base + 1u8, ctor)
     e.op3(.Call, base, base, 0u8)
 }
 
-fn Emitter.class_field(mut e: Emitter, n: Node) fails { Diag } {
-    if n.a == NO_ID { return e.run_static(n.b, 0u8)? }
+fn Emitter.class_field(mut e: Emitter, n: Node, state: u32 = NO_ID) fails { Diag } {
+    if n.a == NO_ID && n.c == NO_ID { return e.run_static(n.b, 0u8, 0u8)? }
     let key = e.alloc()?
-    if n.c == NO_ID { e.into(n.a, key)? }
+    let auto = n.flags & NF_GET != 0u16
+    if n.c == NO_ID || auto && e.get(n.a).op == .Private { e.into(n.a, key)? }
     else { let loc = e.locate(n.c); e.read_cell(loc, key)? }
+    if n.a == NO_ID { return e.run_static(n.b, 0u8, key)? }
     let v = if n.b == NO_ID { let r = e.alloc()?; e.misc(r, M_UNDEF); r } else { e.property_value(n.b, key)? }
     e.at = n.at
-    if e.get(n.a).op == .Private {
+    if state != NO_ID {
+        // A transform overwrites its input, which may alias `this` or a held literal.
+        if v < key { let tmp = e.alloc()?; e.move_to(tmp, v); v = tmp }
+        let _ = e.op(.RunInitializers, state.to_u8(), 0u8, v, 1i32)
+        if auto { let _ = e.op(.RunInitializers, state.to_u8(), 0u8, key, 2i32) }
+    }
+    if auto || e.get(n.a).op == .Private {
         let _ = e.op(.DefPrivate, 0u8, key, v, if n.flags & NF_METHOD != 0u16 { 1i32 } else { 0i32 })
     } else { e.op3(.DefClassField, 0u8, key, v) }
 }
@@ -108,9 +151,12 @@ fn Emitter.method(mut e: Emitter, p: Node, home: u8, enumerable: bool) fails { D
         e.f.top = mark
         return
     }
-    e.into(p.a, k)?
-    e.at = p.at
-    if (p.flags & NF_COMPUTED) != 0u16 || e.get(p.a).kind != .Str { e.op3(.ToKey, k, k, 0u8) }
+    if p.d != NO_ID { e.read_cell(e.locate(p.d), k)? }
+    else {
+        e.into(p.a, k)?
+        e.at = p.at
+        if (p.flags & NF_COMPUTED) != 0u16 || e.get(p.a).kind != .Str { e.op3(.ToKey, k, k, 0u8) }
+    }
     let v = e.value(p.b)?
     let _ = e.op(.DefMethod, home, k, v, if enumerable { kind + 4i32 } else { kind })
     e.f.top = mark

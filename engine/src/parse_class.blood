@@ -1,17 +1,17 @@
 /// Parser: class declarations, expressions and method definitions.
 namespace hb
 
-fn Parser.class_declaration(mut p: Parser) -> u32 fails { Diag } { p.class_definition(true)? }
-fn Parser.class_expression(mut p: Parser) -> u32 fails { Diag } { p.class_definition(false)? }
+fn Parser.class_declaration(mut p: Parser) -> u32 fails { Diag } { p.class_definition(true, NO_ID)? }
+fn Parser.class_expression(mut p: Parser) -> u32 fails { Diag } { p.class_definition(false, NO_ID)? }
 
 /// ClassDecl(target, scoped); Scoped(class, scope, constructor function, inner binding);
 /// Class(name, heritage, elements, count). An inferred name does not introduce a binding.
-fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag } {
+fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) -> u32 fails { Diag } {
     p.enter()?
-    let at = p.tok.start
+    let at = if decorators == NO_ID { p.tok.start } else { p.get(decorators).at }
     let strict = p.strict
     p.strict = true
-    p.advance()?
+    p.expect(.KClass, "class")?
     let name_at = p.tok.start
     let name = if p.at(.Ident) { p.identifier()? } else { NO_ID }
     let outer = NO_ID
@@ -38,25 +38,42 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     p.class_depth += 1u32
     let refs = p.private_refs.len()
     let mark = p.stack.len()
+    if decorators != NO_ID { p.stack.push(decorators) }
+    let decorated = decorators != NO_ID
     let ctor = NO_ID
     let instances = NO_ID
     let statics = NO_ID
     let instance_brand = NO_ID
     let static_brand = NO_ID
+    let static_home = NO_ID
     while !p.at(.RBrace) {
         if p.accept(.Semi)? { continue }
         let start = p.tok.start
+        let attrs = if p.at(.At) { p.decorators()? } else { NO_ID }
         let flags = 0u16
         if p.at_word(T_STATIC) && p.is_modifier()? {
             p.advance()?
             flags = NF_STATIC
             if p.at(.LBrace) {
+                if attrs != NO_ID { fail p.fail_at(start, "cannot decorate a static block") }
                 statics = p.class_field(statics, start, flags, NO_ID, NO_ID)?
+                if decorators != NO_ID {
+                    if static_home == NO_ID { static_home = p.hidden_cell(start) }
+                    let block = p.stack[p.stack.len() - 1u64]
+                    p.tree.nodes[block.to_u64()].c = static_home
+                }
                 continue
             }
         }
         let method_at = p.tok.start
-        let f = p.method_flags()?
+        let auto = p.auto_accessor()?
+        if auto {
+            if attrs == NO_ID { attrs = p.node(.Decorators, method_at, NO_ID, 0u32) }
+            p.advance()?
+            flags = flags | NF_GET | NF_SET
+        }
+        if attrs != NO_ID { decorated = true }
+        let f = if auto { 0u32 } else { p.method_flags()? }
         if p.at(.LBracket) { flags = flags | NF_COMPUTED }
         let key = if p.at(.Private) { p.private_key(f, flags, mark)? } else { p.property_key()? }
         let text = p.key_text(key, flags)
@@ -64,36 +81,59 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
         let prototype = text != NO_ID && text_is(p.lex.texts[text.to_u64()], "prototype")
         let is_static = (flags & NF_STATIC) != 0u16
         if is_static && prototype || !is_static && constructor && f != 0u32 { fail p.fail_at(start, "invalid method name") }
-        if f == 0u32 && !p.at(.LParen) {
-            if constructor || prototype { fail p.fail_at(start, "invalid field name") }
+        let field = f == 0u32 && !p.at(.LParen)
+        if auto && !field { fail p.fail_at(start, "accessor requires a field") }
+        let brand = NO_ID
+        if p.get(key).op == .Private && (!field || auto) {
+            if is_static && static_brand == NO_ID {
+                static_brand = p.brand_field(statics, start, flags, key)
+                statics = p.get(static_brand).d
+            } else if !is_static && instance_brand == NO_ID {
+                instance_brand = p.brand_field(instances, start, flags, key)
+                instances = p.get(instance_brand).d
+            }
+            brand = p.get(if is_static { static_brand } else { instance_brand }).c
+        }
+        if field {
+            // Keep QuickJS's additional restriction on ordinary instance fields.
+            if constructor || prototype && attrs == NO_ID { fail p.fail_at(start, "invalid field name") }
             if is_static { statics = p.class_field(statics, start, flags, key, text)? }
             else { instances = p.class_field(instances, start, flags, key, text)? }
+            if attrs != NO_ID { p.wrap_element(attrs) }
             continue
         }
         if constructor && !is_static {
+            if attrs != NO_ID { fail p.fail_at(start, "cannot decorate a constructor") }
             if ctor != NO_ID { fail p.fail_at(start, "property constructor appears more than once") }
             ctor = p.function(ctor_flags, name, at)?
         } else {
             let kind = if (f & CF_GETTER) != 0u32 { NF_GET } else if (f & CF_SETTER) != 0u32 { NF_SET } else { NF_METHOD }
             let id = p.function(if f == 0u32 { CF_METHOD } else { f }, text, method_at)?
             let value = p.node(.Func, method_at, id, NO_ID)
-            let brand = NO_ID
-            if p.get(key).op == .Private {
-                if is_static && static_brand == NO_ID {
-                    static_brand = p.brand_field(statics, start, flags, key)
-                    statics = p.get(static_brand).d
-                } else if !is_static && instance_brand == NO_ID {
-                    instance_brand = p.brand_field(instances, start, flags, key)
-                    instances = p.get(instance_brand).d
-                }
-                brand = p.get(if is_static { static_brand } else { instance_brand }).c
-            }
             let prop = p.full(.Prop, .Eof, flags | kind, start, key, value, brand, NO_ID)
             p.stack.push(prop)
+            if attrs != NO_ID {
+                p.wrap_element(attrs)
+                if is_static { statics = p.ensure_fields(statics, start) }
+                else { instances = p.ensure_fields(instances, start) }
+                p.tree.nodes[prop.to_u64()].d = if is_static { statics } else { instances }
+            }
         }
     }
     p.class_depth -= 1u32
     p.resolve_private(refs)?
+    // Decorated classes evaluate all keys before defining methods. Save each
+    // ordinary computed method's key in the same packable scope as field keys.
+    if decorated {
+        for i in mark..p.stack.len() {
+            let id = p.stack[i]
+            let n = p.get(id)
+            if n.kind == .Prop && n.flags & NF_COMPUTED != 0u16 {
+                let key = p.hidden_cell(n.at)
+                p.tree.nodes[id.to_u64()].d = key
+            }
+        }
+    }
     if ctor == NO_ID {
         let enclosing = p.fun
         ctor = p.begin_function(ctor_flags, name, at)
@@ -106,9 +146,9 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     if instances != NO_ID {
         let b = p.add_bind(scope, NAME_FIELDS, .Const, at)
         p.tree.binds[b.to_u64()].captured = true
-        p.field_body(instances, mark, instance_brand)
+        p.field_body(instances, mark, instance_brand, false, false)
     }
-    if statics != NO_ID { p.field_body(statics, mark, static_brand) }
+    if statics != NO_ID { p.field_body(statics, mark, static_brand, true, decorators != NO_ID) }
     if inner != NO_ID { p.tree.binds[inner.to_u64()].at = end }
     if outer != NO_ID { p.tree.binds[outer.to_u64()].at = end }
     p.close()
@@ -117,7 +157,7 @@ fn Parser.class_definition(mut p: Parser, declaration: bool) -> u32 fails { Diag
     p.advance()?
     let count = p.since(mark)
     let list = p.seal(mark)
-    let class_node = p.full(.Class, .Eof, 0u16, at, name, base, list, count)
+    let class_node = p.full(.Class, if decorated { .At } else { .Eof }, 0u16, at, name, base, list, count)
     let scoped = p.full(.Scoped, .Eof, 0u16, at, class_node, scope, ctor, inner)
     if declaration { p.node(.ClassDecl, at, target, scoped) } else { scoped }
 }
@@ -131,17 +171,20 @@ fn Parser.hidden_cell(mut p: Parser, at: u32) -> u32 {
     saved
 }
 
+fn Parser.ensure_fields(mut p: Parser, init: u32, at: u32) -> u32 {
+    if init != NO_ID { return init }
+    let outer = p.fun
+    let f = p.begin_function(CF_METHOD | CF_FIELDS, NO_ID, at)
+    p.close()
+    p.fun = outer
+    f
+}
+
 /// Each side needs just one hidden slot, even if many methods share the brand.
 fn Parser.brand_field(mut p: Parser, init: u32, at: u32, flags: u16, key: u32) -> u32 {
-    let f = init
-    if f == NO_ID {
-        let outer = p.fun
-        f = p.begin_function(CF_METHOD | CF_FIELDS, NO_ID, at)
-        p.close()
-        p.fun = outer
-    }
+    let f = p.ensure_fields(init, at)
     let brand = p.hidden_cell(at)
-    let field = p.full(.Field, .Eof, flags | NF_METHOD, at, key, NO_ID, brand, f)
+    let field = p.full(.Field, .Eof, (flags & NF_STATIC) | NF_METHOD, at, key, NO_ID, brand, f)
     p.stack.push(field)
     field
 }
@@ -180,13 +223,22 @@ fn Parser.class_field(mut p: Parser, init: u32, at: u32, flags: u16, key: u32, n
     f
 }
 
-fn Parser.field_body(mut p: Parser, init: u32, mark: u64, brand: u32) {
+fn Parser.field_body(mut p: Parser, init: u32, mark: u64, brand: u32, is_static: bool, early_brand: bool) {
     let start = p.tree.lists.len().to_u32()
-    // Even the first field may use a method declared after it.
-    if brand != NO_ID { p.tree.lists.push(brand) }
+    // Install private methods before method initializers, then fields in source order.
+    // A class decorator can already call private static methods on the original class.
+    if brand != NO_ID && !early_brand { p.tree.lists.push(brand) }
     for i in mark..p.stack.len() {
         let id = p.stack[i]
         let n = p.get(id)
+        if n.kind == .Decorators && n.c != NO_ID && p.get(n.c).kind == .Prop && (n.flags & NF_STATIC != 0u16) == is_static {
+            p.tree.lists.push(id)
+        }
+    }
+    for i in mark..p.stack.len() {
+        let id = p.stack[i]
+        let n = p.get(id)
+        if n.kind == .Decorators && n.c != NO_ID { n = p.get(n.c) }
         if n.kind == .Field && n.d == init && id != brand { p.tree.lists.push(id) }
     }
     p.tree.funs[init.to_u64()].body = start
@@ -208,6 +260,7 @@ fn Parser.private_key(mut p: Parser, f: u32, flags: u16, mark: u64) -> u32 fails
         let paired = false
         for i in mark..p.stack.len() {
             let n = p.get(p.stack[i])
+            if n.kind == .Decorators && n.c != NO_ID { n = p.get(n.c) }
             if n.kind != .Prop || p.get(n.a).op != .Private || p.get(n.a).b != b { continue }
             if paired || n.flags != (flags | other) { paired = false; break }
             paired = true

@@ -1,0 +1,102 @@
+/// Class decorators precede heritage. Element decorators and computed keys
+/// share one source-order evaluation pass, before any decorator is called.
+namespace hb
+
+fn Emitter.decorator_list(mut e: Emitter, n: Node) -> u8 fails { Diag } {
+    let list = e.alloc()?
+    e.op3(.NewArray, list, 0u8, 0u8)
+    let pair = e.alloc_many(2u32)?
+    for i in 0u32..n.b {
+        e.callee(e.item(n.a, i), pair)?
+        e.op3(.ArrayPush, list, pair, 2u8)
+    }
+    e.f.top = pair.to_u32()
+    list
+}
+
+fn Emitter.prepare_element(mut e: Emitter, n: Node, elem: Node) fails { Diag } {
+    let mark = e.f.top
+    let list = e.decorator_list(n)?
+    let key = e.fresh(elem.a)?
+    let private = e.get(elem.a).op == .Private
+    if !private { e.op3(.ToKey, key, key, 0u8) }
+    e.op3(.ArrayPush, list, key, 1u8)
+    if elem.kind == .Field && elem.c != NO_ID && (!private || elem.flags & NF_GET == 0u16) {
+        if private { e.op3(.NewPrivate, key, key, 0u8) }
+        e.put(e.locate(elem.c), key)?
+    }
+    e.put(e.locate(n.d), list)?
+    e.f.top = mark
+}
+
+/// Apply static methods (including accessors), instance methods, static fields,
+/// then instance fields. Ordinary methods participate so later definitions win.
+fn Emitter.apply_elements(mut e: Emitter, c: Node, ctor: u8, proto: u8, instance_brand: u32, static_brand: u32) fails { Diag } {
+    let mark = e.f.top
+    for pass in 0u32..4u32 {
+        let is_static = pass % 2u32 == 0u32
+        let home = if is_static { ctor } else { proto }
+        for i in 0u32..c.d {
+            let n = e.get(e.item(c.c, i))
+            if (n.flags & NF_STATIC != 0u16) != is_static { continue }
+            if n.kind == .Prop && pass < 2u32 { e.method(n, home, false)? }
+            if n.kind != .Decorators || n.c == NO_ID { continue }
+            let elem = e.get(n.c)
+            let kind = if elem.kind == .Field { if elem.flags & NF_GET != 0u16 { DEC_ACCESSOR } else { DEC_FIELD } }
+                else if elem.flags & NF_GET != 0u16 { DEC_GET }
+                else if elem.flags & NF_SET != 0u16 { DEC_SET } else { DEC_METHOD }
+            if (pass >= 2u32) != (kind == DEC_FIELD) { continue }
+            let record = e.alloc()?
+            let state = e.locate(n.d)
+            e.read_cell(state, record)?
+            // Give escaped access helpers a cell for this name alone, even when
+            // the class packs all bindings in one table. A paired getter or
+            // setter may already have installed its half of the descriptor.
+            let name = e.get(elem.a)
+            let cell = e.alloc_many(2u32)?
+            e.op3(.Fill, cell, 2u8, 0u8)
+            if name.op == .Private {
+                e.read_cell(e.locate(name.b), cell)?
+                e.op3(.NewCell, cell, cell, 0u8)
+                if kind != DEC_FIELD { e.read_cell(e.locate(if is_static { static_brand } else { instance_brand }), cell + 1u8)? }
+            }
+            e.op3(.ArrayPush, record, cell, 2u8)
+            let value = e.alloc()?
+            if elem.kind == .Prop { e.into(elem.b, value)?; e.op3(.SetHome, value, home, 0u8) }
+            else { e.misc(value, M_UNDEF) }
+            e.at = n.at
+            let _ = e.op(.Decorate, record, home, value, if is_static { kind | DEC_STATIC } else { kind })
+            if name.op == .Private && kind != DEC_FIELD {
+                e.op3(.CellGet, value, cell, 0u8)
+                e.put(e.locate(name.b), value)?
+            }
+            e.put(state, record)?
+            e.f.top = mark
+        }
+    }
+}
+
+fn Emitter.decorate_class(mut e: Emitter, c: Node, ctor: u8, list: u8, brand: u32, inferred: u32) fails { Diag } {
+    let mark = e.f.top
+    let name = e.alloc_many(3u32)?
+    e.op3(.Fill, name, 3u8, 0u8)
+    if brand != NO_ID {
+        e.read_cell(e.locate(brand), name)?
+        let _ = e.op(.DefPrivate, ctor, name, name + 1u8, 1i32)
+        e.misc(name, M_UNDEF)
+    }
+    if c.a != NO_ID { e.op1(.LoadConst, name, e.text(c.a)) }
+    else if inferred != NO_ID { e.move_to(name, inferred.to_u8()) }
+    e.op3(.ArrayPush, list, name, 3u8)
+    e.at = c.at
+    let _ = e.op(.Decorate, list, ctor, ctor, DEC_CLASS)
+    e.f.top = mark
+}
+
+fn Emitter.decorated_initializer(mut e: Emitter, n: Node) fails { Diag } {
+    let record = e.alloc()?
+    e.read_cell(e.locate(n.d), record)?
+    let elem = e.get(n.c)
+    if elem.kind == .Field { e.class_field(elem, record.to_u32())? }
+    e.op3(.RunInitializers, record, 0u8, 0u8)
+}

@@ -1,0 +1,89 @@
+/// Decorator expressions are evaluated as references. Only the parenthesized
+/// form admits an arbitrary expression; in particular `@d [k]()` decorates [k].
+namespace hb
+
+fn Parser.decorators(mut p: Parser) -> u32 fails { Diag } {
+    let at = p.tok.start
+    let mark = p.stack.len()
+    while p.accept(.At)? {
+        let start = p.tok.start
+        let expr = NO_ID
+        if p.accept(.LParen)? {
+            let was = p.no_in
+            p.no_in = false
+            expr = p.expression()?
+            p.no_in = was
+            p.expect(.RParen, ")")?
+        } else {
+            let name = p.identifier()?
+            expr = p.name_node(name, start)
+            while p.at(.Dot) {
+                let dot = p.tok.start
+                p.advance()?
+                expr = p.member_name(expr, 0u16, dot)?
+            }
+            if p.at(.LParen) {
+                p.call_receiver(expr)
+                let paren = p.tok.start
+                let args = p.stack.len()
+                let flags = p.arguments()?
+                p.settle()?
+                let count = p.since(args)
+                let list = p.seal(args)
+                let direct = p.get(expr).kind == .Ident && name == T_EVAL
+                expr = p.full(.Call, .Eof, flags, paren, expr, list, count, NO_ID)
+                if direct { p.evals.push(Ref { node: expr, scope: p.scope }) }
+            }
+        }
+        p.call_receiver(expr)
+        p.stack.push(expr)
+    }
+    let count = p.since(mark)
+    let list = p.seal(mark)
+    p.node(.Decorators, at, list, count)
+}
+
+fn Parser.decorated_declaration(mut p: Parser) -> u32 fails { Diag } {
+    let decorators = p.decorators()?
+    if !p.at(.KExport) { return p.class_definition(true, decorators)? }
+    if !p.module || p.scope != 0u32 { fail p.unexpected() }
+    if p.tree.links.at == NO_ID { p.tree.links.at = p.tok.start }
+    p.advance()?
+    let name = if p.at(.KDefault) { p.tok.val } else { NO_ID }
+    if name != NO_ID { p.advance()? }
+    p.export_decorated(decorators, name)?
+}
+
+fn Parser.export_decorated(mut p: Parser, decorators: u32, default_name: u32) -> u32 fails { Diag } {
+    if !p.at(.KClass) { fail p.unexpected() }
+    let at = p.tok.start
+    let name = p.peek()?
+    if default_name != NO_ID && name.kind != .Ident {
+        let expr = p.class_definition(false, decorators)?
+        p.name_value(expr, default_name)
+        p.add_export(default_name, .DefaultExpr(expr), at)
+        return p.node(.Expr, at, expr, NO_ID)
+    }
+    let decl = p.class_definition(true, decorators)?
+    p.add_export(if default_name == NO_ID { name.val } else { default_name }, .Local(name.val), name.start)
+    decl
+}
+
+/// Decorators(list, count, element, state). A class decorator list has no
+/// element. The captured state is shared with this side's field initializer.
+fn Parser.wrap_element(mut p: Parser, decorators: u32) {
+    let last = p.stack.len() - 1u64
+    let element = p.stack[last]
+    let state = p.hidden_cell(p.get(element).at)
+    p.tree.nodes[decorators.to_u64()].c = element
+    p.tree.nodes[decorators.to_u64()].d = state
+    p.tree.nodes[decorators.to_u64()].flags = p.get(element).flags
+    p.stack[last] = decorators
+}
+
+fn Parser.auto_accessor(mut p: Parser) -> bool fails { Diag } {
+    let t = p.tok
+    if t.kind != .Ident || t.flags & TF_ESCAPED != 0u8 || !text_is(p.lex.texts[t.val.to_u64()], "accessor") { return false }
+    let next = p.peek()?
+    next.flags & TF_NL == 0u8 && (is_keyword(next.kind) || next.kind is .Private | .Ident | .Str | .Num | .BigInt | .LBracket)
+}
