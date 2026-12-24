@@ -109,20 +109,34 @@ fn Vm.intl_locales(mut vm: Vm, locales: Value) -> Vec<str> needs { hb.Host } fai
     move out
 }
 
-fn intl_lookup(requested: [str]) -> str {
-    for tag in requested {
-        let end = 0u64
-        while end < tag.len() && tag.byte(end) != '-' { end += 1 }
-        let language = tag[0u64..end]
+priv fn intl_match(tag: str) -> Option<str> {
+    let end = 0u64
+    while end < tag.len() && tag.byte(end) != '-' { end += 1 }
+    if INTL_AVAILABLE.is_empty() {
         // CLDR defines plural rules for two language groups without likely subtags.
-        if language == "und" || (language != "smi" && language != "nah" && tag_lookup(TAG_LIKELY, language).is_none()) { continue }
-        // Intl constructors negotiate their own Unicode extension keys.
-        for i in end..tag.len() {
-            if tag.byte(i) == '-' && i + 2 < tag.len() && tag.byte(i + 2) == '-' { return tag[0u64..i].clone() }
-        }
-        return tag.clone()
+        let language = tag[0u64..end]
+        if language == "und" || (language != "smi" && language != "nah" && tag_lookup(TAG_LIKELY, language).is_none()) { return .None }
     }
-    "en-US"
+    // Only the base participates in matching. The winning request still owns its extensions.
+    while end < tag.len() && !(tag.byte(end) == '-' && end + 2 < tag.len() && tag.byte(end + 2) == '-') { end += 1 }
+    if INTL_AVAILABLE.is_empty() { return .Some(tag[0u64..end].clone()) }
+    while end > 0 {
+        if tag_lookup(INTL_AVAILABLE, tag[0u64..end]) is .Some(locale) { return .Some(move locale) }
+        end = std.text.rfind(tag[0u64..end], "-") ?? 0
+    }
+    .None
+}
+
+fn intl_resolve(requested: [str]) -> (str, IntlTag) {
+    for tag in requested {
+        if intl_match(tag) is .Some(locale) && parse_intl_tag(tag) is .Some(original) { return (move locale, move original) }
+    }
+    ("en-US", IntlTag { language: "" })
+}
+
+fn intl_lookup(requested: [str]) -> str {
+    let (locale, _) = intl_resolve(requested)
+    move locale
 }
 
 fn intl_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
@@ -140,8 +154,13 @@ fn intl_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { 
     }
     let items: Vec<Value> = Vec.with_capacity(tags.len())
     for tag in tags {
-        // QuickJS excludes the non-linguistic tag only in supportedLocalesOf.
-        if index == 1 && (tag == "zxx" || (tag.len() >= 4 && tag[0u64..4u64] == "zxx-")) { continue }
+        if index == 1 {
+            // Full QuickJS excludes only the non-linguistic tag. A subset must
+            // match installed data, never the constructor's implicit default.
+            if INTL_AVAILABLE.is_empty() {
+                if tag == "zxx" || tag.starts_with("zxx-") { continue }
+            } else if intl_match(tag).is_none() { continue }
+        }
         items.push(vm.new_text(.Latin1(std.bytes.of_str(tag)))?)
     }
     vm.new_array(move items)?

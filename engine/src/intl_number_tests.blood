@@ -53,3 +53,81 @@ test "Intl.NumberFormat: exact values, digit options, locale data and ranges, co
         assert vm.eval(std.bytes.of_str(src), "numbers.js", false)? == TRUE
     }
 }
+
+test "Intl.NumberFormat: rounded compact and unit forms use different plural operands" {
+    provide { NumberFormatHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const compact = {notation: 'compact', compactDisplay: 'long'};
+            const days = {style: 'unit', unit: 'day', unitDisplay: 'long'};
+            const show = (locale, options, ...xs) => xs.map(new Intl.NumberFormat(locale, options).format).join('|');
+            const ar = new Intl.NumberFormat('ar-EG', days);
+            const parts = new Intl.NumberFormat('fa', {notation: 'scientific'}).formatToParts(0.00125);
+            show('fr', compact, 999.5, 1050, 999499, 999500) === 'mille|1,1 millier|999 mille|1 million' &&
+            show('it', compact, -1000, 2000) === '-mille|2 mila' &&
+            show('ru', {...compact, ...days}, 21000, 999999, 2000000, 5000000) ===
+                '21 тысяча дней|1 миллион дней|2 миллиона дней|5 миллионов дней' &&
+            show('sl', {...days, minimumFractionDigits: 1}, 1, 2) === '1,0 dni|2,0 dni' &&
+            show('sl', {...days, minimumFractionDigits: 1, trailingZeroDisplay: 'stripIfInteger'}, 1, 2) === '1 dan|2 dneva' &&
+            show('de', {...days, unit: 'liter-per-second'}, 1, 2) === '1 Liter pro Sekunde|2 Liter pro Sekunde' &&
+            show('ar-EG', days, 0, -1, 1.9995, 3, 11, 102) === '٠ يوم|يوم|يومان|٣ أيام|١١ يومًا|١٠٢ يوم' &&
+            ar.formatToParts(2).length === 1 && ar.formatToParts(2)[0].type === 'unit' &&
+            ar.formatRangeToParts(1, 102).map(p => p.value).join('') === ar.formatRange(1, 102) &&
+            show('tr', {style: 'unit', unit: 'percent'}, -2) === '-%2' &&
+            show('de', {style: 'unit', unit: 'percent'}, 1.5) === '1,5\u00a0%' &&
+            parts.map(p => p.type).join() === 'integer,decimal,fraction,exponentSeparator,literal,exponentMinusSign,exponentInteger' &&
+            parts.map(p => p.value).join('') === '۱٫۲۵×۱۰^\u200e−۳'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "unit-forms.js", false)? == TRUE
+    }
+}
+
+test "Intl.NumberFormat: currency names follow rounded precision, symbols and codes use local spacing" {
+    provide { NumberFormatHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const cash = (locale, currency, currencyDisplay, opts) =>
+                new Intl.NumberFormat(locale, {style: 'currency', currency, currencyDisplay, ...opts});
+            const integer = {maximumFractionDigits: 0};
+            const pl = cash('pl', 'PLN', 'name', integer);
+            const sw = cash('sw', 'USD', 'name', {signDisplay: 'always'});
+            [0.5, 1.5, 4.5, 22].map(pl.format).join('|') === '1 złoty polski|2 złote polskie|5 złotych polskich|22 złote polskie' &&
+            cash('ro', 'EUR', 'name', integer).format(21) === '21 de euro' &&
+            cash('en-GB', 'USD', 'name').format(1) === '1.00 US dollars' &&
+            cash('en-GB', 'USD', 'name', {trailingZeroDisplay: 'stripIfInteger'}).format(1) === '1 US dollar' &&
+            sw.format(1) === 'dola za Marekani +1.00' &&
+            sw.formatToParts(1).map(p => p.type).join() === 'currency,literal,plusSign,integer,decimal,fraction' &&
+            cash('en-GB', 'USD', 'code').format(-1) === '-USD\u00a01.00' &&
+            cash('en-GB', 'ZZA', 'symbol').format(1) === 'ZZA\u00a01.00' &&
+            cash('fr-CA', 'USD', 'symbol').format(1) === '1,00\u00a0$\u00a0US' &&
+            cash('fr-CA', 'USD', 'narrowSymbol').format(1) === '1,00\u00a0$' &&
+            cash('ja', 'JPY', 'name').format(1.5) === '2円'
+        "#
+        assert vm.eval(std.bytes.of_str(src), "currency-forms.js", false)? == TRUE
+    }
+}
+
+// ICU 78 picks the same locales. The clock in ff-GH and zh-MY is not compared: ICU also applies the region's own preference.
+test "Intl: a region without a script finds the CLDR data of its own locale" {
+    provide { NumberFormatHost } {
+        let vm = Vm.new(Limits { gc_stress: true })
+        let src = r#"
+            const money = (locale, currency) => new Intl.NumberFormat(locale, { style: "currency", currency }).format(1.5);
+            const compact = locale => new Intl.NumberFormat(locale, { notation: "compact" }).format(1234567);
+            const date = locale => new Intl.DateTimeFormat(locale, { dateStyle: "short", timeZone: "UTC" }).format(0);
+            const list = locale => new Intl.ListFormat(locale).format("abc");
+            const second = locale => new Intl.RelativeTimeFormat(locale, { style: "narrow" }).format(-3, "second");
+            const wrong = [
+                [["zh-HK", "zh-MO", "zh-TW", "zh-SG", "zh-US", "zh-MY"].map(compact).join(), "1.2M,1.2M,123萬,123万,123万,123万"],
+                [["zh-HK", "zh-MO", "zh-TW", "zh-SG", "zh-US"].map(date).join(), "1/1/1970,1/1/1970,1970/1/1,01/01/70,1970/1/1"],
+                [["zh-HK", "zh-MO", "zh-TW", "zh-SG", "zh-US", "sr-ME"].map(list).join("|"), "a、b及c|a、b及c|a、b和c|a、b和c|a、b和c|a, b i c"],
+                [second("zh-HK") + second("zh-TW"), "3秒前3 秒前"],
+                [money("zh-MO", "MOP") + money("zh-SG", "SGD") + money("zh-MY", "SGD"), "MOP$1.50$1.50SGD\u{a0}1.50"],
+                [money("ff-MR", "MRU") + money("ff-GN", "GNF") + money("ff-GH", "GHS"), "1,50\u{a0}UM2\u{a0}FG1,50\u{a0}GHS"],
+            ].filter(([actual, expected]) => actual !== expected);
+            if (wrong.length) throw new Error(JSON.stringify(wrong));
+            true
+        "#
+        assert vm.eval(std.bytes.of_str(src), "regions.js", false)? == TRUE
+    }
+}
