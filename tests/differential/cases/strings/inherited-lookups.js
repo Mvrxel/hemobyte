@@ -44,7 +44,7 @@ show("borrowed", () => { const o = { charCodeAt, toString: () => "from object" }
 const units = x => [-1, -0, 0, 1, x.length - 1, x.length, 2 ** 31, 2 ** 32, 0.9, 1.5, NaN, Infinity, "1", "x", null, undefined, true, { valueOf: () => 1 }].map(i => code(x, i));
 const joined = (a, b) => { let r = a; for (let i = 0; i < 40; i++) r += b; return r; };
 show("units", () => ["", "ab", "\xff\u0100", "\u{1f49c}", joined("\xe9", "xyz"), joined("a", "\u0100")].map(units).map(String));
-show("other calls", () => ["ab".charCodeAt(), "ab".charCodeAt(1, 0), "ab".charCodeAt(...[1]), "ab".charCodeAt(...[]), "ab".charCodeAt.call("cd", 1), charCodeAt.bind("cd")(1), charCodeAt.call(12, 1)]);
+show("other calls", () => ["ab".charCodeAt(1, 1), "ab".charCodeAt(), "ab".charCodeAt(1, 0), "ab".charCodeAt(...[1]), "ab".charCodeAt(...[]), "ab".charCodeAt.call("cd", 1), charCodeAt.bind("cd")(1), charCodeAt.call(12, 1)]);
 show("symbol index", () => code("ab", Symbol()));
 show("bigint index", () => { try { return code("ab", 1n); } catch (e) { return e.name; } });
 show("no receiver", () => charCodeAt(0));

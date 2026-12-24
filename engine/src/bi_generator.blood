@@ -3,6 +3,7 @@ namespace hb
 
 const GENERATOR_WRAPPER: u16 = 22u16 << 8u16
 const ASYNC_GENERATOR_WRAPPER: u16 = GENERATOR_WRAPPER | 8
+const GENERATOR_NEXT: u16 = GENERATOR_WRAPPER | 1
 
 fn generator_install(mut vm: Vm) fails { Stop } {
     vm.install_generator(vm.protos.iterator, GENERATOR_WRAPPER, "Generator", "GeneratorFunction")?
@@ -62,10 +63,10 @@ fn generator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
     if index == 7 { return UNDEF }
     if index == 12 { return dynamic_function(mut vm, c, CF_ASYNC | CF_GENERATOR)? }
     if index > 8 { return vm.generator_request(c, index - 8)? }
-    let floor = vm.frames.len()
-    let top = vm.top
-    defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
     if index == 0 || index == 8 {
+        let floor = vm.frames.len()
+        let top = vm.top
+        defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
         // Defaults run at call time and can even replace the function's prototype.
         vm.start_frame(c)?
         let _ = vm.run(floor)?
@@ -84,20 +85,32 @@ fn generator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
     }
     if vm.class_of(c.this) != .Generator { fail vm.error(.Type, "not a generator") }
     let d = vm.heap.objs[c.this.id().to_u64()].data.to_u64()
-    let len = vm.heap.arrays[d].len()
-    if len == 1 { fail vm.error(.Type, "cannot invoke a running generator") }
-    if len != 0 && vm.realm_of(vm.heap.arrays[d][1]) != vm.realm {
+    if vm.heap.arrays[d].len() > 1 && vm.realm_of(vm.heap.arrays[d][1]) != vm.realm {
         // `next` comes from another realm than the suspended code.
         let from = vm.switch_realm(vm.realm_of(vm.heap.arrays[d][1]))
         let r = try generator_call(mut vm, index, c)
         let _ = vm.switch_realm(from)
         return r?
     }
-    let sent = vm.arg(c, 0)
+    match vm.resume_generator(c.this, index, vm.arg(c, 0))? {
+        .Value(v) => vm.iter_result(v, false)?
+        .Done(v) => vm.iter_result(v, true)?
+        .Result(r) => r
+    }
+}
+
+/// next (index 1), return (2) or throw (3) on a generator of the running realm that the caller keeps alive.
+fn Vm.resume_generator(mut vm: Vm, g: Value, index: u8, sent: Value) -> Step needs { hb.Host } fails { Stop } {
+    let floor = vm.frames.len()
+    let top = vm.top
+    defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
+    let d = vm.heap.objs[g.id().to_u64()].data.to_u64()
+    let len = vm.heap.arrays[d].len()
+    if len == 1 { fail vm.error(.Type, "cannot invoke a running generator") }
     if len == 0 || (index != 1 && vm.heap.arrays[d][0] == FALSE) {
         vm.heap.arrays[d] = []
         if index == 3 { fail Stop.Throw(sent) }
-        return vm.iter_result(if index == 2 { sent } else { UNDEF }, true)?
+        return .Done(if index == 2 { sent } else { UNDEF })
     }
     errdefer { vm.heap.arrays[d] = [] }
     let ins = vm.restore_frame(d, 1)?
@@ -110,20 +123,22 @@ fn generator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
     let result = vm.run(floor)?
     if vm.frames.len() == floor {
         vm.heap.arrays[d] = []
-        return vm.iter_result(result, true)?
+        return .Done(result)
     }
     let frame = vm.frames[floor]
     let at = vm.codes[frame.code.to_u64()].ins[frame.pc.to_u64()]
+    let delegated = at.imm != 0 && vm.stack[frame.base.to_u64() + at.c.to_u64()] == UNDEF
     let items = std.mem.take(mut vm.heap.arrays[d])
     items[0] = TRUE
     vm.save_frame(floor, at.b.to_u64(), mut items)
     vm.heap.arrays[d] = move items
-    if at.imm != 0 { return result }
-    vm.iter_result(result, false)?
+    if delegated { .Result(result) } else { .Value(result) }
 }
 
 /// `yield*` forwards a non-final result by identity, without touching its value.
 /// The loop record caches next, whereas return and throw are looked up on demand.
+/// Returns a completion kind once done. Before that, undefined with a result object, or null with the value of one
+/// that was never made.
 fn Vm.delegate(mut vm: Vm, record: Value, sent: Value, kind: Value) -> (Value, Value) needs { hb.Host } fails { Stop } {
     let d = vm.heap.objs[record.id().to_u64()].data.to_u64()
     let iterator = vm.heap.arrays[d][0]
@@ -137,7 +152,15 @@ fn Vm.delegate(mut vm: Vm, record: Value, sent: Value, kind: Value) -> (Value, V
             fail vm.error(.Type, "iterator does not have a throw method")
         }
     }
-    let result = vm.enter(method, iterator, [sent])?
+    let native = if kind == Value.int(C_NORMAL) { vm.direct_next(IterRecord { iterator, next: method }) } else { 0 }
+    if native != 0 && native != GENERATOR_NEXT { return if vm.list_step(iterator, native)? is .Some(v) { (v, NULL) } else { (UNDEF, kind) } }
+    let result = if native == 0 { vm.enter(method, iterator, [sent])? } else {
+        match vm.generator_next(iterator, sent)? {
+            .Value(v) => return (v, NULL)
+            .Done(v) => return (v, kind)
+            .Result(r) => r
+        }
+    }
     if !result.is_obj() { fail vm.error(.Type, "iterator must return an object") }
     let mark = vm.roots.len()
     defer vm.roots.truncate(mark)

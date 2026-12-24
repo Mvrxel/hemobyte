@@ -4,6 +4,10 @@ namespace hb
 @derive(Copy)
 pub struct IterRecord { iterator: Value, next: Value }
 
+/// What one call of next gave. Value and Done stand for a fresh result object that no JS sees, so it was never made.
+/// Result is what the method returned, which need not be an object.
+enum Step { Value(Value), Done(Value), Result(Value) }
+
 /// The caller keeps v live. A nullish method is absent; any other non-callable is an error.
 /// Root the returned method if JS can run before iter_open_with.
 pub fn Vm.iter_method(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
@@ -54,20 +58,49 @@ pub fn Vm.iter_next(mut vm: Vm, it: IterRecord) -> Option<Value> needs { hb.Host
     vm.iter_step(it, true)?
 }
 
+/// The native id of next when, like in QuickJS, a step needs no result object because no JS would see it. Otherwise 0,
+/// also when next or a generator's code belongs to another realm, where a step would have to run.
+@inline fn Vm.direct_next(vm: Vm, it: IterRecord) -> u16 {
+    if vm.class_of(it.next) != .Function || vm.realm_of(it.next) != vm.realm { return 0 }
+    let native = vm.heap.funcs[vm.heap.objs[it.next.id().to_u64()].data.to_u64()].native
+    if native == ARRAY_NEXT || native == STRING_NEXT || native == MAP_NEXT || native == SET_NEXT { return native }
+    if native != GENERATOR_NEXT || vm.class_of(it.iterator) != .Generator { return 0 }
+    let d = vm.heap.objs[it.iterator.id().to_u64()].data.to_u64()
+    if vm.heap.arrays[d].len() > 1 && vm.realm_of(vm.heap.arrays[d][1]) != vm.realm { 0 } else { native }
+}
+
+/// Step a built-in iterator that is not a generator.
+fn Vm.list_step(mut vm: Vm, iterator: Value, native: u16) -> Option<Value> needs { hb.Host } fails { Stop } {
+    // It still counts as a native call, since a length getter or proxy trap can recurse through here.
+    if vm.depth >= vm.limits.native_depth { fail vm.limit_error(.Internal, "stack overflow") }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    if vm.heap.wants_collect() { vm.collect() }
+    if native == ARRAY_NEXT || native == STRING_NEXT { vm.builtin_step(iterator, native == STRING_NEXT)? } else { vm.collection_step(iterator, native == SET_NEXT)? }
+}
+
+/// Resume a generator, which also counts as a native call.
+fn Vm.generator_next(mut vm: Vm, g: Value, sent: Value) -> Step needs { hb.Host } fails { Stop } {
+    if vm.depth >= vm.limits.native_depth { fail vm.limit_error(.Internal, "stack overflow") }
+    vm.depth += 1
+    let mark = vm.roots.len()
+    defer { vm.depth -= 1; vm.roots.truncate(mark) }
+    if vm.heap.wants_collect() { vm.collect() }
+    vm.root(g)
+    vm.resume_generator(g, 1, sent)?
+}
+
 /// Iterator.prototype.drop steps without reading the skipped values.
 fn Vm.iter_step(mut vm: Vm, it: IterRecord, read_value: bool) -> Option<Value> needs { hb.Host } fails { Stop } {
-    // These methods return a fresh result object that no JS sees here, so like QuickJS step without making one.
-    let native = if vm.class_of(it.next) == .Function && vm.realm_of(it.next) == vm.realm { vm.heap.funcs[vm.heap.objs[it.next.id().to_u64()].data.to_u64()].native } else { 0 }
-    let list = native == ARRAY_NEXT || native == STRING_NEXT
-    if list || native == MAP_NEXT || native == SET_NEXT {
-        // It still counts as a native call, since a length getter or proxy trap can recurse through here.
-        if vm.depth >= vm.limits.native_depth { fail vm.limit_error(.Internal, "stack overflow") }
-        vm.depth += 1
-        defer { vm.depth -= 1 }
-        if vm.heap.wants_collect() { vm.collect() }
-        return if list { vm.builtin_step(it.iterator, native == STRING_NEXT)? } else { vm.collection_step(it.iterator, native == SET_NEXT)? }
+    let native = vm.direct_next(it)
+    if native != 0 && native != GENERATOR_NEXT { return vm.list_step(it.iterator, native)? }
+    let result = if native == 0 { vm.enter(it.next, it.iterator, [])? } else {
+        match vm.generator_next(it.iterator, UNDEF)? {
+            .Value(v) => return .Some(v)
+            .Done(_) => return .None
+            .Result(r) => r
+        }
     }
-    let result = vm.enter(it.next, it.iterator, [])?
     if !result.is_obj() { fail vm.error(.Type, "iterator must return an object") }
     let mark = vm.roots.len()
     defer vm.roots.truncate(mark)
