@@ -1,0 +1,196 @@
+/// Pure Date operations. All times are milliseconds since 1970-01-01T00:00:00Z.
+namespace hb
+
+/// Months are zero-based; day is one-based; weekday starts on Sunday at zero.
+@derive(Copy, Eq, Show)
+pub struct DateFields {
+    year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, millisecond: i32, weekday: i32
+}
+
+pub fn time_clip(t: f64) -> f64 {
+    if t.abs() <= 8640000000000000.0 { t.trunc() + 0.0 } else { std.f64.NAN }
+}
+
+/// Normalize the month before narrowing the year: large inputs can cancel out.
+pub fn make_day(year: f64, month: f64, day: f64) -> f64 {
+    if !year.is_finite() || !month.is_finite() || !day.is_finite() { return std.f64.NAN }
+    let m = month.trunc()
+    let y = year.trunc() + (m / 12.0).floor()
+    if y < -271821.0 || y > 275760.0 { return std.f64.NAN }
+    let first = std.time.Date {
+        year: y.to_i32(), month: std.time.Month(m.rem_euclid(12.0).to_u8() + 1), day: std.time.Day(1)
+    }
+    std.time.days_from_civil(first).to_f64() + day.trunc() - 1.0
+}
+
+/// Preserve the specified order of binary64 additions, even when fields overflow their units.
+pub fn make_time(hour: f64, minute: f64, second: f64, ms: f64) -> f64 {
+    if !hour.is_finite() || !minute.is_finite() || !second.is_finite() || !ms.is_finite() {
+        return std.f64.NAN
+    }
+    let t = hour.trunc() * 3600000.0 + minute.trunc() * 60000.0 + second.trunc() * 1000.0 + ms.trunc()
+    t + 0.0 // Unlike trunc, ToIntegerOrInfinity never produces negative zero.
+}
+
+/// MakeDate does not clip: the caller may still need to apply an offset.
+pub fn make_date(day: f64, time: f64) -> f64 {
+    let t = day * 86400000.0 + time
+    if t.is_finite() { t } else { std.f64.NAN }
+}
+
+/// Date.UTC after JS argument coercion. Only numeric construction maps years 0..99 to 1900..1999.
+pub fn date_utc(args: [f64]) -> f64 {
+    if args.len() == 0 { return std.f64.NAN }
+    let fields: [f64; 7] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..std.num.min(args.len(), 7) { fields[i] = args[i] }
+    let year = fields[0].trunc()
+    if year >= 0.0 && year < 100.0 { year += 1900.0 }
+    let day = make_day(year, fields[1], fields[2])
+    let time = make_time(fields[3], fields[4], fields[5], fields[6])
+    time_clip(make_date(day, time))
+}
+
+pub fn date_fields(t: f64) -> Option<DateFields> {
+    let clipped = time_clip(t)
+    if clipped.is_nan() { return .None }
+    let ms = clipped.to_i64()
+    let days = ms.div_floor(86400000)
+    let within = ms.rem_floor(86400000).to_i32()
+    let civil = std.time.civil_from_days(days)
+    .Some(DateFields {
+        year: civil.year, month: civil.month.to_i32() - 1, day: civil.day.to_i32(),
+        hour: within / 3600000, minute: within / 60000 % 60, second: within / 1000 % 60,
+        millisecond: within % 1000, weekday: (days + 4).rem_floor(7).to_i32()
+    })
+}
+
+// QuickJS maps U+2212 to '-' and treats a NUL code unit as end of input.
+@inline priv fn iso_char(t: Text, i: u64) -> u8 {
+    if i >= t.len() { return 0 }
+    let c = t.unit(i)
+    if c == 0x2212 { return '-' }
+    if c < 128 { c.to_u8() } else { 255 }
+}
+
+priv fn iso_take(t: Text, mut i: u64, c: u8) -> bool {
+    if iso_char(t, i) != c { return false }
+    i += 1
+    true
+}
+
+priv fn iso_digits(t: Text, mut i: u64, width: u64) -> Option<i32> {
+    let n: i32 = 0
+    for _ in 0..width {
+        let c = iso_char(t, i)
+        if !std.text.is_ascii_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_i32()
+        i += 1
+    }
+    .Some(n)
+}
+
+priv fn iso_milliseconds(t: Text, mut i: u64) -> Option<i32> {
+    // Accept one to nine digits, pad on the right and truncate after three.
+    let start = i
+    let ms: i32 = 0
+    let place: i32 = 100
+    while i - start < 9 && std.text.is_ascii_digit(iso_char(t, i)) {
+        ms += (iso_char(t, i) - '0').to_i32() * place
+        place /= 10
+        i += 1
+    }
+    if i == start { .None } else { .Some(ms) }
+}
+
+priv fn parse_iso(t: Text) -> Option<f64> {
+    let i: u64 = 0
+    let negative = iso_take(t, mut i, '-')
+    let expanded = negative || iso_take(t, mut i, '+')
+    let year = iso_digits(t, mut i, if expanded { 6 } else { 4 })?
+    if negative {
+        if year == 0 { return .None }
+        year = -year
+    }
+    let month: i32 = 1
+    let day: i32 = 1
+    if iso_take(t, mut i, '-') {
+        month = iso_digits(t, mut i, 2)?
+        if month < 1 || month > 12 { return .None }
+        if iso_take(t, mut i, '-') {
+            day = iso_digits(t, mut i, 2)?
+            if day < 1 || day > 31 { return .None }
+        }
+    }
+    let hour: i32 = 0
+    let minute: i32 = 0
+    let second: i32 = 0
+    let ms: i32 = 0
+    if iso_take(t, mut i, 'T') {
+        hour = iso_digits(t, mut i, 2)?
+        if !iso_take(t, mut i, ':') { return .None }
+        minute = iso_digits(t, mut i, 2)?
+        if iso_take(t, mut i, ':') {
+            second = iso_digits(t, mut i, 2)?
+            if iso_take(t, mut i, '.') || iso_take(t, mut i, ',') {
+                ms = iso_milliseconds(t, mut i)?
+            }
+        }
+        if hour > 24 || minute > 59 || second > 59 { return .None }
+        if hour == 24 && (minute != 0 || second != 0 || ms != 0) { return .None }
+    }
+    let offset: i32 = 0
+    let sign = iso_char(t, i)
+    if sign == '+' || sign == '-' {
+        i += 1
+        let h = iso_digits(t, mut i, 2)?
+        let _ = iso_take(t, mut i, ':')
+        let m = iso_digits(t, mut i, 2)?
+        if h > 23 || m > 59 { return .None }
+        offset = h * 60 + m
+        if sign == '-' { offset = -offset }
+    } else {
+        let _ = iso_take(t, mut i, 'Z')
+    }
+    if iso_char(t, i) != 0 { return .None }
+    let days = make_day(year.to_f64(), (month - 1).to_f64(), day.to_f64())
+    let time = make_time(hour.to_f64(), minute.to_f64(), second.to_f64(), ms.to_f64())
+    // Bellard 6daaa0f clips before subtracting the offset, even at the range endpoints.
+    .Some(time_clip(make_date(days, time)) - offset.to_f64() * 60000.0)
+}
+
+/// ISO branch of Date.parse with UTC as the local zone. Date construction must clip again.
+pub fn date_parse_iso(t: Text) -> f64 { parse_iso(t) ?? std.f64.NAN }
+
+priv fn push_iso_digits(mut out: Vec<u8>, n: i32, scale: i32) {
+    let place = scale
+    while place > 0 {
+        out.push('0' + (n / place % 10).to_u8())
+        place /= 10
+    }
+}
+
+/// None means toISOString must throw RangeError rather than return "Invalid Date".
+pub fn date_to_iso(t: f64) -> Option<Text> {
+    let f = date_fields(t)?
+    let out: Vec<u8> = Vec.with_capacity(27)
+    if f.year < 0 || f.year > 9999 {
+        out.push(if f.year < 0 { '-' } else { '+' })
+        push_iso_digits(mut out, f.year.abs(), 100000)
+    } else {
+        push_iso_digits(mut out, f.year, 1000)
+    }
+    out.push('-')
+    push_iso_digits(mut out, f.month + 1, 10)
+    out.push('-')
+    push_iso_digits(mut out, f.day, 10)
+    out.push('T')
+    push_iso_digits(mut out, f.hour, 10)
+    out.push(':')
+    push_iso_digits(mut out, f.minute, 10)
+    out.push(':')
+    push_iso_digits(mut out, f.second, 10)
+    out.push('.')
+    push_iso_digits(mut out, f.millisecond, 100)
+    out.push('Z')
+    .Some(.Latin1(move out))
+}

@@ -1,0 +1,97 @@
+namespace hb
+
+test "TimeClip truncates toward zero, clears negative zero and includes both endpoints" {
+    assert time_clip(-0.0).to_bits() == 0
+    assert time_clip(-0.999).to_bits() == 0
+    assert time_clip(-1.9) == -1.0
+    assert time_clip(1.9) == 1.0
+    for t in [-8640000000000000.0f64, 8640000000000000.0] { assert time_clip(t) == t }
+    for t in [-8640000000000001.0f64, 8640000000000001.0, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        assert time_clip(t).is_nan()
+        assert date_fields(t) is .None
+        assert date_to_iso(t) is .None
+    }
+}
+
+test "Date fields use the preceding civil day for negative remainders" {
+    assert date_fields(-1.0) == .Some(DateFields {
+        year: 1969, month: 11, day: 31, hour: 23, minute: 59, second: 59, millisecond: 999, weekday: 3
+    })
+    assert date_fields(-345600001.0) is .Some(sat) && sat.weekday == 6
+    assert date_fields(259200000.0) is .Some(sun) && sun.weekday == 0
+}
+
+test "MakeDay and MakeTime truncate before carrying and MakeDate does not clip" {
+    assert make_day(1970.9, -1.9, 32.9) == 0.0
+    assert make_day(1969.0, 12.0, 0.0) == -1.0
+    assert make_day(0.0, 0.0, 1.0) == -719528.0
+    assert make_day(1970.0, std.f64.INFINITY, 1.0).is_nan()
+    assert make_time(1.9, -60.4, 2.7, -5.8) == 1995.0
+    assert make_time(-0.0, -0.2, -0.5, -0.9).to_bits() == 0
+    assert make_time(0.0, 0.0, 0.0, std.f64.INFINITY).is_nan()
+    assert make_date(100000000.0, 1.0) == 8640000000000001.0
+    assert make_date(1.0e308, 1.0).is_nan()
+}
+
+test "Date.UTC defaults omitted fields and maps truncated years 0 through 99" {
+    assert date_utc([]).is_nan()
+    assert date_utc([-0.1]) == -2208988800000.0
+    assert date_utc([99.99]) == 915148800000.0
+    assert date_utc([100.0]) == -59011459200000.0
+    assert date_utc([1970.0, 0.0, std.f64.NAN]).is_nan()
+    assert date_utc([1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, std.f64.NAN]) == 0.0
+    assert date_utc([2024.0, -13.75, 0.5, 25.1, 0.0, 60.7, -5.9]) == 1669856459995.0
+}
+
+test "Date.UTC cancels large fields in binary64 evaluation order" {
+    assert date_utc([-999998030.0, 12000000000.0]) == 0.0
+    assert date_utc([1970.0, 0.0, 1.0, 80063993375.0, 29.0, 1.0, -288230376151711740.0]) == 29312.0
+    assert date_utc([1970.0, 0.0, 213503982336.0, 0.0, 0.0, 0.0, -18446744073709552000.0]) == 34447360.0
+}
+
+test "ISO years and milliseconds round trip across both Date limits" {
+    let cases: Vec<(f64, str)> = [
+        (-8640000000000000.0, "-271821-04-20T00:00:00.000Z"),
+        (-74784902400000.0, "-000400-02-29T00:00:00.000Z"),
+        (-62162121600000.0, "0000-02-29T00:00:00.000Z"),
+        (-1.0, "1969-12-31T23:59:59.999Z"),
+        (951782400000.0, "2000-02-29T00:00:00.000Z"),
+        (253402300799999.0, "9999-12-31T23:59:59.999Z"),
+        (253402300800000.0, "+010000-01-01T00:00:00.000Z"),
+        (8640000000000000.0, "+275760-09-13T00:00:00.000Z")
+    ]
+    for item in cases {
+        let text = Text.from_utf8(item.1)?
+        assert date_parse_iso(text) == item.0
+        assert date_to_iso(item.0) is .Some(formatted) && formatted.eq(text)
+    }
+}
+
+test "ISO partial dates, midnight, offsets and fractional seconds follow QuickJS in UTC" {
+    assert date_parse_iso(Text.from_utf8("1970")?) == 0.0
+    assert date_parse_iso(.Latin1(['1', '9', '7', '0', 0, '!'])) == 0.0
+    assert date_parse_iso(Text.from_utf8("+000000")?) == -62167219200000.0
+    assert date_parse_iso(Text.from_utf8("−000001-01-01T00:00:00Z")?) == -62198755200000.0
+    assert date_parse_iso(Text.from_utf8("1900-02-29")?) == -2203891200000.0
+    assert date_parse_iso(Text.from_utf8("1970-01-01T24:00")?) == 86400000.0
+    assert date_parse_iso(Text.from_utf8("1970-01T12:34:56.7+02:45")?) == 35396700.0
+    assert date_parse_iso(Text.from_utf8("1970T12:34:56.789-0530")?) == 65096789.0
+    assert date_parse_iso(Text.from_utf8("1970-01-01T00:00:00,23Z")?) == 230.0
+    assert date_parse_iso(Text.from_utf8("1970-01-01T00:00:00.001999999Z")?) == 1.0
+}
+
+test "ISO rejects invalid field ranges, negative zero year and leftover input" {
+    for s in ["", "-000000", "-000000-01-01T00:00:00Z", "2000-00", "2000-13", "2000-01-00",
+        "2000-01-32", "2000T01", "2000T25:00", "2000T00:60", "2000T00:00:60", "2000T24:00:00.001Z",
+        "2000T00:00:00.Z", "2000T00:00:00.1234567890Z", "2000T00:00+01", "2000T00:00+24:00",
+        "2000T00:00-0060", "2000T00:00Z!", "+275760-09-13T00:00:00.001Z", "-271821-04-19T23:59:59.999Z"] {
+        assert date_parse_iso(Text.from_utf8(s)?).is_nan()
+    }
+}
+
+test "QuickJS Date.parse clips before the offset and the constructor clips again" {
+    let t = date_parse_iso(Text.from_utf8("+275760-09-13T00:00:00-01:00")?)
+    assert t == 8640000003600000.0
+    assert time_clip(t).is_nan()
+    assert date_parse_iso(Text.from_utf8("-271821-04-19T23:00:00-01:00")?).is_nan()
+}
