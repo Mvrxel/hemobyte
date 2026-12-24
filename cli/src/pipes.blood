@@ -1,0 +1,170 @@
+/// Shell-private, nonblocking byte pipes. The numbers are not system descriptors.
+namespace shell
+
+const PIPE: u32 = 20
+const PIPE_CLOSE: u32 = 21
+const PIPE_READ: u32 = 22
+const PIPE_WRITE: u32 = 23
+const SET_READ: u32 = 24
+const SET_WRITE: u32 = 25
+
+fn install_pipes(mut vm: hb.Vm, exports: hb.Value) fails { hb.Stop } {
+    for (name, id, arity) in [("pipe", PIPE, 0u32), ("close", PIPE_CLOSE, 1u32),
+                              ("read", PIPE_READ, 4u32), ("write", PIPE_WRITE, 4u32),
+                              ("setReadHandler", SET_READ, 2u32), ("setWriteHandler", SET_WRITE, 2u32)] {
+        let f = vm.host_value(name, arity, id)?
+        vm.constant(exports, name, f, hb.PF_DATA)?
+    }
+}
+
+priv const CAPACITY: u64 = 8192
+priv const MAX_PAIRS: u64 = 512
+priv struct End { fd: i32, handler: Option<hb.Handle> = .None, order: u64 = 0 }
+priv struct Pipe {
+    reader: End, writer: End
+    bytes: Vec<u8> = [], head: u64 = 0, used: u64 = 0
+}
+priv struct PipeState { pairs: Vec<Pipe> = [], next: i32 = 3, order: u64 = 0 }
+
+// A blocking read could wait forever for a writer running on this same event loop.
+priv fn pipe_transfer(mut p: Pipe, write: bool, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
+    if len == 0 { return 0 }
+    if write {
+        if p.reader.fd == 0 { return -std.os.EPIPE }
+        if p.used == CAPACITY { return -std.os.EAGAIN }
+        if p.bytes.is_empty() { p.bytes = Vec.filled(CAPACITY, 0u8) }
+        let n = std.num.min(len, CAPACITY - p.used)
+        let tail = (p.head + p.used) % CAPACITY
+        let first = std.num.min(n, CAPACITY - tail)
+        p.bytes.copy_from_slice(tail, bytes, pos, first)
+        p.bytes.copy_from_slice(0, bytes, pos + first, n - first)
+        p.used += n
+        return n.to_i32()
+    }
+    if p.used == 0 { return if p.writer.fd == 0 { 0 } else { -std.os.EAGAIN } }
+    let n = std.num.min(len, p.used)
+    let first = std.num.min(n, CAPACITY - p.head)
+    bytes.copy_from_slice(pos, p.bytes, p.head, first)
+    bytes.copy_from_slice(pos + first, p.bytes, 0, n - first)
+    p.head = (p.head + n) % CAPACITY
+    p.used -= n
+    n.to_i32()
+}
+
+service Pipes {
+    fn open() -> Option<i32>
+    fn close(fd: i32) -> (i32, Option<hb.Handle>)
+    fn watch(fd: i32, write: bool, handler: Option<hb.Handle>) -> Option<hb.Handle>
+    fn io(fd: i32, write: bool, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32
+    fn ready() -> Option<hb.Handle>
+}
+
+// Replacement preserves the handler's place; unregistering and registering moves it to the end.
+priv fn replace_handler(mut side: End, handler: Option<hb.Handle>, order: u64) -> Option<hb.Handle> {
+    if side.handler is .None { side.order = order }
+    std.mem.replace(mut side.handler, handler.clone())
+}
+
+layer PipeTable: Pipes {
+    let state: std.sync.Mutex<PipeState> = std.sync.Mutex.new(PipeState {})
+    fn open() -> Option<i32> {
+        state.with { mut t =>
+            if t.pairs.len() >= MAX_PAIRS || t.next > std.i32.MAX - 2 { return .None }
+            let fd = t.next
+            t.next += 2
+            t.pairs.push(Pipe { reader: End { fd }, writer: End { fd: fd + 1 } })
+            .Some(fd)
+        }
+    }
+    fn close(fd: i32) -> (i32, Option<hb.Handle>) {
+        if fd < 3 { return (-std.os.EBADF, .None) }
+        state.with { mut t =>
+            for i in 0..t.pairs.len() {
+                let old = if t.pairs[i].reader.fd == fd {
+                    std.mem.replace(mut t.pairs[i].reader, End { fd: 0 })
+                } else if t.pairs[i].writer.fd == fd {
+                    std.mem.replace(mut t.pairs[i].writer, End { fd: 0 })
+                } else { continue }
+                if t.pairs[i].reader.fd == 0 && t.pairs[i].writer.fd == 0 { let _ = try t.pairs.swap_remove(i) }
+                return (0, move old.handler)
+            }
+            (-std.os.EBADF, .None)
+        }
+    }
+    fn watch(fd: i32, write: bool, handler: Option<hb.Handle>) -> Option<hb.Handle> {
+        // Return the unused handle even if fd is stale or belongs to the wrong end.
+        if fd < 3 { return handler.clone() }
+        state.with { mut t =>
+            t.order += 1
+            for i in 0..t.pairs.len() {
+                if write && t.pairs[i].writer.fd == fd { return replace_handler(mut t.pairs[i].writer, handler, t.order) }
+                if !write && t.pairs[i].reader.fd == fd { return replace_handler(mut t.pairs[i].reader, handler, t.order) }
+            }
+            handler.clone()
+        }
+    }
+    fn io(fd: i32, write: bool, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
+        if fd < 3 { return -std.os.EBADF }
+        state.with { mut t =>
+            for i in 0..t.pairs.len() {
+                if (if write { t.pairs[i].writer.fd } else { t.pairs[i].reader.fd }) == fd {
+                    return pipe_transfer(mut t.pairs[i], write, mut bytes, pos, len)
+                }
+            }
+            -std.os.EBADF
+        }
+    }
+    fn ready() -> Option<hb.Handle> {
+        state.with { mut t =>
+            let best = std.u64.MAX
+            let found: Option<hb.Handle> = .None
+            for p in t.pairs {
+                if p.reader.order < best && (p.used > 0 || p.writer.fd == 0) && p.reader.handler is .Some(h) {
+                    best = p.reader.order
+                    found = .Some(h.clone())
+                }
+                if p.writer.order < best && (p.used < CAPACITY || p.reader.fd == 0) && p.writer.handler is .Some(h) {
+                    best = p.writer.order
+                    found = .Some(h.clone())
+                }
+            }
+            move found
+        }
+    }
+}
+
+fn pipe_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Pipes } fails { hb.Stop } {
+    if id == PIPE {
+        let .Some(fd) = Pipes.open() else { return hb.NULL }
+        return vm.new_array([hb.Value.int(fd), hb.Value.int(fd + 1)]) catch {
+            e => { let _ = Pipes.close(fd); let _ = Pipes.close(fd + 1); fail e }
+        }
+    }
+    let fd = hb.to_int32(vm.to_number(vm.arg(c, 0))?)
+    let arg = vm.arg(c, 1)
+    if id == PIPE_READ || id == PIPE_WRITE {
+        // Both conversions may call guest code, resize the buffer or close this endpoint.
+        let pos = vm.to_index(vm.arg(c, 2))?
+        let len = vm.to_index(vm.arg(c, 3))?
+        if vm.class_of(arg) != .ArrayBuffer { fail vm.error(.Type, "ArrayBuffer object expected") }
+        let d = vm.heap.objs[arg.id().to_u64()].data.to_u64()
+        if vm.heap.buffers[d].detached { fail vm.error(.Type, "ArrayBuffer is detached") }
+        if pos + len > vm.heap.buffers[d].bytes.len() { fail vm.error(.Range, "read/write array buffer overflow") }
+        if id == PIPE_READ && vm.heap.buffers[d].immutable { fail vm.error(.Type, "ArrayBuffer is immutable") }
+        return hb.Value.int(Pipes.io(fd, id == PIPE_WRITE, mut vm.heap.buffers[d].bytes, pos, len))
+    }
+    let (result, old) = if id == PIPE_CLOSE {
+        let (status, removed) = Pipes.close(fd)
+        (hb.Value.int(status), move removed)
+    } else {
+        let next: Option<hb.Handle> = .None
+        if arg != hb.NULL {
+            if !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+            let h = vm.heap.retain(arg) catch { _ => fail vm.error(.Internal, "out of memory") }
+            next = .Some(move h)
+        }
+        (hb.UNDEF, Pipes.watch(fd, id == SET_WRITE, next))
+    }
+    if old is .Some(h) { vm.heap.release_handle(move h) catch { _ => fail hb.Stop.Halt(.Internal) } }
+    result
+}

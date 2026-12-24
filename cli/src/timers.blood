@@ -17,6 +17,7 @@ fn os_module() -> str {
     let source = "export const { setTimeout, clearTimeout, sleepAsync } = globalThis;\n"
     source.push("export const platform = '$platform';\n")
     source.push("export const now = globalThis.__shellOs.now;\n")
+    source.push("export const { pipe, close, read, write, setReadHandler, setWriteHandler } = globalThis.__shellOs;\n")
     if std.os.target() is .Linux || std.os.target() is .MacOs {
         source.push("export const getpid = globalThis.__shellOs.getpid;\n")
     }
@@ -33,11 +34,12 @@ fn install_os(mut vm: hb.Vm) fails { hb.Stop } {
         let f = vm.host_value(name, 0, id)?
         vm.constant(exports, name, f, hb.PF_DATA)?
     }
+    install_pipes(mut vm, exports)?
     vm.global("__shellOs", exports)?
 }
 
 // A handle keeps the whole closure alive. The VM already roots pending sleep promises.
-enum Alarm { Call(hb.Handle), Wake(hb.HostTicket) }
+enum Alarm { Call(hb.Handle), Wake(hb.HostTicket), Handler(hb.Handle) }
 struct Timer { due: u64, id: i32, alarm: Alarm }
 enum Poll { Empty, Wait(u64), Ready(Alarm) }
 priv struct Queue { items: Vec<Timer> = [], next_id: i32 = 1 }
@@ -121,11 +123,12 @@ fn timer_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, T
     hb.Value.int(Timers.add(due, .Call(move h)))
 }
 
-fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, std.sys.Clock, std.sys.Stdio } fails { hb.EvalError } {
+fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, Pipes, std.sys.Clock, std.sys.Stdio } fails { hb.EvalError } {
     loop {
         if module { vm.run_module_jobs(name)? } else { vm.run_jobs()? }
         let now = clock_ms()
         let next = Timers.poll(now)
+        if !(next is .Ready(_)) && Pipes.ready() is .Some(h) { next = .Ready(.Handler(move h)) }
         if next is .Wait(ms) {
             // A finite atomic wait can wake an active loop, but never keeps it alive by itself.
             let wait = std.num.min(ms, 10_000u64)
@@ -142,6 +145,10 @@ fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, s
         try {
             match alarm {
                 .Wake(ticket) => vm.host_settle(ticket, .Resolve(hb.UNDEF))?
+                .Handler(h) => {
+                    let f = vm.heap.held(h)?
+                    let _ = vm.enter(f, hb.UNDEF, [])?
+                }
                 .Call(h) => {
                     let f = vm.heap.held(h)?
                     let result = try vm.call(f, hb.UNDEF, [])
@@ -150,7 +157,7 @@ fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, s
                 }
             }
         } catch {
-            // A raw timer throw is reported and the next checkpoint still runs.
+            // Report a callback throw and still run the next checkpoint.
             hb.Stop.Throw(v) => std.sys.Stdio.eprintln(vm.describe(.Thrown(v)))
             hb.Stop.Halt(h) => fail hb.EvalError.Halted(h)
             _ => fail hb.EvalError.Halted(.Internal)
