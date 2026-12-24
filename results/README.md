@@ -1,5 +1,35 @@
 # Performance history
 
+## Round 21: faster calls survive the larger runtime, initialization needs another pass
+
+In the expanded build, a single interpreter loop plus string shortcuts reduced latency by 21.8% across 14 workloads (1.278×, 95% interval 1.261–1.299×). Adding the startup changes saved 23.5% total. **Hold that second layer**: it saves 23.2% on startup but adds 8.8% on generators versus the loop alone. The combined build took 4.3% longer than round 19 on the smaller engine. Round 20 measured a different interface.
+
+| Median ms | Startup | Call | Agent | Generator | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|---:|
+| First | 0.97 | 52.43 | — | — | 10.43 | — |
+| Round 19 | 2.36 | 30.87 | 128.06 | 267.06 | 26.09 | 0.945× |
+| Expanded control | 3.36 | 58.14 | 165.17 | 308.47 | 30.48 | 0.693× |
+| Loop and strings | 3.21 | 31.30 | 132.97 | 282.70 | 30.65 | 0.885× |
+| Plus startup | 2.46 | 30.50 | 134.10 | 307.58 | 29.10 | 0.906× |
+| QuickJS | 1.49 | 34.98 | 85.28 | 102.97 | 11.49 | 1.000× |
+| QuickJS-NG | 1.22 | 41.50 | 87.79 | 96.52 | 18.17 | 0.939× |
+| PsychoScript (adapted) | 1.94 | 80.48 | 250.20 | 225.26 | 191.77 | — |
+
+For the [samples](round21.json.gz), build `blood build --release --lto full shell.main` on `a0433a9` with the [control delta](round21-control.patch.gz) to reproduce the parser before the stack fix. Apply either [loop and strings](round21-loop.patch.gz) or the [combined patch](round21-combined.patch.gz) to that same control. All three passed the same 2,054 smoke modes, matched 401 differential cases with 20 differences and completed all five mock tasks. The harness verified output and took 15 interleaved measurements and three RSS readings per pair. No tests or builds ran alongside it. First and PsychoScript lacked a complete set of verified outputs.
+
+## Round 20: reduce initialization work in fresh and reused VMs
+
+On `0c5e916` the [startup changes](round20-startup.patch.gz) save 52.0% on fresh VMs and 37.0% on reused isolated programs (1.586×, 95% interval 1.564–1.613×). Each VM creates fewer temporary shapes and defers native function metadata. This also leaves less data to copy for each new run. For later revisions with restricted `Function.prototype` properties, materialize its `length` and `name` before installing `caller` and `arguments` to preserve key order.
+
+| Median ms per 500 | Lookup | Invoices | Quotes | Retry | Triage | Peak MiB | Speed vs fresh |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fresh | 301.74 | 332.20 | 325.08 | 312.65 | 330.08 | 10.07 | 1.000× |
+| Previous reuse | 31.76 | 40.53 | 41.50 | 37.65 | 40.46 | 10.26 | 8.380× |
+| New fresh | 138.45 | 163.40 | 158.26 | 147.39 | 162.15 | 9.62 | 2.084× |
+| New reuse | 19.49 | 26.42 | 25.84 | 23.19 | 26.27 | 10.02 | 13.293× |
+
+Build `bench/repeat/build.sh fresh . fresh` and `bench/repeat/build.sh current . reuse` before applying the patch. Afterward name the builds `r20-fresh` and `r20-reuse`. Run `python3 tools/reuse.py --tasks fresh=build/repeat/fresh previous=build/repeat/current newfresh=build/repeat/r20-fresh current=build/repeat/r20-reuse --out build/round20.json`. The [samples](round20.json.gz) use the same two control binaries as round 17 and verify every event in every run. No reference or first executable supports the native host. The most recent comparable update is round 17, not the CLI comparison in round 19.
+
 ## Round 19: cheaper calls and direct string reads
 
 Select the three layers for a port to the expanded engine. On `50ea8c2` the single interpreter loop gives 1.194× the control's speed. Caching string method lookups and reading lengths directly brings it to 1.230×. A guarded flat-string `charCodeAt` shortcut brings it to 1.247× (95% interval 1.238–1.261×). That last step adds 6.9% to startup versus the intermediate build. Against control, startup is within noise and all 13 other workloads improve. Generator time remains 2.55× QuickJS's time.
