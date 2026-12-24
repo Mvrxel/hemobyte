@@ -1,5 +1,23 @@
 # Performance history
 
+## Round 23: direct generator steps hold up on the larger runtime
+
+Shapes, dense array ends and direct generator steps cut elapsed time by 14.9% against the same runtime without those changes (1.175×, 95% interval 1.158–1.188×). Direct steps alone saved 43.4% on generators without the earlier compiler and class regressions. Forcing inlining took 7.1% more time on calls than control and offered no overall benefit over the direct version. Keep the direct version. The larger runtime still took 7.5% longer than the older round 22 binary overall.
+
+| Median ms | Compiler | Generators | Classes | Calls | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|---:|
+| First | — | — | — | 53.39 | 10.39 | — |
+| Round 22 | 148.75 | 146.20 | 194.49 | 30.76 | 26.31 | 0.897× |
+| Expanded control | 282.67 | 298.86 | 277.27 | 31.32 | 32.57 | 0.710× |
+| Shapes and array ends | 160.32 | 295.79 | 210.27 | 33.24 | 32.03 | 0.787× |
+| Plus direct steps | 159.65 | 167.28 | 207.95 | 32.34 | 31.86 | 0.834× |
+| Forced inline instead | 159.11 | 163.25 | 208.35 | 33.53 | 32.11 | 0.832× |
+| QuickJS | 135.44 | 104.24 | 152.92 | 35.75 | 11.49 | 1.000× |
+| QuickJS-NG | 206.67 | 99.23 | 183.15 | 39.98 | 18.09 | 0.895× |
+| PsychoScript (adapted) | — | 229.92 | — | 79.25 | 191.84 | — |
+
+Use `f9a40c0` with the [expanded runtime](test262-joined27.patch.gz). Apply [shapes](round23-shapes.patch.gz), [array ends](round23-ends.patch.gz) and **one** of [direct](round23-generators.patch.gz) or [inline](round23-inline.patch.gz). Build each with `blood build --release --lto full shell.main`. All four matched on smoke outcomes, differential outputs and five mock workflows. The replacement coordinator rebuilt the controls and references with identical hashes. [Raw results](round23.json.gz) include the startup load warning, 15 interleaved timings and three memory measurements per verified pair. The first executable and PsychoScript completed only three and nine of the eleven workloads, respectively.
+
 ## Round 22: keep the shape cache and array changes, recheck generators
 
 On the round 19 build of `50ea8c2`, caching multiple object shapes and handling dense array ends directly saved 11.6% across 11 workloads (1.131×, 95% interval 1.110–1.157×). Compiler time fell 43.4%. Direct generator steps then saved 42.0% on generators, but took 5.4% longer on compilation and 6.3% longer on classes than the first two changes alone. Recheck the third layer on the expanded engine before accepting it. All three together saved 14.0% versus control and 19.6% versus the round 21 candidate, which includes more language features.
