@@ -34,6 +34,8 @@ worker  ["done",42]
 - `["cancel"]` stops a waiting worker. Malformed input, premature EOF, a stalled root, an uncaught exception or a budget failure ends the run with `["error", reason]` and nonzero exit. Treat missing or extra output as failure. Success requires one final `["done", value]`, EOF and exit zero. Guest prints are discarded.
 - The root determines completion. Unawaited calls may never dispatch. Python cancels outstanding tasks at completion and kills and reaps the worker on timeout (five seconds by default). Use cancellation-aware async tools. Blocking the Python event loop defeats supervision. Cancellation cannot undo a write already made.
 
+Python raises `RuntimeError(reason)` for an error frame. The worker maps typed run failures to `step limit`, `call limit`, `stalled`, `cancelled` or `guest failed`. The last covers all other run failures, including unsupported features and data limits. The worker never forwards the guest's message. Throwing `"cancelled"` or rejecting a tool with that string still gives `guest failed`.
+
 ## Limits and tradeoffs
 
 The parent can pass `policy={"max_calls": 17}` to `run` or inspect all nine limits with `await effective_limits(executable, policy=policy)`. Only the parent chooses this optional fifth run-frame item. The query sends `["limits", policy]` without a task and receives `["done", limits]`.

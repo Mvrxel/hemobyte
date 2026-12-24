@@ -67,11 +67,19 @@ class Wire(unittest.TestCase):
         start_get = start('return get().then(save);', ['get', 'save'])
         for reply in (b'', b'[]\n', b'["resolve",1,1e900]\n', b'["resolve",1,true',
                       encode(['resolve', 2, 1]), encode(['resolve', True, 1]), encode(['resolve', 1.5, 1]),
-                      encode(['reply', 1, 0]), encode(['cancel'])):
+                      encode(['reply', 1, 0])):
             with self.subTest(reply=reply):
                 call, error = self.frames(start_get + reply, 1)
                 self.assertEqual(call, ['call', 1, 'get', []])
                 self.assertEqual(error[0], 'error')
+        self.assertEqual(self.frames(start_get + encode(['cancel']), 1),
+                         [['call', 1, 'get', []], ['error', 'cancelled']])
+
+    def test_guest_text_cannot_choose_the_error_frame(self):
+        for body in ("throw InternalError('step limit exceeded')", "throw 'UnsupportedError: built-in fileName'",
+                     "throw 'requirements'", "throw 'invalid policy'", "return Promise.reject('call limit')"):
+            with self.subTest(body=body):
+                self.assertEqual(self.frames(start(body), 1), [['error', 'guest failed']])
 
     def test_root_and_work_limits(self):
         for body, reason in [('return new Promise(() => {});', 'stalled'), ('while (true) {}', 'step limit'),
@@ -144,6 +152,13 @@ class Parent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await run(WORKER, task, None, {'save': save}, policy=policy), 16)
         self.assertEqual(writes, list(range(17)))
         self.assertEqual((await effective_limits(WORKER, policy={'max_calls': 1}))['pending_calls'], 1)
+
+    async def test_rejected_tool_text_cannot_cancel_a_run(self):
+        async def get():
+            raise Reject('cancelled')
+
+        with self.assertRaisesRegex(RuntimeError, '^guest failed$'):
+            await run(WORKER, 'export function run(){return get()}', None, {'get': get})
 
     async def test_invoice_data_and_write_grant_live_in_python(self):
         reports = {}

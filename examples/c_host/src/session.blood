@@ -39,7 +39,7 @@ fn Session.start(files: taskmap.Task, input: std.json.Value, move tools: Vec<str
     let s = Session { tools: move tools, policy: policy.clone() }
     provide { Capture(files, policy.data()) } {
         if files.start(policy, bindings, input) is .Some(task) { s.advance(move task) }
-        else { s.finish(Message { kind: .Failed, name: "requirements", data: "\"\"" }) }
+        else { s.finish(failure("requirements")) }
     }
     .Some(move s)
 }
@@ -55,7 +55,7 @@ fn Session.reply(mut s: Session, files: taskmap.Task, call: u32, reject: bool, v
         } }
         if delivered.is_err() {
             task.abort()
-            s.finish(failure(.Script("invalid internal ticket")))
+            s.finish(failure("script", "invalid internal ticket"))
         } else { s.advance(move task) }
     }
     true
@@ -64,19 +64,25 @@ fn Session.reply(mut s: Session, files: taskmap.Task, call: u32, reject: bool, v
 fn Session.cancel(mut s: Session) -> bool {
     let .Some(task) = s.active.take() else { return false }
     task.abort()
-    s.finish(failure(.Cancelled))
+    s.finish(run_failure(task))
     true
 }
 
-priv fn failure(reason: hb.AgentFailure) -> Message {
-    let (name, text) = match reason {
-        .Cancelled => ("cancelled", "")
-        .CallLimit => ("call_limit", "")
-        .Steps => ("steps", "")
-        .Stalled => ("stalled", "")
-        .Script(s) => ("script", s[0u64..s.floor_char_boundary(std.num.min(1024u64, s.len()))].clone())
+priv fn failure(name: str, text: str = "") -> Message {
+    let end = text.floor_char_boundary(std.num.min(1024u64, text.len()))
+    Message { kind: .Failed, name: name.clone(), data: std.json.encode(text[0u64..end]) }
+}
+
+priv fn run_failure(task: hb.AgentRun) -> Message {
+    let .Some(f) = task.failure() else { return failure("script", "missing failure record") }
+    // Limit also covers data, heap and pending calls. Only the typed stop names a counter.
+    match f.kind {
+        .Limit if task.state() is .Failed(.Steps) => failure("steps")
+        .Limit if task.state() is .Failed(.CallLimit) => failure("call_limit")
+        .Cancelled => failure("cancelled")
+        .Stalled => failure("stalled")
+        .Guest | .Syntax | .Unsupported | .Engine | .Limit => failure("script", f.message)
     }
-    Message { kind: .Failed, name, data: std.json.encode(text) }
 }
 
 // Completion invalidates both dispatched tickets and any calls not yet pulled.
@@ -96,13 +102,13 @@ priv fn Session.advance(mut s: Session, move task: hb.AgentRun) needs { hb.Host,
         s.active = .Some(move task)
         return
     }
-    if task.state() is .Failed(reason) { s.finish(failure(reason)); return }
+    if task.state() is .Failed(_) { s.finish(run_failure(task)); return }
     let data = s.policy.data()
     let answer = task.finish { (mut vm, value) -> Message =>
         try { Message { kind: .Done, data: vm.snapshot_data(value, data)?.encode() } } catch {
-            hb.Stop.Throw(e) => failure(.Script(vm.describe(.Thrown(e))))
-            hb.Stop.Halt(h) => failure(.Script(vm.describe(.Halted(h))))
+            hb.Stop.Throw(e) => failure("script", vm.describe(.Thrown(e)))
+            hb.Stop.Halt(h) => failure("script", vm.describe(.Halted(h)))
         }
     }
-    s.finish(answer ?? failure(.Script("missing result")))
+    s.finish(answer ?? failure("script", "missing result"))
 }

@@ -101,6 +101,23 @@ static void cancelled_and_stale(void) {
     CHECK(hb_release(h));
 }
 
+static void guest_diagnostics(void) {
+    uint64_t h = start("export default () => { throw InternalError('step limit exceeded') }");
+    expect(h, hbc_Kind_Failed, "script", "\"InternalError: step limit exceeded\"");
+    CHECK(hb_release(h));
+
+    h = start("export default () => { throw 'UnsupportedError: built-in fileName' }");
+    expect(h, hbc_Kind_Failed, "script", "\"\\\"UnsupportedError: built-in fileName\\\"\"");
+    CHECK(hb_release(h));
+
+    h = start("export default () => ask()");
+    uint32_t call = expect(h, hbc_Kind_Call, "ask", "[]");
+    CHECK(hb_reply(h, call, true, BYTES("\"call_limit\"")));
+    expect(h, hbc_Kind_Failed, "script", "\"\\\"call_limit\\\"\"");
+    expect(h, hbc_Kind_Closed, "", "");
+    CHECK(hb_release(h));
+}
+
 static void modules(void) {
     /* The static dependency runs before dispatch; the dynamic one loads after a reply. */
     uint8_t task[] = "{\"entry\":\"app/main\",\"export\":\"quote\",\"modules\":{"
@@ -197,6 +214,7 @@ int main(void) {
     ownership();
     settle();
     cancelled_and_stale();
+    guest_diagnostics();
     modules();
     policy();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");

@@ -24,6 +24,8 @@ Call `blood_thread_enter()` first. Check `blood_last_trap_code()` immediately af
 4. `Done` carries the result. `Failed` carries a failure code and a JSON string. The next read returns `Closed`. `hb_cancel` discards a waiting run and queues `Failed` with code `cancelled`. The host still owns any work it dispatched.
 5. `hb_release` drops the session, even while waiting. Stale or wrong-thread handles return `Invalid` from `hb_next`, zeroed limits from `hb_effective_limits` and false from reply, cancellation and release.
 
+On `Failed`, branch on the event name. The adapter maps typed run failures to `steps`, `call_limit`, `stalled`, `cancelled` or `script`. The first four carry `""`. `script` covers all other run failures, including unsupported features and data limits. Its JSON string is an untrusted diagnostic. A guest can throw `"step limit exceeded"` and still get `script`.
+
 Start and reply pump jobs synchronously. Cancellation works between calls. Use a separate process if you need fault isolation or a hard deadline.
 
 ## Set limits before starting
