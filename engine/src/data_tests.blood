@@ -1,0 +1,187 @@
+namespace vm_tests
+
+test "owned data survives mutation, GC and transfer to a different realm without sharing aliases" {
+    provide { Recorder } {
+        let first = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            var item = {s:'café\u0000🩸', count:7};
+            var data = {b:item, 4294967294:null, 2:true, 0:false, a:item, list:Object.freeze([1.5, -0])};
+            data
+        "#
+        let v = first.eval(std.bytes.of_str(src), "make.js", false)?
+        let tree = first.snapshot_data(v, hb.DataLimits {})?
+        let _ = first.eval(b"item.count = 0; data = item = null; ({})", "forget.js", false)?
+        let expected = r#"{"0":false,"2":true,"4294967294":null,"b":{"s":"café\u0000🩸","count":7},"a":{"s":"café\u0000🩸","count":7},"list":[1.5,-0.0]}"#
+        assert tree == std.json.Value.parse(expected)?
+        let second = hb.Vm.new(hb.Limits { gc_stress: true })
+        let copy = second.import_data(tree, hb.DataLimits {})?
+        second.global("copy", copy)?
+        let check = r#"
+            copy.a.count = 2;
+            copy.b.count === 7 && copy.a !== copy.b && copy.b.s === 'café\u0000🩸' &&
+            Object.getPrototypeOf(copy.b) === null && Array.isArray(copy.list) && Object.is(copy.list[1], -0)
+        "#
+        assert second.eval(std.bytes.of_str(check), "check.js", false)? == hb.TRUE
+        assert tree == std.json.Value.parse(expected)?
+    }
+}
+
+test "owned data never invokes getters, coercions, proxy traps or toJSON, including on rejection" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let calls = 0;
+            function trap() { calls++; throw 42 }
+            let proxy = new Proxy({}, { get:trap, ownKeys:trap, getPrototypeOf:trap, getOwnPropertyDescriptor:trap });
+            let revoked = Proxy.revocable([], {}); revoked.revoke();
+            let bad = [undefined, NaN, Infinity, -Infinity, 1n, Symbol(), trap, new Number(1), new Date(),
+                new Map(), new Uint8Array(2), /x/, new Error('x'), Promise.resolve(1), Object.create({}),
+                proxy, {nested:proxy}, revoked.proxy, Object.create(proxy), {get secret(){return trap()}},
+                {set x(v){trap()}}, {toJSON:trap}, {valueOf:trap}, {[Symbol.toPrimitive]:trap},
+                Object.defineProperty({}, 'hidden', {value:1}), Object.defineProperty([], '0', {get:trap, enumerable:true}),
+                Object.assign([0], {extra:1}), [1,,3], '\ud800', {['\udfff']:1}];
+            bad.length
+        "#
+        let n = vm.eval(std.bytes.of_str(src), "bad.js", false)?.as_int()
+        for i in 0i32..n {
+            let v = vm.eval(std.bytes.of_str("bad[$i]"), "input.js", false)?
+            let result = try vm.snapshot_data(v, hb.DataLimits {})
+            assert result is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError:")
+        }
+        assert vm.eval(b"calls", "check.js", false)? == hb.Value.int(0)
+    }
+}
+
+test "owned data ignores inherited hooks and imports __proto__ as a data property" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let hits = 0;
+            Object.defineProperty(Object.prototype, 'toJSON', {get(){ ++hits }});
+            Object.defineProperty(Object.prototype, 'x', {set(v){ ++hits }});
+            Object.defineProperty(Array.prototype, '0', {get(){ ++hits }, set(v){ ++hits }});
+            ({['__proto__']:{safe:true}, constructor:1, x:[2]})
+        "#
+        let v = vm.eval(std.bytes.of_str(src), "hooks.js", false)?
+        let data = vm.snapshot_data(v, hb.DataLimits {})?
+        let copy = vm.import_data(data, hb.DataLimits {})?
+        vm.global("copy", copy)?
+        let check = b"Object.getPrototypeOf(copy) === null && copy.__proto__.safe && copy.x[0] === 2 && copy.constructor === 1 && hits === 0"
+        assert vm.eval(check.to_vec(), "check.js", false)? == hb.TRUE
+    }
+}
+
+test "owned data budgets include UTF-8 names, numeric text, nested values and all siblings" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let v = vm.eval(std.bytes.of_str("({'é':[42,'😀']})"), "width.js", false)?
+        let exact = hb.DataLimits { nodes: 4, bytes: 8, depth: 2 }
+        let data = vm.snapshot_data(v, exact)?
+        let copy = vm.import_data(data, exact)?
+        assert vm.snapshot_data(copy, exact)? == data
+        for short in [hb.DataLimits { nodes: 3 }, hb.DataLimits { bytes: 7 }, hb.DataLimits { depth: 1 }] {
+            let out = try vm.snapshot_data(v, short)
+            assert out is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("RangeError:")
+            let back = try vm.import_data(data, short)
+            assert back is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("RangeError:")
+        }
+        let zero = hb.DataLimits { nodes: 0, bytes: 0, depth: 0 }
+        assert (try vm.snapshot_data(hb.NULL, zero)).is_err() && (try vm.import_data(.Null, zero)).is_err()
+        let root = hb.DataLimits { nodes: 1, bytes: 0, depth: 0 }
+        let empty = vm.import_data(std.json.Value.parse("[]")?, root)?
+        assert vm.snapshot_data(empty, root)?.encode() == "[]"
+    }
+}
+
+test "owned data detects cycles, bounds alias expansion and caps recursion even with a high requested depth" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let cycle = vm.eval(b"var a = {}; a.x = [a]; a", "cycle.js", false)?
+        let bad = try vm.snapshot_data(cycle, hb.DataLimits {})
+        assert bad is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError: cyclic data")
+        let dag = vm.eval(b"a = {}; for (let i = 0; i < 30; i++) a = [a,a]; a", "dag.js", false)?
+        let wide = try vm.snapshot_data(dag, hb.DataLimits { nodes: 100, depth: 64 })
+        assert wide is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("RangeError: too many data values")
+        let deep = vm.eval(b"a = null; for (let i = 0; i < 64; i++) a = [a]; a", "deep.js", false)?
+        let high = hb.DataLimits { depth: std.u32.MAX }
+        let tree = vm.snapshot_data(deep, high)?
+        let _ = vm.import_data(tree, high)?
+        let too_deep = vm.eval(b"[a]", "deeper.js", false)?
+        assert (try vm.snapshot_data(too_deep, high)).is_err()
+        let children: Vec<std.json.Value> = [tree]
+        assert (try vm.import_data(.List { items: move children.items }, high)).is_err()
+    }
+}
+
+test "owned data rejects large ropes and sparse lengths before materialization" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { memory_bytes: 32000000 })
+        let rope = vm.eval(b"var s = 'a'.repeat(64); for (let i=0; i<18; i++) s += s; s", "rope.js", false)?
+        let before = vm.heap.bytes
+        assert (try vm.snapshot_data(rope, hb.DataLimits {})).is_err()
+        assert vm.heap.bytes - before < 1048576
+        let sparse = vm.eval(b"var a = []; a.length = 4294967295; a", "sparse.js", false)?
+        assert (try vm.snapshot_data(sparse, hb.DataLimits {})).is_err()
+        let large = vm.eval(b"'x'.repeat(130000)", "large.js", false)?
+        let room = hb.DataLimits { bytes: 130000 }
+        let owned = vm.snapshot_data(large, room)?
+        assert owned.len() == 130000 && (try vm.import_data(owned, hb.DataLimits {})).is_err()
+        let back = vm.import_data(owned, room)?
+        assert vm.snapshot_data(back, room)? == owned
+    }
+}
+
+test "owned data refuses malformed host trees and recovers after a partial allocation failure" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true, memory_bytes: 1000000 })
+        let names: Vec<str> = ["x"]
+        let empty: Vec<std.json.Value> = []
+        let bad: Vec<std.json.Value> = [
+            .Object { keys: move names.items, values: move empty.items }
+            std.json.Value.parse(r#"{"x":1,"x":2}"#)?
+            .Number { value: std.json.Number { text: "nan" } }
+            .Number { value: std.json.Number { text: "1e9999" } }
+            .Number { value: std.json.Number { text: "1x" } }
+        ]
+        for item in bad {
+            let result = try vm.import_data(item, hb.DataLimits {})
+            assert result is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError:")
+        }
+        let text = std.bytes.Bytes.new()
+        for _ in 0..110000 { text.push_str("0123456789") }
+        let values: Vec<std.json.Value> = [std.json.Value.parse(r#"{"ok":[1,true]}"#)?, .Str { value: text.to_str()? }]
+        let result = try vm.import_data(.List { items: move values.items }, hb.DataLimits { bytes: 1200000 })
+        assert result is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("InternalError: out of memory")
+        assert vm.eval(b"40+2", "recover.js", false)? == hb.Value.int(42)
+        assert vm.import_data(.Bool { value: true }, hb.DataLimits {})? == hb.TRUE
+    }
+}
+
+priv layer DataEcho: hb.Host {
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let args = vm.snapshot_args(c, hb.DataLimits { nodes: 4, bytes: 4, depth: 1 })?
+        vm.import_data(.List { items: move args.items }, hb.DataLimits {})?
+    }
+}
+
+test "owned data shares argument budgets and throws catchable errors without poisoning the next call" {
+    provide { DataEcho } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        vm.host_fn("echo", 2, 1)?
+        let src = r#"
+            let gets = 0;
+            function denied(f, kind) { try { f() } catch(e) { return e instanceof kind } return false }
+            let x = {a:1};
+            let out = echo(x,x);
+            out[0].a = 0;
+            out[1].a === 1 && x.a === 1 && echo().length === 0 &&
+            denied(() => echo('123','45'), RangeError) && denied(() => echo([1,2],[3]), RangeError) &&
+            denied(() => echo({get x(){ gets++ }}), TypeError) && gets === 0 && echo(42)[0] === 42
+        "#
+        assert vm.eval(std.bytes.of_str(src), "echo.js", false)? == hb.TRUE
+    }
+}

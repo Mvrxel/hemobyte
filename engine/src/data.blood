@@ -1,0 +1,152 @@
+/// Owned tool data. No Host capability, guest calls or collection points during either copy.
+namespace hb
+
+/// Per transfer: values including the root, UTF-8 bytes of keys, strings and number spellings,
+/// and edges from the root. Zero is a real limit. Recursion never exceeds 64 edges.
+@derive(Copy)
+pub struct DataLimits { nodes: u32 = 16384, bytes: u64 = 16384, depth: u32 = 12 }
+
+/// Copy a live value into an owned tree. Shared references become independent copies.
+pub fn Vm.snapshot_data(mut vm: Vm, v: Value, limits: DataLimits) -> std.json.Value fails { Stop } {
+    let room = limits
+    let path: Vec<u32> = []
+    vm.data_nodes(mut room, 1, 0)?
+    vm.snapshot_node(v, mut room, mut path)?
+}
+
+/// The arguments share one budget. Each is a root; the argument list itself isn't a JS value.
+pub fn Vm.snapshot_args(mut vm: Vm, c: Call, limits: DataLimits) -> Vec<std.json.Value> fails { Stop } {
+    let room = limits
+    let path: Vec<u32> = []
+    vm.data_nodes(mut room, c.argc.to_u64(), 0)?
+    let args: Vec<std.json.Value> = Vec.with_capacity(c.argc.to_u64())
+    for i in 0u32..c.argc {
+        let v = vm.arg(c, i)
+        args.push(vm.snapshot_node(v, mut room, mut path)?)
+    }
+    move args
+}
+
+/// Make fresh null-prototype records and ordinary arrays. As with new_array, the result
+/// is a live VM value: return it, root it or retain it before a call that may collect.
+pub fn Vm.import_data(mut vm: Vm, data: std.json.Value, limits: DataLimits) -> Value fails { Stop } {
+    let room = limits
+    vm.data_nodes(mut room, 1, 0)?
+    vm.import_node(data, mut room, 0)?
+}
+
+// Reserve the whole width before allocating a keys vector, a result buffer or child values.
+priv fn Vm.data_nodes(mut vm: Vm, mut room: DataLimits, n: u64, depth: u64) fails { Stop } {
+    if n == 0 { return }
+    if depth > room.depth.to_u64() || depth > 64 { fail vm.error(.Range, "data too deep") }
+    if n > room.nodes.to_u64() { fail vm.error(.Range, "too many data values") }
+    room.nodes -= n.to_u32()
+}
+
+priv fn Vm.data_bytes(mut vm: Vm, mut room: DataLimits, n: u64) fails { Stop } {
+    if n > room.bytes { fail vm.error(.Range, "data too large") }
+    room.bytes -= n
+}
+
+priv fn Vm.snapshot_text(mut vm: Vm, v: Value, mut room: DataLimits) -> str fails { Stop } {
+    // Even ASCII needs a byte per unit. Refuse an oversized rope before flattening it.
+    if vm.heap.text_len(v) > room.bytes { fail vm.error(.Range, "data too large") }
+    let out = std.bytes.Bytes.new()
+    vm.text(v).push_utf8(mut out)
+    vm.data_bytes(mut room, out.len())?
+    out.to_str() catch { _ => fail vm.error(.Type, "unpaired surrogate in data") }
+}
+
+priv fn Vm.snapshot_node(mut vm: Vm, v: Value, mut room: DataLimits, mut path: Vec<u32>) -> std.json.Value fails { Stop } {
+    if v == NULL { return .Null }
+    if v == TRUE || v == FALSE { return .Bool { value: v == TRUE } }
+    if v.is_str() { return .Str { value: vm.snapshot_text(v, mut room)? } }
+    if v.is_num() {
+        if !std.f64.is_finite(v.as_num()) { fail vm.error(.Type, "expected a finite number") }
+        let number = if v.is_int() { std.json.Value.from_i64(v.as_int().to_i64()) } else { std.json.Value.from_f64(v.as_num()) }
+        if number is .Number { value } { vm.data_bytes(mut room, value.text.len())? }
+        return move number
+    }
+    let class = vm.class_of(v)
+    if !(class is .Object | .Array) { fail vm.error(.Type, "expected plain data") }
+    let id = v.id()
+    let flags = vm.heap.objs[id.to_u64()].flags
+    let proto = vm.proto_of(id)
+    let array = class == .Array
+    let intrinsic = if array { vm.protos.array } else { vm.protos.object }
+    if flags & OF_MODULE != 0 || (proto != NULL && proto != intrinsic) { fail vm.error(.Type, "expected plain data") }
+    if path.contains(id) { fail vm.error(.Type, "cyclic data") }
+    path.push(id)
+
+    let shape = vm.heap.objs[id.to_u64()].shape.to_u64()
+    let slots = vm.heap.shapes[shape].keys.len() - vm.heap.shapes[shape].dead.to_u64()
+    let n = if array { vm.heap.length(id).to_u64() } else { slots }
+    vm.data_nodes(mut room, n, path.len())?
+    // A slow array stores length plus all its elements in slots. Dense arrays have no named slots.
+    let keys: Vec<Key> = []
+    if array {
+        let expected = if flags & OF_SLOW == 0 { 0u64 } else { n + 1 }
+        if slots != expected { fail vm.error(.Type, "expected dense array without extra properties") }
+    } else {
+        keys = vm.heap.own_keys(id, 5)
+        if keys.len() != n { fail vm.error(.Type, "expected enumerable string keys") }
+    }
+    let names: Vec<str> = []
+    let items: Vec<std.json.Value> = Vec.with_capacity(n)
+    for i in 0..n {
+        let key = if array { vm.array_index_key(i)? } else { keys[i] }
+        let .Some(p) = vm.heap.find_own(id, key) else { fail vm.error(.Type, "expected dense array") }
+        if p.flags & PF_ACCESSOR != 0 { fail vm.error(.Type, "expected data properties") }
+        if p.flags & PF_ENUM == 0 { fail vm.error(.Type, "expected enumerable properties") }
+        if !array {
+            if key.raw >= INDEX_BIT {
+                let name = "${key.raw - INDEX_BIT}"
+                vm.data_bytes(mut room, name.len())?
+                names.push(move name)
+            } else {
+                let name = vm.key_text(key)
+                names.push(vm.snapshot_text(name, mut room)?)
+            }
+        }
+        items.push(vm.snapshot_node(p.value, mut room, mut path)?)
+    }
+    path.truncate(path.len() - 1)
+    if array { .List { items: move items.items } }
+    else { .Object { keys: move names.items, values: move items.items } }
+}
+
+priv fn Vm.import_node(mut vm: Vm, data: std.json.Value, mut room: DataLimits, depth: u64) -> Value fails { Stop } {
+    match data {
+        .Null => NULL
+        .Bool { value } => Value.bool(value)
+        .Number { value } => {
+            vm.data_bytes(mut room, value.text.len())?
+            let n = data.as_f64() ?? fail vm.error(.Type, "expected a finite number")
+            Value.num(n)
+        }
+        .Str { value } => {
+            vm.data_bytes(mut room, value.len())?
+            let t = Text.from_utf8(value) catch { _ => fail vm.error(.Type, "invalid Unicode") }
+            vm.new_text(move t)?
+        }
+        .List { items } => {
+            vm.data_nodes(mut room, items.len(), depth + 1)?
+            let values: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { values.push(vm.import_node(items.get(i), mut room, depth + 1)?) }
+            vm.new_array(move values)?
+        }
+        .Object { keys, values } => {
+            if keys.len() != values.len() { fail vm.error(.Type, "mismatched data keys and values") }
+            vm.data_nodes(mut room, keys.len(), depth + 1)?
+            let obj = vm.new_object(.Object, NULL)?
+            for i in 0..keys.len() {
+                vm.data_bytes(mut room, keys.get(i).len())?
+                let key = vm.key_of(keys.get(i))?
+                if vm.heap.find_own(obj.id(), key) is .Some(_) { fail vm.error(.Type, "duplicate data key") }
+                let item = vm.import_node(values.get(i), mut room, depth + 1)?
+                vm.put(obj, key, item, PF_DATA)?
+            }
+            obj
+        }
+    }
+}

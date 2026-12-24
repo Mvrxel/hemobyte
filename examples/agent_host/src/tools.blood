@@ -53,19 +53,11 @@ priv layer Bindings: hb.Host, Requests needs { Effects } {
 
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         let (name, arity) = TOOLS[id.to_u64()]
-        let args: Vec<std.json.Value> = []
-        let left = 16384u64
-        for i in 0u32..c.argc {
-            let arg = vm.arg(c, i)
-            // Even if JS catches the conversion error, the incomplete trace must fail.
-            match try snapshot(mut vm, arg, mut left, 0) {
-                .Ok(data) => args.push(move data)
-                .Err(e) => {
-                    invalid.with { mut reason => reason = .Some("untraceable arguments to $name") }
-                    fail e
-                }
-            }
-        }
+        // Even if JS catches the conversion error, the incomplete trace must fail.
+        let args = vm.snapshot_args(c, hb.DataLimits {}) catch { e => {
+            invalid.with { mut reason => reason = .Some("untraceable arguments to $name") }
+            fail e
+        } }
         Effects.emit("[\"call\",\"$name\",${std.json.encode(args)}]")
         if c.argc != arity { fail vm.error(.Type, "wrong number of arguments for $name") }
         let query: Query = match name {
@@ -94,20 +86,25 @@ priv layer Bindings: hb.Host, Requests needs { Effects } {
     }
 }
 
+priv fn object(mut vm: hb.Vm, fields: [(str, std.json.Value)]) -> hb.Value fails { hb.Stop } {
+    let record = std.json.object()
+    for (name, value) in fields { record.push(name, value) }
+    vm.import_data(std.json.ObjectBuilder.finish(move record), hb.DataLimits {})?
+}
+
 priv fn sync(mut vm: hb.Vm, name: str, args: [std.json.Value]) -> hb.Value needs { Effects } fails { hb.Stop } {
     match name {
         "findMember" => {
             let email = args[0].as_str() ?? fail vm.error(.Type, "expected email")
             let team = match email { "lee@example.test" => "T7", "kai@example.test" => "T3", _ => return hb.UNDEF }
-            let value = string(mut vm, team)?
-            object(mut vm, [("team", value)])?
+            object(mut vm, [("team", .Str { value: team })])?
         }
         "quota" => {
             let team = args[0].as_str() ?? fail vm.error(.Type, "expected team")
-            let (seats, used) = match team { "T7" => (12i32, 5i32), "T3" => (20i32, 17i32), _ => return hb.UNDEF }
-            object(mut vm, [("seats", hb.Value.int(seats)), ("used", hb.Value.int(used))])?
+            let (seats, used) = match team { "T7" => (12i64, 5i64), "T3" => (20i64, 17i64), _ => return hb.UNDEF }
+            object(mut vm, [("seats", std.json.Value.from_i64(seats)), ("used", std.json.Value.from_i64(used))])?
         }
-        "exportInvoices" => string(mut vm, INVOICES)?
+        "exportInvoices" => vm.import_data(.Str { value: INVOICES }, hb.DataLimits {})?
         "saveReport" => {
             let month = args[0].as_str() ?? fail vm.error(.Type, "expected month")
             if !args[1].is_array() { fail vm.error(.Type, "expected report rows") }
@@ -116,19 +113,18 @@ priv fn sync(mut vm: hb.Vm, name: str, args: [std.json.Value]) -> hb.Value needs
         }
         "listIssues" => {
             let cursor = args[0].as_str() ?? fail vm.error(.Type, "expected cursor")
-            let ids: Vec<hb.Value> = match cursor {
-                "first" => [hb.Value.int(8), hb.Value.int(4)]
-                "p2" => [hb.Value.int(4), hb.Value.int(9), hb.Value.int(2)]
+            let ids: Vec<std.json.Value> = match cursor {
+                "first" => [std.json.Value.from_i64(8), std.json.Value.from_i64(4)]
+                "p2" => [std.json.Value.from_i64(4), std.json.Value.from_i64(9), std.json.Value.from_i64(2)]
                 _ => return hb.UNDEF
             }
-            let next = if cursor == "first" { string(mut vm, "p2")? } else { hb.NULL }
-            let list = vm.new_array(move ids)?
-            object(mut vm, [("ids", list), ("next", next)])?
+            let next: std.json.Value = if cursor == "first" { .Str { value: "p2" } } else { .Null }
+            object(mut vm, [("ids", .List { items: move ids.items }), ("next", next)])?
         }
         "inspectIssue" => {
             let id = args[0].as_i64() ?? fail vm.error(.Type, "expected issue ID")
-            let priority = match id { 4 => 3i32, 8 | 9 | 2 => 1i32, _ => return hb.UNDEF }
-            object(mut vm, [("priority", hb.Value.int(priority)), ("open", hb.Value.bool(id != 9))])?
+            let priority = match id { 4 => 3i64, 8 | 9 | 2 => 1i64, _ => return hb.UNDEF }
+            object(mut vm, [("priority", std.json.Value.from_i64(priority)), ("open", .Bool { value: id != 9 })])?
         }
         "assign" => {
             let id = args[0].as_i64() ?? fail vm.error(.Type, "expected issue ID")
@@ -157,14 +153,13 @@ priv fn reply(mut vm: hb.Vm, query: Query) -> hb.HostReply needs { Effects } fai
     match query {
         .Quote(carrier, weight) => {
             let cents = weight * (if carrier == "rail" { 45 } else { 60 })
-            let label = string(mut vm, carrier)?
-            let offer = object(mut vm, [("carrier", label), ("cents", hb.Value.int(cents.to_i32()))])?
+            let offer = object(mut vm, [("carrier", .Str { value: carrier.clone() }), ("cents", std.json.Value.from_i64(cents))])?
             Effects.emit("[\"ready\",${std.json.encode(carrier)}]")
             .Resolve(offer)
         }
         .Reserve(offer, carrier) => {
             Effects.save("shipment", offer)
-            .Resolve(string(mut vm, carrier)?)
+            .Resolve(vm.import_data(.Str { value: carrier.clone() }, hb.DataLimits {})?)
         }
         .Read(id, token) => {
             if token != "fresh" {
@@ -172,12 +167,11 @@ priv fn reply(mut vm: hb.Vm, query: Query) -> hb.HostReply needs { Effects } fai
                 let .Throw(e) = error else { fail error }
                 return .Reject(e)
             }
-            let doc = string(mut vm, id)?
-            .Resolve(object(mut vm, [("id", doc), ("revision", hb.Value.int(14))])?)
+            .Resolve(object(mut vm, [("id", .Str { value: id.clone() }), ("revision", std.json.Value.from_i64(14))])?)
         }
         .Refresh => {
             Effects.save("session", .Str { value: "fresh" })
-            .Resolve(string(mut vm, "fresh")?)
+            .Resolve(vm.import_data(.Str { value: "fresh" }, hb.DataLimits {})?)
         }
     }
 }
