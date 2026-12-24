@@ -5,7 +5,7 @@ import subprocess
 import unittest
 
 from invoices import INVOICES, MONTH, WORKER, invoice
-from parent import LINE, Reject, encode, run
+from parent import LINE, Reject, effective_limits, encode, run
 
 
 def start(body, grants=(), data=None):
@@ -84,8 +84,67 @@ class Wire(unittest.TestCase):
         repeated = start('await get(); return get();', ['get']) + encode(['resolve', 1, None]) * 32
         self.assertEqual(self.frames(repeated, 1)[-1], ['error', 'reply limit'])
 
+    def test_policy_applies_at_each_transfer_and_across_turns(self):
+        def attempt(body, policy, data=None, *replies):
+            src = 'export async function run(x){' + body + '}'
+            wire = encode(['run', ['get'], src, data, policy])
+            wire += b''.join(encode(['resolve', i, v]) for i, v in enumerate(replies, 1))
+            return self.frames(wire, 1)
+
+        call = ['call', 1, 'get', []]
+        failed = ['error', 'guest failed']
+        self.assertEqual(attempt('return get();', {'data_depth': 0}, [1]), [failed])
+        self.assertEqual(attempt('return get(1,2);', {'data_nodes': 1}), [failed])
+        self.assertEqual(attempt('await get(); return get();', {'data_bytes': 1}, None, 'π'), [call, failed])
+        self.assertEqual(attempt('await get(); return get("π");', {'data_bytes': 1}, None, 1), [call, failed])
+        self.assertEqual(attempt('return [1];', {'data_nodes': 1}), [['error', 'invalid result']])
+        self.assertEqual(attempt('return get();', {'max_calls': 0}), [['error', 'call limit']])
+        self.assertEqual(attempt('await get(); return get();', {'max_calls': 1}, None, 0), [call, ['error', 'call limit']])
+        self.assertEqual(attempt('return [get(),get()];', {'pending_calls': 1}), [failed])
+        self.assertEqual(attempt('for(let i=0;i<500;i++){} return 1;', {'steps': 100}), [['error', 'step limit']])
+        self.assertEqual(attempt('return get();', {'memory_bytes': 1}), [failed])
+
+    def test_unsupported_requirements_precede_linking(self):
+        task = {'entry': 'a', 'export': 'run', 'modules': {'a': 'import "missing"; export function run() {}'}}
+        limits = dict(max_calls=16, pending_calls=4, steps=100000, memory_bytes=16777216,
+                      native_depth=64, stack_slots=8192, data_nodes=1024, data_bytes=8192, data_depth=12)
+        for key, n in limits.items():
+            with self.subTest(key=key):
+                task['requires'] = {key: n + 1}
+                self.assertEqual(self.frames(encode(['run', [], task, None]), 1), [['error', 'requirements']])
+        task['requires'] = limits
+        self.assertEqual(self.frames(encode(['run', [], task, None]), 1), [['error', 'guest failed']])
+        for policy in [{'steps': 0}, {'max_calls': 33}, {'pending_calls': -1}, {'heap': 1024}, None]:
+            wire = encode(['run', ['get'], 'await get(); export function run(){}', None, policy])
+            self.assertEqual(self.frames(wire, 1), [['error', 'invalid policy']])
+
 
 class Parent(unittest.IsolatedAsyncioTestCase):
+    async def test_host_can_authorize_a_seventeenth_call_before_any_write(self):
+        writes = []
+
+        async def save(i):
+            writes.append(i)
+            return i
+
+        task = {'entry': 'app', 'export': 'run', 'requires': {'max_calls': 17}, 'modules': {
+            'init': 'await save(0)',
+            'app': '''import './init'; export async function run() {
+                for (let i=1; i<16; i++) await save(i);
+                return save(16);
+            }''',
+        }}
+        defaults = await effective_limits(WORKER)
+        self.assertEqual((defaults['max_calls'], defaults['pending_calls']), (16, 4))
+        with self.assertRaisesRegex(RuntimeError, '^requirements$'):
+            await run(WORKER, task, None, {'save': save})
+        self.assertEqual(writes, [])
+        policy = {'max_calls': 17}
+        self.assertEqual(await effective_limits(WORKER, policy=policy), defaults | policy)
+        self.assertEqual(await run(WORKER, task, None, {'save': save}, policy=policy), 16)
+        self.assertEqual(writes, list(range(17)))
+        self.assertEqual((await effective_limits(WORKER, policy={'max_calls': 1}))['pending_calls'], 1)
+
     async def test_invoice_data_and_write_grant_live_in_python(self):
         reports = {}
         self.assertEqual(await invoice(MONTH, INVOICES, reports), {'saved': 2, 'net': 6025})

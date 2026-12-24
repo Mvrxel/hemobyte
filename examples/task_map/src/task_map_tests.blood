@@ -44,3 +44,32 @@ test "bound module count and aggregate decoded UTF-8 bytes independently" {
         assert Task.parse(std.json.ObjectBuilder.finish(move spec)).is_some() == allowed
     }
 }
+
+test "requirements are sparse minima, not overrides or narrowed host values" {
+    let prefix = r#"{"entry":"a","export":"run","modules":{"a":""},"requires":"#
+    for text in ["null", "[]", r#"{"calls":1}"#, r#"{"steps":-1}"#, r#"{"steps":1.0}"#,
+                 r#"{"steps":1e2}"#, r#"{"steps":true}"#, r#"{"steps":2,"steps":1}"#,
+                 r#"{"steps":18446744073709551616}"#, r#"{},"requires":{}"#] {
+        assert Task.parse(std.json.Value.parse("$prefix$text}")?).is_none()
+    }
+    let .Some(task) = Task.parse(std.json.Value.parse("$prefix{\"pending_calls\":4294967297}}")?) else { assert false; return }
+    assert !CEILING.covers(task.required)
+    assert task.required.steps == 0 && task.required.pending_calls == 4294967297
+}
+
+test "effective limits cannot accidentally uncap fuel, truncate counts or overstate concurrency" {
+    for text in [r#"{"steps":0}"#, r#"{"memory_bytes":0}"#, r#"{"stack_slots":1023}"#,
+                 r#"{"data_nodes":4294967297}"#, r#"{"data_depth":13}"#, r#"{"data_bytes":8193}"#,
+                 r#"{"native_depth":65}"#, r#"{"max_calls":33}"#, r#"{"pending_calls":9}"#] {
+        let .Some(p) = CEILING.overlay(std.json.Value.parse(text)?) else { assert false; return }
+        assert p.effective().is_none()
+    }
+    for n in [0u64, 1, 8, 9, 32] {
+        let host = CEILING
+        host.max_calls = n
+        let .Some(p) = host.effective() else { assert false; return }
+        assert p.max_calls == n && p.pending_calls == std.num.min(n, 8u64)
+        assert p.covers(RunPolicy { max_calls: n, pending_calls: p.pending_calls })
+        assert !p.covers(RunPolicy { pending_calls: p.pending_calls + 1 })
+    }
+}

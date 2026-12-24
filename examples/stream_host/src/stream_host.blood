@@ -2,7 +2,6 @@
 namespace stream_host
 
 priv const LINE: u64 = 65536
-priv const DATA: hb.DataLimits = hb.DataLimits { nodes: 1024, bytes: 8192, depth: 12 }
 priv enum Failure { Error(str) }
 
 // A read may include the next reply, or end in the middle of a UTF-8 character.
@@ -12,7 +11,7 @@ priv fn receive(mut buf: std.bytes.Bytes) -> std.json.Value needs { std.sys.Stdi
         while at < buf.len() {
             if buf.view_of()[at] == '\n' {
                 // Count the envelope and the root container in addition to the data edges.
-                let opts = std.json.ParseOptions { max_depth: DATA.depth.to_u64() + 2, surrogates: .Reject }
+                let opts = std.json.ParseOptions { max_depth: taskmap.CEILING.data_depth + 2, surrogates: .Reject }
                 let doc = std.json.Doc.parse_bytes_with(buf.view_of()[0..at], opts) catch { _ => fail Failure.Error("invalid JSON") }
                 let frame = doc.to_value()
                 buf.consume(at + 1)
@@ -52,7 +51,7 @@ priv fn grants(value: std.json.Value) -> Vec<hb.AgentTool> fails { Failure } {
 priv struct Request { tool: u32, ticket: hb.HostTicket, args: str }
 priv service Outbox { fn take() -> Vec<Request> }
 
-priv layer Remote(task: taskmap.Task): hb.Host, Outbox {
+priv layer Remote(task: taskmap.Task, data: hb.DataLimits): hb.Host, Outbox {
     let queue: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new(Vec.new<Request>())
     fn take() -> Vec<Request> { queue.with { mut q => std.mem.take(mut q) } }
     fn now_ms() -> f64 { 0.0 }
@@ -61,7 +60,7 @@ priv layer Remote(task: taskmap.Task): hb.Host, Outbox {
     fn write(_stream: u8, _bytes: [u8]) {}   // Guest print cannot forge a protocol line.
 
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
-        let args = vm.snapshot_args(c, DATA)?
+        let args = vm.snapshot_args(c, data)?
         let (promise, ticket) = vm.host_pending()?
         queue.with { mut q => q.push(Request { tool: id, ticket, args: std.json.encode(args) }) }
         promise
@@ -71,20 +70,31 @@ priv layer Remote(task: taskmap.Task): hb.Host, Outbox {
 priv fn serve() needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     let .List { items } = receive(mut buf)? else { fail Failure.Error("expected run") }
-    if items.len() != 4 || items.get(0).as_str() != .Some("run") { fail Failure.Error("expected run") }
+    let query = items.len() == 2 && items.get(0).as_str() == .Some("limits")
+    if !query && ((items.len() != 4 && items.len() != 5) || items.get(0).as_str() != .Some("run")) {
+        fail Failure.Error("expected run")
+    }
+    let host = taskmap.CEILING
+    host.max_calls = 16
+    host.pending_calls = 4
+    if items.len() != 4 {
+        host = host.overlay(items.get(items.len() - 1)) ?? fail Failure.Error("invalid policy")
+    }
+    let policy = host.effective() ?? fail Failure.Error("invalid policy")
+    if query { send("[\"done\",${std.json.encode(policy)}]")?; return }
     let tools = grants(items.get(1))?
     let task = match items.get(2).as_str() {
         .Some(src) => taskmap.Task.single(std.bytes.of_str(src), "guest.mjs", "run")
         .None => taskmap.Task.parse(items.get(2)) ?? fail Failure.Error("invalid module map")
     }
-    provide { Remote(task) } {
-        let limits = hb.Limits { memory_bytes: 16777216, stack_slots: 8192, native_depth: 64, steps: 100000, pending_calls: 4 }
-        let run = hb.AgentRun.start_module(limits, 16, tools, task.source(), task.entry, task.export_name, items.get(3), DATA)
-        drive(move run, tools, mut buf)?
+    let data = policy.data()
+    provide { Remote(task, data) } {
+        let run = task.start(policy, tools, items.get(3)) ?? fail Failure.Error("requirements")
+        drive(move run, tools, data, mut buf)?
     }
 }
 
-priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], mut buf: std.bytes.Bytes) needs { std.sys.Stdio, hb.Host, Outbox } fails { Failure, std.sys.IoError } {
+priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits, mut buf: std.bytes.Bytes) needs { std.sys.Stdio, hb.Host, Outbox } fails { Failure, std.sys.IoError } {
     let live: Map<u64, hb.HostTicket> = Map.new()
     let issued = 0u64
     let replies = 0u32
@@ -122,16 +132,16 @@ priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], mut buf: std.bytes.B
                 // Ignore an already answered ID even if the VM has since reused its ticket slot.
                 let .Some(ticket) = live.remove(id) else { continue }
                 let result = try run.settle(ticket) { mut vm => try {
-                    let v = vm.import_data(fields.get(2), DATA)?
+                    let v = vm.import_data(fields.get(2), data)?
                     if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
                 } }
                 if result.is_err() { fail Failure.Error("invalid ticket") }
             }
         }
     }
-    let result = run.finish { mut vm, answer => try vm.snapshot_data(answer, DATA) }
-    let .Some(.Ok(data)) = result else { fail Failure.Error("invalid result") }
-    send("[\"done\",${data.encode()}]")?
+    let result = run.finish { mut vm, answer => try vm.snapshot_data(answer, data) }
+    let .Some(.Ok(value)) = result else { fail Failure.Error("invalid result") }
+    send("[\"done\",${value.encode()}]")?
 }
 
 pub fn main() -> u8 {

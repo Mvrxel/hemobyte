@@ -137,6 +137,57 @@ static void modules(void) {
     CHECK(hb_release(h));
 }
 
+static void policy(void) {
+    taskmap_RunPolicy p = hb_default_policy();
+    CHECK(p.max_calls == 32 && p.pending_calls == 8 && p.steps == 100000);
+    CHECK(p.memory_bytes == 16777216 && p.stack_slots == 8192 && p.native_depth == 64);
+    CHECK(p.data_nodes == 1024 && p.data_bytes == 8192 && p.data_depth == 12);
+
+    /* An imported module would write before the entry function ever runs. */
+    const char task[] = "{\"entry\":\"app\",\"export\":\"run\",\"requires\":{\"max_calls\":2},\"modules\":{"
+        "\"init\":\"await save(1)\",\"app\":\"import './init'; export function run(){return save(2)}\"}}";
+    p.max_calls = 1;
+    uint64_t h = hb_start_task_with_policy(BYTES(task), BYTES("null"), BYTES("[\"save\"]"), &p);
+    CHECK(h != 0);
+    taskmap_RunPolicy used = hb_effective_limits(h);
+    CHECK(used.max_calls == 1 && used.pending_calls == 1);
+    expect(h, hbc_Kind_Failed, "requirements", "\"\"");
+    expect(h, hbc_Kind_Closed, "", "");
+    CHECK(hb_release(h));
+    CHECK(hb_effective_limits(h).steps == 0);
+
+    p.max_calls = 2;
+    h = hb_start_task_with_policy(BYTES(task), BYTES("null"), BYTES("[\"save\"]"), &p);
+    CHECK(h != 0);
+    p.max_calls = 0;
+    CHECK(hb_effective_limits(h).max_calls == 2);
+    uint32_t id = expect(h, hbc_Kind_Call, "save", "[1]");
+    CHECK(hb_reply(h, id, false, BYTES("null")));
+    id = expect(h, hbc_Kind_Call, "save", "[2]");
+    CHECK(hb_reply(h, id, false, BYTES("42")));
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(hb_release(h));
+
+    const char src[] = "export default () => ask().then(() => ask('π'))";
+    h = hb_start_with_policy(BYTES(src), BYTES("0"), BYTES("[\"ask\"]"), &p);
+    CHECK(h != 0);
+    expect(h, hbc_Kind_Failed, "call_limit", "\"\"");
+    CHECK(hb_release(h));
+    p.max_calls = 2;
+    p.data_bytes = 1;
+    h = hb_start_with_policy(BYTES(src), BYTES("0"), BYTES("[\"ask\"]"), &p);
+    CHECK(h != 0);
+    id = expect(h, hbc_Kind_Call, "ask", "[]");
+    CHECK(hb_reply(h, id, false, BYTES("1")));
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+    p.steps = 0;
+    CHECK(!hb_start_with_policy(BYTES(src), BYTES("0"), BYTES("[]"), &p));
+    p.steps = 100;
+    p.pending_calls = UINT64_MAX;
+    CHECK(!hb_start_task_with_policy(BYTES(task), BYTES("0"), BYTES("[]"), &p));
+}
+
 int main(void) {
     CHECK(blood_thread_enter() == 0);
     CHECK(!hb_start(BYTES(""), BYTES("x"), BYTES("[]")));
@@ -147,6 +198,7 @@ int main(void) {
     settle();
     cancelled_and_stale();
     modules();
+    policy();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));

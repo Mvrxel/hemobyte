@@ -1,0 +1,69 @@
+namespace taskmap
+
+/// The host chooses the budget. Task requirements use the same units, with
+/// missing fields set to zero. Keep wire values wide until after validation.
+@repr(C)
+@derive(std.Json)
+pub struct RunPolicy {
+    max_calls: u64 = 0, pending_calls: u64 = 0, steps: u64 = 0
+    memory_bytes: u64 = 0, stack_slots: u64 = 0, native_depth: u64 = 0
+    data_nodes: u64 = 0, data_bytes: u64 = 0, data_depth: u64 = 0
+}
+
+/// The adapters' shared envelope. Data must fit one escaped pipe frame.
+pub const CEILING: RunPolicy = RunPolicy {
+    max_calls: 32, pending_calls: 8, steps: 100_000
+    memory_bytes: 16_777_216, stack_slots: 8192, native_depth: 64
+    data_nodes: 1024, data_bytes: 8192, data_depth: 12
+}
+
+pub fn RunPolicy.overlay(base: RunPolicy, fields: std.json.Value) -> Option<RunPolicy> {
+    let .Object { keys, values } = fields else { return .None }
+    if keys.len() > 9 || keys.len() != values.len() { return .None }
+    let p = base.clone()
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !seen.insert(key.clone()) { return .None }
+        let n = values.get(i).as_u64()?
+        match key {
+            "max_calls" => { p.max_calls = n }
+            "pending_calls" => { p.pending_calls = n }
+            "steps" => { p.steps = n }
+            "memory_bytes" => { p.memory_bytes = n }
+            "stack_slots" => { p.stack_slots = n }
+            "native_depth" => { p.native_depth = n }
+            "data_nodes" => { p.data_nodes = n }
+            "data_bytes" => { p.data_bytes = n }
+            "data_depth" => { p.data_depth = n }
+            _ => return .None
+        }
+    }
+    .Some(move p)
+}
+
+fn RunPolicy.covers(p: RunPolicy, need: RunPolicy) -> bool {
+    p.max_calls >= need.max_calls && p.pending_calls >= need.pending_calls && p.steps >= need.steps &&
+    p.memory_bytes >= need.memory_bytes && p.stack_slots >= need.stack_slots && p.native_depth >= need.native_depth &&
+    p.data_nodes >= need.data_nodes && p.data_bytes >= need.data_bytes && p.data_depth >= need.data_depth
+}
+
+pub fn RunPolicy.effective(p: RunPolicy) -> Option<RunPolicy> {
+    // Zero steps/heap means unlimited to the VM. It starts with 1024 stack slots.
+    if !CEILING.covers(p) || p.steps == 0 || p.memory_bytes == 0 || p.stack_slots < 1024 { return .None }
+    let result = p.clone()
+    result.pending_calls = std.num.min(p.max_calls, p.pending_calls)
+    .Some(move result)
+}
+
+pub fn RunPolicy.data(p: RunPolicy) -> hb.DataLimits {
+    hb.DataLimits { nodes: p.data_nodes.to_u32(), bytes: p.data_bytes, depth: p.data_depth.to_u32() }
+}
+
+/// Admit the task before creating a realm or linking even the first dependency.
+pub fn Task.start(t: Task, policy: RunPolicy, tools: [hb.AgentTool], input: std.json.Value) -> Option<hb.AgentRun> needs { hb.Host } {
+    if !policy.covers(t.required) { return .None }
+    let limits = hb.Limits { steps: policy.steps, memory_bytes: policy.memory_bytes, stack_slots: policy.stack_slots,
+                             native_depth: policy.native_depth.to_u32(), pending_calls: policy.pending_calls.to_u32() }
+    .Some(hb.AgentRun.start_module(limits, policy.max_calls.to_u32(), tools, t.source(), t.entry, t.export_name, input, policy.data()))
+}

@@ -36,6 +36,24 @@ worker  ["done",42]
 
 ## Limits and tradeoffs
 
-Each run allows 16 calls, four pending tickets, 100,000 VM steps, 16 MiB of VM heap, 8,192 stack slots and native depth 64. Input, each argument list, each reply and the answer each get 1,024 data nodes, 8,192 bytes of keys, strings and number spellings, and 12 levels below the root. Use plain JSON data and finite numbers. Send precise large identifiers as strings. Incoming records have null prototypes. The VM limit does not bound total process memory. Use OS isolation for untrusted workloads.
+The parent can pass `policy={"max_calls": 17}` to `run` or inspect all nine limits with `await effective_limits(executable, policy=policy)`. Only the parent chooses this optional fifth run-frame item. The query sends `["limits", policy]` without a task and receives `["done", limits]`.
+
+A module map can declare minimum needs with `"requires":{"max_calls":17}` alongside `entry`, `export` and `modules`. The default worker rejects this example with `RuntimeError("requirements")` before linking or dispatching a tool. A host that authorizes 17 calls can run it. Requirements never change the budget. A task that understates its needs can still fail after earlier writes.
+
+Both objects accept any subset of these unsigned integer fields. Unknown and duplicate fields fail. The [C adapter](../c_host/README.md#set-limits-before-starting) defaults to the shared maximum in every row.
+
+| Field | Python default | Shared maximum |
+| --- | ---: | ---: |
+| `max_calls` | 16 | 32 |
+| `pending_calls` | 4 | 8 |
+| `steps` | 100,000 | 100,000 |
+| `memory_bytes` | 16,777,216 | 16,777,216 |
+| `stack_slots` | 8,192 | 8,192 |
+| `native_depth` | 64 | 64 |
+| `data_nodes` | 1,024 | 1,024 |
+| `data_bytes` | 8,192 | 8,192 |
+| `data_depth` | 12 | 12 |
+
+The host must allow at least one step, one heap byte and 1,024 stack slots. Zero calls disables tools. Effective pending calls cannot exceed total calls. Input, each argument list, each reply and the answer each get a fresh data budget. Bytes count UTF-8 keys, strings and number spellings. Depth counts edges below the root. Use plain JSON data and finite numbers. Send precise large identifiers as strings. Incoming records have null prototypes. The VM heap limit does not bound total process memory. Use OS isolation for untrusted workloads.
 
 Lines are easy to inspect and replay without a framing library. They require escaping, a bounded line scan and JSON conversion on each side. A binary length prefix lets the receiver check a declared size before reading the payload. This example does not multiplex runs, reuse workers, transport raw bytes or provide durable delivery.

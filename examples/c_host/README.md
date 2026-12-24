@@ -22,6 +22,12 @@ Call `blood_thread_enter()` first. Check `blood_last_trap_code()` immediately af
 2. `hb_next` copies a UTF-8 name and a JSON payload into caller-owned buffers. Lengths count bytes, without terminators. If either buffer is too short, neither changes and the message stays queued. Pass `(NULL, 0)` for both buffers to query sizes.
 3. `Call` carries a tool name, an argument array and a session-local call ID. Authorize each request in the host. Use `hb_reply` once with that ID, a rejection flag and a JSON value. Replies can arrive in any order. `Waiting` means a reply is needed before more work can run.
 4. `Done` carries the result. `Failed` carries a failure code and a JSON string. The next read returns `Closed`. `hb_cancel` discards a waiting run and queues `Failed` with code `cancelled`. The host still owns any work it dispatched.
-5. `hb_release` drops the session, even while waiting. Stale or wrong-thread handles return `Invalid` from `hb_next` and false from the other operations.
+5. `hb_release` drops the session, even while waiting. Stale or wrong-thread handles return `Invalid` from `hb_next`, zeroed limits from `hb_effective_limits` and false from reply, cancellation and release.
 
-Start and reply pump jobs synchronously under fixed engine limits. Cancellation works between calls. Use a separate process if you need fault isolation or a hard deadline.
+Start and reply pump jobs synchronously. Cancellation works between calls. Use a separate process if you need fault isolation or a hard deadline.
+
+## Set limits before starting
+
+`taskmap_RunPolicy p = hb_default_policy();` gives the C defaults and shared adapter ceilings. Lower fields such as `p.max_calls = 16; p.pending_calls = 4;` to match [Python's defaults](../stream_host/README.md#limits-and-tradeoffs). Pass `&p` as the last argument to `hb_start_with_policy` or `hb_start_task_with_policy`. The session copies the policy. `hb_effective_limits(handle)` reports the limits, including pending calls capped at total calls, without consuming an event. Invalid policies return a zero handle.
+
+A task can declare minima such as `"requires":{"max_calls":17}` alongside `entry`, `export` and `modules`. A valid task that needs more than the host allows produces `Failed` with code `requirements` before linking, even if a dependency would issue a call at top level. The task cannot grant itself limits. Runtime limits still apply if it underestimates its needs.

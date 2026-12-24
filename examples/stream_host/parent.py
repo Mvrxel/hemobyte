@@ -5,6 +5,7 @@ from asyncio.subprocess import PIPE
 from contextlib import suppress
 
 LINE = 65536
+DEFAULT_CALLS = 16
 
 
 class Reject(Exception):
@@ -29,7 +30,7 @@ async def answer(writer, number, tool, args):
         await writer.drain()
 
 
-async def exchange(worker, grants):
+async def exchange(worker, grants, max_calls=DEFAULT_CALLS):
     tasks = []
     async with asyncio.TaskGroup() as group:
         while True:
@@ -38,7 +39,7 @@ async def exchange(worker, grants):
                 raise ValueError('missing or oversized worker frame')
             match json.loads(line.decode()):
                 case ['call', number, str(name), list(args)] if (
-                    type(number) is int and number == len(tasks) + 1 <= 16 and name in grants
+                    type(number) is int and number == len(tasks) + 1 <= max_calls and name in grants
                 ):
                     tasks.append(group.create_task(answer(worker.stdin, number, grants[name], args)))
                 case ['done' | 'error' as outcome, value]:
@@ -57,16 +58,31 @@ async def exchange(worker, grants):
     return value
 
 
-async def run(executable, source, input_data, grants, *, timeout=5):
-    """Grant only these async functions. The guest cannot change the dispatch table."""
+async def run(executable, source, input_data, grants, *, timeout=5, policy=None):
+    """The trusted parent sets policy and grants. A module map can only declare minima."""
     grants = dict(grants)
-    start = encode(['run', list(grants), source, input_data])
+    return await _request(executable, ['run', list(grants), source, input_data], grants, policy, timeout)
+
+
+async def effective_limits(executable, *, policy=None, timeout=5):
+    """Ask this worker for the effective limits without loading a task."""
+    return await _request(executable, ['limits'], {}, {} if policy is None else policy, timeout)
+
+
+async def _request(executable, frame, grants, policy, timeout):
+    max_calls = DEFAULT_CALLS
+    if policy is not None:
+        if not isinstance(policy, dict):
+            raise TypeError('policy must be a dictionary')
+        frame.append(policy)
+        max_calls = policy.get('max_calls', DEFAULT_CALLS)
+    start = encode(frame)
     async with asyncio.timeout(timeout):
         worker = await asyncio.create_subprocess_exec(executable, stdin=PIPE, stdout=PIPE, env={}, limit=LINE)
         try:
             worker.stdin.write(start)
             await worker.stdin.drain()
-            return await exchange(worker, grants)
+            return await exchange(worker, grants, max_calls)
         finally:
             worker.stdin.close()
             if worker.returncode is None:
