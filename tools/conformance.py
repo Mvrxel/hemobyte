@@ -299,6 +299,9 @@ class Runner:
                 if before not in text:
                     raise Problem('harness/sta.js changed: update the Test262Error override')
                 text = text.replace(before, b'  this.name = "Test262Error";\n' + before)
+            if name == 'sm/non262-strict-shell.js':
+                # Its direct evals must stay sloppy even when "use strict" starts the generated script.
+                text = b'(0, eval)(' + json.dumps(text.decode()).encode() + b');'
             parts.append(text)
         return b'\n'.join(parts) + b'\n'
 
@@ -373,6 +376,9 @@ def main():
     started = time.monotonic()
     revisions = {name: revision(name, wanted) for name, wanted in config['revisions'].items()}
     files, fixtures = expand(options.tests, config)
+    output = options.json or ROOT / 'build/conformance' / f'{options.engine.name}.{"+".join(options.tests).replace("/", "_")}.json'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.unlink(missing_ok=True)  # an interrupted run must not leave an older report behind
     scratch = Path(tempfile.mkdtemp(prefix='conformance.'))
     try:
         runner = Runner(engine, options.timeout, scratch, config['quickjs'])
@@ -390,8 +396,6 @@ def main():
         'references': revisions, 'summary': summary, 'seconds': round(time.monotonic() - started, 1),
         'not_tests': [identity(path) for path in fixtures],
     }
-    output = options.json or ROOT / 'build/conformance' / f'{options.engine.name}.{"+".join(options.tests).replace("/", "_")}.json'
-    output.parent.mkdir(parents=True, exist_ok=True)
     with output.open('w') as file:  # one result on each line, so two reports can be compared with diff
         file.write(json.dumps(report, indent=1)[:-2] + ',\n "results": [\n')
         file.write(',\n'.join('  ' + json.dumps(result) for result in results) + '\n ]\n}\n')

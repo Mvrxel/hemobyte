@@ -63,6 +63,19 @@ The begin marker separates error phases. A `parse` or `resolution` error must co
 - An unhandled promise rejection is not a test262 failure, although both QuickJS shells exit 1 for it.
 - `bjson.so` is not built, so `test_bjson.js` is unsupported.
 
+## Checked against QuickJS's own runner
+
+QuickJS's `run-test262` executes test262 in one process through the C API, with `Temporal`, `Intl` and `$262` enabled. Both runners covered every test on the pinned revisions on December 24, 2026. `run-test262` skips the strict run of a test whose sloppy run failed.
+
+| Engine | Pass | Fail | Unsupported | Crash | Timeout | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qjs`, all of test262 | 85,553 | 9,995 | 8,422 | 0 | 0 | 103,970 |
+| `qjs --experimental` wrapper, Temporal and Intl | 16,041 | 66 | 22 | 0 | 0 | 16,129 |
+
+The wrapper run agrees with `run-test262` on every result both runners judged. In the plain run, tests of the disabled `Temporal` account for 9,250 of the 9,259 disagreements. The other nine are also differences in the shell: `qjs` rejects unknown import attributes with a `TypeError` (eight tests), and one test skips itself without `Intl`.
+
+`run-test262` does not check the error phase, so the deliberate failures in [controls](../tests/conformance/controls) cover that instead.
+
 ## Results file
 
 The default is `build/conformance/ENGINE.SELECTION.json`. It records the engine's SHA-256, detected host features, reference revisions and a summary. `results` holds one object on each line with `test`, `mode`, `outcome` and `reason`. Results are sorted and contain no timings, so `diff` compares two engines or two runs.
