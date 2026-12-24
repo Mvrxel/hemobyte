@@ -1,0 +1,250 @@
+/// QuickJS std output. Format and pad bytes, not JS code units. Never pass a
+/// guest-controlled format or a variadic argument list to the host's libc.
+namespace shell
+
+// Prepay bulk work before flattening a rope or expanding a field. Allow room
+// for UTF-8, the growing output buffer and conversion back to a JS string.
+priv fn print_work(mut vm: hb.Vm, n: u64) fails { hb.Stop } {
+    let cost = n / 64
+    if cost > vm.fuel { fail hb.Stop.Halt(.Steps) }
+    vm.fuel -= cost
+    if !vm.heap.fits(8 * n) { fail vm.error(.Internal, "out of memory") }
+}
+
+priv fn print_bytes(mut vm: hb.Vm, arg: hb.Value) -> Vec<u8> needs { hb.Host } fails { hb.Stop } {
+    let s = vm.to_string(arg)?
+    print_work(mut vm, vm.heap.text_len(s))?
+    let b = std.bytes.Bytes.new()
+    vm.text(s).push_utf8(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn standard_print(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host } fails { hb.Stop } {
+    if id == PUTS {
+        // puts streams arguments in order. printf writes only after every conversion succeeds.
+        for i in 0u32..c.argc { hb.Host.write(1, print_bytes(mut vm, vm.arg(c, i))?) }
+        return hb.UNDEF
+    }
+    let out: Vec<u8> = []
+    if c.argc != 0 {
+        let fmt = print_bytes(mut vm, vm.arg(c, 0))?
+        print_format(mut vm, c, fmt, id == SPRINTF, mut out)?
+    }
+    if id == PRINTF {
+        hb.Host.write(1, out)
+        return hb.Value.int(out.len().to_i32())
+    }
+    if std.bytes.is_ascii(out) { return vm.new_text(.Latin1(move out))? }
+    let text = hb.Text.from_utf8(out) catch { _ => {
+        // Only lone surrogates require WTF-8; normal text keeps its compact representation.
+        let units = std.utf16.wtf8_to_utf16(out) catch { _ => fail hb.Stop.Halt(.Internal) }
+        hb.Text.Utf16(move units)
+    } }
+    vm.new_text(move text)?
+}
+
+priv struct PrintSpec {
+    kind: u8 = 0, wide: bool = false, left: bool = false, zero: bool = false, alt: bool = false
+    sign: u8 = 0, width: u64 = 0, precision: i64 = -1, negative_star: bool = false
+    grouping: bool = false, overlong: bool = false
+}
+
+priv fn next_arg(mut vm: hb.Vm, c: hb.Call, mut index: u32) -> hb.Value fails { hb.Stop } {
+    if index >= c.argc { fail vm.error(.Reference, "missing argument for conversion specifier") }
+    index += 1
+    vm.arg(c, index - 1)
+}
+
+priv fn invalid_format(mut vm: hb.Vm) -> hb.Stop { vm.error(.Type, "invalid conversion specifier in format string") }
+
+// The reference expands each star into decimal digits in a 32-byte buffer.
+priv fn print_size(mut vm: hb.Vm, c: hb.Call, mut arg: u32, fmt: [u8], mut i: u64, mut size: u64) -> i64 needs { hb.Host } fails { hb.Stop } {
+    if i < fmt.len() && fmt[i] == '*' {
+        i += 1
+        let v = next_arg(mut vm, c, mut arg)?
+        let n = hb.to_int32(vm.to_number(v)?)
+        size += "$n".len()
+        return n.to_i64()
+    }
+    let n = 0i64
+    while i < fmt.len() && fmt[i] >= '0' && fmt[i] <= '9' {
+        if size >= 31 { fail invalid_format(mut vm) }
+        n = std.num.min(2147483648i64, n * 10 + (fmt[i] - '0').to_i64())
+        i += 1
+        size += 1
+    }
+    n
+}
+
+priv fn print_spec(mut vm: hb.Vm, c: hb.Call, mut arg: u32, fmt: [u8], mut i: u64) -> PrintSpec needs { hb.Host } fails { hb.Stop } {
+    let s = PrintSpec {}
+    let size = 1u64
+    while i < fmt.len() {
+        match fmt[i] {
+            '0' => s.zero = true
+            '-' => s.left = true
+            '+' => s.sign = '+'
+            ' ' => { if s.sign == 0 { s.sign = ' ' } }
+            '#' => s.alt = true
+            39 => s.grouping = true // no grouping in the C locale
+            _ => break
+        }
+        if size >= 31 { fail invalid_format(mut vm) }
+        size += 1
+        i += 1
+    }
+    let w = print_size(mut vm, c, mut arg, fmt, mut i, mut size)?
+    if w < 0 { s.left = true }
+    if w == 0 && fmt[i - 1] == '*' { s.zero = true }
+    s.width = w.abs().to_u64()
+    if i < fmt.len() && fmt[i] == '.' {
+        if size >= 31 { fail invalid_format(mut vm) }
+        size += 1
+        i += 1
+        s.precision = print_size(mut vm, c, mut arg, fmt, mut i, mut size)?
+        s.negative_star = s.precision < 0
+    }
+    if i < fmt.len() && fmt[i] == 'l' { s.wide = true; i += 1 }
+    if i == fmt.len() || size >= 31 { fail invalid_format(mut vm) }
+    s.kind = fmt[i]
+    i += 1
+    match s.kind {
+        'i' | 'd' | 'u' | 'o' | 'x' | 'X' => s.overlong = s.wide && size >= 29
+        's' | 'c' | '%' | 'a' | 'A' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' => s.wide = false
+        _ => fail invalid_format(mut vm)
+    }
+    s
+}
+
+priv fn print_format(mut vm: hb.Vm, c: hb.Call, fmt: [u8], as_text: bool, mut out: Vec<u8>) needs { hb.Host } fails { hb.Stop } {
+    // Reserve the format and four bytes per output byte across reentrant
+    // conversions: growing Vec capacity plus space for the final UTF-16 text.
+    let limit = vm.heap.limit
+    defer { vm.heap.limit = limit }
+    vm.heap.limit -= fmt.len()
+    let i = 0u64
+    let arg = 1u32
+    while i < fmt.len() {
+        let end = std.bytes.find(fmt, i, fmt.len(), b"%")
+        print_work(mut vm, end - i)?
+        out.push_bytes(fmt[i..end])
+        vm.heap.limit -= 4 * (end - i)
+        if end == fmt.len() { break }
+        i = end + 1
+        vm.tick()?
+        let s = print_spec(mut vm, c, mut arg, fmt, mut i)?
+        let before = out.len()
+        if s.kind == '%' { out.push_byte('%') }
+        else {
+            let v = next_arg(mut vm, c, mut arg)?
+            if s.kind == 'c' { print_char(mut vm, v, mut out)? }
+            else { print_field(mut vm, s, v, as_text, mut out)? }
+        }
+        let added = 4 * (out.len() - before)
+        if !vm.heap.fits(added) { fail vm.error(.Internal, "out of memory") }
+        vm.heap.limit -= added
+    }
+}
+
+priv fn print_char(mut vm: hb.Vm, v: hb.Value, mut out: Vec<u8>) needs { hb.Host } fails { hb.Stop } {
+    let cp = 0u32
+    if v.is_str() {
+        print_work(mut vm, vm.heap.text_len(v))?
+        let t = vm.text(v)
+        if t.len() > 0 { cp = t.unit(0).to_u32() }
+        if t.len() > 1 && std.utf16.is_high_surrogate(t.unit(0)) && std.utf16.is_low_surrogate(t.unit(1)) {
+            cp = std.utf16.surrogate_scalar(t.unit(0), t.unit(1))
+        }
+    } else { cp = hb.to_int32(vm.to_number(v)?).to_u32() }
+    if cp >= 0xd800 && cp <= 0xdfff { std.utf16.utf16_to_wtf8_into([cp.to_u16()], mut out) }
+    else { let _ = out.push_scalar(if cp > 0x10ffff { 0xfffd } else { cp }) }
+}
+
+priv fn print_integer(mut vm: hb.Vm, v: hb.Value) -> u64 needs { hb.Host } fails { hb.Stop } {
+    if v.is_big() { return vm.heap.big(v).to_u64_wrapping() }
+    let x = vm.to_number(v)?
+    if !x.is_finite() { return 0 }
+    let n = (x.abs() % 18_446_744_073_709_551_616.0).to_u64()
+    if x < 0.0 { 0u64.wrapping_sub(n) } else { n }
+}
+
+// Both Linux pins expand negative * precision literally before formatting.
+priv fn negative_precision(s: PrintSpec, mut out: Vec<u8>) {
+    out.push_byte('%')
+    if s.alt { out.push_byte('#') }
+    if s.grouping { out.push_byte(39) }
+    if s.sign != 0 { out.push_byte(s.sign) }
+    if s.left { out.push_byte('-') } else if s.zero { out.push_byte('0') }
+    if s.width > 0 { out.push_u64(s.width) }
+    out.push_str(".0")
+    out.push_i64(s.precision)
+    if s.wide { out.push_str("ll") }
+    out.push_byte(s.kind)
+}
+
+priv fn print_field(mut vm: hb.Vm, s: PrintSpec, v: hb.Value, as_text: bool, mut out: Vec<u8>) needs { hb.Host } fails { hb.Stop } {
+    let digits: Vec<u8> = []
+    let prefix: Vec<u8> = []
+    let zeros = 0u64
+    let partial = false
+    let zero_pad = s.zero && !s.left
+    let precision = std.num.max(s.precision, 0i64).to_u64()
+    let k = std.text.ascii_lower(s.kind)
+    if k == 's' {
+        digits = print_bytes(mut vm, v)?
+        let max = if s.precision < 0 { digits.len() } else { std.num.min(precision, digits.len()) }
+        let end = std.bytes.find(digits, 0, max, b"\0")
+        partial = as_text && end < digits.len() && digits[end] & 0xc0 == 0x80
+        digits.truncate(end)
+        zero_pad = false
+    } else if k == 'd' || k == 'i' || k == 'o' || k == 'x' || k == 'u' {
+        let n = print_integer(mut vm, v)?
+        // QuickJS checks room for the extra 'll' only after coercing the integer.
+        if s.overlong { fail invalid_format(mut vm) }
+        let signed = k == 'i' || k == 'd'
+        if !s.wide { n = if signed { n.to_i32().to_i64().to_u64() } else { n.to_u32().to_u64() } }
+        if signed && n.to_i64() < 0 { prefix.push_byte('-'); n = 0u64.wrapping_sub(n) }
+        else if signed && s.sign != 0 { prefix.push_byte(s.sign) }
+        if s.alt && k == 'x' && n != 0 { prefix.push_byte('0'); prefix.push_byte(s.kind) }
+        let radix: u32 = if k == 'x' { 16 } else if k == 'o' { 8 } else { 10 }
+        if n != 0 || s.precision != 0 {
+            digits = std.bytes.of_str(std.bigint.BigInt.from_u64(n).to_str_radix(radix))
+            if s.kind == 'X' { for i in 0..digits.len() { digits[i] = std.text.ascii_upper(digits[i]) } }
+        }
+        if precision > digits.len() { zeros = precision - digits.len() }
+        if k == 'o' && s.alt && zeros == 0 && (digits.is_empty() || digits[0] != '0') { zeros = 1 }
+        if s.precision >= 0 { zero_pad = false }
+    } else {
+        let x = vm.to_number(v)?
+        // Bellard's pinned build canonicalizes NaN with the sign bit set.
+        if x.to_bits() >> 63 != 0 || x.is_nan() { prefix.push_byte('-') }
+        else if s.sign != 0 { prefix.push_byte(s.sign) }
+        if !x.is_finite() {
+            zero_pad = false
+            digits.push_str(if x.is_nan() { "nan" } else { "inf" })
+        } else {
+            if k == 'a' { prefix.push_byte('0'); prefix.push_byte(if s.kind == 'A' { 'X' } else { 'x' }) }
+            print_work(mut vm, precision)?
+            digits = print_float(x.abs(), k, s.precision, s.alt)?
+        }
+        if k != s.kind { for i in 0..digits.len() { digits[i] = std.text.ascii_upper(digits[i]) } }
+    }
+    if s.negative_star { negative_precision(s, mut out); return }
+    let len = prefix.len() + zeros + digits.len()
+    let width = std.num.max(s.width, len)
+    print_work(mut vm, width)?
+    let pad = width - len
+    if !s.left && !zero_pad { out.resize_u8(out.len() + pad, ' ') }
+    out.push_bytes(prefix)
+    if zero_pad { zeros += pad }
+    out.resize_u8(out.len() + zeros, '0')
+    // Precision and padding count the original bytes. Only sprintf replaces
+    // an incomplete final character, while printf writes even the partial bytes.
+    if partial {
+        let pos = digits.len() - 1
+        while digits[pos] & 0xc0 == 0x80 { pos -= 1 }
+        out.push_bytes(digits[..pos])
+        out.push_str("�")
+    } else { out.push_bytes(digits) }
+    if s.left { out.resize_u8(out.len() + pad, ' ') }
+}

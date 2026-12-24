@@ -7,6 +7,7 @@ from pathlib import Path
 BUILD = Path(__file__).resolve().parents[2] / 'build'
 HB = BUILD / 'hemobyte'
 QJS = BUILD / 'qjs'
+NG = BUILD / 'qjs-ng'
 
 
 class StandardModule(unittest.TestCase):
@@ -16,10 +17,17 @@ class StandardModule(unittest.TestCase):
         self.cwd = Path(tmp.name)
 
     def check(self, *args, out='', code=0, err='', engines=(HB,)):
+        expected = out.encode() if isinstance(out, str) else out
         for exe in engines:
             with self.subTest(engine=exe.name):
                 p = subprocess.run([exe, *args], cwd=self.cwd, capture_output=True, timeout=10)
-                self.assertEqual((p.returncode, p.stdout, p.stderr), (code, out.encode(), err.encode()))
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (code, expected, err.encode()))
+
+    def compare_print(self, source, out, engines=(HB, QJS, NG)):
+        for exe in engines:
+            spec = 'qjs:std' if exe == NG else 'std'
+            (self.cwd / 'main.js').write_text(f'import {{ gc, printf, sprintf, puts }} from "{spec}";\n' + source)
+            self.check('-m', 'main.js', out=out, engines=(exe,))
 
     def test_ordinary_script_has_no_std_globals(self):
         (self.cwd / 'main.js').write_text('''
@@ -32,7 +40,7 @@ class StandardModule(unittest.TestCase):
         self.check('-e', '''
             globalThis.__shellStd = { puts() { print('wrong') } };
             import('std').then(m => m.puts(Object.keys(m).sort().join(',')));
-        ''', out='exit,gc,loadFile,loadScript,puts')
+        ''', out='exit,gc,loadFile,loadScript,printf,puts,sprintf')
 
     def test_static_and_dynamic_identity_and_puts(self):
         (self.cwd / 'main.js').write_text('''
@@ -44,6 +52,84 @@ class StandardModule(unittest.TestCase):
             try { puts('before', Symbol(), 'after') } catch (e) { print(e instanceof TypeError) }
         ''')
         self.check('-m', 'main.js', out='true true 0 1\nπ2🙂\0undefined undefined\nbeforetrue\n', engines=(HB, QJS))
+
+    def test_printf_writes_bytes_and_returns_byte_count(self):
+        self.compare_print(r'''
+            print(printf('[π]\0%s%%', 42));
+            print(printf('%.2s', '🙂'));
+            print(puts('a\0b', 3), printf(), sprintf().length);
+            print(sprintf('%s%c%5c:%.*s', 'a\0b', '🙂more', -1, 2, 'πx'));
+        ''', b'[\xcf\x80]\x0042%8\n\xf0\x9f2\na\x00b3undefined 0 0\n' + 'a🙂�:π\n'.encode())
+
+    def test_integer_width_precision_and_wrapping(self):
+        self.compare_print('''
+            print(sprintf('%+07d %#08x %.0d %#.0o %ld %lu', -23, 31, 0, 0, -9223372036854775808n, -1));
+            print(sprintf('%x %lx %#lX %i %u %o', -2, -2, 0x7fffffffffffffffn, 4294967295, -1, 8));
+            print(sprintf('[%*.*d] %.*ld %*.*d', -8, 4, '17.9', -2, 7, 0, -2, 3));
+        ''', '-000023 0x00001f  0 -9223372036854775808 18446744073709551615\n'
+             'fffffffe fffffffffffffffe 0X7FFFFFFFFFFFFFFF -1 4294967295 10\n[0017    ] %.0-2lld %0.0-2d\n')
+
+    def test_float_rounding_subnormals_and_exponents(self):
+        self.compare_print('''
+            print(sprintf('%*.*f|%.0f|%.0f|%.3g|%#.4g|%+.2E|%a|%.0A',
+                          -8, 2, 1.125, 2.5, 3.5, 999.9, 12, -0, 5e-324, 1.99));
+            print(sprintf('%.2f %.3g %.3g %05F %g', 2.675, 1e-4, 1e-5, -Infinity, Infinity));
+            print(sprintf('%.1074f', 5e-324).slice(-10));
+        ''', '1.12    |2|4|1e+03|12.00|-0.00E+00|0x0.0000000000001p-1022|0X2P+0\n'
+             '2.67 0.0001 1e-05  -INF inf\n3447265625\n')
+
+    def test_bellard_nan_and_incomplete_utf8(self):
+        # NG uses a different NaN sign and replaces each partial byte separately.
+        self.compare_print(r'''
+            print(sprintf('%g %.2s %.2s', undefined, '🙂', '\ud800'));
+            print(JSON.stringify(sprintf('%c%c', 0xd800, 'x')));
+        ''', '-nan � �\n"\\ud800x"\n', engines=(HB, QJS))
+
+    def test_reentrant_conversion_order_and_output_atomicity(self):
+        self.compare_print('''
+            const seen = [], token = {};
+            const wrap = value => ({[Symbol.toPrimitive](hint) { gc(); seen.push(hint); return value }});
+            print(sprintf(wrap('%*.*f %s'), wrap(5), wrap(2), wrap('1.5'), wrap('π'), wrap('unused')));
+            print(seen.join());
+            const bad = {toString() { gc(); throw token }};
+            try { printf('not written %s', bad) } catch(e) { print(e === token) }
+            try { puts('first', bad, 'last') } catch(e) { print(e === token) }
+            print(sprintf('%s', {toString() { return sprintf('%04d', 8) }}));
+        ''', ' 1.50 π\nstring,number,number,number,string\ntrue\nfirsttrue\n0008\n')
+
+    def test_invalid_formats_and_missing_arguments(self):
+        self.compare_print('''
+            for (const f of ['%', '%n', '%lld', '%1$d', '%' + '0'.repeat(30) + 'd', '%d', '%*s', '%.*f']) {
+                try { printf('not written ' + f) } catch (e) { print(e.name, e.message) }
+            }
+            for (const [f, x] of [['%s', Symbol()], ['%f', 1n], ['%d', {valueOf() { return 3n }}]]) {
+                try { sprintf(f, x) } catch (e) { print(e.name) }
+            }
+        ''', 'TypeError invalid conversion specifier in format string\n' * 5 +
+             'ReferenceError missing argument for conversion specifier\n' * 3 + 'TypeError\n' * 3)
+
+    def test_formatting_shares_fuel_and_checks_sizes_before_allocating(self):
+        for call in ["printf('before%1000000000s', 'x')", "sprintf('%.*f', 1000000000, 1)",
+                     "puts('x'.repeat(50000))", "sprintf('%*d', -2147483648, 4)"]:
+            with self.subTest(call=call):
+                (self.cwd / 'main.js').write_text(
+                    f"import {{printf,sprintf,puts}} from 'std'; try {{ {call} }} catch(e) {{ print('bad') }}")
+                self.check('--steps', '100', '-m', 'main.js', code=1, err='InternalError: interrupted\n')
+        (self.cwd / 'main.js').write_text('''
+            import {sprintf} from 'std';
+            print(sprintf('%38400s', '').length);
+            setTimeout(() => print(sprintf('%38400s', '').length), 0);
+        ''')
+        self.check('--steps', '1000', '-m', 'main.js', code=1, out='38400\n', err='InternalError: interrupted\n')
+        self.check('-m', 'main.js', out='38400\n38400\n')
+
+    def test_rejected_width_restores_budget_and_writes_nothing(self):
+        (self.cwd / 'main.js').write_text('''
+            import {printf, sprintf} from 'std';
+            try { printf('before %1000000000d', 1) } catch (e) { print(e.name, e.message) }
+            print(sprintf('ok %d', 42));
+        ''')
+        self.check('-m', 'main.js', out='InternalError out of memory\nok 42\n')
 
     def test_global_script_completion_lexicals_and_jobs(self):
         (self.cwd / 'one.js').write_text('''

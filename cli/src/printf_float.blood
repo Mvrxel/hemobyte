@@ -1,0 +1,103 @@
+/// printf rounds halfway cases to even, unlike JS Number.toFixed and toPrecision.
+namespace shell
+
+// Return exact digits and the position of the decimal point. For a negative
+// binary exponent -n, m / 2^n = (m * 5^n) / 10^n. n is at most 1074,
+// independent of the precision requested by the script.
+priv fn decimal_parts(x: f64) -> (Vec<u8>, i64) fails { hb.Stop } {
+    if x == 0.0 { return (b"0", 1) }
+    let field = x.to_bits() >> 52
+    let m = x.to_bits() & 0x000f_ffff_ffff_ffff
+    if field != 0 { m |= 1u64 << 52 }
+    let exp = std.num.max(field, 1u64).to_i64() - 1075
+    let shift = std.num.min(m.trailing_zeros().to_i64(), std.num.max(0i64, -exp))
+    let whole = std.bigint.BigInt.from_u64(m >> shift.to_u64())
+    exp += shift
+    if exp >= 0 { whole = whole.shl(exp.to_u64()) }
+    else {
+        let scale = hb.big_pow(std.bigint.BigInt.from_u64(5), std.bigint.BigInt.from_i64(-exp)) catch { _ => fail hb.Stop.Halt(.Internal) }
+        whole = whole.mul(scale)
+    }
+    let d = std.bytes.of_str(whole.to_str())
+    let point = d.len().to_i64() + std.num.min(0i64, exp)
+    (move d, point)
+}
+
+priv fn round_decimal(mut d: Vec<u8>, mut point: i64, keep: i64) {
+    if keep >= d.len().to_i64() { return }
+    let n = std.num.max(keep, 0i64).to_u64()
+    let up = keep >= 0 && d[n] > '5'
+    if keep >= 0 && d[n] == '5' {
+        up = n != 0 && d[n - 1] & 1 != 0
+        for i in n + 1..d.len() { if d[i] != '0' { up = true; break } }
+    }
+    d.truncate(n)
+    if up {
+        while n > 0 && d[n - 1] == '9' { n -= 1 }
+        d.truncate(n)
+        if n == 0 { d.push_byte('1'); point += 1 } else { d[n - 1] += 1 }
+    } else if n == 0 { d.push_byte('0'); point = 1 }
+}
+
+priv fn exponent(mut out: Vec<u8>, letter: u8, exp: i64) {
+    out.push_byte(letter)
+    out.push_byte(if exp < 0 { '-' } else { '+' })
+    if letter == 'e' && exp.abs() < 10 { out.push_byte('0') }
+    out.push_u64(exp.abs().to_u64())
+}
+
+// A hexadecimal mantissa has exactly 13 fractional nibbles before rounding.
+priv fn hex_float(x: f64, prec: i64, alt: bool) -> Vec<u8> {
+    let field = x.to_bits() >> 52
+    let bits = x.to_bits() & 0x000f_ffff_ffff_ffff
+    if field != 0 { bits |= 1u64 << 52 }
+    let n = if prec < 0 { 13u64 } else { prec.to_u64() }
+    if n < 13 {
+        let skip = (13 - n) * 4
+        let half = 1u64 << (skip - 1)
+        let rest = bits & ((1u64 << skip) - 1)
+        bits >>= skip
+        if rest > half || (rest == half && bits & 1 != 0) { bits += 1 }
+        bits <<= skip
+    } else if prec < 0 {
+        while n > 0 && (bits >> ((13 - n) * 4)) & 15 == 0 { n -= 1 }
+    }
+    let out: Vec<u8> = []
+    out.push_byte('0' + (bits >> 52).to_u8())
+    if n > 0 || alt { out.push_byte('.') }
+    let used = std.num.min(n, 13u64)
+    if used != 0 { out.push_hex((bits & 0x000f_ffff_ffff_ffff) >> ((13 - used) * 4), used, .Lower) }
+    out.resize_u8(out.len() + n - used, '0')
+    exponent(mut out, 'p', if x == 0.0 { 0 } else { std.num.max(field, 1u64).to_i64() - 1023 })
+    out
+}
+
+fn print_float(x: f64, kind: u8, prec: i64, alt: bool) -> Vec<u8> fails { hb.Stop } {
+    if kind == 'a' { return hex_float(x, prec, alt) }
+    let (d, point) = decimal_parts(x)?
+    let p = if prec < 0 { 6i64 } else { prec }
+    let keep = match kind { 'f' => point + p, 'e' => 1 + p, _ => std.num.max(p, 1i64) }
+    round_decimal(mut d, mut point, keep)
+    let exp = kind == 'e' || (kind == 'g' && (point <= -4 || point > keep))
+    let offset = if exp { 1i64 } else { point }
+    let fraction = p
+    if kind == 'g' {
+        let sig = keep
+        if !alt {
+            while d.len() > 1 && d[d.len() - 1] == '0' { d.truncate(d.len() - 1) }
+            sig = d.len().to_i64()
+        }
+        fraction = std.num.max(0i64, sig - offset)
+    }
+    let out: Vec<u8> = []
+    if offset <= 0 { out.push_byte('0') }
+    for i in 0i64..offset { out.push_byte(if i < d.len().to_i64() { d[i.to_u64()] } else { '0' }) }
+    if fraction != 0 || alt { out.push_byte('.') }
+    let end = out.len() + fraction.to_u64()
+    for i in offset..std.num.min(offset + fraction, d.len().to_i64()) {
+        out.push_byte(if i < 0 { '0' } else { d[i.to_u64()] })
+    }
+    out.resize_u8(end, '0')
+    if exp { exponent(mut out, 'e', point - 1) }
+    out
+}
