@@ -63,7 +63,7 @@ The [first measurements](results/README.md) put the engine at 1.172× QuickJS ov
 
 ## Live integration
 
-At 19:18 UTC, 3 h 57 min remain. Latest verified engine: `4d3f05f`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
+At 19:33 UTC, 3 h 42 min remain. Latest verified engine: `b325f8c`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
 
 | Revision | Smoke pass / fail / unsupported | New behavior |
 |---|---:|---|
@@ -124,3 +124,9 @@ Current assignments: B handles direct eval after parameter and scope corrections
 `4d3f05f` passed 504 guarded tests and 2,053 smoke modes (four failed, 21 unsupported, no crashes or timeouts). The pre-reclassification differential run matched 394 and differed on 15. Both default pins lack Temporal. Experimental QuickJS agrees on seven Temporal fixtures and differs on duration arithmetic. All five native and mock tasks passed and 20 mismatched grant profiles were refused. Module entry points, supervised execution and write reconciliation work in the examples.
 
 The Function owner handles source imports, Date byte imports, jobs CLI timers, typed host CLI std, Error JSON positions, property constructor order and the Blood expert nested execution limits. The two fresh-agent owners compare program reuse and cloning, and investigate startup allocations. The lead owns interpreter exits. Next: integrate traced names before WeakRef, complete Intl and calendar wiring, and measure both fresh-agent strategies with the same native calls.
+
+[Round 12 of 30](results/README.md): keep guarded RegExp scans. With compilation limits the combined build took 14.7% less time than the round 11 binary and 48.3% less on logs. Dynamic patterns rose 15.6% against the version with no new limits. `3eadf8b` and `b325f8c` integrate rounds 10–12 with expanded main. Guard passed 515 tests. Smoke: 2,053 pass, four fail, 21 unsupported, no crashes or timeouts. Differential: 397 match, ten differ. Five mock tasks pass.
+
+[Round 13 of 30](results/README.md): select image reuse. Over five native tasks on `77d0430`, it saved 87.0% versus fresh execution. The image owner is porting this design to `b325f8c` before acceptance. The lead's next candidates reduce interpreter exits on global stores, string length and inherited methods. The single-loop owner checks the cheaper entry path and the program owner reduces realm creation waste.
+
+Astra identified two more integration costs. A non-Blood service must implement its own transport to use native tools. The module and Number owners compare framed requests and line-oriented JSON with a Python host. Bytes currently cost an entire tree of number values or a base64 string. Array and resumable host owners compare scoped views against owned slices with per-run caps. Intl now passes 6,832 modes in isolation, leaving 16 casing and two time-zone failures with Text and Object, and 22 missing realm hooks. The coordinator integrates the language and shell changes before Intl.

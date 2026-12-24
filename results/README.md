@@ -1,5 +1,36 @@
 # Performance history
 
+## Round 13: reuse storage across independent native tasks
+
+Recycling storage wins. Port that version to current main before including it in the public API. The fresh control compiles, installs the native tools and builds a realm every time. Both alternatives save an untouched starting VM. Reusing the allocations from a completed run saves another 34.1% versus a new clone. Each run starts with fresh guest and host state. Every host compares all 500 traces in each batch, then the harness checks the full trace against the task contract.
+
+| Median ms per 500 | Lookup | Invoices | Quotes | Retry | Triage | Peak MiB | Speed vs fresh |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fresh | 146.56 | 173.68 | 171.51 | 161.73 | 176.80 | 4.98 | 1.000× |
+| Prepared | 28.05 | 34.90 | 36.34 | 33.10 | 34.19 | 4.98 | 4.992× |
+| Clone | 27.91 | 34.93 | 36.03 | 31.96 | 33.78 | 4.90 | 5.052× |
+| Reuse | 17.49 | 23.28 | 23.65 | 20.75 | 23.62 | 4.94 | 7.664× |
+
+The 95% interval for reuse was 7.294–8.053×. This measures native task batches on `77d0430`, not startup or a speedup against a reference shell. The first engine and reference adapters cannot run this host. In separate copies of `77d0430`, apply the [program patch](round13-program.patch.gz) for `fresh` and `prepared`, or the [image patch](round13-image.patch.gz) for `clone` and `reuse`. Build each with `bench/repeat/build.sh NAME . NAME`, replacing both occurrences of NAME with its variant. From the program copy run `python3 tools/reuse.py --tasks fresh=PATH prepared=PATH clone=PATH reuse=PATH` with the absolute paths to those four `build/repeat/` binaries. [Raw measurements](round13.json.gz) include the hashes and command. No other builds ran during measurement.
+
+## Round 12: bypass repeated calls for unmodified RegExp objects
+
+Keep the direct path and the compilation limits. The seven-workload geometric mean improved 1.173× (95% interval 1.102–1.208×) against round 11. The branches check the receiver, prototype, relevant getters and methods each time. A custom `exec` or other observable change still runs the general algorithm. Log rewriting took 48.3% less time. Dynamic patterns took 20.5% less time, though charging the expanded pattern cost 15.6% compared with the direct path without limits. Dynamic peak RSS was 7.41 MiB versus 7.26 in round 11.
+
+| Median ms | Property | Agent | Cleanup | Log | Dynamic | String | Peak MiB | 7 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `27a2580` | 76.41 | 130.41 | 195.08 | 225.62 | 629.41 | 147.73 | 25.15 | 0.525× |
+| Round 11 | 64.01 | 101.20 | 144.31 | 174.60 | 518.13 | 165.13 | 25.20 | 0.612× |
+| Fixed keys | 65.82 | 115.97 | 151.53 | 168.89 | 515.88 | 164.08 | 25.09 | 0.603× |
+| Limits alone | 64.90 | 123.69 | 228.06 | 250.21 | 580.79 | 158.24 | 25.17 | 0.527× |
+| Keys and direct | 64.21 | 103.02 | 128.50 | 98.53 | 356.43 | 161.14 | 25.20 | 0.717× |
+| Keys, direct and limits | 64.42 | 101.71 | 143.91 | 90.30 | 411.97 | 136.19 | 25.15 | 0.718× |
+| QuickJS | 68.66 | 54.34 | 79.38 | 78.67 | 321.02 | 71.35 | 5.99 | 1.000× |
+| QuickJS-NG | 85.19 | 55.41 | 94.15 | 98.60 | 383.05 | 85.95 | 5.48 | 0.899× |
+| PsychoScript (adapted) | — | 166.68 | — | 144.86 | — | 241.75 | 46.73 | — |
+
+The [raw samples](round12.json.gz) include startup and the exact command. Release patches against `27a2580`: [limits](round12-budget.patch.gz), [keys and direct](round12-direct.patch.gz), [all three](round12-combined.patch.gz). These isolate RegExp work and do not include round 11's iterator and name changes. Against [fixed keys alone](round10-keys.patch.gz) the direct path without limits saved 41.7% on logs and 30.9% on dynamic patterns. Limits alone were level with the unmodified control overall. The first build verified only startup and property. No concurrent builds; starting load average 0.47.
+
 ## Round 11: remember iterator methods and skip a built-in call
 
 Keep the eight-slot caches for `Symbol.iterator`, `next` and `return`, and call the built-in array iterator directly when the nesting limit allows. One slot was not enough: it raised the mixed-loop instruction count by 6.5% on the lead's orb. On the coordinator the combined change cut mixed-loop time by 18.1%, agent time by 10.6% and generator time by 10.0% over round 10. Cleanup took 5.7% longer, within noise. The paired speedup was 1.077× (95% interval 1.042–1.115×).
