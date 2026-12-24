@@ -40,6 +40,8 @@ Python raises `RuntimeError(reason)` for an error frame. The worker maps typed r
 
 The parent can pass `policy={"max_calls": 17}` to `run` or inspect all nine limits with `await effective_limits(executable, policy=policy)`. Only the parent chooses this optional fifth run-frame item. The query sends `["limits", policy]` without a task and receives `["done", limits]`.
 
+Pass `policy={"exact_integers": True}` to reject numbers outside ±9,007,199,254,740,991 in input, tool arguments, replies (including rejections) and results. The worker checks incoming JSON spellings before rounding and refuses unsafe arguments before dispatch. Pass `"9007199254740993"` as a string to preserve the ID. With the option off, JavaScript rounds that numeric ID to `9007199254740992`. Fractions still use floating-point arithmetic. This host-only flag is separate from the nine numeric limits and cannot appear in `requires`.
+
 A module map can declare minimum needs with `"requires":{"max_calls":17}` alongside `entry`, `export` and `modules`. The default worker rejects this example with `RuntimeError("requirements")` before linking or dispatching a tool. A host that authorizes 17 calls can run it. Requirements never change the budget. A task that understates its needs can still fail after earlier writes.
 
 Both objects accept any subset of these unsigned integer fields. Unknown and duplicate fields fail. The [C adapter](../c_host/README.md#set-limits-before-starting) defaults to the shared maximum in every row.

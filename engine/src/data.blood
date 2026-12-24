@@ -4,7 +4,7 @@ namespace hb
 /// Per transfer: values including the root, UTF-8 bytes of keys, strings and number spellings,
 /// and edges from the root. Zero is a real limit. Recursion never exceeds 64 edges.
 @derive(Copy)
-pub struct DataLimits { nodes: u32 = 16384, bytes: u64 = 16384, depth: u32 = 12 }
+pub struct DataLimits { nodes: u32 = 16384, bytes: u64 = 16384, depth: u32 = 12, exact_integers: bool = false }
 
 priv fn Vm.byte_span(mut vm: Vm, v: Value, limit: u64) -> (u64, u64, u64) fails { Stop } {
     let width = if vm.class_of(v) == .DataView { 1u64 } else { vm.typed_view(v)?.kind.width() }
@@ -103,6 +103,9 @@ priv fn Vm.snapshot_node(mut vm: Vm, v: Value, mut room: DataLimits, mut path: V
     if v.is_str() { return .Str { value: vm.snapshot_text(v, mut room)? } }
     if v.is_num() {
         if !std.f64.is_finite(v.as_num()) { fail vm.error(.Type, "expected a finite number") }
+        if room.exact_integers && v.as_num().abs() > 9007199254740991.0 {
+            fail vm.error(.Range, "unsafe integer: use a decimal string")
+        }
         let number = if v.is_int() { std.json.Value.from_i64(v.as_int().to_i64()) } else { std.json.Value.from_f64(v.as_num()) }
         if number is .Number { value } { vm.data_bytes(mut room, value.text.len())? }
         return move number
@@ -155,12 +158,45 @@ priv fn Vm.snapshot_node(mut vm: Vm, v: Value, mut room: DataLimits, mut path: V
     else { .Object { keys: move names.items, values: move items.items } }
 }
 
+// Compare the original JSON magnitude before binary64 rounding. Track the decimal
+// point relative to the first nonzero digit, without expanding the exponent.
+priv fn in_safe_range(text: str) -> bool {
+    let max = "9007199254740991"
+    let point = 0i64
+    let digits = 0u64
+    let order = 0i32
+    let fraction = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '-' { continue }
+        if c == '.' { fraction = true; continue }
+        if c == 'e' || c == 'E' {
+            let power = text[i + 1..text.len()]
+            let e = std.num.parse_i64(power) catch { _ => return digits == 0 || power.starts_with("-") }
+            let bound = text.len().to_i64() + 16
+            point += std.num.clamp(e, -bound, bound)
+            break
+        }
+        if !fraction { point += 1 }
+        if digits == 0 && c == '0' { point -= 1; continue }
+        if order == 0 {
+            let limit = if digits < max.len() { max.byte(digits) } else { '0' }
+            order = c.to_i32() - limit.to_i32()
+        }
+        digits += 1
+    }
+    digits == 0 || point < 16 || (point == 16 && order <= 0)
+}
+
 priv fn Vm.import_node(mut vm: Vm, data: std.json.Value, mut room: DataLimits, depth: u64) -> Value fails { Stop } {
     match data {
         .Null => NULL
         .Bool { value } => Value.bool(value)
         .Number { value } => {
             vm.data_bytes(mut room, value.text.len())?
+            if room.exact_integers && !in_safe_range(value.text) {
+                fail vm.error(.Range, "unsafe integer: use a decimal string")
+            }
             let n = data.as_f64() ?? fail vm.error(.Type, "expected a finite number")
             Value.num(n)
         }

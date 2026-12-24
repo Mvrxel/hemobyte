@@ -46,3 +46,13 @@ The example links one program and runs it for November and December. The host au
 `taskmap_RunPolicy p = hb_default_policy();` gives the C defaults and shared adapter ceilings. Lower fields such as `p.max_calls = 16; p.pending_calls = 4;` to match [Python's defaults](../stream_host/README.md#limits-and-tradeoffs). Pass `&p` as the last argument to `hb_start_with_policy` or `hb_start_task_with_policy`. The session copies the policy. `hb_effective_limits(handle)` reports the limits, including pending calls capped at total calls, without consuming an event. Invalid policies return a zero handle.
 
 A task can declare minima such as `"requires":{"max_calls":17}` alongside `entry`, `export` and `modules`. A valid task that needs more than the host allows produces `Failed` with code `requirements` before linking, even if a dependency would issue a call at top level. The task cannot grant itself limits. Runtime limits still apply if it underestimates its needs.
+
+## Keep identifiers exact
+
+```c
+taskmap_RunOptions options = {.limits = hb_default_policy(), .exact_integers = true};
+```
+
+Pass `&options` last to `hb_start_with_options`, `hb_start_task_with_options` or `hb_prepare_task_with_options`. Prepared programs keep the setting for every run. The original APIs keep the usual JavaScript rounding behavior.
+
+The option rejects numeric magnitudes above 9,007,199,254,740,991 in input, tool arguments, replies (including rejections) and results. It checks incoming JSON tokens before rounding and outgoing JS numbers before dispatch. An unsafe argument raises `RangeError` without queuing a call. An unsafe reply consumes its ticket and fails the run. Send large IDs as strings: `"9007199254740993"` survives unchanged. Fractions still use JS floating-point arithmetic.

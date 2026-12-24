@@ -5,15 +5,21 @@ priv const LINE: u64 = 65536
 priv enum Failure { Error(str) }
 
 // A read may include the next reply, or end in the middle of a UTF-8 character.
-priv fn receive(mut buf: std.bytes.Bytes) -> std.json.Value needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
+priv fn receive(mut buf: std.bytes.Bytes, exact_integers: bool = false) -> std.json.Value needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let at = 0u64
     loop {
         while at < buf.len() {
             if buf.view_of()[at] == '\n' {
                 // Count the envelope and the root container in addition to the data edges.
                 let opts = std.json.ParseOptions { max_depth: taskmap.CEILING.data_depth + 2, surrogates: .Reject }
-                let doc = std.json.Doc.parse_bytes_with(buf.view_of()[0..at], opts) catch { _ => fail Failure.Error("invalid JSON") }
-                let frame = doc.to_value()
+                let line = buf.view_of()[0..at]
+                let doc = std.json.Doc.parse_bytes_with(line, opts) catch { _ => fail Failure.Error("invalid JSON") }
+                // Doc validates depth and Unicode, but to_value rounds decimal and exponent tokens.
+                // The initial run frame carries its own policy; replies inherit it.
+                let strict = doc.root().at(4) is .Some(p) && p.get("exact_integers") is .Some(flag) && flag.as_bool() == .Some(true)
+                let frame = if exact_integers || strict {
+                    std.json.Value.parse_bytes(line) catch { _ => fail Failure.Error("invalid JSON") }
+                } else { doc.to_value() }
                 buf.consume(at + 1)
                 return move frame
             }
@@ -77,19 +83,19 @@ priv fn serve() needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let host = taskmap.CEILING
     host.max_calls = 16
     host.pending_calls = 4
-    if items.len() != 4 {
-        host = host.overlay(items.get(items.len() - 1)) ?? fail Failure.Error("invalid policy")
+    let options = if items.len() == 4 { taskmap.RunOptions { limits: move host } } else {
+        host.options(items.get(items.len() - 1)) ?? fail Failure.Error("invalid policy")
     }
-    let policy = host.effective() ?? fail Failure.Error("invalid policy")
+    let policy = options.limits.effective() ?? fail Failure.Error("invalid policy")
     if query { send("[\"done\",${std.json.encode(policy)}]")?; return }
     let tools = grants(items.get(1))?
     let task = match items.get(2).as_str() {
         .Some(src) => taskmap.Task.single(std.bytes.of_str(src), "guest.mjs", "run")
         .None => taskmap.Task.parse(items.get(2)) ?? fail Failure.Error("invalid module map")
     }
-    let data = policy.data()
+    let data = policy.data(options.exact_integers)
     provide { Remote(task, data) } {
-        let run = task.start(policy, tools, items.get(3)) ?? fail Failure.Error("requirements")
+        let run = task.start(policy, tools, items.get(3), options.exact_integers) ?? fail Failure.Error("requirements")
         drive(move run, tools, data, mut buf)?
     }
 }
@@ -123,7 +129,7 @@ priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits,
                 }
                 if replies == 32 { fail Failure.Error("reply limit") }
                 replies += 1
-                let .List { items: fields } = receive(mut buf)? else { fail Failure.Error("expected reply") }
+                let .List { items: fields } = receive(mut buf, data.exact_integers)? else { fail Failure.Error("expected reply") }
                 if fields.len() == 1 && fields.get(0).as_str() == .Some("cancel") { run.abort(); continue }
                 if fields.len() != 3 { fail Failure.Error("expected reply") }
                 let reject = match fields.get(0).as_str() {

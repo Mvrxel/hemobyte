@@ -10,6 +10,10 @@ pub struct RunPolicy {
     data_nodes: u64 = 0, data_bytes: u64 = 0, data_depth: u64 = 0
 }
 
+/// Transfer rules are host choices, not numeric task minima. Keep the C limits ABI intact.
+@repr(C)
+pub struct RunOptions { limits: RunPolicy, exact_integers: bool = false }
+
 /// The adapters' shared envelope. Data must fit one escaped pipe frame.
 pub const CEILING: RunPolicy = RunPolicy {
     max_calls: 32, pending_calls: 8, steps: 100_000
@@ -18,13 +22,21 @@ pub const CEILING: RunPolicy = RunPolicy {
 }
 
 pub fn RunPolicy.overlay(base: RunPolicy, fields: std.json.Value) -> Option<RunPolicy> {
+    if fields.get_view("exact_integers").is_some() { return .None }
+    let options = base.options(fields)?
+    .Some(move options.limits)
+}
+
+pub fn RunPolicy.options(base: RunPolicy, fields: std.json.Value) -> Option<RunOptions> {
     let .Object { keys, values } = fields else { return .None }
-    if keys.len() > 9 || keys.len() != values.len() { return .None }
+    if keys.len() > 10 || keys.len() != values.len() { return .None }
     let p = base.clone()
+    let exact_integers = false
     let seen: Set<str> = Set.new()
     for i in 0..keys.len() {
         let key = keys.get(i)
         if !seen.insert(key.clone()) { return .None }
+        if key == "exact_integers" { exact_integers = values.get(i).as_bool()?; continue }
         let n = values.get(i).as_u64()?
         match key {
             "max_calls" => { p.max_calls = n }
@@ -39,7 +51,7 @@ pub fn RunPolicy.overlay(base: RunPolicy, fields: std.json.Value) -> Option<RunP
             _ => return .None
         }
     }
-    .Some(move p)
+    .Some(RunOptions { limits: move p, exact_integers })
 }
 
 fn RunPolicy.covers(p: RunPolicy, need: RunPolicy) -> bool {
@@ -56,8 +68,8 @@ pub fn RunPolicy.effective(p: RunPolicy) -> Option<RunPolicy> {
     .Some(move result)
 }
 
-pub fn RunPolicy.data(p: RunPolicy) -> hb.DataLimits {
-    hb.DataLimits { nodes: p.data_nodes.to_u32(), bytes: p.data_bytes, depth: p.data_depth.to_u32() }
+pub fn RunPolicy.data(p: RunPolicy, exact_integers: bool = false) -> hb.DataLimits {
+    hb.DataLimits { nodes: p.data_nodes.to_u32(), bytes: p.data_bytes, depth: p.data_depth.to_u32(), exact_integers }
 }
 
 /// Admit the task before creating a realm or linking even the first dependency.
@@ -67,7 +79,7 @@ pub fn Task.limits(t: Task, policy: RunPolicy) -> Option<hb.Limits> {
                       native_depth: policy.native_depth.to_u32(), pending_calls: policy.pending_calls.to_u32() })
 }
 
-pub fn Task.start(t: Task, policy: RunPolicy, tools: [hb.AgentTool], input: std.json.Value) -> Option<hb.AgentRun> needs { hb.Host } {
+pub fn Task.start(t: Task, policy: RunPolicy, tools: [hb.AgentTool], input: std.json.Value, exact_integers: bool = false) -> Option<hb.AgentRun> needs { hb.Host } {
     let limits = t.limits(policy)?
-    .Some(hb.AgentRun.start_module(limits, policy.max_calls.to_u32(), tools, t.source(), t.entry, t.export_name, input, policy.data()))
+    .Some(hb.AgentRun.start_module(limits, policy.max_calls.to_u32(), tools, t.source(), t.entry, t.export_name, input, policy.data(exact_integers)))
 }

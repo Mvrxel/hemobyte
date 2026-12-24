@@ -21,16 +21,17 @@ priv layer Capture(files: taskmap.Task, data: hb.DataLimits): hb.Host, Outbox {
 }
 
 struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None }
-struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, policy: taskmap.RunPolicy }
+struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, policy: taskmap.RunPolicy, data: hb.DataLimits }
 struct Session {
     active: Option<hb.AgentRun> = .None
     messages: std.VecDeque<Message> = std.VecDeque.new()
     tickets: Map<u32, hb.HostTicket> = Map.new(), delivered: u32 = 0
 }
 
-fn Config.new(move files: taskmap.Task, grants: [u8], policy: taskmap.RunPolicy) -> Option<Config> {
+fn Config.new(move files: taskmap.Task, grants: [u8], options: taskmap.RunOptions) -> Option<Config> {
     if grants.len() > 8192 { return .None }
-    let limits = policy.effective()?
+    let limits = options.limits.effective()?
+    let data = limits.data(options.exact_integers)
     let tools = std.json.decode_bytes<Vec<str>>(grants) ?? return .None
     if tools.len() > 16 { return .None }
     let bindings: Vec<hb.AgentTool> = []
@@ -40,12 +41,12 @@ fn Config.new(move files: taskmap.Task, grants: [u8], policy: taskmap.RunPolicy)
         for j in 0..i { if tools[j] == name { return .None } }
         bindings.push(hb.AgentTool { name: name.clone(), id: i.to_u32() })
     }
-    .Some(Config { files: move files, tools: move bindings, policy: move limits })
+    .Some(Config { files: move files, tools: move bindings, policy: move limits, data })
 }
 
 fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> {
     let .Some(limits) = c.files.limits(c.policy) else { return .Err(failure("requirements")) }
-    provide { Capture(c.files, c.policy.data()) } {
+    provide { Capture(c.files, c.data) } {
         let image = hb.AgentProgram.prepare_module(limits, c.tools, c.files.source(), c.files.entry, c.files.export_name) catch {
             hb.AgentFailure.Steps => return .Err(failure("steps"))
             hb.AgentFailure.Script(text) => return .Err(failure("script", text))
@@ -57,8 +58,8 @@ fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> {
 
 fn Session.start(c: Config, input: std.json.Value) -> Session {
     let s = Session {}
-    provide { Capture(c.files, c.policy.data()) } {
-        if c.files.start(c.policy, c.tools, input) is .Some(task) { s.advance(c, move task, finish_once) }
+    provide { Capture(c.files, c.data) } {
+        if c.files.start(c.policy, c.tools, input, c.data.exact_integers) is .Some(task) { s.advance(c, move task, finish_once) }
         else { s.finish(failure("requirements")) }
     }
     move s
@@ -66,9 +67,8 @@ fn Session.start(c: Config, input: std.json.Value) -> Session {
 
 fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: std.json.Value) -> Session {
     let s = Session {}
-    let data = c.policy.data()
-    provide { Capture(c.files, data) } {
-        let task = image.start_module(c.policy.max_calls.to_u32(), input, data)
+    provide { Capture(c.files, c.data) } {
+        let task = image.start_module(c.policy.max_calls.to_u32(), input, c.data)
         s.advance(c, move task) { move run, limits => recycle(mut image, move run, limits) }
     }
     move s
@@ -82,10 +82,9 @@ fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.
                  complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) -> bool {
     let .Some(ticket) = s.tickets.remove(call) else { return false }
     let .Some(task) = s.active.take() else { return false }
-    let data = c.policy.data()
-    provide { Capture(c.files, data) } {
+    provide { Capture(c.files, c.data) } {
         let delivered = try task.settle(ticket) { mut vm => try {
-            let v = vm.import_data(value, data)?
+            let v = vm.import_data(value, c.data)?
             if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
         } }
         if delivered.is_err() {
@@ -139,7 +138,7 @@ priv fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun,
         return
     }
     if task.state() is .Failed(_) { s.finish(run_failure(task)); return }
-    s.finish(complete(move task, c.policy.data()) ?? failure("script", "missing result"))
+    s.finish(complete(move task, c.data) ?? failure("script", "missing result"))
 }
 
 fn finish_once(move task: hb.AgentRun, data: hb.DataLimits) -> Option<Message> {

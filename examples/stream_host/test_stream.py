@@ -112,6 +112,35 @@ class Wire(unittest.TestCase):
         self.assertEqual(attempt('for(let i=0;i<500;i++){} return 1;', {'steps': 100}), [['error', 'step limit']])
         self.assertEqual(attempt('return get();', {'memory_bytes': 1}), [failed])
 
+    def test_exact_integers_use_original_tokens_in_both_incoming_frames(self):
+        policy = {'exact_integers': True}
+        failed = ['error', 'guest failed']
+        read = ['call', 1, 'get', []]
+        # 9.0071992547409911e15 rounds down to a safe number. Send the literal bytes.
+        unsafe = b'{"nested":[9.0071992547409911e15]}'
+        init = 'await save(1); export function run(x){return x}'
+        wire = encode(['run', ['save'], init, None, policy]).replace(b'null', unsafe)
+        self.assertEqual(self.frames(wire, 1), [failed])
+        src = 'export function run(){return get().then(save,save)}'
+        wire = encode(['run', ['get', 'save'], src, None, policy])
+        for kind in ('resolve', 'reject'):
+            reply = encode([kind, 1, None]).replace(b'null', unsafe)
+            self.assertEqual(self.frames(wire + reply, 1), [read, failed])
+        good = wire + b'["resolve",1,-9.007199254740991E+15]\n["resolve",2,0.125]\n'
+        self.assertEqual(self.frames(good), [read, ['call', 2, 'save', [-9007199254740991]], ['done', 0.125]])
+
+    def test_exact_integers_screen_outgoing_calls_and_results(self):
+        policy = {'exact_integers': True}
+        src = 'export function run(){return save({nested:[2**53]})}'
+        self.assertEqual(self.frames(encode(['run', ['save'], src, None, policy]), 1), [['error', 'guest failed']])
+        src = 'export function run(){return {nested:[-1e16]}}'
+        self.assertEqual(self.frames(encode(['run', [], src, None, policy]), 1), [['error', 'invalid result']])
+        for value in (None, 1, 'true'):
+            wire = encode(['run', [], src, None, {'exact_integers': value}])
+            self.assertEqual(self.frames(wire, 1), [['error', 'invalid policy']])
+        task = {'entry': 'm', 'export': 'run', 'modules': {'m': src}, 'requires': {'exact_integers': False}}
+        self.assertEqual(self.frames(encode(['run', [], task, None, policy]), 1), [['error', 'invalid module map']])
+
     def test_unsupported_requirements_precede_linking(self):
         task = {'entry': 'a', 'export': 'run', 'modules': {'a': 'import "missing"; export function run() {}'}}
         limits = dict(max_calls=16, pending_calls=4, steps=100000, memory_bytes=16777216,
@@ -128,6 +157,27 @@ class Wire(unittest.TestCase):
 
 
 class Parent(unittest.IsolatedAsyncioTestCase):
+    async def test_quoted_ids_survive_without_rounding_or_unintended_writes(self):
+        writes = []
+
+        async def lookup(key):
+            return key
+
+        async def save(key):
+            writes.append(key)
+            return key
+
+        src = 'export async function run(id){return save(await lookup(id))}'
+        tools = {'lookup': lookup, 'save': save}
+        big = 9007199254740993
+        strict = {'exact_integers': True, 'max_calls': 2}
+        with self.assertRaisesRegex(RuntimeError, '^guest failed$'):
+            await run(WORKER, src, big, tools, policy=strict)
+        self.assertEqual(writes, [])
+        self.assertEqual(await run(WORKER, src, str(big), tools, policy=strict), str(big))
+        self.assertEqual(writes, [str(big)])
+        self.assertEqual(await run(WORKER, src, big, tools), 9007199254740992)
+
     async def test_host_can_authorize_a_seventeenth_call_before_any_write(self):
         writes = []
 

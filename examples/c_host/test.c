@@ -330,6 +330,54 @@ static void prepared_runs(void) {
     CHECK(!hb_effective_limits(p.program).steps);
 }
 
+static void exact_integers(void) {
+    taskmap_RunOptions opts = {.limits = hb_default_policy(), .exact_integers = true};
+    const char task[] = "{\"entry\":\"m\",\"export\":\"run\",\"modules\":{\"m\":"
+        "\"export async function run(x){ const id=await lookup(x); return save(id) }\"}}";
+    const char tools[] = "[\"lookup\",\"save\"]";
+    /* Even module initialization must not dispatch before input validation. */
+    uint64_t h = hb_start_with_options(BYTES("await save(1); export default x=>x"),
+        BYTES("{\"ids\":[9.0071992547409911e15]}"), BYTES(tools), &opts);
+    expect(h, hbc_Kind_Failed, "script", "\"RangeError: unsafe integer: use a decimal string\"");
+    CHECK(hb_release(h));
+    h = hb_start_task_with_options(BYTES(task), BYTES("-9007199254740992"), BYTES(tools), &opts);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+    h = hb_start_with_options(BYTES("export default () => save([Number.MAX_SAFE_INTEGER+1])"),
+                              BYTES("0"), BYTES(tools), &opts);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+    h = hb_start_with_options(BYTES("export default () => ({id:-1e16})"), BYTES("0"), BYTES(tools), &opts);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+
+    hbc_Preparation p = hb_prepare_task_with_options(BYTES(task), BYTES(tools), &opts);
+    CHECK(p.program && !p.failure);
+    opts.exact_integers = false;
+    h = hb_start_prepared(p.program, BYTES("9007199254740993"));
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+    h = hb_start_prepared(p.program, BYTES("7"));
+    uint32_t call = expect(h, hbc_Kind_Call, "lookup", "[7]");
+    CHECK(hb_reply(h, call, false, BYTES("{\"id\":-90071992547409930E-1}")));
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(hb_release(h));
+
+    const char id[] = "\"9007199254740993\"";
+    h = hb_start_prepared(p.program, BYTES(id));
+    call = expect(h, hbc_Kind_Call, "lookup", "[\"9007199254740993\"]");
+    CHECK(hb_reply(h, call, false, BYTES(id)));
+    call = expect(h, hbc_Kind_Call, "save", "[\"9007199254740993\"]");
+    CHECK(hb_reply(h, call, false, BYTES(id)));
+    expect(h, hbc_Kind_Done, "", id);
+    CHECK(hb_release(h));
+    CHECK(hb_release_program(p.program));
+
+    h = hb_start(BYTES("export default x=>x"), BYTES("9007199254740993"), BYTES("[]"));
+    expect(h, hbc_Kind_Done, "", "9007199254740992.0");
+    CHECK(hb_release(h));
+}
+
 int main(void) {
     CHECK(blood_thread_enter() == 0);
     CHECK(!hb_start(BYTES(""), BYTES("x"), BYTES("[]")));
@@ -344,6 +392,7 @@ int main(void) {
     policy();
     preparation();
     prepared_runs();
+    exact_integers();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));
