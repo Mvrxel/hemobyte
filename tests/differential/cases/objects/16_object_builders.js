@@ -12,3 +12,11 @@ var groups = Object.groupBy(xs, function (x, i) {
 });
 print((Object.getPrototypeOf(groups) === null) + " " + groups.__proto__ + " " + groups.odd);
 print(Object.groupBy("x😀x", function (c) { return c.length; })[2][0]);
+// Two __proto__ entries are an error in an object, not in a pattern.
+for (const source of [
+    "(({ __proto__: a, __proto__: b }) => a === b)({})", "[{ __proto__: a, '__proto__': b }] = [{}]; a === b", "for ({ __proto__: a, __proto__: b } of [{}]); a === b",
+    "({ __proto__: a, __proto__: b })", "[{ __proto__: a, __proto__: b }]", "({ a = { __proto__: b, __proto__: b } } = {})"
+]) {
+    var a = null, b;
+    try { print(eval(source)); } catch (e) { print(e.name); }
+}

@@ -114,7 +114,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 
 `cases/scope/parameter-defaults.js` leaves out three such points as well. The pins lose an assignment that a later default makes to an earlier plain parameter, as in `(a, b = (a = 8)) => a`. A computed key that reads a later parameter, as in `({ [b]: a, b }) => a`, and a `catch` pattern's default that reads a later name both get `undefined` there. The specification keeps the assignment and throws `ReferenceError` for both reads, and so does hemobyte.
 
-Both pins also leave the specification in these programs, and hemobyte follows it. `cases/scope/qjs_differs_from_spec.js`, `cases/scope/arguments-block-function.js` and `cases/eval/qjs_differs_from_spec.js` keep those differences visible in the default run:
+Both pins also leave the specification in these programs, and hemobyte follows it. `cases/scope/arguments-block-function.js` and the `qjs_differs_from_spec.js` files in `scope`, `eval`, `strings` and `classes` keep those differences visible in the default run:
 
 | Program | Both pins | hemobyte |
 | --- | --- | --- |
@@ -137,6 +137,8 @@ Both pins also leave the specification in these programs, and hemobyte follows i
 | `x = (eval("var x"), 1)`, or a right side that deletes `x` | Looks `x` up after the right side | Assigns to the `x` that was there before |
 | `eval("f()")` inside `with (o)`, where `f` is `o.f` | Calls it without a receiver | Calls it on `o` |
 | `f()` for an `f` that an eval added to a function inside `with` | The receiver is the engine's own object of added variables | No receiver |
+| `"a".anchor()`, or a null or undefined argument to `link`, `fontcolor` or `fontsize` | `TypeError` | Converts it to a string, as in `<a name="undefined">` |
+| `class C { prototype = 1 }` | `SyntaxError` | Defines the field. Only a static field may not have this name |
 
 Node agrees with the pins on such assignments. SpiderMonkey, JavaScriptCore and engine262 follow the specification. Both pins exclude the test262 cases for it (`S11.13.1_A6*` and `S11.13.2_A6*`) in `test262.conf`. They also exclude `assign-to-global-undefined.js`, where strict `x = (globalThis.x = 1)` must throw `ReferenceError`. Hemobyte assigns there, as the pins, V8, SpiderMonkey and JavaScriptCore do.
 
