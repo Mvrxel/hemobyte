@@ -36,6 +36,118 @@ test "scripts share globals, and an error leaves the Vm usable" {
     }
 }
 
+test "prepared scripts check declarations at execution, before any side effects" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let bad = try vm.prepare(b"ok;\n  let = ;", "bad.js")
+        assert bad is .Err(e) && vm.describe(e).ends_with("at bad.js:2:9")
+        let once = vm.prepare(b"print('ran'); let x = 42; x", "rule.js")?
+        let clashes = vm.prepare(b"print('wrong'); var x = 1", "rule.js")?
+        assert Captured.take().is_empty()
+        assert vm.eval(b"typeof x === 'undefined'", "rule.js", false)? == hb.TRUE
+        assert vm.run_prepared(once)? == hb.Value.int(42)
+        assert Captured.take() == std.bytes.of_str("ran\n")
+        for script in [once.clone(), clashes.clone()] {
+            try {
+                let _ = vm.run_prepared(script)?
+                assert false
+            } catch {
+                hb.EvalError.Thrown(v) => assert vm.describe(.Thrown(v)).starts_with("SyntaxError: redeclaration of 'x'\n")
+                _ => ?
+            }
+        }
+        assert Captured.take().is_empty()
+        assert vm.eval(b"x", "rule.js", false)? == hb.Value.int(42)
+        vm.release_prepared(move once)?
+        vm.release_prepared(move clashes)?
+    }
+}
+
+test "prepared scripts see lexical bindings installed after a cached global read and write" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(b"globalThis.x = 1", "init.js", false)?
+        let inc = vm.prepare(b"++x", "inc.js")?
+        assert vm.run_prepared(inc)? == hb.Value.int(2)
+        let _ = vm.eval(b"let x = 10", "shadow.js", false)?
+        assert vm.run_prepared(inc)? == hb.Value.int(11)
+        assert vm.eval(b"x === 11 && globalThis.x === 2", "check.js", false)? == hb.TRUE
+        vm.release_prepared(move inc)?
+    }
+}
+
+test "prepared scripts get fresh closures and escaped code and diagnostics survive release" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"var calls = 0, saved = []", "init.js", false)?
+        let src: Vec<u8> = b"function make(n) { return () => ++n }\nsaved.push(make, make(++calls)); this === globalThis"
+        let script = vm.prepare(move src, "counter.js")?
+        assert vm.run_prepared(script)? == hb.TRUE
+        assert vm.run_prepared(script)? == hb.TRUE
+        vm.release_prepared(move script)?
+        assert vm.eval(b"saved[0] !== saved[2] && saved[1]() === 2 && saved[3]() === 3 && saved[1]() === 3", "check.js", false)? == hb.TRUE
+        assert failure(mut vm, "saved[0](Symbol())()").contains("(counter.js:1:")
+    }
+}
+
+test "prepared scripts refuse foreign and released handles even after slot reuse" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let other = hb.Vm.new(hb.Limits {})
+        let first = vm.prepare(b"1", "a.js")?
+        let stale = first.clone()
+        let foreign = first.clone()
+        try {
+            let _ = other.run_prepared(first)?
+            assert false
+        } catch {
+            hb.HandleError.WrongVm => {}
+            _ => ?
+        }
+        assert (try other.release_prepared(move foreign)) is .Err(.WrongVm)
+        assert vm.run_prepared(first)? == hb.Value.int(1)
+        vm.release_prepared(move first)?
+        let next = vm.prepare(b"42", "a.js")?
+        try {
+            let _ = vm.run_prepared(stale)?
+            assert false
+        } catch {
+            hb.HandleError.Released => {}
+            _ => ?
+        }
+        assert (try vm.release_prepared(move stale)) is .Err(.Released)
+        assert vm.run_prepared(next)? == hb.Value.int(42)
+        vm.release_prepared(move next)?
+    }
+}
+
+test "prepared scripts get fresh steps after a halt, a throw and a successful run" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { steps: 100 })
+        let _ = vm.eval(b"var count = 0", "init.js", false)?
+        let s = vm.prepare(b"if (++count === 1) for (;;) {} if (count === 2) throw count; var n = 0; while (n < 90) ++n; n + count", "turn.js")?
+        let _ = vm.host_pending()?
+        try {
+            let _ = vm.run_prepared(s)?
+            assert false
+        } catch {
+            hb.EvalError.Halted(.Steps) => {}
+            _ => ?
+        }
+        assert vm.pending_count() == 0
+        try {
+            let _ = vm.run_prepared(s)?
+            assert false
+        } catch {
+            hb.EvalError.Thrown(v) => assert v == hb.Value.int(2)
+            _ => ?
+        }
+        assert vm.run_prepared(s)? == hb.Value.int(93)
+        assert vm.run_prepared(s)? == hb.Value.int(94)
+        vm.release_prepared(move s)?
+    }
+}
+
 test "a script that fails to compile leaves nothing behind but its error text" {
     let big = std.bytes.Bytes.new()
     for i in 0..5000 { big.push_str("function f$i(a) { return a.p$i }\n") }
@@ -68,6 +180,29 @@ fn padded(code: str) -> Vec<u8> {
     b.push_str("*/\n")
     b.push_str(code)
     std.bytes.Bytes.into_vec(move b)
+}
+
+test "prepared source counts against the memory limit until its last user goes away" {
+    for gc_stress in [false, true] {
+        provide { Recorder } {
+            let vm = hb.Vm.new(hb.Limits { memory_bytes: 2000000, gc_stress })
+            let kept = vm.prepare(padded("var saved = () => missing"), "saved.js")?
+            let other = vm.prepare(padded("42"), "other.js")?
+            assert (try vm.prepare(padded("1"), "extra.js")) is .Err(.Compile(_, _))
+            let _ = vm.run_prepared(kept)?
+            vm.release_prepared(move kept)?
+            assert (try vm.prepare(padded("1"), "extra.js")) is .Err(.Compile(_, _))
+            assert failure(mut vm, "saved()").contains("(saved.js:2:")
+            let _ = vm.eval(b"saved = null", "drop.js", false)?
+            for i in 0..4 {
+                let fresh = vm.prepare(padded("$i"), "extra.js")?
+                assert vm.run_prepared(fresh)? == hb.Value.int(i.to_i32())
+                vm.release_prepared(move fresh)?
+            }
+            assert vm.run_prepared(other)? == hb.Value.int(42)
+            vm.release_prepared(move other)?
+        }
+    }
 }
 
 test "the memory limit covers a script for as long as something can use it" {

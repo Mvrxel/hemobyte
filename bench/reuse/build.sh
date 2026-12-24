@@ -17,6 +17,8 @@ else
 fi
 echo 'Workspace { members: ["engine", "cli"] }' > "$dir/workspace.blood"
 cp cli/package.blood "$dir/cli/"
-cp bench/reuse/reuse.blood "$dir/cli/src/"
+entry=reuse
+if [[ ${3:-} == --prepared ]]; then entry=reuse_prepared; fi
+cp "bench/reuse/$entry.blood" "$dir/cli/src/"
 out="$PWD/build/reuse/$1"
-(cd "$dir" && blood build --release reuse.main -o "$out")
+(cd "$dir" && blood build --release "$entry.main" -o "$out")

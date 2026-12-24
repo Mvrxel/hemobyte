@@ -37,6 +37,8 @@ The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, ex
 
 Run `blood run embed.main` for a [working host example](examples/embed/README.md). A JavaScript call to `quote({units: 6})` returns an object whose `total` is 42. The host reads the property directly, without a JSON round trip. The same VM catches an invalid request, interrupts a loop and runs another script.
 
+If the same script runs against changing data, `blood run prepared.main` shows how to prepare it once. Call `vm.run_prepared` for each input. Each call checks declarations again, runs side effects and resets the step budget. `vm.release_prepared` invalidates all copies of that VM's handle. Ordinary `vm.eval` still compiles on every call.
+
 Run `blood run async_host.main` to [chain two asynchronous tools](examples/async_host/README.md). `vm.host_pending()` returns a promise and a single-use ticket. Return the promise to the script, send the ticket and owned input to the worker, then call `vm.host_settle` on the VM when the worker finishes. `vm.pump_jobs` runs queued callbacks. An empty queue can still have outstanding tickets. `vm.cancel_pending()` invalidates them without running JavaScript; reject an individual ticket instead to notify its caller.
 
 For a single task, [the agent host](examples/agent_host/src/agent_host.blood) uses `hb.AgentRun` to limit total tool calls and wait for the final expression's promise. A pending answer with no jobs or tickets left is a stalled run. Try all five workflows with real Blood callbacks:

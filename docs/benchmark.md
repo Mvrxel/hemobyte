@@ -130,6 +130,15 @@ python3 tools/reuse.py qjs=build/reuse/qjs qjs-ng=build/reuse/qjs-ng \
 
 The C host links only against the two references. The Blood host calls `Vm.eval` directly, with the CLI's host functions from each revision. PsychoScript has no equivalent host in this test. For ordinary CLI programs that catch exceptions within one script, pass `--workload roots` to `tools/benchmark.py run`.
 
+To compare prepared scripts, compile once per process on **all three engines**. This includes the initial compile and all executions. The two QuickJS hosts use `JS_EVAL_FLAG_COMPILE_ONLY` and run a retained copy with `JS_EvalFunction`. The Blood host prepares a script, runs it with the same inputs and releases it before checking the original function. Keep these timings separate from ordinary evaluations, which copy and parse new input every time.
+
+```sh
+bench/reuse/build.sh
+bench/reuse/build.sh prepared . --prepared
+python3 tools/reuse.py 'qjs=build/reuse/qjs --prepared' 'qjs-ng=build/reuse/qjs-ng --prepared' \
+    prepared=build/reuse/prepared --out build/prepared.json
+```
+
 ## Check the harness
 
 ```sh

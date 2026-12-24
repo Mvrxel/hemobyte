@@ -146,17 +146,52 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
     vm.install_all()?
 }
 
-/// Scripts run each time. A module name identifies one instance and outcome in this Vm.
-pub fn Vm.eval(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> Value needs { hb.Host } fails { EvalError } {
+/// A verified script in one VM. Clones refer to the same reservation.
+pub struct PreparedScript { priv root: Handle }
+
+/// Compile script source without running any declarations or guest code.
+pub fn Vm.prepare(mut vm: Vm, move src: Vec<u8>, name: str) -> PreparedScript fails { EvalError } {
+    if vm.heap.wants_collect() { vm.collect() }
+    let (entry, _) = vm.compile_source(move src, name, false)?
+    // A private closure keeps the entry, its children and source alive through the normal code tracer.
+    // It never runs as a function: the script gets a fresh global frame on every invocation.
+    let f = vm.new_closure(entry, NO_ID, 0u64) catch { s => fail eval_stop(s) }
+    let root = vm.heap.retain(f) catch { _ => fail eval_stop(vm.full()) }
+    PreparedScript { root: move root }
+}
+
+/// Run against the current globals with a fresh step budget. Jobs remain for the host to pump.
+pub fn Vm.run_prepared(mut vm: Vm, script: PreparedScript) -> Value needs { hb.Host } fails { HandleError, EvalError } {
+    let f = vm.heap.held(script.root)?
+    vm.begin_eval()
+    let entry = vm.closure_code(f)
+    let result = try vm.run_script(entry)
+    vm.end_eval(move result)?
+}
+
+/// Invalidate every copy now. Collection reclaims code no longer needed by frames or escaped closures.
+pub fn Vm.release_prepared(mut vm: Vm, move script: PreparedScript) fails { HandleError } {
+    vm.heap.release_handle(move script.root)?
+}
+
+fn Vm.begin_eval(mut vm: Vm) {
     // A load that ran out of memory left garbage, and only running code would collect it.
     if vm.heap.wants_collect() { vm.collect() }
     vm.fuel = if vm.limits.steps == 0u64 { std.u64.MAX } else { vm.limits.steps }
+}
+fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value fails { EvalError } {
+    if result is .Err(.Halted(_)) { vm.cancel_pending() }
+    result?
+}
+
+/// Scripts run each time. A module name identifies one instance and outcome in this Vm.
+pub fn Vm.eval(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> Value needs { hb.Host } fails { EvalError } {
+    vm.begin_eval()
     let result = if module { try vm.eval_module(move src, name) } else {
         let (entry, _) = vm.compile_source(move src, name, false)?
         try vm.run_script(entry)
     }
-    if result is .Err(.Halted(_)) { vm.cancel_pending() }
-    result?
+    vm.end_eval(move result)?
 }
 fn eval_stop(s: Stop) -> EvalError {
     match s { .Throw(v) => .Thrown(v), .Halt(h) => .Halted(h) }
@@ -179,7 +214,7 @@ pub fn Vm.describe(mut vm: Vm, e: EvalError) -> str {
             out.push_str(place)
         }
         .Thrown(v) => {
-            show(mut vm.heap, v, true, mut out)
+            show_with_codes(mut vm.heap, vm.codes, v, true, mut out)
             while out.len() > 0u64 && out.view_of()[out.len() - 1u64] == '\n' { out.truncate(out.len() - 1u64) }
         }
         .Halted(h) => match h {

@@ -1,5 +1,20 @@
 # Performance history
 
+## Round 4: prepare a script once per VM
+
+Preparing the same input once removes repeated copies, parsing and compilation. This is an opt-in embedding operation. It does not speed up arbitrary new scripts. In prepared mode hemobyte ran 1.065× as fast as prepared QuickJS across the two inputs (95% interval 1.000–1.171×). Small scripts took 20.5% less time, large scripts 11.1% more. Ordinary evaluation on the changed build vs its unmodified control was inconclusive (1.105×, 0.998–1.222×).
+
+| Engine | Eval small / large ms | Eval peak MiB | Prepared small / large ms | Prepared peak MiB |
+|---|---:|---:|---:|---:|
+| First `87adcad` | 101.28 / 173.01 | 132.92 | — | — |
+| Previous `a837705` | 98.16 / 117.08 | 9.96 | — | — |
+| Control `f09daeb` | 109.89 / 118.79 | 9.28 | — | — |
+| Control + [prepared script patch](round04-prepared.patch.gz) | 90.57 / 118.08 | 9.25 | 3.61 / 3.81 | 6.26 |
+| QuickJS | 76.98 / 183.38 | 4.57 | 4.54 / 3.43 | 3.02 |
+| QuickJS-NG | 69.73 / 101.39 | 4.71 | 4.49 / 2.66 | 3.27 |
+
+The [raw report](round04.json.gz) interleaves both modes. Its automatic speedup column uses unprepared QuickJS, so use the prepared QuickJS row instead for cross-engine prepared comparisons. Follow [the host build instructions](../docs/benchmark.md) for each revision. The small input runs 20,000 times. The 128 large runs use the same code with a 1 MiB comment. Both check return values, throws, global state and a previously defined closure. No equivalent PsychoScript host. Load average was 1.48 after builds; no build ran during measurement.
+
 ## Round 3: fast appends, slower property access
 
 Hold the [append candidate](round03-append.patch.gz). On `a837705`, with full LTO on both builds, the guarded plain-array shortcut cut array time by 53.7% (p95 131.13 → 63.66 ms). Property time rose 5.9% and its interval excluded parity. The overall speedup was 1.102× (95% interval 1.066–1.144×). Compare another code layout before accepting it. The 325 release tests passed, the same 327 differential outcomes and outputs were observed with and without the change, all five mock tasks passed, and no smoke outcome changed.
