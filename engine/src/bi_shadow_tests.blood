@@ -1,0 +1,168 @@
+namespace shadow_tests
+
+priv layer Modules: hb.Host {
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> {
+        match hb.module_id(specifier, referrer) {
+            "pkg/count" => .Some(b"await 0; globalThis.loaded++; export let n = 1; export function step() { return ++n } export const obj = {};")
+            "pkg/then" => .Some(b"export const value = 3; export function then(resolve) { resolve(7) }")
+            "pkg/fail" => .Some(b"throw {get message(){ globalThis.leaked = true; }};")
+            "pkg/syntax" => .Some(b"export const = 0;")
+            _ => .None
+        }
+    }
+}
+
+test "ShadowRealm evaluation reuses globals but not lexical or strict eval bindings" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let init = r#"
+            const r = new ShadowRealm(), other = new ShadowRealm();
+            const read = r.evaluate('let hidden = 3; var n = 2; () => ++n + hidden');
+            r.evaluate('"use strict"; var local = 1');
+            r.evaluate('Array.prototype.tag = 6');
+            r.evaluate('let hidden = 4; hidden') === 4 && read() === 6
+        "#
+        assert vm.eval(std.bytes.of_str(init), "setup", false)? == hb.TRUE
+        let check = r#"
+            read() === 7 && r.evaluate('n + [].tag') === 10 &&
+            r.evaluate('typeof hidden + typeof local') === 'undefinedundefined' &&
+            other.evaluate('typeof n + typeof [].tag') === 'undefinedundefined' &&
+            r.evaluate('Symbol.for("shared")') === Symbol.for('shared') && typeof n === 'undefined'
+        "#
+        assert vm.eval(std.bytes.of_str(check), "reuse", false)? == hb.TRUE
+    }
+}
+
+test "ShadowRealm wrapped calls copy metadata in order and wrap callbacks, receivers and results afresh" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let r = new ShadowRealm(), log = '';
+            let send = r.evaluate(`(function(a, b) {
+                'use strict';
+                return a !== b && a !== this && !a.secret && !this.secret &&
+                    Object.getPrototypeOf(a) === Function.prototype && a(2) === 5 ? this : 0;
+            })`);
+            function f(x) { return x + 3; }
+            f.secret = true;
+            Object.defineProperties(f, {
+                length: {get() { log += 'L'; return 3.75; }},
+                name: {get() { log += 'N'; return 'copy'; }}
+            });
+            const g = Object.defineProperty(() => {}, 'name', {get() { log += 'G' }});
+            const a = send.call(f, f, g);
+            log === 'LNGLN' && a !== f && !a.secret && a.length === 3 && a.name === 'copy' &&
+                Object.getPrototypeOf(a) === Function.prototype && !('prototype' in a) && a(7) === 10
+        "#
+        assert vm.eval(std.bytes.of_str(src), "wrap", false)? == hb.TRUE
+    }
+}
+
+test "ShadowRealm proxy apply and metadata traps receive only their own realm's arrays" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            const r = new ShadowRealm();
+            const proxy = r.evaluate(`
+                const local = args => Object.getPrototypeOf(args) === Array.prototype;
+                const trap = new Proxy(Reflect.get, {
+                    apply(t, receiver, args) {
+                        if (!local(args)) throw Error();
+                        return t(...args);
+                    }
+                });
+                new Proxy(function f() {}, {get: trap, apply(t, receiver, args) {
+                    const callback = args[0];
+                    return local(args) && callback(1, 2);
+                }});
+            `);
+            proxy.name === 'f' && proxy(new Proxy(() => {}, {
+                apply(t, receiver, args) { return Object.getPrototypeOf(args) === Array.prototype; }
+            }))
+        "#
+        assert vm.eval(std.bytes.of_str(src), "traps", false)? == hb.TRUE
+    }
+}
+
+test "ShadowRealm errors stay in the caller without inspecting a thrown value" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            const r = new ShadowRealm();
+            const f = r.evaluate('globalThis.hits = 0; () => { hits++; throw new SyntaxError(); }');
+            const bad = Object.defineProperty(() => {}, 'length', {get() { throw 1; }});
+            function check(fn, C = TypeError) {
+                try { fn(); } catch (e) { return Object.getPrototypeOf(e) === C.prototype; }
+                return false;
+            }
+            check(() => r.evaluate('let ; ...'), SyntaxError) &&
+            check(() => r.evaluate('throw { get message(){ hits++ }, toString(){ hits++ } }')) &&
+            check(() => f(bad)) && check(() => f.call(bad)) &&
+            check(() => f({})) && check(() => f.call([])) && check(() => new f()) &&
+            check(() => f()) && check(() => r.evaluate('({})')) &&
+            check(() => r.evaluate('throw new SyntaxError()')) && r.evaluate('hits') === 1
+        "#
+        assert vm.eval(std.bytes.of_str(src), "errors", false)? == hb.TRUE
+    }
+}
+
+test "ShadowRealm halts escape guest catch and restore the original realm" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits { steps: 2000 })
+        let _ = vm.eval(b"const r = new ShadowRealm(); const spin = r.evaluate('() => { for (;;) {} }')", "init", false)?
+        for expr in ["r.evaluate('for (;;) {}')", "spin()", "r.evaluate('Object.defineProperty(() => {}, \"name\", { get() { for (;;) {} } })')"] {
+            let src = std.bytes.of_str("try { ${expr} } catch {}")
+            assert (try vm.eval(move src, "halt", false)) is .Err(.Halted(.Steps))
+            assert vm.realm == 0 && vm.eval(b"r.evaluate('1') === 1", "again", false)? == hb.TRUE
+        }
+    }
+}
+
+test "ShadowRealm importValue awaits one module graph per realm and rejects nontransferable exports" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            let r = new ShadowRealm(), s = new ShadowRealm(), loaded = 0;
+            for (let realm of [r,s]) realm.evaluate('globalThis.loaded = 0');
+            const read = (realm, name) => realm.importValue('./count', name);
+            const rejected = p => p.then(() => false, e => Object.getPrototypeOf(e) === TypeError.prototype);
+            let ok = false;
+            const promise = read(r,'step');
+            Promise.all([promise, read(r,'step'), read(s,'step'), rejected(read(r,'obj')),
+                rejected(read(r,'missing')), rejected(r.importValue('./fail', 'x')),
+                rejected(r.importValue('./syntax', 'x')), rejected(r.importValue('./missing', 'x'))
+            ]).then(async ([a,b,c,...errors]) => {
+                ok = errors.every(Boolean) && a !== b && a() === 2 && b() === 3 && c() === 2 &&
+                    (await read(r,'n')) === 3 && r.evaluate('loaded') === 1 && s.evaluate('loaded') === 1 &&
+                    !r.evaluate('globalThis.leaked') && !loaded;
+            });
+            !ok && Object.getPrototypeOf(promise) === Promise.prototype
+        "#
+        assert vm.eval(std.bytes.of_str(src), "pkg/main", false)? == hb.TRUE
+        vm.run_jobs()?
+        assert vm.eval(b"ok", "check", false)? == hb.TRUE
+    }
+}
+
+test "ShadowRealm importValue reads a namespace without assimilating an export named then" {
+    provide { Modules } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let src = r#"
+            const r = new ShadowRealm();
+            let ok = false;
+            // A bound native callback has no JS frame and resolves relative to <input>.
+            const fromJob = Promise.resolve().then(r.importValue.bind(r, './pkg/then', 'value'));
+            Promise.all([import('./then'), r.importValue('./then', 'value'), r.importValue('./then', 'then'), fromJob])
+                .then(([ordinary, value, fn, again]) => {
+                    fn(x => { ok = ordinary === 7 && value === 3 && x === 7 && again === 3 });
+                });
+        "#
+        let _ = vm.eval(std.bytes.of_str(src), "pkg/main", false)?
+        vm.run_jobs()?
+        assert vm.eval(b"ok", "check", false)? == hb.TRUE
+    }
+}

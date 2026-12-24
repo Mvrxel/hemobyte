@@ -1,0 +1,123 @@
+/// ShadowRealm, native family 52. Obj.data is a realm id, not a heap reference.
+namespace hb
+
+priv const SHADOW: u16 = 52u16 << 8
+priv const WRAPPED_CALL: u16 = SHADOW | 3
+priv const EXPORT_GETTER: u16 = SHADOW | 4
+priv const IMPORT_ERROR: u16 = SHADOW | 5
+
+fn shadow_install(mut vm: Vm) fails { Stop } {
+    let proto = vm.new_object(.Object, vm.protos.object)?
+    vm.protos.shadow_realm = proto
+    vm.native(proto, "evaluate", 1, SHADOW | 1)?
+    vm.native(proto, "importValue", 2, SHADOW | 2)?
+    let _ = vm.constructor("ShadowRealm", 0, SHADOW, proto)?
+    vm.tag(proto, "ShadowRealm")?
+}
+
+fn shadow_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if index == 0 {
+        if c.new_target == UNDEF { fail vm.error(.Type, "constructor requires 'new'") }
+        let fallback = vm.protos.shadow_realm
+        let proto = vm.new_proto(c.new_target, fallback)?
+        let o = vm.new_object(.ShadowRealm, proto)?
+        vm.root(o)
+        let realm = vm.new_realm()?
+        vm.heap.objs[o.id().to_u64()].data = realm.to_u32()
+        return o
+    }
+    if index == 3 { return vm.wrapped_call(c)? }
+    if index == 4 { return vm.shadow_export(c)? }
+    if index == 5 { fail vm.error(.Type, "ShadowRealm import failed") }
+    if vm.class_of(c.this) != .ShadowRealm { fail vm.error(.Type, "ShadowRealm object expected") }
+    let realm = vm.heap.objs[c.this.id().to_u64()].data.to_u16()
+    if index == 1 { return vm.shadow_eval(realm, vm.arg(c, 0))? }
+    vm.shadow_import(realm, c)?
+}
+
+/// Never inspect a thrown value: even reading its message could run guest code. VM stops still escape.
+priv fn Vm.shadow_error(mut vm: Vm, s: Stop) -> Stop {
+    if s is .Halt(_) { return s }
+    vm.error(.Type, "ShadowRealm operation failed")
+}
+
+/// Every crossing makes a fresh non-constructible wrapper. Its traced `this` holds the target;
+/// Func.target would give the wrapper bound-function semantics, including construction.
+priv fn Vm.shadow_wrap(mut vm: Vm, v: Value, source: u16, dest: u16) -> Value needs { hb.Host } fails { Stop } {
+    if !v.is_obj() { return v }
+    if !vm.is_callable(v) { fail vm.error(.Type, "only primitives and functions can cross a ShadowRealm boundary") }
+    let proto = if dest == vm.realm { vm.protos.function } else { vm.realms[dest.to_u64()].protos.function }
+    let f = Func { code: NO_ID, native: WRAPPED_CALL, realm: dest, cells: [], this: v, target: UNDEF, bound: [], home: UNDEF }
+    let wrapped = vm.heap.add_func(proto, move f) catch { _ => fail vm.full() }
+    vm.root(wrapped)
+    // A proxy trap can itself be a proxy. Its apply argument list must come from the source realm.
+    let caller = vm.switch_realm(source)
+    let copied = try vm.copy_name_and_length(wrapped, v, .None)
+    let _ = vm.switch_realm(caller)
+    if copied is .Err(s) { fail vm.shadow_error(s) }
+    wrapped
+}
+
+priv fn Vm.shadow_return(mut vm: Vm, caller: u16, result: Result<Value, Stop>) -> Value needs { hb.Host } fails { Stop } {
+    let source = vm.switch_realm(caller)
+    match result {
+        .Err(s) => { fail vm.shadow_error(s) }
+        .Ok(v) => vm.shadow_wrap(v, source, caller)?
+    }
+}
+
+priv fn Vm.wrapped_call(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let target = vm.heap.funcs[vm.func_data(c.callee.id())].this
+    let realm = vm.function_realm(target)?
+    let caller = vm.realm
+    let args: Vec<Value> = Vec.with_capacity(c.argc.to_u64())
+    for i in 0u32..c.argc { args.push(vm.shadow_wrap(vm.arg(c, i), caller, realm)?) }
+    let receiver = vm.shadow_wrap(c.this, caller, realm)?
+    let _ = vm.switch_realm(realm)
+    let result = try vm.enter(target, receiver, args)
+    vm.shadow_return(caller, result)?
+}
+
+priv fn Vm.shadow_eval(mut vm: Vm, realm: u16, text: Value) -> Value needs { hb.Host } fails { Stop } {
+    if !text.is_str() { fail vm.error(.Type, "source text must be a string") }
+    let src = vm.eval_source(text)?
+    let caller = vm.switch_realm(realm)
+    // Like indirect eval, lexical bindings are local and only sloppy var bindings persist.
+    let entry = vm.compile_text(move src, NO_ID, .Some(Env {})) catch { s => {
+        let syntax = s is .Throw(e) && vm.proto_of(e.id()) == vm.protos.errors[ErrKind.Syntax.code().to_u64()]
+        let _ = vm.switch_realm(caller)
+        if syntax { fail vm.error(.Syntax, "invalid ShadowRealm source") }
+        fail vm.shadow_error(s)
+    } }
+    let result = try vm.run_program(entry, UNDEF)
+    vm.shadow_return(caller, result)?
+}
+
+priv fn Vm.shadow_import(mut vm: Vm, realm: u16, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let spec = vm.to_string(vm.arg(c, 0))?
+    vm.root(spec)
+    let name = vm.arg(c, 1)
+    if !name.is_str() { fail vm.error(.Type, "export name must be a string") }
+    let caller = vm.switch_realm(realm)
+    let imported = try vm.dynamic_import(spec, UNDEF, IMPORT_NAMESPACE)
+    let _ = vm.switch_realm(caller)
+    if imported is .Err(s) { fail vm.shadow_error(s) }
+    let yes = vm.native_value("", 1, EXPORT_GETTER)?
+    let data = vm.func_data(yes.id())
+    vm.heap.funcs[data].this = name
+    vm.heap.funcs[data].home = c.this
+    let no = vm.native_value("", 1, IMPORT_ERROR)?
+    vm.promise_then(imported?, yes, no)?
+}
+
+priv fn Vm.shadow_export(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let data = vm.func_data(c.callee.id())
+    let home = vm.heap.funcs[data].home
+    let source = vm.heap.objs[home.id().to_u64()].data.to_u16()
+    let name = vm.heap.funcs[data].this
+    let key = vm.string_key(name)?
+    let ns = vm.arg(c, 0)
+    let .Some(p) = vm.own(ns.id(), key)? else { fail vm.error(.Type, "missing ShadowRealm export") }
+    let caller = vm.realm
+    vm.shadow_wrap(p.value, source, caller)?
+}
