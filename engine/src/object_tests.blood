@@ -1,0 +1,194 @@
+namespace hb
+
+priv fn str_value(mut h: Heap, s: str) -> Value fails { Full } { h.add_text(.Latin1(std.bytes.of_str(s)))? }
+priv fn name(mut h: Heap, s: str) -> Key fails { Full } { let v = str_value(mut h, s)?; h.key(v)? }
+priv fn at(i: u32) -> Key { Key { raw: INDEX_BIT | i } }
+priv fn object(mut h: Heap, proto: Value) -> u32 fails { Full } { h.add_object(.Object, proto, NO_ID)?.id() }
+priv fn array(mut h: Heap, items: Vec<Value>) -> u32 fails { Full } { h.add_array(NULL, move items.clone())?.id() }
+priv fn obj(id: u32) -> Value { Value { raw: (TAG_OBJ << 48u64) | id.to_u64() } }
+priv fn shape(h: Heap, id: u32) -> u32 { h.objs[id.to_u64()].shape }
+/// Set, as assignment to an own or new property does.
+priv fn put(mut h: Heap, id: u32, k: Key, n: i32) -> bool fails { Full } { h.put_own(id, k, Value.int(n), PF_DATA)? }
+/// The int an own or inherited data property holds, or -1 when there is none.
+priv fn get(h: Heap, id: u32, k: Key) -> i32 { if h.find(id, k) is .Some(p) { p.value.as_int() } else { -1i32 } }
+
+test "own keys: indexes ascending up to 2^32-2, then names as added, then symbols" {
+    let h = Heap.new(0u64)
+    let o = object(mut h, NULL)?
+    let symbol = Key { raw: h.atoms.len().to_u32() }
+    h.atoms.push(Value { raw: TAG_SYM << 48u64 })
+    h.atom_hash.push(1u32)
+    let b = name(mut h, "b")?
+    let not_index = name(mut h, "4294967295")?
+    let last = name(mut h, "4294967294")?
+    let above = name(mut h, "2147483648")?
+    let zero_one = name(mut h, "01")?
+    let a = name(mut h, "a")?
+    for k in [symbol, b, not_index, last, above, at(10u32), at(9u32), zero_one, a] { assert put(mut h, o, k, 1i32)? }
+    assert h.own_keys(o, 3u8) == [at(9u32), at(10u32), above, last, b, not_index, zero_one, a, symbol]
+    assert h.own_keys(o, 2u8) == [symbol]
+    // Redefining keeps the place; deleting and adding again moves to the end.
+    assert h.put_own(o, not_index, UNDEF, PF_CONFIG)? && h.delete_own(o, b)? && put(mut h, o, b, 1i32)?
+    assert h.own_keys(o, 5u8) == [at(9u32), at(10u32), above, last, zero_one, a, b]
+}
+
+test "a property that is not configurable accepts only what the specification allows" {
+    let h = Heap.new(0u64)
+    let o = object(mut h, NULL)?
+    let k = name(mut h, "k")?
+    let v = str_value(mut h, "long enough")?
+    let equal = str_value(mut h, "long enough")?
+    assert h.put_own(o, k, v, PF_WRITE)?
+    assert !h.put_own(o, k, v, PF_WRITE | PF_ENUM)? && !h.put_own(o, k, v, PF_DATA)? && !h.delete_own(o, k)?
+    assert h.put_own(o, k, v, 0u8)?                 // writable may be turned off once
+    assert h.put_own(o, k, equal, 0u8)?             // the same text is the same value
+    assert !h.put_own(o, k, UNDEF, 0u8)? && !h.put_own(o, k, v, PF_WRITE)? && !h.put_accessor(o, k, UNDEF, UNDEF, 0u8)?
+    let one = name(mut h, "one")?
+    // A whole number may be stored as an int or a double.
+    assert h.put_own(o, one, Value.int(1i32), 0u8)? && h.put_own(o, one, Value.f64(1.0), 0u8)?
+    let z = name(mut h, "z")?
+    assert h.put_own(o, z, Value.num(-0.0), 0u8)? && h.put_own(o, z, Value.num(-0.0), 0u8)? && !h.put_own(o, z, Value.int(0i32), 0u8)?
+}
+
+test "define fills absent fields from the current property, or with false and undefined" {
+    let h = Heap.new(0u64)
+    let o = object(mut h, NULL)?
+    let f = obj(object(mut h, NULL)?)
+    let g = obj(object(mut h, NULL)?)
+    let k = name(mut h, "k")?
+    assert h.define(o, k, Desc { has: PF_ENUM | PF_CONFIG, flags: PF_DATA })?        // PF_WRITE is not in has
+    let .Some(p) = h.find_own(o, k) else { assert false; return }
+    assert p.flags == PF_ENUM | PF_CONFIG && p.value == UNDEF
+    assert h.define(o, k, Desc { has: DH_GET, flags: 0u8, getter: f })? && h.define(o, k, Desc { has: DH_SET, flags: 0u8, setter: g })?
+    let .Some(q) = h.find_own(o, k) else { assert false; return }
+    assert q.flags == PF_ACCESSOR | PF_ENUM | PF_CONFIG && h.pairs[q.value.id().to_u64()].0 == f && h.pairs[q.value.id().to_u64()].1 == g
+    assert h.define(o, k, Desc { has: PF_ENUM, flags: 0u8 })?                        // stays an accessor
+    let .Some(r) = h.find_own(o, k) else { assert false; return }
+    assert r.flags == PF_ACCESSOR | PF_CONFIG && h.pairs[r.value.id().to_u64()].0 == f
+    assert h.define(o, k, Desc { has: DH_VALUE, flags: 0u8, value: Value.int(5i32) })?
+    let .Some(s) = h.find_own(o, k) else { assert false; return }
+    assert s.flags == PF_CONFIG && s.value.as_int() == 5i32
+}
+
+test "holes are absent, and truncation stops at a fixed element" {
+    let h = Heap.new(0u64)
+    let a = array(mut h, [Value.int(0i32), Value.int(1i32), Value.int(2i32)])?
+    assert h.delete_own(a, at(2u32))? && h.length(a) == 3u32 && h.find_own(a, at(2u32)) is .None
+    assert put(mut h, a, at(5u32), 5i32)? && h.length(a) == 6u32
+    assert h.own_keys(a, 1u8) == [at(0u32), at(1u32), at(5u32), K_LENGTH]
+    assert h.put_own(a, at(1u32), Value.int(1i32), PF_DATA & ~PF_CONFIG)?
+    assert !h.set_length(a, 0u32)? && h.length(a) == 2u32 && h.own_keys(a, 1u8) == [at(0u32), at(1u32), K_LENGTH]
+    assert put(mut h, a, at(2u32), 7i32)? && h.length(a) == 3u32 && get(h, a, at(2u32)) == 7i32
+}
+
+test "a huge length costs no memory and keeps every index" {
+    let h = Heap.new(1048576u64)
+    let a = array(mut h, [Value.int(3i32)])?
+    let tag = name(mut h, "tag")?
+    let last = name(mut h, "4294967294")?
+    let beyond = name(mut h, "4294967295")?
+    assert put(mut h, a, tag, 1i32)? && h.set_length(a, 4000000000u32)? && h.length(a) == 4000000000u32
+    assert put(mut h, a, last, 8i32)? && h.length(a) == 4294967295u32
+    assert put(mut h, a, beyond, 9i32)? && h.length(a) == 4294967295u32
+    assert h.own_keys(a, 1u8) == [at(0u32), last, K_LENGTH, tag, beyond]
+    assert h.set_length(a, 2147483648u32)? && h.find_own(a, last) is .None && get(h, a, beyond) == 9i32 && get(h, a, at(0u32)) == 3i32
+}
+
+test "a read-only length refuses growth but not writes below it" {
+    let h = Heap.new(0u64)
+    let a = array(mut h, [Value.int(0i32), HOLE])?
+    assert h.define(a, K_LENGTH, Desc { has: PF_WRITE, flags: 0u8 })?
+    assert !put(mut h, a, at(2u32), 1i32)? && !h.set_length(a, 1u32)? && h.set_length(a, 2u32)?
+    assert put(mut h, a, at(1u32), 1i32)? && h.length(a) == 2u32
+    assert !h.define(a, K_LENGTH, Desc { has: PF_WRITE, flags: PF_WRITE })? && !h.delete_own(a, K_LENGTH)?
+}
+
+test "an object that is not extensible refuses new keys and a new prototype" {
+    let h = Heap.new(0u64)
+    let o = object(mut h, NULL)?
+    let twin = object(mut h, NULL)?
+    let k = name(mut h, "k")?
+    let a = array(mut h, [Value.int(1i32), HOLE])?
+    h.prevent_extensions(o)?
+    h.prevent_extensions(a)?
+    assert !put(mut h, o, k, 1i32)? && put(mut h, twin, k, 1i32)?
+    assert shape(h, o) != h.proto_shape(NULL)?      // a cached add keyed on the shared shape must miss
+    assert !h.set_proto(o, obj(twin))? && h.set_proto(o, NULL)?
+    assert !put(mut h, a, at(1u32), 1i32)? && !put(mut h, a, at(2u32), 1i32)? && put(mut h, a, at(0u32), 2i32)?
+}
+
+test "inherited lookup names the holder, and a prototype cycle is refused" {
+    let h = Heap.new(0u64)
+    let top = object(mut h, NULL)?
+    let mid = object(mut h, obj(top))?
+    let low = object(mut h, obj(mid))?
+    let k = name(mut h, "k")?
+    assert put(mut h, top, k, 1i32)?
+    let .Some(p) = h.find(low, k) else { assert false; return }
+    assert p.holder == top
+    assert put(mut h, mid, k, 2i32)? && get(h, low, k) == 2i32
+    assert !h.set_proto(top, obj(low))? && !h.set_proto(top, obj(top))? && h.set_proto(low, obj(top))? && get(h, low, k) == 1i32
+}
+
+test "objects built alike share a shape, and only adding keeps a dictionary's id and slots" {
+    let h = Heap.new(0u64)
+    let a = object(mut h, NULL)?
+    let b = object(mut h, NULL)?
+    let x = name(mut h, "x")?
+    let y = name(mut h, "y")?
+    for o in [a, b] { assert put(mut h, o, x, 1i32)? && put(mut h, o, y, 2i32)? }
+    assert shape(h, a) == shape(h, b)
+    assert h.put_own(a, x, Value.int(3i32), PF_DATA & ~PF_WRITE)?
+    let .Some(p) = h.find_own(b, x) else { assert false; return }
+    assert p.flags == PF_DATA && shape(h, a) != shape(h, b)
+    let id = shape(h, a)
+    for i in 0u32..200u32 { assert put(mut h, a, at(i), i.to_i32())? }
+    assert put(mut h, a, y, 9i32)? && shape(h, a) == id
+    let .Some(q) = h.find_own(a, y) else { assert false; return }
+    assert q.slot == 1u32 && get(h, a, at(150u32)) == 150i32
+    for i in 0u32..190u32 { let before = shape(h, a); assert h.delete_own(a, at(i))? && shape(h, a) != before }
+    assert get(h, a, y) == 9i32 && get(h, a, at(195u32)) == 195i32 && get(h, a, at(3u32)) == -1i32
+}
+
+test "the prototype epoch moves for structure and attributes but not for a new value" {
+    let h = Heap.new(0u64)
+    let f = obj(object(mut h, NULL)?)
+    let proto = object(mut h, NULL)?
+    let list = array(mut h, [Value.int(1i32)])?
+    let k = name(mut h, "k")?
+    let e = h.proto_epoch
+    assert put(mut h, proto, k, 1i32)? && h.proto_epoch == e        // not a prototype yet
+    let _ = object(mut h, obj(proto))?
+    let _ = object(mut h, obj(list))?
+    assert put(mut h, proto, k, 2i32)? && put(mut h, list, at(0u32), 2i32)? && h.proto_epoch == e
+    let moved = e
+    for step in 0u32..9u32 {
+        let ok = match step {
+            0u32 => h.put_own(proto, k, Value.int(2i32), PF_DATA & ~PF_ENUM)?
+            1u32 => h.put_accessor(proto, k, f, UNDEF, PF_CONFIG)?
+            2u32 => h.put_accessor(proto, k, UNDEF, f, PF_CONFIG)?
+            3u32 => h.delete_own(proto, k)?
+            4u32 => put(mut h, proto, k, 3i32)?
+            5u32 => h.set_proto(proto, f)?
+            6u32 => put(mut h, list, at(1u32), 1i32)?
+            7u32 => h.set_length(list, 1u32)?
+            _ => h.delete_own(list, at(0u32))?
+        }
+        assert ok && h.proto_epoch != moved
+        moved = h.proto_epoch
+    }
+    assert h.delete_own(list, at(0u32))? && h.set_proto(proto, f)? && h.proto_epoch == moved   // nothing changed
+}
+
+test "a refused allocation changes nothing the script can see" {
+    let h = Heap.new(0u64)
+    let a = array(mut h, [Value.int(1i32)])?
+    let o = object(mut h, NULL)?
+    let k = name(mut h, "k")?
+    h.limit = h.bytes
+    assert (try put(mut h, a, at(3000u32), 1i32)).is_err() && (try h.set_length(a, 3000u32)).is_err() && h.length(a) == 1u32
+    assert (try h.define(a, K_LENGTH, Desc { has: PF_WRITE | DH_VALUE, flags: 0u8, value: Value.int(0i32) })).is_err() && h.length(a) == 1u32
+    assert (try put(mut h, o, k, 1i32)).is_err() && h.own_keys(o, 3u8).len() == 0u64
+    h.limit = std.u64.MAX
+    assert put(mut h, a, at(3000u32), 1i32)? && put(mut h, o, k, 1i32)? && get(h, o, k) == 1i32
+}

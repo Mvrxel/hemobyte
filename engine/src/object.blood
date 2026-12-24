@@ -1,0 +1,541 @@
+/// Property storage for ordinary objects and arrays. Runs no JS: accessors are returned, never called.
+/// Proxies, typed arrays and string indexes are not stored here; the core answers for them before it asks.
+namespace hb
+
+/// Where a property lives. slot indexes objs[holder].slots. It is NO_ID for a dense array's elements and for the
+/// length of any array, which must change through put_own or set_length.
+/// With PF_ACCESSOR in flags, the getter and setter are h.pairs[value.id()].
+@derive(Copy)
+pub struct Prop { holder: u32, slot: u32, flags: u8, value: Value }
+
+/// Bits of Desc.has besides PF_WRITE, PF_ENUM and PF_CONFIG.
+pub const DH_VALUE: u8 = 16u8
+pub const DH_GET: u8 = 32u8
+pub const DH_SET: u8 = 64u8
+
+/// A property descriptor. A field whose bit is not in `has` was absent; its content is ignored.
+@derive(Copy)
+pub struct Desc { has: u8, flags: u8, value: Value = UNDEF, getter: Value = UNDEF, setter: Value = UNDEF }
+
+const DELETED: Key = Key { raw: 0u32 }
+/// Objects with more properties than this stop sharing shapes. Each shared shape copies its parent's keys.
+const SHARED_KEYS: u64 = 64u64
+/// Dictionaries up to this size are searched in order, larger ones through Shape.index.
+const SCAN_KEYS: u64 = 8u64
+/// A transition key has room for 28 bits of shape id.
+const SHAPE_IDS: u32 = 0x1000_0000u32
+/// A write this far past the end, or setting a length up to MAX_FILL, fills with holes. Beyond that the array turns slow.
+/// Neither limit has been measured.
+const MAX_GAP: u64 = 4096u64
+const MAX_FILL: u64 = 16777216u64
+
+@inline fn Heap.is_dense(h: Heap, id: u32) -> bool {
+    h.objs[id.to_u64()].class == .Array && h.objs[id.to_u64()].flags & OF_SLOW == 0u8
+}
+
+/// The array index a key spells, 0..2^32-2. Those from 2^31 up are atoms.
+fn Heap.key_index(h: Heap, k: Key) -> Option<u32> {
+    if k.raw >= INDEX_BIT { return .Some(k.raw - INDEX_BIT) }
+    let v = h.atoms[k.raw.to_u64()]
+    if v.is_str() { h.flat(v).array_index() } else { .None }
+}
+
+/// Invalidate the caches that looked through this object, if it is a prototype. Needed when a property comes, goes,
+/// moves or changes its attributes, getter or setter, and when the prototype changes. Not for a new value alone.
+@inline fn Heap.touch(mut h: Heap, id: u32) {
+    if h.objs[id.to_u64()].flags & OF_PROTO != 0u8 { h.proto_epoch += 1u32 }
+}
+
+/// Room for `spare` more items, charged first. Growth at least doubles.
+fn Heap.room<T: std.Copy>(mut bytes: u64, limit: u64, mut v: Vec<T>, spare: u64) fails { Full } {
+    let cap = v.cap()
+    if v.len() + spare <= cap { return }
+    let more = std.num.max(cap, std.num.max(spare, 4u64))
+    let n = more * std.mem.size_of<T>()
+    if bytes > limit || n > limit - bytes { fail Full {} }
+    v.reserve(more)
+    bytes += (v.cap() - cap) * std.mem.size_of<T>()
+}
+
+// Shapes
+
+@inline fn index_start(k: Key, mask: u64) -> u64 { ((k.raw.to_u64() * 0x9e37_79b1u64) >> 16u64) & mask }
+
+/// The slot of k, or NO_ID.
+pub fn Shape.slot(s: Shape, k: Key) -> u32 {
+    if s.index.len() == 0u64 {
+        for i in 0u64..s.keys.len() { if s.keys[i] == k { return i.to_u32() } }
+        return NO_ID
+    }
+    let mask = s.index.len() - 1u64
+    let at = index_start(k, mask)
+    while s.index[at] != 0u32 {
+        let slot = s.index[at] - 1u32
+        if s.keys[slot.to_u64()] == k { return slot }
+        at = (at + 1u64) & mask
+    }
+    NO_ID
+}
+
+/// Record keys[i] in the index. The entry of a deleted key stays and matches nothing.
+fn Shape.link(mut s: Shape, i: u64) {
+    let mask = s.index.len() - 1u64
+    let at = index_start(s.keys[i], mask)
+    while s.index[at] != 0u32 { at = (at + 1u64) & mask }
+    s.index[at] = i.to_u32() + 1u32
+}
+
+/// Build the index of a dictionary with room for as many keys again. No index is needed while a scan is short.
+fn Heap.reindex(mut h: Heap, d: u64, n: u64) fails { Full } {
+    if n <= SCAN_KEYS || n * 2u64 <= h.shapes[d].index.len() { return }
+    let size: u64 = 32u64
+    while size < n * 4u64 { size *= 2u64 }
+    h.charge(size * 4u64)?
+    h.shapes[d].index = Vec.filled(size, 0u32)
+    for i in 0u64..h.shapes[d].keys.len() { if h.shapes[d].keys[i] != DELETED { h.shapes[d].link(i) } }
+}
+
+/// The shared shape reached from s by adding k. Precondition: s is shared, has an id below SHAPE_IDS and lacks k.
+fn Heap.next_shape(mut h: Heap, s: u32, k: Key, flags: u8) -> u32 fails { Full } {
+    let edge = (s.to_u64() << 36u64) | (flags.to_u64() << 32u64) | k.raw.to_u64()
+    if h.transitions.lookup(edge) is .Some(t) { return t }
+    let from = s.to_u64()
+    let n = h.shapes[from].keys.len()
+    let keys: Vec<Key> = Vec.with_capacity(n + 1u64)
+    keys.append_copy(h.shapes[from].keys)
+    keys.push(k)
+    let all: Vec<u8> = Vec.with_capacity(n + 1u64)
+    all.append_copy(h.shapes[from].flags)
+    all.push(flags)
+    let t = h.add_shape(move Shape { proto: h.shapes[from].proto, keys: move keys, flags: move all, dictionary: false })?
+    h.charge(MAP_BYTES)?
+    h.transitions.insert(edge, t)
+    t
+}
+
+/// Give the object a dictionary shape under a new id. Every change except adding a property starts here, so a cache
+/// that names the old id cannot see the change. Slots keep their places.
+fn Heap.own_shape(mut h: Heap, id: u32) -> u64 fails { Full } {
+    let old = h.objs[id.to_u64()].shape.to_u64()
+    let proto = h.shapes[old].proto
+    if h.shapes[old].dictionary {
+        // Move the contents, so the cost does not depend on the number of keys.
+        let d = h.add_shape(move Shape { proto, keys: [], flags: [], dictionary: true })?
+        let to = d.to_u64()
+        h.shapes[to].keys = std.mem.take(mut h.shapes[old].keys)
+        h.shapes[to].flags = std.mem.take(mut h.shapes[old].flags)
+        h.shapes[to].index = std.mem.take(mut h.shapes[old].index)
+        h.shapes[to].dead = h.shapes[old].dead
+        h.objs[id.to_u64()].shape = d
+        return to
+    }
+    let keys = h.shapes[old].keys.clone()
+    let flags = h.shapes[old].flags.clone()
+    let d = h.add_shape(move Shape { proto, keys: move keys, flags: move flags, dictionary: true })?
+    h.objs[id.to_u64()].shape = d
+    h.reindex(d.to_u64(), h.shapes[d.to_u64()].keys.len())?
+    d.to_u64()
+}
+
+/// Add a property the object lacks. A dictionary grows in place; existing slots never move.
+fn Heap.add_slot(mut h: Heap, id: u32, k: Key, v: Value, flags: u8) fails { Full } {
+    let i = id.to_u64()
+    let s = h.objs[i].shape
+    let n = h.objs[i].slots.len()
+    Heap.room(mut h.bytes, h.limit, mut h.objs[i].slots, 1u64)?
+    if !h.shapes[s.to_u64()].dictionary && n < SHARED_KEYS && s < SHAPE_IDS {
+        h.objs[i].shape = h.next_shape(s, k, flags)?
+    } else {
+        let d = if h.shapes[s.to_u64()].dictionary { s.to_u64() } else { h.own_shape(id)? }
+        h.reindex(d, n + 1u64)?
+        Heap.room(mut h.bytes, h.limit, mut h.shapes[d].keys, 1u64)?
+        Heap.room(mut h.bytes, h.limit, mut h.shapes[d].flags, 1u64)?
+        h.shapes[d].keys.push(k)
+        h.shapes[d].flags.push(flags)
+        if h.shapes[d].index.len() > 0u64 { h.shapes[d].link(n) }
+    }
+    h.objs[i].slots.push(v)
+}
+
+/// Clear a slot of the object's own dictionary d.
+fn Heap.clear_slot(mut h: Heap, id: u32, d: u64, slot: u64) {
+    h.shapes[d].keys[slot] = DELETED
+    h.shapes[d].flags[slot] = 0u8
+    h.shapes[d].dead += 1u32
+    h.objs[id.to_u64()].slots[slot] = UNDEF
+    h.touch(id)
+}
+
+/// Close the gaps once at least 8 and at least half of the entries are deleted. Precondition: d has a fresh id.
+fn Heap.compact(mut h: Heap, id: u32, d: u64) {
+    let n = h.shapes[d].keys.len()
+    let dead = h.shapes[d].dead.to_u64()
+    if dead < 8u64 || dead * 2u64 < n { return }
+    let to: u64 = 0u64
+    for i in 0u64..n {
+        if h.shapes[d].keys[i] == DELETED { continue }
+        h.shapes[d].keys[to] = h.shapes[d].keys[i]
+        h.shapes[d].flags[to] = h.shapes[d].flags[i]
+        h.objs[id.to_u64()].slots[to] = h.objs[id.to_u64()].slots[i]
+        to += 1u64
+    }
+    h.shapes[d].keys.truncate(to)
+    h.shapes[d].flags.truncate(to)
+    h.objs[id.to_u64()].slots.truncate(to)
+    h.shapes[d].dead = 0u32
+    for i in 0u64..h.shapes[d].index.len() { h.shapes[d].index[i] = 0u32 }
+    if h.shapes[d].index.len() > 0u64 { for i in 0u64..to { h.shapes[d].link(i) } }
+}
+
+// Lookup
+
+pub fn Heap.find_own(h: Heap, id: u32, k: Key) -> Option<Prop> {
+    let i = id.to_u64()
+    if h.is_dense(id) {
+        let items = h.arrays[h.objs[i].data.to_u64()].view_of()
+        if k.raw >= INDEX_BIT {
+            let n = (k.raw - INDEX_BIT).to_u64()
+            if n >= items.len() || items[n] == HOLE { return .None }
+            return .Some(Prop { holder: id, slot: NO_ID, flags: PF_DATA, value: items[n] })
+        }
+        if k == K_LENGTH { return .Some(Prop { holder: id, slot: NO_ID, flags: PF_WRITE, value: Value.num(items.len().to_f64()) }) }
+    }
+    if k == K_LENGTH && h.objs[i].class == .Array {
+        let flags = h.shapes[h.objs[i].shape.to_u64()].flags[0u64]
+        return .Some(Prop { holder: id, slot: NO_ID, flags, value: h.objs[i].slots[0u64] })
+    }
+    let s = h.objs[i].shape.to_u64()
+    let slot = h.shapes[s].slot(k)
+    if slot == NO_ID { return .None }
+    .Some(Prop { holder: id, slot, flags: h.shapes[s].flags[slot.to_u64()], value: h.objs[i].slots[slot.to_u64()] })
+}
+
+/// Own, then the prototype chain.
+pub fn Heap.find(h: Heap, id: u32, k: Key) -> Option<Prop> {
+    let at = id
+    loop {
+        if h.find_own(at, k) is .Some(p) { return .Some(p) }
+        let proto = h.shapes[h.objs[at.to_u64()].shape.to_u64()].proto
+        if !proto.is_obj() { return .None }
+        at = proto.id()
+    }
+}
+
+/// An array's length. Precondition: Class.Array.
+@inline pub fn Heap.length(h: Heap, id: u32) -> u32 {
+    let o = h.objs[id.to_u64()]
+    if o.flags & OF_SLOW == 0u8 { h.arrays[o.data.to_u64()].len().to_u32() } else { o.slots[0u64].as_num().to_u32() }
+}
+
+/// Spec order: index keys ascending, strings as added, then symbols. which: 1 strings, 2 symbols, 4 enumerable only.
+pub fn Heap.own_keys(h: Heap, id: u32, which: u8) -> Vec<Key> {
+    let i = id.to_u64()
+    let indexes: Vec<(u32, Key)> = []
+    let names: Vec<Key> = []
+    let symbols: Vec<Key> = []
+    if h.is_dense(id) && which & 1u8 != 0u8 {
+        let items = h.arrays[h.objs[i].data.to_u64()].view_of()
+        for n in 0u64..items.len() {
+            if items[n] != HOLE { indexes.push((n.to_u32(), Key { raw: INDEX_BIT | n.to_u32() })) }
+        }
+        if which & 4u8 == 0u8 { names.push(K_LENGTH) }
+    }
+    let s = h.objs[i].shape.to_u64()
+    let sorted = true
+    for slot in 0u64..h.shapes[s].keys.len() {
+        let k = h.shapes[s].keys[slot]
+        if k == DELETED || (which & 4u8 != 0u8 && h.shapes[s].flags[slot] & PF_ENUM == 0u8) { continue }
+        if h.key_index(k) is .Some(n) {
+            if which & 1u8 == 0u8 { continue }
+            if indexes.len() > 0u64 && indexes[indexes.len() - 1u64].0 > n { sorted = false }
+            indexes.push((n, k))
+        } else if k.raw < INDEX_BIT && !h.atoms[k.raw.to_u64()].is_str() {
+            if which & 2u8 != 0u8 { symbols.push(k) }
+        } else if which & 1u8 != 0u8 {
+            names.push(k)
+        }
+    }
+    if !sorted { indexes.sort_by { (a: (u32, Key), b: (u32, Key)) -> std.Ordering => a.0.cmp(b.0) } }
+    let out: Vec<Key> = [x.1 for x in indexes]
+    out.append_copy(names)
+    out.append_copy(symbols)
+    out
+}
+
+// Changes
+
+/// SameValue. BigInts compare by identity until they have storage.
+fn Heap.same(mut h: Heap, a: Value, b: Value) -> bool {
+    if a == b { return true }
+    if a.is_num() && b.is_num() { return num_same(a.as_num(), b.as_num(), false) }
+    if !a.is_str() || !b.is_str() || h.text_len(a) != h.text_len(b) { return false }
+    let _ = h.text(a).len()
+    let _ = h.text(b).len()
+    h.flat(a).eq(h.flat(b))
+}
+
+/// Create or replace an own data property with exactly these flags. False when the object or property refuses.
+/// To assign to a property that exists, pass the flags it has. An array's length must be a number already checked.
+pub fn Heap.put_own(mut h: Heap, id: u32, k: Key, v: Value, flags: u8) -> bool fails { Full } {
+    h.put(id, k, v, UNDEF, flags & PF_DATA)?
+}
+
+/// Create or replace an own accessor property. UNDEF stands for a missing getter or setter.
+pub fn Heap.put_accessor(mut h: Heap, id: u32, k: Key, getter: Value, setter: Value, flags: u8) -> bool fails { Full } {
+    h.put(id, k, getter, setter, (flags & (PF_ENUM | PF_CONFIG)) | PF_ACCESSOR)?
+}
+
+/// v is the value or the getter, and w the setter.
+fn Heap.put(mut h: Heap, id: u32, k: Key, v: Value, w: Value, flags: u8) -> bool fails { Full } {
+    let i = id.to_u64()
+    let fixed = h.objs[i].flags & OF_FIXED != 0u8
+    let index: Option<u32> = if h.objs[i].class == .Array { h.key_index(k) } else { .None }
+    if h.objs[i].class == .Array && k == K_LENGTH { return h.put_length(id, v, flags)? }
+    if index is .Some(at) && h.is_dense(id) {
+        let n = at.to_u64()
+        let data = h.objs[i].data.to_u64()
+        let len = h.arrays[data].len()
+        let present = n < len && h.arrays[data][n] != HOLE
+        if !present && fixed { return false }
+        if flags == PF_DATA && n <= len + MAX_GAP {
+            if n >= len {
+                Heap.room(mut h.bytes, h.limit, mut h.arrays[data], n + 1u64 - len)?
+                for _hole in len..n { h.arrays[data].push(HOLE) }
+                h.arrays[data].push(v)
+            } else {
+                h.arrays[data][n] = v
+            }
+            if !present { h.touch(id) }
+            return true
+        }
+        h.slow_array(id)?
+    }
+    let s = h.objs[i].shape.to_u64()
+    let slot = h.shapes[s].slot(k)
+    if slot != NO_ID { return h.replace(id, slot.to_u64(), v, w, flags)? }
+    if fixed { return false }
+    let grows = if index is .Some(at) { at >= h.length(id) } else { false }
+    if grows && h.shapes[s].flags[0u64] & PF_WRITE == 0u8 { return false }
+    let stored = if flags & PF_ACCESSOR != 0u8 { h.add_pair(v, w)? } else { v }
+    h.add_slot(id, k, stored, flags)?
+    if grows && index is .Some(at) { h.objs[i].slots[0u64] = Value.num(at.to_f64() + 1.0) }
+    h.touch(id)
+    true
+}
+
+/// ValidateAndApplyPropertyDescriptor for a property that exists in a slot and a descriptor with every field.
+fn Heap.replace(mut h: Heap, id: u32, slot: u64, v: Value, w: Value, flags: u8) -> bool fails { Full } {
+    let i = id.to_u64()
+    let old = h.shapes[h.objs[i].shape.to_u64()].flags[slot]
+    let was = h.objs[i].slots[slot]
+    let accessor = flags & PF_ACCESSOR != 0u8
+    if old & PF_CONFIG == 0u8 {
+        if (old ^ flags) & (PF_CONFIG | PF_ENUM | PF_ACCESSOR) != 0u8 { return false }
+        if accessor { let pair = h.pairs[was.id().to_u64()]; return pair.0 == v && pair.1 == w }
+        if old & PF_WRITE == 0u8 { return flags & PF_WRITE == 0u8 && h.same(was, v) }
+    }
+    if accessor && old & PF_ACCESSOR != 0u8 {
+        if old != flags { let d = h.own_shape(id)?; h.shapes[d].flags[slot] = flags }
+        let pair = h.pairs[was.id().to_u64()]
+        h.pairs[was.id().to_u64()] = (v, w)
+        if old != flags || pair.0 != v || pair.1 != w { h.touch(id) }
+    } else {
+        let stored = if accessor { h.add_pair(v, w)? } else { v }
+        if old != flags { let d = h.own_shape(id)?; h.shapes[d].flags[slot] = flags }
+        h.objs[i].slots[slot] = stored
+        if old != flags { h.touch(id) }
+    }
+    true
+}
+
+/// Merge a partial descriptor with the current property, as Object.defineProperty does, and apply it.
+/// The caller has rejected a descriptor with both kinds of field and checked that an array length is valid.
+pub fn Heap.define(mut h: Heap, id: u32, k: Key, d: Desc) -> bool fails { Full } {
+    let flags = d.flags & d.has & PF_DATA
+    let value = UNDEF
+    let pair = (UNDEF, UNDEF)
+    let accessor = d.has & (DH_GET | DH_SET) != 0u8
+    if h.find_own(id, k) is .Some(p) {
+        flags = flags | (p.flags & PF_DATA & ~d.has)
+        if p.flags & PF_ACCESSOR == 0u8 { value = p.value }
+        else {
+            pair = h.pairs[p.value.id().to_u64()]
+            if d.has & (DH_VALUE | PF_WRITE) == 0u8 { accessor = true }
+        }
+    }
+    if accessor {
+        let getter = if d.has & DH_GET != 0u8 { d.getter } else { pair.0 }
+        let setter = if d.has & DH_SET != 0u8 { d.setter } else { pair.1 }
+        return h.put_accessor(id, k, getter, setter, flags)?
+    }
+    if d.has & DH_VALUE != 0u8 { value = d.value }
+    h.put_own(id, k, value, flags)?
+}
+
+/// False when the property is not configurable. True when absent.
+pub fn Heap.delete_own(mut h: Heap, id: u32, k: Key) -> bool fails { Full } {
+    let i = id.to_u64()
+    if h.is_dense(id) {
+        if k == K_LENGTH { return false }
+        if k.raw >= INDEX_BIT {
+            let n = (k.raw - INDEX_BIT).to_u64()
+            let data = h.objs[i].data.to_u64()
+            if n < h.arrays[data].len() && h.arrays[data][n] != HOLE { h.arrays[data][n] = HOLE; h.touch(id) }
+            return true
+        }
+    }
+    let s = h.objs[i].shape.to_u64()
+    let slot = h.shapes[s].slot(k)
+    if slot == NO_ID { return true }
+    if h.shapes[s].flags[slot.to_u64()] & PF_CONFIG == 0u8 { return false }
+    let d = h.own_shape(id)?
+    h.clear_slot(id, d, slot.to_u64())
+    h.compact(id, d)
+    true
+}
+
+/// False on a cycle or a fixed object.
+pub fn Heap.set_proto(mut h: Heap, id: u32, proto: Value) -> bool fails { Full } {
+    let i = id.to_u64()
+    let s = h.objs[i].shape.to_u64()
+    if h.shapes[s].proto == proto { return true }
+    if h.objs[i].flags & OF_FIXED != 0u8 { return false }
+    let up = proto
+    while up.is_obj() {
+        if up.id() == id { return false }
+        if h.objs[up.id().to_u64()].class == .Proxy { break }
+        up = h.shapes[h.objs[up.id().to_u64()].shape.to_u64()].proto
+    }
+    let to = h.proto_shape(proto)?
+    if h.shapes[s].dictionary {
+        let d = h.own_shape(id)?
+        h.shapes[d].proto = proto
+    } else {
+        for n in 0u64..h.shapes[s].keys.len() {
+            if to >= SHAPE_IDS { break }
+            to = h.next_shape(to, h.shapes[s].keys[n], h.shapes[s].flags[n])?
+        }
+        if h.shapes[to.to_u64()].keys.len() == h.shapes[s].keys.len() { h.objs[i].shape = to }
+        else { let d = h.own_shape(id)?; h.shapes[d].proto = proto }
+    }
+    h.touch(id)
+    true
+}
+
+/// Object.preventExtensions. The object leaves its shared shape, so a cached add cannot reach it.
+pub fn Heap.prevent_extensions(mut h: Heap, id: u32) fails { Full } {
+    let i = id.to_u64()
+    if h.objs[i].flags & OF_FIXED != 0u8 { return }
+    let _ = h.own_shape(id)?
+    h.objs[i].flags = h.objs[i].flags | OF_FIXED
+}
+
+// Arrays
+
+/// Move a dense array's length and elements into its own dictionary, with length in slot 0.
+fn Heap.slow_array(mut h: Heap, id: u32) fails { Full } {
+    let i = id.to_u64()
+    let data = h.objs[i].data.to_u64()
+    let s = h.objs[i].shape.to_u64()
+    let len = h.arrays[data].len()
+    let live: u64 = 0u64
+    for v in h.arrays[data] { if v != HOLE { live += 1u64 } }
+    let n = 1u64 + live + h.shapes[s].keys.len()
+    let keys: Vec<Key> = Vec.with_capacity(n)
+    let flags: Vec<u8> = Vec.with_capacity(n)
+    let slots: Vec<Value> = Vec.with_capacity(n)
+    h.charge(slots.cap() * 8u64)?
+    keys.push(K_LENGTH)
+    flags.push(PF_WRITE)
+    slots.push(Value.num(len.to_f64()))
+    for at in 0u64..len {
+        if h.arrays[data][at] == HOLE { continue }
+        keys.push(Key { raw: INDEX_BIT | at.to_u32() })
+        flags.push(PF_DATA)
+        slots.push(h.arrays[data][at])
+    }
+    for at in 0u64..h.shapes[s].keys.len() {
+        if h.shapes[s].keys[at] == DELETED { continue }
+        keys.push(h.shapes[s].keys[at])
+        flags.push(h.shapes[s].flags[at])
+        slots.push(h.objs[i].slots[at])
+    }
+    let d = h.add_shape(move Shape { proto: h.shapes[s].proto, keys: move keys, flags: move flags, dictionary: true })?
+    h.reindex(d.to_u64(), h.shapes[d.to_u64()].keys.len())?
+    h.objs[i].shape = d
+    h.objs[i].slots = move slots
+    h.objs[i].flags = h.objs[i].flags | OF_SLOW
+    h.arrays[data] = []
+    h.touch(id)
+}
+
+/// Define an array's length. v is a whole number below 2^32.
+fn Heap.put_length(mut h: Heap, id: u32, v: Value, flags: u8) -> bool fails { Full } {
+    if flags & ~PF_WRITE != 0u8 { return false }
+    let locked = !h.is_dense(id) && h.shapes[h.objs[id.to_u64()].shape.to_u64()].flags[0u64] & PF_WRITE == 0u8
+    if locked && flags & PF_WRITE != 0u8 { return false }
+    let lock = flags & PF_WRITE == 0u8 && !locked
+    // Everything that can run out of memory comes before the first visible change.
+    if lock { if h.is_dense(id) { h.slow_array(id)? } else { let _ = h.own_shape(id)? } }
+    let done = h.set_length(id, v.as_num().to_u32())?
+    if lock {
+        // The length becomes read-only even when a fixed element stopped the truncation.
+        h.shapes[h.objs[id.to_u64()].shape.to_u64()].flags[0u64] = 0u8
+        h.touch(id)
+    }
+    done
+}
+
+/// Truncate, or extend with absent elements. Stops above the last element that is not configurable and returns false.
+/// Also false when the length is read-only and would change. Precondition: Class.Array.
+pub fn Heap.set_length(mut h: Heap, id: u32, n: u32) -> bool fails { Full } {
+    let i = id.to_u64()
+    if h.is_dense(id) {
+        let data = h.objs[i].data.to_u64()
+        let len = h.arrays[data].len()
+        let want = n.to_u64()
+        if want <= len {
+            if want < len { h.arrays[data].truncate(want); h.touch(id) }
+            return true
+        }
+        if want <= MAX_FILL {
+            Heap.room(mut h.bytes, h.limit, mut h.arrays[data], want - len)?
+            while h.arrays[data].len() < want { h.arrays[data].push(HOLE) }
+            return true
+        }
+        h.slow_array(id)?
+    }
+    let len = h.length(id)
+    if n == len { return true }
+    let s = h.objs[i].shape.to_u64()
+    if h.shapes[s].flags[0u64] & PF_WRITE == 0u8 { return false }
+    let end = n
+    if n < len {
+        let d = h.own_shape(id)?
+        let count = h.shapes[d].keys.len()
+        if len <= INDEX_BIT && (len - n).to_u64() < count {
+            // Few indexes go away, as in pop: look each one up, from the last.
+            end = len
+            while end > n {
+                let slot = h.shapes[d].slot(Key { raw: INDEX_BIT | (end - 1u32) })
+                if slot != NO_ID {
+                    if h.shapes[d].flags[slot.to_u64()] & PF_CONFIG == 0u8 { break }
+                    h.clear_slot(id, d, slot.to_u64())
+                }
+                end -= 1u32
+            }
+        } else {
+            for slot in 1u64..count {
+                if h.shapes[d].keys[slot] == DELETED || h.shapes[d].flags[slot] & PF_CONFIG != 0u8 { continue }
+                if h.key_index(h.shapes[d].keys[slot]) is .Some(at) && at >= end { end = at + 1u32 }
+            }
+            for slot in 1u64..count {
+                if h.shapes[d].keys[slot] == DELETED { continue }
+                if h.key_index(h.shapes[d].keys[slot]) is .Some(at) && at >= end { h.clear_slot(id, d, slot) }
+            }
+        }
+        h.compact(id, d)
+    }
+    h.objs[i].slots[0u64] = Value.num(end.to_f64())
+    end == n
+}

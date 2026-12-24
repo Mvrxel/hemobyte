@@ -57,6 +57,13 @@ get(low);
 Object.setPrototypeOf(top1, top2);
 is("grandparent swapped", get(low), "deep");
 
+// An array and an ordinary object that inherits from Array.prototype may start from the same shape.
+function len(o) { return o.length; }
+function cut(o) { o.length = 1; return Object.keys(o).length + ":" + o.length; }
+const like = () => Object.create(Array.prototype);
+is("array length after array-likes", [len(like()), len(like()), len([1, 2, 3])], "0,0,3");
+is("setting it after array-likes", [cut(like()), cut(like()), cut([1, 2, 3])], "1:1,1:1,1:1");
+
 const many = [];
 for (let i = 0; i < 40; i++) { const o = {}; o["k" + i] = i; o.x = i; many.push(o); }
 let sum = 0;
