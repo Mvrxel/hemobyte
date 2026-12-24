@@ -2,6 +2,8 @@
 namespace hb
 
 priv const ITER_BASE: u16 = 10u16 << 8u16
+const ARRAY_NEXT: u16 = ITER_BASE + 5
+const STRING_NEXT: u16 = ITER_BASE + 6
 priv const ITER_KEYS: u8 = 0
 priv const ITER_VALUES: u8 = 1
 priv const ITER_ENTRIES: u8 = 2
@@ -67,7 +69,7 @@ pub fn iterator_install(mut vm: Vm) fails { Stop } {
 
     let array = vm.new_object(.Object, proto)?
     vm.protos.array_iterator = array
-    vm.native(array, "next", 0, ITER_BASE + 5)?
+    vm.native(array, "next", 0, ARRAY_NEXT)?
     vm.tag(array, "Array Iterator")?
     vm.native(vm.protos.array, "keys", 0, ITER_BASE + ITER_KEYS.to_u16())?
     let values = vm.native_value("values", 0, ITER_BASE + ITER_VALUES.to_u16())?
@@ -78,7 +80,7 @@ pub fn iterator_install(mut vm: Vm) fails { Stop } {
 
     let string = vm.new_object(.Object, proto)?
     vm.protos.string_iterator = string
-    vm.native(string, "next", 0, ITER_BASE + 6)?
+    vm.native(string, "next", 0, STRING_NEXT)?
     vm.tag(string, "String Iterator")?
     let _ = vm.symbol_method(vm.protos.string, K_ITERATOR, 0, ITER_BASE + ITER_STRING.to_u16())?
 }
@@ -94,8 +96,10 @@ pub fn iterator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } 
     }
     match index {
         4 => c.this
-        5 => vm.builtin_next(c.this, false)?
-        6 => vm.builtin_next(c.this, true)?
+        5 | 6 => {
+            let step = vm.builtin_step(c.this, index == 6)?
+            vm.iter_result(step ?? UNDEF, step.is_none())?
+        }
         7 => {
             if c.new_target == UNDEF { fail vm.error(.Type, "constructor requires 'new'") }
             if c.new_target == vm.protos.iterator_ctor { fail vm.error(.Type, "abstract class not constructable") }
@@ -133,7 +137,7 @@ priv fn Vm.set_iterator_property(mut vm: Vm, o: Value, k: Key, value: Value) nee
     else if !vm.define(o, k, value, PF_DATA)? { fail vm.error(.Type, "object is not extensible") }
 }
 
-priv fn Vm.builtin_next(mut vm: Vm, receiver: Value, string: bool) -> Value needs { hb.Host } fails { Stop } {
+fn Vm.builtin_step(mut vm: Vm, receiver: Value, string: bool) -> Option<Value> needs { hb.Host } fails { Stop } {
     let data = if receiver.is_obj() && vm.class_of(receiver) == .Iterator {
         vm.heap.objs[receiver.id().to_u64()].data
     } else { NO_ID }
@@ -144,12 +148,12 @@ priv fn Vm.builtin_next(mut vm: Vm, receiver: Value, string: bool) -> Value need
         fail vm.error(.Type, "Array Iterator object expected")
     }
     let it = vm.heap.iters[d]
-    if it.target == UNDEF { return vm.iter_result(UNDEF, true)? }
+    if it.target == UNDEF { return .None }
     if string {
         let text = vm.text(it.target)
         if it.index >= text.len() {
             vm.heap.iters[d].target = UNDEF
-            return vm.iter_result(UNDEF, true)?
+            return .None
         }
         let end = it.index + 1
         if std.utf16.is_high_surrogate(text.unit(it.index)) && end < text.len() && std.utf16.is_low_surrogate(text.unit(end)) {
@@ -157,8 +161,20 @@ priv fn Vm.builtin_next(mut vm: Vm, receiver: Value, string: bool) -> Value need
         }
         let part = text.slice(it.index, end)
         vm.heap.iters[d].index = end
-        let v = vm.new_text(move part)?
-        return vm.iter_result(v, false)?
+        return .Some(vm.new_text(move part)?)
+    }
+    let o = vm.heap.objs[it.target.id().to_u64()]
+    if it.kind == ITER_VALUES && o.class == .Array && o.flags & OF_SLOW == 0 {
+        // Plain elements, whose length and value no JS can observe being read. A hole reads the prototype below.
+        let elements = vm.heap.arrays[o.data.to_u64()].view_of()
+        if it.index >= elements.len() {
+            vm.heap.iters[d].target = UNDEF
+            return .None
+        }
+        if elements[it.index] != HOLE {
+            vm.heap.iters[d].index = it.index + 1
+            return .Some(elements[it.index])
+        }
     }
 
     // A length getter can reenter next and even exhaust the iterator. Use the saved target
@@ -172,16 +188,15 @@ priv fn Vm.builtin_next(mut vm: Vm, receiver: Value, string: bool) -> Value need
     } else { vm.array_len(it.target)? }
     if it.index >= len {
         vm.heap.iters[d].target = UNDEF
-        return vm.iter_result(UNDEF, true)?
+        return .None
     }
     vm.heap.iters[d].index = it.index + 1
     let key = Value.num(it.index.to_f64())
-    if it.kind == ITER_KEYS { return vm.iter_result(key, false)? }
+    if it.kind == ITER_KEYS { return .Some(key) }
     let k = vm.array_index_key(it.index)?
     let value = vm.get(it.target, k)?
-    if it.kind == ITER_VALUES { return vm.iter_result(value, false)? }
-    let pair = vm.new_array([key, value])?
-    vm.iter_result(pair, false)?
+    if it.kind == ITER_VALUES { return .Some(value) }
+    .Some(vm.new_array([key, value])?)
 }
 
 /// GetIteratorFlattenable. Only Iterator.from admits primitive strings. Without
