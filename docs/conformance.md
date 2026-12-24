@@ -13,13 +13,18 @@ It needs Python 3.13, PyYAML and the reference checkouts in `.deps/quickjs` and 
 
 ## Full test262 baseline
 
-Each full run covers the same 103,970 modes in 54,111 files. No run lost an earlier pass. This selection excludes the QuickJS-specific programs in the smoke suite. Reproduce it with `python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262` after building that revision.
+Each full run covers the same 103,970 modes in 54,111 files. This selection excludes the QuickJS-specific programs in the smoke suite. Reproduce it with `python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262` after building that revision.
 
 | Release report | Pass | Fail | Unsupported | Crash | Timeout |
 |---|---:|---:|---:|---:|---:|
 | [77d0430](../results/test262-77d0430.json.gz) | 79,270 | 14,761 | 9,939 | 0 | 0 |
 | [17fce1f](../results/test262-17fce1f.json.gz) | 95,298 | 649 | 8,023 | 0 | 0 |
 | [8f5c925](../results/test262-8f5c925.json.gz) | 102,590 | 273 | 1,107 | 0 | 0 |
+| [Decorators and workers](../results/test262-joined26.json.gz) | 102,828 | 194 | 948 | 0 | 0 |
+| [Shared-heap realms](../results/test262-joined27.json.gz) | 103,570 | 162 | 238 | 0 | 0 |
+| [2219b26](../results/test262-2219b26.json.gz) | 103,938 | 32 | 0 | 0 | 0 |
+
+The two intermediate runs used `1546c7c` plus [the worker patch](../results/test262-joined26.patch.gz) and `f9a40c0` plus [the realm patch](../results/test262-joined27.patch.gz), respectively. The latter lost two modes because `Function.prototype.toString` printed invalid accessor names. `2219b26` restored both, passed all 124 ShadowRealm modes and ran all 238 previously unsupported modes successfully. It retained every earlier pass. Of its 32 failures, 29 are in staging, two involve cross-realm `RegExp.prototype.compile` and one concerns assignment to an unresolved global.
 
 The largest missing hooks on `8f5c925` are `$262.createRealm` (543 modes) and `$262.agent.start` (218). Of the 273 failing modes, [the experimental QuickJS control](../results/qjs-on-8f5c925-failures.json.gz) failed 236 too. This targeted control says nothing about QuickJS's score on the whole suite. Do not add results from partial runs to the totals.
 

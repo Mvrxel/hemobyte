@@ -1,5 +1,23 @@
 # Performance history
 
+## Round 22: keep the shape cache and array changes, recheck generators
+
+On the round 19 build of `50ea8c2`, caching multiple object shapes and handling dense array ends directly saved 11.6% across 11 workloads (1.131×, 95% interval 1.110–1.157×). Compiler time fell 43.4%. Direct generator steps then saved 42.0% on generators, but took 5.4% longer on compilation and 6.3% longer on classes than the first two changes alone. Recheck the third layer on the expanded engine before accepting it. All three together saved 14.0% versus control and 19.6% versus the round 21 candidate, which includes more language features.
+
+| Median ms | Compiler | Generators | Classes | Calls | Peak MiB | Speed vs QuickJS |
+|---|---:|---:|---:|---:|---:|---:|
+| First | — | — | — | 54.43 | 10.50 | — |
+| Round 21 | 297.13 | 317.28 | 292.47 | 31.76 | 29.87 | 0.718× |
+| Round 19 control | 266.96 | 280.26 | 263.71 | 31.26 | 26.14 | 0.768× |
+| Shapes | 265.52 | 266.10 | 237.31 | 31.72 | 26.26 | 0.787× |
+| Plus array ends | 151.10 | 271.22 | 193.70 | 31.53 | 26.27 | 0.869× |
+| Plus generators | 159.27 | 157.17 | 205.91 | 32.47 | 26.33 | 0.894× |
+| QuickJS | 147.13 | 105.48 | 160.73 | 36.79 | 11.58 | 1.000× |
+| QuickJS-NG | 222.07 | 99.40 | 193.26 | 41.97 | 18.29 | 0.890× |
+| PsychoScript (adapted) | — | 231.90 | — | 81.65 | 191.82 | — |
+
+Apply the [shapes](round22-shapes.patch.gz), [ends](round22-ends.patch.gz) and [generators](round22-generators.patch.gz) patches in order after all three round 19 patches. Use `blood build --release --lto full shell.main` at each step. Each passed 2,053 smoke modes, matched 400 differential cases with 20 differences and one unsupported, and ran all five mock tasks. All four changed fixtures matched QuickJS. [Raw samples](round22.json.gz) include 15 timings and three memory readings per verified pair. No concurrent tests or builds. The first executable completed three programs and PsychoScript nine, so neither has an 11-workload mean.
+
 ## Round 21: faster calls survive the larger runtime, initialization needs another pass
 
 In the expanded build, a single interpreter loop plus string shortcuts reduced latency by 21.8% across 14 workloads (1.278×, 95% interval 1.261–1.299×). Adding the startup changes saved 23.5% total. **Hold that second layer**: it saves 23.2% on startup but adds 8.8% on generators versus the loop alone. The combined build took 4.3% longer than round 19 on the smaller engine. Round 20 measured a different interface.

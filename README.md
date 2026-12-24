@@ -53,7 +53,9 @@ Call `close()` to release a file immediately. Each VM allows up to 256 open file
 
 Use `import { Worker } from 'os'` and `new Worker('./child.mjs')` to run another module in a separate VM. Send data with `worker.postMessage(value)` and reply from the child with `Worker.parent.postMessage(value)`. Read `event.data` in `onmessage` and set the handler to `null` when finished. The [example](tests/cli/worker.mjs) sends cycles, shared references and typed views. Normal buffers are copied. The shell permits up to eight children and no nested workers. A child gets its own timers, pipes and file handles. It cannot open named files for writing, even when the parent has `--allow-write`.
 
-The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. The shell can wake `Atomics.waitAsync` with `Atomics.notify` or a finite timeout within one VM. Sending shared buffers between workers is unsupported. An indefinite wait alone does not keep the shell running. Some standard builtins and syntax are still missing. Do not use it as a security boundary for untrusted code.
+Send a fixed `SharedArrayBuffer` to share memory instead of copying it. A worker can wake another VM's `Atomics.waitAsync` with `Atomics.notify`. Shared storage stays live until the shell and its workers exit and has a 256 MiB budget per invocation. Workers cannot exchange growable shared buffers.
+
+The CLI runs scripts with closures, classes, destructuring, spread, `for-of`, exceptions, BigInt, RegExp, JSON, collections and Promise jobs. It drains queued jobs after a successful script. `new ShadowRealm().evaluate('1 + 2')` runs with separate globals and returns `3`. A realm shares the VM's heap and limits and lasts until the VM exits. Do not use realms or the shell as a security boundary for untrusted code.
 
 `Temporal` supports ISO dates, durations, instants and zoned date-times. For example, `build/hemobyte -e 'print(Temporal.ZonedDateTime.from("2024-03-10T01:30-05:00[America/New_York]").add({hours:1}).toString())'` prints `2024-03-10T03:30:00-04:00[America/New_York]`. The default zone is UTC. Named zones use the bundled [tzdb 2026f](docs/tzdata-license.txt) rather than the system database. Run `python3 tools/tzdata.py` to regenerate the pinned data.
 
@@ -76,6 +78,8 @@ Run `blood run supervised.main` for [a host with worker deadlines](examples/supe
 To [keep asynchronous tools in Python](examples/stream_host/README.md), build `blood build --release stream_host.main -o build/stream-host` and run `python3 examples/stream_host/invoices.py`. Python grants two tools to a single JavaScript module, checks each call and saves a report with a net total of 6025. The worker communicates over standard input and output and never sees the ledger directly.
 
 To [embed a trusted module in C](examples/c_host/README.md), build the shared library and generated header. The C host pulls requests with `hb_next`, performs its own I/O and can return results out of order. The example keeps the ledger in SQLite. Use the subprocess worker when you need a hard deadline.
+
+The [paged example](examples/invoice_pages.md) runs the same task in C and Python, reads 1,000 invoices in ten bounded replies and writes one report. For IDs that may exceed JavaScript's safe integer range, send decimal strings. Set `exact_integers` in the host options to reject unsafe numeric IDs before dispatch.
 
 For binary data, `blood run chunk_agent.main` reads a length-prefixed record through two asynchronous tool calls. Use `vm.with_bytes` to read a view during a callback, `vm.snapshot_bytes` to keep an owned copy, or `vm.import_bytes` to move a byte vector into a JavaScript `Uint8Array`. The [example](examples/agent_host/src/chunk_agent.blood) charges the bytes in both directions.
 
