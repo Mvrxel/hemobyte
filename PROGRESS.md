@@ -63,7 +63,7 @@ The [first measurements](results/README.md) put the engine at 1.172× QuickJS ov
 
 ## Live integration
 
-At 17:22 UTC, 5 h 53 min remain. Latest verified engine: `9e8d054`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
+At 17:34 UTC, 5 h 41 min remain. Latest verified engine: `aeb27ac`. Run `blood build --release shell.main -o build/hemobyte`, `blood test --guard`, `python3 tools/conformance.py --engine build/hemobyte`, `python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream` and `python3 tools/agents.py compare qjs hemobyte` at the root. A nonzero suite exit can indicate incomplete language coverage. Inspect each category.
 
 | Revision | Smoke pass / fail / unsupported | New behavior |
 |---|---:|---|
@@ -73,6 +73,7 @@ At 17:22 UTC, 5 h 53 min remain. Latest verified engine: `9e8d054`. Run `blood b
 | `d03bd46` | 1563 / 172 / 343 | Spread, destructuring, public fields, static blocks, raw JSON and property cache guards |
 | `f97f6c8` | 1668 / 184 / 226 | Async functions, module graphs, early errors and forwarding `super(...args)` |
 | `9e8d054` | 1786 / 56 / 236 | Reclaimable code, TypedArray, DataView and Proxy. Ten cases now reach the missing array buffer detachment hook. |
+| `aeb27ac` | 1958 / 78 / 42 | Generators, async generators, dynamic functions and imports, top-level await, built-in Proxy targets and native agent runs. No prior pass lost; many more modules now reach `eval`. |
 
 These smoke runs had zero crashes or timeouts. `9e8d054` passed 328 guarded tests. Differential including upstream: 269 matched, 12 differed, 10 unsupported. Known differences include prototype key order, math rounding and loop captures. Keep the current per-iteration captures: imitating the two pinned `continue` results would regress four test262 modes. All five mock agent workflows pass. The async embedding example used actual host calls, handled missing input and ignored a cancelled reply. The independent comparison stays separate from optimization and published results.
 
@@ -80,4 +81,8 @@ These smoke runs had zero crashes or timeouts. `9e8d054` passed 328 guarded test
 
 [Round 2 of 30](results/README.md): accepted `a837705`. Reusing one context took 24.8% less time, with peak RSS down from 134.9 to 10.0 MiB. Catching a throwing getter took 47.3% less time. The CLI workloads now check the thrown value as well as the count. Next: measure the lead's append patch against `a837705` and profile three new application programs.
 
-Current assignments: B handles arguments, C eval, D the cleanup workload, the lead arrays and integer dispatch, and the sliding owner call overhead. Heap owns weak collections and name reclamation. Property, Math and Object delivered typed indexes, typed arrays and Proxy. Function owns private classes, the lexer generators, Promise async iterators and the module owner dynamic import and top-level await. Display owns dynamic Function and source, number owns explicit resource management, and Math owns disposable stacks. The embedding workers delivered a live async example and isolated runs. A native agent harness is in progress. Isolated runs address two milestone findings: a drained queue is not a completed run, and a limit on simultaneous tickets does not cap serial tool spending.
+[Round 3 of 30](results/README.md): hold the append shortcut. It more than doubles array speed but properties took 5.9% longer. The lead owns a follow-up and integer dispatch, sliding owns call overhead, A and D compete on RegExp compiler cost vs sharing literal matchers. The last accepted performance base is still `a837705`.
+
+`aeb27ac` passed 355 guarded tests. Differential: 310 matched, 13 differed and 4 unsupported. The new difference drains all seven async generator requests, as NG does, while the Bellard pin strands three. All five tasks pass in both [native and mock modes](docs/agents.md). The native host tracks root settlement and total tool spending separately from simultaneous tickets.
+
+Current assignments: C handles eval, B arguments, heap name reclamation, Math disposable stacks, Object descriptor semantics, Function `with`, lexer iterator helpers, Display inspection, Promise Array.fromAsync. Integrate weak collections, private classes, error stacks, tagged templates and resource disposal next. At this milestone Astra identified repeated compilation on context reuse and the inability to cancel an active turn. The module owner is implementing releasable prepared scripts. The typed host owner is adding host-driven interruption.

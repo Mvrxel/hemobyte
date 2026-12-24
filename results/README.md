@@ -1,5 +1,21 @@
 # Performance history
 
+## Round 3: fast appends, slower property access
+
+Hold the [append candidate](round03-append.patch.gz). On `a837705`, with full LTO on both builds, the guarded plain-array shortcut cut array time by 53.7% (p95 131.13 → 63.66 ms). Property time rose 5.9% and its interval excluded parity. The overall speedup was 1.102× (95% interval 1.066–1.144×). Compare another code layout before accepting it. The 325 release tests passed, the same 327 differential outcomes and outputs were observed with and without the change, all five mock tasks passed, and no smoke outcome changed.
+
+| Median ms | Array | Property | Compiler | Agent | Cleanup | Peak MiB | 11 tasks vs qjs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First `87adcad` | 113.20 | 74.99 | — | — | — | 10.37 | — |
+| Previous `a837705` | 129.29 | 78.44 | 173.60 | 207.02 | 653.34 | 12.58 | 0.748× |
+| Same + full LTO | 124.36 | 73.63 | 181.23 | 181.37 | 585.86 | 12.79 | 0.768× |
+| Append + full LTO | 57.54 | 78.00 | 178.10 | 175.01 | 593.50 | 12.85 | 0.846× |
+| QuickJS | 92.21 | 84.98 | 103.16 | 65.31 | 97.35 | 11.53 | 1.000× |
+| QuickJS-NG | 96.20 | 90.12 | 155.32 | 70.54 | 112.32 | 18.27 | 0.944× |
+| PsychoScript (adapted) | 523.64 | — | — | 172.47 | — | 191.74 | — |
+
+Use the [recorded command](round03.json.gz) with the harness at `aeb27ac`. Build `shell.main` in each extracted tree with `blood build --release`, adding `--lto full` to the two labelled variants. The first revision lacks required language features. PsychoScript has a different host and failed output checks on three programs. Only the eight original tasks are comparable to the first engine (first 1.191×, candidate 1.207× QuickJS). The three added application programs change the overall picture: the candidate runs them at just 0.329× QuickJS. A worker's Callgrind profile attributes 65% of cleanup instructions to RegExp compilation. Compare shared literal matchers with a cheaper compiler next. The coordinator load average was 0.70 at start after building, with no concurrent build.
+
 ## Round 2: reclaiming scripts and temporary roots
 
 Accepted `a837705` over `4e9ee40`. The VM now retains a script only while a live function or frame can reach it, and discards temporary operands on a throw. Repeated evaluation took 24.8% less wall time across the two workloads (speedup 1.329×, 95% interval 1.305–1.407×). A getter throwing during spread no longer pinned hundreds of thousands of temporary objects. All 258 differential observations were unchanged, as were all 2,078 smoke outcomes and all five agent traces.
