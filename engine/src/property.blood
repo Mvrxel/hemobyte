@@ -660,22 +660,28 @@ fn Vm.store_global(mut vm: Vm, s: u64, v: Value, strict: bool) needs { hb.Host }
     }
 }
 
-/// GlobalDeclarationInstantiation, one name at a time.
-fn Vm.declare(mut vm: Vm, op: Op, s: u64, v: Value, b: u8) needs { hb.Host } fails { Stop } {
+/// GlobalDeclarationInstantiation, one name at a time. What an earlier cell declared, a cell may declare again in any way.
+/// Such a name keeps its heap cell, so that older functions see the new value, and until then its old value. One that is
+/// lexical stays so, even as a var or function, and one of the global object is hidden by a lexical one.
+fn Vm.declare(mut vm: Vm, op: Op, s: u64, v: Value, how: u8) needs { hb.Host } fails { Stop } {
     let k = vm.sites[s].key
     let g = vm.global_object
+    let b = how & ~IN_CELL
+    let in_cell = b != how
     let known = vm.lexicals.lookup(k.raw) is .Some(_)
     let own = vm.own(g.id(), k)?
     if op == .DeclareLex {
-        let blocked = match own { .Some(p) => p.flags & PF_CONFIG == 0u8, .None => false }
-        if known || blocked { fail vm.redeclared(k) }
-        if b == 2u8 { return }
+        let fixed = if in_cell { PF_CONFIG | PF_WRITE } else { PF_CONFIG }
+        let blocked = match own { .Some(p) => p.flags & fixed == 0u8, .None => false }
+        if known && !in_cell || blocked { fail vm.redeclared(k) }
+        if b == 2u8 || known { return }
         // A cached global slot must miss once a lexical shadows the property, even without a collection.
         if own is .Some(_) { let _ = vm.heap.own_shape(g.id()) catch { _ => fail vm.full() } }
         let c = vm.heap.add_cell(UNINIT) catch { _ => fail vm.full() }
         vm.lexicals.insert(k.raw, Lexical { cell: c.id(), constant: b != 0u8 })
         return
     }
+    if known && in_cell { if op == .DeclareFunc && b == 0u8 { vm.init_script_name(s, v, IN_CELL) }; return }
     if known { if b == 3u8 { return }; fail vm.redeclared(k) }
     if op == .DeclareFunc && b == 3u8 { vm.set(g, k, v, false)?; return }
     let blocked = match own {
@@ -692,6 +698,32 @@ fn Vm.declare(mut vm: Vm, op: Op, s: u64, v: Value, b: u8) needs { hb.Host } fai
     let flags = PF_WRITE | PF_ENUM | (if b != 0u8 { PF_CONFIG } else { 0u8 })
     if own is .Some(p) && p.flags & PF_CONFIG == 0u8 { flags = p.flags }
     let _ = vm.define(g, k, v, flags)?
+}
+/// Give a script's own let, const or class its value.
+fn Vm.init_script_name(mut vm: Vm, s: u64, v: Value, how: u8) {
+    let .Some(l) = vm.lexical(s) else { return }
+    vm.heap.cells[l.cell.to_u64()] = v
+    // Only a name of an earlier cell can change its kind.
+    if how & IN_CELL == 0u8 || l.constant == (how != IN_CELL) { return }
+    vm.lexicals.insert(vm.sites[s].key.raw, Lexical { cell: l.cell, constant: how != IN_CELL })
+    vm.forget_script_names()
+}
+/// Before a cell: names that never got their value are free again, and a const holds only for the cell that made it.
+fn Vm.open_script_names(mut vm: Vm) {
+    let names: Vec<u32> = vm.lexicals.keys()
+    let changed = false
+    for k in names {
+        let l = vm.lexicals.lookup(k) ?? continue
+        if vm.heap.cells[l.cell.to_u64()] == UNINIT { let _ = vm.lexicals.remove(k) }
+        else if l.constant { vm.lexicals.insert(k, Lexical { cell: l.cell, constant: false }) }
+        else { continue }
+        changed = true
+    }
+    if changed { vm.forget_script_names() }
+}
+/// No site may lead to the heap cell of a name that is gone, or write to one that became a const.
+priv fn Vm.forget_script_names(mut vm: Vm) {
+    for i in 0u64..vm.sites.len() { if vm.sites[i].shape == SCRIPT_CELL { vm.sites[i].shape = NO_ID } }
 }
 @cold
 fn Vm.redeclared(mut vm: Vm, k: Key) -> Stop {

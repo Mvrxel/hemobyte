@@ -7,13 +7,13 @@ struct Pending { ticket: hb.HostTicket, tool: u32, args: str, call: u32 = 0, ent
 const FIRST_OWN_CALL: u64 = 0x8000_0000
 /// The record is in here while the VM runs.
 priv struct Queue { calls: Vec<Pending> = [], record: Vec<Record> = [] }
-priv service Outbox {
+service Outbox {
     fn take() -> Vec<Pending>
     fn swap_record(mut record: Vec<Record>)
 }
 
 // Each value that this holds goes along with every call in the engine that can run JS.
-priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs { Desk } {
+layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs { Desk } {
     let watch: Watch = Watch.open(context)
     let queue: std.sync.Mutex<Queue> = std.sync.Mutex.new(Queue {})
     defer Watch.close(move watch)
@@ -47,6 +47,7 @@ struct Session {
     tickets: Map<u32, Open> = Map.new(), delivered: u32 = 0
     record: Vec<Record> = []
     repair: str = ""    // for hb_failure
+    book: Vec<Book> = []        // One for a session, see cells.blood. Then `active` has its cell, and the book the idle VM.
 }
 
 fn Config.rule(c: Config, tool: u32) -> u8 { if c.rules.is_empty() { 0u8 } else { c.rules[tool.to_u64()] } }
@@ -151,17 +152,17 @@ fn Session.begin(c: Config, context: RunContext, exact: bool = false) -> Session
 }
 
 /// Take a waiting run as far as its record goes: give it the answers that are due, and send the writes that waited.
-priv fn Session.follow(mut s: Session, c: Config) needs { Desk } {
+fn Session.follow(mut s: Session, c: Config) needs { Desk } {
     if !s.record[0].strict { return }
     while s.active.take() is .Some(task) {
         if task.state() is .Done(_) { s.active = .Some(move task); return }
         match s.record[0].next() {
             .Host => { s.active = .Some(move task); return }
-            .Pause => { task.abort(); s.finish(s.record[0].paused(c)) }
-            .Differ => { task.abort(); s.finish(s.record[0].different()) }
+            .Pause => { task.abort(); s.finish(s.record[0].paused(c)); s.keep(move task) }
+            .Differ => { task.abort(); s.finish(s.record[0].different()); s.keep(move task) }
             .Release => {
                 let queue = s.record[0].release(c, s.context)
-                if s.record[0].last_word.take() is .Some(message) { task.abort(); s.finish(move message); return }
+                if s.record[0].last_word.take() is .Some(message) { task.abort(); s.finish(move message); s.keep(move task); return }
                 s.enqueue(c, move queue)
                 s.active = .Some(move task)
             }
@@ -241,6 +242,7 @@ fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [
             Outbox.swap_record(mut s.record)
             task.abort()
             s.finish(failure("script", "invalid internal ticket"))
+            s.keep(move task)
         } else { s.advance(c, move task) }
     }
     s.follow(c)
@@ -263,6 +265,7 @@ fn Session.check_interrupt(mut s: Session) {
 fn Session.cancel(mut s: Session) -> bool {
     let .Some(task) = s.active.take() else { return false }
     task.abort()
+    if !s.book.is_empty() { s.end_cell(move task); return true }
     s.finish(run_failure(task))
     true
 }
@@ -275,7 +278,7 @@ fn failure(name: str, text: str = "") -> Message {
 /// For a failure that the engine reports as text. No script can make one: a thrown Error with this message is of kind Guest.
 fn limit_failure(text: str) -> Message { if text == "InternalError: out of memory" { failure("memory") } else { failure("script", text) } }
 
-priv fn run_failure(task: hb.AgentRun) -> Message {
+fn run_failure(task: hb.AgentRun) -> Message {
     let .Some(f) = task.failure() else { return failure("script", "missing failure record") }
     // Limit also covers data, heap and pending calls. Only the typed stop names a counter.
     let message = match f.kind {
@@ -314,7 +317,7 @@ fn Session.finish(mut s: Session, move message: Message) {
 }
 
 /// Leaves a run that is done in `active` for Session.deliver.
-priv fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun) needs { hb.Host, Outbox, Desk } {
+fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun) needs { hb.Host, Outbox, Desk } {
     while task.state() is .Ready { task.pump(16) }
     Outbox.swap_record(mut s.record)
     if s.record[0].log.stored { s.record[0].log.flush(c, s.context) }
@@ -323,7 +326,8 @@ priv fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun) needs
     if s.record[0].strict && !(task.state() is .Waiting(_)) { last = s.record[0].verdict(c, s.context, task.state() is .Done(_), mut queue) }
     // Also at the end of a script: some tools may have started, and the log has to know which calls no tool got.
     s.enqueue(c, move queue)
-    if last is .Some(message) { s.finish(move message); return }
+    if last is .Some(message) { s.finish(move message); s.keep(move task); return }
+    if !s.book.is_empty() && !(task.state() is .Waiting(_)) { s.end_cell(move task); return }
     if task.state() is .Failed(_) { s.finish(run_failure(task)); return }
     s.active = .Some(move task)
 }

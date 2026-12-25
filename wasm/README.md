@@ -232,6 +232,34 @@ The list is empty if no name is missing, as after `throw`, or if the engine cann
 
 `kind` is the built-in class of the error, such as `TypeError`. If the script threw its own class, it is the one that this extends. It is `ToolError` if a tool failed and nobody caught that, `SyntaxError` if the script cannot be read, and empty if the script threw something else or reached a limit. For a tool that failed, `line` is the place of the call, also if the script awaited it later.
 
+## Run one cell after another
+
+A session keeps its sandbox, so that each piece of code sees what the earlier ones left, as in a notebook:
+
+```js
+const session = sandbox.session({ tools: { search } });
+await session.run('const users = await search({ team: "east" })', { timeoutMs: 2000 });
+await session.run('users.length');                              // 12
+await session.run('const users = []; "declared again"');
+session.close();
+```
+
+**A cell's value is its last expression**, or what it returns. A promise is awaited. The value is copied as JSON, and `undefined` stays `undefined`. For a function, a symbol or an object with a `BigInt` in it you get an `Opaque` with its `type` and the `text` that `console.log` would show.
+
+**A later cell may declare any name again**, with `const`, `let`, `var`, `class` or `function`. It may also assign to a `const` of an earlier cell. Functions of earlier cells see the new value.
+
+**A cell that fails leaves the session usable**, with everything it did until then. A `let` or `const` that got no value counts as never declared.
+
+A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value.
+
+One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed`, `store` and `pausable`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
+
+**A corrected cell sends no write twice.** The error of a cell has a `checkpoint` like that of a run, and the next cell can go on from it. So can one that a tool paused with a `Pause`:
+
+```js
+await session.run(corrected, { checkpoint: error.checkpoint });
+```
+
 ## Limits
 
 `new Sandbox({ steps: 5e6 })` sets limits for all its runs.

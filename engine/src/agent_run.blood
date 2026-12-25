@@ -7,15 +7,15 @@ pub enum AgentFailure { Cancelled, CallLimit, Steps, Stalled, Script(str) }
 /// Pump when Ready. Waiting counts outstanding tickets. A Done value belongs to this run.
 pub enum AgentState { Ready, Waiting(u32), Done(Value), Failed(AgentFailure) }
 /// The realm is empty once the run has failed. It is a list because a Vm has thousands of bytes, and a host moves its run
-/// around for each reply.
-pub struct AgentRun { priv realm: Vec<Vm> = [], priv task: AgentProgress = AgentProgress {} }
-priv struct AgentProgress {
-    root: Value = UNDEF, state: AgentState = .Ready
+/// around for each reply. A session keeps its realm, and in it the first `kept` roots, see agent_cells.blood.
+pub struct AgentRun { realm: Vec<Vm> = [], task: AgentProgress = AgentProgress {}, kept: Option<u64> = .None }
+struct AgentProgress {
+    root: Value = UNDEF, state: AgentState = .Ready, cell: bool = false
     entry: Option<AgentEntry> = .None
     report: Option<AgentFailureRecord> = .None
 }
 @derive(Copy)
-priv struct AgentEntry { cell: u32, input_slot: u64 }
+struct AgentEntry { cell: u32, input_slot: u64 }
 /// A linked graph whose bodies have not run, and the cell of the export to call.
 @derive(Copy)
 priv struct AgentModule { index: u32, cell: u32 }
@@ -43,7 +43,7 @@ fn agent_realm(limits: Limits, tools: [AgentTool], src: [u8]) -> Vec<Vm> fails {
     move realm
 }
 
-priv fn AgentRun.setup_failure(move record: AgentFailureRecord) -> AgentRun {
+fn AgentRun.setup_failure(move record: AgentFailureRecord) -> AgentRun {
     let run = AgentRun {}
     if record.kind == .Cancelled { run.task.failed(move record, .Some(.Cancelled)) }
     else { run.task.failed(move record) }
@@ -126,14 +126,14 @@ priv fn AgentProgress.enter<T: HostData>(mut run: AgentProgress, mut vm: Vm, mod
     run.update(mut vm, phase)
 }
 
-priv fn AgentRun.drop_failed(mut run: AgentRun) { if run.task.state is .Failed(_) { run.realm.clear() } }
+priv fn AgentRun.drop_failed(mut run: AgentRun) { if run.task.state is .Failed(_) && run.kept.is_none() { run.realm.clear() } }
 
 pub fn AgentRun.state(run: AgentRun) -> view AgentState { run.task.state }
 
 /// The copy outlives both run and realm. No guest value or stack text is retained.
 pub fn AgentRun.failure(run: AgentRun) -> Option<AgentFailureRecord> { run.task.report.clone() }
 
-priv fn AgentProgress.failed(mut run: AgentProgress, move record: AgentFailureRecord, reason: Option<AgentFailure> = .None) {
+fn AgentProgress.failed(mut run: AgentProgress, move record: AgentFailureRecord, reason: Option<AgentFailure> = .None) {
     run.state = .Failed(reason.clone() ?? AgentFailure.Script(record.message.clone()))
     run.report = .Some(move record)
 }
@@ -144,9 +144,10 @@ priv fn Vm.prepare_failure(mut vm: Vm, e: EvalError) -> AgentFailure {
     else { .Script(vm.agent_failure(.Link, e, UNDEF).message) }
 }
 
-priv fn AgentProgress.error(mut run: AgentProgress, mut vm: Vm, phase: AgentPhase, e: EvalError, rejected: Value = UNDEF) {
+fn AgentProgress.error(mut run: AgentProgress, mut vm: Vm, phase: AgentPhase, e: EvalError, rejected: Value = UNDEF) {
     vm.cancel_pending()
     let record = vm.agent_failure(phase, e, rejected)
+    if run.cell { vm.drop_turn() }
     if vm.call_budget is .Exceeded { run.failed(move record, .Some(.CallLimit)) }
     else if vm.cancelled { run.failed(move record, .Some(.Cancelled)) }
     else if e is .Halted(.Steps) { run.failed(move record, .Some(.Steps)) }
@@ -155,6 +156,7 @@ priv fn AgentProgress.error(mut run: AgentProgress, mut vm: Vm, phase: AgentPhas
 
 /// Only the root decides success. Abandon unrelated work as soon as it settles.
 priv fn AgentProgress.update(mut run: AgentProgress, mut vm: Vm, from: AgentPhase) needs { hb.Host } {
+    if run.cell { run.update_cell(mut vm, from); return }
     let phase = from
     // The graph roots its own completion promise. Reuse the input root for the answer.
     if run.entry is .Some(entry) && (run.root == UNDEF || vm.promise_status(run.root) == TRUE) {
@@ -226,6 +228,7 @@ pub fn AgentRun.settle(mut run: AgentRun, ticket: HostTicket, reply: (mut Vm) ->
 /// Drop the realm without running guest handlers. The host owns any I/O already dispatched.
 pub fn AgentRun.abort(mut run: AgentRun) {
     if run.task.state is .Done(_) | .Failed(_) { return }
+    if run.kept is .Some(_) { run.task.abort_cell(mut run.realm[0]); return }
     run.realm[0].cancel_pending()
     run.realm.clear()
     run.task.failed(AgentFailureRecord { kind: .Cancelled, phase: .Abort, message: "cancelled" }, .Some(.Cancelled))

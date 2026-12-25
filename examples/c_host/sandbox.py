@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from ctypes import CFUNCTYPE, POINTER, Structure, byref, c_bool, c_char_p, c_int32, c_int64, c_size_t, c_uint32, c_uint64, c_void_p
+from typing import NamedTuple
 
 CALL, DONE, FAILED, WAITING, PAUSED = 1, 2, 3, 4, 6
 READ, APPROVE = 1, 2
@@ -87,6 +88,12 @@ class ScriptError(Exception):
         self.kind, self.suggestions = kind, list(suggestions)
 
 
+class Opaque(NamedTuple):
+    """The value of a cell that JSON cannot hold, such as a function: its `typeof`, and what `console.log` would show."""
+    type: str
+    text: str
+
+
 encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
 
@@ -96,6 +103,15 @@ def encode(value):
 
 def as_module(script):
     return b'export default async input => (await (async input => {\n' + script.encode() + b'\n})(input)) ?? null'
+
+
+def as_tools(tools):
+    return {name: tool if isinstance(tool, Tool) else Tool(tool) for name, tool in dict(tools).items()}
+
+
+def as_grants(tools, plan=False):
+    return encode([{'name': name, 'read': tool.read is True, 'approve': tool.approve is True, 'plan': plan,
+                    'ask': callable(tool.read) or callable(tool.approve)} for name, tool in tools.items()])
 
 
 class Sandbox:
@@ -115,6 +131,9 @@ class Sandbox:
         c.hb_unsend.restype, c.hb_unsend.argtypes = c_bool, [c_uint64, c_uint32]
         c.hb_checkpoint.restype, c.hb_checkpoint.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
         c.hb_pending.restype, c.hb_pending.argtypes = c_uint64, [c_char_p, c_size_t, c_char_p, c_size_t]
+        c.hb_open_session.restype, c.hb_open_session.argtypes = c_uint64, [c_char_p, c_size_t, POINTER(Profile)]
+        c.hb_run_cell.restype, c.hb_run_cell.argtypes = c_bool, [c_uint64, c_char_p, c_size_t, POINTER(Context)]
+        c.hb_cancel.restype, c.hb_cancel.argtypes = c_bool, [c_uint64]
         c.hb_release.restype, c.hb_release.argtypes = c_bool, [c_uint64]
         c.blood_last_trap_code.restype = c_int32
         self._local = threading.local()
@@ -176,12 +195,22 @@ class Sandbox:
         `before` and `after`, async or not, get a dict with `tool`, `args` and `read` for each call that a tool gets, and
         `after` also `value` or `error`. A ToolError in `before` rejects the call, and the tool does not run."""
         self._enter()
-        tools = {name: tool if isinstance(tool, Tool) else Tool(tool) for name, tool in dict(tools).items()}
+        tools = as_tools(tools)
+        source, arg, grants = as_module(script), encode(input), as_grants(tools, _plan)
+
+        def start(context):
+            return self._c.hb_start_profile_with_context(source, len(source), arg, len(arg), grants, len(grants), byref(self._profile), byref(context))
+        return await self._perform(start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store, before, after, _plan)
+
+    def session(self, tools=(), *, seed=None):
+        """A `Session` with these tools, for code that runs one cell after another."""
+        return Session(self, as_tools(tools), seed)
+
+    async def _perform(self, start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store=None,
+                       before=None, after=None, _plan=False, cell=False):
+        """Run what `start` gives a context to: a script, or a cell of a session."""
         deadline = time.monotonic() + seconds
-        source = as_module(script)
-        grants = encode([{'name': name, 'read': tool.read is True, 'approve': tool.approve is True, 'plan': _plan,
-                          'ask': callable(tool.read) or callable(tool.approve)} for name, tool in tools.items()])
-        arg, old = encode(input), checkpoint.encode()
+        old = checkpoint.encode()
         decisions = {k: v for k, v in (('approve', list(approve)), ('answers', answers), ('skip', list(skip))) if v}
         if decisions and not checkpoint:
             raise ValueError('approve, answers and skip need the checkpoint that they are about')
@@ -257,18 +286,18 @@ class Sandbox:
             stop=STOP(lambda _: bool(failure) or time.monotonic() > deadline),
             mark=MARK(guarded(mark, APPROVE)), store=STORE(guarded(lambda at, size: store(text(at, size)))) if store else STORE(),
             checkpoint=old, checkpoint_len=len(old), decisions=said, decisions_len=len(said))
-        run = self._c.hb_start_profile_with_context(source, len(source), arg, len(arg), grants, len(grants), byref(self._profile), byref(context))
+        run = start(context)
         if not run:
-            raise ValueError('the script, its input, the tool names or the limits were refused')
+            raise ValueError('the source of the cell was refused' if cell else 'the script, its input, the tool names or the limits were refused')
         pending, started, moved = {}, set(), asyncio.Event()
 
         def early():
             """The calls for which `before` still waits."""
             return [task for task in pending if before and task not in started and not task.done()]
         try:
-            value = await self._drive(run, work, pending, failure, deadline)
-            # A script can forget to await a call. Its tool still starts before the run ends well.
-            while early():
+            value = await self._drive(run, work, pending, failure, deadline, 0 if cell else 1)
+            # A script can forget to await a call. Its tool still starts before the run ends well. A cell has waited for all.
+            while not cell and early():
                 moved.clear()
                 try:
                     await asyncio.wait_for(moved.wait(), deadline - time.monotonic())
@@ -281,6 +310,8 @@ class Sandbox:
                 raise ScriptError('checkpoint_limit', 'the plan takes more than checkpoint_bytes')
             return Plan(self.pending(record), value, record)
         except ScriptError as e:
+            if cell:
+                self._c.hb_cancel(run)      # The script must not go on after its error.
             # No tool starts after the end of its run.
             for task in early():
                 task.cancel()
@@ -300,7 +331,7 @@ class Sandbox:
         finally:
             for task in pending:
                 task.cancel()
-            self._c.hb_release(run)
+            (self._c.hb_cancel if cell else self._c.hb_release)(run)
 
     def names(self, script, tools=()):
         """What `script` uses, read without running it: {'tools': [...], 'globals': [...]}, both sorted.
@@ -320,15 +351,15 @@ class Sandbox:
         finally:
             self._c.hb_release(run)
 
-    def _error(self, run, event, name, data):
-        """What an event says that is neither a call nor a result."""
+    def _error(self, run, event, name, data, above=1):
+        """What an event says that is neither a call nor a result. `above` counts the lines before the script."""
         if event.kind == PAUSED:
             return ScriptError('paused', 'a call waits for the approval of a person')
         if event.kind != FAILED:
             return RuntimeError(f'the library failed, trap {self._c.blood_last_trap_code()}')
         if name == 'checkpoint':
             return ValueError(data)
-        line, facts = max(event.line - 1, 0), data if isinstance(data, dict) else {}
+        line, facts = max(event.line - above, 0), data if isinstance(data, dict) else {}
         return ScriptError('timeout' if name == 'cancelled' else name, facts.get('message', data), line, event.column if line else 0, facts, **self._details(run))
 
     async def plan(self, script, tools, input=None, **options):
@@ -339,7 +370,7 @@ class Sandbox:
             raise TypeError('a plan comes back as a whole and takes no store')
         return await self.run(script, tools, input, _plan=True, **options)
 
-    async def _drive(self, run, work, pending, failure, deadline):
+    async def _drive(self, run, work, pending, failure, deadline, above):
         # After a failure hb_next must not hand out calls, because no tool would get them.
         while not failure:
             event, name, data = self._next(run)
@@ -360,13 +391,14 @@ class Sandbox:
             elif event.kind == WAITING:
                 finished, _ = await asyncio.wait(pending, timeout=deadline - time.monotonic(), return_when=asyncio.FIRST_COMPLETED)
                 if not finished:
-                    raise ScriptError('timeout')
+                    # The next event says so, unless a cell has its value and waited only for calls that it does not need.
+                    self._c.hb_cancel(run)
                 for task in finished:
                     self._settle(run, pending.pop(task), task)
             elif event.kind == DONE:
-                return data
+                return data if not name else None if name == 'undefined' else Opaque(name, data)
             else:
-                raise self._error(run, event, name, data)
+                raise self._error(run, event, name, data, above)
         raise ScriptError('host', 'a function of the host failed') from failure[0]
 
     def _settle(self, run, call, task):
@@ -394,3 +426,50 @@ class Sandbox:
     def _fail(self, run, call, error):
         data = str(error).encode()
         self._c.hb_fail(run, call, data, len(data))
+
+
+class Session:
+    """A sandbox that stays: cells run one after another and see what earlier ones declared, as in a notebook.
+
+    Make it with `Sandbox.session`, use it on that thread, and close it, or use it in a `with` statement."""
+
+    def __init__(self, box, tools, seed):
+        box._enter()
+        self._box, self._tools, self._running = box, tools, False
+        self._seed = random.getrandbits(53) if seed is None else seed
+        grants = as_grants(tools)
+        self._handle = box._c.hb_open_session(grants, len(grants), byref(box._profile))
+        if not self._handle:
+            raise ValueError('the tool names or the limits were refused')
+
+    async def run(self, source, *, seconds=5.0, log=None, epoch_ms=None, checkpoint='', approve=(), answers=None, skip=(), before=None, after=None):
+        """Run a cell and return its last expression or what it returns.
+
+        A value that JSON cannot hold comes as None for `undefined`, or as an `Opaque`. After an exception the session goes
+        on, with the names that got a value. The other options are those of `Sandbox.run`."""
+        if not self._handle:
+            raise RuntimeError('the session is closed')
+        if self._running:
+            raise RuntimeError('the session is still running another cell')
+        box, code = self._box, source.encode()
+
+        def start(context):
+            return self._handle if box._c.hb_run_cell(self._handle, code, len(code), byref(context)) else 0
+        self._running = True
+        try:
+            return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, None, before, after, cell=True)
+        finally:
+            self._running = False
+
+    def close(self):
+        if self._running:
+            raise RuntimeError('the session is still running a cell')
+        if self._handle:
+            self._box._c.hb_release(self._handle)
+        self._handle = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

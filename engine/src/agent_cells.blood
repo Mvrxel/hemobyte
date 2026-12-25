@@ -1,0 +1,87 @@
+/// Sessions: an AgentRun whose realm stays, so that one cell of source after another runs in it, as in a notebook. A cell
+/// is a strict script that awaits and may return its value. What it declares at its top level stays for the next cells,
+/// which may declare it again (Vm.declare). Each has the steps and tool calls of the limits to itself, but not the memory.
+namespace hb
+
+/// What a cell may always use, so that it can let go of what fills the memory. All cells together can use sixteen times
+/// that beyond the limit.
+priv const CELL_ROOM: u64 = 65536
+
+/// The state of a session is that of its latest cell. Without one it is Done, and Failed if there is no room for the tools.
+pub fn AgentRun.open(limits: Limits, tools: [AgentTool]) -> AgentRun {
+    let realm = agent_realm(limits, tools, []) catch { record => return AgentRun.setup_failure(move record) }
+    let kept = realm[0].roots.len()
+    AgentRun { realm: move realm, kept: .Some(kept), task: AgentProgress { state: .Done(UNDEF), cell: true } }
+}
+
+/// Start the next cell. Then pump and settle as for any run. Precondition: this is a session, and its state is Done or Failed.
+pub fn AgentRun.run_cell(mut run: AgentRun, max_calls: u32, pending_calls: u32, move src: Vec<u8>, name: str) needs { hb.Host } {
+    assert run.task.state is .Done(_) | .Failed(_)
+    let .Some(kept) = run.kept else { assert false; return }
+    run.task = AgentProgress { cell: true }
+    run.realm[0].roots.truncate(kept)
+    run.realm[0].call_budget = .Left(max_calls)
+    run.realm[0].limits.pending_calls = pending_calls
+    run.realm[0].agent_site = .None
+    run.realm[0].make_cell_room()
+    match try run.realm[0].eval_as(move src, name, Goal { strict: true, awaits: true, cell: true, returns: true }) {
+        .Err(e) => run.task.error(mut run.realm[0], .Script, e)
+        .Ok(root) => {
+            run.realm[0].root(root)
+            run.task.root = root
+            run.task.update_cell(mut run.realm[0], .Script)
+        }
+    }
+}
+
+priv fn Vm.make_cell_room(mut vm: Vm) {
+    let most = vm.limits.memory_bytes
+    if most == 0 { return }
+    if vm.heap.bytes + CELL_ROOM > most { vm.collect() }
+    vm.heap.limit = std.num.max(most, std.num.min(vm.heap.bytes + CELL_ROOM, most + 16 * CELL_ROOM))
+}
+
+/// A cell that throws ends at once. Another one ends when all its tool calls are answered and the reactions have run, so
+/// that nothing goes on between cells and a promise that it did not await is settled for the next.
+fn AgentProgress.update_cell(mut run: AgentProgress, mut vm: Vm, phase: AgentPhase) {
+    let status = vm.promise_status(run.root)
+    if status == FALSE { run.error(mut vm, phase, .Thrown(vm.promise_result(run.root)), run.root) }
+    else if vm.jobs.head != NO_ID { run.state = .Ready }
+    else if vm.pending_count() != 0 { run.state = .Waiting(vm.pending_count()) }
+    else if status == UNDEF {
+        vm.drop_turn()
+        run.failed(AgentFailureRecord { kind: .Stalled, phase: .Wait, message: "unresolved root promise" }, .Some(.Stalled))
+    } else { run.end_cell(mut vm) }
+}
+priv fn AgentProgress.end_cell(mut run: AgentProgress, mut vm: Vm) {
+    vm.drop_turn()
+    vm.call_budget = .Left(0)
+    run.state = .Done(vm.promise_result(run.root))
+}
+
+/// A cell that only waits for calls it does not need has its value.
+fn AgentProgress.abort_cell(mut run: AgentProgress, mut vm: Vm) {
+    if vm.promise_status(run.root) == TRUE { run.end_cell(mut vm); return }
+    vm.drop_turn()
+    run.failed(AgentFailureRecord { kind: .Cancelled, phase: .Abort, message: "cancelled" }, .Some(.Cancelled))
+}
+
+pub fn AgentRun.is_session(run: AgentRun) -> bool { run.kept.is_some() }
+
+/// AgentRun.finish for the value of a cell. The session goes on.
+pub fn AgentRun.answer<T>(mut run: AgentRun, read: (mut Vm, Value) -> T) -> Option<T> {
+    let .Done(answer) = run.task.state else { return .None }
+    .Some(read(mut run.realm[0], answer))
+}
+
+/// The steps that the latest cell left. A cell that does the same leaves the same.
+pub fn AgentRun.steps_left(run: AgentRun) -> u64 { run.realm[0].fuel }
+
+/// The word that `typeof` gives, and what print shows except for the bytes of shared memory. For values that data cannot hold.
+pub fn Vm.portrait(mut vm: Vm, v: Value) -> (str, str) {
+    let kind = std.bytes.Bytes.new()
+    vm.text(vm.type_of(v)).push_utf8(mut kind)
+    let shown = std.bytes.Bytes.new()
+    show_with_codes(mut vm.heap, vm.codes, v, true, mut shown) { _, _, _ => [] }
+    (std.text.from_utf8_lossy(kind.view_of()), std.text.from_utf8_lossy(shown.view_of()))
+}

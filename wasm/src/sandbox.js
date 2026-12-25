@@ -110,6 +110,38 @@ export class Engine {
         return this.#count;
     }
 
+    /** Write limits where the module reads them, and return that address. */
+    profile(limits, flags) {
+        const profile = this.fixed + EVENT_BYTES;
+        this.call('hb_default_profile', profile);
+        const view = this.view();
+        for (const name in limits) view.setBigUint64(profile + 8 * LIMITS[name][0], BigInt(limits[name]), true);
+        for (const name in FLAGS) view.setUint8(profile + FLAGS[name][0], flags[name] ? 1 : 0);
+        return profile;
+    }
+
+    /** The next event of a run or a session. */
+    next(handle, read = true) {
+        const event = this.fixed, name = event + EVENT_BYTES + PROFILE_BYTES + CONTEXT_BYTES;
+        for (;;) {
+            const [data, room] = this.reserve(0);
+            this.call('hb_next', event, handle, name, read ? NAME_BYTES : 0, data, read ? room : 0);
+            const view = this.view(), length = Number(view.getBigUint64(event + 16, true));
+            const kind = view.getUint32(event, true);
+            if (read && length > room) {
+                this.reserve(length);
+                continue;
+            }
+            return {
+                kind,
+                name: this.text(name, Number(view.getBigUint64(event + 8, true))),
+                data: this.text(data, read ? length : 0),
+                line: view.getUint32(event + 24, true),
+                column: view.getUint32(event + 28, true),
+            };
+        }
+    }
+
     get size() { return this.exports.memory.buffer.byteLength; }
     view() { return new DataView(this.exports.memory.buffer); }
     text(at, length) { return decoder.decode(new Uint8Array(this.exports.memory.buffer, at >>> 0, length)); }
@@ -199,13 +231,7 @@ export class Run {
 
     constructor(engine, limits, flags, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, checkpoint = '', approve, answers, skip, store, before, after, pausable = false, ...unknown }, plan = false, saveBytes = 0) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
-        this.#tools = Object.entries(tools).map(([name, tool]) => {
-            const { run, preview, ...marks } = typeof tool === 'function' ? { run: tool } : tool ?? {};
-            if (typeof run !== 'function') throw new TypeError(`the tool ${name} is not a function and has no run function`);
-            if (preview !== undefined && typeof preview !== 'function') throw new TypeError(`the tool ${name} has a wrong preview`);
-            for (const key in marks) if (!(key in MARKS) || !['boolean', 'function'].includes(typeof marks[key])) throw new TypeError(`the tool ${name} has a wrong ${key}`);
-            return { name, run: (...args) => tool === run ? run(...args) : tool.run(...args), preview: (...args) => tool.preview?.(...args), marks };
-        });
+        this.#tools = toolList(tools);
         if (!(timeoutMs >= 0)) throw new RangeError('timeoutMs must be a positive number');
         if (now !== undefined && !(Math.abs(now) <= 8.64e15)) throw new RangeError('now is not a time');
         if (typeof checkpoint !== 'string') throw new TypeError('checkpoint must be the string that a run gave');
@@ -273,11 +299,11 @@ export class Run {
 
     start(script) {
         const engine = this.#engine, { input, now = Date.now(), seed = Math.floor(Math.random() * 2 ** 53), checkpoint, decisions, store } = this.#options;
-        const spans = engine.lend(HEAD + script + TAIL, json(input), JSON.stringify(this.#grants()), checkpoint, decisions);
+        const spans = engine.lend(this.wrap(script), json(input), JSON.stringify(this.#grants()), checkpoint, decisions);
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         if (spans[3] > this.#limits.jsonBytes) throw new RangeError('the input is longer than jsonBytes');
 
-        const profile = this.#profile(), context = profile + PROFILE_BYTES;
+        const profile = engine.profile(this.#limits, this.#flags), context = profile + PROFILE_BYTES;
         const callbacks = [0, 1, 2, 3, 4].map(which => engine.call('hb_callback', which));
         const view = engine.view();
         view.setBigInt64(context, BigInt(Math.trunc(now)), true);
@@ -297,32 +323,26 @@ export class Run {
 
     /** What the engine has to know about the tools. */
     #grants() {
-        return this.#tools.map(({ name, marks }) => ({
-            name, read: marks.read === true, approve: marks.approve === true, plan: this.#plan, ask: Object.values(marks).some(mark => typeof mark === 'function'),
-        }));
+        return grants(this.#tools, this.#plan);
     }
 
     /** Only read the script, for the names in it. */
     read(script) {
         const spans = this.#engine.lend(HEAD + script + TAIL, JSON.stringify(this.#tools.map(({ name }) => name)));
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
-        this.#handle = this.#engine.call('hb_names', ...spans, this.#profile());
+        this.#handle = this.#engine.call('hb_names', ...spans, this.#engine.profile(this.#limits, this.#flags));
         if (!this.#handle) throw new TypeError('the engine refused the names of the tools');
         return this.finish();
     }
 
-    /** Write the limits of this run where the module reads them, and return that address. */
-    #profile() {
-        const profile = this.#engine.fixed + EVENT_BYTES;
-        this.#engine.call('hb_default_profile', profile);
-        const view = this.#engine.view();
-        for (const name in this.#limits) view.setBigUint64(profile + 8 * LIMITS[name][0], BigInt(this.#limits[name]), true);
-        for (const name in FLAGS) view.setUint8(profile + FLAGS[name][0], this.#flags[name] ? 1 : 0);
-        return profile;
-    }
+    // The cells of a session do these in their own way.
 
+    wrap(script) { return HEAD + script + TAIL; }
     /** Give the script to the engine. Returns the handle of the run. */
     launch(...args) { return this.#engine.call('hb_start_profile_with_context', ...args); }
+    drop(handle) { this.#engine.call('hb_release', handle); }
+    value(data) { return JSON.parse(data); }
+    get linesAbove() { return 1; }
 
     /** No tool starts after the end of its run. */
     #retract() {
@@ -337,7 +357,7 @@ export class Run {
     release() {
         this.#retract();
         this.#engine.runs.delete(this.#id);
-        if (this.#handle && !this.#engine.broken) this.#engine.call('hb_release', this.#handle);
+        if (this.#handle && !this.#engine.broken) this.drop(this.#handle);
         this.#handle = 0n;
     }
 
@@ -484,22 +504,29 @@ export class Run {
         for (;;) {
             // Before hb_next hands out calls that no tool will get.
             if (this.#failure) this.#stop();
-            const { kind, name, data, line, column } = this.#next();
-            if (kind === DONE) return JSON.parse(data);
+            const { kind, name, data, line, column } = this.#engine.next(this.#handle);
+            if (kind === DONE) return this.value(data, name);
             if (kind === PAUSED) throw new ScriptError('paused');
             if (kind === FAILED) {
                 if (name === 'cancelled') this.#stop();
                 const said = JSON.parse(data), { message, ...facts } = typeof said === 'string' ? { message: said } : said;
                 // A mistake of the host. No script ran.
                 if (name === 'checkpoint') throw new TypeError(message);
-                throw Object.assign(new ScriptError(name, message, Math.max(line - 1, 0), line > 1 ? column : 0, this.#details()), facts);
+                const above = this.linesAbove;
+                throw Object.assign(new ScriptError(name, message, Math.max(line - above, 0), line > above ? column : 0, this.#details()), facts);
             }
             if (kind !== WAITING) throw new Error('the engine lost the run');
             if (!this.#arrived.length) {
                 if (this.#paused.length && this.#paused.length === this.#open) throw await this.#pause();
                 await this.#arrival();
             }
-            if (this.stopped()) this.#stop();
+            if (this.stopped()) {
+                if (this.#failure || this.#options.signal?.aborted || !this.#handle) this.#stop();
+                this.#retract();
+                // The next event says so, unless a cell has its value and waited only for calls that it does not need.
+                this.#engine.call('hb_cancel', this.#handle);
+                continue;
+            }
             for (const settled of this.#arrived.splice(0)) this.#reply(settled);
         }
     }
@@ -587,7 +614,7 @@ export class Run {
                 const now = Math.trunc(this.#options.now ?? Date.now());
                 const accepted = this.#engine.call('hb_reply_at', this.#handle, call, 0, ...this.#lend(value), BigInt(now));
                 // A reply can end the run before the next one arrives.
-                if (!accepted && this.#next(false).kind === WAITING) throw new TypeError('the engine refused the value of a tool');
+                if (!accepted && this.#engine.next(this.#handle, false).kind === WAITING) throw new TypeError('the engine refused the value of a tool');
                 return;
             }
         } catch (problem) {
@@ -608,27 +635,6 @@ export class Run {
             engine.reserve(length);
         }
     }
-
-    #next(read = true) {
-        const engine = this.#engine, event = engine.fixed, name = event + EVENT_BYTES + PROFILE_BYTES + CONTEXT_BYTES;
-        for (;;) {
-            const [data, room] = engine.reserve(0);
-            engine.call('hb_next', event, this.#handle, name, read ? NAME_BYTES : 0, data, read ? room : 0);
-            const view = engine.view(), length = Number(view.getBigUint64(event + 16, true));
-            const kind = view.getUint32(event, true);
-            if (read && length > room) {
-                engine.reserve(length);
-                continue;
-            }
-            return {
-                kind,
-                name: engine.text(name, Number(view.getBigUint64(event + 8, true))),
-                data: engine.text(data, read ? length : 0),
-                line: view.getUint32(event + 24, true),
-                column: view.getUint32(event + 28, true),
-            };
-        }
-    }
 }
 
 /** What JSON.stringify leaves out becomes null, so that every value has a text. */
@@ -640,6 +646,18 @@ const says = (mark, args) => {
     if (typeof said !== 'boolean') throw new TypeError('read and approve must return true or false');
     return said;
 };
+
+export const toolList = tools => Object.entries(tools).map(([name, tool]) => {
+    const { run, preview, ...marks } = typeof tool === 'function' ? { run: tool } : tool ?? {};
+    if (typeof run !== 'function') throw new TypeError(`the tool ${name} is not a function and has no run function`);
+    if (preview !== undefined && typeof preview !== 'function') throw new TypeError(`the tool ${name} has a wrong preview`);
+    for (const key in marks) if (!(key in MARKS) || !['boolean', 'function'].includes(typeof marks[key])) throw new TypeError(`the tool ${name} has a wrong ${key}`);
+    return { name, run: (...args) => tool === run ? run(...args) : tool.run(...args), preview: (...args) => tool.preview?.(...args), marks };
+});
+/** The names and marks of tools, as the engine reads them. */
+export const grants = (tools, plan = false) => tools.map(({ name, marks }) => ({
+    name, read: marks.read === true, approve: marks.approve === true, plan, ask: Object.values(marks).some(mark => typeof mark === 'function'),
+}));
 
 export class Sandbox {
     #module;
@@ -688,6 +706,9 @@ export class Sandbox {
      * the ones that you approve, and stops before any other.
      */
     plan(script, options = {}) { return this.#use(options, run => run.complete(script), true); }
+
+    /** What a session needs. It has an instance of its own, because it can stay for long and its memory never shrinks. */
+    parts() { return [new Engine(this.#module, this.#intl), this.#limits, this.#flags]; }
 
     names(script, { tools } = {}) { return this.#use({ tools }, run => run.read(script)); }
 

@@ -1,0 +1,60 @@
+/// Machine code keeps to what the cells of a session do to script names: declare them again, free them, start and end a const.
+namespace jit
+
+/// Run the cells of a text, one in each line with what it gives after an arrow. Returns the same with what they gave, the
+/// steps that each left, and how many units there are at the end.
+priv fn session(cells: str, limits: hb.Limits) -> (str, str, u64) needs { hb.Host } {
+    let run = hb.AgentRun.open(limits, [])
+    let gave = ""
+    let left = ""
+    for line in cells.lines() {
+        let src = line[0u64..line.find(" ==> ") ?? line.len()]
+        run.run_cell(0u32, 0u32, std.bytes.of_str(src), "cell.js")
+        while run.state() is .Ready { run.pump(1000u32) }
+        let answer = match run.state() {
+            .Failed(.Script(text)) => text.clone()
+            .Failed(_) => "stopped"
+            _ => run.answer { mut vm, v => vm.portrait(v).1 } ?? "nothing"
+        }
+        gave.push("$src ==> $answer\n")
+        left.push("${run.steps_left()} ")
+    }
+    let units = 0u64
+    for n in run.realm[0u64].natives { for at in n.resume { if at > REFUSED { units += 1u64 } } }
+    (move gave, move left, units)
+}
+
+const CELL_NAMES: str = "const read = () => x; const write = v => { x = v }; function run(n) { let s = 0; for (let i = 0; i < n; i++) { s += read() === i - 1 ? 1 : 0; write(i) } return s }"
+
+const CELL_SESSIONS: [str; 2] = [
+    // A name that never gets its value is free after the cell, and its heap cell goes to something else.
+    "function sum(n) { let s = 0; for (let i = 0; i < n; i++) { try { s += x } catch { s -= 1 } } return s } ==> undefined\nlet x = sum(900); null.x ==> TypeError: cannot read property 'x' of null\nx ==> -900\nlet y = 5; function late(n) { let s = 0; for (let i = 0; i < n; i++) { try { s += z } catch { s -= 1 } } return s } ==> undefined\nlate(900); let z = null.x ==> TypeError: cannot read property 'x' of null\nlet other = 7; late(900) ==> -900\nlet z = 3; late(900) ==> 2700\nother ==> 7\n"
+    // A property of the global object that a cell hides after compiled code has read and written it.
+    "globalThis.x = 1; function step(n) { let s = 0; for (let i = 0; i < n; i++) { x += 1; s += x } return s } step(900) ==> 406350\nlet x = 0; step(900) ==> 405450\n[x, globalThis.x].join() ==> \"900,901\"\n"
+]
+
+/// Every way to declare a name, and every way to declare it again after compiled code has read and written it.
+priv fn sessions() -> Vec<str> {
+    let all: Vec<str> = []
+    for old in ["var x = 1; 0", "let x = 1; 0", "const x = 1; 0", "function x() {} 0", "globalThis.x = 1; 0"] {
+        let first = "$old ==> 0\n$CELL_NAMES ==> undefined\nrun(900) ==> 899\n"
+        for new in ["var x = 2;", "let x = 2;", "function x() {}", "class x {}"] {
+            all.push("$first$new run(900) ==> 899\nrun(900) ==> 899\nx ==> 899\n")
+        }
+        all.push("${first}const x = 2; let e; try { run(900) } catch (error) { e = error.name } [e, x, read()].join() ==> \"TypeError,2,2\"\nrun(900) + x ==> 1798\n")
+    }
+    for each in CELL_SESSIONS { all.push(each.clone()) }
+    all
+}
+
+test "compiled readers and writers follow a name through the declarations of later cells, and stop at a const" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        for cells in sessions() { for stress in [false, true] {
+            let limits = hb.Limits { steps: 200000u64, interruptible: true, gc_stress: stress }
+            let (want, steps, none) = provide { Quiet } { session(cells, limits) }
+            let (got, left, units) = provide { Native } { session(cells, limits) }
+            assert want == cells && got == cells && left == steps
+            assert none == 0u64 && units > 1u64
+        } }
+    } }
+}

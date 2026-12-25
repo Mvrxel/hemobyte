@@ -73,6 +73,40 @@ Show them to a person, or tell a model that `fetch` does not exist here. `undefi
 
 **The list is a hint, no security check.** Names that go through `eval`, `Function` or `globalThis[x]` cannot be known before the run, so authorize each `Call`.
 
+A session keeps its VM for one cell of code after another. `hb_open_session` below has the rules:
+
+```python
+with box.session({'search': search}) as session:
+    await session.run("const rows = await search({ team: 'east' })", seconds=2)
+    await session.run('rows.length')     # 12
+```
+
+## Run one cell after another
+
+A session is a run handle whose VM stays. Cells of source run in it one at a time and see what earlier ones left, as in a notebook:
+
+```c
+uint64_t session = hb_open_session(tools, tools_len, &profile);
+hbc_RunContext context = {.epoch_ms = now_ms(), .seed = 42};
+hb_run_cell(session, source, len, &context);
+/* Read events and answer calls as for a run, until Done or Failed. Then start the next cell. */
+hb_release(session);
+```
+
+`hb_next`, `hb_reply`, `hb_reply_at` and `hb_fail` work as for a run. `hb_open_session` returns zero if it refuses the tools or the profile. `hb_run_cell` returns false while another cell runs, and for source that is not UTF-8 or longer than `source_bytes`.
+
+**A cell is a strict script with top-level `await`.** Its value is the last expression, or what a top-level `return` gives, and a promise is awaited. `Done` has the value as JSON. For a value that JSON cannot hold, the event's name is its `typeof`, such as `undefined`, `function` or `object`, and the JSON string is what `console.log` would show.
+
+**Every name of the top level stays, and a later cell may declare it again.** Any mix of `var`, `let`, `const`, `class` and `function` works, and functions of older cells then see the new value. A `const` is constant only for the cell that declares it: later cells may assign to it. A `let` whose cell failed before it got a value counts as never declared.
+
+**A cell that fails leaves the session usable**, with everything it did until then. Its open calls are dropped at once. A cell that does not fail ends only when all its calls are answered and the reactions have run, so a forgotten `await` still leaves a promise that the next cell can use. If the host cancels a cell that only waits for calls it does not need, the event is `Done` with its value.
+
+Steps, calls and the context count for each cell. The seed of the first cell counts for the whole session. Memory counts for the whole session. After `memory`, a cell still gets up to 64 KiB more, at most 1 MiB in all, so that it can let go of something. `line` and `column` of a failure are places in the source of that cell. If a function of an older cell threw, they are zero, and the message names the cell and the place.
+
+`hb_cancel` ends the running cell and `hb_release` the session.
+
+**A corrected cell goes on like a corrected run.** After a failure, `hb_checkpoint(session)` has the record of that cell. Set it as `checkpoint` in the context of the next one. `hb_failure(session)` has what the script may have meant, also names of earlier cells, until the next cell starts.
+
 ## Interrupt active JavaScript from another thread
 
 ```sh

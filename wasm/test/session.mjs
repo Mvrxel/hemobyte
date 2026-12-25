@@ -1,0 +1,165 @@
+// Sandboxes that stay, with one cell after another.
+
+import { same, fails, sleep } from './check.mjs';
+
+const never = () => new Promise(() => {});
+
+export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
+    async 'cells see what earlier ones declared'() {
+        const calls = [], find = async id => (calls.push(id), await sleep(1), { id, name: 'Ann' });
+        const session = new Sandbox().session({ tools: { find } });
+        same(await session.run('const user = await find(7); let n = 1; class Row { size = n } const next = () => ++n'), undefined);
+        same(await session.run('next(); ({ user, n, row: new Row() })'), { user: { id: 7, name: 'Ann' }, n: 2, row: { size: 2 } });
+        same(await session.run('const next = 5; function user() { return n } let n = n + 1; next + user()'), 8);
+        same(await session.run('for (const x of [1, 2, 3]) if (x > 1) return x'), 2);
+        same(await session.run('next = 6; next'), 6);
+        same(await session.run('const c = 1; try { c = 2 } catch (e) { e.name }'), 'TypeError');
+        same(calls, [7]);
+        session.close();
+    },
+
+    async 'a value that JSON cannot hold does not fail the cell'() {
+        const session = new Sandbox().session();
+        for (const [source, value] of [['undefined', undefined], ['null', null], ['let a = 1', undefined], ['', undefined], ['[undefined, () => 1]', [null, null]]]) same(await session.run(source), value, source);
+        for (const [source, type, text] of [
+            ['const f = () => 1; f', 'function', '[Function f]'], ['5n', 'bigint', '5n'], ['Symbol("a")', 'symbol', 'Symbol("a")'],
+            ['({ n: 1n, list: [1] })', 'object', '{ n: 1n, list: [ 1 ] }'], ['const loop = []; loop.push(loop); loop', 'object', '[ [circular 0] ]'],
+        ]) {
+            const value = await session.run(source);
+            same([value instanceof Opaque, value.type, value.text], [true, type, text], source);
+        }
+    },
+
+    async 'a cell that fails leaves the session as it was made'() {
+        const tools = { bad: () => { throw new ToolError('HTTP 404') }, bug: async () => { await sleep(1); throw new TypeError('bug') }, never, three: () => 3 };
+        const session = new Sandbox({ steps: 1e5, maxCalls: 3, memoryBytes: 4 * 2 ** 20 }).session({ tools }), control = new AbortController();
+        for (const [source, expected, options] of [
+            ['let n = 1;\nlet lost = null.x', { code: 'script', line: 2, column: 16, message: /TypeError/ }],
+            ['lost = 1', { code: 'script', line: 1, message: /'lost' is not defined/ }],
+            ['let = 1', { code: 'script', line: 1, message: /SyntaxError/ }],
+            ['n++; await bad()', { code: 'script', message: 'Error: HTTP 404' }],
+            ['n++; await bug()', { code: 'host', cause: { name: 'TypeError', message: 'bug' } }],
+            ['n++; for (;;);', { code: 'steps' }],
+            ['n++; for (;;) await three()', { code: 'call_limit' }],
+            ['n++; const all = []; for (;;) all.push(new Array(1000).fill(1))', { code: 'memory' }],
+            ['n++; await new Promise(() => {})', { code: 'stalled' }],
+            ['n++; await never()', { code: 'timeout' }, { timeoutMs: 10 }],
+            ['n++; await never()', { code: 'aborted', cause: { message: 'enough' } }, { signal: control.signal }],
+        ]) {
+            if (options?.signal) setTimeout(() => control.abort(new Error('enough')), 5);
+            await fails(session.run(source, options), expected, source);
+        }
+        same(await session.run('n'), 9);
+        same(await session.run('all.length = 0; let lost = 5; await three() + lost'), 8);
+    },
+
+    async 'a cell ends when its calls are answered'() {
+        const session = new Sandbox().session({ tools: { slow: async x => (await sleep(5), x), never } });
+        same(await session.run('const later = slow(1); const seen = []; later.then(x => seen.push(x)); "first"'), 'first');
+        same(await session.run('[seen, await later]'), [[1], 1]);
+        same(await session.run('Promise.race([slow(2), slow(3)])'), 2);
+        same(await session.run('never(); "value"', { timeoutMs: 10 }), 'value');
+    },
+
+    async 'one cell runs at a time'() {
+        const box = new Sandbox(), session = box.session({ tools: { slow: () => sleep(5, 1), again: () => session.run('1').catch(error => error.message) } });
+        const first = session.run('await slow()');
+        await fails(session.run('2'), { name: 'Error', message: 'the session is still running another cell' });
+        let error;
+        try { session.close() } catch (e) { error = e }
+        same(error.message, 'the session is still running a cell');
+        same(await first, 1);
+        same(await session.run('await again()'), 'the session is still running another cell');
+        // Others go on beside it and share nothing.
+        const other = box.session();
+        same(await Promise.all([session.run('var mine = 1; await slow()'), other.run('typeof mine'), box.run('return typeof mine')]), [1, 'undefined', 'undefined']);
+        session.close();
+        session.close();
+        await fails(session.run('1'), { name: 'Error', message: 'the session is closed' });
+        same(await other.run('1'), 1);
+    },
+
+    async 'a session keeps its clock, its random numbers and its console apart for each cell'() {
+        const [a, b] = [1, 2].map(() => new Sandbox().session({ seed: 7 })), lines = [];
+        const numbers = async session => [await session.run('Math.random()'), await session.run('Math.random()')];
+        const [first, second] = await numbers(a);
+        same(await numbers(b), [first, second]);
+        same(first === second, false);
+        same([await a.run('Date.now()', { now: 5 }), await a.run('Date.now()', { now: 6.5 })], [5, 6]);
+        await a.run('const say = x => console.log(x); say(1)', { log: line => lines.push(['a', line]) });
+        await a.run('say(2)', { log: line => lines.push(['b', line]) });
+        await a.run('say(3)');
+        same(lines, [['a', '1'], ['b', '2']]);
+        for (const wrong of [{ tool: {} }, { tools: { '': () => 1 } }, { tools: { a: 1 } }]) await fails((async () => new Sandbox().session(wrong))(), { name: 'TypeError' });
+        for (const options of [{ seed: 1 }, { timeoutMs: NaN }, { checkpoint: '{}' }, { store: () => {} }]) await fails(a.run('1', options), { name: /TypeError|RangeError/ });
+        await fails(new Sandbox({ sourceBytes: 5 }).session().run('123456'), { name: 'RangeError', message: /sourceBytes/ });
+        same(await a.run('1'), 1);
+    },
+
+    async 'a corrected cell repeats no call, and what fails late does not go on'() {
+        const paid = [], ran = [];
+        const tools = {
+            pay: id => (paid.push(id), paid.length), close: { approve: true, run: id => (paid.push(id), paid.length) },
+            slow: async () => { await sleep(5); return 1; }, bug: async () => { await sleep(1); throw new Error('bug'); },
+        };
+        const session = new Sandbox().session({ tools }), log = line => ran.push(line);
+        const wrong = await rejected(session.run('const a = await pay(1);\nconst b = await pay(2); a.x.y'));
+        same([wrong.code, wrong.line, wrong.pending], ['script', 2, []]);
+        same(await session.run('const a = await pay(1); const b = await pay(2); [a, b, await pay(3)]', { checkpoint: wrong.checkpoint }), [1, 2, 3]);
+        const waits = await rejected(session.run('const c = await close(4); c'));
+        same([waits.code, waits.pending.map(({ args, reason }) => [args, reason])], ['paused', [[[4], 'approval']]]);
+        same(await session.run('const c = await close(4); c', { checkpoint: waits.checkpoint, approve: [waits.pending[0].id] }), 4);
+        same(paid, [1, 2, 3, 4]);
+        // The error of the tool ends the cell. The answer that is still on its way belongs to the record only.
+        const lost = await rejected(session.run('slow().then(() => console.log("went on")); await bug()', { log }));
+        same([lost.code, lost.pending.map(({ tool }) => tool)], ['host', ['bug']]);
+        same([ran, await session.run('1', { log }), ran], [[], 1, []]);
+        const unsure = await rejected(session.run('await bug()', { checkpoint: lost.checkpoint }));
+        same([unsure.code, unsure.pending.length], ['unknown_write', 1]);
+        same(await session.run('[a, b, c]'), [1, 2, 4]);
+    },
+
+    async 'an error in a cell knows the names of earlier cells'() {
+        const session = new Sandbox().session({ tools: { search: () => ({ items: [1] }) } });
+        await session.run('const customers = [1]; const page = await search(1); function older(row) { return row.id.name }');
+        for (const [source, kind, suggestions] of [['customrs.length', 'ReferenceError', ['customers']], ['serch(1)', 'ReferenceError', ['search']], ['page.results.map(x => x)', 'TypeError', ['page.items']], ['throw 1', '', []]]) {
+            const error = await rejected(session.run(source));
+            same([error.code, error.kind, error.suggestions], ['script', kind, suggestions]);
+        }
+        // The place is in the older cell.
+        const older = await rejected(session.run('older({ idd: 1 })'));
+        same([older.line, /cell 1, line 1/.test(older.message), older.kind, older.suggestions], [0, true, 'TypeError', ['row.idd']]);
+        same(await session.run('customers'), [1]);
+    },
+
+    async 'the hooks of the host see the calls of a cell'() {
+        const seen = [], tools = { pay: id => { seen.push(id); return id } }, session = new Sandbox().session({ tools });
+        const before = ({ args }) => { if (args[0] > 5) throw new ToolError('too much'); seen.push('before') }, after = ({ value }) => { seen.push(`after ${value}`) };
+        same(await session.run('let why; try { await pay(9) } catch (e) { why = e.message } [await pay(1), why]', { before, after }), [1, 'too much']);
+        same(seen.splice(0), ['before', 1, 'after 1']);
+        // Nobody has agreed when the time is over, so the tool never runs.
+        const waits = { before: () => new Promise(() => {}), timeoutMs: 20 };
+        same(await session.run('pay(2); "value"', waits), 'value');
+        const late = await rejected(session.run('const b = await pay(3); b', waits));
+        same([late.code, late.pending, seen], ['timeout', [], []]);
+        same(await session.run('const b = await pay(3); b', { checkpoint: late.checkpoint }), 3);
+        same(seen, [3]);
+        await fails(session.run('1', { before: 1 }), { name: 'TypeError' });
+    },
+
+    async 'a tool pauses a cell, and the next one goes on from its record'() {
+        const sent = [];
+        let ready = false;
+        const tools = { note: text => { sent.push(text); return sent.length }, pay: id => { if (!ready) throw new Pause(); sent.push(id); return id } };
+        const session = new Sandbox().session({ tools }), source = 'const first = await note("a"); const paid = await pay(7); [first, paid]';
+        const waits = await rejected(session.run(source));
+        same([waits.code, waits.pending, waits.save, sent], ['paused', [], undefined, ['a']]);
+        same(await session.run('typeof paid'), 'undefined');
+        ready = true;
+        same(await session.run(source, { checkpoint: waits.checkpoint }), [1, 7]);
+        same([await session.run('paid + 1'), sent], [8, ['a', 7]]);
+        await fails(session.run('1', { pausable: true }), { name: 'TypeError', message: /unknown option pausable/ });
+    },
+});
+
+const rejected = promise => promise.then(value => { throw new Error(`no error, but ${value}`) }, error => error);

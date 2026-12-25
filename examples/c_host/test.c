@@ -1472,6 +1472,115 @@ static void interruption(void) {
     CHECK(hb_release_program(p.program));
 }
 
+static void cell(uint64_t s, const char *source, hbc_Kind kind, const char *name, const char *json) {
+    hbc_RunContext context = {.epoch_ms = 5, .seed = 1};
+    CHECK(hb_run_cell(s, (const uint8_t *)source, strlen(source), &context));
+    expect(s, kind, name, json);
+}
+
+static void repair_is(uint64_t s, const char *json) {
+    uint8_t data[256];
+    CHECK(hb_failure(s, data, sizeof data) == strlen(json) && !memcmp(data, json, strlen(json)));
+}
+
+static void sessions(void) {
+    hbc_Profile p = hb_default_profile();
+    hbc_RunContext context = {.epoch_ms = 5, .seed = 1};
+    CHECK(!hb_open_session(BYTES("[\"\"]"), &p));
+    uint64_t s = hb_open_session(BYTES("[\"ask\"]"), &p);
+    CHECK(s != 0);
+    CHECK(hb_effective_limits(s).steps == 100000);
+    expect(s, hbc_Kind_Closed, "", "");
+    CHECK(!hb_cancel(s));
+
+    cell(s, "let n = 1; const next = () => ++n", hbc_Kind_Done, "undefined", "\"undefined\"");
+    expect(s, hbc_Kind_Closed, "", "");
+    cell(s, "next(); ({ n, now: Date.now() })", hbc_Kind_Done, "", "{\"n\":2,\"now\":5}");
+    cell(s, "const n = 10; return next.name", hbc_Kind_Done, "", "\"next\"");
+    cell(s, "next()", hbc_Kind_Done, "", "11");
+    cell(s, "next", hbc_Kind_Done, "function", "\"[Function next]\"");
+    cell(s, "({ n: 1n })", hbc_Kind_Done, "object", "\"{ n: 1n }\"");
+    cell(s, "for (;;);", hbc_Kind_Failed, "steps", "\"\"");
+    cell(s, "const all = []; for (;;) all.push(new Array(1000).fill(1))", hbc_Kind_Failed, "memory", "\"\"");
+    cell(s, "all.length = 0; n", hbc_Kind_Done, "", "11");
+    uint8_t name[8], data[256];
+    const char *broken = "const read = x =>\n  x.y;\nlet lost = null.x";
+    CHECK(hb_run_cell(s, (const uint8_t *)broken, strlen(broken), &context));
+    hbc_Event e = hb_next(s, name, sizeof name, data, sizeof data);
+    CHECK(e.kind == hbc_Kind_Failed && e.line == 3 && e.column == 16);
+    /* A function of an older cell throws: the place is not in this source. */
+    cell(s, "read(null)", hbc_Kind_Failed, "script", "\"TypeError: cannot read property 'y' of null (cell 10, line 2, column 4)\"");
+
+    /* What the script may have meant can be a name of an earlier cell, also when a function of an earlier cell throws. */
+    cell(s, "const customers = [1], pick = row => row.id.name", hbc_Kind_Done, "undefined", NULL);
+    CHECK(hb_failure(s, data, sizeof data) == 0);
+    cell(s, "customrs", hbc_Kind_Failed, "script", NULL);
+    repair_is(s, "{\"kind\":\"ReferenceError\",\"suggestions\":[\"customers\"]}");
+    cell(s, "pick({ idd: 1 })", hbc_Kind_Failed, "script", "\"TypeError: cannot read property 'name' of undefined (cell 12, line 1, column 44)\"");
+    repair_is(s, "{\"kind\":\"TypeError\",\"suggestions\":[\"row.idd\"]}");
+    cell(s, "1", hbc_Kind_Done, "", "1");
+    CHECK(hb_failure(s, data, sizeof data) == 0);
+
+    CHECK(hb_run_cell(s, BYTES("const late = ask(1); late.then(x => { n = x }); 'value'"), &context));
+    uint32_t call = expect(s, hbc_Kind_Call, "ask", "[1]");
+    expect(s, hbc_Kind_Waiting, "", "");
+    CHECK(!hb_run_cell(s, BYTES("1"), &context));
+    CHECK(!hb_reply(s, call, false, BYTES("{")));
+    CHECK(hb_reply(s, call, false, BYTES("7")));
+    expect(s, hbc_Kind_Done, "", "\"value\"");
+    cell(s, "[n, await late]", hbc_Kind_Done, "", "[7,7]");
+
+    CHECK(hb_run_cell(s, BYTES("n = 8; await ask(2); n = 9"), &context));
+    call = expect(s, hbc_Kind_Call, "ask", "[2]");
+    CHECK(hb_cancel(s));
+    expect(s, hbc_Kind_Failed, "cancelled", "\"\"");
+    /* Its record takes the answer, but the script does not go on. */
+    CHECK(hb_reply(s, call, false, BYTES("0")));
+    cell(s, "n", hbc_Kind_Done, "", "8");
+    /* The value is there, and only a call that nothing needs is open. */
+    CHECK(hb_run_cell(s, BYTES("ask(3); 'value'"), &context));
+    call = expect(s, hbc_Kind_Call, "ask", "[3]");
+    CHECK(hb_cancel(s));
+    expect(s, hbc_Kind_Done, "", "\"value\"");
+
+    /* The record of a cell that failed: a corrected cell goes on from it, and gets the recorded answer. */
+    CHECK(hb_run_cell(s, BYTES("const paid = await ask(3); paid.x.y"), &context));
+    CHECK(hb_reply(s, expect(s, hbc_Kind_Call, "ask", "[3]"), false, BYTES("30")));
+    expect(s, hbc_Kind_Failed, "script", NULL);
+    static uint8_t record[4096];
+    context.checkpoint = record;
+    context.checkpoint_len = hb_checkpoint(s, record, sizeof record);
+    CHECK(context.checkpoint_len > 0 && context.checkpoint_len <= sizeof record);
+    CHECK(hb_run_cell(s, BYTES("const paid = await ask(3); paid"), &context));
+    expect(s, hbc_Kind_Done, "", "30");
+    /* One that cannot be used runs nothing, and the session goes on. */
+    context.checkpoint_len = 5;
+    CHECK(hb_run_cell(s, BYTES("n = 0"), &context));
+    expect(s, hbc_Kind_Failed, "checkpoint", NULL);
+    context.checkpoint_len = 0;
+    cell(s, "n", hbc_Kind_Done, "", "8");
+
+    context.attempt = hb_new_attempt();
+    CHECK(hb_interrupt(context.attempt));
+    CHECK(hb_run_cell(s, BYTES("n = 10"), &context));
+    expect(s, hbc_Kind_Failed, "cancelled", "\"\"");
+    CHECK(!hb_run_cell(s, BYTES("n = 10"), &context));
+    cell(s, "n", hbc_Kind_Done, "", "8");
+    context.attempt = 0;
+    context.epoch_ms = INT64_MAX;
+    CHECK(!hb_run_cell(s, BYTES("1"), &context));
+    static const uint8_t spaces[40000];
+    context.epoch_ms = 0;
+    CHECK(!hb_run_cell(s, spaces, sizeof spaces, &context));
+    CHECK(!hb_run_cell(s, (const uint8_t *)"\"\xff\"", 3, &context));
+    CHECK(hb_run_cell(s, BYTES("await ask(4)"), &context));
+    CHECK(hb_release(s));
+    CHECK(!hb_run_cell(s, BYTES("1"), &context));
+    uint64_t run = start("export default () => 1");
+    CHECK(!hb_run_cell(run, BYTES("1"), &context));
+    CHECK(hb_release(run));
+}
+
 int main(void) {
     small_stack(); /* First, because a new thread can get the larger stack of one that ended. */
     CHECK(blood_thread_enter() == 0);
@@ -1507,6 +1616,7 @@ int main(void) {
     exact_integers();
     run_context();
     interruption();
+    sessions();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));

@@ -3,7 +3,7 @@ import os
 import threading
 import unittest
 
-from sandbox import Sandbox, ScriptError, Tool, ToolError
+from sandbox import Opaque, Sandbox, ScriptError, Tool, ToolError
 
 LIBRARY = os.environ.get('HEMOBYTE_LIBRARY', 'build/libhemobyte.so')
 
@@ -253,6 +253,81 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         for t in threads:
             t.join()
         self.assertEqual(sorted(results), [[1, i] for i in range(4)])
+
+    async def test_cells_of_a_session_share_their_names(self):
+        lines = []
+        with self.box.session({'find': lambda id: later({'id': id}), 'refuse': refuse, 'bug': lambda: 1 / 0, 'hang': lambda: asyncio.sleep(60)}) as session:
+            self.assertIsNone(await session.run('const row = await find(7); let n = 1; const next = () => ++n', log=lines.append))
+            self.assertEqual(await session.run('console.log(row.id); next(); ({ row, n })', log=lines.append), {'row': {'id': 7}, 'n': 2})
+            self.assertEqual(lines, ['7\n'])
+            self.assertEqual(await session.run('const n = 10; row = 0; return next.name'), 'next')
+            self.assertEqual(await session.run('[row, next(), n]'), [0, 11, 11])
+            self.assertEqual(await session.run('next'), Opaque('function', '[Function next]'))
+            self.assertEqual(await session.run('({ n: 1n })'), Opaque('object', '{ n: 1n }'))
+            for source, error in [('let bad = null.x', ('script', 1, 15)), ('\nawait refuse("no")', ('script', 2, 13)), ('for (;;);', ('steps', 1, 9)),
+                                  ('await hang()', ('timeout', 0, 0)), ('n = 5; await new Promise(() => {})', ('stalled', 0, 0)),
+                                  ('try { await bug() } catch {} n = 6', ('host', 0, 0))]:
+                with self.assertRaises(ScriptError) as caught:
+                    await session.run(source, seconds=0.05 if 'hang' in source else 5)
+                e = caught.exception
+                self.assertEqual((e.code, e.line, e.column), error, source)
+            self.assertIsInstance(e.__cause__, ZeroDivisionError)
+            self.assertEqual(await session.run('let bad = n; bad'), 5)
+            self.assertEqual(await session.run('hang(); "value"', seconds=0.05), 'value')
+            slow = asyncio.ensure_future(session.run('(await find(1)).id'))
+            await asyncio.sleep(0)
+            with self.assertRaisesRegex(RuntimeError, 'still running'):
+                session.close()
+            with self.assertRaisesRegex(RuntimeError, 'another cell'):
+                await session.run('1')
+            self.assertEqual(await slow, 1)
+            with self.assertRaises(ValueError):
+                await session.run(' ' * 40000)
+        with self.assertRaisesRegex(RuntimeError, 'closed'):
+            await session.run('1')
+        with self.assertRaises(ValueError):
+            self.box.session({'': None})
+
+    async def test_the_host_sees_the_calls_and_mistakes_of_a_cell(self):
+        seen = []
+
+        def before(call):
+            if call['args'][0] > 5:
+                raise ToolError('too much')
+            seen.append('before')
+        with self.box.session({'pay': lambda n: seen.append(n) or n}) as session:
+            source = 'let why; try { await pay(9) } catch (e) { why = e.message } [await pay(1), why]'
+            self.assertEqual(await session.run(source, before=before, after=lambda call: seen.append(call.get('value'))), [1, 'too much'])
+            self.assertEqual(seen, ['before', 1, 1])
+            # Nobody has agreed when the time is over, so the tool never runs.
+            waits = {'before': lambda call: asyncio.sleep(60), 'seconds': 0.02}
+            self.assertEqual(await session.run('pay(2); "value"', **waits), 'value')
+            with self.assertRaises(ScriptError) as caught:
+                await session.run('const customer = await pay(3); customer', **waits)
+            self.assertEqual((caught.exception.code, caught.exception.pending, seen), ('timeout', [], ['before', 1, 1]))
+            self.assertEqual(await session.run('const customer = await pay(3); customer', checkpoint=caught.exception.checkpoint), 3)
+            self.assertEqual(seen, ['before', 1, 1, 3])
+            with self.assertRaises(ScriptError) as caught:
+                await session.run('custmer + 1')
+            self.assertEqual((caught.exception.kind, caught.exception.suggestions), ('ReferenceError', ['customer']))
+
+    async def test_a_corrected_cell_repeats_no_call(self):
+        paid = []
+
+        def pay(name):
+            paid.append(name)
+            return len(paid)
+        with self.box.session({'pay': pay, 'close': Tool(pay, approve=True)}) as session:
+            with self.assertRaises(ScriptError) as caught:
+                await session.run('const first = await pay("Ann"); const second = await pay("Bob"); second.x.y')
+            source = 'const first = await pay("Ann"); const second = await pay("Bob"); [first, second, await pay("Joe")]'
+            self.assertEqual(await session.run(source, checkpoint=caught.exception.checkpoint), [1, 2, 3])
+            with self.assertRaises(ScriptError) as caught:
+                await session.run('const third = await close("Eve"); third')
+            waits = caught.exception
+            self.assertEqual((waits.code, waits.pending[0]['args']), ('paused', ['Eve']))
+            self.assertEqual(await session.run('const third = await close("Eve"); third', checkpoint=waits.checkpoint, approve=[waits.pending[0]['id']]), 4)
+            self.assertEqual((await session.run('[first, second, third]'), paid), ([1, 2, 4], ['Ann', 'Bob', 'Joe', 'Eve']))
 
 
 if __name__ == '__main__':

@@ -1,7 +1,8 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
-import { Sandbox as Base } from './sandbox.js';
+import { Sandbox as Base } from './session.js';
 
 export { Pause, SaveError, ScriptError, ToolError } from './sandbox.js';
+export { Opaque } from './session.js';
 
 let standard, file, second;
 

@@ -142,6 +142,34 @@ export class Sandbox {
     plan(script: string, options?: Omit<RunOptions, 'store'>): Promise<Plan>;
     /** The calls of a checkpoint that need a decision. */
     pending(checkpoint: string): PendingCall[];
+    /** Opens a sandbox that stays, for one cell of code after another. */
+    session(options?: SessionOptions): Session;
+}
+
+export interface SessionOptions {
+    /** What every cell can call, by name. */
+    tools?: Record<string, Tool>;
+    /** Makes `Math.random` repeat its numbers. */
+    seed?: number | bigint;
+}
+
+/** Cells run one after another and see what earlier ones declared, as in a notebook. */
+export interface Session {
+    /**
+     * Runs a cell and resolves to its last expression or what it returns, copied as JSON. A value that JSON cannot hold
+     * comes as `undefined` or an `Opaque`. After a rejection, the session goes on with the names that got a value.
+     * Rejects at once while another cell runs.
+     */
+    run(source: string, options?: Omit<RunOptions, 'input' | 'tools' | 'seed' | 'store' | 'pausable'>): Promise<any>;
+    /** Lets go of the memory. Throws while a cell runs. */
+    close(): void;
+}
+
+/** The value of a cell that JSON cannot hold, such as a function, or an object that contains a `BigInt`. */
+export class Opaque {
+    readonly type: 'function' | 'symbol' | 'bigint' | 'object';
+    /** What `console.log` would show. */
+    readonly text: string;
 }
 
 /** A tool throws it to let its call fail in the script. Any other exception ends the run. */

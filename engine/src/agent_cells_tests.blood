@@ -1,0 +1,181 @@
+namespace agent_cells_tests
+
+priv service Calls { fn take() -> Vec<(i32, hb.HostTicket)>; fn stop(on: bool) }
+priv layer Desk: hb.Host, Calls {
+    let open: std.sync.Mutex<Vec<(i32, hb.HostTicket)>> = std.sync.Mutex.new(Vec.new<(i32, hb.HostTicket)>())
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn seed() -> u64 { 1 }
+    fn now_ms() -> f64 { 0.0 }
+    fn load(_s: str, _r: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn cancelled() -> bool { stopped.load(.Relaxed) }
+    fn stop(on: bool) { stopped.store(on, .Relaxed) }
+    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let (promise, ticket) = vm.host_pending()?
+        let n = vm.arg(c, 0).as_int()
+        open.with { mut q => q.push((n, ticket)) }
+        promise
+    }
+    fn take() -> Vec<(i32, hb.HostTicket)> { open.with { mut q => std.mem.take(mut q) } }
+}
+
+priv fn open(limits: hb.Limits = hb.Limits { steps: 100000, pending_calls: 4, interruptible: true, gc_stress: true }) -> hb.AgentRun {
+    hb.AgentRun.open(limits, [hb.AgentTool { name: "ask", id: 1 }])
+}
+priv fn shown(mut run: hb.AgentRun) -> str needs { hb.Host } {
+    match run.state() {
+        .Done(_) => run.answer { mut vm, v => vm.portrait(v).1 } ?? "no answer"
+        .Failed(.Script(text)) => text.clone()
+        .Failed(.Steps) => "steps"
+        .Failed(.CallLimit) => "calls"
+        .Failed(.Stalled) => "stalled"
+        .Failed(.Cancelled) => "cancelled"
+        .Ready => "ready"
+        .Waiting(n) => "waiting $n"
+    }
+}
+/// `ask` gives ten times its argument, and below 0 rejects with it.
+priv fn drive(mut run: hb.AgentRun) -> str needs { hb.Host, Calls } {
+    loop {
+        while run.state() is .Ready { run.pump(3) }
+        if !(run.state() is .Waiting(_)) { return shown(mut run) }
+        for (n, ticket) in Calls.take() {
+            let _ = try run.settle(ticket) { mut _vm => .Ok(if n < 0 { .Reject(hb.Value.int(n)) } else { .Resolve(hb.Value.int(n * 10)) }) }
+        }
+    }
+}
+priv fn cell(mut run: hb.AgentRun, src: str, calls: u32 = 10) -> str needs { hb.Host, Calls } {
+    run.run_cell(calls, 4, std.bytes.of_str(src), "cell.js")
+    drive(mut run)
+}
+/// The first cell of a new session that does not end as it should.
+priv fn wrong(cells: [(str, str)]) -> str needs { hb.Host, Calls } {
+    let run = open()
+    for (src, want) in cells {
+        let got = cell(mut run, src)
+        if got != want { return "$src gave $got" }
+    }
+    ""
+}
+
+test "cells: the value is the last expression or what the cell returns, and promises are awaited" {
+    provide { Desk } {
+        assert wrong([
+            ("1 + 1", "2"), ("let a = 1", "undefined"), ("", "undefined"), ("if (a) { 'x' }", "\"x\""), ("a; let z = 5;", "1")
+            ("return a + 1; a = 100", "2"), ("return", "undefined"), ("a", "1")
+            ("for (const x of [1, 2]) { try { if (x == 2) return x } finally { a++ } } 'end'", "2"), ("a", "3")
+            ("await ask(1)", "10"), ("ask(2)", "20"), ("Promise.resolve({ then(done) { done(7) } })", "7"), ("({ then(done) { done(8) } })", "8")
+            ("(() => { return 5 })()", "5"), ("typeof this + (this === globalThis)", "\"objecttrue\"")
+            ("undeclared = 1", "ReferenceError: 'undeclared' is not defined"), ("return return", "SyntaxError: unexpected token in expression: 'return'")
+        ]) == ""
+    }
+}
+
+test "cells: names stay, and a later cell declares them again in every combination" {
+    provide { Desk } {
+        for old in ["var x = 1;", "let x = 1;", "const x = 1;", "function x() {}; x = 1;", "class x {}; x = 1;"] {
+            for (new, want) in [("var x = 2;", "2"), ("let x = 2;", "2"), ("const x = 2;", "2"), ("function x() {}", "\"function\""), ("class x {}", "\"function\"")] {
+                let run = open()
+                assert cell(mut run, old) is "undefined" | "1" && cell(mut run, "const read = () => x; const write = v => { x = v }") == "undefined"
+                assert cell(mut run, "for (let i = 0; i < 3; i++) { read(); write(1) } typeof x") == "\"number\""
+                assert cell(mut run, new) == "undefined"
+                let same = cell(mut run, "[typeof x === 'function' ? typeof x : x, read() === x, (write(5), x), read()].join()")
+                let kind = if want == "2" { "2" } else { "function" }
+                assert "$old $new $same" == "$old $new \"$kind,true,5,5\""
+            }
+        }
+        assert wrong([
+            ("let n = 1", "undefined"), ("let n = n + 1; n", "2"), ("const { n, m = 3 } = { n: 4 }; n + m", "7"), ("function f() { return n }; let n = 5; f()", "5")
+            ("let n; let n", "SyntaxError: invalid redefinition of lexical identifier"), ("n", "5")
+            ("let undefined = 1", "SyntaxError: redeclaration of 'undefined'"), ("eval('var n = 9'); n", "5")
+            ("var v = 1", "undefined"), ("var v; v", "1"), ("let v", "undefined"), ("v", "undefined"), ("var v; v", "undefined")
+        ]) == ""
+    }
+}
+
+test "cells: a const holds for its own cell, in functions of older cells too, and later cells may assign to it" {
+    provide { Desk } {
+        assert wrong([
+            ("const c = 1; c = 2", "TypeError: 'c' is read-only"), ("c += 1; c", "2"), ("const set = v => { c = v }; set(3); set(4); c", "4")
+            ("const c = 5; let e; try { set(6) } catch (error) { e = error.name } [c, e].join()", "\"5,TypeError\"")
+            ("set(7); c", "7"), ("let c = 8; set(9); c", "9"), ("const [c] = [10]; await 0; try { c++ } catch { return c }", "10"), ("c++; c", "11")
+            ("const d = 1; const own = () => { d = 2 }", "undefined"), ("own()", "TypeError: 'd' is read-only"), ("d = 3; d", "3")
+        ]) == ""
+    }
+}
+
+test "cells: one that throws ends at once and leaves the names that have a value" {
+    provide { Desk } {
+        assert wrong([
+            ("let a = 1; const p = ask(4); p.then(() => { a = 50 }); let b = null.x; let c = 3", "TypeError: cannot read property 'x' of null")
+            ("a", "1"), ("typeof b + typeof c", "\"undefinedundefined\""), ("b = 1", "ReferenceError: 'b' is not defined"), ("let b = 2; const c = 3; b + c", "5")
+            ("let b = null.x", "TypeError: cannot read property 'x' of null"), ("b", "2"), ("a", "1"), ("await p", "stalled")
+            ("throw 'text'", "\"text\""), ("await ask(-3)", "-3"), ("let = ;", "SyntaxError: 'let' is a reserved identifier"), ("a + b + c", "6")
+        ]) == ""
+    }
+}
+
+test "cells: one ends when its calls are answered and the reactions have run" {
+    provide { Desk } {
+        assert wrong([
+            ("const p = ask(1); let seen = []; p.then(x => ask(x)).then(x => seen.push(x)); 'first'", "\"first\""), ("seen[0]", "100"), ("await p", "10")
+            ("const bad = ask(-1); 1", "1"), ("try { await bad } catch (e) { e }", "-1"), ("await new Promise(() => {})", "stalled"), ("seen.length", "1")
+            ("Promise.race([ask(5), ask(6)])", "50")
+        ]) == ""
+        let run = open()
+        run.run_cell(10, 4, b"let p = ask(1); 'value'", "cell.js")
+        assert shown(mut run) == "waiting 1"
+        run.abort()
+        assert shown(mut run) == "\"value\"" && cell(mut run, "await p") == "stalled"
+        run.run_cell(10, 4, b"let q = 1; p = ask(1); await p", "cell.js")
+        run.abort()
+        assert shown(mut run) == "cancelled" && cell(mut run, "q") == "1"
+        let late = Calls.take()
+        assert late.len() == 2
+        for (_, ticket) in late { assert (try run.settle(ticket) { mut _vm => .Ok(.Resolve(hb.UNDEF)) }) is .Err(.Stale) }
+    }
+}
+
+test "cells: steps and calls count for each cell, and a limit leaves the session usable" {
+    provide { Desk } {
+        let run = open(hb.Limits { steps: 2000, pending_calls: 4, interruptible: true })
+        let loops = "for (let i = 0; i < 1500; i++);"
+        for _ in 0..5 { assert cell(mut run, loops) == "undefined" }
+        assert cell(mut run, "let n = 1; $loops $loops") == "steps" && cell(mut run, "n") == "1"
+        assert cell(mut run, "Promise.resolve().then(() => { n = 2; for (;;); }); 5") == "steps" && cell(mut run, "n") == "2"
+        for _ in 0..3 { assert cell(mut run, "await ask(1); await ask(2)", 2) == "20" }
+        assert cell(mut run, "try { ask(1); ask(2); ask(3) } catch { 'caught' }", 2) == "calls" && cell(mut run, "n", 0) == "2"
+        Calls.stop(true)
+        assert cell(mut run, "n = 3") == "cancelled"
+        Calls.stop(false)
+        assert cell(mut run, "n") == "2"
+    }
+}
+
+test "cells: memory counts for the session, and a full one still has room to free some" {
+    provide { Desk } {
+        let run = open(hb.Limits { memory_bytes: 8388608, pending_calls: 4 })
+        assert cell(mut run, "const keep = []; let small = 1; for (;;) keep.push(new Array(1000).fill(0.5))").starts_with("InternalError: out of memory")
+        assert cell(mut run, "small") == "1"
+        assert cell(mut run, "'x'.repeat(4e6).length").starts_with("InternalError: out of memory")
+        assert cell(mut run, "keep.length = 0; 'freed'") == "\"freed\"" && cell(mut run, "'x'.repeat(4e6).length") == "4000000"
+        for _ in 0..40 { let _ = cell(mut run, "for (;;) keep.push(keep.length)") }
+        assert cell(mut run, "keep.length = 0; small") == "1"
+    }
+}
+
+test "scripts and modules keep their rules for names, return and const" {
+    provide { Desk } {
+        let vm = hb.Vm.new(hb.Limits {})
+        assert (try vm.eval(b"let a = 1; const c = 1", "s", false)).is_ok()
+        for (src, goal, want) in [
+            ("let a = 2", hb.Goal {}, "SyntaxError: redeclaration of 'a'")
+            ("c = 2", hb.Goal { strict: true }, "TypeError: 'c' is read-only"), ("return 1", hb.Goal {}, "SyntaxError: return not in a function")
+            ("return 1", hb.Goal { awaits: true, cell: true }, "SyntaxError: return not in a function")
+        ] {
+            let text = match try vm.eval_as(std.bytes.of_str(src), "s", goal) { .Ok(v) => vm.inspect(v), .Err(e) => vm.describe(e) }
+            let line = text[0..text.find("\n") ?? text.len()]
+            assert "$src: $line" == "$src: $want"
+        }
+    }
+}

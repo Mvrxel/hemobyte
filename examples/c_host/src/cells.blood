@@ -1,0 +1,96 @@
+/// Sessions: a run handle whose VM stays, so that one cell of source after another runs in it (engine/src/agent_cells.blood).
+/// hb_next, hb_reply, hb_fail, hb_checkpoint and hb_cancel work on its cell as on a run.
+namespace hbc
+
+struct Book {
+    idle: Vec<hb.AgentRun>      // The VM while no cell runs.
+    data: hb.DataLimits, source_bytes: u64
+    cells: u32 = 0
+    seed: u64 = 0               // Of the first cell. Another one can be the first that asks for random numbers.
+}
+
+/// `tools` is what hb_start takes. The first event is Closed. Returns zero if the tools or the profile are refused.
+@export("hb_open_session") pub fn open_session(tools: [u8], profile: Profile) -> u64 {
+    let profile = profile.checked() ?? return 0
+    let .Some(c) = Config.new(taskmap.Task.single([], CELL, "default"), tools, profile) else { return 0 }
+    let .Some(limits) = c.limits(true) else { return 0 }
+    let vm = hb.AgentRun.open(limits, c.tools)
+    if vm.state() is .Failed(_) { return 0 }
+    let book = Book { idle: one(move vm), data: c.data, source_bytes: profile.source_bytes }
+    let session = Session { json_bytes: c.json_bytes, book: one(move book) }
+    register(.Single(move c), move session)
+}
+priv const CELL: str = "cell"
+
+/// Start a cell. Returns false while another one runs, and for source that is not UTF-8 or too long. Events of an earlier
+/// cell that nobody read are gone, and so are calls that it left without an answer.
+@export("hb_run_cell") pub fn run_cell(session: u64, source: [u8], context: RunContext) -> bool {
+    let started = provide { std.Unsafe } { provide { Callbacks } { borrow(session, RUNS) { mut run =>
+        let .Single(c) = run.owner else { return false }
+        if run.session.book.is_empty() || run.session.book[0].idle.is_empty() { return false }
+        if source.len() > run.session.book[0].source_bytes || !std.bytes.is_valid_utf8(source) { return false }
+        if !valid_epoch(context.epoch_ms) || !bind_attempt(context.attempt) { return false }
+        run.session.next_cell(c, std.text.from_utf8_lossy(source), context)
+        true
+    } } }
+    started ?? false
+}
+
+priv fn Session.next_cell(mut s: Session, c: Config, move source: str, context: RunContext) needs { Desk } {
+    s.tickets.clear()
+    s.repair = ""
+    let own = context
+    if s.book[0].cells != 0 { own.seed = s.book[0].seed }
+    let next = Session.begin(c, own)
+    s.messages = move next.messages
+    s.context = next.context
+    s.record = move next.record
+    // Nothing runs if its checkpoint is refused or needs a decision first. Then the record is there for hb_checkpoint only.
+    if s.messages.is_empty() { s.launch(c, move source) }
+}
+
+/// Precondition: the book has the VM, and the session the record and context of this cell.
+priv fn Session.launch(mut s: Session, c: Config, move source: str) needs { Desk } {
+    let task = s.book[0].idle.pop() catch { _ => return }
+    let context = s.context
+    if s.book[0].cells == 0 { s.book[0].seed = context.seed }
+    s.book[0].cells += 1
+    provide { Capture(c, context) } {
+        Outbox.swap_record(mut s.record)
+        // The record counts the calls that a tool has.
+        task.run_cell(c.policy.max_calls.to_u32(), c.policy.max_calls.to_u32(), std.bytes.of_str(source), "$CELL ${s.book[0].cells}")
+        s.advance(c, move task)
+    }
+    s.follow(c)
+}
+
+/// The value of a cell is JSON. For one that JSON cannot hold, the event has the word of `typeof` as its name, and what
+/// console.log would show as its text.
+priv fn cell_answer(mut vm: hb.Vm, value: hb.Value, data: hb.DataLimits) -> Message {
+    if value != hb.UNDEF && !value.is_sym() && !vm.is_callable(value) && (try vm.snapshot_json(value, data)) is .Ok(json) { return Message { kind: .Done, data: move json } }
+    let (kind, text) = vm.portrait(value)
+    Message { kind: .Done, name: move kind, data: std.json.encode(text[0u64..text.floor_char_boundary(std.num.min(SHOWN, text.len()))]) }
+}
+priv const SHOWN: u64 = 16384
+
+/// `task` has ended.
+fn Session.end_cell(mut s: Session, move task: hb.AgentRun) {
+    let data = s.book[0].data
+    let message = task.answer { mut vm, value => cell_answer(mut vm, value, data) } ?? s.cell_failure(task)
+    s.finish(move message)
+    s.keep(move task)
+}
+
+/// Line and column count in the source of this cell. A place in a function of an older one goes into the text.
+priv fn Session.cell_failure(s: Session, task: hb.AgentRun) -> Message {
+    let message = run_failure(task)
+    let .Some(f) = task.failure() else { return move message }
+    let .Some(at) = f.location else { return move message }
+    if at.source == "$CELL ${s.book[0].cells}" { return move message }
+    message.line = 0
+    message.column = 0
+    if message.name == "script" { message.data = std.json.encode("${f.message} (${at.source}, line ${at.line}, column ${at.column})") }
+    move message
+}
+
+fn Session.keep(mut s: Session, move task: hb.AgentRun) { if !s.book.is_empty() { s.book[0].idle.push(move task) } }
