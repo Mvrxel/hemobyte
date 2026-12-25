@@ -9,8 +9,10 @@ import tempfile
 from pathlib import Path
 
 LINE = 64
-# Every instruction of a script goes through the block, which picks its case from a table. Other tables are smaller.
-CASES = 64
+# Every instruction of a script goes through the block, which picks its case from a table. Other tables are smaller. The bound
+# check before the jump tells how large a table is. An opcode is one byte, so a larger constant there is another comparison,
+# such as one with a value's tag.
+CASES = range(64, 256)
 
 
 def run(*command):
@@ -32,7 +34,7 @@ def dispatch(obj):
     for i, (_, text) in enumerate(code):
         if re.match(r'jmpq?\s+\*%r', text):
             bounds = [int(n, 16) for _, t in code[max(0, i - 10):i] for n in re.findall(r'^cmp\w*\s+\$0x([0-9a-f]+),', t)]
-            if max(bounds, default=0) >= CASES:
+            if any(n in CASES for n in bounds):
                 ends.append(code[i + 1][0])
     if len(ends) != 1:
         sys.exit(f'align.py: expected one dispatch block in the main loop, found {len(ends)}. If the loop now has several on '
