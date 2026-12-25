@@ -83,6 +83,7 @@ pub fn num_to_radix(x: f64, radix: u32) -> Text {
 /// Number.prototype.toFixed. Halves round away from zero. Precondition: digits <= 100.
 pub fn num_to_fixed(x: f64, digits: u32) -> Text {
     if x.abs() >= 1e21 { return num_to_text(x) }
+    if fmt_short_fixed(x, digits.to_u64()) is .Some(t) { return t }
     let out: Vec<u8> = []
     if !fmt_sign(mut out, x) { return .Latin1(out) }
     let frac = digits.to_i64()
@@ -121,6 +122,39 @@ pub fn num_to_precision(x: f64, digits: u32) -> Text {
         fmt_exponential(mut out, d, r.point, digits.to_u64())
     }
     .Latin1(out)
+}
+
+/// num_to_fixed where the digits fit in 64 bits. x is m / 2^shift, so x * 10^digits needs one 128-bit product, and adding
+/// half before the shift rounds halves away from zero.
+@overflow(wrap)
+priv fn fmt_short_fixed(x: f64, digits: u64) -> Option<Text> {
+    let bits = x.to_bits()
+    let field = (bits >> 52) & 0x7ff
+    if digits > 15 || field == 0 || field >= 1075 { return .None }
+    let shift = 1075 - field
+    let ten: u64 = 1
+    for _ in 0..digits { ten *= 10 }
+    let p = ((bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000).mul_wide(ten)
+    // p is below 2^103, so with a longer shift it is less than half.
+    let n: u64 = 0
+    if shift <= 64 {
+        let low = p.lo + (1u64 << (shift - 1))
+        let high = p.hi + (if low < p.lo { 1u64 } else { 0 })
+        if shift < 64 && high >> shift != 0 { return .None }
+        n = if shift == 64 { high } else { (low >> shift) | (high << (64 - shift)) }
+    } else if shift <= 104 { n = (p.hi + (1u64 << (shift - 65))) >> (shift - 64) }
+    let out: [u8; 40] = [0; 40]
+    let at: u64 = 40
+    let i: u64 = 0
+    while i <= digits || n > 0 {
+        if i == digits && digits > 0 { at -= 1; out[at] = '.' }
+        at -= 1
+        out[at] = '0' + (n % 10).to_u8()
+        n /= 10
+        i += 1
+    }
+    if x < 0.0 { at -= 1; out[at] = '-' }
+    .Some(.Latin1(out[at..].to_vec()))
 }
 
 /// Writes "-" for x below zero. Writes all of NaN or Infinity and returns false when x is not finite.
