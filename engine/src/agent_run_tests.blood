@@ -348,28 +348,14 @@ priv fn ending(mut program: hb.AgentProgram, move run: hb.AgentRun) -> str {
     }
 }
 
-/// Entry by entry, with the capacities that memory accounting reads.
-priv fn assert_same(a: hb.Arenas, b: hb.Arenas) {
+/// Entry by entry. Two copies of one program also have the same capacities, which memory accounting reads.
+priv fn assert_same(a: hb.Heap, b: hb.Heap, copies: bool = true) {
     assert a.objs.len() == b.objs.len() && a.shapes.len() == b.shapes.len() && a.funcs.len() == b.funcs.len() && a.texts.len() == b.texts.len()
-    for i in 0u64..a.objs.len() {
-        let x = a.objs[i]
-        let y = b.objs[i]
-        assert x.shape == y.shape && x.data == y.data && x.class == y.class && x.flags == y.flags
-        assert x.slots == y.slots && x.slots.cap() == y.slots.cap()
-    }
-    for i in 0u64..a.shapes.len() {
-        let x = a.shapes[i]
-        let y = b.shapes[i]
-        assert x.proto == y.proto && x.dictionary == y.dictionary && x.dead == y.dead
-        assert x.keys == y.keys && x.flags == y.flags && x.index == y.index && x.heap_bytes() == y.heap_bytes()
-    }
-    for i in 0u64..a.funcs.len() {
-        let x = a.funcs[i]
-        let y = b.funcs[i]
-        assert x.code == y.code && x.native == y.native && x.this == y.this && x.target == y.target && x.home == y.home && x.realm == y.realm
-        assert x.cells == y.cells && x.bound == y.bound && x.heap_bytes() == y.heap_bytes()
-    }
-    for i in 0u64..a.texts.len() { assert a.texts[i].eq(b.texts[i]) && a.texts[i].heap_bytes() == b.texts[i].heap_bytes() }
+    assert a.strs == b.strs && a.atoms == b.atoms && a.atom_hash == b.atom_hash
+    for i in 0u64..a.objs.len() { assert a.objs[i] == b.objs[i] && (!copies || a.objs[i].slots.cap() == b.objs[i].slots.cap()) }
+    for i in 0u64..a.shapes.len() { assert a.shapes[i] == b.shapes[i] && (!copies || a.shapes[i].heap_bytes() == b.shapes[i].heap_bytes()) }
+    for i in 0u64..a.funcs.len() { assert a.funcs[i] == b.funcs[i] && (!copies || a.funcs[i].heap_bytes() == b.funcs[i].heap_bytes()) }
+    for i in 0u64..a.texts.len() { assert a.texts[i].eq(b.texts[i]) && (!copies || a.texts[i].heap_bytes() == b.texts[i].heap_bytes()) }
 }
 
 /// Describe every object that the globals and the syntax lead to, then vandalize each one, leave work behind and
@@ -416,42 +402,23 @@ priv const VANDAL: str = r#"
     realm
 "#
 
-test "rewinding restores every field, buffer and capacity of every entry" {
-    let one = hb.Value.int(1)
-    let from = hb.Arenas {
-        objs: [hb.Obj { shape: 1, data: 2, class: .Map, flags: 3, slots: [one, hb.UNDEF] }]
-        shapes: [hb.Shape { proto: one, keys: [hb.K_NAME, hb.K_VALUE], flags: [4, 5], dictionary: true, index: [6, 7], dead: 8 }]
-        funcs: [hb.Func { code: 1, native: 2, cells: [3, 4], this: one, target: hb.TRUE, bound: [hb.FALSE, one], home: hb.NULL, realm: 5 }]
-        texts: [.Latin1(b"one"), .Latin1([]), .Utf16([256, 257]), .Latin1(b"four"), .Latin1(b"five")]
-    }.clone()
-    let wide: Vec<hb.Value> = Vec.with_capacity(100)
-    wide.append_copy([one, hb.UNDEF])
-    let bytes: Vec<u8> = Vec.with_capacity(100)
-    bytes.append_copy(b"five")
-    let used = from.clone()
-    used.objs[0] = move hb.Obj { shape: 9, data: 9, class: .Set, flags: 9, slots: move wide }
-    used.objs.push(from.objs[0].clone())
-    used.shapes[0] = move hb.Shape { proto: hb.UNDEF, keys: [hb.K_VALUE, hb.K_NAME], flags: [9], dictionary: false, index: [], dead: 9 }
-    used.funcs[0] = move hb.Func { code: 9, native: 9, cells: [9, 4], this: hb.UNDEF, target: hb.UNDEF, bound: [], home: hb.UNDEF, realm: 9 }
-    used.texts = [.Latin1(b"two"), .Utf16([258]), .Latin1(b"three"), .Latin1([]), .Latin1(move bytes)]
-    used.rewind(from)
-    assert_same(used, from)
-    let empty = hb.Arenas { objs: [], shapes: [], funcs: [], texts: [] }
-    empty.rewind(from)
-    assert_same(empty, from)
-}
-
 test "a run that vandalizes every object leaves nothing in the next copy of its program" {
     provide { Tools } {
         let program = prepare(hb.Limits {}, VANDAL)?
         let expected = ending(mut program, start(VANDAL, 1, hb.Limits {}))
         assert expected.len() > 100000 && expected.contains(" objects undefined,undefined,")
+        let first = program.next_vm(1) catch { _ => { assert false; return } }
+        // Each tool is a new property of the global object, so the image also differs from FIRST_VM inside its lists.
+        let plain = hb.agent_realm(hb.Limits {}, TOOLS) catch { _ => { assert false; return } }
+        let _ = plain.compile_source(std.bytes.of_str(VANDAL), "task.js", hb.Goal {}) catch { _ => { assert false; return } }
+        assert !program.added.objs.changed.is_empty() && !program.added.shapes.changed.is_empty()
+        assert_same(first.heap, plain.heap, false)
         for i in 0u32..4 {
             let run = program.start(1)
             assert Trace.calls() == i + 2 && Trace.take().len() == (if i == 0 { 2 } else { 1 })
             assert ending(mut program, move run) == expected
-            let .Some(spare) = program.spare else { assert false; return }
-            assert_same(spare, program.arenas)
+            let next = program.next_vm(1) catch { _ => { assert false; return } }
+            assert_same(next.heap, first.heap)
         }
     }
 }

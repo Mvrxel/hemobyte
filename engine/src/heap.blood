@@ -18,6 +18,7 @@ pub struct Full {}
 ///   strs: Error, the original trace. NO_ID until captured.
 ///   modules: a deferred namespace (Object) references a VM-owned module by index.
 ///   resources: Host wrappers hold a native resource slot until closed.
+@derive(Eq)
 pub struct Obj { shape: u32, data: u32, class: Class, flags: u8, slots: Vec<Value> }
 pub const OF_FIXED: u8 = 1u8      // not extensible
 pub const OF_PROTO: u8 = 2u8      // used as a prototype: a change must bump Heap.proto_epoch
@@ -28,12 +29,14 @@ pub const OF_SLOW: u8 = 8u8       // an array whose elements live in its own dic
 /// A deleted entry keeps its slot, with key 0 and the slot UNDEF; dead counts them.
 /// index hashes slot numbers for a long key list. object.blood maintains it.
 /// seen: a Site may name the id of this dictionary, so only adding a property may keep it. Heap.seen_shape sets it.
+@derive(Eq)
 pub struct Shape { proto: Value, keys: Vec<Key>, flags: Vec<u8>, dictionary: bool, index: Vec<u32> = [], dead: u32 = 0u32, seen: bool = false }
 
 /// Obj.data of a Class.Function. code NO_ID: native `native`, or a bound function when target is an object.
 /// While a native function is OF_LAZY, target is its length and home its name. What a native keeps for itself goes in this.
 /// Only natives that keep something are here, see Builtin.
 /// realm is the Vm's running realm when it was created.
+@derive(Eq)
 pub struct Func { code: u32, native: u16, realm: u16, cells: Vec<u32>, this: Value, target: Value, bound: Vec<Value>, home: Value }
 
 /// Obj.data of a Class.Native: a built-in function that keeps nothing for itself. length and name are for Vm.settle.
@@ -59,7 +62,7 @@ pub struct RegexpData { pattern: Value, matcher: Value, realm: u16 = 0 }
 /// VAGUE if that does not say what they are. This settles most comparisons.
 /// key is the cached Key.raw, 0 until Heap.key first computes it. Once set it stays for the string's life, and the string
 /// keeps that atom alive; symbol.blood reads it.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Str { len: u32, left: u32, right: u32, key: u32 }
 pub const FLAT: u32 = 0x8000_0000u32
 priv const VAGUE: u32 = 0xffff_fffeu32
@@ -990,77 +993,49 @@ pub fn Heap.release_handle(mut h: Heap, move k: Handle) fails { HandleError } {
 
 // Copying a heap
 
-/// The arenas whose entries own buffers. Cloning and freeing those one by one is most of the cost of copying a heap.
-struct Arenas { objs: Vec<Obj>, shapes: Vec<Shape>, funcs: Vec<Func>, texts: Vec<Text> }
+/// What a list has beyond the same list of FIRST_VM: the entries that differ, by index, and those after its end.
+/// Copying a list made at run time copies its entries one by one and leaves no room for more. The first write to a list
+/// of FIRST_VM copies it whole, with room.
+struct Added<T> { changed: Vec<(u32, T)>, more: Vec<T> }
 
-/// The heap is unusable until put_arenas.
-fn Heap.take_arenas(mut h: Heap) -> Arenas {
-    Arenas { objs: std.mem.take(mut h.objs), shapes: std.mem.take(mut h.shapes), funcs: std.mem.take(mut h.funcs), texts: std.mem.take(mut h.texts) }
+/// Leaves list a copy of first.
+fn Added.take<T: std.Clone + std.Eq + std.Storable>(mut list: Vec<T>, first: Vec<T>) -> Added<T> {
+    let changed: Vec<(u32, T)> = []
+    for i in 0u64..first.len() { if !(list[i] == first[i]) { changed.push((i.to_u32(), list[i].clone())) } }
+    let more: Vec<T> = []
+    for i in first.len()..list.len() { more.push(list[i].clone()) }
+    list = first.clone()
+    Added { changed: move changed, more: move more }
 }
-fn Heap.put_arenas(mut h: Heap, move a: Arenas) {
-    let Arenas { objs, shapes, funcs, texts } = move a
-    h.objs = move objs
-    h.shapes = move shapes
-    h.funcs = move funcs
-    h.texts = move texts
+fn Added.put<T: std.Clone + std.Storable>(a: Added<T>, mut list: Vec<T>) {
+    for x in a.more { list.push(x.clone()) }
+    for (i, x) in a.changed { list[i.to_u64()] = x.clone() }
 }
 
-/// Make used arenas equal to `from`, whatever a script did to them. Only an entry whose buffer changed size allocates.
-/// Capacities end up equal too, because memory accounting reads them.
-fn Arenas.rewind(mut a: Arenas, from: Arenas) {
-    match_length(mut a.objs, from.objs)
-    for i in 0u64..from.objs.len() { a.objs[i].rewind(from.objs[i]) }
-    match_length(mut a.shapes, from.shapes)
-    for i in 0u64..from.shapes.len() { a.shapes[i].rewind(from.shapes[i]) }
-    match_length(mut a.funcs, from.funcs)
-    for i in 0u64..from.funcs.len() { a.funcs[i].rewind(from.funcs[i]) }
-    match_length(mut a.texts, from.texts)
-    for i in 0u64..from.texts.len() {
-        // A string's units never change, but a collection may have given its id to another string.
-        if !a.texts[i].is_copy(from.texts[i]) { a.texts[i] = from.texts[i].clone() }
+/// Call this while the lists are still those of a constant: one copy then gives a list exactly the room asked for, which
+/// spares it a second one. Every host and script adds a few shapes.
+fn Heap.make_room(mut h: Heap) { h.shapes.reserve(32u64) }
+
+/// The long lists that every run adds to.
+struct AddedLists { objs: Added<Obj>, shapes: Added<Shape>, funcs: Added<Func>, texts: Added<Text>, strs: Added<Str>, atoms: Added<Value>, atom_hash: Added<u32> }
+/// The heap is unusable until put_added.
+fn Heap.take_added(mut h: Heap) -> AddedLists {
+    AddedLists {
+        objs: Added.take(mut h.objs, FIRST_VM.heap.objs), shapes: Added.take(mut h.shapes, FIRST_VM.heap.shapes)
+        funcs: Added.take(mut h.funcs, FIRST_VM.heap.funcs), texts: Added.take(mut h.texts, FIRST_VM.heap.texts)
+        strs: Added.take(mut h.strs, FIRST_VM.heap.strs), atoms: Added.take(mut h.atoms, FIRST_VM.heap.atoms)
+        atom_hash: Added.take(mut h.atom_hash, FIRST_VM.heap.atom_hash)
     }
 }
-// Each entry keeps its buffers and takes every other field from `from`, so a new field needs no change here. One that
-// owns memory does not compile until it gets the same treatment.
-@inline
-fn Obj.rewind(mut o: Obj, from: Obj) {
-    rewind_copy(mut o.slots, from.slots)
-    o = move Obj { slots: move o.slots, ..from }
-}
-@inline
-fn Shape.rewind(mut s: Shape, from: Shape) {
-    rewind_copy(mut s.keys, from.keys)
-    rewind_copy(mut s.flags, from.flags)
-    rewind_copy(mut s.index, from.index)
-    s = move Shape { keys: move s.keys, flags: move s.flags, index: move s.index, ..from }
-}
-@inline
-fn Func.rewind(mut f: Func, from: Func) {
-    rewind_copy(mut f.cells, from.cells)
-    rewind_copy(mut f.bound, from.bound)
-    f = move Func { cells: move f.cells, bound: move f.bound, ..from }
-}
-fn match_length<T: std.Storable + std.Clone>(mut v: Vec<T>, from: Vec<T>) {
-    v.truncate(from.len())
-    trim(mut v)
-    while v.len() < from.len() { v.push(from[v.len()].clone()) }
-}
-@inline(always)
-fn rewind_copy<T: std.Copy + std.Eq>(mut v: Vec<T>, from: Vec<T>) {
-    let n = from.len()
-    if v.cap() != from.cap() { v = from.clone(); return }
-    // Most buffers are still those of FIRST_VM. Writing to one would make a copy of it.
-    if v == from { return }
-    if v.len() != n { v.clear(); v.append_copy(from); return }
-    let to = v.slice_mut(0u64, n)
-    let _ = to.copy_from(from)
-}
-@inline
-fn Text.is_copy(t: Text, from: Text) -> bool {
-    match from {
-        .Latin1(b) => t is .Latin1(x) && x.cap() == b.cap() && std.bytes.eq(x, b)
-        .Utf16(u) => t is .Utf16(x) && x.cap() == u.cap() && x == u
-    }
+fn Heap.put_added(mut h: Heap, a: AddedLists) {
+    h.make_room()
+    a.objs.put(mut h.objs)
+    a.shapes.put(mut h.shapes)
+    a.funcs.put(mut h.funcs)
+    a.texts.put(mut h.texts)
+    a.strs.put(mut h.strs)
+    a.atoms.put(mut h.atoms)
+    a.atom_hash.put(mut h.atom_hash)
 }
 
 // Collection. The core calls begin, marks every root, then calls finish. Nothing else frees anything.

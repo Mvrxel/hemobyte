@@ -89,7 +89,7 @@ let run = program.start(max_calls)
 let answer = program.finish(move run) { (mut vm, value) -> str => read(mut vm, value) }
 ```
 
-`prepare` fails with the reason `AgentRun.start` would give when a script can't load. The tools and limits belong to the program, the call limit to each start. `program.finish` is optional. It reads the answer as `run.finish` does, makes the run's buffers equal to the program's again and hands them to the next start. Any other end of a run frees them.
+`prepare` fails with the reason `AgentRun.start` would give when a script can't load. The tools and limits belong to the program, the call limit to each start. `program.finish` reads the answer as `run.finish` does.
 
 For a module, use `prepare_module(limits, tools, source, name, export_name)` and `start_module(max_calls, input)`. **The host's `load` supplies static imports once, while preparing.** Every start gets its own instances of those modules, with the source they had then. A dynamic `import()` still calls `load` in each run. Prepare a new program when a static import changes. `AgentRun.start_module` loads both kinds in every run.
 
@@ -99,7 +99,7 @@ Effects, pending requests and spent permissions live in the host's services, so 
 blood test examples/agent_host/src/program_tests.blood
 ```
 
-A program keeps one more realm in memory, and two after a `program.finish`. Copies start without the garbage that building a realm leaves, so a script can keep slightly more before it reaches the memory limit.
+A program keeps only what the tools and the task add to the realm in the binary. Each start copies that realm, as a fresh run does, and puts the additions into the copy instead of installing the tools and compiling the task again.
 
 ## Measure only verified runs
 

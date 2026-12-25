@@ -183,7 +183,7 @@ python3 tools/reuse.py 'qjs=build/reuse/qjs --prepared' 'qjs-ng=build/reuse/qjs-
 | --- | --- |
 | `fresh` | copies the realm in the binary and compiles the task with `hb.AgentRun.start`. Works back to `77d0430`. |
 | `prepared` | starts from one `hb.AgentProgram` and frees its buffers. |
-| `reuse` | starts from one `hb.AgentProgram` and hands its buffers to the next run with `program.finish`. |
+| `reuse` | the same, but ends with `program.finish`. Older revisions hand the run's buffers to the next run there. |
 
 ```sh
 bench/repeat/build.sh base 77d0430 fresh

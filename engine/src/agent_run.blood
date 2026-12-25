@@ -33,7 +33,7 @@ fn Vm.charge_host_call(mut vm: Vm) fails { Stop } {
     }
 }
 
-priv fn agent_realm(limits: Limits, tools: [AgentTool]) -> Vm fails { AgentFailureRecord } {
+fn agent_realm(limits: Limits, tools: [AgentTool]) -> Vm fails { AgentFailureRecord } {
     let vm = Vm.new(limits)
     for tool in tools {
         vm.host_fn(tool.name, tool.length, tool.id) catch { s => fail vm.agent_failure(.Setup, eval_stop(s), UNDEF) }
@@ -231,17 +231,16 @@ pub fn AgentRun.finish<T>(move run: AgentRun, read: (mut Vm, Value) -> T) -> Opt
 }
 
 /// One script or module and its tools, loaded once. No guest code ever runs in the image: each start gets a copy.
-/// arenas belongs to the image. spare holds what the last finished run left behind, made equal to arenas again.
-pub struct AgentProgram { priv image: Vm, priv arenas: Arenas, priv task: AgentTask, priv spare: Option<Arenas> = .None }
+/// The lists in added are FIRST_VM's in the image.
+pub struct AgentProgram { priv image: Vm, priv added: AddedLists, priv task: AgentTask }
 @derive(Copy)
 priv enum AgentTask { Script(u32), Module(AgentModule) }
 
 /// Fails for the reason AgentRun.start gives when the script cannot load.
 pub fn AgentProgram.prepare(limits: Limits, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentProgram fails { AgentFailure } {
     let vm = agent_realm(limits, tools) catch { record => fail AgentFailure.Script(move record.message) }
-    vm.collect()
     let (entry, _) = vm.compile_source(move src, name, Goal {}) catch { e => fail vm.prepare_failure(e) }
-    AgentProgram.create(vm, .Script(entry))
+    AgentProgram.create(move vm, .Script(entry))
 }
 
 /// Fails for the reason AgentRun.start_module gives when the graph cannot load or link. The host supplies every static
@@ -249,18 +248,14 @@ pub fn AgentProgram.prepare(limits: Limits, tools: [AgentTool], move src: Vec<u8
 pub fn AgentProgram.prepare_module(limits: Limits, tools: [AgentTool], move src: Vec<u8>, name: str,
                                    export_name: str) -> AgentProgram needs { hb.Host } fails { AgentFailure } {
     let vm = agent_realm(limits, tools) catch { record => fail AgentFailure.Script(move record.message) }
-    vm.collect()
     let module = try { vm.begin_eval()?; vm.link_agent(move src, name, export_name)? } catch { e => fail vm.prepare_failure(e) }
-    AgentProgram.create(vm, .Module(module))
+    AgentProgram.create(move vm, .Module(module))
 }
 
-/// Both callers collect before they load: building a realm leaves more dead strings and shapes than live ones, and every
-/// run would copy them. They keep a clone because Arenas.rewind reuses a buffer of the capacity a clone would have.
-priv fn AgentProgram.create(vm: Vm, task: AgentTask) -> AgentProgram {
+priv fn AgentProgram.create(move vm: Vm, task: AgentTask) -> AgentProgram {
     assert vm.heap.resources.is_empty()     // A host resource cannot belong to two copies of the image.
-    let image = vm.clone()
-    let arenas = image.heap.take_arenas()
-    AgentProgram { image: move image, arenas: move arenas, task }
+    let added = vm.heap.take_added()
+    AgentProgram { image: move vm, added: move added, task }
 }
 
 /// The run AgentRun.start gives, without building the realm or compiling.
@@ -279,9 +274,9 @@ pub fn AgentProgram.start_module(mut p: AgentProgram, max_calls: u32, input: std
     AgentRun.enter_module(move vm, module, input, data_limits)
 }
 
-priv fn AgentProgram.next_vm(mut p: AgentProgram, max_calls: u32) -> Vm needs { hb.Host } fails { AgentFailureRecord } {
+fn AgentProgram.next_vm(mut p: AgentProgram, max_calls: u32) -> Vm needs { hb.Host } fails { AgentFailureRecord } {
     let vm = p.image.clone()
-    vm.heap.put_arenas(p.spare.take() ?? p.arenas.clone())
+    vm.heap.put_added(p.added)
     // Tickets and handles name the VM that made them.
     vm.heap.serial = std.sync.next_unique_id()
     vm.call_budget = .Left(max_calls)
@@ -289,12 +284,5 @@ priv fn AgentProgram.next_vm(mut p: AgentProgram, max_calls: u32) -> Vm needs { 
     move vm
 }
 
-/// AgentRun.finish, keeping the run's buffers for the next start. Optional: any other end of a run frees them.
-pub fn AgentProgram.finish<T>(mut p: AgentProgram, move run: AgentRun, read: (mut Vm, Value) -> T) -> Option<T> {
-    let .Done(answer) = run.task.state else { return .None }
-    let result = read(mut run.realm[0], answer)
-    let used = run.realm[0].heap.take_arenas()
-    used.rewind(p.arenas)
-    p.spare = .Some(move used)
-    .Some(move result)
-}
+/// The same as AgentRun.finish.
+pub fn AgentProgram.finish<T>(mut _p: AgentProgram, move run: AgentRun, read: (mut Vm, Value) -> T) -> Option<T> { run.finish(read) }
