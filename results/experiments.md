@@ -12,6 +12,10 @@ One line per experiment: the idea, the measured result, and the commit or the re
 | 4 | Another dispatch design: tail calls, a fixed-length code slice, or rare arms behind a call | Standalone loops over the ten instructions `int` runs per iteration, with 48 extra arms: `match` 19.3 ns, fixed-length slice 18.8, rare arms behind a call 19.8 to 20.1, tail calls 23.6 to 24.0. Without most of the extra arms `match` took 18.4 (worker's orb, one layout) | Dropped. The engine's loop takes 19.6 ns, so at most about 6% is left in dispatch on `int`. Handler pointers in instructions and a switch in every handler were 24% and 101% slower on an earlier, wrong instruction sequence and were not rerun |
 | 5 | Instructions with a constant operand | None on `int`: its loop never loads a constant. Constant loads are 11.8% of the instructions executed in `call`, 10.5% in `property` and 6.3% in `closure` | On hold. Any gain on those three is unmeasured |
 | 6 | Free lists in the word-index arena of experiment 1 that link the free blocks through their own memory | Making a 3-property object from the free list took 61 to 68 ns with 200,000 live objects, against 25 to 27 with one array of free ids per size class. With 4,000 live it took 7 against 8 (standalone loop, worker's orb) | Dropped for the array of free ids. Taking a linked block has to read it first, which misses the cache in a large heap |
+| 7 | `==` and `!=` against null, undefined and objects as arms of the main loop | `richards` ran 0.72 of its instructions, but `loop` ran 1.13, `int` 1.07, `float` 1.11 and `property` 1.06. With only the jump form as an arm, `loop` ran 1.24, `int` 1.10 and `float` 1.14 | Dropped. More arms push the loop's own state out of registers. The same test in `drive`, outside the loop, is a candidate |
+| 8 | Typed array elements as arms of the main loop | `typed-array` took 95 ms, against 147 with the same code in `drive`, but `int`, `float` and `array` took 12% to 19% longer (worker's orb) | Dropped for the version in `drive`, which is a candidate |
+| 9 | Room in later objects for as many properties as earlier ones from the same constructor needed, on the word-index arena | Seven object workloads took 6.0% less time, against 5.7% without it, and `classes` ran 4.4% more instructions (worker's orb) | Dropped. The difference is within noise |
+| 10 | Collect less often: `MIN_GROWTH` from 1 to 8 MiB | No overall gain, and `mixed-iters` and `bigint` got slower (worker's orb) | Dropped |
 
 ## What the last phase dropped or held
 
@@ -36,5 +40,5 @@ The measurements are in [Performance history](README.md) under the same round nu
 
 ## Open questions from the last phase
 
-- `5ee2352` made the interpreter workload 4.2% slower. Its five commits, `ae76a31`, `6b2b5f8`, `87c00ee`, `9a307fa` and `5ee2352`, were never timed one by one. `6b2b5f8` is the one that changes the main loop.
+- `5ee2352` made the interpreter workload 4.2% slower. Its five commits, `ae76a31`, `6b2b5f8`, `87c00ee`, `9a307fa` and `5ee2352`, were never timed one by one. `6b2b5f8` is the only one of the last four that changes the hot path: it added a safe point and a loan check after each instruction that leaves the main loop. On a worker's orb it is 1.9% slower than `ae76a31` (0.9% to 2.8%). `5ee2352` builds the same binary as `9a307fa`. The rest is unexplained.
 - The round 25 build ran classes 6.4% and the interpreter workload 5.8% faster than `1523f9a`. The cause is unknown.

@@ -7,16 +7,16 @@ Started 2026-12-24 23:16 UTC from `4a4e3c1`. [Speed phase](docs/speed.md) has th
 | # | Thread | Assignment |
 |---|---|---|
 | 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Suite, fastest reference builds, benchmark machine and its queue |
-| 02 | `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7` | Why each losing workload loses, and the five commits in `5ee2352` |
+| 02 | `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7` | Causes ranked over the tuning set, the five commits in `5ee2352`, then array methods that move elements in blocks |
 | 04a | `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1` | Operations that leave the main loop: equality, native calls, iteration, string operands |
 | 04b | `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4` | Joined instructions, then JS calls and returns, in the current main loop |
-| 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Objects by address with inline slots |
+| 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Objects by address with inline slots, then lookups that miss the caches |
 | 05b | `T-01a2aa65-cea9-7029-bd55-5c3fe3847044` | Competing layout that keeps object ids |
 | 06 | `T-01a2aa65-d922-769c-b6d8-ebd65277b75e` | Collector cost and peak memory |
 | 07 | `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6` | Startup and the compile-time realm |
 | 08 | `T-01a2aa65-effd-7689-8fd3-daefe0e76ab0` | Strings and property keys |
 | 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | Generators, async, iteration, agent workload |
-| 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Calls, constructors, inline caches, exceptions |
+| 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Calls, constructors, `arguments`, `instanceof`, object literals, exceptions |
 | 10b | `T-01a2aa66-1ed0-7289-80d8-2608719ad54a` | Arrays, typed arrays, sort, Map and Set |
 | 11 | `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047` | JSON, numbers, RegExp, BigInt |
 | 12 | `T-01a2aa66-369a-7657-9c91-53aadc1612ee` | Optimization level, LTO, PGO, CPU target, compiler version |
