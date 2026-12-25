@@ -1,4 +1,5 @@
 """Run the CLI's std module through real script, module and job entry points."""
+import re
 import subprocess
 import tempfile
 import unittest
@@ -22,6 +23,19 @@ class StandardModule(unittest.TestCase):
             with self.subTest(engine=exe.name):
                 p = subprocess.run([exe, *args], cwd=self.cwd, capture_output=True, timeout=10)
                 self.assertEqual((p.returncode, p.stdout, p.stderr), (code, expected, err.encode()))
+
+    def test_yt_dlp_takes_it_for_a_qjs_command_line(self):
+        # The pattern, the flags and the rules of yt-dlp 2026.12.12: it looks only at the start of the help, and any other
+        # version than that of the qjs whose options these are would be a guess.
+        def version(exe):
+            p = subprocess.run([exe, '--help'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+            self.assertNotIn('QuickJS-ng', p.stdout)
+            return re.search(r'^QuickJS(?:-ng)?\s+version\s+(\S+)', p.stdout)[1], p.stdout
+        (found, text), (expected, _) = version(HB), version(QJS)
+        self.assertEqual(found, expected)
+        self.assertIn('The engine is hemobyte, not QuickJS.', text.splitlines()[0])
+        (self.cwd / 'challenge.js').write_text('if (typeof structuredClone !== "function") { function structuredClone(x) { return x } }\nconsole.log(JSON.stringify({ a: "é" }))\n')
+        self.check('--script', 'challenge.js', out='{"a":"é"}\n', engines=(HB, QJS))
 
     def test_memory_budget(self):
         source = '''
