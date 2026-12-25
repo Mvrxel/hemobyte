@@ -9,6 +9,22 @@ priv fn fmt_str(t: Text) -> str {
     }
 }
 
+priv fn num_to_fixed(x: f64, digits: u32) -> Text {
+    let d: [u8; 160] = [0; 160]
+    let n = num_write_fixed(x, digits, mut d)
+    .Latin1(d[..n].to_vec())
+}
+priv fn num_to_exponential(x: f64, digits: Option<u32>) -> Text {
+    let d: [u8; 160] = [0; 160]
+    let n = num_write_exponential(x, digits, mut d)
+    .Latin1(d[..n].to_vec())
+}
+priv fn num_to_precision(x: f64, digits: u32) -> Text {
+    let d: [u8; 160] = [0; 160]
+    let n = num_write_precision(x, digits, mut d)
+    .Latin1(d[..n].to_vec())
+}
+
 /// Spreads a seed over all bit patterns (splitmix64).
 @overflow(wrap)
 priv fn fmt_bits(seed: u64) -> u64 {
@@ -195,5 +211,113 @@ test "num_to_radix: binary radixes read back exactly" (seed: u64) {
             }
             assert value / unit == x.abs() && text.starts_with("-") == (x < 0.0)
         }
+    }
+}
+
+// The same results from whole numbers of any size, straight from the definitions in ECMA-262.
+
+/// x * 10^power, rounded to a whole number with halves up. x is finite and not negative.
+priv fn exact_scale(x: f64, power: i64) -> std.bigint.BigInt {
+    let bits = x.to_bits()
+    let field = bits >> 52
+    let m = (bits & 0x000f_ffff_ffff_ffff) | (if field == 0 { 0u64 } else { 1u64 << 52 })
+    let e = std.num.max(field, 1).to_i64() - 1075
+    let ten = std.bigint.BigInt.from_u64(10)
+    let over = std.bigint.BigInt.from_u64(m).shl(std.num.max(e, 0).to_u64() + 1).mul(ten.pow(std.num.max(power, 0).to_u32()))
+    let under = std.bigint.BigInt.from_u64(1).shl(std.num.max(-e, 0).to_u64()).mul(ten.pow(std.num.max(-power, 0).to_u32()))
+    match try over.add(under).div_rem(under.shl(1)) { .Ok(r) => r.0.clone(), .Err(_) => std.bigint.BigInt.from_u64(0) }
+}
+
+/// digits with a dot before the last `after` of them.
+priv fn exact_plain(digits: str, after: u64) -> str {
+    let all = ""
+    for _ in digits.len()..after + 1 { all.push("0") }
+    all.push(digits)
+    let whole = all.len() - after
+    if after == 0 { all } else { "${all[..whole]}.${all[whole..]}" }
+}
+
+/// The digits and exponent of toExponential(count - 1).
+priv fn exact_digits(x: f64, count: u64) -> (str, i64) {
+    if x == 0.0 { return (std.text.repeat("0", count), 0) }
+    // Come from below, where there are too many digits.
+    let e = x.log10().floor().to_i64() - 1
+    loop {
+        let digits = exact_scale(x, count.to_i64() - 1 - e).to_str()
+        if digits.len() == count { return (digits, e) }
+        e += 1
+    }
+}
+
+priv fn exact_exponential(digits: str, e: i64) -> str {
+    let dot = if digits.len() > 1 { "." } else { "" }
+    let sign = if e < 0 { "-" } else { "+" }
+    "${digits[..1]}$dot${digits[1..]}e$sign${e.abs()}"
+}
+
+/// Numbers of all sizes, and those next to and exactly on a half.
+priv fn drawn(mut t: std.Tape) -> f64 {
+    let x = match t.pick(9) {
+        0 => std.f64.from_bits(t.uint_span(0, std.u64.MAX))
+        1 => std.f64.from_bits(t.uint_span(0, 1u64 << (1 + t.pick(52))))
+        2 => t.uint_span(0, 1u64 << t.pick(60)).to_f64() / (1u64 << t.pick(60)).to_f64()
+        3 => (t.pick(1000000) * 10 + 5).to_f64() / 10.0f64.pow(t.pick(20).to_f64())
+        4 => 10.0f64.pow(t.int_span(-320, 308).to_f64())
+        5 => t.pick(1000000).to_f64() / 100.0
+        6 => (t.pick(1u64 << 53).to_f64() + 1.0) * 10.0f64.pow(t.int_span(-40, 10).to_f64())
+        7 => t.uint_span(0, std.u64.MAX).to_f64() * (1u64 << t.pick(20)).to_f64()
+        _ => 1.0 - (t.pick(4) + 1).to_f64() * 10.0f64.pow(-(t.pick(18).to_f64()))
+    }
+    let near = std.f64.from_bits(x.to_bits().wrapping_add(t.pick(3)).wrapping_sub(1))
+    if t.bool() && x.is_finite() { x } else if near.is_finite() { near } else { 0.0 }
+}
+
+test "rounded digits match exact arithmetic" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _round in 0..24 {
+        let x = drawn(mut t)
+        let a = x.abs()
+        let sign = if x < 0.0 { "-" } else { "" }
+        let digits = if t.pick(3) == 0 { t.pick(101) } else { t.pick(20) }
+        if a < 1e21 {
+            let expected = exact_plain(exact_scale(a, digits.to_i64()).to_str(), digits)
+            assert fmt_str(num_to_fixed(x, digits.to_u32())) == "$sign$expected"
+        }
+        let (all, e) = exact_digits(a, digits + 1)
+        assert fmt_str(num_to_exponential(x, .Some(digits.to_u32()))) == "$sign${exact_exponential(all, e)}"
+        if digits < 100 {
+            let n = digits.to_i64() + 1
+            let expected = if e < -6 || e >= n { exact_exponential(all, e) } else { exact_plain(all, (n - 1 - e).to_u64()) }
+            assert fmt_str(num_to_precision(x, digits.to_u32() + 1)) == "$sign$expected"
+        }
+    }
+}
+
+test "the text of a number has the layout for its size" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _round in 0..200 {
+        let x = drawn(mut t).abs()
+        if t.bool() { x = t.pick(1u64 << 53).to_f64() * 10.0f64.pow(t.int_span(-24, 8).to_f64()) }
+        let short = fmt_str(num_to_exponential(x, .None))
+        let at = short.find("e") ?? 0
+        let digits = "${short[..1]}${if at > 1 { short[2..at] } else { "" }}"
+        let e = std.num.parse_i64(if short.byte(at + 1) == '+' { short[at + 2..] } else { short[at + 1..] })?
+        let n = digits.len().to_i64()
+        let expected = if e >= 21 || e < -6 { short }
+            else if e >= n - 1 { "$digits${std.text.repeat("0", (e - n + 1).to_u64())}" }
+            else { exact_plain(digits, (n - 1 - e).to_u64()) }
+        assert fmt_str(num_to_text(x)) == expected
+    }
+}
+
+test "every radix gives the digits of long division" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _round in 0..100 {
+        let x = drawn(mut t).abs()
+        let radix = t.pick(35).to_u32() + 2
+        if x == 0.0 || radix == 10 { continue }
+        let expected: Vec<u8> = []
+        fmt_radix_long(mut expected, x, radix)
+        assert fmt_str(num_to_radix(x, radix)) == fmt_str(.Latin1(expected))
     }
 }

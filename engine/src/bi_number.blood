@@ -73,27 +73,29 @@ priv fn number_or_boolean(mut vm: Vm, boolean: bool, c: Call) -> Value needs { h
     vm.box_value(if boolean { .Boolean } else { .Number }, proto, value)?
 }
 
-priv fn number_format(mut vm: Vm, index: u8, x: f64, arg: Value) -> Text needs { hb.Host } fails { Stop } {
-    if arg == UNDEF {
-        if index == NUM_EXPONENTIAL { return num_to_exponential(x, .None) }
-        if index == NUM_FIXED { return num_to_fixed(x, 0) }
-        return num_to_text(x)
-    }
-    let n = vm.to_integer(arg)?
+/// x as text by one of the four methods, whose argument is arg. It can be undefined.
+priv fn number_format(mut vm: Vm, index: u8, x: f64, arg: Value) -> Value needs { hb.Host } fails { Stop } {
+    let n = if arg == UNDEF { 0.0 } else { vm.to_integer(arg)? }
     if index == NUM_STRING {
-        if n < 2.0 || n > 36.0 { fail vm.error(.Range, "radix must be between 2 and 36") }
-        return num_to_radix(x, n.to_u32())
-    }
-    // Only toFixed checks the digit range even for a nonfinite receiver.
-    if index != NUM_FIXED && !x.is_finite() { return num_to_text(x) }
-    if n < 0.0 || n > 100.0 || (index == NUM_PRECISION && n == 0.0) {
+        if arg != UNDEF && (n < 2.0 || n > 36.0) { fail vm.error(.Range, "radix must be between 2 and 36") }
+    } else if (index == NUM_FIXED || x.is_finite()) && (n < 0.0 || n > 100.0 || index == NUM_PRECISION && n == 0.0 && arg != UNDEF) {
+        // Only toFixed checks the digit range even for a nonfinite receiver.
         fail vm.error(.Range, "invalid number of digits")
     }
-    match index {
-        NUM_EXPONENTIAL => num_to_exponential(x, .Some(n.to_u32()))
-        NUM_FIXED => num_to_fixed(x, n.to_u32())
-        _ => num_to_precision(x, n.to_u32())
+    vm.heap.number_text(index, x, if arg == UNDEF { .None } else { .Some(n.to_u32()) }) catch { _ => fail vm.full() }
+}
+
+/// x as text by one of the four methods. Precondition: n is in the range of the method.
+priv fn Heap.number_text(mut h: Heap, index: u8, x: f64, n: Option<u32>) -> Value fails { Full } {
+    if index == NUM_STRING && (n ?? 10) != 10 { return h.add_text(num_to_radix(x, n ?? 10))? }
+    let d: [u8; 160] = [0; 160]
+    let len = match index {
+        NUM_EXPONENTIAL => num_write_exponential(x, n, mut d)
+        NUM_FIXED => num_write_fixed(x, n ?? 0, mut d)
+        NUM_PRECISION if n is .Some(_) => num_write_precision(x, n ?? 1, mut d)
+        _ => num_write(x, mut d)
     }
+    h.short_text(d[0..len])?
 }
 
 /// The result of a native of this file when neither the number or string x nor the integer y needs a conversion that JS could
@@ -102,11 +104,10 @@ fn Heap.quick_number(mut h: Heap, index: u8, this: Value, x: Value, y: Value) ->
     if index > 9 {
         if !this.is_num() || h.wants_collect() || !(x == UNDEF || x.is_int()) { return HOLE }
         let n = if x == UNDEF { 0 } else { x.as_int() }
+        if index > NUM_STRING { return HOLE }
         if index == NUM_STRING && (x == UNDEF || n == 10) && this.is_int() { return h.int_text(this.as_int()) catch { _ => HOLE } }
-        let text = if index == NUM_STRING && n >= 2 && n <= 36 { num_to_radix(this.as_num(), n.to_u32()) }
-            else if index == NUM_FIXED && n >= 0 && n <= 100 { num_to_fixed(this.as_num(), n.to_u32()) }
-            else { return HOLE }
-        return h.add_text(move text) catch { _ => HOLE }
+        if x != UNDEF && (if index == NUM_STRING { n < 2 || n > 36 } else { n < 0 || n > 100 || index == NUM_PRECISION && n == 0 }) { return HOLE }
+        return h.number_text(index, this.as_num(), if x == UNDEF { .None } else { .Some(n.to_u32()) }) catch { _ => HOLE }
     }
     if x.is_str() && !h.is_rope(x) {
         return match index {
@@ -153,8 +154,7 @@ pub fn number_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
             if !v.is_num() { fail vm.error(.Type, "not a number") }
             if index == NUM_VALUE { return v }
             if index == NUM_LOCALE { return vm.number_locale_text(v, c)? }
-            let t = number_format(mut vm, index, v.as_num(), arg)?
-            vm.new_text(move t)?
+            number_format(mut vm, index, v.as_num(), arg)?
         }
         16 | 17 => {
             let v = if c.this.is_obj() && vm.class_of(c.this) == .Boolean { vm.unbox(c.this) } else { c.this }

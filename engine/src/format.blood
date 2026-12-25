@@ -6,12 +6,14 @@ namespace hb
 /// Whole numbers below this are exact, so all their digits print.
 priv const FMT_EXACT: f64 = 9007199254740992.0
 
-/// More than the longest text of a number, for num_write.
-pub const NUM_TEXT: u64 = 32
+/// Room for the text of a number, for num_write. The longest has 25 bytes, and text is copied 16 bytes at a time.
+pub const NUM_TEXT: u64 = 48
+/// Room for what the other num_write functions write.
+pub const NUM_LONG_TEXT: u64 = 160
 
 /// Number::toString in base 10.
 pub fn num_to_text(x: f64) -> Text {
-    let d: [u8; 32] = [0; 32]
+    let d: [u8; 48] = [0; 48]
     let n = num_write(x, mut d)
     .Latin1(d[..n].to_vec())
 }
@@ -19,187 +21,112 @@ pub fn num_to_text(x: f64) -> Text {
 /// Writes the text of x at the start of d, which has NUM_TEXT bytes, and returns its length.
 pub fn num_write(x: f64, mut d: [u8]) -> u64 {
     let a = x.abs()
-    if a < FMT_EXACT {
-        if a == a.trunc() {
-            if x < 0.0 { d[0] = '-' }
-            return std.text.write_decimal(mut d, if x < 0.0 { 1 } else { 0 }, a.to_u64())
-        }
-        if a >= 0.001 {
-            // Here the std writer's layout is JavaScript's.
-            let end: u64 = 0
-            std.json.put_f64(mut d, mut end, x)
-            return end
-        }
-    }
-    let out: Vec<u8> = Vec.with_capacity(NUM_TEXT)
-    if fmt_sign(mut out, x) {
-        let digits: [u8; 32] = [0; 32]
-        let (n, point) = fmt_shortest(a, mut digits)
-        if point > -6 && point <= 21 {
-            fmt_plain(mut out, digits[..n], point, std.num.max(n.to_i64() - point, 0))
-        } else {
-            fmt_exponential(mut out, digits[..n], point, n)
-        }
-    }
-    for i in 0..out.len() { d[i] = out[i] }
-    out.len()
-}
-
-/// Number.prototype.toString(radix): the fewest digits that read back as x, never an exponent.
-/// Precondition: 2 <= radix <= 36.
-pub fn num_to_radix(x: f64, radix: u32) -> Text {
-    if radix == 10 { return num_to_text(x) }
-    let out: Vec<u8> = []
-    if !fmt_sign(mut out, x) { return .Latin1(out) }
-    let a = x.abs()
     if a < FMT_EXACT && a == a.trunc() {
-        fmt_whole(mut out, a.to_u64(), radix.to_u64())
-        return .Latin1(out)
+        if x < 0.0 { d[0] = '-' }
+        return std.text.write_decimal(mut d, if x < 0.0 { 1 } else { 0 }, a.to_u64())
     }
-    let even = a.to_bits() & 1 == 0
-    let r = Ratio.new(a, radix)
-    let d: Vec<u8> = []
-    let odd = false
-    loop {
-        let v = r.next()
-        d.push(v)
-        odd = (v & 1 == 1) != (odd && radix & 1 == 1)
-        Ratio.mul(mut r.below, radix)
-        Ratio.mul(mut r.above, radix)
-        // Cutting here errs by num / den, rounding up by rest / den. Either may already read back as x.
-        let rest = r.rest()
-        let down = Ratio.fits(r.num, r.below, even)
-        let up = Ratio.fits(rest, r.above, even)
-        if down || up {
-            let nearer = Ratio.cmp(rest, r.num)
-            if up && (!down || nearer is .Less || nearer is .Equal && odd) { r.round_up(mut d) }
-            break
-        }
+    if a < FMT_EXACT && a >= 0.00001 || a < 0.000001 || a >= 1e21 && a.is_finite() {
+        // Here the std writer's layout is JavaScript's.
+        let end: u64 = 0
+        std.json.put_f64(mut d, mut end, x)
+        return end
     }
-    fmt_plain(mut out, d, r.point, std.num.max(d.len().to_i64() - r.point, 0))
-    .Latin1(out)
+    let at = fmt_sign(x, mut d)
+    if !x.is_finite() { return at }
+    let digits: [u8; 48] = [0; 48]
+    let (n, point) = fmt_shortest(a, mut digits)
+    fmt_plain(mut d, at, digits, point, std.num.max(n.to_i64() - point, 0).to_u64())
 }
 
-/// Number.prototype.toFixed. Halves round away from zero. Precondition: digits <= 100.
-pub fn num_to_fixed(x: f64, digits: u32) -> Text {
-    if x.abs() >= 1e21 { return num_to_text(x) }
-    if fmt_short_fixed(x, digits.to_u64()) is .Some(t) { return t }
-    let out: Vec<u8> = []
-    if !fmt_sign(mut out, x) { return .Latin1(out) }
-    let frac = digits.to_i64()
-    let r = Ratio.new(x.abs(), 10)
-    let d = r.take(r.point + frac)
-    fmt_plain(mut out, d, r.point, frac)
-    .Latin1(out)
+/// Number.prototype.toFixed. Halves round away from zero. d has NUM_LONG_TEXT bytes. Precondition: digits <= 100.
+pub fn num_write_fixed(x: f64, digits: u32, mut d: [u8]) -> u64 {
+    let a = x.abs()
+    if !(a < 1e21) { return num_write(x, mut d) }
+    let rounded: [u8; 160] = [0; 160]
+    let point = fmt_round(a, digits.to_u64(), true, mut rounded)
+    fmt_plain(mut d, fmt_sign(x, mut d), rounded, point, digits.to_u64())
 }
 
-/// Number.prototype.toExponential. digits .None: as many as needed. Precondition: digits <= 100.
-pub fn num_to_exponential(x: f64, digits: Option<u32>) -> Text {
-    let out: Vec<u8> = []
-    if !fmt_sign(mut out, x) { return .Latin1(out) }
+/// Number.prototype.toExponential. digits .None: as many as needed. d has NUM_LONG_TEXT bytes. Precondition: digits <= 100.
+pub fn num_write_exponential(x: f64, digits: Option<u32>, mut d: [u8]) -> u64 {
+    let at = fmt_sign(x, mut d)
+    if !x.is_finite() { return at }
+    let rounded: [u8; 160] = [0; 160]
     if digits is .Some(f) {
-        let r = Ratio.new(x.abs(), 10)
-        let d = r.take(f.to_i64() + 1)
-        fmt_exponential(mut out, d, r.point, f.to_u64() + 1)
-    } else {
-        let d: [u8; 32] = [0; 32]
-        let (n, point) = fmt_shortest(x.abs(), mut d)
-        fmt_exponential(mut out, d[..n], point, n)
+        let point = fmt_round(x.abs(), f.to_u64() + 1, false, mut rounded)
+        return fmt_exponential(mut d, at, rounded, point, f.to_u64() + 1)
     }
-    .Latin1(out)
+    let (n, point) = fmt_shortest(x.abs(), mut rounded)
+    fmt_exponential(mut d, at, rounded, point, n)
 }
 
-/// Number.prototype.toPrecision. Halves round away from zero. Precondition: 1 <= digits <= 100.
-pub fn num_to_precision(x: f64, digits: u32) -> Text {
-    let out: Vec<u8> = []
-    if !fmt_sign(mut out, x) { return .Latin1(out) }
-    let sig = digits.to_i64()
-    let r = Ratio.new(x.abs(), 10)
-    let d = r.take(sig)
-    if r.point > -6 && r.point <= sig {
-        fmt_plain(mut out, d, r.point, sig - r.point)
-    } else {
-        fmt_exponential(mut out, d, r.point, digits.to_u64())
-    }
-    .Latin1(out)
+/// Number.prototype.toPrecision. Halves round away from zero. d has NUM_LONG_TEXT bytes. Precondition: 1 <= digits <= 100.
+pub fn num_write_precision(x: f64, digits: u32, mut d: [u8]) -> u64 {
+    let at = fmt_sign(x, mut d)
+    if !x.is_finite() { return at }
+    let rounded: [u8; 160] = [0; 160]
+    let n = digits.to_u64()
+    let point = fmt_round(x.abs(), n, false, mut rounded)
+    if point > -6 && point <= n.to_i64() { return fmt_plain(mut d, at, rounded, point, (n.to_i64() - point).to_u64()) }
+    fmt_exponential(mut d, at, rounded, point, n)
 }
 
-/// num_to_fixed where the digits fit in 64 bits. x is m / 2^shift, so x * 10^digits needs one 128-bit product, and adding
-/// half before the shift rounds halves away from zero.
-@overflow(wrap)
-priv fn fmt_short_fixed(x: f64, digits: u64) -> Option<Text> {
-    let bits = x.to_bits()
-    let field = (bits >> 52) & 0x7ff
-    if digits > 15 || field == 0 || field >= 1075 { return .None }
-    let shift = 1075 - field
-    let ten: u64 = 1
-    for _ in 0..digits { ten *= 10 }
-    let p = ((bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000).mul_wide(ten)
-    // p is below 2^103, so with a longer shift it is less than half.
-    let n: u64 = 0
-    if shift <= 64 {
-        let low = p.lo + (1u64 << (shift - 1))
-        let high = p.hi + (if low < p.lo { 1u64 } else { 0 })
-        if shift < 64 && high >> shift != 0 { return .None }
-        n = if shift == 64 { high } else { (low >> shift) | (high << (64 - shift)) }
-    } else if shift <= 104 { n = (p.hi + (1u64 << (shift - 65))) >> (shift - 64) }
-    let out: [u8; 40] = [0; 40]
-    let at: u64 = 40
+/// Writes "-" for x below zero, and all of NaN or Infinity. Returns the length.
+priv fn fmt_sign(x: f64, mut d: [u8]) -> u64 {
+    let at: u64 = 0
+    if x < 0.0 { d[0] = '-'; at = 1 }
+    if x.is_finite() { return at }
+    for c in std.bytes.of_str(if x.is_nan() { "NaN" } else { "Infinity" }) { d[at] = c; at += 1 }
+    at
+}
+
+/// Copies n digits. Both buffers go on for 15 bytes after them.
+@inline(always)
+priv fn fmt_copy(mut out: [u8], at: u64, d: [u8], from: u64, n: u64) {
     let i: u64 = 0
-    while i <= digits || n > 0 {
-        if i == digits && digits > 0 { at -= 1; out[at] = '.' }
-        at -= 1
-        out[at] = '0' + (n % 10).to_u8()
-        n /= 10
-        i += 1
+    while i < n {
+        std.simd.u8x16.load_slice(d, from + i).store(mut out, at + i)
+        i += 16
     }
-    if x < 0.0 { at -= 1; out[at] = '-' }
-    .Some(.Latin1(out[at..].to_vec()))
 }
 
-/// Writes "-" for x below zero. Writes all of NaN or Infinity and returns false when x is not finite.
-priv fn fmt_sign(mut out: Vec<u8>, x: f64) -> bool {
-    if x < 0.0 { out.push_byte('-') }
-    if x.is_finite() { return true }
-    out.push_str(if x.is_nan() { "NaN" } else { "Infinity" })
-    false
+/// Digits are characters. (d, point) means 0.d0d1d2... * 10^point.
+/// Writes them at `at` in positional notation with `frac` digits after the dot, and returns the end.
+priv fn fmt_plain(mut out: [u8], at: u64, d: [u8], point: i64, frac: u64) -> u64 {
+    let end = at
+    let from: u64 = 0
+    if point > 0 {
+        from = point.to_u64()
+        fmt_copy(mut out, at, d, 0, from)
+        end += from
+    } else { out[end] = '0'; end += 1 }
+    if frac == 0 { return end }
+    out[end] = '.'
+    end += 1
+    let zeros: u64 = if point < 0 { std.num.min((-point).to_u64(), frac) } else { 0 }
+    for i in 0..zeros { out[end + i] = '0' }
+    fmt_copy(mut out, end + zeros, d, from, frac - zeros)
+    end + frac
 }
 
-priv fn fmt_digit(mut out: Vec<u8>, v: u8) { out.push_byte(if v < 10 { v + '0' } else { v - 10 + 'a' }) }
-
-priv fn fmt_whole(mut out: Vec<u8>, n: u64, radix: u64) {
-    if n >= radix { fmt_whole(mut out, n / radix, radix) }
-    fmt_digit(mut out, (n % radix).to_u8())
-}
-
-/// Digits are values, not characters, most significant first. (d, point) means 0.d0d1d2... * radix^point,
-/// and digits outside d are zero.
-priv fn fmt_digit_at(d: [u8], i: i64) -> u8 {
-    if i >= 0 && i.to_u64() < d.len() { d[i.to_u64()] } else { 0 }
-}
-
-/// Positional notation with exactly `frac` digits after the dot.
-priv fn fmt_plain(mut out: Vec<u8>, d: [u8], point: i64, frac: i64) {
-    if point <= 0 { out.push_byte('0') }
-    for i in 0..point { fmt_digit(mut out, fmt_digit_at(d, i)) }
-    if frac > 0 { out.push_byte('.') }
-    for i in point..point + frac { fmt_digit(mut out, fmt_digit_at(d, i)) }
-}
-
-/// Exponential notation with exactly `sig` significant digits.
-priv fn fmt_exponential(mut out: Vec<u8>, d: [u8], point: i64, sig: u64) {
-    fmt_digit(mut out, fmt_digit_at(d, 0))
-    if sig > 1 { out.push_byte('.') }
-    for i in 1..sig.to_i64() { fmt_digit(mut out, fmt_digit_at(d, i)) }
-    out.push_byte('e')
-    if point > 0 { out.push_byte('+') }
-    out.push_i64(point - 1)
+/// The same in exponential notation with n digits.
+priv fn fmt_exponential(mut out: [u8], at: u64, d: [u8], point: i64, n: u64) -> u64 {
+    let end = at + 1
+    out[at] = d[0]
+    if n > 1 {
+        out[end] = '.'
+        fmt_copy(mut out, end + 1, d, 1, n - 1)
+        end += n
+    }
+    out[end] = 'e'
+    out[end + 1] = if point > 0 { '+' } else { '-' }
+    std.text.write_decimal(mut out, end + 2, (point - 1).abs().to_u64())
 }
 
 /// The fewest decimal digits that read back as x, nearest to x among those. x is finite and not negative.
 /// Returns how many digits it left in d, without trailing zeros, and their point.
 priv fn fmt_shortest(x: f64, mut d: [u8]) -> (u64, i64) {
-    if x == 0.0 { return (0, 1) }
+    if x == 0.0 { d[0] = '0'; return (1, 1) }
     // The std writer owns the hard part. Its layout is not JavaScript's, so take the digits back out.
     let end: u64 = 0
     std.json.put_f64(mut d, mut end, x)
@@ -218,13 +145,327 @@ priv fn fmt_shortest(x: f64, mut d: [u8]) -> (u64, i64) {
         } else if n == 0 && c == '0' {
             if dot { point -= 1 }
         } else {
-            d[n] = c - '0'
+            d[n] = c
             n += 1
             if !dot { point += 1 }
         }
     }
-    while d[n - 1] == 0 { n -= 1 }
+    while d[n - 1] == '0' { n -= 1 }
+    // fmt_plain reads zeros up to the dot, which it puts after at most 21 digits.
+    for i in n..std.num.clamp(point, 0, 21).to_u64() { d[i] = '0' }
     (n, point)
+}
+
+priv const FIVES: [u64; 28] = fmt_powers(5)
+priv const TENS_19: u64 = 10_000_000_000_000_000_000
+/// (2^128 - 1) / 10^19 - 2^64, to divide by 10^19 with two multiplications.
+priv const TENS_19_INVERSE: u64 = 0xd83c_94fb_6d2a_c34a
+
+priv fn fmt_powers(base: u64) -> [u64; 28] {
+    let powers: [u64; 28] = [1; 28]
+    for i in 1u64..28 { powers[i] = powers[i - 1] * base }
+    powers
+}
+
+/// Writes the decimal digits of a, rounded to `count` of them, or to `count` after the dot when fixed. Halves round up.
+/// Returns the point. a is finite and not negative, and d has NUM_LONG_TEXT bytes. A fixed result of zero may have no digits
+/// at all: then point is at most -count.
+priv fn fmt_round(a: f64, count: u64, fixed: bool, mut d: [u8]) -> i64 {
+    let bits = a.to_bits()
+    let field = bits >> 52
+    if field == 0 {
+        if !fixed { return fmt_round_long(a, count, fixed, mut d) }
+        d[0] = '0'
+        return 1 - count.to_i64()
+    }
+    // a is m / 2^shift.
+    let m = (bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000
+    let shift = 1075 - field.to_i64()
+    if fixed {
+        let .Some(n) = fmt_scale(m, shift, count.to_i64()) else { return fmt_round_long(a, count, fixed, mut d) }
+        return std.text.write_decimal(mut d, 0, n).to_i64() - count.to_i64()
+    }
+    if count > 18 { return fmt_round_long(a, count, fixed, mut d) }
+    // The highest bit alone gives the right point or one too low, and then n gets a digit too many. So it does when the
+    // digits are all nines and round up. Then start over, because rounding n once more could round twice.
+    let point = (((field.to_i64() - 1023) * 78913) >> 18) + 1
+    let .Some(n) = fmt_scale(m, shift, count.to_i64() - point) else { return fmt_round_long(a, count, fixed, mut d) }
+    if n >= FIVES[count] << count {
+        point += 1
+        let .Some(next) = fmt_scale(m, shift, count.to_i64() - point) else { return fmt_round_long(a, count, fixed, mut d) }
+        n = next
+    }
+    let _ = std.text.write_decimal(mut d, 0, n)
+    point
+}
+
+/// m / 2^shift * 10^power, rounded to a whole number with halves up. Exact, because m has at most 53 bits and 5^27 has 63.
+/// None if the result or a power needs more than 64 bits.
+@inline @overflow(wrap)
+priv fn fmt_scale(m: u64, shift: i64, power: i64) -> Option<u64> {
+    if power < 0 {
+        if shift < -11 || power < -19 { return .None }
+        // The half is a whole number, so what follows the dot does not matter.
+        let whole = if shift > 63 { 0 } else if shift > 0 { m >> shift.to_u64() } else { m << (-shift).to_u64() }
+        let p = (-power).to_u64()
+        let ten = FIVES[p] << p
+        let n = whole / ten
+        return .Some(if whole - n * ten >= ten >> 1 { n + 1 } else { n })
+    }
+    if power > 27 { return .None }
+    let p = m.mul_wide(FIVES[power.to_u64()])
+    let right = shift - power
+    if right <= 0 {
+        let left = (-right).to_u64()
+        return if p.hi != 0 || p.lo.leading_zeros() < left { .None } else { .Some(p.lo << left) }
+    }
+    let s = right.to_u64()
+    if s < 64 {
+        let low = p.lo + (1u64 << (s - 1))
+        let high = p.hi + (if low < p.lo { 1u64 } else { 0 })
+        return if high >> s != 0 { .None } else { .Some((low >> s) | (high << (64 - s))) }
+    }
+    if s == 64 { return .Some(p.hi + (p.lo >> 63)) }
+    // p is below 2^116.
+    .Some(if s > 117 { 0 } else { (p.hi + (1u64 << (s - 65))) >> (s - 64) })
+}
+
+/// fmt_round for every other number and count. It takes the digits 19 at a time.
+@inline(never) @overflow(wrap)
+priv fn fmt_round_long(a: f64, count: u64, fixed: bool, mut d: [u8]) -> i64 {
+    for i in 0..d.len() { d[i] = '0' }
+    if a == 0.0 { return 1 }
+    let bits = a.to_bits()
+    let field = bits >> 52
+    let m = if field == 0 { bits } else { (bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000 }
+    let shift = 1075 - std.num.max(field, 1).to_i64()
+    let limbs: [u64; 18] = [0; 18]     // lowest first
+    let len: u64 = 0
+    let point: i64 = 0
+    if shift <= 0 {
+        // A whole number. Divide by 10^19 until nothing is left.
+        let left = (-shift).to_u64()
+        let high = left / 64
+        limbs[high] = m << (left % 64)
+        if left % 64 > 11 { high += 1; limbs[high] = m >> (64 - left % 64) }
+        let parts: [u64; 17] = [0; 17]
+        let n: u64 = 0
+        loop {
+            let rest: u64 = 0
+            let i = high + 1
+            while i > 0 {
+                i -= 1
+                let (q, r) = fmt_divide(rest, limbs[i])
+                limbs[i] = q
+                rest = r
+            }
+            parts[n] = rest
+            n += 1
+            if limbs[high] == 0 {
+                if high == 0 { break }
+                high -= 1
+            }
+        }
+        len = std.text.write_decimal(mut d, 0, parts[n - 1])
+        point = len.to_i64() + (n - 1).to_i64() * 19
+        while n > 1 && len <= count + 21 {
+            n -= 1
+            fmt_part(mut d, len, parts[n - 1])
+            len += 19
+        }
+    } else {
+        let s = shift.to_u64()
+        let part = m
+        if s < 53 {
+            len = std.text.write_decimal(mut d, 0, m >> s)
+            point = len.to_i64()
+            part = m & ((1u64 << s) - 1)
+        }
+        // What follows the dot, over 2^(64 * size). Each multiplication by 10^19 moves 19 digits in front of it.
+        let size = (s + 63) / 64
+        let up = size * 64 - s
+        limbs[0] = part << up
+        if up > 11 && size > 1 { limbs[1] = part >> (64 - up) }
+        let low: u64 = 0
+        let high = std.num.min(size, 2)
+        let after: u64 = 0
+        while low < high && (if fixed { after } else { len }) <= count {
+            let carry: u64 = 0
+            for i in low..high {
+                let p = limbs[i].mul_wide(TENS_19)
+                let sum = p.lo + carry
+                limbs[i] = sum
+                carry = p.hi + (if sum < carry { 1u64 } else { 0 })
+            }
+            if high < size {
+                limbs[high] = carry
+                high += 1
+                carry = 0
+            }
+            while low < high && limbs[low] == 0 { low += 1 }
+            after += 19
+            if len > 0 {
+                fmt_part(mut d, len, carry)
+                len += 19
+            } else if carry == 0 { point -= 19 } else {
+                len = std.text.write_decimal(mut d, 0, carry)
+                point -= 19 - len.to_i64()
+            }
+        }
+    }
+    let n = if fixed { point + count.to_i64() } else { count.to_i64() }
+    if n < 0 || n >= len.to_i64() || d[n.to_u64()] < '5' { return point }
+    // Round up. All nines become 1 and zeros, with one more digit in front of the dot.
+    let i = n.to_u64()
+    d[i] = '0'
+    while i > 0 && d[i - 1] == '9' { i -= 1; d[i] = '0' }
+    if i == 0 { d[0] = '1'; return point + 1 }
+    d[i - 1] += 1
+    point
+}
+
+/// The 19 digits of n, with leading zeros. Precondition: n < 10^19.
+priv fn fmt_part(mut d: [u8], at: u64, n: u64) {
+    let first = n / 1_000_000_000_000_000_000
+    // The 1 in front keeps the zeros, and then the first digit takes its place.
+    let _ = std.text.write_decimal(mut d, at, n - first * 1_000_000_000_000_000_000 + 1_000_000_000_000_000_000)
+    d[at] = '0' + first.to_u8()
+}
+
+/// (high * 2^64 + low) / 10^19 and the rest, after Möller and Granlund, "Improved division by invariant integers".
+/// Precondition: high < 10^19.
+@inline(always) @overflow(wrap)
+priv fn fmt_divide(high: u64, low: u64) -> (u64, u64) {
+    let p = high.mul_wide(TENS_19_INVERSE)
+    let sum = p.lo + low
+    let n = p.hi + high + 1 + (if sum < low { 1u64 } else { 0 })
+    let rest = low - n * TENS_19
+    if rest > sum { n -= 1; rest += TENS_19 }
+    if rest >= TENS_19 { n += 1; rest -= TENS_19 }
+    (n, rest)
+}
+
+/// Number.prototype.toString(radix): the fewest digits that read back as x, never an exponent.
+/// Precondition: 2 <= radix <= 36.
+pub fn num_to_radix(x: f64, radix: u32) -> Text {
+    if radix == 10 { return num_to_text(x) }
+    let a = x.abs()
+    let out: Vec<u8> = Vec.with_capacity(24)
+    if x < 0.0 { out.push_byte('-') }
+    if !x.is_finite() { out.push_str(if x.is_nan() { "NaN" } else { "Infinity" }) }
+    else if a < FMT_EXACT && a == a.trunc() { fmt_whole(mut out, a.to_u64(), radix.to_u64()) }
+    else if radix & (radix - 1) == 0 { fmt_binary(mut out, a, radix) }
+    else if a < FMT_EXACT && a >= 1e-19 { fmt_fraction(mut out, a, radix) }
+    else { fmt_radix_long(mut out, a, radix) }
+    .Latin1(out)
+}
+
+/// A radix that is a power of two needs all digits of a, and they are its bits. a is finite and above zero.
+@overflow(wrap)
+priv fn fmt_binary(mut out: Vec<u8>, a: f64, radix: u32) {
+    let bits = a.to_bits()
+    let field = bits >> 52
+    let m = if field == 0 { bits } else { (bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000 }
+    let e = std.num.max(field, 1).to_i64() - 1075
+    let width = radix.trailing_zeros().to_i64()
+    let mask = radix.to_u64() - 1
+    // Digit i counts from the dot. Its lowest bit is bit `right` of m.
+    let i = std.num.max((63 - m.leading_zeros().to_i64() + e).div_floor(width), 0)
+    loop {
+        let right = i * width - e
+        let v = if right >= 64 || right <= -64 { 0u64 } else if right >= 0 { m >> right.to_u64() } else { m << (-right).to_u64() }
+        fmt_digit(mut out, (v & mask).to_u8())
+        if i <= 0 && (right <= 0 || right < 64 && m << (64 - right.to_u64()) == 0) { break }
+        if i == 0 { out.push_byte('.') }
+        i -= 1
+    }
+}
+
+/// a has a fraction and is at least 1e-19 and below 2^53. This is fmt_radix_long with the fraction in 120 bits.
+@overflow(wrap)
+priv fn fmt_fraction(mut out: Vec<u8>, a: f64, radix: u32) {
+    let whole = a.to_u64()
+    fmt_whole(mut out, whole, radix.to_u64())
+    out.push_byte('.')
+    let bits = a.to_bits()
+    let m = (bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000
+    // The bits of m that follow the dot, and half the gap to the next double: 1 / 2 in the units of m.
+    let left = 120 - (1075 - (bits >> 52))
+    let part = std.u64.Wide { hi: if left >= 64 { m << (left - 64) } else { m >> (64 - left) }, lo: if left >= 64 { 0 } else { m << left } }
+    part.hi = part.hi & FMT_TOP
+    let above = std.u64.Wide { hi: if left > 64 { 1u64 << (left - 65) } else { 0 }, lo: if left > 64 { 0 } else { 1u64 << (left - 1) } }
+    // Below a power of two the gap is half as wide.
+    let below = if bits & 0x000f_ffff_ffff_ffff != 0 { above } else { std.u64.Wide { hi: above.hi >> 1, lo: (above.lo >> 1) | (above.hi << 63) } }
+    let even = m & 1 == 0
+    let odd = whole & 1 == 1
+    loop {
+        part = fmt_times(part, radix)
+        above = fmt_times(above, radix)
+        below = fmt_times(below, radix)
+        let v = (part.hi >> 56).to_u8()
+        part.hi = part.hi & FMT_TOP
+        odd = (v & 1 == 1) != (odd && radix & 1 == 1)
+        // Cutting here errs by part, rounding up by rest. Either may already read back as a.
+        let rest = std.u64.Wide { hi: FMT_TOP + 1 - part.hi - (if part.lo != 0 { 1u64 } else { 0 }), lo: 0u64 - part.lo }
+        let down = fmt_less(part, below) || even && fmt_same(part, below)
+        let up = fmt_less(rest, above) || even && fmt_same(rest, above)
+        if down || up {
+            // A last digit that is the highest one never rounds up: then the text without it was near enough.
+            let nearer = fmt_less(rest, part) || odd && fmt_same(rest, part)
+            fmt_digit(mut out, if up && (!down || nearer) { v + 1 } else { v })
+            return
+        }
+        fmt_digit(mut out, v)
+    }
+}
+
+/// The 56 bits of a fraction in 120 bits that are in its upper half.
+priv const FMT_TOP: u64 = 0x00ff_ffff_ffff_ffff
+
+@inline(always) @overflow(wrap)
+priv fn fmt_times(a: std.u64.Wide, radix: u32) -> std.u64.Wide {
+    let p = a.lo.mul_wide(radix.to_u64())
+    std.u64.Wide { hi: a.hi * radix.to_u64() + p.hi, lo: p.lo }
+}
+@inline(always) priv fn fmt_less(a: std.u64.Wide, b: std.u64.Wide) -> bool { a.hi < b.hi || a.hi == b.hi && a.lo < b.lo }
+@inline(always) priv fn fmt_same(a: std.u64.Wide, b: std.u64.Wide) -> bool { a.hi == b.hi && a.lo == b.lo }
+
+/// num_to_radix for any finite a above zero.
+fn fmt_radix_long(mut out: Vec<u8>, a: f64, radix: u32) {
+    let even = a.to_bits() & 1 == 0
+    let r = Ratio.new(a, radix)
+    let d: Vec<u8> = []
+    let odd = false
+    loop {
+        let v = r.next()
+        d.push(v)
+        odd = (v & 1 == 1) != (odd && radix & 1 == 1)
+        Ratio.mul(mut r.below, radix)
+        Ratio.mul(mut r.above, radix)
+        // Cutting here errs by num / den, rounding up by rest / den. Either may already read back as a.
+        let rest = r.rest()
+        let down = Ratio.fits(r.num, r.below, even)
+        let up = Ratio.fits(rest, r.above, even)
+        if down || up {
+            let nearer = Ratio.cmp(rest, r.num)
+            if up && (!down || nearer is .Less || nearer is .Equal && odd) { r.round_up(mut d) }
+            break
+        }
+    }
+    // d means 0.d0d1d2... * radix^point, and digits outside d are zero.
+    if r.point <= 0 { out.push_byte('0') }
+    for i in std.num.min(r.point, 0)..std.num.max(r.point, d.len().to_i64()) {
+        if i == r.point { out.push_byte('.') }
+        fmt_digit(mut out, if i >= 0 && i.to_u64() < d.len() { d[i.to_u64()] } else { 0 })
+    }
+}
+
+@inline
+priv fn fmt_digit(mut out: Vec<u8>, v: u8) { out.push_byte(if v < 10 { v + '0' } else { v - 10 + 'a' }) }
+
+priv fn fmt_whole(mut out: Vec<u8>, n: u64, radix: u64) {
+    if n >= radix { fmt_whole(mut out, n / radix, radix) }
+    fmt_digit(mut out, (n % radix).to_u8())
 }
 
 /// Long division for exact digits. The number is num / den * radix^point with num < den, so each step
