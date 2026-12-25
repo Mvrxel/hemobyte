@@ -73,7 +73,7 @@ pub fn Vm.truthy(vm: Vm, v: Value) -> bool {
     match quick_truth(v, vm.heap.objs) {
         0u8 => false
         1u8 => true
-        _ => if v.is_str() { vm.heap.text_len(v) > 0u64 } else if v.is_big() { !vm.heap.big(v).is_zero() } else { !vm.is_html_dda(v) }
+        _ => if v.is_str() { vm.heap.text_len(v) > 0u64 } else { !vm.is_html_dda(v) }
     }
 }
 fn Vm.same_text(mut vm: Vm, a: Value, b: Value) -> bool {
@@ -91,7 +91,7 @@ fn Heap.same_flat(h: Heap, a: Value, b: Value) -> bool {
     p.len == q.len && p.right == q.right && (p.len <= 1u32 || h.flat(a).eq(h.flat(b)))
 }
 pub fn Vm.strict_eq(mut vm: Vm, a: Value, b: Value) -> bool {
-    match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => if a.is_str() { vm.same_text(a, b) } else { vm.heap.big(a) == vm.heap.big(b) } }
+    match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => if a.is_str() { vm.same_text(a, b) } else { vm.heap.same_big(a, b) } }
 }
 pub fn Vm.loose_eq(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fails { Stop } {
     let x = a
@@ -154,17 +154,18 @@ fn Heap.text_order(h: Heap, x: Value, y: Value) -> i32 {
 @inline
 fn Vm.decide(mut vm: Vm, i: Ins, base: u64, jumps: bool, r: bool) {
     if !jumps { vm.stack[base + i.a.to_u64()] = Value.bool(r) }
-    else if r == (i.c != 0u8) {
+    else if r == (i.c & 1u8 != 0u8) {
         let last = vm.frames.len() - 1u64
         vm.frames[last].pc = i.imm.to_u32().wrapping_sub(1u32)
     }
 }
-/// SEq, SNe or a jump on equality, if both operands are strings and need no flattening. Like append, not arms of window.
+/// SEq, SNe or a jump on equality, if both operands are BigInts or are strings and need no flattening. Like append, not arms of window.
 @inline(never)
 fn Vm.same_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     let jumps = i.op == .JumpSEq || i.op == .JumpEq
     let x = vm.stack[base + (if jumps { i.a } else { i.b }).to_u64()]
     let y = vm.stack[base + (if jumps { i.b } else { i.c }).to_u64()]
+    if x.is_big() && y.is_big() { vm.decide(i, base, jumps, vm.heap.same_big(x, y) != (i.op == .SNe)); return true }
     if !x.is_str() || !y.is_str() { return false }
     let p = vm.heap.strs[x.id().to_u64()]
     let q = vm.heap.strs[y.id().to_u64()]
@@ -176,14 +177,15 @@ fn Vm.same_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     vm.decide(i, base, jumps, same != (i.op == .SNe))
     true
 }
-/// Lt, Le, Gt, Ge or a jump on one, if both operands are flat strings. Like append, not arms of window.
+/// Lt, Le, Gt, Ge or a jump on one, if both operands are BigInts or flat strings. Like append, not arms of window.
 @inline(never)
 fn Vm.order_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     let jumps = match i.op { .JumpLt | .JumpLe | .JumpGt | .JumpGe => true, _ => false }
     let x = vm.stack[base + (if jumps { i.a } else { i.b }).to_u64()]
     let y = vm.stack[base + (if jumps { i.b } else { i.c }).to_u64()]
-    if !x.is_str() || !y.is_str() || vm.heap.is_rope(x) || vm.heap.is_rope(y) { return false }
-    let order = vm.heap.text_order(x, y)
+    let bigs = x.is_big() && y.is_big()
+    if !bigs && (!x.is_str() || !y.is_str() || vm.heap.is_rope(x) || vm.heap.is_rope(y)) { return false }
+    let order = if bigs { match vm.heap.big_order(x, y) { .Less => -1i32, .Equal => 0i32, .Greater => 1i32 } } else { vm.heap.text_order(x, y) }
     vm.decide(i, base, jumps, match i.op {
         .Lt | .JumpLt => order < 0i32
         .Le | .JumpLe => order <= 0i32
@@ -340,11 +342,10 @@ fn Vm.unary(mut vm: Vm, op: Op, v: Value, step: i32) -> Value needs { hb.Host } 
     if !x.is_big() {
         return match op { .Inc => Value.num(x.as_num() + step.to_f64()), .Neg => Value.num(-x.as_num()), _ => Value.int(~to_int32(x.as_num())) }
     }
-    let r = match op {
-        .Inc => try big_add(vm.heap.big(x), std.bigint.BigInt.from_i64(step.to_i64()))
-        .Neg => try big_neg(vm.heap.big(x))
-        _ => try big_not(vm.heap.big(x))
-    }
+    if op == .Inc { return vm.big_arithmetic(.Add, x, Value.of_tiny(step.to_i64()))? }
+    // std.bigint decides about the size of a long one as QuickJS does for these two.
+    if !x.is_long() { return if op == .Neg { vm.big_arithmetic(.Sub, ZERO_BIG, x)? } else { vm.big_arithmetic(.Xor, x, Value.of_tiny(-1i64))? } }
+    let r = if op == .Neg { try big_neg(vm.heap.bigs[x.id().to_u64()]) } else { try big_not(vm.heap.bigs[x.id().to_u64()]) }
     match r { .Ok(n) => vm.new_big(n.clone())?, .Err(e) => { fail vm.error(.Range, e.message()) } }
 }
 
@@ -384,33 +385,28 @@ fn number_op(op: Op, x: f64, y: f64) -> Value {
         _ => Value.num((to_uint32(x) >> (to_uint32(y) & 31u32)).to_f64())
     }
 }
-fn Vm.big_arithmetic(mut vm: Vm, op: Op, l: Value, r: Value) -> Value fails { Stop } {
-    let x = vm.heap.big(l)
-    let y = vm.heap.big(r)
-    let result = match op {
-        .Add => try big_add(x, y)
-        .Sub => try big_sub(x, y)
-        .Mul => try big_mul(x, y)
-        .Div => try big_div(x, y)
-        .Rem => try big_rem(x, y)
-        .Pow => try big_pow(x, y)
-        .And => try big_and(x, y)
-        .Or => try big_or(x, y)
-        .Xor => try big_xor(x, y)
-        .Shl => try big_shl(x, y)
-        _ => try big_shr(x, y)
-    }
-    match move result { .Ok(n) => vm.new_big(move n)?, .Err(e) => { fail vm.error(.Range, e.message()) } }
+/// Arithmetic on two BigInts when no collection is due and nothing fails. Like append, not an arm of window.
+@inline(never)
+fn Vm.big_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    if !i.op.is_arithmetic() { return false }
+    let v = vm.heap.big_step(i.op, vm.stack[base + i.b.to_u64()], vm.stack[base + i.c.to_u64()], i.imm)
+    if v == HOLE { return false }
+    vm.stack[base + i.a.to_u64()] = v
+    true
+}
+fn Vm.big_arithmetic(mut vm: Vm, op: Op, x: Value, y: Value) -> Value fails { Stop } {
+    vm.heap.big_result(op, x, y) catch { Full {} => fail vm.full(), e => fail vm.error(.Range, e.message()) }
 }
 /// The order of two numeric values, .None when one is NaN.
 fn Vm.numeric_order(vm: Vm, x: Value, y: Value) -> Option<std.Ordering> {
-    if x.is_big() && y.is_big() { return .Some(vm.heap.big(x).cmp(vm.heap.big(y))) }
-    if x.is_big() { return big_cmp_num(vm.heap.big(x), y.as_num()) }
-    if y.is_big() {
+    if x.is_big() && y.is_big() { return .Some(vm.heap.big_order(x, y)) }
+    // A Number holds each tiny one.
+    if x.is_big() && !x.is_tiny() { return big_cmp_num(vm.heap.big(x), y.as_num()) }
+    if y.is_big() && !y.is_tiny() {
         return match big_cmp_num(vm.heap.big(y), x.as_num()) { .Some(.Less) => .Some(.Greater), .Some(.Greater) => .Some(.Less), o => o }
     }
-    let p = x.as_num()
-    let q = y.as_num()
+    let p = if x.is_big() { x.tiny().to_f64() } else { x.as_num() }
+    let q = if y.is_big() { y.tiny().to_f64() } else { y.as_num() }
     if p < q { .Some(.Less) } else if p > q { .Some(.Greater) } else if p == q { .Some(.Equal) } else { .None }
 }
 /// The BigInt a string spells, to compare it with one. .None when it spells none.

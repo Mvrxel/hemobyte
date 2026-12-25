@@ -1,0 +1,65 @@
+/// BigInts in machine code against the interpreter, on random functions whose values are next to where a BigInt gets another
+/// form or another limb.
+namespace jit
+
+priv fn some_big(mut t: std.Tape) -> str {
+    let near: [u64; 12] = [0, 1, 45, 46, 47, 63, 64, 127, 128, 192, 255, 256]
+    let bits = near[t.pick(12u64)]
+    let (sign, less, by) = (if t.pick(2u64) == 0u64 { "-" } else { "" }, t.pick(5u64), if t.pick(3u64) == 0u64 { "3n" } else { "1n" })
+    if t.pick(12u64) == 0u64 { return if t.pick(2u64) == 0u64 { "7" } else { "'9'" } }
+    "($sign((1n << ${bits}n) + ${less}n - 2n) * $by)"
+}
+/// Assignments to x, y and z give operands that die and operands that do not.
+priv fn big_expression(mut t: std.Tape, mut out: str, depth: u64) {
+    if depth == 0u64 || t.pick(4u64) == 0u64 {
+        let leaf = t.pick(14u64)
+        out.push(["x", "y", "z", "k", "x", "y", "p[0]", "(z = x)", "(y++)", "(--x)", "1n", "(-3n)", "0n", "70368744177663n"][leaf])
+        return
+    }
+    let op = ["+", "-", "*", "+", "-", "*", "&", "|", "^", "+", "/", "%", ">>", "<<"][t.pick(14u64)]
+    out.push("(")
+    big_expression(mut t, mut out, depth - 1u64)
+    out.push(" $op ")
+    if op == ">>" || op == "<<" { let n = t.pick(140u64); out.push("${n}n") } else { big_expression(mut t, mut out, depth - 1u64) }
+    out.push(")")
+}
+
+/// One function that is called with BigInts next to a limit, so that its loop has machine code for them.
+priv fn big_program(mut t: std.Tape) -> str {
+    let body = ""
+    for _k in 0u64..t.pick(4u64) + 1u64 {
+        let v = ["x", "y", "z", "p[0]"][t.pick(4u64)]
+        match t.pick(7u64) {
+            2u64 => { body.push("if ("); big_expression(mut t, mut body, 2u64); body.push(if t.pick(2u64) == 0u64 { " & 1n) n++; " } else { ") n += 2; " }) }
+            0u64 => { let op = ["<", "<=", ">", ">=", "==", "===", "!="][t.pick(7u64)]; body.push("if ("); big_expression(mut t, mut body, 2u64); body.push(" $op "); big_expression(mut t, mut body, 2u64); body.push(") n++; else $v = k; ") }
+            1u64 => { let op = ["+", "-", "*", "^"][t.pick(4u64)]; body.push("$v $op= "); big_expression(mut t, mut body, 2u64); body.push("; ") }
+            _ => { body.push("$v = "); big_expression(mut t, mut body, 3u64); body.push("; ") }
+        }
+        // Values that stay in a range keep one form, and few of the others get large.
+        if t.pick(3u64) != 0u64 { let bits = [46u64, 64u64, 128u64, 255u64, 256u64][t.pick(5u64)]; body.push("$v = BigInt.asIntN($bits, BigInt($v)); ") }
+    }
+    let calls = ""
+    for _k in 0u64..4u64 {
+        let (x, y, z) = (some_big(mut t), some_big(mut t), some_big(mut t))
+        calls.push("say($x, $y, $z); ")
+    }
+    "var log = ''; function run(x, y, z) { var n = 0, p = [y], k = 5n; for (var i = 0; i < 40; i++) { k = k + 1n; $body if (i % 9 == 0) log += x + ',' } return [x, y, z, p[0], k, n].map(function (q) { return typeof q + q }).join() + ';' }
+function say(x, y, z) { try { log += run(x, y, z) } catch (e) { log += e.message + e.stack } }
+for (var lap = 0; lap < 3; lap++) { $calls } throw Error(log)"
+}
+
+test "BigInts in machine code match the interpreter under random limits" (seed: u64) {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let t = std.tape.fresh(seed)
+        for _n in 0u64..4u64 {
+            let src = big_program(mut t)
+            for k in 0u64..3u64 {
+                let limits = if k == 0u64 { hb.Limits {} } else { random_limits(mut t) }
+                let (want, _) = provide { Quiet } { outcome(src, limits) }
+                let (got, _) = provide { Native } { outcome(src, limits) }
+                if want.error.starts_with("SyntaxError") { let _ = dbg("$src\n${want.error}"); assert false }
+                same(src, limits, want, got)
+            }
+        }
+    } }
+}

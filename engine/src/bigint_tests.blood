@@ -62,6 +62,90 @@ test "BigInt sums and products of small operands equal those of whole limbs" (se
     }
 }
 
+/// Often next to where a BigInt gets another form or another limb.
+priv fn some_big(mut t: std.Tape) -> std.bigint.BigInt {
+    let near: [u64; 9] = [0, 1, 46, 63, 64, 128, 192, 255, 256]
+    let bits = if t.pick(3) == 0 { t.pick(280) } else { near[t.pick(9)] + t.pick(3) }
+    let n = std.bigint.BigInt.one().shl(bits)
+    if t.pick(2) == 0 { n = n.sub(std.bigint.BigInt.from_u64(t.pick(3))) } else { n = n.add(std.bigint.BigInt.one().shl(t.pick(bits + 1))) }
+    if t.pick(2) == 0 { n = n.sub(std.bigint.BigInt.one().shl(t.pick(bits + 1))) }
+    if t.pick(2) == 0 { n.neg() } else { n }
+}
+
+test "BigInts in a value or a slot act as those with a buffer do" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let h = Heap.new(0)
+    let limit = std.bigint.BigInt.one().shl(256)
+    for _ in 0..60 {
+        let x = some_big(mut t)
+        let y = if t.pick(8) == 0 { x.neg() } else { some_big(mut t) }
+        let (v, w) = (h.add_big(x.clone())?, h.add_big(y.clone())?)
+        assert h.big(v) == x && h.big_bits(v) == x.to_u64_wrapping()
+        assert v.is_tiny() == (x.cmp(std.bigint.BigInt.one().shl(46)) == .Less && x.cmp(std.bigint.BigInt.one().shl(46).neg()) != .Less)
+        assert v.is_long() == (x.cmp(limit) != .Less || x.cmp(limit.neg()) == .Less)
+        assert h.big_order(v, w) == x.cmp(y) && h.same_big(v, w) == (x == y)
+        let again = h.add_big(x.clone())?
+        assert h.same_big(v, again) && h.big_hash(v) == h.big_hash(again)
+        for op in [Op.Add, .Sub, .Mul, .Div, .Rem, .And, .Or, .Xor, .Shl, .Sar] {
+            let by = if op is .Shl | .Sar { std.bigint.BigInt.from_i64(t.pick(600).to_i64() - 300) } else { y.clone() }
+            let to = h.add_big(by.clone())?
+            if op is .Div | .Rem && by.is_zero() { assert (try { let _ = h.big_result(op, v, to)?; false } catch { BigError.DivideByZero => true, _ => false }); continue }
+            let r = h.add_big(big_apply(op, x, by)?)?
+            let got = h.big_result(op, v, to)?
+            assert h.same_big(got, r) && got.is_tiny() == r.is_tiny() && got.is_long() == r.is_long()
+            if v.is_long() || to.is_long() { continue }
+            match Wide.apply(op, h.wide(v), h.wide(to)) {
+                .Some(w) => { assert !r.is_long() && w == h.wide(r) }
+                .None => { assert r.is_long() || op is .Mul | .Div | .Rem | .Shl | .Sar }
+            }
+        }
+        let bits = t.pick(300)
+        for signed in [false, true] {
+            if v.is_long() { break }
+            match h.wide(v).wrap(bits, signed) { .Some(r) => { assert r.to_big() == big_wrap(x, bits, signed)? }, .None => { assert bits > 256 } }
+        }
+    }
+}
+
+test "BigInt expressions give what calls of one operator each give, while other variables keep their values" (seed: u64) {
+    check_generated(seed, r#"
+            // What a function gets as an argument is never the value of an expression in it, which dies with its only reader.
+            const calls = {'+': (a, b) => a + b, '-': (a, b) => a - b, '*': (a, b) => a * b, '/': (a, b) => a / b, '%': (a, b) => a % b, '**': (a, b) => a ** b,
+                '&': (a, b) => a & b, '|': (a, b) => a | b, '^': (a, b) => a ^ b, '<<': (a, b) => a << b, '>>': (a, b) => a >> b, '>>>': (a, b) => a >>> b,
+                '<': (a, b) => a < b, '<=': (a, b) => a <= b, '>': (a, b) => a > b, '>=': (a, b) => a >= b, '===': (a, b) => a === b, '!=': (a, b) => a != b};
+            const ops = Object.keys(calls), any = list => list[pick(list.length)];
+            const number = () => { const v = ((1n << BigInt(any([0, 1, 30, 45, 46, 47, 62, 63, 64, 128, 255, 256, 257, 700]))) + BigInt(pick(5) - 2)) * BigInt(any([1, 1, 3, 1000])); return pick(2) ? v : -v; };
+            // Each expression in both forms.
+            const make = depth => {
+                if (depth === 0 || pick(5) === 0) { const s = any(['a', 'b', 'c', 'd', 'e[0]', 'f()', 'a', 'b', '(d = b)', '(c++)', '(--a)', `(${number()}n)`, '"7"', '3']); return [s, s]; }
+                if (pick(12) === 0) { const [x, y] = make(depth - 1), op = any(['-', '~']); return [`(${op}${x})`, `(${op}${y})`]; }
+                const op = ops[pick(pick(9) ? 9 : 12)], [x, y] = make(depth - 1);
+                const [p, q] = op === '**' ? ['2n', '2n'] : op[0] === '<' || op[0] === '>' ? Array(2).fill(`(${pick(300)}n)`) : make(depth - 1);
+                return [`(${x} ${op} ${p})`, `calls['${op}'](${y}, ${q})`];
+            };
+            const line = () => {
+                const v = any(['a', 'b', 'c', 'd', 'e[0]']), [x, y] = make(3), op = any(['+', '-', '*', '&', '^']);
+                switch (pick(6)) {
+                    case 0: return [`${v} ${op}= ${x};`, `${v} = calls['${op}'](${v}, ${y});`];
+                    case 1: { const [p, q] = make(3), op = ops[12 + pick(6)]; return [`if (${x} ${op} ${p}) d = ${v}; else c = ${v};`, `if (calls['${op}'](${y}, ${q})) d = ${v}; else c = ${v};`]; }
+                    case 2: return [`e.unshift(${x}); if (e.length > 4) e.pop();`, `e.unshift(${y}); if (e.length > 4) e.pop();`];
+                    default: return [`${v} = ${x};`, `${v} = ${y};`];
+                }
+            };
+            const run = (body, start) => {
+                const f = new Function('calls', 'a', 'b', 'c', 'd', `const e = [a, b], f = () => b; let error = ''; for (let i = 0; i < 4; i++) try { ${body} } catch (x) { error += x; } return [a, b, c, d, ...e, error].map(x => typeof x + String(x)).join();`);
+                return f(calls, ...start);
+            };
+            let bad = '';
+            for (let lap = 0; lap < laps; lap++) {
+                const lines = Array.from({length: 1 + pick(5)}, line), start = [number(), number(), number(), number()];
+                const fast = run(lines.map(l => l[0]).join(' '), start), slow = run(lines.map(l => l[1]).join(' '), start);
+                if (fast !== slow) bad += `\n${start}: ${lines.map(l => l[0]).join(' ')}\n${fast}\n${slow}`;
+            }
+            bad;
+        "#)?
+}
+
 test "BigInt bits behave as infinite two's complement" {
     let low = big("0xffffffffffffffff")?
     let two64 = big("0x10000000000000000")?

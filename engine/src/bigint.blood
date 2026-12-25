@@ -103,18 +103,13 @@ pub fn big_cmp_num(a: std.bigint.BigInt, b: f64) -> Option<std.Ordering> {
     .Some(if whole < b { .Less } else { .Greater })
 }
 
-/// x if it is short of 2^62 in size, so that i64 holds the sum and the difference of two.
-@inline priv fn big_small(x: std.bigint.BigInt) -> Option<i64> { if x.bit_len() <= 62 { .Some(x.to_i64_wrapping()) } else { .None } }
-
 pub fn big_add(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    if big_small(a) is .Some(x) && big_small(b) is .Some(y) { return std.bigint.BigInt.from_i64(x + y) }
     let limbs = std.num.max(big_limbs(a), big_limbs(b))
     big_fit(limbs)?
     big_compact(a.add(b), limbs)
 }
 
 pub fn big_sub(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    if big_small(a) is .Some(x) && big_small(b) is .Some(y) { return std.bigint.BigInt.from_i64(x - y) }
     let limbs = std.num.max(big_limbs(a), big_limbs(b))
     big_fit(limbs)?
     big_compact(a.sub(b), limbs)
@@ -126,7 +121,6 @@ pub fn big_neg(x: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
 }
 
 pub fn big_mul(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    if a.bit_len() + b.bit_len() <= 63 { return std.bigint.BigInt.from_i64(a.to_i64_wrapping() * b.to_i64_wrapping()) }
     big_fit(big_limbs(a) + big_limbs(b))?
     a.mul(b)
 }
@@ -228,6 +222,93 @@ pub fn big_xor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt 
     let limbs = std.num.max(big_limbs(a), big_limbs(b))
     big_fit(limbs)?
     big_compact(a.bit_xor(b), limbs)
+}
+
+/// The result of an operation on two BigInts.
+fn Heap.big_result(mut h: Heap, op: Op, x: Value, y: Value) -> Value fails { BigError, Full } {
+    let v = tiny_result(op, x, y)
+    if v != HOLE { return v }
+    if !x.is_long() && !y.is_long() && Wide.apply(op, h.wide(x), h.wide(y)) is .Some(r) { return h.add_wide(r)? }
+    let r = h.long_result(op, x, y)?
+    h.add_big(move r)?
+}
+/// The same if both operands and the result are tiny. HOLE also for some others.
+@inline @overflow(wrap)
+fn tiny_result(op: Op, x: Value, y: Value) -> Value {
+    if !both_tiny(x, y) { return HOLE }
+    let (p, q) = (x.tiny(), y.tiny())
+    match op {
+        .Add => Value.of_tiny(p + q)
+        .Sub => Value.of_tiny(p - q)
+        .Mul => if p.to_i32().to_i64() == p && q.to_i32().to_i64() == q { Value.of_tiny(p * q) } else { HOLE }
+        _ => HOLE
+    }
+}
+fn Heap.long_result(h: Heap, op: Op, x: Value, y: Value) -> std.bigint.BigInt fails { BigError } {
+    if x.is_long() && y.is_long() { big_apply(op, h.bigs[x.id().to_u64()], h.bigs[y.id().to_u64()])? }
+    else if x.is_long() { big_apply(op, h.bigs[x.id().to_u64()], h.wide(y).to_big())? }
+    else if y.is_long() { big_apply(op, h.wide(x).to_big(), h.bigs[y.id().to_u64()])? }
+    else { big_apply(op, h.wide(x).to_big(), h.wide(y).to_big())? }
+}
+/// big_result for an arithmetic instruction with this imm, or HOLE if an operand is no BigInt, a collection is due or
+/// something fails. An operand that dies stays in its register, which nobody reads. The result can have its slot.
+@inline(never)
+fn Heap.big_step(mut h: Heap, op: Op, x: Value, y: Value, dies: i32) -> Value {
+    let v = tiny_result(op, x, y)
+    if v != HOLE { return v }
+    if !x.is_big() || !y.is_big() || op == .Shr || h.wants_collect() { return HOLE }
+    if x.is_long() || y.is_long() { return h.long_step(op, x, y, dies) }
+    let made = match op {
+        .Add => h.wide(x).add(h.wide(y))
+        .Sub => h.wide(x).sub(h.wide(y))
+        .Mul => h.wide(x).mul(h.wide(y))
+        _ => Wide.apply(op, h.wide(x), h.wide(y))
+    }
+    let .Some(r) = made else { return h.long_step(op, x, y, dies) }
+    let dying = if dies & LEFT_DIES != 0i32 && x.is_wide() { x } else if dies & RIGHT_DIES != 0i32 { y } else { HOLE }
+    if !dying.is_wide() || r.is_i64() { return h.add_wide(r) catch { _ => HOLE } }
+    h.wides[dying.id().to_u64()] = r
+    dying
+}
+/// Free the buffers of the operands that die, which need not wait for a collection. Returns one whose slot is still in use
+/// and now holds nothing, or HOLE.
+fn Heap.let_go(mut h: Heap, x: Value, y: Value, dies: i32) -> Value {
+    let old = HOLE
+    for (v, bit) in [(x, LEFT_DIES), (y, RIGHT_DIES)] {
+        if dies & bit == 0i32 || !v.is_long() { continue }
+        h.bytes -= big_bytes(h.bigs[v.id().to_u64()])
+        h.bigs[v.id().to_u64()] = std.bigint.BigInt.zero()
+        old = v
+    }
+    old
+}
+@inline(never)
+fn Heap.long_step(mut h: Heap, op: Op, x: Value, y: Value, dies: i32) -> Value {
+    let r = h.long_result(op, x, y) catch { _ => return HOLE }
+    // Nothing can fail once an operand is gone.
+    let v = HOLE
+    if Wide.from_big(r) is .Some(w) { v = h.add_wide(w) catch { _ => return HOLE } }
+    else { h.charge(BIG_SLOT + big_bytes(r)) catch { _ => return HOLE } }
+    let old = h.let_go(x, y, dies)
+    if v != HOLE { return v }
+    if old != HOLE { h.bytes -= BIG_SLOT; h.bigs[old.id().to_u64()] = move r; return old }
+    Value.long(h.marks.bigs.put(mut h.bigs, h.marks.color, move r).to_u64())
+}
+
+fn big_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
+    match op {
+        .Add => big_add(x, y)?
+        .Sub => big_sub(x, y)?
+        .Mul => big_mul(x, y)?
+        .Div => big_div(x, y)?
+        .Rem => big_rem(x, y)?
+        .Pow => big_pow(x, y)?
+        .And => big_and(x, y)?
+        .Or => big_or(x, y)?
+        .Xor => big_xor(x, y)?
+        .Shl => big_shl(x, y)?
+        _ => big_shr(x, y)?
+    }
 }
 
 /// BigInt.asIntN (signed) and BigInt.asUintN: x modulo 2^bits. Precondition: bits is at most 2^53 - 1.

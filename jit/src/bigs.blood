@@ -1,0 +1,307 @@
+/// BigInts that are tiny or in Heap.wides. Of the others, and of what needs a collection first, the interpreter takes care.
+namespace jit
+
+/// add, sub, mul, and, or, xor: rax and rcx are the operands of the instruction and edx says which of them die, as its imm
+/// does. They leave the result in rax.
+/// order: rax and rcx are the operands of a comparison. Leaves 0, 1 or 2 in eax as the first is less, equal or greater.
+/// The carry flag says that Blood must do it. All keep every register but rax, rcx and rdx.
+@derive(Copy)
+struct BigCode { add: u64 = 0, sub: u64 = 0, mul: u64 = 0, and: u64 = 0, or: u64 = 0, xor: u64 = 0, order: u64 = 0 }
+
+const ADC: u8 = 2u8
+const SBB: u8 = 3u8
+const MUL: u8 = 4u8
+const LIMBS: [u8; 5] = [RAX, RCX, RDX, R8, R9]
+const SAVED: [u8; 5] = [RSI, RDI, R8, R9, R10]
+// On the stack: room for the limbs of two tiny operands, then a slot that the result can have and its address, or 0.
+const SECOND: i32 = 40
+const HEIR: i32 = 80
+const HEIR_AT: i32 = 88
+const BIG_ROOM: i32 = 96
+/// The upper half of a value in Heap.wides, and the upper 17 bits of a tiny one.
+const WIDE_HIGH: i32 = -65535
+const TINY_HIGH: i32 = 0x1_ffff
+
+priv fn big_limb(base: u8, n: u64) -> At { At { base, disp: (n * 8u64).to_i32() } }
+
+fn big_code(mut a: Asm, l: Layout, at: u64) -> BigCode {
+    let (other, finish) = (a.label(), a.label())
+    let add = a.bytes.len()
+    a.big_sum(l, ADD, ADC, other, finish)
+    let sub = a.bytes.len()
+    a.big_sum(l, SUB, SBB, other, finish)
+    let and = a.bytes.len()
+    a.big_sum(l, AND, AND, other, finish)
+    let or = a.bytes.len()
+    a.big_sum(l, OR, OR, other, finish)
+    let xor = a.bytes.len()
+    a.big_sum(l, XOR, XOR, other, finish)
+    let mul = a.bytes.len()
+    a.big_product(l, other, finish)
+    let order = a.bytes.len()
+    a.big_order(l, other)
+    a.bind(finish)
+    a.big_finish(l, other)
+    BigCode { add: at + add, sub: at + sub, mul: at + mul, and: at + and, or: at + or, xor: at + xor, order: at + order }
+}
+
+/// Make room on the stack, and rsi and rdi the addresses of the operands' limbs.
+priv fn Asm.big_operands(mut a: Asm, l: Layout, other: u32) {
+    for r in SAVED { a.push(r) }
+    a.alu_imm(true, SUB, .R(RSP), BIG_ROOM)
+    a.store_imm(true, At { base: RSP, disp: HEIR }, 0i32)
+    a.mov(true, RSI, RAX)
+    a.mov(true, RDI, RCX)
+    for (r, dies, at) in [(RSI, hb.LEFT_DIES, 0i32), (RDI, hb.RIGHT_DIES, SECOND)] {
+        let (tiny, done) = (a.label(), a.label())
+        a.mov(true, R8, r)
+        a.shift_imm(true, SHR, R8, 47u8)
+        a.alu_imm(false, CMP, .R(R8), TINY_HIGH)
+        a.jcc(IF_E, tiny)
+        a.mov(true, R8, r)
+        a.shift_imm(true, SHR, R8, 32u8)
+        a.alu_imm(false, CMP, .R(R8), WIDE_HIGH)
+        a.jcc(IF_NE, other)
+        a.mov(true, R9, r)
+        a.mov(false, r, r)
+        a.big_at(l, r)
+        a.test_low(RDX, dies.to_u8())
+        a.jcc(IF_E, done)
+        a.store(true, At { base: RSP, disp: HEIR }, R9)
+        a.store(true, At { base: RSP, disp: HEIR_AT }, r)
+        a.jmp(done)
+        a.bind(tiny)
+        a.shift_imm(true, SHL, r, 17u8)
+        a.shift_imm(true, SAR, r, 17u8)
+        a.store(true, At { base: RSP, disp: at }, r)
+        a.shift_imm(true, SAR, r, 63u8)
+        for n in 1i32..5i32 { a.store(true, At { base: RSP, disp: at + n * 8i32 }, r) }
+        a.lea(r, At { base: RSP, disp: at })
+        a.bind(done)
+    }
+}
+/// d = the address of entry d of Heap.wides.
+priv fn Asm.big_at(mut a: Asm, l: Layout, d: u8) {
+    a.lea(d, At { base: d, index: d, scale: 2u8 })
+    a.shift_imm(true, SHL, d, 3u8)
+    a.alu(true, ADD, d, .M(field(VM, l.vm_wides + l.vec_ptr)))
+}
+
+/// The first limb takes op, the others next.
+priv fn Asm.big_sum(mut a: Asm, l: Layout, op: u8, next: u8, other: u32, finish: u32) {
+    a.big_operands(l, other)
+    for n in 0u64..5u64 {
+        a.load(true, LIMBS[n], big_limb(RSI, n))
+        a.alu(true, if n == 0u64 { op } else { next }, LIMBS[n], .M(big_limb(RDI, n)))
+    }
+    if next == ADC || next == SBB {
+        // The last limb is only a sign.
+        a.lea(R10, At { base: R9, disp: 1i32 })
+        a.alu_imm(true, CMP, .R(R10), 1i32)
+        a.jcc(IF_A, other)
+    }
+    a.jmp(finish)
+}
+
+/// rdx and rax = limb m of the first operand times limb n of the second
+priv fn Asm.big_times(mut a: Asm, m: u64, n: u64) { a.load(true, RAX, big_limb(RSI, m)); a.op(0u8, true, false, 0xf7u8, MUL, .M(big_limb(RDI, n))) }
+/// For factors from -2^128 to 2^128 - 1.
+priv fn Asm.big_product(mut a: Asm, l: Layout, other: u32, finish: u32) {
+    a.big_operands(l, other)
+    for r in [RSI, RDI] {
+        a.load(true, RAX, big_limb(r, 4u64))
+        for n in 2u64..4u64 { a.alu(true, CMP, RAX, .M(big_limb(r, n))); a.jcc(IF_NE, other) }
+    }
+    // The product of the lower halves without their signs is r8, r9, r10 and rcx.
+    a.big_times(0u64, 0u64)
+    a.mov(true, R8, RAX)
+    a.mov(true, R9, RDX)
+    a.big_times(0u64, 1u64)
+    a.imm(R10, 0u64)
+    a.alu(true, ADD, R9, .R(RAX))
+    a.alu(true, ADC, R10, .R(RDX))
+    a.big_times(1u64, 0u64)
+    a.imm(RCX, 0u64)
+    a.alu(true, ADD, R9, .R(RAX))
+    a.alu(true, ADC, R10, .R(RDX))
+    a.alu_imm(true, ADC, .R(RCX), 0i32)
+    a.big_times(1u64, 1u64)
+    a.alu(true, ADD, R10, .R(RAX))
+    a.alu(true, ADC, RCX, .R(RDX))
+    // A negative factor is its lower half less 2^128.
+    for (r, s) in [(RSI, RDI), (RDI, RSI)] {
+        a.load(true, RAX, big_limb(s, 4u64))
+        a.mov(true, RDX, RAX)
+        a.alu(true, AND, RAX, .M(big_limb(r, 0u64)))
+        a.alu(true, AND, RDX, .M(big_limb(r, 1u64)))
+        a.alu(true, SUB, R10, .R(RAX))
+        a.alu(true, SBB, RCX, .R(RDX))
+    }
+    // Zero has no sign, and 2^256 looks like it here.
+    a.mov(true, RAX, R8)
+    for r in [R9, R10, RCX] { a.alu(true, OR, RAX, .R(r)) }
+    a.jcc(IF_E, other)
+    a.load(true, RSI, big_limb(RSI, 4u64))
+    a.alu(true, XOR, RSI, .M(big_limb(RDI, 4u64)))
+    a.mov(true, RAX, R8)
+    a.mov(true, R8, RCX)
+    a.mov(true, RCX, R9)
+    a.mov(true, RDX, R10)
+    a.mov(true, R9, RSI)
+    a.jmp(finish)
+}
+
+priv fn Asm.big_order(mut a: Asm, l: Layout, other: u32) {
+    let (less, more, signs) = (a.label(), a.label(), a.label())
+    a.imm(RDX, 0u64)
+    a.big_operands(l, other)
+    a.imm(RAX, 1u64)
+    a.load(true, R8, big_limb(RSI, 4u64))
+    a.alu(true, CMP, R8, .M(big_limb(RDI, 4u64)))
+    a.jcc(IF_NE, signs)
+    for n in 0u64..4u64 {
+        a.load(true, R8, big_limb(RSI, 3u64 - n))
+        a.alu(true, CMP, R8, .M(big_limb(RDI, 3u64 - n)))
+        a.jcc(IF_B, less)
+        a.jcc(IF_A, more)
+    }
+    a.big_return(false)
+    a.bind(signs)
+    a.jcc(IF_G, more)
+    a.bind(less)
+    a.imm(RAX, 0u64)
+    a.big_return(false)
+    a.bind(more)
+    a.imm(RAX, 2u64)
+    a.big_return(false)
+}
+
+priv fn Asm.big_return(mut a: Asm, fails: bool) {
+    a.alu_imm(true, ADD, .R(RSP), BIG_ROOM)
+    for n in 0u64..5u64 { a.pop(SAVED[4u64 - n]) }
+    if fails { a.carry() } else { a.test(false, RAX, RAX) }
+    a.ret()
+}
+
+/// Return the BigInt with these LIMBS, in the slot of an operand that dies or in a free one.
+priv fn Asm.big_finish(mut a: Asm, l: Layout, other: u32) {
+    let (wide, store) = (a.label(), a.label())
+    for r in [RCX, RDX, R8] { a.alu(true, CMP, r, .R(R9)); a.jcc(IF_NE, wide) }
+    a.mov(true, R10, RAX)
+    a.shift_imm(true, SAR, R10, 46u8)
+    a.alu(true, CMP, R10, .R(R9))
+    a.jcc(IF_NE, wide)
+    a.imm(R10, hb.TINY_BIG)
+    a.alu(true, OR, RAX, .R(R10))
+    a.big_return(false)
+
+    a.bind(wide)
+    a.load(true, RSI, At { base: RSP, disp: HEIR_AT })
+    a.load(true, R10, At { base: RSP, disp: HEIR })
+    a.test(true, R10, R10)
+    a.jcc(IF_NE, store)
+    a.push(RAX)
+    let stop = a.label()
+    a.may_allocate(l, RSI, stop)
+    a.load(true, R10, field(VM, l.vm_free_wides + l.vec_len))
+    a.alu_imm(true, SUB, .R(R10), 1i32)
+    a.jcc(IF_B, stop)
+    a.store(true, field(VM, l.vm_free_wides + l.vec_len), R10)
+    a.alu_imm(true, ADD, .R(RSI), hb.WIDE_BYTES.to_i32())
+    a.store(true, field(VM, l.vm_bytes), RSI)
+    a.load(true, RDI, field(VM, l.vm_free_wides + l.vec_ptr))
+    a.load(false, RDI, At { base: RDI, index: R10, scale: 2u8 })
+    a.load(true, RSI, field(VM, l.vm_live_wides + l.vec_ptr))
+    a.load_byte(R10, field(VM, l.vm_color))
+    a.store_byte(At { base: RSI, index: RDI }, R10)
+    a.imm(R10, (hb.TAG_BIG << 48u64) | hb.WIDE_BIT)
+    a.alu(true, OR, R10, .R(RDI))
+    a.mov(true, RSI, RDI)
+    a.big_at(l, RSI)
+    a.pop(RAX)
+    a.bind(store)
+    for n in 0u64..5u64 { a.store(true, big_limb(RSI, n), LIMBS[n]) }
+    a.mov(true, RAX, R10)
+    a.big_return(false)
+
+    a.bind(stop)
+    a.pop(RAX)
+    a.bind(other)
+    a.big_return(true)
+}
+
+// Instructions
+
+/// Whether r probably holds a BigInt.
+fn Unit.is_big(u: Unit, r: u8) -> bool {
+    match u.fact(r).kind { .Known => u.fact(r).raw >> 48u64 == hb.TAG_BIG, .Any => u.slots[r.to_u64()].is_big(), _ => false }
+}
+/// Whether this is arithmetic or a comparing jump on what are probably BigInts.
+fn Unit.on_bigs(u: Unit, i: hb.Ins) -> bool {
+    match i.op {
+        .Inc => u.is_big(i.b)
+        .JumpLt | .JumpLe | .JumpGt | .JumpGe => u.is_big(i.a) && u.is_big(i.b)
+        _ => i.op.is_arithmetic() && (u.is_big(i.b) || u.is_big(i.c))
+    }
+}
+/// What does it, or 0 if that is the interpreter.
+fn Unit.big_routine(u: Unit, op: hb.Op) -> u64 {
+    match op { .Add | .Inc => u.s.bigs.add, .Sub => u.s.bigs.sub, .Mul => u.s.bigs.mul, .And => u.s.bigs.and, .Or => u.s.bigs.or, .Xor => u.s.bigs.xor, .JumpLt | .JumpLe | .JumpGt | .JumpGe => u.s.bigs.order, _ => 0u64 }
+}
+
+/// Load the operands into rax and rcx. Leaves the zero flag set if both are tiny, and uses rdx.
+priv fn Unit.big_pair(mut u: Unit, i: hb.Ins) {
+    let (x, y) = operands(i)
+    if x is .R(r) { u.a.load(true, RAX, slot(r)) }
+    if y is .R(r) { u.a.load(true, RCX, slot(r)) } else { u.a.imm(RCX, hb.Value.of_tiny(i.imm.to_i64()).raw) }
+    u.a.mov(true, RDX, RAX)
+    u.a.alu(true, AND, RDX, .R(RCX))
+    u.a.shift_imm(true, SHR, RDX, 47u8)
+    u.a.alu_imm(false, CMP, .R(RDX), TINY_HIGH)
+}
+fn Unit.big_arithmetic(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(ENGINE | pc))
+    let done = u.a.label()
+    u.big_pair(i)
+    if i.op is .Add | .Sub | .Inc {
+        // In the upper bits, a sum that is not tiny overflows.
+        let general = u.a.label()
+        u.a.jcc(IF_NE, general)
+        u.a.mov(true, RDX, RAX)
+        u.a.shift_imm(true, SHL, RDX, 17u8)
+        u.a.shift_imm(true, SHL, RCX, 17u8)
+        u.a.alu(true, if i.op == .Sub { SUB } else { ADD }, RDX, .R(RCX))
+        u.a.jcc(IF_O, general)
+        u.a.shift_imm(true, SAR, RDX, 17u8)
+        u.a.imm(RAX, hb.TINY_BIG)
+        u.a.alu(true, OR, RAX, .R(RDX))
+        u.a.jmp(done)
+        u.a.bind(general)
+        if operands(i).1 is .R(r) { u.a.load(true, RCX, slot(r)) } else { u.a.imm(RCX, hb.Value.of_tiny(i.imm.to_i64()).raw) }
+    }
+    u.a.imm(RDX, if i.op == .Inc { 0u64 } else { i.imm.to_u64() })
+    let to = u.a.outside(u.big_routine(i.op))
+    u.a.call(to)
+    u.a.jcc(IF_B, miss)
+    u.a.bind(done)
+    u.any_result(i.a)
+}
+fn Unit.big_compare(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(ENGINE | pc))
+    let (general, done) = (u.a.label(), u.a.label())
+    u.big_pair(i)
+    u.a.jcc(IF_NE, general)
+    // Both have the same upper bits, and below them comes the sign.
+    u.a.shift_imm(true, SHL, RAX, 17u8)
+    u.a.shift_imm(true, SHL, RCX, 17u8)
+    u.a.alu(true, CMP, RAX, .R(RCX))
+    u.a.jmp(done)
+    u.a.bind(general)
+    let to = u.a.outside(u.s.bigs.order)
+    u.a.call(to)
+    u.a.jcc(IF_B, miss)
+    u.a.alu_imm(false, CMP, .R(RAX), 1i32)
+    u.a.bind(done)
+    let (int, _, _) = conditions(i)
+    u.branch(int, i.imm.to_u32())
+}

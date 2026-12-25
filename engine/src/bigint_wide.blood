@@ -1,0 +1,146 @@
+/// 257-bit two's complement, which holds every BigInt that Heap.bigs does not need to. An operation gives None where the
+/// result may not fit or std.bigint has to do it, which decides alone what fails.
+namespace hb
+
+/// The least significant limb comes first. s is 0, or every bit for a negative number.
+@derive(Copy, Eq)
+pub struct Wide { a: u64, b: u64, c: u64, d: u64, s: u64 }
+
+@inline fn Wide.of(x: i64) -> Wide {
+    let s = (x >> 63i64).to_u64()
+    Wide { a: x.to_u64(), b: s, c: s, d: s, s }
+}
+@inline fn Wide.is_i64(x: Wide) -> bool { ((x.b ^ x.s) | (x.c ^ x.s) | (x.d ^ x.s) | (x.a ^ x.s) >> 63u64) == 0u64 }
+
+/// None if x does not fit.
+fn Wide.from_big(x: std.bigint.BigInt) -> Option<Wide> {
+    let bits = x.bit_len()
+    if bits <= 63u64 { return .Some(Wide.of(x.to_i64_wrapping())) }
+    if bits > 257u64 || bits == 257u64 && (!x.is_neg() || x.bit_not().bit_len() == 257u64) { return .None }
+    let r = Wide.of(if x.is_neg() { -1i64 } else { 0i64 })
+    r.a = x.to_u64_wrapping()
+    if bits > 64u64 { r.b = x.shr(64u64).to_u64_wrapping() }
+    if bits > 128u64 { r.c = x.shr(128u64).to_u64_wrapping() }
+    if bits > 192u64 { r.d = x.shr(192u64).to_u64_wrapping() }
+    .Some(r)
+}
+fn Wide.to_big(x: Wide) -> std.bigint.BigInt {
+    if x.is_i64() { return std.bigint.BigInt.from_i64(x.a.to_i64()) }
+    // -x is ~(x - 1), and what xor with the sign leaves has no sign.
+    let r = std.bigint.BigInt.from_u64(x.d ^ x.s)
+    for limb in [x.c, x.b, x.a] { r = r.shl(64u64).add(std.bigint.BigInt.from_u64(limb ^ x.s)) }
+    if x.s != 0u64 { r.bit_not() } else { r }
+}
+
+@inline fn Wide.add(x: Wide, y: Wide) -> Option<Wide> {
+    let (a, p) = x.a.carrying_add(y.a, false)
+    let (b, q) = x.b.carrying_add(y.b, p)
+    let (c, r) = x.c.carrying_add(y.c, q)
+    let (d, t) = x.d.carrying_add(y.d, r)
+    let (s, _) = x.s.carrying_add(y.s, t)
+    if s.wrapping_add(1u64) > 1u64 { .None } else { .Some(Wide { a, b, c, d, s }) }
+}
+@inline fn Wide.sub(x: Wide, y: Wide) -> Option<Wide> {
+    let (a, p) = x.a.borrowing_sub(y.a, false)
+    let (b, q) = x.b.borrowing_sub(y.b, p)
+    let (c, r) = x.c.borrowing_sub(y.c, q)
+    let (d, t) = x.d.borrowing_sub(y.d, r)
+    let (s, _) = x.s.borrowing_sub(y.s, t)
+    if s.wrapping_add(1u64) > 1u64 { .None } else { .Some(Wide { a, b, c, d, s }) }
+}
+
+/// The number of bits below the sign that x needs.
+fn Wide.bits(x: Wide) -> u64 {
+    if x.d != x.s { return 256u64 - (x.d ^ x.s).leading_zeros() }
+    if x.c != x.s { return 192u64 - (x.c ^ x.s).leading_zeros() }
+    if x.b != x.s { return 128u64 - (x.b ^ x.s).leading_zeros() }
+    64u64 - (x.a ^ x.s).leading_zeros()
+}
+/// None also for a few products that fit.
+@inline @overflow(wrap) fn Wide.mul(x: Wide, y: Wide) -> Option<Wide> {
+    if x.bits() + y.bits() > 255u64 { return .None }
+    // Modulo 2^256 the signs need no care.
+    let a = x.a * y.a
+    let (b, p) = std.u64.mul_hi(x.a, y.a).carrying_add(x.a * y.b, false)
+    let (c, q) = std.u64.mul_hi(x.a, y.b).carrying_add(std.u64.mul_hi(x.b, y.a), p)
+    let (b, r) = b.carrying_add(x.b * y.a, false)
+    let (c, t) = c.carrying_add(x.b * y.b, r)
+    let d = std.u64.mul_hi(x.b, y.b) + (if q { 1u64 } else { 0u64 }) + (if t { 1u64 } else { 0u64 })
+    if (x.c | x.d | y.c | y.d) != 0u64 {
+        for (m, n) in [(x.a, y.c), (x.c, y.a)] {
+            let (sum, over) = c.carrying_add(m * n, false)
+            c = sum
+            d = d + std.u64.mul_hi(m, n) + (if over { 1u64 } else { 0u64 })
+        }
+        d = d + x.a * y.d + x.b * y.c + x.c * y.b + x.d * y.a
+    }
+    .Some(Wide { a, b, c, d, s: if (a | b | c | d) == 0u64 { 0u64 } else { x.s ^ y.s } })
+}
+
+/// Below, at or above zero as x is less than, equal to or greater than y.
+@inline fn Wide.order(x: Wide, y: Wide) -> i32 {
+    if x.s != y.s { return if x.s != 0u64 { -1i32 } else { 1i32 } }
+    let (p, q) = if x.d != y.d { (x.d, y.d) } else if x.c != y.c { (x.c, y.c) } else if x.b != y.b { (x.b, y.b) } else { (x.a, y.a) }
+    if p < q { -1i32 } else if p > q { 1i32 } else { 0i32 }
+}
+
+/// x << n modulo 2^256, with the sign of x. Precondition: n is below 256.
+fn Wide.left(x: Wide, n: u64) -> Wide {
+    let r = x
+    for _ in 0u64..n / 64u64 { r = Wide { a: 0u64, b: r.a, c: r.b, d: r.c, s: x.s } }
+    let m = n % 64u64
+    if m == 0u64 { return r }
+    let up = 64u64 - m
+    Wide { a: r.a << m, b: r.b << m | r.a >> up, c: r.c << m | r.b >> up, d: r.d << m | r.c >> up, s: x.s }
+}
+/// x >> n, toward negative infinity.
+fn Wide.right(x: Wide, n: u64) -> Wide {
+    if n >= 256u64 { return Wide.of(x.s.to_i64()) }
+    let r = x
+    for _ in 0u64..n / 64u64 { r = Wide { a: r.b, b: r.c, c: r.d, d: x.s, s: x.s } }
+    let m = n % 64u64
+    if m == 0u64 { return r }
+    let up = 64u64 - m
+    Wide { a: r.a >> m | r.b << up, b: r.b >> m | r.c << up, c: r.c >> m | r.d << up, d: r.d >> m | x.s << up, s: x.s }
+}
+fn Wide.shift(x: Wide, count: Wide, left: bool) -> Option<Wide> {
+    // std.bigint limits larger counts.
+    if !count.is_i64() || std.i64.unsigned_abs(count.a.to_i64()) > 0x7fff_ffffu64 { return .None }
+    let n = std.i64.unsigned_abs(count.a.to_i64())
+    if left == (count.s != 0u64) { return .Some(x.right(n)) }
+    if x.bits() + n > 255u64 { .None } else { .Some(x.left(n)) }
+}
+
+/// x / y or x % y, for operands of 64 bits.
+@inline fn Wide.divide(x: Wide, y: Wide, rest: bool) -> Option<Wide> {
+    if !x.is_i64() || !y.is_i64() { return .None }
+    let (p, q) = (x.a.to_i64(), y.a.to_i64())
+    // -2^63 / -1 is no i64.
+    if q == 0i64 || q == -1i64 { return .None }
+    .Some(Wide.of(if rest { p % q } else { p / q }))
+}
+
+/// BigInt.asIntN (signed) and BigInt.asUintN.
+fn Wide.wrap(x: Wide, bits: u64, signed: bool) -> Option<Wide> {
+    if bits == 0u64 { return .Some(Wide.of(0i64)) }
+    if bits > 256u64 { return .None }
+    let top = x.left(256u64 - bits)
+    top.s = if signed && top.d >> 63u64 != 0u64 { std.u64.MAX } else { 0u64 }
+    .Some(top.right(256u64 - bits))
+}
+
+fn Wide.apply(op: Op, x: Wide, y: Wide) -> Option<Wide> {
+    match op {
+        .Add => x.add(y)
+        .Sub => x.sub(y)
+        .Mul => x.mul(y)
+        .Div => x.divide(y, false)
+        .Rem => x.divide(y, true)
+        .And => .Some(Wide { a: x.a & y.a, b: x.b & y.b, c: x.c & y.c, d: x.d & y.d, s: x.s & y.s })
+        .Or => .Some(Wide { a: x.a | y.a, b: x.b | y.b, c: x.c | y.c, d: x.d | y.d, s: x.s | y.s })
+        .Xor => .Some(Wide { a: x.a ^ y.a, b: x.b ^ y.b, c: x.c ^ y.c, d: x.d ^ y.d, s: x.s ^ y.s })
+        .Shl => x.shift(y, true)
+        .Sar => x.shift(y, false)
+        _ => .None
+    }
+}

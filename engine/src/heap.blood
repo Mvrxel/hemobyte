@@ -61,7 +61,7 @@ pub struct Heap {
     objs: Vec<Obj>, shapes: Vec<Shape>, cells: Vec<Value>, texts: Vec<Text>
     arrays: Vec<Vec<Value>>    // Obj.data of a Class.Array; HOLE marks an absent element
     funcs: Vec<Func>, pairs: Vec<(Value, Value)>
-    bigs: Vec<std.bigint.BigInt>, iters: Vec<Iter>, collections: Vec<Collection>, regexps: Vec<RegexpData>
+    wides: Vec<Wide> = [], bigs: Vec<std.bigint.BigInt>, iters: Vec<Iter>, collections: Vec<Collection>, regexps: Vec<RegexpData>
     matchers: Vec<Regexp>      // compiled patterns, immutable, shared by RegExp objects and the literals that make them
     registries: Vec<Registry> = [], free_registries: Vec<u32> = []
     generators: Vec<Suspended> = [], free_generators: Vec<u32> = []
@@ -114,7 +114,7 @@ pub struct Heap {
 pub struct Slots { state: Vec<u8>, free: Vec<u32> }
 
 /// Kept apart from the arenas so a payload can be read while colours are written.
-pub struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, bigs: Slots, matchers: Slots, atoms: Slots, gray: Vec<u64>, color: u8
+pub struct Marks { objs: Slots, strs: Slots, cells: Slots, shapes: Slots, pairs: Slots, wides: Slots, bigs: Slots, matchers: Slots, atoms: Slots, gray: Vec<u64>, color: u8
     weak: Vec<u32> = []    // each WeakMap and WeakSet this collection reached, as its Obj.data
     refs: Vec<u32> = [], registries: Vec<u32> = [], cleanups: Vec<u32> = []
 }
@@ -157,6 +157,8 @@ const MIN_GROWTH: u64 = 1048576u64
 const PAIR_BIT: u64 = 0x1_0000_0000u64
 /// The same for one that indexes matchers.
 const MATCHER_BIT: u64 = 0x2_0000_0000u64
+/// Set in the payload of a TAG_BIG value that indexes wides rather than bigs, and is not tiny.
+const WIDE_BIT: u64 = 0x1_0000_0000u64
 pub const MAP_BYTES: u64 = 32u64    // one entry of proto_shapes or transitions
 pub const K_LENGTH: Key = Key { raw: 1u32 }
 // 2 to 16 are the well-known symbols, see symbol.blood.
@@ -175,8 +177,10 @@ const GRAY_MATCHER: u64 = 6u64
 const GRAY_ATOM: u64 = 7u64
 const GRAY_CODE: u64 = 8u64
 const GRAY_REALM: u64 = 9u64
+const GRAY_WIDE: u64 = 10u64
 pub const STR_BYTES: u64 = std.mem.size_of<Text>() + std.mem.size_of<Str>()
 const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
+const WIDE_BYTES: u64 = std.mem.size_of<Wide>()
 /// Room for the built-ins. The large arenas would double to this size anyway and copy everything at each step.
 const REALM_ITEMS: u64 = 1024u64
 
@@ -186,7 +190,7 @@ pub fn Heap.new(memory_bytes: u64, serial: u64 = std.sync.next_unique_id()) -> H
     let h = Heap {
         objs: Vec.with_capacity(REALM_ITEMS), shapes: [], cells: [], texts: Vec.with_capacity(REALM_ITEMS), arrays: [], funcs: Vec.with_capacity(REALM_ITEMS), pairs: [], bigs: [], iters: [], collections: [], regexps: [], matchers: [], buffers: [], views: []
         strs: Vec.with_capacity(REALM_ITEMS), atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(REALM_ITEMS * 2u64, 0u32), symbols: Symbols.new(), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
-        marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), bigs: Slots.new(), matchers: Slots.new(), atoms: Slots { state: [0u8], free: [] }, gray: [], color: 1u8 }
+        marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), wides: Slots.new(), bigs: Slots.new(), matchers: Slots.new(), atoms: Slots { state: [0u8], free: [] }, gray: [], color: 1u8 }
         handles: [], free_arrays: [], free_funcs: [], free_iters: [], free_collections: [], free_regexps: [], free_buffers: [], free_views: [], free_handles: [], serial
         proto_epoch: 0u32, bytes: 0u64, limit: std.u64.MAX, next_collect: std.num.min(MIN_GROWTH, limit / 2u64), stress: false
     }
@@ -596,17 +600,62 @@ pub fn Heap.key_value(mut h: Heap, k: Key) -> Value fails { Full } {
     v
 }
 
-/// BigInts are immutable. Equal values may have different ids: compare h.big(a) == h.big(b).
+/// BigInts are immutable. Equal ones may have different ids: compare with same_big.
 pub fn Heap.add_big(mut h: Heap, move x: std.bigint.BigInt) -> Value fails { Full } {
+    if Wide.from_big(x) is .Some(w) { return h.add_wide(w)? }
     h.charge(BIG_SLOT + big_bytes(x))?
-    let id = h.marks.bigs.put(mut h.bigs, h.marks.color, move x)
-    Value { raw: (TAG_BIG << 48u64) | id.to_u64() }
+    Value.long(h.marks.bigs.put(mut h.bigs, h.marks.color, move x).to_u64())
 }
+@inline fn Value.long(id: u64) -> Value { Value { raw: (TAG_BIG << 48u64) | id } }
 
 @inline pub fn Value.is_big(v: Value) -> bool { (v.raw >> 48u64) == TAG_BIG }
 
-/// Precondition: is_big.
-@inline pub fn Heap.big(h: Heap, v: Value) -> view std.bigint.BigInt { h.bigs[v.id().to_u64()] }
+@inline fn Heap.add_wide(mut h: Heap, x: Wide) -> Value fails { Full } {
+    let v = Value.of_tiny(x.a.to_i64())
+    if v != HOLE && x.is_i64() { return v }
+    h.charge(WIDE_BYTES)?
+    let id = h.marks.wides.put(mut h.wides, h.marks.color, x)
+    Value { raw: (TAG_BIG << 48u64) | WIDE_BIT | id.to_u64() }
+}
+
+/// Whether a BigInt is in Heap.bigs, which holds only those that no Wide can.
+@inline fn Value.is_long(v: Value) -> bool { v.raw >> 32u64 == TAG_BIG << 16u64 }
+/// Whether it is in Heap.wides.
+@inline fn Value.is_wide(v: Value) -> bool { v.raw >> 32u64 == (TAG_BIG << 16u64) | 1u64 }
+/// Precondition: v is a BigInt, but not is_long.
+@inline fn Heap.wide(h: Heap, v: Value) -> Wide { if v.is_tiny() { Wide.of(v.tiny()) } else { h.wides[v.id().to_u64()] } }
+/// A copy. Precondition: is_big.
+pub fn Heap.big(h: Heap, v: Value) -> std.bigint.BigInt { if v.is_long() { h.bigs[v.id().to_u64()].clone() } else { h.wide(v).to_big() } }
+/// The low 64 bits of a BigInt in two's complement.
+pub fn Heap.big_bits(h: Heap, v: Value) -> u64 { if v.is_long() { h.bigs[v.id().to_u64()].to_u64_wrapping() } else { h.wide(v).a } }
+/// How two BigInts compare.
+fn Heap.big_order(h: Heap, x: Value, y: Value) -> std.Ordering {
+    if both_tiny(x, y) { return x.tiny().cmp(y.tiny()) }
+    if x.is_long() && y.is_long() { return h.bigs[x.id().to_u64()].cmp(h.bigs[y.id().to_u64()]) }
+    // A long one is further from zero than any other.
+    if x.is_long() { return if h.bigs[x.id().to_u64()].is_neg() { .Less } else { .Greater } }
+    if y.is_long() { return if h.bigs[y.id().to_u64()].is_neg() { .Greater } else { .Less } }
+    let order = h.wide(x).order(h.wide(y))
+    if order < 0i32 { .Less } else if order > 0i32 { .Greater } else { .Equal }
+}
+/// The outcome of JumpLt, JumpLe, JumpGt or JumpGe for a BigInt x: 0 no, 1 yes, 2 when y is none.
+@inline(never)
+fn Heap.big_jump(mut h: Heap, x: Value, y: Value, i: Ins) -> u8 {
+    if !y.is_big() { return 2u8 }
+    let order = h.big_order(x, y)
+    if i.c > 1u8 { h.let_go(x, y, (i.c >> 1u8).to_i32()) }
+    if match i.op { .JumpLt => order == .Less, .JumpLe => order != .Greater, .JumpGt => order == .Greater, _ => order != .Less } { 1u8 } else { 0u8 }
+}
+/// Equal BigInts have equal ones.
+fn Heap.big_hash(h: Heap, v: Value) -> u64 {
+    if v.is_tiny() { return v.raw }
+    if v.is_long() { return h.bigs[v.id().to_u64()].hash() }
+    let x = h.wides[v.id().to_u64()]
+    let sum: u64 = 0
+    for limb in [x.a, x.b, x.c, x.d, x.s] { sum = (sum ^ limb).wrapping_mul(0x9e37_79b9_7f4a_7c15u64) }
+    sum
+}
+fn Heap.same_big(h: Heap, x: Value, y: Value) -> bool { x == y || h.big_order(x, y) == .Equal }
 
 pub fn Heap.add_cell(mut h: Heap, v: Value) -> Value fails { Full } {
     h.charge(8u64)?
@@ -907,7 +956,7 @@ pub fn Heap.is_live(h: Heap, v: Value) -> bool {
     let i = v.id().to_u64()
     if v.is_obj() { return h.marks.objs.state[i] != 0u8 }
     if v.is_str() { return h.marks.strs.state[i] != 0u8 }
-    if v.is_big() { return h.marks.bigs.state[i] != 0u8 }
+    if v.is_big() { return v.is_tiny() || (if v.is_long() { h.marks.bigs.state[i] } else { h.marks.wides.state[i] }) != 0u8 }
     if v.is_sym() { return h.marks.atoms.state[i] != 0u8 }
     if v.raw >> 48u64 != TAG_CELL { return true }
     if v.raw & MATCHER_BIT != 0u64 { return h.marks.matchers.state[i] != 0u8 }
@@ -974,7 +1023,10 @@ fn Marks.value(mut m: Marks, v: Value) {
         else if v.raw & MATCHER_BIT != 0u64 { Marks.id(mut m.matchers, mut m.gray, m.color, GRAY_MATCHER, v.id()) }
         else { Marks.id(mut m.cells, mut m.gray, m.color, GRAY_CELL, v.id()) }
     }
-    else if tag == TAG_BIG { Marks.id(mut m.bigs, mut m.gray, m.color, GRAY_BIG, v.id()) }
+    else if tag == TAG_BIG {
+        if v.is_long() { Marks.id(mut m.bigs, mut m.gray, m.color, GRAY_BIG, v.id()) }
+        else if !v.is_tiny() { Marks.id(mut m.wides, mut m.gray, m.color, GRAY_WIDE, v.id()) }
+    }
     else if tag == TAG_SYM { m.key(v.sym_key()) }
 }
 /// Key 0 marks a deleted property.
@@ -1082,6 +1134,8 @@ fn Heap.trace(mut h: Heap, waits: Waits, codes: [Code], realms: [Realm], modules
             if waits.heads.len() > 0u64 { h.marks.wake(waits, h.objs.len() + i) }
         } else if kind == GRAY_BIG {
             bytes += BIG_SLOT + big_bytes(h.bigs[i])
+        } else if kind == GRAY_WIDE {
+            bytes += WIDE_BYTES
         } else if kind == GRAY_CODE {
             // Tests of the heap alone make functions without code. The core counts these bytes and those of realms.
             if i < codes.len() {
@@ -1325,6 +1379,7 @@ fn Heap.sweep(mut h: Heap) {
     h.old_strs = h.strs.len() - free
     for i in 0u64..h.cells.len() { let _ = h.marks.cells.reap(i, color, stress) }
     for i in 0u64..h.pairs.len() { let _ = h.marks.pairs.reap(i, color, stress) }
+    for i in 0u64..h.wides.len() { let _ = h.marks.wides.reap(i, color, stress) }
     for i in 0u64..h.bigs.len() { if h.marks.bigs.reap(i, color, stress) { h.bigs[i] = std.bigint.BigInt.zero() } }
     for i in 0u64..h.matchers.len() { if h.marks.matchers.reap(i, color, stress) { h.matchers[i] = move Regexp.empty() } }
     // The registry comes first: a freed id would look like any other symbol's.
