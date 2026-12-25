@@ -77,15 +77,24 @@ priv fn Vm.entry_after(mut vm: Vm, mut l: Loop) -> Option<Value> fails { Stop } 
 // The three instructions as drive runs them, without finish. Each says false, having done nothing, when that is needed.
 // Like append, they are not arms of window.
 
+/// The outcome of IterOpen.
+@inline
+fn Vm.set_loop(mut vm: Vm, i: Ins, base: u64, l: Loop) {
+    let a = base + i.a.to_u64()
+    vm.stack[a] = l.it
+    vm.stack[a + 1] = l.next
+    if i.c == 3 { vm.stack[a + 2] = Value.bool(l.next.is_int() && vm.class_of(l.it) == .Array) }
+}
+
 /// IterOpen of an array, Map or Set, or with an iterator method written in JS, which gets a frame.
 @inline(never)
 fn Vm.open_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
     let source = vm.stack[base + i.b.to_u64()]
-    if i.c != 0 || !source.is_obj() { return false }
+    if i.c == 1 || i.c == 2 || !source.is_obj() { return false }
     let .Some(method) = vm.peek_known(source, OPEN_SITES) else { return false }
     if vm.steps_itself(source, method) {
-        vm.stack[base + i.a.to_u64()] = source
-        vm.stack[base + i.a.to_u64() + 1] = Value.int(0)
+        vm.set_loop(i, base, Loop { it: source, next: Value.int(0) })
+        if i.c == 0 { vm.run_ahead(base) }
         return true
     }
     vm.call_method_here(method, source)?
@@ -97,8 +106,7 @@ fn Vm.opened(mut vm: Vm, i: Ins, base: u64, iterator: Value) needs { hb.Host } f
     vm.root(iterator)
     let next = vm.get_known(iterator, NEXT_SITES)?
     vm.roots.truncate(mark)
-    vm.stack[base + i.a.to_u64()] = iterator
-    vm.stack[base + i.a.to_u64() + 1] = if next.is_obj() { next } else { UNDEF }
+    vm.set_loop(i, base, Loop { it: iterator, next: if next.is_obj() { next } else { UNDEF } })
 }
 /// Push the frame of a method that an instruction calls without arguments. False if it needs none or cannot have one.
 @inline
@@ -121,30 +129,101 @@ fn Vm.step_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails {
     errdefer { vm.stack[b] = UNDEF }
     if l.next == vm.protos.generator_next { return vm.push_step(l.it, UNDEF)? }
     if !l.next.is_int() { return l.next.is_obj() && vm.call_method_here(l.next, l.it)? }
-    let o = l.it.id().to_u64()
+    if vm.class_of(l.it) == .Array { if !vm.step_array(i, base) { return false } }
+    else {
+        vm.safe_point()?
+        let step = vm.entry_after(mut l)?
+        vm.stack[b + 1] = l.next
+        if step is .None { vm.stack[b] = UNDEF }
+        vm.stack[base + i.a.to_u64()] = step ?? UNDEF
+        vm.stack[base + i.c.to_u64()] = Value.bool(step.is_none())
+    }
+    vm.run_ahead(base)
+    true
+}
+/// IterNext of a loop over a dense array.
+@inline
+priv fn Vm.step_array(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let b = base + i.b.to_u64()
+    let it = vm.stack[b]
     let v = UNDEF
-    let over = false
-    if vm.heap.objs[o].class == .Array {
+    let over = it == UNDEF
+    if !over {
+        if !vm.stack[b + 1].is_int() || vm.class_of(it) != .Array { return false }
+        let o = it.id().to_u64()
         if vm.heap.objs[o].flags & OF_SLOW != 0 { return false }
         let items = vm.heap.objs[o].data.to_u64()
-        let n = l.next.as_int().to_u32().to_u64()
+        let n = vm.stack[b + 1].as_int().to_u32().to_u64()
         over = n >= vm.heap.arrays[items].len()
-        if !over {
+        if over { vm.stack[b] = UNDEF }
+        else {
             v = vm.heap.arrays[items][n]
             if v == HOLE { return false }
             vm.stack[b + 1] = Value.int(n.to_i32() + 1)
         }
-    } else {
-        vm.safe_point()?
-        let step = vm.entry_after(mut l)?
-        over = step.is_none()
-        v = step ?? UNDEF
-        vm.stack[b + 1] = l.next
     }
-    if over { vm.stack[b] = UNDEF }
     vm.stack[base + i.a.to_u64()] = v
     vm.stack[base + i.c.to_u64()] = Value.bool(over)
     true
+}
+/// Go on after the instruction that the running frame's pc names, as long as what follows is part of a pattern over an
+/// array. Otherwise the window would stop for each of these. Not worth it unless it saves a stop, so look first.
+@inline
+fn Vm.run_ahead(mut vm: Vm, base: u64) {
+    let f = vm.frames[vm.frames.len() - 1]
+    let i = vm.codes[f.code.to_u64()].ins[f.pc.to_u64() + 1]
+    if i.op == .JumpFalse { i = vm.codes[f.code.to_u64()].ins[i.imm.to_u32().to_u64()] }
+    if i.op is .IterNext | .IterOpen | .IterClose { vm.run_pattern(base) }
+}
+/// The jumps here only lead forward or from a loop's head to its body, so this ends.
+@inline(never)
+priv fn Vm.run_pattern(mut vm: Vm, base: u64) {
+    let last = vm.frames.len() - 1
+    let code = vm.frames[last].code.to_u64()
+    let pc = vm.frames[last].pc.to_u64()
+    loop {
+        // Code.verify makes sure that none of these comes last.
+        let i = vm.codes[code].ins[pc + 1]
+        let went = match i.op {
+            .IterNext => vm.step_array(i, base)
+            .JumpFalse => vm.stack[base + i.a.to_u64()] == FALSE
+            .JumpDefined => vm.stack[base + i.a.to_u64()] != UNDEF
+            .IterClose => vm.close_here(i, base)
+            .IterOpen => vm.open_array(i, base)
+            .Move => { vm.stack[base + i.a.to_u64()] = vm.stack[base + i.b.to_u64()]; true }
+            _ => false
+        }
+        if !went { break }
+        pc = if i.op is .JumpFalse | .JumpDefined { i.imm.to_u32().to_u64() - 1 } else { pc + 1 }
+    }
+    vm.frames[last].pc = pc.to_u32()
+}
+priv fn Vm.open_array(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let source = vm.stack[base + i.b.to_u64()]
+    if i.c != 0 || vm.class_of(source) != .Array { return false }
+    let .Some(method) = vm.peek_known(source, OPEN_SITES) else { return false }
+    if !vm.steps_itself(source, method) { return false }
+    vm.set_loop(i, base, Loop { it: source, next: Value.int(0) })
+    true
+}
+/// ArrayPush of what the loop at stack[b] has left. Holes and other sources are up to the steps that follow.
+fn Vm.push_rest(mut vm: Vm, to: Value, b: u64) needs { hb.Host } fails { Stop } {
+    let it = vm.stack[b]
+    if !vm.stack[b + 1].is_int() || vm.class_of(it) != .Array || vm.heap.objs[it.id().to_u64()].flags & OF_SLOW != 0 { return }
+    let from = vm.heap.objs[it.id().to_u64()].data.to_u64()
+    let data = vm.heap.objs[to.id().to_u64()].data.to_u64()
+    let at = vm.stack[b + 1].as_int().to_u32().to_u64()
+    let end = vm.heap.arrays[from].len()
+    if at >= end { return }
+    vm.poll_steps(end - at)?
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[data], end - at) catch { _ => fail vm.full() }
+    while at < end {
+        let v = vm.heap.arrays[from][at]
+        if v == HOLE { break }
+        vm.heap.arrays[data].push(v)
+        at += 1
+    }
+    vm.stack[b + 1] = Value.int(at.to_i32())
 }
 /// The step of the loop at i made this result object. A loop whose step fails is over.
 fn Vm.stepped(mut vm: Vm, i: Ins, base: u64, result: Value) needs { hb.Host } fails { Stop } {
@@ -152,6 +231,7 @@ fn Vm.stepped(mut vm: Vm, i: Ins, base: u64, result: Value) needs { hb.Host } fa
     if step is .None { vm.stack[base + i.b.to_u64()] = UNDEF }
     vm.stack[base + i.a.to_u64()] = step ?? UNDEF
     vm.stack[base + i.c.to_u64()] = Value.bool(step.is_none())
+    vm.run_ahead(base)
 }
 
 /// IterClose of a loop that is over or whose iterator nobody can see.

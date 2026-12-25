@@ -15,12 +15,12 @@ fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
     }
 
     // A closure made by the subject must keep its own uninitialized loop bindings.
-    let iter = e.alloc_many(if is_async { 1u32 } else { 2u32 })?
+    let iter = e.alloc_many(if is_async { 1u32 } else if close { 3u32 } else { 2u32 })?
     let mark = e.f.top
     e.enter(scope)?
     let source = e.value(n.b)?
     e.at = n.at
-    e.op3(if is_async { .AsyncIterOpen } else { .IterOpen }, iter, source, if close { 0u8 } else { 1u8 })
+    e.op3(if is_async { .AsyncIterOpen } else { .IterOpen }, iter, source, if close { 3u8 } else { 1u8 })
     e.leave(scope)
     e.f.top = mark
 
@@ -35,8 +35,18 @@ fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
         e.op3(.AsyncIterCall, value, iter, k)
         e.op3(.Await, value, value, e.f.top.to_u8())
         e.op3(.IterUnpack, value, value, k)
-    } else { e.op3(.IterNext, value, iter, k) }
-    let exhausted = e.op(.JumpTrue, k, 0u8, 0u8, 0i32)
+    } else if !close { e.op3(.IterNext, value, iter, k) }
+    // An index into an array needs nothing that the window cannot do.
+    let other = NO_ID
+    let exhausted = if close && !is_async {
+        other = e.op(.JumpFalse, iter + 2u8, 0u8, 0u8, 0i32)
+        e.tree.texts.push(Text.Latin1(std.bytes.of_str("length")))
+        e.get_field(value, iter, (e.tree.texts.len() - 1u64).to_u32())
+        let end = e.op(.JumpLe, value, iter + 1u8, 1u8, 0i32)
+        e.op3(.GetElem, value, iter, iter + 1u8)
+        let _ = e.op(.Inc, iter + 1u8, iter + 1u8, 0u8, 1i32)
+        end
+    } else { e.op(.JumpTrue, k, 0u8, 0u8, 0i32) }
 
     // A failed step does not close the iterator. Binding the value can itself throw.
     let start = e.here()
@@ -69,6 +79,14 @@ fn Emitter.iteration(mut e: Emitter, n: Node, scope: u32) fails { Diag } {
         }
         if is_async { e.close_async(iter, false)? } else { e.op3(.IterClose, iter, 0u8, 0u8) }
         e.resume_exits(c)?
+    }
+    if other != NO_ID {
+        // Leaves the loop
+        let skip = e.jump()
+        e.patch(other)
+        e.op3(.IterNext, value, iter, k)
+        let _ = e.op(.JumpFalse, k, 0u8, 0u8, start.to_i32())
+        e.patch(skip)
     }
     e.patch(exhausted)
 }
