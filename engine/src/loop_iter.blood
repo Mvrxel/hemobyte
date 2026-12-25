@@ -91,12 +91,17 @@ fn Vm.loop_step(mut vm: Vm, mut l: Loop, k: u64) -> Option<Value> needs { hb.Hos
 /// What the default iterator of the Map or Set in l gives next.
 @inline
 priv fn Vm.entry_after(mut vm: Vm, mut l: Loop) -> Option<Value> fails { Stop } {
+    let .Some(e) = vm.pass_entry(mut l) else { return .None }
+    .Some(if vm.class_of(l.it) == .Set { e.0 } else { vm.new_array([e.0, e.1])? })
+}
+/// The key and the value of the next entry of the Map or Set in l.
+@inline
+priv fn Vm.pass_entry(mut vm: Vm, mut l: Loop) -> Option<(Value, Value)> {
     let d = vm.heap.objs[l.it.id().to_u64()].data.to_u64()
     let at = vm.heap.collections[d].after(l.next.as_num().to_u64())
     if at == vm.heap.collections[d].entries.len() { return .None }
-    l.next = Value.num(vm.heap.collections[d].entries[at].serial.to_f64())
-    let key = vm.heap.collections[d].entries[at].key
-    .Some(if vm.class_of(l.it) == .Set { key } else { vm.new_array([key, vm.heap.collections[d].entries[at].value])? })
+    l.next = Value.count(vm.heap.collections[d].entries[at].serial)
+    .Some((vm.heap.collections[d].entries[at].key, vm.heap.collections[d].entries[at].value))
 }
 
 // The three instructions as drive runs them, without finish. Each says false, having done nothing, when that is needed.
@@ -132,12 +137,16 @@ fn Vm.open_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails {
 }
 /// IterOpen of an array literal. Nobody can see the array itself, unless what makes or steps its iterator was replaced.
 priv fn Vm.open_literal(mut vm: Vm, i: Ins, base: u64) needs { hb.Host } fails { Stop } {
-    let plain = vm.holds(vm.protos.array, K_ITERATOR, vm.protos.array_values) && vm.holds(vm.protos.array_iterator, K_NEXT, vm.protos.array_next)
     vm.set_loop(i, base, Loop { it: Value.int(i.b.to_i32()), next: Value.int(i.imm << 8) })
-    if plain { return vm.run_ahead(base) }
+    if vm.hides_literals() { return vm.run_ahead(base) }
     vm.show_literal(base + i.a.to_u64(), base)?
     let state = vm.loop_open(vm.stack[base + i.a.to_u64()], false)?
     vm.set_loop(i, base, state)
+}
+/// Whether no script can tell that a pattern takes an array literal apart without making it.
+@inline
+priv fn Vm.hides_literals(vm: Vm) -> bool {
+    vm.holds(vm.protos.array, K_ITERATOR, vm.protos.array_values) && vm.holds(vm.protos.array_iterator, K_NEXT, vm.protos.array_next)
 }
 /// Make the array of the literal whose loop state is at stack[at], and let the loop go on over that.
 fn Vm.show_literal(mut vm: Vm, at: u64, base: u64) fails { Stop } {
@@ -180,17 +189,69 @@ fn Vm.step_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails {
     errdefer { vm.stack[b] = UNDEF }
     if l.next == vm.protos.generator_next { return vm.push_step(l.it, UNDEF)? }
     if l.next == TRUE { return vm.step_index(i, base, vm.heap.objs[l.it.id().to_u64()].data.to_u64())? }
-    if !l.next.is_int() { return l.next.is_obj() && vm.call_method_here(l.next, l.it)? }
+    if !l.next.is_int() {
+        if !l.next.is_obj() { return false }
+        if l.next == vm.protos.array_next || l.next == vm.protos.map_next || l.next == vm.protos.set_next { return vm.step_listed(i, base, l)? }
+        return vm.call_method_here(l.next, l.it)?
+    }
     if vm.class_of(l.it) == .Array { if !vm.step_array(i, base) { return false } }
     else {
         vm.safe_point()?
-        let step = vm.entry_after(mut l)?
+        let step = vm.pass_entry(mut l)
         vm.stack[b + 1] = l.next
-        if step is .None { vm.stack[b] = UNDEF }
-        vm.stack[base + i.a.to_u64()] = step ?? UNDEF
+        let v = UNDEF
+        if step is .Some(e) {
+            if vm.class_of(l.it) == .Set { v = e.0 }
+            else if vm.step_pair(i, base, e.0, e.1) { return true }
+            else { v = vm.new_array([e.0, e.1])? }
+        } else { vm.stack[b] = UNDEF }
+        vm.stack[base + i.a.to_u64()] = v
         vm.stack[base + i.c.to_u64()] = Value.bool(step.is_none())
     }
     vm.run_ahead(base)
+    true
+}
+/// IterNext of a loop over a built-in iterator of an array, Map or Set, as keys and entries return.
+@inline(never)
+priv fn Vm.step_listed(mut vm: Vm, i: Ins, base: u64, l: Loop) -> bool fails { Stop } {
+    // The general path counts as a native call.
+    if vm.depth >= vm.limits.native_depth { return false }
+    vm.safe_point()?
+    let v = UNDEF
+    let over = false
+    match vm.quick_step(l.it, l.next) {
+        .General => { return false }
+        .Over => { over = true; vm.stack[base + i.b.to_u64()] = UNDEF }
+        .One(x) => { v = x }
+        .Pair(x, y) => {
+            if vm.step_pair(i, base, x, y) { return true }
+            v = vm.new_array([x, y])?
+        }
+    }
+    vm.stack[base + i.a.to_u64()] = v
+    vm.stack[base + i.c.to_u64()] = Value.bool(over)
+    vm.run_ahead(base)
+    true
+}
+/// A step gave an array of x and y that only the pattern after it sees. Leave both where the pattern finds the values of an
+/// array literal, and go on in the pattern. False if something else follows, or a script could see the array.
+@inline(never)
+priv fn Vm.step_pair(mut vm: Vm, i: Ins, base: u64, x: Value, y: Value) -> bool {
+    if i.imm != 1 || !vm.hides_literals() { return false }
+    let last = vm.frames.len() - 1
+    let code = vm.frames[last].code.to_u64()
+    let after = vm.codes[code].ins[vm.frames[last].pc.to_u64() + 1]
+    if after.op != .JumpFalse || after.a != i.c { return false }
+    let at = vm.after_names(code, after.imm.to_u32().to_u64())
+    let open = vm.codes[code].ins[at]
+    if open.op != .IterOpen || open.b != i.a || open.c != 0 { return false }
+    for n in after.imm.to_u32().to_u64()..at { vm.load_misc(vm.codes[code].ins[n], base) }
+    vm.stack[base + i.a.to_u64()] = x
+    vm.stack[base + i.a.to_u64() + 1] = y
+    vm.stack[base + i.c.to_u64()] = FALSE
+    vm.set_loop(open, base, Loop { it: Value.int(i.a.to_i32()), next: Value.int(2 << 8) })
+    vm.frames[last].pc = at.to_u32()
+    vm.run_pattern(base)
     true
 }
 /// IterNext of for-in, as long as it finds the elements of a dense array.
@@ -247,9 +308,21 @@ priv fn Vm.step_array(mut vm: Vm, i: Ins, base: u64) -> bool {
 @inline
 fn Vm.run_ahead(mut vm: Vm, base: u64) {
     let f = vm.frames[vm.frames.len() - 1]
-    let i = vm.codes[f.code.to_u64()].ins[f.pc.to_u64() + 1]
-    if i.op == .JumpFalse { i = vm.codes[f.code.to_u64()].ins[i.imm.to_u32().to_u64()] }
-    if i.op is .IterNext | .IterOpen | .IterClose { vm.run_pattern(base) }
+    let code = f.code.to_u64()
+    let at = f.pc.to_u64() + 1
+    if vm.codes[code].ins[at].op == .JumpFalse { at = vm.codes[code].ins[at].imm.to_u32().to_u64() }
+    if vm.codes[code].ins[vm.after_names(code, at)].op is .IterNext | .IterOpen | .IterClose { vm.run_pattern(base) }
+}
+/// The first instruction from `at` on that does more than mark names as not ready, as a loop's head does before its pattern.
+@inline
+priv fn Vm.after_names(vm: Vm, code: u64, at: u64) -> u64 {
+    let n = at
+    while vm.codes[code].ins[n].op == .LoadMisc { n += 1 }
+    n
+}
+@inline
+priv fn Vm.load_misc(mut vm: Vm, i: Ins, base: u64) {
+    vm.stack[base + i.a.to_u64()] = Value { raw: (TAG_MISC << 48u64) | i.imm.to_u32().to_u64() }
 }
 /// The jumps here only lead forward or from a loop's head to its body, so this ends.
 @inline(never)
@@ -270,6 +343,7 @@ priv fn Vm.run_pattern(mut vm: Vm, base: u64) {
             .NewArray => vm.new_rest(i, vm.codes[code].ins[pc + 2], base)
             .IterOpen => vm.open_array(i, base)
             .Move => { vm.stack[base + i.a.to_u64()] = vm.stack[base + i.b.to_u64()]; true }
+            .LoadMisc => { vm.load_misc(i, base); true }
             .CellSet => { vm.heap.cells[vm.stack[base + i.a.to_u64()].id().to_u64()] = vm.stack[base + i.b.to_u64()]; true }
             .SetElem => vm.store_dense(i, base)
             .GlobalSet => vm.store_known(i, base)

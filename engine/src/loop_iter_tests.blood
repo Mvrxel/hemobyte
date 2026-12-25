@@ -429,6 +429,107 @@ test "loops, spreads and patterns over arrays that change match the protocol by 
     }
 }
 
+/// Loops whose head takes entries apart, over iterators of Maps, Sets and arrays that the body and the defaults change.
+priv const ENTRY_PATHS: str = r#"(function () {
+    const mapProto = Object.getPrototypeOf(new Map().entries()), setProto = Object.getPrototypeOf(new Set().entries());
+    const listProto = Object.getPrototypeOf([].values()), values = Array.prototype[Symbol.iterator];
+    const protos = [mapProto, setProto, listProto], nexts = protos.map(p => p.next);
+    const open = o => { const m = o[Symbol.iterator]; if (typeof m != 'function') throw new TypeError(); const it = Reflect.apply(m, o, []); return { it, step: it.next, over: false }; };
+    const one = s => { if (s.over) return; s.over = true; const x = Reflect.apply(s.step, s.it, []); if (x.done) return; const v = x.value; s.over = false; return v; };
+    const all = s => { const list = []; for (;;) { const v = one(s); if (s.over) return list; list.push(v); } };
+    const within = (o, f) => { const s = open(o); let stop; try { stop = f(s); } catch (e) { if (!s.over) try { s.it.return?.(); } catch { } throw e; } if (!s.over) s.it.return?.(); return stop; };
+    function entries(seed, way) {
+        let a = seed >>> 0;
+        const r = n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+        const log = [], key = () => { const k = r(12); return k < 4 ? k : k < 8 ? 'key' + k : k == 8 ? [k, 'in'] : k == 9 ? undefined : k / 8; };
+        const map = new Map(), set = new Set(), list = [];
+        for (let i = r(7); i > 0; i--) { map.set(key(), key()); set.add(key()); list.push(key()); }
+        if (r(9) == 0) delete list[r(5)];
+        const source = [() => map, () => map.entries(), () => map.keys(), () => map.values(), () => set, () => set.entries(), () => set.keys(),
+            () => list.entries(), () => list.entries(), () => list.keys(), () => list.values(), () => list][r(12)]();
+        // The next method of another kind of iterator refuses this one.
+        if (source.next && r(9) == 0) source.next = nexts[r(3)];
+        const wild = r(3) == 0;
+        const change = () => {
+            const what = r(wild ? 16 : 9), k = key(), p = r(3);
+            if (what == 0) map.delete(k); else if (what == 1) { if (map.size < 12) map.set(k, 'new'); } else if (what == 2) set.delete(k); else if (what == 3) { if (set.size < 12) set.add(k); }
+            else if (what == 4) { if (list.length < 12) list.push(k); } else if (what == 5) list.pop(); else if (what == 6 && r(4) == 0) { map.clear(); set.clear(); list.length = 0; }
+            else if (what == 9) protos[p].next = function () { log.push('next'); return Reflect.apply(nexts[p], this, []); };
+            else if (what == 10) protos[p].next = nexts[p];
+            else if (what == 11) protos[p].return = function () { log.push('return'); return {}; };
+            else if (what == 12) delete protos[p].return;
+            else if (what == 13) Array.prototype[Symbol.iterator] = function () { log.push('open'); return Reflect.apply(values, this, []); };
+            else if (what == 14) Array.prototype[Symbol.iterator] = values;
+        };
+        let turns = 0;
+        const stop = r(20);
+        const body = (...given) => { log.push(given.map(v => typeof v + String(v)).join('/')); change(); if (turns++ == stop) return true; if (turns > 15) throw 'long'; };
+        const poke = v => { log.push('poke'); change(); if (r(9) == 0) throw 'poked'; return v; };
+        // Every way of the same loop: as it is, through a variable, and by hand.
+        const forms = [
+            [() => { for (const [x, y] of source) if (body(x, y)) break; }, v => { const [x, y] = v; return body(x, y); }, s => { const x = one(s), y = one(s); return () => body(x, y); }],
+            [() => { let x, y; for ([x, y] of source) if (body(x, y)) break; else continue; }, v => { let x, y; [x, y] = v; return body(x, y); }, s => { const x = one(s), y = one(s); return () => body(x, y); }],
+            [() => { for (var [x] of source) if (body(x)) break; }, v => { var [x] = v; return body(x); }, s => { const x = one(s); return () => body(x); }],
+            [() => { for (const [, y, z = poke('z')] of source) if (body(y, z)) break; }, v => { const [, y, z = poke('z')] = v; return body(y, z); },
+                s => { one(s); const y = one(s); let z = one(s); if (z === undefined) z = poke('z'); return () => body(y, z); }],
+            [() => { for (const [x, ...rest] of source) if (body(x, rest.length, rest[0])) break; }, v => { const [x, ...rest] = v; return body(x, rest.length, rest[0]); },
+                s => { const x = one(s), rest = all(s); return () => body(x, rest.length, rest[0]); }],
+            [() => { for (const [x = poke('x'), y = poke('y')] of source) if (body(x, y)) break; }, v => { const [x = poke('x'), y = poke('y')] = v; return body(x, y); },
+                s => { let x = one(s); if (x === undefined) x = poke('x'); let y = one(s); if (y === undefined) y = poke('y'); return () => body(x, y); }],
+            [() => { for (const [x = y, y] of source) if (body(x, y)) break; }, v => { const [x = y, y] = v; return body(x, y); },
+                s => { const x = one(s); if (x === undefined) throw new ReferenceError(); const y = one(s); return () => body(x, y); }],
+            [() => { for (const [[x], y] of source) if (body(x, y)) break; }, v => { const [[x], y] = v; return body(x, y); },
+                s => { const x = within(one(s), one), y = one(s); return () => body(x, y); }],
+            [() => { for (const [x, y] of source) { const f = () => [x, y]; if (body(f()[0], f()[1])) break; } }, v => { const [x, y] = v; return body(x, y); }, s => { const x = one(s), y = one(s); return () => body(x, y); }],
+            [() => { const o = { set x(v) { poke(); this.y = v; } }; for ([o.x, o.z] of source) if (body(o.y, o.z)) break; }, v => { const o = { set x(v) { poke(); this.y = v; } }; [o.x, o.z] = v; return body(o.y, o.z); },
+                s => { const x = one(s); poke(); const z = one(s); return () => body(x, z); }],
+            [() => { function* g() { for (const [x = yield 'x', y] of source) yield [x, y]; } for (const v of g()) { if (v == 'x') log.push(v); else if (body(v[0], v[1])) break; } }, null, null],
+        ];
+        const form = forms[r(forms.length)], direct = r(6) == 0;
+        try {
+            if (direct) {
+                // A pattern over the iterator itself, which may be over before the pattern is.
+                let x, y, z;
+                for (let i = r(4); i > 0; i--) change();
+                if (way == 2) within(source, s => { x = one(s); y = one(s); if (y === undefined) y = poke('y'); one(s); z = one(s); });
+                else [x, y = poke('y'), , z] = source;
+                body(x, y, z);
+            } else if (way == 0) form[0]();
+            else if (way == 1) { if (!form[1]) form[0](); else for (const v of source) if (form[1](v)) break; }
+            else if (!form[2]) form[0]();
+            else within(source, s => { for (;;) { const v = one(s); if (s.over) return; if (within(v, form[2])()) return; } });
+            log.push('end');
+        } catch (e) { log.push('caught ' + (e.name ?? e)); }
+        finally { protos.forEach((p, i) => { p.next = nexts[i]; delete p.return; }); Array.prototype[Symbol.iterator] = values; }
+        // An iterator goes on where the loop left it, and one that was over stays so when its source grows.
+        list.push('last'); map.set('last', 1); set.add('last');
+        if (source.next) { delete source.next; const s = source.next(); log.push('then ' + s.done + String(s.value)); }
+        return log.join(' ');
+    }
+    return seed => { const a = entries(seed, 0); for (const way of [1, 2]) { const b = entries(seed, way); if (a !== b) return seed + ' ' + way + ': ' + a + ' | ' + b; } return true; };
+})()"#
+
+test "a pattern in the head of a loop takes entries apart as the protocol does" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let check = vm.eval(std.bytes.of_str(ENTRY_PATHS), "paths", false)?
+        vm.root(check)
+        for i in 0..10u64 {
+            let n = Value.num(((seed * 10 + i) % 0x1_0000_0000).to_f64())
+            let bytes = std.bytes.Bytes.new()
+            let v = vm.call(check, UNDEF, [n])?
+            if v != TRUE { vm.text(v).push_utf8(mut bytes) }
+            std.test.assert_eq("paths", bytes.to_str() ?? "?", "")
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+    }
+}
+
 /// Random arrays that a for-in body changes. Names may share strings, up to index 1023.
 priv const FOR_IN_PATHS: str = r#"(function () {
     function random(seed) {
