@@ -79,7 +79,7 @@ def generate(data):
         '/// Copyright © 2004-2025 Unicode, Inc. Unicode License v3: docs/unicode-license.txt.',
         'namespace hb\n',
         '/// QuickJS locales with a different row from their parent, in tag_lookup order.',
-        'const LIST_LOCALE_ROWS: str = r#"' + textwrap.fill(lookup, 110, break_on_hyphens=False) + '\n"#',
+        'const LIST_LOCALE_ROWS: str = apart(r#"' + textwrap.fill(lookup, 110, break_on_hyphens=False) + '\n"#)',
         f'const LIST_DEFAULT: u64 = {locales["en"]}\n',
         '/// Conjunction, disjunction, unit; long, short, narrow within each type.',
         table('LIST_STYLES', '[u16; 9]', [list(row) for row in rows], 2),

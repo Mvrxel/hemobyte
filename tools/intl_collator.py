@@ -157,7 +157,7 @@ def pack(value, width=4):
 
 def data_string(name, text):
     rows = '\n'.join(text[i:i+120] for i in range(0, len(text), 120))
-    return f'const {name}: str = r#"{rows}"#\n'
+    return f'const {name}: str = apart(r#"{rows}"#)\n'
 
 
 def generate(directory):

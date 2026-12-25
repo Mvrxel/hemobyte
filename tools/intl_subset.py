@@ -23,7 +23,7 @@ class Tables:
         self.text = (SOURCE / self.name).read_text(encoding='utf-8')
 
     def raw(self, name, replacement=None):
-        match = re.search(rf'const {name}: str = r#"(.*?)"#', self.text, re.S)
+        match = re.search(rf'const {name}: str = apart\(r#"(.*?)"#\)', self.text, re.S)
         if not match:
             raise ValueError(f'expected raw string {name}')
         if replacement is not None:

@@ -88,7 +88,7 @@ def generate(data):
     ]
     for loc in LOCALES:
         text = textwrap.fill(' '.join(labels(data[loc])), 110, break_on_hyphens=False, break_long_words=False)
-        lines.append(f'const DISPLAY_{loc.upper()}: str = r#"{text}\n"#\n')
+        lines.append(f'const DISPLAY_{loc.upper()}: str = apart(r#"{text}\n"#)\n')
     return '\n'.join(lines)
 
 

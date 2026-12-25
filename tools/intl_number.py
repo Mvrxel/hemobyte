@@ -131,9 +131,9 @@ def unit_data(directory):
         'namespace hb\n\n'
         f'const COMPOUND_UNITS: [str; {len(dedicated)}] = [{names}]\n\n'
         '/// Locale: short, narrow and long row offsets. Each row indexes SIMPLE_UNITS then COMPOUND_UNITS.\n'
-        f'const NUMBER_UNIT_LOCALES: str = r#"{index}"#\n\n'
+        f'const NUMBER_UNIT_LOCALES: str = apart(r#"{index}"#)\n\n'
         '/// Each unit has plural forms and a denominator pattern separated by |. 0 marks the number.\n'
-        f'const NUMBER_UNIT_DATA: str = r#"{data.decode()}"#\n')
+        f'const NUMBER_UNIT_DATA: str = apart(r#"{data.decode()}"#)\n')
 
 
 def table(values):
@@ -167,7 +167,7 @@ def layout(numbers, system, compact_id):
 def likely():
     """The likely subtags the engine looks up, from its generated tag tables."""
     text = (SOURCE / 'intl_tag_data.blood').read_text()
-    return dict(row.split(':') for row in re.search(r'TAG_LIKELY: str = r#"(.*?)"#', text, re.S)[1].split())
+    return dict(row.split(':') for row in re.search(r'TAG_LIKELY: str = apart\(r#"(.*?)"#', text, re.S)[1].split())
 
 
 def find(rows, subtags, name):
@@ -226,7 +226,7 @@ def currency_data(locales):
         '/// CLDR currencySpacing: the symbol and separator characters that can touch digits.',
         f'const CURRENCY_JOINED: str = {string("".join(sorted(joined)))}', '',
         '/// Locale: narrow symbol table | currency name table.',
-        f'const NUMBER_CURRENCY_LOCALES: str = r#"{"".join(index)}"#',
+        f'const NUMBER_CURRENCY_LOCALES: str = apart(r#"{"".join(index)}"#)',
     ]
     for constant, rows in [('NUMBER_NARROW_SYMBOLS', narrow), ('NUMBER_CURRENCY_NAMES', names)]:
         lines += ['', '/// Sorted code:value. _ is a space, ^ separates plural forms. Missing entries use the code.',
@@ -278,7 +278,7 @@ def main():
         '/// Sorted locale:currencies, then each numbering system that has symbols and its layout, the default system first.',
         '/// A locale is absent when its fallback has the same data.',
         '/// tag_lookup needs a separator after every entry, also the last.',
-        'const NUMBER_LOCALES: str = r#"',
+        'const NUMBER_LOCALES: str = apart(r#"',
     ]
     width = 0
     for entry in index:
@@ -288,7 +288,7 @@ def main():
         else:
             lines[-1] += ' ' + entry
             width += len(entry) + 1
-    lines.append('"#')
+    lines.append('"#)')
     lines[7:9] = [lines[7] + lines[8]]
     for comment, constant, values in (
         ('Eight symbols, the positive and negative decimal, percent, currency and accounting patterns, two group sizes and\n'

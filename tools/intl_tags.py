@@ -38,7 +38,7 @@ def table(name, entries):
             line = ''
         line = f'{line} {record}' if line else record
     lines.append(line)
-    return f'const {name}: str = r#"' + '\n'.join(lines) + '\n"#\n'
+    return f'const {name}: str = apart(r#"' + '\n'.join(lines) + '\n"#)\n'
 
 
 def generate(directory):
