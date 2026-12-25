@@ -594,8 +594,9 @@ fn Vm.store_item(mut vm: Vm, i: Ins, base: u64) -> bool {
     vm.heap.quick_store(vm.heap.objs[o.id().to_u64()].data.to_u64(), k.as_int().to_u32().to_u64(), vm.stack[base + i.c.to_u64()])
 }
 
-/// The key that a symbol or string spells, if finding it takes no work, or no key.
+/// The key that a symbol, a string or an index spells, if finding it takes no work, or no key.
 @inline fn Vm.known_key(vm: Vm, v: Value) -> Key {
+    if v.is_int() { return Key { raw: if v.as_int() < 0i32 { 0u32 } else { INDEX_BIT | v.as_int().to_u32() } } }
     if v.is_sym() { v.sym_key() } else { Key { raw: if v.is_str() { vm.heap.strs[v.id().to_u64()].key } else { 0u32 } } }
 }
 /// GetElem of a character of a string, of a name that a table has or a shared site remembers, or of an array element whose
@@ -616,7 +617,8 @@ fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let k = vm.known_key(key)
     if !o.is_obj() || k.raw == 0u32 { return false }
     let at = o.id().to_u64()
-    if k.raw >= INDEX_BIT {
+    if k.raw >= INDEX_BIT && vm.heap.objs[at].class != .Object {
+        if key.is_int() { return false }
         let v = vm.heap.dense_item(o.id(), (k.raw - INDEX_BIT).to_u64())
         if v == HOLE { return false }
         vm.stack[base + i.a.to_u64()] = v
@@ -625,7 +627,12 @@ fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let shape = vm.heap.objs[at].shape
     if vm.heap.shapes[shape.to_u64()].dictionary {
         let slot = vm.table_slot(at, k)
-        if slot == NO_ID || vm.heap.shapes[shape.to_u64()].flags[slot.to_u64()] & PF_ACCESSOR != 0u8 { return false }
+        if slot == NO_ID {
+            if !vm.table_lacks(o, k) { return false }
+            vm.stack[base + i.a.to_u64()] = UNDEF
+            return true
+        }
+        if vm.heap.shapes[shape.to_u64()].flags[slot.to_u64()] & PF_ACCESSOR != 0u8 { return false }
         vm.stack[base + i.a.to_u64()] = vm.heap.objs[at].slots[slot.to_u64()]
         return true
     }
@@ -639,12 +646,23 @@ fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     if vm.heap.objs[at].class != .Object || vm.heap.objs[at].flags & OF_MODULE != 0 { return NO_ID }
     vm.heap.shapes[vm.heap.objs[at].shape.to_u64()].slot(k)
 }
+/// Whether no object from the table o up has k, if every one of them keeps all it has in slots.
+fn Vm.table_lacks(vm: Vm, o: Value, k: Key) -> bool {
+    if vm.maybe_missing(k) { return false }
+    let at = o
+    while at.is_obj() {
+        let i = at.id().to_u64()
+        if vm.heap.objs[i].class != .Object || vm.heap.objs[i].flags & OF_MODULE != 0 || vm.heap.shapes[vm.heap.objs[i].shape.to_u64()].slot(k) != NO_ID { return false }
+        at = vm.proto_of(at.id())
+    }
+    true
+}
 /// SetElem of such a name.
 @inline(never)
 fn Vm.store_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.a.to_u64()]
     let k = vm.known_key(vm.stack[base + i.b.to_u64()])
-    if !o.is_obj() || k.raw == 0u32 || k.raw >= INDEX_BIT { return false }
+    if !vm.slot_name(o, k) { return false }
     let v = vm.stack[base + i.c.to_u64()]
     let at = o.id().to_u64()
     let shape = vm.heap.objs[at].shape
@@ -665,7 +683,7 @@ fn Vm.store_named(mut vm: Vm, i: Ins, base: u64) -> bool {
 fn Vm.has_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.c.to_u64()]
     let k = vm.known_key(vm.stack[base + i.b.to_u64()])
-    if !o.is_obj() || k.raw == 0u32 || k.raw >= INDEX_BIT { return false }
+    if !vm.slot_name(o, k) { return false }
     let shape = vm.heap.objs[o.id().to_u64()].shape
     let site = vm.sites[seen_site(shape, k)]
     if site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
