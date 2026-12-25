@@ -6,16 +6,17 @@ priv const SHOW_INDEX: u32 = 0x8000_0000
 
 /// Top-level strings print raw when `quote` is false; nested strings are always quoted.
 pub fn show(mut h: Heap, v: Value, quote: bool, mut out: std.bytes.Bytes) {
-    show_with_codes(mut h, [], v, quote, mut out)
+    show_with_codes(mut h, [], v, quote, mut out) { _, _, _ => [] }
 }
 
-/// A VM can also display a closure whose name is still only present in its code.
-fn show_with_codes(mut h: Heap, codes: [Code], v: Value, quote: bool, mut out: std.bytes.Bytes) {
+/// A VM can also display a closure whose name is still only present in its code. `shared` reads bytes a..b of a shared
+/// buffer, which belong to the host. Without them its elements are left out.
+fn show_with_codes(mut h: Heap, codes: [Code], v: Value, quote: bool, mut out: std.bytes.Bytes, shared: (u64, u64, u64) -> Vec<u8>) {
     if v.is_str() && !quote { h.text(v).push_utf8(mut out); return }
-    show_value(mut h, codes, v, [], mut out)
+    show_value(mut h, codes, shared, v, [], mut out)
 }
 
-priv fn show_value(mut h: Heap, codes: [Code], v: Value, path: [u32], mut out: std.bytes.Bytes) {
+priv fn show_value(mut h: Heap, codes: [Code], shared: (u64, u64, u64) -> Vec<u8>, v: Value, path: [u32], mut out: std.bytes.Bytes) {
     if v.is_int() {
         out.push_i64(v.as_int().to_i64())
     } else if v.is_double() {
@@ -37,9 +38,9 @@ priv fn show_value(mut h: Heap, codes: [Code], v: Value, path: [u32], mut out: s
         if path.len() == 2 {
             out.push_str("[${show_class(h, id.to_u64())}]")
         } else if path.len() == 1 {
-            show_object(mut h, codes, [path[0], id], mut out)
+            show_object(mut h, codes, shared, [path[0], id], mut out)
         } else {
-            show_object(mut h, codes, [id], mut out)
+            show_object(mut h, codes, shared, [id], mut out)
         }
     } else if v == TRUE { out.push_str("true") }
     else if v == FALSE { out.push_str("false") }
@@ -221,8 +222,16 @@ priv fn show_class(h: Heap, id: u64) -> str {
         return "Function"
     }
     if class == .Native || class == .Bound { return "Function" }
-    if class == .Proxy { return "Object" }
-    std.text.show(class).strip_prefix("Class.") ?? "Object"
+    let data = h.objs[id].data.to_u64()
+    match class {
+        .Proxy | .RawJSON => "Object"
+        .TypedArray => h.views[data].kind.typed_name()
+        .ArrayBuffer if h.buffers[data].shared => "SharedArrayBuffer"
+        // QuickJS quotes a name that is no identifier.
+        .Iterator => "\"${iterator_class(h.iters[data].kind)}\""
+        .Temporal => "\"${temporal_class(h.temporals[data].kind)}\""
+        _ => std.text.show(class).strip_prefix("Class.") ?? "Object"
+    }
 }
 
 priv fn show_more(count: u64, mut out: std.bytes.Bytes) {
@@ -251,7 +260,7 @@ priv fn show_dense_end(items: [Value]) -> Option<u64> {
     .Some(end)
 }
 
-priv fn show_indices(mut h: Heap, codes: [Code], data: u64, first: u64, base: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
+priv fn show_indices(mut h: Heap, codes: [Code], shared: (u64, u64, u64) -> Vec<u8>, data: u64, first: u64, base: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
     let count = base
     for i in first..h.arrays[data].len() {
         let item = h.arrays[data][i]
@@ -260,19 +269,19 @@ priv fn show_indices(mut h: Heap, codes: [Code], data: u64, first: u64, base: u6
             if count > 0 { out.push_str(", ") }
             out.push_str("$i: ")
             let value = h.element(item)
-            show_value(mut h, codes, value, path, mut out)
+            show_value(mut h, codes, shared, value, path, mut out)
         }
         count += 1
     }
     count
 }
 
-priv fn show_elements(mut h: Heap, codes: [Code], data: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
-    let end = show_dense_end(h.arrays[data]) ?? return show_indices(mut h, codes, data, 0, 0, path, mut out)
+priv fn show_elements(mut h: Heap, codes: [Code], shared: (u64, u64, u64) -> Vec<u8>, data: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
+    let end = show_dense_end(h.arrays[data]) ?? return show_indices(mut h, codes, shared, data, 0, 0, path, mut out)
     for i in 0..std.num.min(end, SHOW_ITEMS) {
         if i > 0 { out.push_str(", ") }
         let item = h.arrays[data][i]
-        show_value(mut h, codes, item, path, mut out)
+        show_value(mut h, codes, shared, item, path, mut out)
     }
     show_array_tail(end, h.arrays[data].len(), mut out)
     0
@@ -280,20 +289,20 @@ priv fn show_elements(mut h: Heap, codes: [Code], data: u64, path: [u32], mut ou
 
 // QuickJS skips the original dense Arguments prefix, but prints added indices.
 // The heap keeps no original argc, so length is a hint if JS has changed it.
-priv fn show_arguments(mut h: Heap, codes: [Code], id: u64, path: [u32], count: u64, mut out: std.bytes.Bytes) -> u64 {
+priv fn show_arguments(mut h: Heap, codes: [Code], shared: (u64, u64, u64) -> Vec<u8>, id: u64, path: [u32], count: u64, mut out: std.bytes.Bytes) -> u64 {
     let data = h.objs[id].data.to_u64()
     let first = h.arrays[data].len()
     if h.find_own(id.to_u32(), K_LENGTH) is .Some(p) && p.value.is_int() && p.value.as_int() >= 0 {
         first = std.num.min(first, p.value.as_int().to_u64())
     }
     if show_dense_end(h.arrays[data][..first]).is_none() { first = 0 }
-    show_indices(mut h, codes, data, first, count, path, mut out)
+    show_indices(mut h, codes, shared, data, first, count, path, mut out)
 }
 
 // A dictionary array stores length in slot zero. If only length forced it
 // out of dense storage, render the same prefix and holes as a short array.
 // Return the first slot still to print as an ordinary property.
-priv fn show_array_slots(mut h: Heap, codes: [Code], id: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
+priv fn show_array_slots(mut h: Heap, codes: [Code], shared: (u64, u64, u64) -> Vec<u8>, id: u64, path: [u32], mut out: std.bytes.Bytes) -> u64 {
     let length = show_data(mut h, codes, id, "length", 1)
     if !length.is_num() { return 0 }
     let shape = h.objs[id].shape.to_u64()
@@ -312,23 +321,53 @@ priv fn show_array_slots(mut h: Heap, codes: [Code], id: u64, path: [u32], mut o
     for i in 0..std.num.min(end, SHOW_ITEMS) {
         if i > 0 { out.push_str(", ") }
         let item = h.objs[id].slots[i + 1]
-        show_value(mut h, codes, item, path, mut out)
+        show_value(mut h, codes, shared, item, path, mut out)
     }
     show_array_tail(end, length.as_num().to_u64(), mut out)
     end + 1
 }
 
+priv fn show_typed(mut h: Heap, codes: [Code], shared: (u64, u64, u64) -> Vec<u8>, kind: ViewKind, range: ViewRange, mut out: std.bytes.Bytes) {
+    if range.len == 0 { return }
+    let end = range.from + std.num.min(range.len, SHOW_ITEMS) * kind.width()
+    let bytes = if h.buffers[range.buffer].backing is .Some(block) { shared(block, range.from, end) } else { h.buffers[range.buffer].bytes[range.from..end].to_vec() }
+    for i in 0..bytes.len() / kind.width() {
+        if i > 0 { out.push_str(", ") }
+        let bits = load_bits(bytes, i * kind.width(), kind, true)
+        // QuickJS leaves out the n of a BigInt here.
+        if kind == .BigInt64 { out.push_i64(bits.to_i64()) }
+        else if kind == .BigUint64 { out.push_u64(bits) }
+        else { show_value(mut h, codes, shared, h.element_value(kind, bits) ?? UNDEF, [], mut out) }
+    }
+    show_more(range.len, mut out)
+}
+
+/// The literal that String(regexp) gives. QuickJS lists the flags in this order, but it takes v from another bit, so it
+/// shows v for a pattern with named groups and never for one with the flag.
+priv fn show_regexp(mut h: Heap, data: u64, mut out: std.bytes.Bytes) {
+    let pattern = h.text(h.regexps[data].pattern)
+    // Compiling refuses a pattern long before its source would be too long for a string.
+    let source = rx_source(pattern) catch { Full {} => Text.Latin1([]) }
+    out.push_byte('/')
+    source.push_utf8(mut out)
+    out.push_byte('/')
+    let flags: [(u32, u8); 8] = [(RE_G, 'g'), (RE_I, 'i'), (RE_M, 'm'), (RE_S, 's'), (RE_U, 'u'), (RE_Y, 'y'), (RE_D, 'd'), (RE_V, 'v')]
+    for (flag, letter) in flags {
+        if h.matcher(data).flags & flag != 0 { out.push_byte(letter) }
+    }
+}
+
 // Entries and enumerable properties each have their own display limit.
-priv fn show_collection(mut h: Heap, codes: [Code], data: u64, map: bool, path: [u32], mut out: std.bytes.Bytes) {
+priv fn show_collection(mut h: Heap, codes: [Code], shared: (u64, u64, u64) -> Vec<u8>, data: u64, map: bool, path: [u32], mut out: std.bytes.Bytes) {
     let count: u64 = 0
     for i in 0..h.collections[data].entries.len() {
         let e = h.collections[data].entries[i]
         if e.key == HOLE { continue }
         if count > 0 { out.push_str(", ") }
-        show_value(mut h, codes, e.key, path, mut out)
+        show_value(mut h, codes, shared, e.key, path, mut out)
         if map {
             out.push_str(" => ")
-            show_value(mut h, codes, e.value, path, mut out)
+            show_value(mut h, codes, shared, e.value, path, mut out)
         }
         count += 1
         if count == SHOW_ITEMS { break }
@@ -336,15 +375,22 @@ priv fn show_collection(mut h: Heap, codes: [Code], data: u64, map: bool, path: 
     show_more(h.collections[data].size.to_u64(), mut out)
 }
 
-priv fn show_object(mut h: Heap, codes: [Code], path: [u32], mut out: std.bytes.Bytes) {
+priv fn show_object(mut h: Heap, codes: [Code], shared: (u64, u64, u64) -> Vec<u8>, path: [u32], mut out: std.bytes.Bytes) {
     let id = path[path.len() - 1].to_u64()
     let class = h.objs[id].class
     let shape = h.objs[id].shape.to_u64()
     let data = h.objs[id].data.to_u64()
     let collection = (class == .Map || class == .Set) && data != NO_ID
-    let labeled = class == .Error || class == .Function || class == .Native || class == .Bound
-    if labeled { show_label(mut h, codes, id, class == .Error, mut out) }
+    let date = if class == .Date { date_to_iso(h.cells[data].as_num()) } else { Option<Text>.None }
+    let labeled = class == .Error || class == .Function || class == .Native || class == .Bound || class == .RegExp || date.is_some()
+    // A typed array that its buffer no longer covers has no elements.
+    let none = ViewRange { buffer: 0, from: 0, len: 0 }
+    let range = if class == .TypedArray { h.view_range(Value { raw: (TAG_OBJ << 48u64) | id }) ?? none } else { none }
+    if date is .Some(text) { text.push_utf8(mut out) }
+    else if class == .RegExp { show_regexp(mut h, data, mut out) }
+    else if labeled { show_label(mut h, codes, id, class == .Error, mut out) }
     else if class == .Array { out.push_str("[ ") }
+    else if class == .TypedArray { out.push_str("${show_class(h, id)}(${range.len}) [ ") }
     else if collection { out.push_str("${show_class(h, id)}(${h.collections[data].size}) { ") }
     else {
         if class != .Object { out.push_str("${show_class(h, id)} ") }
@@ -354,9 +400,10 @@ priv fn show_object(mut h: Heap, codes: [Code], path: [u32], mut out: std.bytes.
     let count: u64 = 0
     let first: u64 = 0
     if class == .Array {
-        if h.arrays[data].is_empty() { first = show_array_slots(mut h, codes, id, path, mut out) }
-        else { count = show_elements(mut h, codes, data, path, mut out) }
-    } else if collection { show_collection(mut h, codes, data, class == .Map, path, mut out) }
+        if h.arrays[data].is_empty() { first = show_array_slots(mut h, codes, shared, id, path, mut out) }
+        else { count = show_elements(mut h, codes, shared, data, path, mut out) }
+    } else if class == .TypedArray { show_typed(mut h, codes, shared, h.views[data].kind, range, mut out) }
+    else if collection { show_collection(mut h, codes, shared, data, class == .Map, path, mut out) }
     // Shape order is insertion order, including numeric keys. own_keys would sort them.
     for i in first..h.shapes[shape].keys.len() {
         let k = h.shapes[shape].keys[i]
@@ -375,13 +422,13 @@ priv fn show_object(mut h: Heap, codes: [Code], path: [u32], mut out: std.bytes.
             else if get == UNDEF { out.push_str("[Setter]") }
             else { out.push_str("[Getter/Setter]") }
         } else {
-            show_value(mut h, codes, h.element(v), path, mut out)
+            show_value(mut h, codes, shared, h.element(v), path, mut out)
         }
     }
     if class == .Arguments && data != NO_ID && h.is_dense(id.to_u32()) {
-        count = show_arguments(mut h, codes, id, path, count, mut out)
+        count = show_arguments(mut h, codes, shared, id, path, count, mut out)
     }
     show_more(count, mut out)
-    if class == .Array { out.push_str(" ]") }
+    if class == .Array || class == .TypedArray { out.push_str(" ]") }
     else if !labeled || count != 0 { out.push_str(" }") }
 }

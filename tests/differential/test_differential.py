@@ -52,6 +52,7 @@ UPSTREAM = {
     "math_sum_precise.js": ["stdout"],
     "nested_frames.js": ["stdout"],
     "operator_positions.js": ["stdout"],
+    "print_objects.js": ["stdout"],
     "print_values.js": ["stdout"],
     "promise-keyed.js": ["stdout"],
     "promise-try-order.js": ["stdout"],

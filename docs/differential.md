@@ -95,6 +95,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `proxy_integrity.js` | Checks extensibility before listing keys for `isSealed` and `isFrozen` | Checks it after inspecting the descriptors |
 | `stack_overflow.js` | `InternalError` | `RangeError` |
 | `spread_failed_step.js` | A failing iterator step ends spread without calling `return` | Calls `return` |
+| `print_objects.js` | Prints regular expressions and dates as such, typed arrays with their elements, iterators by class | Uses `ToString` |
 | `print_values.js` | `print(-0)` gives `-0`, `print(1n)` gives `1n`, objects are inspected | Uses `ToString`, and stops at a NUL |
 | `dynamic-error-order.js` | Missing, invalid and unlinked imports reject between two chained promise callbacks | The second callback runs before all three rejection handlers |
 | `eval_completion.js` | An empty `catch` block completes an eval's `try` statement with `undefined`, as the specification says | Keeps the value from the `try` block |
