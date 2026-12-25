@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the Gregorian date tables from a local CLDR 48.0.0 installation.
+"""Generate the Gregorian date tables from a local installation of CLDR 48.2.0, the data of ICU 78.3.
 
-npm install --prefix build/cldr --ignore-scripts cldr-dates-full@48.0.0 \
-  cldr-core@48.0.0 cldr-numbers-full@48.0.0
+npm install --prefix build/cldr --ignore-scripts cldr-dates-full@48.2.0 \
+  cldr-core@48.2.0 cldr-numbers-full@48.2.0
 python3 tools/intl_datetime.py
 
 No network or system locale is consulted by the generator or the VM.
@@ -15,31 +15,30 @@ ROOT = Path(__file__).resolve().parents[1]
 CLDR = ROOT / 'build/cldr/node_modules'
 STYLES = ('full', 'long', 'medium', 'short')
 WIDTHS = ('abbreviated', 'wide', 'narrow')
-SKELETONS = ('yMd', 'yMMMd', 'yMEd', 'yMMMEd', 'Md', 'MMMd', 'MEd', 'MMMEd',
-             'yM', 'yMMM', 'y', 'M', 'MMM', 'd', 'Ed', 'E', 'Gy', 'GyMd', 'GyMMMd',
-             'H', 'Hm', 'Hms', 'h', 'hm', 'hms', 'ms', 'Bh', 'Bhm', 'Bhms',
-             'yMMMM', 'MMMMd', 'MMMMEd', 'GyMMM', 'GyMMMM', 'GyMMMMd')
+# ICU has a pattern for each of these fields alone, which CLDR leaves out.
+SINGLE = ('G', 'a', 'm', 's', 'v')
 
 
 def read(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def pattern(formats, key):
-    """'' when the locale has no pattern, or its long-month pattern only widens the month of the short one."""
-    value = formats.get(key, '')
-    short = formats.get(key.replace('MMMM', 'MMM'), '')
-    return '' if 'MMMM' in key and value.replace('MMMM', 'MMM') == short else value
+def skeletons(directories):
+    """Every set of fields for which a locale has a pattern, in ICU's order. No quarters, weeks, plurals or variants."""
+    keys = set(SINGLE)
+    for directory in directories:
+        cal = read(directory / 'ca-gregorian.json')['main'][directory.name]['dates']['calendars']['gregorian']
+        keys.update(key for key in cal['dateTimeFormats']['availableFormats'] if not re.search('[-QwW]', key))
+    return sorted(keys)
 
 
-def data(locale, rules):
+def data(locale, rules, keys):
     dates = CLDR / 'cldr-dates-full/main' / locale
     cal = read(dates / 'ca-gregorian.json')['main'][locale]['dates']['calendars']['gregorian']
     names = read(dates / 'timeZoneNames.json')['main'][locale]['dates']['timeZoneNames']
+    fields = read(dates / 'dateFields.json')['main'][locale]['dates']['fields']
     periods = cal['dayPeriods']['format']
-    # Patterns ask for the abbreviated AM and PM. This package has the root's Latin ones for Korean and Pashto,
-    # where the XML inherits the wide names, as ICU 78.3's data shows.
-    half = periods['wide' if locale.split('-')[0] in ('ko', 'ps') else 'abbreviated']
+    half = periods['abbreviated']
     utc = names['zone']['Etc']['UTC']
     formats = cal['dateTimeFormats']
     # The clock of the style patterns. A quoted h is text, as in fr-CA's HH 'h' mm.
@@ -48,14 +47,20 @@ def data(locale, rules):
            names['gmtFormat'], names['gmtZeroFormat'], utc['short']['standard'],
            utc.get('long', utc['short'])['standard'],
            formats['intervalFormats']['intervalFormatFallback'], half['am'], half['pm']]
-    for key in ('dateFormats', 'timeFormats', 'dateTimeFormats'):
-        row.extend(cal[key][style] for style in STYLES)
+    for table in (cal['dateFormats'], cal['timeFormats'], cal['dateTimeFormats-atTime']['standard']):
+        row.extend(table[style] for style in STYLES)
     for width in WIDTHS:
         row.extend(cal['months']['format'][width][str(i)] for i in range(1, 13))
         row.extend(cal['days']['format'][width][day] for day in ('sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'))
         era = cal['eras'][dict(abbreviated='eraAbbr', wide='eraNames', narrow='eraNarrow')[width]]
         row.extend([era['0'], era['1']])
-    row.extend(pattern(formats['availableFormats'], key) for key in SKELETONS)
+    row.extend(formats['availableFormats'].get(key, key if key in SINGLE else '') for key in keys)
+    # How a field joins a pattern that lacks it, and the name of the field there.
+    items = formats['appendItems']
+    assert all(items[key] == '{0} ({2}: {1})' for key in ('Month', 'Day', 'Hour', 'Minute', 'Second')), locale
+    assert items['Era'] == items['Year'], locale
+    row.extend(items[key] for key in ('Year', 'Day-Of-Week', 'Timezone'))
+    row.extend(fields[key]['displayName'] for key in ('month', 'day', 'minute', 'second'))
     # A rule may span midnight. Store the index of the localized label for
     # each half-hour, plus exact noon. Midnight uses the ordinary night label.
     rule = rules.get(locale, rules.get(locale.split('-')[0], {}))
@@ -75,11 +80,12 @@ def data(locale, rules):
     row.extend([''.join(mapping), str(len(keys))])
     for width in WIDTHS:
         row.extend(periods[width].get(key, periods['wide'].get(key, '')) for key in keys)
-    # Month names without a day, where they differ: Russian декабрь, but 5 декабря.
-    for width in WIDTHS:
-        alone = cal['months']['stand-alone'][width]
-        row.append('' if alone == cal['months']['format'][width] else ';'.join(alone[str(i)] for i in range(1, 13)))
-        assert row[-1].count(';') in (0, 11), locale
+    # Names that stand alone, where they differ: Russian декабрь, but 5 декабря.
+    for part, count in (('months', 12), ('days', 7)):
+        for width in WIDTHS:
+            alone = cal[part]['stand-alone'][width]
+            row.append('' if alone == cal[part]['format'][width] else ';'.join(alone.values()))
+            assert row[-1].count(';') in (0, count - 1), locale
     row = [v['_value'] if isinstance(v, dict) else v for v in row]
     assert all('|' not in value and '"#' not in value and '\n' not in value for value in row), locale
     return '|'.join(row)
@@ -87,18 +93,20 @@ def data(locale, rules):
 
 def main():
     for package in ('cldr-core', 'cldr-dates-full', 'cldr-numbers-full'):
-        if read(CLDR / package / 'package.json')['version'] != '48.0.0':
-            raise SystemExit(f'{package} must be 48.0.0')
+        if read(CLDR / package / 'package.json')['version'] != '48.2.0':
+            raise SystemExit(f'{package} must be 48.2.0')
     rules = read(CLDR / 'cldr-core/supplemental/dayPeriods.json')['supplemental']['dayPeriodRuleSet']
     rows, tags = {}, []
-    for directory in sorted((CLDR / 'cldr-dates-full/main').iterdir()):
-        row = data(directory.name, rules)
+    directories = sorted((CLDR / 'cldr-dates-full/main').iterdir())
+    keys = skeletons(directories)
+    for directory in directories:
+        row = data(directory.name, rules, keys)
         tags.append(f'{directory.name}:{rows.setdefault(row, len(rows))}')
-    lines = ['/// CLDR 48.0.0, generated by tools/intl_datetime.py. See docs/cldr-license.txt.',
+    lines = ['/// CLDR 48.2.0, generated by tools/intl_datetime.py. See docs/cldr-license.txt.',
              'namespace hb', '', 'const DTF_LOCALES: str = apart(r#"' + ' '.join(tags[:10])]
     lines.extend(' '.join(tags[i:i + 10]) for i in range(10, len(tags), 10))
-    lines.extend(['"#)', '', f'const DTF_SKELETONS: [str; {len(SKELETONS)}] = [' +
-                  ', '.join(map(json.dumps, SKELETONS)) + ']', '', f'const DTF_ROWS: [str; {len(rows)}] = ['])
+    lines.extend(['"#)', '', f'const DTF_SKELETONS: [str; {len(keys)}] = [' +
+                  ', '.join(map(json.dumps, keys)) + ']', '', f'const DTF_ROWS: [str; {len(rows)}] = ['])
     lines.extend(f'    r#"{row}"#,' for row in rows)
     lines.append(']')
     (ROOT / 'engine/src/intl_datetime_data.blood').write_text('\n'.join(lines) + '\n', encoding='utf-8')

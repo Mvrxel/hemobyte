@@ -10,6 +10,12 @@ priv const DTF_STYLE: [str; 5] = ["", "full", "long", "medium", "short"]
 priv const DTF_HOURS: [str; 4] = ["h11", "h12", "h23", "h24"]
 priv const DTF_BASE: [str; 5] = ["locale", "calendar", "numberingSystem", "timeZone", "hourCycle"]
 priv const DTF_TEXTS: Rows = Rows.of(DTF_ROWS)
+/// Where the patterns of DTF_SKELETONS begin in a row.
+priv const DTF_FIRST: u64 = 83
+/// The slots of a formatter's patterns for dates and for ranges, after the 13 widths.
+priv const DTF_KEPT: u64 = 21
+/// How CLDR adds a month, day, minute or second in every locale.
+priv const DTF_ITEM: str = "{0} ({2}: {1})"
 priv const DTF_CAL_TEXTS: Rows = Rows.of(DTF_CAL_ROWS)
 priv const DTF_ZONE_ID_TEXTS: Rows = Rows.of(DTF_ZONE_IDS)
 priv const DTF_ZONE_TEXTS: Rows = Rows.of(DTF_ZONE_NAMES)
@@ -23,11 +29,20 @@ fn intl_datetime_install(mut vm: Vm, _ctor: Value, proto: Value) fails { Stop } 
     vm.native(proto, "formatRangeToParts", 2, base | 6)?
 }
 
-priv fn dtf_row(base: str) -> u64 {
-    for name in intl_fallbacks(base) {
-        if tag_lookup(DTF_LOCALES, name) is .Some(id) { return std.num.parse_u64(id) ?? 0 }
+/// The name under which CLDR has a locale without extensions, and its row. A region goes with the script that ICU has an alias
+/// for, as in zh-Hant-HK, or else with the script of its language: zh-MY is zh-Hans-MY before it is zh.
+priv fn dtf_home(base: str) -> (str, u64) {
+    let names = intl_fallbacks(base)
+    if parse_intl_tag(base) is .Some(tag) && tag.script.is_empty() && !tag.territory.is_empty() && !(names.len() > 1 && names[1].ends_with("-${tag.territory}")) {
+        let own = IntlTag { language: tag.language.clone() }
+        own.maximize()
+        let _ = try names.insert(1, "${tag.language}-${own.script}-${tag.territory}")
     }
-    std.num.parse_u64(tag_lookup(DTF_LOCALES, "en") ?? "0") ?? 0
+    names.push("en")
+    for name in names {
+        if tag_lookup(DTF_LOCALES, name) is .Some(id) { return (name.clone(), std.num.parse_u64(id) ?? 0) }
+    }
+    ("en", 0)
 }
 
 priv fn dtf_half(cycle: str) -> bool { cycle == "h11" || cycle == "h12" }
@@ -46,21 +61,10 @@ priv fn dtf_supported(key: str, s: str) -> bool {
     intl_numbering_supported(s)
 }
 
-/// The hour cycles of a locale without extensions, preferred first. As in ICU, they come from CLDR's region data and not
-/// from the time pattern, and a region counts only if CLDR lists it with the language: zh-MY takes a 12-hour clock from
-/// zh-Hans-MY although it formats like zh, and de-US stays on the clock of de.
-priv fn dtf_hours(base: str) -> str {
-    let names: Vec<str> = []
-    if parse_intl_tag(base) is .Some(tag) && tag.script.is_empty() && !tag.territory.is_empty() {
-        let own = IntlTag { language: tag.language.clone() }
-        own.maximize()
-        names.push("${tag.language}-${own.script}-${tag.territory}")
-    }
-    for name in intl_fallbacks(base) { names.push(name.clone()) }
-    for name in names {
-        if name == "und" || tag_lookup(DTF_LOCALES, name).is_none() { continue }
-        if parse_intl_tag(name) is .Some(tag) { return tag.regional(LOCALE_HOURS, true) }
-    }
+/// The hour cycles of a name from dtf_home, preferred first. As in ICU, they come from CLDR's region data and not from the
+/// time pattern, and a region counts only if CLDR lists it with the language: de-US stays on the clock of de.
+priv fn dtf_hours(home: str) -> str {
+    if home != "und" && parse_intl_tag(home) is .Some(tag) { return tag.regional(LOCALE_HOURS, true) }
     tag_lookup(LOCALE_HOURS, "001") ?? "h23"
 }
 
@@ -68,10 +72,10 @@ priv fn dtf_hours(base: str) -> str {
 /// unsupported option leaves a supported extension in the resolved locale.
 priv fn dtf_locale(tags: [str], ca: str, hc: str, nu: str, hour12: Value) -> (str, str, str, str, u64) {
     let (base, ext) = intl_resolve(tags)
-    let row = dtf_row(base)
+    let (home, row) = dtf_home(base)
     let locale = base.clone()
     let extensions: Vec<str> = []
-    let hours = dtf_hours(base).split(",")
+    let hours = dtf_hours(home).split(",")
     let defaults = ["gregory", hours[0].clone(), intl_numbering_default(base)]
     let options = [ca.clone(), hc.clone(), nu.clone()]
     let keys = ["ca", "hc", "nu"]
@@ -184,6 +188,8 @@ priv fn Vm.dtf_create(mut vm: Vm, c: Call, usage: DtfUse) -> Value needs { hb.Ho
     let slots: Vec<Value> = [vm.intl_text(locale)?, vm.intl_text(ca)?, vm.intl_text(nu)?, zone, vm.intl_text(hc)?,
         Value.int(minutes), Value.int(row.to_i32()), UNDEF]
     for width in widths { slots.push(Value.int(width.to_i32())) }
+    slots.push(UNDEF)
+    slots.push(UNDEF)
     let obj = vm.new_intl(DTF, proto, slots)?
     vm.root(obj)
     obj
@@ -306,8 +312,22 @@ fn Vm.intl_temporal_locale(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails
 }
 
 priv struct DtfPattern {
-    row: Vec<str>, widths: [u8; 13], cycle: str, system: str, decimal: str, utc: bool, plain: bool
+    row: str, ends: Vec<u32>, widths: [u8; 13], cycle: str, system: str, decimal: str, utc: bool, plain: bool
     calendar: u8, names: Vec<str>, zone: Option<DtfZone> = .None
+    /// The hour keeps the locale's width, as V8 has it for Temporal objects and ranges.
+    own_hour: bool
+}
+
+/// Where the fields of a row end. Most calls read about ten of its two hundred fields.
+priv fn dtf_ends(row: str) -> Vec<u32> {
+    let ends: Vec<u32> = Vec.with_capacity(256)
+    for i in 0u64..row.len() { if row.byte(i) == '|' { ends.push(i.to_u32()) } }
+    ends.push(row.len().to_u32())
+    move ends
+}
+priv fn DtfPattern.at(p: DtfPattern, i: u64) -> view str {
+    let start = if i == 0 { 0u64 } else { p.ends[i - 1].to_u64() + 1 }
+    p.row[start..p.ends[i].to_u64()]
 }
 
 /// Each locale maps the non-Gregorian calendar IDs to deduplicated records:
@@ -327,101 +347,208 @@ priv fn dtf_calendar_names(locale: str, calendar: u8) -> Vec<str> {
     []
 }
 
-priv fn DtfPattern.skeleton(p: DtfPattern, key: str) -> str {
-    for i in 0u64..DTF_SKELETONS.len() {
-        if key == DTF_SKELETONS[i] { return p.row[83 + i].clone() }
-    }
-    ""
+/// The fields of a skeleton or a pattern in ICU's order: era, year, month, weekday, day, day period, hour, minute, second and time
+/// zone. Digits have positive kinds and names negative ones. The nearer two kinds are, the better one stands in for the other.
+@derive(Copy)
+priv struct DtfShape { fields: u64 = 0, kinds: [i16; 10] = [0; 10] }
+
+priv const DTF_DATE: u64 = 31
+priv const DTF_SHAPES: Vec<DtfShape> = dtf_shapes()
+
+@budget(max_steps: 10000000)
+priv fn dtf_shapes() -> Vec<DtfShape> {
+    let out: Vec<DtfShape> = []
+    for key in DTF_SKELETONS { out.push(DtfShape.of(key)) }
+    move out
 }
 
-priv fn DtfPattern.date_pattern(p: DtfPattern) -> str {
-    let w = p.widths
-    if w[11] != 0 && !p.names.is_empty() { return p.names[w[11].to_u64() - 1].clone() }
-    if w[11] != 0 { return p.row[7 + w[11].to_u64()].clone() }
-    if p.calendar >= CAL_CHINESE { w[1] = 0 }
-    let key = ""
-    if w[1] != 0 { key.push("G") }
-    if w[2] != 0 { key.push("y") }
-    if w[3] != 0 { key.push(if w[3] >= 3 { "MMM" } else { "M" }) }
-    if w[0] != 0 { key.push("E") }
-    if w[4] != 0 { key.push("d") }
-    if key == "y" && p.calendar >= CAL_CHINESE { return p.names[4].clone() }
-    if w[3] == 4 && p.names.is_empty() {
-        // The month's full name can change the words around it. With a day and a year, the long and full styles show how.
-        let long = match key {
-            "MMM" => "LLLL"
-            "yMMMd" => p.row[9].replace("dd", "d")
-            "yMMMEd" => p.row[8].replace("dd", "d")
-            _ => p.skeleton(key.replace("MMM", "MMMM"))
+/// The field of a letter and the kind of a run of n, with the distances of ICU's dtTypes.
+priv fn dtf_kind(c: u8, n: u64) -> (u64, i16) {
+    let digits = 256 + n.to_i16()
+    let names: i16 = if n == 4 { -260 } else if n == 5 { -257 } else { -259 }
+    match c {
+        'G' => (0, names)
+        'y' | 'Y' | 'u' | 'r' | 'U' => (1, digits)
+        'M' => (2, if n < 3 { digits } else { names })
+        'L' => (2, if n < 3 { digits + 16 } else { names - 16 })
+        'E' => (3, names)
+        'c' | 'e' => (3, if n < 3 { digits + 32 } else { names - 32 })
+        'd' => (4, digits)
+        'a' | 'b' => (5, names)
+        'B' => (5, names - 48)
+        'h' | 'K' => (6, digits)
+        'H' | 'k' => (6, digits + 160)
+        'm' => (7, digits)
+        's' => (8, digits)
+        'z' => (9, names)
+        _ => (9, names - 32)
+    }
+}
+
+/// The end of the piece of a pattern at i: a run of one letter, a quoted text, or the text up to the next of these.
+priv fn dtf_piece(pattern: str, i: u64) -> u64 {
+    let c = pattern.byte(i)
+    let end = i + 1
+    if c == 39 {
+        while end < pattern.len() && pattern.byte(end) != 39 { end += 1 }
+        return std.num.min(end + 1, pattern.len())
+    }
+    if std.text.is_ascii_alpha(c) { while end < pattern.len() && pattern.byte(end) == c { end += 1 } }
+    else { while end < pattern.len() && pattern.byte(end) != 39 && !std.text.is_ascii_alpha(pattern.byte(end)) { end += 1 } }
+    end
+}
+
+priv fn DtfShape.of(pattern: str) -> DtfShape {
+    let shape = DtfShape {}
+    let i = 0u64
+    while i < pattern.len() {
+        let end = dtf_piece(pattern, i)
+        if std.text.is_ascii_alpha(pattern.byte(i)) {
+            let (field, kind) = dtf_kind(pattern.byte(i), end - i)
+            shape.fields = shape.fields | 1u64 << field
+            shape.kinds[field] = kind
         }
-        if long != "" { return move long }
+        i = end
     }
-    let pattern = p.skeleton(key)
-    if pattern != "" || key == "" { return move pattern }
-    // Uncommon component sets have no exact skeleton. Keep the locale's
-    // ordinary month/day/year ordering, adding only the requested fields.
-    if w[0] != 0 { pattern.push("E") }
-    let fields: Vec<str> = []
-    let order = p.skeleton("yMd")
-    for i in 0u64..order.len() {
-        let c = order.byte(i)
-        if i != 0 && c == order.byte(i - 1) { continue }
-        if c == 'y' && w[2] != 0 { fields.push("y") }
-        if c == 'M' && w[3] != 0 { fields.push(if w[3] >= 3 { "MMM" } else { "M" }) }
-        if c == 'd' && w[4] != 0 { fields.push("d") }
-    }
-    if !fields.is_empty() {
-        if pattern != "" { pattern.push(", ") }
-        pattern.push(std.text.join(fields, if w[3] >= 3 { " " } else { "/" }))
-    }
-    if w[1] != 0 { if pattern != "" { pattern.push(" ") }; pattern.push("G") }
-    move pattern
+    if shape.kinds[6] != 0 { shape.clock(shape.kinds[6] < 400) }
+    shape
 }
 
-priv fn DtfPattern.time_pattern(p: DtfPattern) -> str {
-    let w = p.widths
+/// The same on a clock of 12 hours, which has AM and PM, or of 24, which has no day period.
+priv fn DtfShape.clock(mut shape: DtfShape, half: bool) {
+    shape.kinds[6] = 256 + (shape.kinds[6] & 15) + (if half { 0 } else { 160 })
+    if !half { shape.fields = shape.fields & ~32u64; shape.kinds[5] = 0 }
+    else if shape.kinds[5] == 0 { shape.fields = shape.fields | 32; shape.kinds[5] = -259 }
+}
+
+/// How badly a pattern of shape b suits these fields of a, and which of them it lacks.
+priv fn DtfShape.distance(a: DtfShape, fields: u64, b: DtfShape) -> (i32, u64) {
+    let lacks = fields & ~b.fields
+    let far = (b.fields & ~fields).popcount().to_i32() * 65536 + lacks.popcount().to_i32() * 4096
+    for i in 0u64..10 { if (fields & b.fields) >> i & 1 != 0 { far += (a.kinds[i] - b.kinds[i]).abs().to_i32() } }
+    (far, lacks)
+}
+
+/// The skeleton of this shape for which the locale has a pattern.
+priv fn DtfPattern.exact(p: DtfPattern, shape: DtfShape) -> Option<u64> {
+    for i in 0u64..DTF_SHAPES.len() {
+        if DTF_SHAPES[i].fields == shape.fields && DTF_SHAPES[i].kinds == shape.kinds && p.at(DTF_FIRST + i) != "" { return .Some(i) }
+    }
+    .None
+}
+
+/// The locale's pattern that suits these fields best, with the widths asked for, and the fields that it lacks.
+/// This and what follows is ICU's DateTimePatternGenerator, on which V8 and SpiderMonkey build.
+priv fn DtfPattern.nearest(p: DtfPattern, want: DtfShape, fields: u64) -> (str, u64) {
+    let asked = DtfShape { fields, kinds: want.kinds }
+    for i in 0u64..10 { if fields >> i & 1 == 0 { asked.kinds[i] = 0 } }
+    if p.exact(asked) is .Some(i) { return (p.adjust(p.at(DTF_FIRST + i), .Some(asked), want), 0) }
+    let (best, lacks) = (i32.MAX, 0u64)
+    let (pattern, shape): (str, Option<DtfShape>) = ("", .None)
+    // The first of equals wins. The styles come first, unless a skeleton has the same shape.
+    for i in 0u64..8 {
+        let style = p.at(8 + i / 2 + i % 2 * 4)
+        if i % 2 == 0 && !p.names.is_empty() { continue }
+        let own = DtfShape.of(style)
+        let (far, without) = asked.distance(fields, own)
+        if (far < best || far == best && lacks < without) && p.exact(own).is_none() {
+            best = far; lacks = without; pattern = style.to_owned()
+        }
+    }
+    for i in 0u64..DTF_SHAPES.len() {
+        if p.at(DTF_FIRST + i) == "" { continue }
+        let (far, without) = asked.distance(fields, DTF_SHAPES[i])
+        if far < best || far == best && lacks < without {
+            best = far; lacks = without; pattern = p.at(DTF_FIRST + i).to_owned(); shape = .Some(DTF_SHAPES[i])
+        }
+    }
+    (p.adjust(pattern, shape, want), lacks)
+}
+
+/// Give each field the width asked for. A skeleton that has this very width, or digits for a name, knows better.
+priv fn DtfPattern.adjust(p: DtfPattern, pattern: str, skeleton: Option<DtfShape>, want: DtfShape) -> str {
+    let out = ""
+    let i = 0u64
+    while i < pattern.len() {
+        let end = dtf_piece(pattern, i)
+        let c = pattern.byte(i)
+        if !std.text.is_ascii_alpha(c) { out.push(pattern[i..end]); i = end; continue }
+        let (field, kind) = dtf_kind(c, end - i)
+        let asked = want.kinds[field]
+        let n = end - i
+        // Minutes and seconds keep the locale's width, as in V8.
+        if asked != 0 && field != 7 && field != 8 && !(field == 6 && p.own_hour) {
+            let keep = if skeleton is .Some(own) { own.kinds[field] == asked || (kind > 0) != (asked > 0) } else { false }
+            if !keep { n = if asked == -257 { 5 } else { (asked.abs() & 15).to_u64() } }
+        }
+        let letter = if field == 5 && asked != 0 { if asked < -300 { "B" } else { "a" } } else { pattern[i..i + 1] }
+        for _ in 0u64..n { out.push(letter) }
+        i = end
+    }
+    move out
+}
+
+/// One pattern for all these fields. What the best one lacks is added to it, as in 2026 (day: 14).
+priv fn DtfPattern.complete(p: DtfPattern, want: DtfShape, fields: u64) -> str {
+    let (out, lacks) = p.nearest(want, fields)
+    while lacks != 0 {
+        let (more, left) = p.nearest(want, lacks)
+        if left == lacks { break }
+        let first = DTF_FIRST + DTF_SKELETONS.len()
+        let (item, name) = match 63 - (lacks & ~left).leading_zeros() {
+            0 | 1 => (p.at(first).to_owned(), "")
+            2 => (DTF_ITEM, p.at(first + 3).to_owned())
+            3 => (p.at(first + 1).to_owned(), "")
+            4 => (DTF_ITEM, p.at(first + 4).to_owned())
+            7 => (DTF_ITEM, p.at(first + 5).to_owned())
+            8 => (DTF_ITEM, p.at(first + 6).to_owned())
+            _ => (p.at(first + 2).to_owned(), "")
+        }
+        out = item.replace("{2}", "'${name.replace("'", "''")}'").replace("{0}", out).replace("{1}", more)
+        lacks = left
+    }
+    move out
+}
+
+priv fn DtfPattern.time_style(p: DtfPattern) -> str {
+    let style = p.widths[12].to_u64()
+    let pattern = p.at(if p.plain && style < 3 { 14u64 } else { 11 + style }).to_owned()
     let half = dtf_half(p.cycle)
-    let style = w[12].to_u64()
-    if style != 0 && half == dtf_half(p.row[0]) {
-        if p.plain && style < 3 { return p.row[14].clone() }
-        return p.row[11 + style].clone()
-    }
-    let hour = w[6] != 0 || style != 0
-    let minute = w[7] != 0 || style != 0
-    let second = w[8] != 0 || style != 0 && style != 4
-    let period = w[5] != 0 && (!hour || half)
-    let key = ""
-    if period { key.push("B") }
-    if hour { key.push(if half { "h" } else { "H" }) }
-    if minute { key.push("m") }
-    if second { key.push("s") }
-    let pattern = p.skeleton(key)
-    if pattern == "" {
-        if hour { pattern.push("H") }
-        if minute { if hour { pattern.push(":") }; pattern.push("m") }
-        if second { if hour || minute { pattern.push(":") }; pattern.push("s") }
-        if period || hour && half {
-            if pattern != "" { pattern.push(" ") }
-            pattern.push(if period { "B" } else { "a" })
-        }
-    }
-    if w[9] != 0 && !second { pattern.push("S") }
-    if w[10] != 0 || style != 0 && style <= 2 && !p.plain {
-        if pattern != "" { pattern.push(" ") }
-        pattern.push(if style == 1 { "zzzz" } else { "z" })
-    }
-    move pattern
+    if half == (p.at(0) == "h12") { return move pattern }
+    let shape = DtfShape.of(pattern)
+    shape.clock(half)
+    p.complete(shape, shape.fields)
 }
 
 priv fn DtfPattern.pattern(p: DtfPattern) -> str {
-    let date = p.date_pattern()
-    let time = p.time_pattern()
+    let w = p.widths
+    if p.calendar >= CAL_CHINESE { w[1] = 0 }
+    let zone = if w[10] == 0 { 0u8 } else if w[10] == 4 || w[10] == 7 || w[10] == 9 { 4 } else { 3 }
+    let skeleton = ""
+    for (letter, n) in [("G", w[1]), ("y", w[2]), ("M", w[3]), ("E", w[0]), ("d", w[4]), ("B", w[5]),
+                        (if dtf_half(p.cycle) { "h" } else { "H" }, w[6]), ("m", w[7]), ("s", w[8]), (if w[10] < 5 { "z" } else { "v" }, zone)] {
+        for _ in 0u8..n { skeleton.push(letter) }
+    }
+    let want = DtfShape.of(skeleton)
+    let dates = want.fields & DTF_DATE
+    let times = want.fields & ~DTF_DATE
+    if dates != 0 && times != 0 {
+        // Few have a pattern for both, such as the weekday and the hour.
+        for i in 0u64..DTF_SHAPES.len() {
+            if DTF_SHAPES[i].fields == want.fields && p.at(DTF_FIRST + i) != "" { return p.nearest(want, want.fields).0 }
+        }
+    }
+    let date = if w[11] != 0 { if p.names.is_empty() { p.at(7 + w[11].to_u64()).to_owned() } else { p.names[w[11].to_u64() - 1].clone() } }
+        else if dates == 0 { "" }
+        else if dates == 2 && p.calendar >= CAL_CHINESE { p.names[4].clone() }
+        else { p.complete(want, dates) }
+    let time = if w[12] != 0 { p.time_style() } else if times != 0 { p.complete(want, times) } else { "" }
+    if w[9] != 0 && w[8] == 0 { time.push("S") }
     if date == "" { return move time }
     if time == "" { return move date }
-    let style = p.widths[11].to_u64()
-    let join = p.row[if style == 0 { 18u64 } else { 15 + style }]
-    let with_date = std.text.join(join.split("{1}"), date)
-    std.text.join(with_date.split("{0}"), time)
+    // A date with the month's full name takes the longer join, as in 14 December at 09:00.
+    let join = if w[11] != 0 { w[11].to_u64() - 1 } else if w[3] == 4 { if w[0] != 0 { 0u64 } else { 1u64 } } else if w[3] == 3 { 2 } else { 3 }
+    p.at(16 + join).to_owned().replace("{1}", date).replace("{0}", time)
 }
 
 priv fn dtf_two(n: i32, pad: bool) -> str { if pad && n < 10 { "0$n" } else { "$n" } }
@@ -460,36 +587,38 @@ priv fn DtfZone.label(z: DtfZone, ms: i64, offset: i64, generic: bool, long: boo
 priv fn DtfPattern.zone_name(p: DtfPattern, f: IsoDateTime, offset: i64, count: u64) -> str {
     let width = p.widths[10]
     let long = width == 4 || width == 7 || width == 9 || count >= 4
-    if p.utc && width < 6 { return p.row[if long { 4u64 } else { 3u64 }].clone() }
+    if p.utc && width < 6 { return p.at(if long { 4u64 } else { 3u64 }).to_owned() }
     if !p.utc && p.zone is .Some(zone) && width != 6 && width != 7 {
         let label = zone.label(iso_epoch(f, offset).0, offset, width >= 8, long)
         if label != "" { return move label }
     }
-    if offset == 0 { return p.row[2].clone() }
+    if offset == 0 { return p.at(2).to_owned() }
     let minutes = (offset.abs() / 60000000000).to_i32()
     let sign = if offset < 0 { "-" } else { "+" }
     let value = dtf_two(minutes / 60, long)
     if long || minutes % 60 != 0 { value.push(":${dtf_two(minutes % 60, true)}") }
-    p.row[1].replace("{0}", "$sign${intl_map_digits(p.system, value)}")
+    p.at(1).to_owned().replace("{0}", "$sign${intl_map_digits(p.system, value)}")
 }
 
 priv fn DtfPattern.period(p: DtfPattern, f: IsoDateTime) -> str {
     let index = if iso_time_ns(f) == T_DAY_NS / 2 { 48u64 } else { (f.hour * 2 + f.minute / 30).to_u64() }
-    let key = (p.row[118].byte(index) - 'A').to_u64()
-    let width = p.widths[5]
-    let base = if width == 4 { 1u64 } else if width == 5 { 2u64 } else { 0u64 }
-    p.row[120 + (std.num.parse_u64(p.row[119]) ?? 0) * base + key].clone()
+    let first = DTF_FIRST + DTF_SKELETONS.len() + 7
+    let key = (p.at(first).byte(index) - 'A').to_u64()
+    p.at(first + 2 + (std.num.parse_u64(p.at(first + 1)) ?? 0) * dtf_name_width(p.widths[5].to_u64()) + key).to_owned()
 }
 
-priv fn dtf_name_width(width: u8, count: u64) -> u64 {
-    let size = if width == 0 { count } else { width.to_u64() }
-    if size == 4 { 1 } else if size == 5 { 2 } else { 0 }
+priv fn dtf_name_width(size: u64) -> u64 { if size == 4 { 1 } else if size == 5 { 2 } else { 0 } }
+
+/// A name for a month or weekday that stands alone, if the locale has another one there. The last fields of a row hold these.
+priv fn DtfPattern.alone(p: DtfPattern, from_end: u64, i: u64) -> Option<str> {
+    let names = p.at(p.ends.len() - from_end).to_owned()
+    if names == "" { .None } else { .Some(names.split(";")[i].clone()) }
 }
 
 priv fn DtfPattern.era_name(p: DtfPattern, era: str, size: u64) -> str {
-    let width = dtf_name_width(p.widths[1], size)
+    let width = dtf_name_width(size)
     if era == "ce" || era == "bce" {
-        return p.row[20 + 21 * width + (if era == "bce" { 19u64 } else { 20u64 })].clone()
+        return p.at(20 + 21 * width + (if era == "bce" { 19u64 } else { 20u64 })).to_owned()
     }
     let index = match era {
         "taisho" | "roc" | "bh" => 1u64
@@ -503,20 +632,19 @@ priv fn DtfPattern.era_name(p: DtfPattern, era: str, size: u64) -> str {
 }
 
 priv fn DtfPattern.month_name(p: DtfPattern, date: CalDate, size: u64, alone: bool) -> str {
-    let width = dtf_name_width(p.widths[3], size)
+    let width = dtf_name_width(size)
     let code = date.code()
     let month = code.abs().to_u64()
-    let pad = p.widths[3] == 2 || size == 2
     if p.calendar == CAL_HEBREW {
         // CLDR reserves slot 6 for Adar I even in years with no intercalation.
         let slot = if code == -5 { 6u64 } else if code == 6 && date.info.leap { 14u64 }
             else if code >= 6 { month + 1 } else { month }
         return p.names[9 + 14 * width + slot - 1].clone()
     }
-    let name = if size < 3 { intl_map_digits(p.system, dtf_two(code.abs(), pad)) }
+    let name = if size < 3 { intl_map_digits(p.system, dtf_two(code.abs(), size == 2)) }
         else if p.names.is_empty() {
-            let names = p.row[p.row.len() - 3 + width]
-            if alone && names != "" { names.split(";")[month - 1].clone() } else { p.row[20 + 21 * width + month - 1].clone() }
+            let own: Option<str> = if alone { p.alone(6 - width, month - 1) } else { .None }
+            own ?? p.at(20 + 21 * width + month - 1).to_owned()
         }
         else { p.names[9 + 14 * width + month - 1].clone() }
     if code >= 0 { return move name }
@@ -532,7 +660,6 @@ priv fn DtfPattern.fraction(p: DtfPattern, f: IsoDateTime) -> str {
 priv struct DtfPart { kind: str, text: str, source: str = "shared" }
 
 priv fn DtfPattern.field(p: DtfPattern, f: IsoDateTime, date: CalDate, offset: i64, c: u8, size: u64) -> DtfPart {
-    let w = p.widths
     let kind = ""
     let text = ""
     let n = 0i32
@@ -554,27 +681,27 @@ priv fn DtfPattern.field(p: DtfPattern, f: IsoDateTime, date: CalDate, offset: i
                 kind = "year"
                 n = cal_era(f.calendar, date).1
             }
-            pad = w[2] == 2 || w[2] == 0 && size == 2
             if pad { n = n.abs() % 100 }
         }
         'M' | 'L' => { kind = "month"; text = p.month_name(date, size, c == 'L') }
-        'd' => { kind = "day"; n = date.day; pad = pad || w[4] == 2 }
+        'd' => { kind = "day"; n = date.day }
         'E' | 'e' | 'c' => {
             kind = "weekday"
             let day = (iso_days(f) + 4).rem_floor(7).to_u64()
-            text = p.row[20 + 21 * dtf_name_width(w[0], size) + 12 + day].clone()
+            let width = dtf_name_width(size)
+            let own: Option<str> = if c == 'c' { p.alone(3 - width, day) } else { .None }
+            text = own ?? p.at(20 + 21 * width + 12 + day).to_owned()
         }
         'h' | 'H' | 'k' | 'K' => {
             kind = "hour"
             n = if dtf_half(p.cycle) { f.hour % 12 } else { f.hour }
             if n == 0 && p.cycle == "h12" { n = 12 }
             if n == 0 && p.cycle == "h24" { n = 24 }
-            pad = w[6] == 2 || size == 2 && (w[6] == 0 || w[7] != 0)
         }
-        'm' => { kind = "minute"; n = f.minute; pad = pad || w[7] == 2 }
-        's' => { kind = "second"; n = f.second; pad = pad || w[8] == 2 }
+        'm' => { kind = "minute"; n = f.minute }
+        's' => { kind = "second"; n = f.second }
         'S' => { kind = "fractionalSecond"; text = p.fraction(f) }
-        'a' | 'b' => { kind = "dayPeriod"; text = p.row[if f.hour < 12 { 6u64 } else { 7u64 }].clone() }
+        'a' | 'b' => { kind = "dayPeriod"; text = p.at(if f.hour < 12 { 6u64 } else { 7u64 }).to_owned() }
         'B' => { kind = "dayPeriod"; text = p.period(f) }
         _ => { kind = "timeZoneName"; text = p.zone_name(f, offset, size) }
     }
@@ -620,9 +747,15 @@ priv fn DtfPattern.render(p: DtfPattern, pattern: str, f: IsoDateTime, date: Cal
     move out
 }
 
-priv fn dtf_range(p: DtfPattern, a: [DtfPart], b: [DtfPart]) -> Vec<DtfPart> {
+/// The first part in which two dates with the same pattern differ.
+priv fn dtf_differ(a: [DtfPart], b: [DtfPart]) -> u64 {
     let first = 0u64
     while first < a.len() && a[first].text == b[first].text { first += 1 }
+    first
+}
+
+priv fn dtf_range(p: DtfPattern, a: [DtfPart], b: [DtfPart]) -> Vec<DtfPart> {
+    let first = dtf_differ(a, b)
     if first == a.len() { return a.to_vec() }
     let end = a.len()
     // Written-month dates share their enclosing year and, when possible,
@@ -644,7 +777,7 @@ priv fn dtf_range(p: DtfPattern, a: [DtfPart], b: [DtfPart]) -> Vec<DtfPart> {
     }
     let out = a[0..end].to_vec()
     for i in first..end { out[i].source = "startRange" }
-    let sep = std.text.join(p.row[5].split("{0}"), "")
+    let sep = std.text.join(p.at(5).to_owned().split("{0}"), "")
     out.push(DtfPart { kind: "literal", text: std.text.join(sep.split("{1}"), "") })
     for i in first..b.len() {
         let part = b[i].clone()
@@ -699,6 +832,21 @@ priv fn Vm.dtf_render(mut vm: Vm, input: DtfInput, zone: Value, offset: i64, p: 
     p.render(pattern, local, date, ns)
 }
 
+/// The pattern of a formatter, which keeps it unless it formats only once or for a Temporal object.
+priv fn Vm.dtf_pattern(mut vm: Vm, obj: Value, p: DtfPattern, locale: str, once: bool) -> str needs { hb.Host } fails { Stop } {
+    let slot = if p.own_hour { DTF_KEPT + 1 } else { DTF_KEPT }
+    let kept = if once { UNDEF } else { vm.intl_slot(obj, DTF, slot)? }
+    let pattern = if kept != UNDEF { vm.intl_string(kept)? } else { p.pattern() }
+    if !once && kept == UNDEF {
+        let text = vm.intl_text(pattern)?
+        vm.intl_put(obj, DTF, slot, text)?
+    }
+    // Component patterns use an ordinary space beside AM/PM, as in QuickJS and browsers.
+    // As in QuickJS, en-US and the styles keep CLDR's narrow no-break space.
+    if p.widths[12] == 0 && locale != "en-US" { pattern = pattern.replace("\u{202f}", " ") }
+    move pattern
+}
+
 priv fn Vm.dtf_format(mut vm: Vm, obj: Value, index: u8, a: DtfInput, b: DtfInput) -> Value needs { hb.Host } fails { Stop } {
     let ca = vm.intl_slot(obj, DTF, 1)?
     let calendar = cal_identifier(vm.text(ca)) ?? CAL_GREGORY
@@ -716,19 +864,26 @@ priv fn Vm.dtf_format(mut vm: Vm, obj: Value, index: u8, a: DtfInput, b: DtfInpu
     let id = vm.intl_slot(obj, DTF, 6)?.as_int().to_u64()
     let utc = zone_fixed(vm.text(zone)) && offset == 0 && vm.text(zone).unit(0) != '+' && vm.text(zone).unit(0) != '-'
     let decimal = intl_decimal_separator(locale, system)
-    let p = DtfPattern { row: DTF_TEXTS.row(id).split("|"), widths, cycle: move cycle, system: move system,
+    let p = DtfPattern { row: DTF_TEXTS.row(id).to_owned(), ends: dtf_ends(DTF_TEXTS.row(id)), widths, cycle: move cycle, system: move system,
         decimal: move decimal, utc, plain: a.kind != 0 && a.kind != T_INSTANT,
-        calendar, names: dtf_calendar_names(locale, calendar) }
+        calendar, names: dtf_calendar_names(locale, calendar),
+        own_hour: (a.kind != 0 || index >= 5) && (widths[6] != 0 || widths[12] != 0) }
     if !zone_fixed(vm.text(zone)) && (widths[10] != 0 || widths[12] == 1 || widths[12] == 2) {
         p.zone = dtf_zone(locale, vm.text(zone))
         if p.zone is .Some(z) { p.utc = ZONE_NAMES.row(TZ_PRIMARY[z.index].to_u64()) == "UTC" }
     }
-    let pattern = p.pattern()
-    // Component patterns use an ordinary space beside AM/PM, as in QuickJS and browsers.
-    // As in QuickJS, en-US and the styles keep CLDR's narrow no-break space.
-    if widths[12] == 0 && locale != "en-US" { pattern = pattern.replace("\u{202f}", " ") }
+    // A locale method uses its formatter only once.
+    let once = a.kind != 0 || index == 3 && vm.intl_slot(obj, DTF, 7)? == UNDEF
+    let pattern = vm.dtf_pattern(obj, p, locale, once)?
     let parts = vm.dtf_render(a, zone, offset, p, pattern)?
     if index < 5 { return vm.dtf_output(parts, index)? }
     let other = vm.dtf_render(b, zone, offset, p, pattern)?
+    if a.kind == 0 && p.own_hour && dtf_differ(parts, other) == parts.len() {
+        // Two ends with the same text are written as one date.
+        p.own_hour = false
+        pattern = vm.dtf_pattern(obj, p, locale, once)?
+        parts = vm.dtf_render(a, zone, offset, p, pattern)?
+        return vm.dtf_output(parts, index)?
+    }
     vm.dtf_output(dtf_range(p, parts, other), index)?
 }
