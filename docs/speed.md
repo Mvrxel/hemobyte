@@ -51,7 +51,7 @@ When two rounds in a row gain under 2% and the target is not met, stop tuning. R
 - The engine never looks at which program it is running. Every optimization is general.
 - Numbers stay IEEE-754 doubles with exact JavaScript semantics.
 - Tests are never weakened, skipped or reclassified to improve a number.
-- Compare each fast path with the generic path it replaces on generated operands, using `blood test --fuzz`. A specialized instruction lands only with that test.
+- Compare each fast path with the generic path it replaces on generated operands. A specialized instruction lands only with that test. Commit it as a `(seed: u64)` test that draws from `std.tape.fresh(seed)`, and run it over a few thousand seeds with `--seeds 0:3000` before sending the patch. A test that takes a `std.Tape` works with `blood test --fuzz`, but the gate's native run refuses it and exits 2.
 - Code taken or translated from QuickJS keeps its MIT notice.
 - The CLI, the Blood, C and Python embedding APIs and the agent-task harness keep working.
 - Prefer removing work to speeding it up.
