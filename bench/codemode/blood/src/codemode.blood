@@ -1,0 +1,354 @@
+/// Runs agent scripts through hb.AgentRun, without the C adapter. It takes the options and task files of
+/// bench/codemode/host/main.c, answers calls in the same order and prints the same lines.
+namespace codemode
+
+priv struct Broken { message: str }
+
+priv struct Expected { tool: u32, reject: bool, args: str, reply: Vec<u8> }
+priv struct Task {
+    name: str, source: Vec<u8>, input: Vec<u8>, answer: str
+    tools: Vec<hb.AgentTool>, sync: Vec<bool>, calls: Vec<Expected>
+}
+
+// A task file is a list of numbers and of texts, each text with its length before it.
+priv struct Reader { bytes: Vec<u8>, at: u64 = 0 }
+priv fn Reader.number(mut r: Reader) -> u64 {
+    let n = 0u64
+    while r.bytes[r.at] != '\n' { n = n * 10 + (r.bytes[r.at] - '0').to_u64(); r.at += 1 }
+    r.at += 1
+    n
+}
+priv fn Reader.data(mut r: Reader) -> Vec<u8> {
+    let n = r.number()
+    let from = r.at
+    r.at += n + 1
+    r.bytes[from..from + n].to_vec()
+}
+priv fn Reader.text(mut r: Reader) -> str { std.text.from_utf8_lossy(r.data()) }
+
+priv fn Task.read(move bytes: Vec<u8>) -> Task {
+    let r = Reader { bytes: move bytes }
+    let name = r.text()
+    let source = r.data()
+    let input = r.data()
+    let answer = r.text()
+    let task = Task { name: move name, source: move source, input: move input, answer: move answer, tools: [], sync: [], calls: [] }
+    for id in 0..r.number() {
+        task.sync.push(r.number() != 0)
+        task.tools.push(hb.AgentTool { name: r.text(), id: id.to_u32(), length: 1 })
+    }
+    for _ in 0..r.number() {
+        let tool = r.number().to_u32()
+        let reject = r.number() != 0
+        let args = r.text()
+        task.calls.push(Expected { tool, reject, args: move args, reply: r.data() })
+    }
+    move task
+}
+
+/// What one task may use, beyond the memory and steps of the command line. The C host's own maxima are lower.
+priv const DATA: hb.DataLimits = hb.DataLimits { nodes: 1_000_000, bytes: 16_777_216, depth: 64 }
+priv const MAX_CALLS: u32 = 1000
+
+/// Every run of a prepared program starts in a copy of its realm and imports a script that no run had before.
+priv const LOADER: str = "export default async input => (await import('./script.mjs')).default(input);"
+
+priv struct Request { ticket: hb.HostTicket, tool: u32, args: str }
+priv service Desk {
+    fn take() -> Vec<Request>
+    fn open_script(source: Vec<u8>)
+    fn begin_sync()
+    /// Every run is stopped once the clock passes this. Zero never stops one.
+    fn stop_at(ns: u64)
+}
+
+priv layer Tools(task: Task): hb.Host, Desk needs { std.sys.Clock } {
+    let queue: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new(Vec.new<Request>())
+    let script: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new(Vec.new<u8>())
+    let sync_calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let deadline: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn cancelled() -> bool { let at = deadline.load(.Relaxed); at != 0 && std.sys.Clock.now() > at }
+    fn stop_at(ns: u64) { deadline.store(ns, .Relaxed) }
+    fn take() -> Vec<Request> { queue.with { mut q => std.mem.take(mut q) } }
+    fn open_script(source: Vec<u8>) { script.with { mut s => s = source.clone() } }
+    fn begin_sync() { sync_calls.store(0, .Relaxed) }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(specifier: str, _referrer: str) -> Option<Vec<u8>> {
+        if specifier == "./script.mjs" { .Some(script.with { mut s => s.clone() }) } else { .None }
+    }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let args = vm.snapshot_args(c, DATA)?
+        let text = if args.is_empty() { "" } else { args[0].encode() }
+        if !task.sync[id.to_u64()] {
+            let (promise, ticket) = vm.host_pending()?
+            queue.with { mut q => q.push(Request { ticket, tool: id, args: text.clone() }) }
+            return promise
+        }
+        let i = sync_calls.fetch_add(1, .Relaxed)
+        if i >= task.calls.len() || task.calls[i].args != text { fail vm.error(.Type, "unexpected call") }
+        let value = std.json.Value.parse_bytes(task.calls[i].reply) catch { _ => fail hb.Stop.Halt(.Internal) }
+        vm.import_data(value, DATA)?
+    }
+}
+
+priv struct Open { ticket: hb.HostTicket, call: u64 }
+priv struct Flight { run: hb.AgentRun, made: u64 = 0, open: Vec<Open> = [] }
+/// `program` holds one prepared program, or none.
+priv struct Engine { limits: hb.Limits, program: Vec<hb.AgentProgram> = [], runs: u32 = 0 }
+
+priv fn module_text(source: [u8]) -> Vec<u8> {
+    let text = Vec.with_capacity<u8>(source.len() + 16)
+    for b in b"export default " { text.push(b) }
+    for i in 0..source.len() { text.push(source[i]) }
+    move text
+}
+
+priv fn Engine.begin(mut e: Engine, task: Task, source: [u8]) -> Flight needs { hb.Host, Desk } fails { Broken } {
+    let input = std.json.Value.parse_bytes(task.input) catch { _ => fail Broken { message: "the input is not JSON" } }
+    Desk.begin_sync()
+    let text = module_text(source)
+    if e.program.len() != 0 {
+        Desk.open_script(text)
+        return Flight { run: e.program[0].start_module(MAX_CALLS, input, DATA) }
+    }
+    Flight { run: hb.AgentRun.start_module(e.limits, MAX_CALLS, task.tools, move text, "task.js", "default", input, DATA) }
+}
+
+/// Take the run to where it waits, or to its end.
+priv fn Flight.settle(mut f: Flight, task: Task) needs { hb.Host, Desk } fails { Broken } {
+    while f.run.state() is .Ready { f.run.pump(16) }
+    for request in move Desk.take() {
+        if f.made >= task.calls.len() { fail Broken { message: "${task.name}: more calls than expected" } }
+        if task.calls[f.made].tool != request.tool || task.calls[f.made].args != request.args {
+            fail Broken { message: "${task.name}: call ${f.made} is ${request.args}, expected ${task.calls[f.made].args}" }
+        }
+        f.open.push(Open { ticket: request.ticket, call: f.made })
+        f.made += 1
+    }
+}
+
+priv fn Flight.answer(mut f: Flight, task: Task) needs { hb.Host } fails { Broken } {
+    if f.open.is_empty() { fail Broken { message: "${task.name}: waits for nothing" } }
+    let open = f.open.swap_remove((f.made * 7 + 3) % f.open.len()) catch { _ => fail Broken { message: "no call" } }
+    let value = std.json.Value.parse_bytes(task.calls[open.call].reply) catch { _ => fail Broken { message: "the reply is not JSON" } }
+    let reject = task.calls[open.call].reject
+    let settled = try f.run.settle(open.ticket) { mut vm => try {
+        let v = vm.import_data(value, DATA)?
+        if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
+    } }
+    if settled.is_err() { fail Broken { message: "${task.name}: a ticket is stale" } }
+}
+
+priv fn failure_text(run: hb.AgentRun) -> str {
+    if run.failure() is .Some(f) { f.message.clone() } else { "no reason" }
+}
+
+priv fn kind_name(kind: hb.AgentFailureKind) -> str {
+    match kind {
+        .Syntax => "syntax", .Unsupported => "unsupported", .Guest => "guest", .Engine => "engine"
+        .Limit => "limit", .Cancelled => "cancelled", .Stalled => "stalled"
+    }
+}
+
+/// The answer as JSON, or why it is not plain data.
+priv fn read_answer(mut vm: hb.Vm, value: hb.Value) -> Result<str, str> {
+    match try vm.snapshot_data(value, DATA) {
+        .Ok(data) => .Ok(data.encode())
+        .Err(.Throw(e)) => .Err(vm.describe(.Thrown(e)))
+        .Err(.Halt(h)) => .Err(vm.describe(.Halted(h)))
+    }
+}
+
+priv fn Engine.finish(mut e: Engine, move run: hb.AgentRun) -> Result<str, str> {
+    let answer = if e.program.len() != 0 { e.program[0].finish(move run, read_answer) } else { run.finish(read_answer) }
+    answer ?? .Err("missing")
+}
+
+/// Every run gets a text that no run before it had, as in code mode, where a script runs once.
+priv fn Engine.renumber(mut e: Engine, mut fresh: Vec<u8>) {
+    let left = e.runs
+    e.runs += 1
+    for i in 1u64..=8 { fresh[fresh.len() - i] = '0' + (left % 10).to_u8(); left /= 10 }
+}
+
+priv fn Engine.check_answer(mut e: Engine, task: Task, move f: Flight) needs { hb.Host } fails { Broken } {
+    if f.run.state() is .Failed(_) { fail Broken { message: "${task.name}: failed: ${failure_text(f.run)}" } }
+    match e.finish(move f.run) {
+        .Ok(answer) => { if answer != task.answer { fail Broken { message: "${task.name}: answer is $answer" } } }
+        .Err(reason) => fail Broken { message: "${task.name}: no answer: $reason" }
+    }
+}
+
+priv fn Engine.once(mut e: Engine, task: Task, mut fresh: Vec<u8>) -> u64 needs { hb.Host, Desk, std.sys.Clock } fails { Broken } {
+    e.renumber(mut fresh)
+    let start = std.sys.Clock.now()
+    let f = e.begin(task, fresh)?
+    loop {
+        f.settle(task)?
+        if !(f.run.state() is .Waiting(_)) { break }
+        f.answer(task)?
+    }
+    e.check_answer(task, move f)?
+    std.sys.Clock.now() - start
+}
+
+priv fn Engine.time(mut e: Engine, task: Task, count: u32) -> str needs { hb.Host, Desk, std.sys.Clock } fails { Broken } {
+    let fresh = task.source.clone()
+    let first = e.once(task, mut fresh)?
+    for _ in 0u32..count / 10 + 1 { let _ = e.once(task, mut fresh)? }
+    let total = 0u64
+    for _ in 0u32..count { total += e.once(task, mut fresh)? }
+    "{\"first_ns\":$first,\"run_ns\":${total.to_f64() / count.to_f64()}}"
+}
+
+priv fn resident() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/smaps_rollup") catch { _ => return 0 }
+    let name = "Private_Dirty:"
+    let at = text.find(name) ?? return 0
+    let n = 0u64
+    for i in at + name.len()..text.len() {
+        let c = text.byte(i)
+        if c == 'k' { break }
+        if c != ' ' { n = n * 10 + (c - '0').to_u64() }
+    }
+    n * 1024
+}
+
+/// Keep `count` VMs open, either idle or at the last call of the script.
+priv fn Engine.live(mut e: Engine, task: Task, count: u32, idle: bool) -> str needs { hb.Host, Desk, std.sys.Clock, std.sys.Fs } fails { Broken } {
+    let fresh = task.source.clone()
+    let _ = e.once(task, mut fresh)?
+    let flights: Vec<Flight> = Vec.with_capacity(count.to_u64())
+    let vms: Vec<hb.Vm> = Vec.with_capacity(count.to_u64())
+    let before = resident()
+    let start = std.sys.Clock.now()
+    for _ in 0u32..count {
+        if idle {
+            let vm = hb.Vm.new(e.limits)
+            for tool in task.tools { vm.host_fn(tool.name, 1, tool.id) catch { _ => fail Broken { message: "cannot add a tool" } } }
+            vms.push(move vm)
+        } else {
+            e.renumber(mut fresh)
+            let f = e.begin(task, fresh)?
+            f.settle(task)?
+            while f.run.state() is .Waiting(_) && f.made < task.calls.len() { f.answer(task)?; f.settle(task)? }
+            if !(f.run.state() is .Waiting(_)) { fail Broken { message: "${task.name}: does not wait" } }
+            flights.push(move f)
+        }
+    }
+    let took = std.sys.Clock.now() - start
+    let bytes = resident() - before
+    // Blood drops a value after its last use, so this use keeps the VMs alive until their memory is read.
+    if vms.len() + flights.len() != count.to_u64() { fail Broken { message: "${task.name}: a VM is missing" } }
+    "{\"bytes\":${bytes.to_f64() / count.to_f64()},\"make_ns\":${took.to_f64() / count.to_f64()}}"
+}
+
+/// `width` runs are open at any time. Each turn of the host answers one call of the next run.
+priv fn Engine.flight(mut e: Engine, task: Task, count: u32, width: u32) -> str needs { hb.Host, Desk, std.sys.Clock } fails { Broken } {
+    let fresh = task.source.clone()
+    let _ = e.once(task, mut fresh)?
+    let slots: Vec<Option<Flight>> = []
+    for _ in 0u32..width { slots.push(.None) }
+    let started = 0u32
+    let done = 0u32
+    let start = std.sys.Clock.now()
+    while done < count {
+        for i in 0..slots.len() {
+            if slots[i].is_none() {
+                if started == count { continue }
+                e.renumber(mut fresh)
+                slots[i] = .Some(e.begin(task, fresh)?)
+                started += 1
+            }
+            let .Some(f) = slots[i].take() else { continue }
+            f.settle(task)?
+            if f.run.state() is .Waiting(_) { f.answer(task)?; slots[i] = .Some(move f) }
+            else { e.check_answer(task, move f)?; done += 1 }
+        }
+    }
+    "{\"run_ns\":${(std.sys.Clock.now() - start).to_f64() / count.to_f64()}}"
+}
+
+/// One script under limits. Reports what the host sees of its end, then whether the process still runs another script.
+priv fn Engine.check(mut e: Engine, task: Task, stop_after_ms: u64) -> str needs { hb.Host, Desk, std.sys.Clock } fails { Broken } {
+    let start = std.sys.Clock.now()
+    let deadline = if stop_after_ms == 0 { 0u64 } else { start + stop_after_ms * 1_000_000 }
+    Desk.stop_at(deadline)
+    let f = e.begin(task, task.source)?
+    loop {
+        f.settle(task)?
+        if !(f.run.state() is .Waiting(_)) || f.open.is_empty() { break }
+        f.answer(task)?
+    }
+    let end = std.sys.Clock.now()
+    Desk.stop_at(0)
+    let act = if deadline != 0 && end > deadline { ",\"act_us\":${(end - deadline).to_f64() / 1000.0}" } else { "" }
+    let out = match f.run.state() {
+        .Failed(_) => {
+            let .Some(r) = f.run.failure() else { fail Broken { message: "no failure record" } }
+            let (line, column) = if r.location is .Some(at) { (at.line, at.column) } else { (0u32, 0u32) }
+            "\"end\":\"failed\",\"failure\":\"${kind_name(r.kind)}\",\"text\":${std.json.encode(r.message)},\"line\":$line,\"column\":$column"
+        }
+        .Done(_) => match e.finish(move f.run) {
+            .Ok(answer) => "\"end\":\"done\",\"text\":${std.json.encode(answer)},\"line\":0,\"column\":0"
+            .Err(reason) => "\"end\":\"failed\",\"failure\":\"answer\",\"text\":${std.json.encode(reason)},\"line\":0,\"column\":0"
+        }
+        _ => "\"end\":\"waiting\",\"text\":\"\",\"line\":0,\"column\":0"
+    }
+    let next = e.begin(task, b"async () => typeof leak")?
+    next.settle(task)?
+    let clean = if next.run.state() is .Done(_) { e.finish(move next.run) == .Ok("\"undefined\"") } else { false }
+    "{$out,\"ms\":${(end - start).to_f64() / 1000000.0}$act,\"next\":$clean}"
+}
+
+priv fn Engine.measure(mut e: Engine, task: Task, mode: str, count: u32, width: u32, stop_after_ms: u64) -> str
+    needs { hb.Host, Desk, std.sys.Clock, std.sys.Fs } fails { Broken } {
+    match mode {
+        "check" => e.check(task, stop_after_ms)?
+        "time" if count > 0 => e.time(task, count)?
+        "idle" if count > 0 => e.live(task, count, true)?
+        "waiting" if count > 0 => e.live(task, count, false)?
+        "flight" if count > 0 && width > 0 => e.flight(task, count, width)?
+        _ => fail Broken { message: "usage: host [-p] [-m BYTES] [-s STEPS] [-i MS] TASK check | time RUNS | idle VMS | waiting VMS | flight RUNS WIDTH" }
+    }
+}
+
+priv fn number(args: Vec<str>, at: u64) -> u64 { if at < args.len() { std.num.parse_u64(args[at]) ?? 0 } else { 0 } }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live } {
+        let args = std.os.args()
+        let at = 0u64
+        let prepared = false
+        let stop_after_ms = 0u64
+        let limits = hb.Limits { memory_bytes: 16_777_216, steps: 1_000_000_000, stack_slots: 65_536, pending_calls: 1000, interruptible: true }
+        while at < args.len() && args[at].starts_with("-") {
+            match args[at] {
+                "-p" => { prepared = true; at += 1; continue }
+                "-m" => { limits.memory_bytes = number(args, at + 1) }
+                "-s" => { limits.steps = number(args, at + 1) }
+                "-i" => { stop_after_ms = number(args, at + 1) }
+                _ => return 2
+            }
+            at += 2
+        }
+        if at + 2 > args.len() { return 2 }
+        let task = Task.read(std.sys.Fs.read(args[at]) catch { _ => return 2 })
+        provide { Tools(task) } {
+            let engine = Engine { limits }
+            if prepared {
+                let program = hb.AgentProgram.prepare_module(limits, task.tools, std.bytes.of_str(LOADER), "loader.mjs", "default") catch {
+                    _ => { std.sys.Stdio.eprintln("cannot prepare"); return 1 }
+                }
+                engine.program.push(move program)
+            }
+            let line = engine.measure(task, args[at + 1], number(args, at + 2).to_u32(), number(args, at + 3).to_u32(), stop_after_ms) catch {
+                e => { std.sys.Stdio.eprintln("hb: ${e.message}"); return 1 }
+            }
+            std.sys.Stdio.write_out("$line\n") catch { _ => return 1 }
+        }
+        0
+    }
+}

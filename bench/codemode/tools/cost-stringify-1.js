@@ -1,0 +1,1 @@
+({ tools: { readFile: () => JSON.stringify(Array.from({ length: 420 }, (_, n) => ({ id: "evt_" + n * 7919, type: ["click", "view", "purchase"][n % 3], user: { id: n % 77, plan: n % 4 ? "free" : "pro" }, amount: n * 37 % 1000 / 4, tags: ["a" + n % 5, "b"], at: "2026-11-02T08:00:00Z" }))) } })

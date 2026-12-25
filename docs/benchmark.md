@@ -198,10 +198,63 @@ The first argument names the binary. The second picks the revision of both the e
 
 For exact work instead of time, add `--symbols` to a build and count calls: `valgrind --tool=callgrind build/repeat/reuse 100 tasks/quotes.js`.
 
+## Code mode: agents' scripts through the embedding API
+
+In code mode a host runs a script that an agent wrote, once, in a fresh sandbox. The script mostly calls the host's tools, awaits their results and reshapes JSON. `tools/codemode.py` measures that inside one host process, through each engine's embedding API. The command lines of the engines play no part.
+
+```sh
+tools/references.sh quickjs quickjs-fast quickjs-ng-fast            # once
+bench/codemode/build.sh build/codemode references                   # once
+python3 tools/release.py -o build/hemobyte                          # its profile also fits the hosts
+bench/codemode/build.sh build/codemode hemobyte build/hemobyte.profdata
+
+python3 tools/codemode.py run \
+    --engine qjs=build/codemode/qjs --engine qjs-ng=build/codemode/qjs-ng \
+    --engine hb-c=build/codemode/hb-c --engine hb-c-fast=build/codemode/hb-c-fast --engine hb=build/codemode/hb
+python3 tools/codemode.py check --engine qjs=build/codemode/qjs --engine hb-c=build/codemode/hb-c
+```
+
+| Host | What it is |
+|---|---|
+| `qjs`, `qjs-ng` | The references, linked into a C host with the options, profile and link settings of the [fast builds](references.md#the-fast-builds-are-the-fastest-we-measured) |
+| `hb-c` | The [C API](../examples/c_host/README.md), built as its README says |
+| `hb-c-fast` | The same with full LTO and the profile of the release build |
+| `hb` | `hb.AgentRun` from a Blood program, with those options too. The difference from `hb-c-fast` is what the C adapter costs. |
+
+**Every run gets a new VM and a script text that no run had before**, so nothing can reuse compiled code. Add `-p` to a host, as in `--engine 'hb-kept=build/codemode/hb -p'`, to prepare a realm once. Then `qjs` keeps its runtime and makes a new context for each run, `hb` copies an `AgentProgram` that imports the new script, and `hb-c` copies a prepared program that evaluates it. Report those on their own rows.
+
+### The hosts do the same work
+
+A task in [`bench/codemode/`](../bench/codemode) is a script and its tools. `tools/codemode.py` runs both once in the pinned QuickJS, records every call with its argument and reply, and checks the digest of the record. All hosts replay it. They compare each argument and the answer with it byte for byte, and answer open calls in one fixed order that differs from the order of the calls. Arguments and replies cross as JSON text.
+
+The QuickJS host is set up as a careful embedder would do it. We measured each choice that costs or saves time:
+
+- a runtime and a context per run, with all of ES2023's library as in `JS_NewContext`. Temporal and Intl stay out, though hemobyte's realm has them;
+- a memory limit of 16 MiB, as in every host, a stack limit of 256 KiB and an interrupt handler;
+- `JS_JSONStringify` for arguments and `JS_ParseJSON` for replies;
+- no search for cycles before 4 MiB, and an allocator that keeps its memory between runs. Together they save up to 27%, most with large replies.
+
+The hemobyte hosts share one set of limits: 16 MiB of heap, up to 16 MiB in one transfer, 1,000 calls, and 65,536 stack slots. Every run can be interrupted. `hb-c` gives its runs an `answer` function when a task has a synchronous tool, so a call that returns at once takes the direct way in every host.
+
+### What the workloads measure
+
+| Group | Contents |
+|---|---|
+| `agent` | 18 scripts, 6 of them held out, with 1 to 30 calls and 0.6 to 231 kB of JSON or text. Their geometric mean is the headline. |
+| `vm` | Make a VM, run `1 + 1` and tear it down: `vm-first` for the first VM of a process, `vm` for later ones |
+| `cost` | One thing on its own: a call that returns at once, an awaited call, a reply, an argument, `JSON.parse`, `JSON.stringify`, compiling. The report subtracts a matching workload of the group `base`. |
+| `many` | Memory per live VM, idle, waiting, and holding 20 kB. Time per run with 1, 16 and 256 runs open on one thread. |
+
+Each process runs a task many times and prints the mean time of a run, without the first run and a tenth more to warm up. Apart from that the [rules above](#what-the-numbers-mean) hold: 2 warmup and 15 timed processes per pair, interleaved on one CPU, medians, and intervals that resample whole rounds. Peak memory is that of the whole process.
+
+**A host that cannot run a script counts as "refused", and refused scripts are missing from the mean.** Read the count beside it. A wrong answer or any other failure makes the command exit with 1. For the held-out scripts the report gives only means and counts; `--names` shows each.
+
+`check` runs the scripts of [`checks.json`](../bench/codemode/checks.json) under limits: memory, steps, interruption from another thread, errors with line and column, values that are not plain JSON, and isolation. Each passes or fails, and the report says how the script ended and how long an interruption took to act.
+
 ## Check the harness
 
 ```sh
 python3 -m unittest discover -s tests/benchmark -v
 ```
 
-The tests run fake engines that give wrong, partial or extra output, crash or exit with an error after a correct answer, hang, fail once in several runs, or change on disk during the run. Each must be rejected while the good engine beside it is still measured.
+The tests run fake engines that give wrong, partial or extra output, crash or exit with an error after a correct answer, hang, fail once in several runs, or change on disk during the run. Each must be rejected while the good engine beside it is still measured. Fake code mode hosts that refuse a script or answer wrongly get the same treatment.
