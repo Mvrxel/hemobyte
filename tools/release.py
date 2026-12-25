@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,8 @@ import benchmark
 
 ROOT = benchmark.ROOT
 FLAGS = ['--release', '--lto', 'full']
+# LLVM options that keep the interpreter loop's own state in registers. docs/release.md says how.
+CODEGEN = ['-disable-constant-hoisting', '-regalloc-csr-first-time-cost=20', '-enable-misched=false', '-disable-tail-duplicate']
 # One path for every checkout: at start a program resolves its directory, and that work shows in the counts.
 TRAINING = Path('/tmp/hemobyte-train')
 
@@ -54,11 +57,12 @@ def order(counts):
 
 
 def linker(directory, functions):
-    """Write a clang-19 that also passes the linker an order file, because Blood has no option for one."""
+    """Write a clang-19 that also passes the linker an order file and CODEGEN, because Blood has no options for them."""
+    extra = [f'-Wl,--symbol-ordering-file={functions}', '-Wl,--no-warn-symbol-ordering', *(f'-Wl,-mllvm,{o}' for o in CODEGEN)]
     script = directory / 'clang-19'
     script.write_text('#!/bin/sh\n'
                       'for a; do case $a in -c|--version|-v|-dump*|-print*|-E|"-###") exec /usr/bin/clang-19 "$@";; esac; done\n'
-                      f'exec /usr/bin/clang-19 "$@" "-Wl,--symbol-ordering-file={functions}" -Wl,--no-warn-symbol-ordering\n')
+                      f'exec /usr/bin/clang-19 "$@" {shlex.join(extra)}\n')
     script.chmod(0o755)
     return str(script)
 
