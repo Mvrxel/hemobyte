@@ -39,3 +39,174 @@ fn Vm.restore_frame(mut vm: Vm, d: u64, offset: u64) -> Ins fails { Stop } {
     vm.frames.push(Frame { code, func: body.id(), data: vm.func_data(body.id()).to_u32(), base: base.to_u32(), pc, flags: FF_ENTRY, new_target: UNDEF })
     vm.codes[code.to_u64()].ins[pc.to_u64()]
 }
+
+@derive(Copy, Eq)
+enum Phase { Start, Yield, Running, Done }
+
+/// A generator between two steps. regs has a place for each register, and the first `live` hold what the next step needs.
+/// While the generator runs or once it is done, none do. callee is the public function. It keeps func alive, whose entry
+/// in Heap.funcs is data and whose code is code.
+struct Suspended {
+    regs: Vec<Value> = [], callee: Value = UNDEF
+    code: u32 = NO_ID, func: u32 = NO_ID, data: u32 = 0, pc: u32 = 0, live: u32 = 0, state: Phase = .Done
+}
+fn Suspended.heap_bytes(s: Suspended) -> u64 { std.mem.size_of<Suspended>() + s.regs.cap() * 8 }
+@inline fn Suspended.sleeps(s: Suspended) -> bool { s.state is .Start | .Yield }
+@inline fn Suspended.save(mut s: Suspended, stack: [Value], f: Frame, live: u64) {
+    let base = f.base.to_u64()
+    let _ = std.slice.copy_from(mut s.regs.slice_mut(0u64, live), stack[base..base + live])
+    s.live = live.to_u32()
+    s.pc = f.pc
+    s.state = .Yield
+}
+fn Suspended.finish(mut s: Suspended) { s = Suspended {} }
+
+/// Push the frame of the sleeping generator d above the running one.
+@inline
+fn Vm.wake_generator(mut vm: Vm, d: u64, flags: u32, target: Value, sent: Value, kind: i32) fails { Stop } {
+    let base = vm.top + 1
+    if base + 2 * WINDOW > vm.stack.len() { vm.grow(base + 2 * WINDOW)? }
+    let code = vm.heap.generators[d].code
+    let live = vm.heap.generators[d].live.to_u64()
+    let pc = vm.heap.generators[d].pc
+    vm.stack[base - 1] = vm.heap.generators[d].callee
+    let _ = std.slice.copy_from(mut vm.stack.slice_mut(base, base + live), vm.heap.generators[d].regs[0u64..live])
+    if vm.heap.generators[d].state == .Yield {
+        let at = vm.codes[code.to_u64()].ins[pc.to_u64()]
+        vm.stack[base + at.b.to_u64()] = sent
+        vm.stack[base + at.c.to_u64()] = Value.int(kind)
+    }
+    vm.frames.push(Frame { code, func: vm.heap.generators[d].func, data: vm.heap.generators[d].data, base: base.to_u32(), pc, flags, new_target: target })
+    vm.heap.generators[d].live = 0
+    vm.heap.generators[d].state = .Running
+    vm.top = base + vm.codes[code.to_u64()].regs.to_u64()
+    vm.high = std.num.max(vm.high, vm.top)
+    // Each step passes every level of a yield* chain, so one as deep as the stack allows would take minutes.
+    if flags & FF_STEP != 0u32 { vm.depth += 1u32 }
+}
+
+/// The entry of generator g if its next step can run in a frame above the running one. Otherwise the generic path steps
+/// it or reports why that fails.
+@inline
+fn Vm.steppable(vm: Vm, g: Value) -> Option<u64> {
+    if vm.class_of(g) != .Generator || vm.depth >= vm.limits.native_depth || vm.top + 1 + 2 * WINDOW > vm.limits.stack_slots { return .None }
+    let d = vm.heap.objs[g.id().to_u64()].data.to_u64()
+    if vm.heap.generators[d].sleeps() && vm.runs_here(vm.heap.generators[d].code) { .Some(d) } else { .None }
+}
+
+/// If the iterator at stack[b] is a generator that can simply go on, and its next method at stack[b + 1] is the original,
+/// push its frame. Where it yields, returns or throws, the running instruction gets the outcome.
+@inline(never)
+fn Vm.step_generator(mut vm: Vm, b: u64, sent: Value) -> bool fails { Stop } {
+    if vm.stack[b + 1] != vm.protos.generator_next { return false }
+    let g = vm.stack[b]
+    let .Some(d) = vm.steppable(g) else { return false }
+    vm.wake_generator(d, FF_STEP, g, sent, C_NORMAL)?
+    true
+}
+
+/// Whether enter_native may take a call of f. Asked for every call of a native, so it must stay cheap.
+@inline
+fn Vm.has_frame(vm: Vm, f: Value) -> bool {
+    if vm.class_of(f) != .Function { return false }
+    let native = vm.heap.funcs[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
+    native == GENERATOR_NEXT || native == GENERATOR_WRAPPER
+}
+
+/// The same for a call of a generator function or of a generator's next. Precondition: has_frame.
+@inline(never)
+fn Vm.enter_native(mut vm: Vm, at: u64, argc: u32) -> bool fails { Stop } {
+    let f = vm.stack[at]
+    let data = vm.heap.objs[f.id().to_u64()].data.to_u64()
+    let native = vm.heap.funcs[data].native
+    if native == GENERATOR_WRAPPER {
+        let body = vm.heap.funcs[data].this
+        let code = vm.closure_code(body)
+        if !vm.runs_here(code) { return false }
+        vm.safe_point()?
+        vm.push_frame(code, body.id(), at, argc, 0u32, UNDEF)?
+        return true
+    }
+    let g = vm.stack[at + 1]
+    let .Some(d) = vm.steppable(g) else { return false }
+    // The step makes a result object without passing drive's own safe point.
+    vm.safe_point()?
+    vm.wake_generator(d, FF_STEP, g, if argc == 0 { UNDEF } else { vm.stack[at + 2] }, C_NORMAL)?
+    true
+}
+
+/// GeneratorStart in a frame that a call pushed: the call's result is the generator.
+@inline(never)
+fn Vm.start_generator(mut vm: Vm) needs { hb.Host } fails { Stop } {
+    let g = vm.new_generator()?
+    let last = vm.frames.len() - 1
+    vm.top = vm.frames[last].base.to_u64() - 1
+    vm.frames.truncate(last)
+    let to = vm.frames[last - 1]
+    vm.stack[to.base.to_u64() + vm.codes[to.code.to_u64()].ins[to.pc.to_u64()].a.to_u64()] = g
+}
+
+/// Yield i in a frame that an instruction pushed.
+@inline(never)
+fn Vm.leave_generator(mut vm: Vm, i: Ins) needs { hb.Host } fails { Stop } {
+    let last = vm.frames.len() - 1
+    let f = vm.frames[last]
+    let base = f.base.to_u64()
+    let value = vm.stack[base + i.a.to_u64()]
+    // The iterator that this one delegates to made the result object.
+    let made = i.imm != 0 && vm.stack[base + i.c.to_u64()] == UNDEF
+    let d = vm.heap.objs[f.new_target.id().to_u64()].data.to_u64()
+    vm.heap.generators[d].save(vm.stack, f, i.b.to_u64())
+    vm.frames.truncate(last)
+    vm.depth -= 1u32
+    vm.top = base - 1
+    let to = vm.frames[last - 1]
+    let at = to.base.to_u64()
+    let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
+    if into.op == .IterNext {
+        let step = if made { vm.read_step(value, true) catch { e => { vm.stack[at + into.b.to_u64()] = UNDEF; fail e } } } else { Option.Some(value) }
+        if step is .None { vm.stack[at + into.b.to_u64()] = UNDEF }
+        vm.stack[at + into.a.to_u64()] = step ?? UNDEF
+        vm.stack[at + into.c.to_u64()] = Value.bool(step.is_none())
+    } else if into.op == .Delegate {
+        vm.stack[at + into.a.to_u64()] = value
+        vm.stack[at + into.c.to_u64()] = if made { UNDEF } else { NULL }
+    } else {
+        let r = if made { value } else { vm.iter_result(value, false)? }
+        vm.stack[at + into.a.to_u64()] = r
+    }
+}
+
+/// Return from such a frame.
+@inline(never)
+fn Vm.end_generator(mut vm: Vm, value: Value) fails { Stop } {
+    let last = vm.frames.len() - 1
+    let f = vm.frames[last]
+    vm.frames.truncate(last)
+    vm.depth -= 1u32
+    vm.top = f.base.to_u64() - 1
+    vm.heap.generators[vm.heap.objs[f.new_target.id().to_u64()].data.to_u64()].finish()
+    let to = vm.frames[last - 1]
+    let at = to.base.to_u64()
+    let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
+    if into.op == .IterNext {
+        vm.stack[at + into.b.to_u64()] = UNDEF
+        vm.stack[at + into.a.to_u64()] = UNDEF
+        vm.stack[at + into.c.to_u64()] = TRUE
+    } else if into.op == .Delegate {
+        // r[c] still says that the generator was sent a normal completion.
+        vm.stack[at + into.a.to_u64()] = value
+    } else {
+        let r = vm.iter_result(value, true)?
+        vm.stack[at + into.a.to_u64()] = r
+    }
+}
+
+/// Unwinding has dropped such a frame. A loop whose step fails is over.
+fn Vm.abandon_generator(mut vm: Vm, g: Value) {
+    vm.depth -= 1u32
+    vm.heap.generators[vm.heap.objs[g.id().to_u64()].data.to_u64()].finish()
+    let to = vm.frames[vm.frames.len() - 1]
+    let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
+    if into.op == .IterNext { vm.stack[to.base.to_u64() + into.b.to_u64()] = UNDEF }
+}

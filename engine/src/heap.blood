@@ -7,9 +7,9 @@ pub struct Full {}
 
 /// Field names and types of Obj and Shape are frozen: the interpreter reads them inline.
 /// data indexes one arena, chosen by class. NO_ID: the object wraps or owns nothing.
-///   arrays: Array, Arguments, and private values of Promise, Generator, AsyncGenerator and Intl. Use add_array then change the class.
+///   arrays: Array, Arguments, and private values of Promise, AsyncGenerator and Intl. Use add_array then change the class.
 ///           A WeakRef holds just its weak target here. registries: FinalizationRegistry.
-///   funcs: Function. iters: Iterator. collections: Map, Set, WeakMap and WeakSet. regexps: RegExp.
+///   funcs: Function. iters: Iterator. generators: Generator. collections: Map, Set, WeakMap and WeakSet. regexps: RegExp.
 ///   buffers: ArrayBuffer. views: TypedArray and DataView.
 ///   temporals: Temporal. The payload kind distinguishes the eight brands.
 ///   pairs: Proxy (target, handler), both UNDEF after revocation.
@@ -62,6 +62,7 @@ pub struct Heap {
     bigs: Vec<std.bigint.BigInt>, iters: Vec<Iter>, collections: Vec<Collection>, regexps: Vec<RegexpData>
     matchers: Vec<Regexp>      // compiled patterns, immutable, shared by RegExp objects and the literals that make them
     registries: Vec<Registry> = [], free_registries: Vec<u32> = []
+    generators: Vec<Suspended> = [], free_generators: Vec<u32> = []
     buffers: Vec<Buffer>, views: Vec<View>
     temporals: Vec<TemporalData> = [], free_temporals: Vec<u32> = []
     strs: Vec<Str>             // parallel to texts
@@ -551,6 +552,12 @@ pub fn Heap.add_iter(mut h: Heap, proto: Value, it: Iter) -> Value fails { Full 
     v
 }
 
+fn Heap.add_generator(mut h: Heap, proto: Value, move s: Suspended) -> Value fails { Full } {
+    let v = h.place(.Generator, proto, next_data(h.generators, h.free_generators), 0u8, s.heap_bytes())?
+    put_data(mut h.generators, mut h.free_generators, move s)
+    v
+}
+
 pub fn Heap.add_temporal(mut h: Heap, proto: Value, data: TemporalData) -> Value fails { Full } {
     let v = h.place(.Temporal, proto, next_data(h.temporals, h.free_temporals), 0, std.mem.size_of<TemporalData>())?
     put_data(mut h.temporals, mut h.free_temporals, data)
@@ -963,7 +970,12 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64, modules: [Module]) -> u64 
         .ShadowRealm => { h.mark_realm(d.to_u16()); 0u64 }
         // A deferred module namespace can still have to evaluate its module.
         .Object => { h.mark_realm(modules[d].realm); 0u64 }
-        .Array | .Arguments | .Promise | .Generator | .AsyncGenerator | .Intl => {
+        .Generator => {
+            h.marks.value(h.generators[d].callee)
+            h.mark_all(h.generators[d].regs[0u64..h.generators[d].live.to_u64()])
+            h.generators[d].heap_bytes()
+        }
+        .Array | .Arguments | .Promise | .AsyncGenerator | .Intl => {
             for v in h.arrays[d] { h.marks.value(v) }
             array_bytes(h.arrays[d])
         }
@@ -1030,7 +1042,8 @@ fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
     match class {
         .Object | .ShadowRealm => {}
         .Host => h.queue_resource(d)
-        .Array | .Arguments | .Promise | .Generator | .AsyncGenerator | .WeakRef | .Intl | .Job => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
+        .Generator => { h.generators[d.to_u64()] = Suspended {}; if !h.stress { h.free_generators.push(d) } }
+        .Array | .Arguments | .Promise | .AsyncGenerator | .WeakRef | .Intl | .Job => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
         .FinalizationRegistry => {
             h.registries[d.to_u64()] = Registry {}
             if !h.stress { h.free_registries.push(d) }

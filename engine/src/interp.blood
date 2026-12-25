@@ -382,7 +382,8 @@ fn window(mut vm: Vm, mask: u64) -> u32 {
     pc.to_u32()
 }
 
-/// Run until the frame above `floor` returns or suspends at Await, GeneratorStart or Yield.
+/// Run until the frame above `floor` returns or suspends at Await, GeneratorStart or Yield. A generator that an instruction
+/// here steps suspends into that instruction's frame instead.
 fn Vm.run(mut vm: Vm, floor: u64) -> Value needs { hb.Host } fails { Stop } {
     if vm.depth >= vm.limits.native_depth {
         vm.frames.truncate(floor)
@@ -432,6 +433,7 @@ fn Vm.unwind(mut vm: Vm, s: Stop, floor: u64) -> bool {
         }
         vm.frames.truncate(last)
         vm.top = f.base.to_u64() - 1u64
+        if f.flags & FF_STEP != 0u32 { vm.abandon_generator(f.new_target) }
     }
     false
 }
@@ -457,6 +459,7 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 // Before anything else can read the arguments: the last one of CallApply may be a placeholder.
                 if i.op == .CallApply || vm.forwards(vm.stack[at]) { vm.call_rest(i, base, argc)?; continue }
                 let target = vm.closure_code(vm.stack[at])
+                if target == NO_ID && vm.has_frame(vm.stack[at]) && vm.enter_native(at, argc)? { continue }
                 if !vm.runs_here(target) {
                     let unit = if argc == 1u32 && vm.stack[at + 1u64].is_str() { vm.read_unit(at) } else { UNDEF }
                     let v = if unit == UNDEF { vm.call_other(at, argc, UNDEF, true)? } else { unit }
@@ -469,23 +472,33 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
             // The window returns from plain calls itself. This frame constructed something or was called from Blood.
             .Return | .ReturnUndef => {
                 let v = if i.op == .Return { vm.stack[base + i.a.to_u64()] } else { UNDEF }
+                if vm.frames[last].flags & FF_STEP != 0u32 { vm.end_generator(v)?; continue }
                 if vm.frames[last].flags & FF_ENTRY == 0u32 { vm.end_construct(v)?; continue }
                 vm.frames.truncate(last)
                 vm.top = base - 1u64
                 return v
             }
             .Await => { return vm.stack[base + i.b.to_u64()] }
-            .GeneratorStart | .Yield => {
+            .GeneratorStart => {
                 vm.poll_tick()?
-                return if i.op == .Yield { vm.stack[base + i.a.to_u64()] } else { UNDEF }
+                if vm.frames[last].flags & FF_ENTRY != 0u32 { return UNDEF }
+                vm.start_generator()?
+                continue
+            }
+            .Yield => {
+                vm.poll_tick()?
+                if vm.frames[last].flags & FF_STEP == 0u32 { return vm.stack[base + i.a.to_u64()] }
+                vm.leave_generator(i)?
+                continue
             }
             .Eq | .Ne | .JumpEq => { if vm.loose_here(i, base) { continue } }
+            .Delegate => { if vm.stack[base + i.c.to_u64()] == Value.int(C_NORMAL) && vm.step_generator(base + i.b.to_u64(), vm.stack[base + i.a.to_u64()])? { continue } }
             .SetElem => { if vm.append(i, base) || vm.store_item(i, base) { continue } }
             .GetElem => { if vm.load_item(i, base) { continue } }
             .GetField | .GetLength => { if vm.read_again(i, base) || vm.getter_here(i, base)? { continue } }
             .SetField | .DefField => { if vm.write_again(i, base) { continue } }
             .GlobalSet => { if vm.store_script(i, base) { continue } }
-            .IterNext => { if vm.step_array(i, base) { continue } }
+            .IterNext => { if vm.step_array(i, base) || vm.step_generator(base + i.b.to_u64(), UNDEF)? { continue } }
             _ => {}
         }
         vm.safe_point()?

@@ -35,6 +35,7 @@ priv fn Vm.install_generator(mut vm: Vm, parent: Value, base: u16, tag: str, nam
     vm.put(functions, K_PROTOTYPE, proto, PF_CONFIG)?
     vm.tag(functions, name)?
     vm.native(proto, "next", 1, base | 1)?
+    if base == GENERATOR_WRAPPER && vm.heap.find_own(proto.id(), K_NEXT) is .Some(p) { vm.protos.generator_next = p.value }
     vm.native(proto, "return", 1, base | 2)?
     vm.native(proto, "throw", 1, base | 3)?
     vm.put(proto, K_CONSTRUCTOR, functions, PF_CONFIG)?
@@ -55,8 +56,6 @@ fn Vm.generator_closure(mut vm: Vm, body: Value) -> Value fails { Stop } {
     wrapper
 }
 
-/// A suspended generator owns [started, wrapper, pc, ...live registers]. While running
-/// only the marker remains; the interpreter roots the frame. Completion drops the vector.
 fn generator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
     if index == 4 { return dynamic_function(mut vm, c, CF_GENERATOR)? }
     if index == 5 { return c.this }
@@ -71,24 +70,25 @@ fn generator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
         // Defaults run at call time and can even replace the function's prototype.
         vm.start_frame(c)?
         let _ = vm.run(floor)?
-        let fallback = if index == 8 { vm.protos.async_generator } else { vm.protos.generator }
+        if index == 0 { return vm.new_generator()? }
+        let fallback = vm.protos.async_generator
         let proto = vm.new_proto(c.callee, fallback)?
         let frame = vm.frames[floor]
         let code = frame.code.to_u64()
         let live = vm.codes[code].ins[frame.pc.to_u64()].imm.to_u64()
-        let items: Vec<Value> = Vec.with_capacity(vm.codes[code].regs.to_u64() + (if index == 8 { 5 } else { 3 }))
-        if index == 8 { items.append_copy([UNDEF, UNDEF]) }
+        let items: Vec<Value> = Vec.with_capacity(vm.codes[code].regs.to_u64() + 5)
+        items.append_copy([UNDEF, UNDEF])
         items.push(FALSE)
         vm.save_frame(floor, live, mut items)
         let g = vm.new_array_with(proto, move items)?
-        vm.heap.objs[g.id().to_u64()].class = if index == 8 { .AsyncGenerator } else { .Generator }
+        vm.heap.objs[g.id().to_u64()].class = .AsyncGenerator
         return g
     }
     if vm.class_of(c.this) != .Generator { fail vm.error(.Type, "not a generator") }
     let d = vm.heap.objs[c.this.id().to_u64()].data.to_u64()
-    if vm.heap.arrays[d].len() > 1 && vm.realm_of(vm.heap.arrays[d][1]) != vm.realm {
+    if vm.heap.generators[d].sleeps() && !vm.runs_here(vm.heap.generators[d].code) {
         // `next` comes from another realm than the suspended code.
-        let from = vm.switch_realm(vm.realm_of(vm.heap.arrays[d][1]))
+        let from = vm.switch_realm(vm.realm_of(vm.heap.generators[d].callee))
         let r = try generator_call(mut vm, index, c)
         let _ = vm.switch_realm(from)
         return r?
@@ -100,39 +100,44 @@ fn generator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
     }
 }
 
+/// The generator that the running frame, stopped at GeneratorStart, belongs to.
+fn Vm.new_generator(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
+    let last = vm.frames.len() - 1
+    let callee = vm.stack[vm.frames[last].base.to_u64() - 1]
+    let fallback = vm.protos.generator
+    let proto = vm.new_proto(callee, fallback)?
+    let f = vm.frames[last]
+    let code = f.code.to_u64()
+    let s = Suspended { regs: Vec.filled(vm.codes[code].regs.to_u64(), UNDEF), callee, code: f.code, func: f.func, data: f.data }
+    s.save(vm.stack, f, vm.codes[code].ins[f.pc.to_u64()].imm.to_u64())
+    s.state = .Start
+    vm.heap.add_generator(proto, move s) catch { _ => fail vm.full() }
+}
+
 /// next (index 1), return (2) or throw (3) on a generator of the running realm that the caller keeps alive.
 fn Vm.resume_generator(mut vm: Vm, g: Value, index: u8, sent: Value) -> Step needs { hb.Host } fails { Stop } {
     let floor = vm.frames.len()
     let top = vm.top
     defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
     let d = vm.heap.objs[g.id().to_u64()].data.to_u64()
-    let len = vm.heap.arrays[d].len()
-    if len == 1 { fail vm.error(.Type, "cannot invoke a running generator") }
-    if len == 0 || (index != 1 && vm.heap.arrays[d][0] == FALSE) {
-        vm.heap.arrays[d] = []
+    let state = vm.heap.generators[d].state
+    if state == .Running { fail vm.error(.Type, "cannot invoke a running generator") }
+    if state == .Done || (index != 1 && state == .Start) {
+        vm.heap.generators[d].finish()
         if index == 3 { fail Stop.Throw(sent) }
         return .Done(if index == 2 { sent } else { UNDEF })
     }
-    errdefer { vm.heap.arrays[d] = [] }
-    let ins = vm.restore_frame(d, 1)?
-    vm.heap.arrays[d].truncate(1)
-    if ins.op == .Yield {
-        let base = vm.frames[floor].base.to_u64()
-        vm.stack[base + ins.b.to_u64()] = sent
-        vm.stack[base + ins.c.to_u64()] = Value.int(match index { 2 => C_RETURN, 3 => C_THROW, _ => C_NORMAL })
-    }
+    errdefer { vm.heap.generators[d].finish() }
+    vm.wake_generator(d, FF_ENTRY, UNDEF, sent, match index { 2 => C_RETURN, 3 => C_THROW, _ => C_NORMAL })?
     let result = vm.run(floor)?
     if vm.frames.len() == floor {
-        vm.heap.arrays[d] = []
+        vm.heap.generators[d].finish()
         return .Done(result)
     }
     let frame = vm.frames[floor]
     let at = vm.codes[frame.code.to_u64()].ins[frame.pc.to_u64()]
     let delegated = at.imm != 0 && vm.stack[frame.base.to_u64() + at.c.to_u64()] == UNDEF
-    let items = std.mem.take(mut vm.heap.arrays[d])
-    items[0] = TRUE
-    vm.save_frame(floor, at.b.to_u64(), mut items)
-    vm.heap.arrays[d] = move items
+    vm.heap.generators[d].save(vm.stack, frame, at.b.to_u64())
     if delegated { .Result(result) } else { .Value(result) }
 }
 
