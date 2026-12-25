@@ -30,6 +30,7 @@ One orb is the benchmark machine. It runs one measurement at a time and nothing 
 
 - Use two warmups, 15 interleaved timings and three memory readings per verified pair. Report the median and its 95% interval.
 - Rebuild every control and reference on the benchmark machine, and build control and candidate with the same flags.
+- Drop every binary from the page cache and read it back before each session. Judge `startup` over 20 such reloads. Where a file's pages lie in memory made identical copies of one build 2% slower and another build 5% slower.
 - A difference inside the interval is no difference.
 - Use instruction counts as the second signal: Callgrind, and `blood profile --save TAG` with `--compare TAG`. The orbs have no hardware counters.
 - For interpreter changes, compare full-LTO builds in several layouts. `results/round09-permute.py.gz` shuffles the match arms. Layout alone has moved `int` and `float` by 15 ms. After every edit to `window`, first compare the Callgrind counts of `int` and `loop` with the control's: a small edit to one arm can cost 10% to 20% more instructions in all of them.
