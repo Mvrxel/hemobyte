@@ -67,9 +67,21 @@ pub fn Vm.get(mut vm: Vm, o: Value, k: Key) -> Value needs { hb.Host } fails { S
             if k == K_LENGTH { return Value.int(vm.heap.text_len(o).to_i32()) }
             if k.raw >= INDEX_BIT && (k.raw - INDEX_BIT).to_u64() < vm.heap.text_len(o) { return vm.char_at(o, (k.raw - INDEX_BIT).to_u64())? }
         }
-        return vm.get_from(vm.primitive_proto(o), k, o)?
+        return vm.get_named(vm.primitive_proto(o), k, o)?
     }
-    vm.get_from(o, k, o)?
+    vm.get_named(o, k, o)?
+}
+/// Vm.get_from through the shared sites, for the names that built-ins and super look up. Precondition: o is an object.
+fn Vm.get_named(mut vm: Vm, o: Value, k: Key, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    if k.raw >= INDEX_BIT { return vm.get_from(o, k, receiver)? }
+    let shape = vm.heap.objs[o.id().to_u64()].shape
+    let s = seen_site(shape, k)
+    let site = vm.sites[s]
+    if site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return vm.look_up(o, k, receiver, s)? }
+    let v = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
+    if site.next_shape != GETTER { return v }
+    let getter = vm.heap.pairs[v.id().to_u64()].0
+    if getter == UNDEF { UNDEF } else { vm.call(getter, receiver, [])? }
 }
 fn Vm.char_at(mut vm: Vm, s: Value, i: u64) -> Value fails { Stop } {
     vm.new_unit(vm.heap.text(s).unit(i))?
@@ -261,6 +273,13 @@ pub fn Vm.define(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) -> bool need
     vm.heap.put_own(o.id(), k, v, flags) catch { _ => fail vm.full() }
 }
 pub fn Vm.has(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
+    let named = o.is_obj() && k.raw < INDEX_BIT
+    let shape = if named { vm.heap.objs[o.id().to_u64()].shape } else { NO_ID }
+    let s = seen_site(shape, k)
+    if named {
+        let site = vm.sites[s]
+        if site.shape == shape && site.key == k && (site.holder == NO_ID || site.epoch == vm.heap.proto_epoch) { return site.holder != vm.nothing.id() }
+    }
     let at = o
     while at.is_obj() {
         if vm.heap.objs[at.id().to_u64()].flags & OF_MODULE != 0 {
@@ -268,10 +287,14 @@ pub fn Vm.has(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { St
             return vm.heap.find_own(at.id(), k) is .Some(_)
         }
         if vm.class_of(at) == .Proxy { return vm.proxy_has(at, k)? }
-        if vm.own(at.id(), k)? is .Some(_) { return true }
+        if vm.own(at.id(), k)? is .Some(p) {
+            if named { vm.remember(o, k, p, s) }
+            return true
+        }
         if vm.heap.is_numeric(at.id(), k) { return false }
         at = vm.proto_of(at.id())
     }
+    if named { vm.remember_absent(o, k, s) }
     false
 }
 pub fn Vm.delete(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
@@ -359,29 +382,39 @@ fn Vm.load_field(mut vm: Vm, o: Value, s: u64) -> Value needs { hb.Host } fails 
         if (o.is_str() || o.is_num()) && (vm.sites[s].shape == NO_ID || vm.sites[s].shape == value_shape(o)) { vm.find_method(o, s) }
         return vm.get(o, k)?
     }
+    vm.look_up(o, k, o, s)?
+}
+/// Vm.get_from for an object o, remembered at site s if it is a slot, a getter or an absence.
+fn Vm.look_up(mut vm: Vm, o: Value, k: Key, receiver: Value, s: u64) -> Value needs { hb.Host } fails { Stop } {
     let at = o
     while at.is_obj() {
-        if vm.class_of(at) == .Proxy { return vm.proxy_get(at, k, o)? }
+        if vm.class_of(at) == .Proxy { return vm.proxy_get(at, k, receiver)? }
         if vm.own(at.id(), k)? is .Some(p) {
-            let shape = vm.heap.objs[o.id().to_u64()].shape
-            // A dictionary can gain the property itself without a new shape, so only its own slots are cached.
-            let own = at == o
-            if p.slot != NO_ID && (own || !vm.heap.shapes[shape.to_u64()].dictionary) {
-                let site = Site { key: k, shape, slot: p.slot, holder: if own { NO_ID } else { at.id() }, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
-                if p.flags & PF_ACCESSOR != 0u8 { site.next_shape = GETTER; vm.sites[seen_site(shape, k)] = site }
-                else { vm.install(s, site) }
-            }
-            if p.flags & PF_ACCESSOR != 0u8 { return vm.get_from(at, k, o)? }
+            vm.remember(o, k, p, s)
+            if p.flags & PF_ACCESSOR != 0u8 { return vm.get_from(at, k, receiver)? }
             return p.value
         }
         if vm.heap.is_numeric(at.id(), k) { return UNDEF }
         at = vm.proto_of(at.id())
     }
     let v = vm.absent(o, k)?
-    if !vm.maybe_missing(k) && vm.heap.lacks(o.id(), k) {
-        vm.install(s, Site { key: k, shape: vm.heap.objs[o.id().to_u64()].shape, slot: 0u32, holder: vm.nothing.id(), epoch: vm.heap.proto_epoch, next_shape: NO_ID })
-    }
+    vm.remember_absent(o, k, s)
     v
+}
+/// Make site s, or for an accessor the shared one, remember that a lookup of k from o ended at p.
+fn Vm.remember(mut vm: Vm, o: Value, k: Key, p: Prop, s: u64) {
+    let shape = vm.heap.objs[o.id().to_u64()].shape
+    // A dictionary can gain the property itself without a new shape, so only its own slots are cached.
+    let own = p.holder == o.id()
+    if p.slot == NO_ID || (!own && vm.heap.shapes[shape.to_u64()].dictionary) { return }
+    let site = Site { key: k, shape, slot: p.slot, holder: if own { NO_ID } else { p.holder }, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
+    if p.flags & PF_ACCESSOR != 0u8 { site.next_shape = GETTER; vm.sites[seen_site(shape, k)] = site }
+    else { vm.install(s, site) }
+}
+/// Make site s remember that a lookup of k from o found nothing, if that depends on o's shape only.
+fn Vm.remember_absent(mut vm: Vm, o: Value, k: Key, s: u64) {
+    if vm.maybe_missing(k) || !vm.heap.lacks(o.id(), k) { return }
+    vm.install(s, Site { key: k, shape: vm.heap.objs[o.id().to_u64()].shape, slot: 0u32, holder: vm.nothing.id(), epoch: vm.heap.proto_epoch, next_shape: NO_ID })
 }
 /// Make site s remember what it just found.
 fn Vm.install(mut vm: Vm, s: u64, site: Site) {
