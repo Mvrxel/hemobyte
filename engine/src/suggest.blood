@@ -4,7 +4,8 @@
 namespace hb
 
 /// `names` belong to `error`, the last that left its functions. So does `place` if it is a string or an object without a
-/// trace. `left` bounds the work for all Errors of a run, in names to look at. Each Error that can have some costs at least LEAST.
+/// trace. `left` bounds the work for all Errors of a run, in names to look at. Each Error that can have some costs at least
+/// LEAST, and more in a long function.
 struct Hint { error: Value = UNDEF, names: Vec<str> = [], place: Option<AgentLocation> = .None, left: u32 = HINT_NAMES }
 const HINT_NAMES: u32 = 16_384
 priv const LEAST: u32 = 16
@@ -47,13 +48,16 @@ priv fn Vm.names_instead(mut vm: Vm, f: Frame) -> Vec<str> {
         .In | .InstanceOf => i.c
         _ => return []
     }
-    vm.hint.left -= LEAST
+    let cost = LEAST + (vm.codes[f.code.to_u64()].ins.len() / 64).to_u32()
+    if vm.hint.left < cost { return [] }
+    vm.hint.left -= cost
+    let t = vm.trail(f)
     let v = vm.stack[f.base.to_u64() + r.to_u64()]
     if called && vm.is_callable(v) {
         // A built-in function or a tool refused its arguments. One may be a property that does not exist.
         for k in 0u8..(if i.op is .Call | .New { i.c } else { 0u8 }) {
             if vm.stack[f.base.to_u64() + (i.b + 2u8 + k).to_u64()] != UNDEF { continue }
-            if vm.read_of(f, i.b + 2u8 + k) is .Some(read) {
+            if vm.read_of(t, i.b + 2u8 + k) is .Some(read) {
                 let names = vm.property_instead(f, read, false, K_EMPTY)
                 if !names.is_empty() { return move names }
             }
@@ -68,7 +72,7 @@ priv fn Vm.names_instead(mut vm: Vm, f: Frame) -> Vec<str> {
         // An object with the list in it, instead of the list.
         return if vm.class_of(v) == .Object { vm.lists_in(v, text) } else { [] }
     }
-    let .Some(read) = vm.read_of(f, r) else { return [] }
+    let .Some(read) = vm.read_of(t, r) else { return [] }
     if loops && vm.class_of(read.from) == .Array { let text = vm.text_before(f, read.at); return if text == "" { [] } else { [move text] } }
     let next = if i.op is .GetField | .GetLength { vm.sites[i.imm.to_u32().to_u64()].key } else { K_EMPTY }
     vm.property_instead(f, read, called, next)
@@ -81,11 +85,14 @@ priv fn Ins.writes(i: Ins, r: u8) -> bool {
     match i.op {
         .CellSet | .CapSet | .CheckInit | .GlobalSet | .WithSet | .DeclareVar | .DeclareFunc | .DeclareLex | .InitLex | .Poll | .Jump
         | .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined | .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq
-        | .SetField | .DefField | .SetElem | .DefElem | .DefAccessor | .SetProto | .CopyProps | .CheckCoercible | .ArrayPush
-        | .Return | .ReturnUndef | .Throw | .ThrowError | .IterClose | .SetSuper | .CheckThis | .SetHome | .SetName | .SetPrivate => false
+        | .SetField | .DefField | .SetElem | .DefElem | .DefAccessor | .SetProto | .CopyProps | .CheckCoercible
+        | .Return | .ReturnUndef | .Throw | .ThrowError | .SetSuper | .CheckThis | .SetHome | .SetName | .SetPrivate => false
         .Fill => r >= i.a && r - i.a < i.b
-        .IterOpen => r == i.a || r == i.a + 1u8
-        .IterNext => r == i.a || r == i.c || r == i.a + 1u8
+        // The frame of the callee begins there.
+        .Call | .CallSpread | .CallApply | .New | .NewSpread | .SuperCall | .Eval => r == i.a || r >= i.b
+        .ArrayPush => i.imm == 1 && r == i.b + 1u8
+        .IterOpen => r >= i.a && r - i.a < 3u8
+        .IterNext => r == i.a || r == i.a + 1u8 || r == i.b || r == i.b + 1u8 || r == i.c
         .AsyncIterCall | .IterUnpack | .Delegate | .AsyncDelegate | .Suppress => r == i.a || r == i.b || r == i.c
         // The registers above those that were saved can hold anything.
         .Await => r == i.a || r >= i.c
@@ -94,47 +101,94 @@ priv fn Ins.writes(i: Ins, r: u8) -> bool {
         _ => r == i.a
     }
 }
-/// The last instruction before pc that wrote r[r], in the order of the source, or NO_ID.
-priv fn Code.writer(code: Code, pc: u32, r: u8) -> u32 {
-    let at = pc
-    while at > 0 && pc - at < REACH {
-        at -= 1
-        if code.ins[at.to_u64()].writes(r) { return at }
+/// The frame that threw, and the ways to each instruction of its code. `jumps` holds one that jumps to it and `also` the
+/// next with the same target, `catches` the handler that starts at it, all plus 1. NO_ID stands for several handlers.
+priv struct Trail { f: Frame, jumps: Vec<u32>, also: Vec<u32>, catches: Vec<u32> }
+priv fn Vm.trail(vm: Vm, f: Frame) -> Trail {
+    let code = vm.codes[f.code.to_u64()]
+    let n = code.ins.len()
+    let t = Trail { f, jumps: Vec.filled(n, 0u32), also: Vec.filled(n, 0u32), catches: Vec.filled(n, 0u32) }
+    for k in 0..n {
+        if code.ins[k].op.operands().imm != .Target && code.ins[k].op != .Yield { continue }
+        let to = code.ins[k].imm.to_u32().to_u64()
+        t.also[k] = t.jumps[to]
+        t.jumps[to] = k.to_u32() + 1
     }
-    NO_ID
+    for k in 0..code.handlers.len() {
+        let to = code.handlers[k].target.to_u64()
+        t.catches[to] = if t.catches[to] == 0 { k.to_u32() + 1 } else { NO_ID }
+    }
+    t
 }
 
-/// The read of a property that gave r[r] of f, also by way of other variables.
-priv fn Vm.read_of(vm: Vm, f: Frame, r: u8) -> Option<Read> {
-    let code = f.code.to_u64()
-    let (at, r) = (f.pc, r)
+/// Where a value is kept: r[_], the variable in the cell of r[_], or a global one.
+@derive(Copy)
+priv enum Spot { Register(u8), Cell(u8), Global(Key) }
+priv fn Vm.stores(vm: Vm, i: Ins, s: Spot) -> bool {
+    match s {
+        .Register(r) => i.writes(r)
+        .Cell(r) => i.op is .CellSet | .NewCell && i.a == r
+        .Global(k) => i.op is .GlobalSet | .InitLex && vm.sites[i.imm.to_u32().to_u64()].key == k
+    }
+}
+/// The instructions that can have stored to a spot last. Many also if there is one, but the script may have come by without it.
+@derive(Copy)
+priv enum Last { Nothing, One(u32), Many }
+priv struct Search { open: Vec<u32>, seen: Vec<bool>, begins: bool = false, one: u32 = NO_ID, many: bool = false }
+
+/// Which instructions stored to s last, on all ways that lead to pc. A way begins after the instruction `begin`, or with
+/// the function if that is NO_ID.
+priv fn Vm.last_store(vm: Vm, t: Trail, begin: u32, pc: u32, s: Spot) -> Last {
+    let code = vm.codes[t.f.code.to_u64()]
+    let w = Search { open: [pc], seen: Vec.filled(code.ins.len(), false) }
+    for _ in 0..REACH {
+        let .Ok(p) = try w.open.pop() else { return if w.one == NO_ID { .Nothing } else if w.begins { .Many } else { .One(w.one) } }
+        let at = p.to_u64()
+        if p == 0 { w.begins = true }
+        else if !(code.ins[at - 1].op is .Jump | .Return | .ReturnUndef | .Throw | .ThrowError) { vm.step_back(mut w, code.ins[at - 1], p - 1, begin, s) }
+        let j = t.jumps[at]
+        while j != 0 { vm.step_back(mut w, code.ins[j.to_u64() - 1], j - 1, begin, s); j = t.also[j.to_u64() - 1] }
+        if t.catches[at] == NO_ID { return .Many }
+        if t.catches[at] != 0 {
+            let h = code.handlers[t.catches[at].to_u64() - 1]
+            // A caught error clears the registers after the one that gets it.
+            if s is .Register(r) && r >= h.reg || h.end - h.start > REACH { return .Many }
+            for k in h.start..h.end { if !w.seen[k.to_u64()] { w.seen[k.to_u64()] = true; w.open.push(k) } }
+        }
+        if w.many { return .Many }
+    }
+    .Many
+}
+priv fn Vm.step_back(vm: Vm, mut w: Search, i: Ins, k: u32, begin: u32, s: Spot) {
+    if k == begin { w.begins = true }
+    else if vm.stores(i, s) { if w.one != NO_ID && w.one != k { w.many = true }; w.one = k }
+    else if !w.seen[k.to_u64()] { w.seen[k.to_u64()] = true; w.open.push(k) }
+}
+
+/// The read of a property that gave r[r] of the frame, also by way of other variables. None if an `if` or a loop decided
+/// where the value came from, since nothing tells which way the script took.
+priv fn Vm.read_of(vm: Vm, t: Trail, r: u8) -> Option<Read> {
+    let code = vm.codes[t.f.code.to_u64()]
+    let (at, from) = (t.f.pc, Spot.Register(r))
     for _ in 0..STEPS {
-        at = vm.codes[code].writer(at, r)
-        if at == NO_ID { return .None }
-        let i = vm.codes[code].ins[at.to_u64()]
-        match i.op {
-            .Move => r = i.b
+        let .One(k) = vm.last_store(t, NO_ID, at, from) else { return .None }
+        at = k
+        let i = code.ins[at.to_u64()]
+        from = match i.op {
+            .Move | .NewCell | .CellSet => .Register(i.b)
+            .GlobalSet | .InitLex => .Register(i.a)
             // A variable that a closure or another script can see. Look for what this function stored in it.
-            .CellGet | .GlobalGet => {
-                let set = at
-                loop {
-                    if set == 0 || at - set >= REACH { return .None }
-                    set -= 1
-                    let s = vm.codes[code].ins[set.to_u64()]
-                    if i.op == .CellGet && (s.op is .CellSet | .NewCell) && s.a == i.b { r = s.b; break }
-                    if i.op == .GlobalGet && (s.op is .GlobalSet | .InitLex) && vm.sites[s.imm.to_u32().to_u64()].key == vm.sites[i.imm.to_u32().to_u64()].key { r = s.a; break }
-                }
-                at = set
-            }
+            .CellGet => .Cell(i.b)
+            .GlobalGet => .Global(vm.sites[i.imm.to_u32().to_u64()].key)
             .GetField | .GetLength => {
-                let from = vm.held(f, at, i.b, 0)?
-                return .Some(Read { from, key: vm.sites[i.imm.to_u32().to_u64()].key, at: vm.codes[code].place(at) })
+                let o = vm.held(t, at, i.b, 0)?
+                return .Some(Read { from: o, key: vm.sites[i.imm.to_u32().to_u64()].key, at: code.place(at) })
             }
             .GetElem => {
-                let k = vm.held(f, at, i.c, 0)?
+                let k = vm.held(t, at, i.c, 0)?
                 if !k.is_str() || vm.heap.strs[k.id().to_u64()].key == 0u32 { return .None }
-                let from = vm.held(f, at, i.b, 0)?
-                return .Some(Read { from, key: Key { raw: vm.heap.strs[k.id().to_u64()].key }, at: vm.codes[code].place(at) })
+                let o = vm.held(t, at, i.b, 0)?
+                return .Some(Read { from: o, key: Key { raw: vm.heap.strs[k.id().to_u64()].key }, at: code.place(at) })
             }
             _ => return .None
         }
@@ -142,26 +196,30 @@ priv fn Vm.read_of(vm: Vm, f: Frame, r: u8) -> Option<Read> {
     .None
 }
 
-/// What r[r] held at pc. A register that has another value by now is read again from where that one came.
-priv fn Vm.held(vm: Vm, f: Frame, pc: u32, r: u8, depth: u32) -> Option<Value> {
-    let code = f.code.to_u64()
-    let w = vm.codes[code].writer(pc, r)
-    if vm.codes[code].writer(f.pc, r) == w { return .Some(vm.stack[f.base.to_u64() + r.to_u64()]) }
-    if w == NO_ID || depth == STEPS { return .None }
-    let i = vm.codes[code].ins[w.to_u64()]
+/// What r[r] held at the instruction pc, which each way to the error has passed. If the register has another value by now,
+/// this is what the same expression gives now: a function called since can have changed the variable or the property.
+priv fn Vm.held(vm: Vm, t: Trail, pc: u32, r: u8, depth: u32) -> Option<Value> {
+    let ins = vm.codes[t.f.code.to_u64()].ins
+    let failed = ins[t.f.pc.to_u64()]
+    // Spread arguments are in place before the call fails.
+    let spread = failed.op is .CallSpread | .NewSpread | .CallApply && r > failed.b + 1u8
+    if !spread && !ins[pc.to_u64()].writes(r) && vm.last_store(t, pc, t.f.pc, .Register(r)) is .Nothing { return .Some(vm.stack[t.f.base.to_u64() + r.to_u64()]) }
+    if depth == STEPS { return .None }
+    let .One(w) = vm.last_store(t, NO_ID, pc, .Register(r)) else { return .None }
+    let i = ins[w.to_u64()]
     match i.op {
-        .Move => vm.held(f, w, i.b, depth + 1)
+        .Move => vm.held(t, w, i.b, depth + 1)
         .CellGet => {
-            let cell = vm.held(f, w, i.b, depth + 1)?
+            let cell = vm.held(t, w, i.b, depth + 1)?
             if cell.raw >> 48u64 == TAG_CELL { .Some(vm.heap.cells[cell.id().to_u64()]) } else { .None }
         }
-        .CapGet => .Some(vm.heap.cells[vm.heap.funcs[f.data.to_u64()].cells[i.imm.to_u32().to_u64()].to_u64()])
+        .CapGet => .Some(vm.heap.cells[vm.heap.funcs[t.f.data.to_u64()].cells[i.imm.to_u32().to_u64()].to_u64()])
         .GlobalGet => found(vm.look_global(vm.sites[i.imm.to_u32().to_u64()].key))
-        .GetField | .GetLength => found(vm.look(vm.held(f, w, i.b, depth + 1)?, vm.sites[i.imm.to_u32().to_u64()].key))
+        .GetField | .GetLength => found(vm.look(vm.held(t, w, i.b, depth + 1)?, vm.sites[i.imm.to_u32().to_u64()].key))
         .GetElem => {
-            let k = vm.held(f, w, i.c, STEPS)?
+            let k = vm.held(t, w, i.c, STEPS)?
             if !k.is_int() || k.as_int() < 0 { return .None }
-            found(vm.look(vm.held(f, w, i.b, depth + 1)?, Key { raw: INDEX_BIT | k.as_int().to_u32() }))
+            found(vm.look(vm.held(t, w, i.b, depth + 1)?, Key { raw: INDEX_BIT | k.as_int().to_u32() }))
         }
         _ => .None
     }
