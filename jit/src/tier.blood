@@ -30,9 +30,8 @@ struct Machine { arena: Arena, l: Layout, s: Stubs, last: Whole = Whole {}, mark
 
 pub shareable service Compiler {
     fn patience() -> Patience
-    /// The address to enter machine code through, NEVER if this process cannot run any, 0 before the first set_up.
+    /// The address to enter machine code through, NEVER if this process cannot run any, 0 before the first unit.
     fn enter() -> u64
-    fn set_up(mut vm: hb.Vm)
     /// Compile function c from instruction pc on. Its registers start at `base`. Records the result in its Native.
     fn compile(mut vm: hb.Vm, c: u32, base: u64, pc: u32)
 }
@@ -45,7 +44,6 @@ pub layer Machines: Compiler needs { Memory, Probe } {
     defer end(move t)
     fn patience() -> Patience { PATIENCE }
     fn enter() -> u64 { t.ready.load(.Acquire) }
-    fn set_up(mut vm: hb.Vm) { t.set_up(mut vm) }
     fn compile(mut vm: hb.Vm, c: u32, base: u64, pc: u32) { t.compile(mut vm, c, base, pc) }
 }
 
@@ -61,7 +59,7 @@ fn Tables.set_up(t: Tables, mut vm: hb.Vm) needs { Memory, Probe } {
     }
 }
 @inline(never)
-fn Tables.compile(t: Tables, mut vm: hb.Vm, c: u32, base: u64, pc: u32) needs { Memory } {
+fn Tables.compile(t: Tables, mut vm: hb.Vm, c: u32, base: u64, pc: u32) needs { Memory, Probe } {
     let k = c.to_u64()
     let n = vm.codes[k].ins.len()
     if vm.natives[k].resume.len() == 0u64 { vm.natives[k].resume = no_units(vm.codes[k].ins) }
@@ -69,6 +67,9 @@ fn Tables.compile(t: Tables, mut vm: hb.Vm, c: u32, base: u64, pc: u32) needs { 
     // Calls can enter a function whose first instruction is one for drive.
     if now >= REFUSED || now == ALWAYS && (pc != 0u32 || vm.natives[k].entry != 0u64) { return }
     if n > MAX_INS { vm.natives[k].resume[pc.to_u64()] = REFUSED; return }
+    // Not before the first unit: most short scripts never need one.
+    if t.ready.load(.Acquire) == 0u64 { t.set_up(mut vm) }
+    if t.ready.load(.Acquire) == NEVER { vm.natives[k].resume[pc.to_u64()] = REFUSED; return }
     let entries: Vec<(u32, u32)> = []
     let entry = 0u64
     t.machine.with { mut m =>
@@ -132,12 +133,9 @@ fn hot(mut vm: hb.Vm, pc: u32) needs { Compiler } {
 /// The rest of window: compile and enter machine code again until there is an instruction for drive.
 @inline(never)
 fn carry_on(mut vm: hb.Vm, mask: u64, first: u32) -> u32 needs { Compiler, Enter } {
-    if Compiler.enter() == 0u64 { Compiler.set_up(mut vm) }
-    let enter = Compiler.enter()
-    if enter == NEVER { return hb.window(mut vm, mask) }
+    if Compiler.enter() == NEVER { return hb.window(mut vm, mask) }
     // Only drive's slow instructions load functions.
     while vm.natives.len() < vm.codes.len() { vm.natives.push(move hb.Native {}) }
-    if vm.native == 0u64 { own_tables(mut vm) }
     let result = first
     loop {
         let kind = result & KIND
@@ -164,8 +162,10 @@ fn carry_on(mut vm: hb.Vm, mask: u64, first: u32) -> u32 needs { Compiler, Enter
             if at < ALWAYS && kind == MISS { return sampled(mut vm, mask) }
             if at <= REFUSED { return hb.window(mut vm, mask & BRIEF) }
         }
+        // There is a unit, so set_up has run.
+        if vm.native == 0u64 { own_tables(mut vm) }
         if vm.frames.cap() - vm.frames.len() <= CLIMB { vm.frames.reserve(CLIMB + 1u64) }
-        result = go(mut vm, enter, mask)
+        result = go(mut vm, Compiler.enter(), mask)
     }
 }
 
