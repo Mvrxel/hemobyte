@@ -18,6 +18,8 @@ blood build --release shell.main -o build/hemobyte
 build/hemobyte -e 'print([1, 2, 3].map(x => x * 2))'   # [ 2, 4, 6 ]
 ```
 
+**For the fastest binary, run `python3 tools/release.py` instead.** It takes about four minutes, because it first [trains on the benchmark programs](docs/release.md).
+
 ## Command line
 
 ```sh
@@ -96,7 +98,7 @@ python3 tools/differential.py --engine build/hemobyte   # compare output with Qu
 | `tests/`, `bench/`, `tasks/` | Test cases, benchmark programs and agent workflows |
 | `tools/` | Test runners and Unicode, CLDR and time zone table generators |
 
-More guides: [conformance](docs/conformance.md), [differential testing](docs/differential.md), [reference engines](docs/references.md), [profiling](docs/profiling.md) and [smaller builds with fewer `Intl` locales](docs/intl-subset.md).
+More guides: [conformance](docs/conformance.md), [differential testing](docs/differential.md), [reference engines](docs/references.md), [profiling](docs/profiling.md), [release build](docs/release.md) and [smaller builds with fewer `Intl` locales](docs/intl-subset.md).
 
 ## License
 

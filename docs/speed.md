@@ -29,7 +29,7 @@ Both references are built with the pinned Clang in their fastest release configu
 One orb is the benchmark machine. It runs one measurement at a time and nothing else, and only its numbers count. Timings from any other orb are hints.
 
 - Use two warmups, 15 interleaved timings and three memory readings per verified pair. Report the median and its 95% interval.
-- Rebuild every control and reference on the benchmark machine, and build control and candidate with the same flags.
+- Rebuild every control and reference on the benchmark machine. Build control and candidate with the [release command](release.md), each in its own tree, so each gets a profile of its own source.
 - Drop every binary from the page cache and read it back before each session. Judge `startup` over 20 such reloads. Where a file's pages lie in memory made identical copies of one build 2% slower and another build 5% slower.
 - A difference inside the interval is no difference.
 - Use instruction counts as the second signal: Callgrind, and `blood profile --save TAG` with `--compare TAG`. The orbs have no hardware counters.
@@ -67,7 +67,7 @@ Each worker has its own orb and owns the files its assignment names. A worker re
 
 ```sh
 tools/references.sh quickjs quickjs-ng test262
-blood build --release --lto full shell.main -o build/hemobyte
+python3 tools/release.py    # writes build/hemobyte
 blood test --release --guard --timeout 90
 python3 tools/conformance.py --engine build/hemobyte
 python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262
