@@ -26,10 +26,11 @@ test "String searches overlap and return UTF-16 offsets" {
 
 test "String trim recognizes JS whitespace, excluding NEL and zero-width space" {
     let s = Text.Utf16([0xfeff, 11, 32, 0x85, 0x200b, 0xa0, 0x2028, 0x3000])
-    assert string_trim(s, STR_TRIM).eq(s.slice(3, 5))
-    assert string_trim(s, STR_TRIM_START).eq(s.slice(3, 8))
-    assert string_trim(s, STR_TRIM_END).eq(s.slice(0, 5))
-    assert string_trim(Text.Utf16([0x2029, 0x1680, 0x200a]), STR_TRIM).len() == 0
+    assert string_trim(s, STR_TRIM) == (3u64, 5u64)
+    assert string_trim(s, STR_TRIM_START) == (3u64, 8u64)
+    assert string_trim(s, STR_TRIM_END) == (0u64, 5u64)
+    let (from, to) = string_trim(Text.Utf16([0x2029, 0x1680, 0x200a]), STR_TRIM)
+    assert from == to
 }
 
 test "String padding truncates by unit and checks the output budget before allocation" {
@@ -137,4 +138,87 @@ test "String normalization bounds compatibility expansion and preserves lone sur
     assert normalized_points(mixed, .NFKD, 32)? == [0xd800, 102, 102, 105, 0xdfff, 0x1112, 0x1175, 0x11c2]
     assert (try normalized_points(mixed, .NFKD, 31)) is .Err(.Memory)
     assert normalized_points(Text.Latin1([0xc5]), .NFD, 0)? == [65, 0x30a]
+}
+
+/// The rule for output one unit at a time: wide from the first unit above 255, the length limit before the memory limit.
+priv fn slow_put(mut v: Vec<u16>, mut wide: bool, u: u16, limit: u64) -> bool {
+    if u > 255 { wide = true }
+    let n = v.len() + 1
+    if limit != 0 && (if wide { 2 * n } else { n }) > limit { return false }
+    v.push(u)
+    true
+}
+
+priv fn check_output_spans(mut g: std.Tape) {
+    let limit = if g.pick(2) == 0 { 0 } else { 1 + g.pick(300) }
+    let out = StringOut { limit }
+    let v: Vec<u16> = []
+    let wide = false
+    for _ in 0..1 + g.pick(6) {
+        let n = draw_size(mut g)
+        let units = draw_units(mut g, n)
+        let from = g.pick(n + 1)
+        let to = from + g.pick(n + 1 - from)
+        let fits = true
+        for u in units[from..to] { if fits { fits = slow_put(mut v, mut wide, u, limit) } }
+        // $& appends the match, which is one span.
+        let put = try string_substitute(mut out, Text.compact(units.view_of().to_vec()), from, to, Text.Latin1(['$', '&']))
+        assert put.is_ok() == fits
+        if !fits { assert put is .Err(.Memory); break }
+        assert out.bytes.len() + out.units.len() == v.len()
+    }
+    if out.bytes.len() + out.units.len() == v.len() {
+        assert same_units(if out.units.is_empty() { Text.Latin1(move out.bytes) } else { Text.Utf16(move out.units) }, v)
+    }
+}
+
+test "String output by spans agrees with single units, limits included" (seed: u64) {
+    let g = std.tape.fresh(seed)
+    for _ in 0..40 { check_output_spans(mut g) }
+}
+
+priv fn check_padding(mut g: std.Tape) fails { StringOverflow } {
+    let n = draw_size(mut g)
+    let s = draw_units(mut g, n)
+    let m = 1 + if g.pick(8) == 0 { 1000 + g.pick(100) } else { g.pick(20) }
+    let p = draw_units(mut g, m)
+    let extra = 1 + if g.pick(4) == 0 { g.pick(5000) } else { g.pick(70) }
+    let before = g.pick(2) == 0
+    let expected: Vec<u16> = []
+    if !before { for u in s { expected.push(u) } }
+    for i in 0..extra { expected.push(p[i % m]) }
+    if before { for u in s { expected.push(u) } }
+    let t = string_fill(Text.compact(s.view_of().to_vec()), Text.compact(p.view_of().to_vec()), n + extra, before, 0)?
+    assert same_units(t, expected)
+}
+
+test "String padding agrees with single units" (seed: u64) {
+    let g = std.tape.fresh(seed)
+    for _ in 0..20 { check_padding(mut g)? }
+}
+
+/// The general mapping takes one unit at a time for any text that is not Latin1, so hand it the same units in two bytes.
+priv fn check_case_mapping(mut g: std.Tape) fails { StringOverflow } {
+    let n = draw_size(mut g)
+    let every = g.pick(2) == 0
+    let v: Vec<u16> = []
+    for _ in 0..n { v.push(if every { g.pick(256).to_u16() } else { NARROW_UNITS[g.pick(16)] }) }
+    let limit = if g.pick(2) == 0 { 0 } else { 1 + g.pick(150) }
+    let s = Text.compact(v.view_of().to_vec())
+    for op in [STR_LOWER, STR_UPPER, STR_TO_WELL] {
+        let fast = try string_transform(s, op, limit)
+        let slow = try string_transform(Text.Utf16(v.view_of().to_vec()), op, limit)
+        match slow {
+            .Ok(t) => { assert fast is .Ok(f) && f.eq(t) && (f is .Latin1(_)) == (t is .Latin1(_)) }
+            .Err(_) => { assert fast is .Err(.Memory) }
+        }
+        if s is .Latin1(b) && op != STR_TO_WELL && case_keeps(b, op == STR_UPPER) == .Some(true) {
+            assert string_transform(Text.Utf16(v.view_of().to_vec()), op, 0)?.eq(s)
+        }
+    }
+}
+
+test "String case mapping of Latin1 agrees with the general mapping" (seed: u64) {
+    let g = std.tape.fresh(seed)
+    for _ in 0..40 { check_case_mapping(mut g)? }
 }

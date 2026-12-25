@@ -1,13 +1,48 @@
 /// JS strings are sequences of UTF-16 code units, even when stored in one byte each.
 namespace hb
 
-fn Text.compact(move units: Vec<u16>) -> Text {
-    for u in units {
-        if u > 255 { return .Utf16(move units) }
+fn Text.compact(move units: Vec<u16>) -> Text { if fits_latin1(units) { .Latin1(narrow(units)) } else { .Utf16(move units) } }
+
+/// Whether every unit fits in one byte. Looks at a block at a time, which compiles to vector code.
+fn fits_latin1(u: [u16]) -> bool {
+    let i: u64 = 0
+    while i < u.len() {
+        let end = std.num.min(i + 64, u.len())
+        let all: u16 = 0
+        for x in u[i..end] { all |= x }
+        if all > 255 { return false }
+        i = end
     }
-    let bytes: Vec<u8> = Vec.with_capacity(units.len())
-    for u in units { bytes.push(u.to_u8()) }
-    .Latin1(move bytes)
+    true
+}
+
+/// Precondition: fits_latin1.
+fn narrow(u: [u16]) -> Vec<u8> {
+    let n = u.len()
+    let bytes: Vec<u8> = Vec.filled(n, 0u8)
+    let to = bytes.slice_mut(0, n)
+    for i in 0..n { to[i] = u[i].to_u8() }
+    bytes
+}
+
+/// Append a slice in one copy.
+fn append_units<T: std.Copy>(mut v: Vec<T>, s: [T]) {
+    let at = v.len()
+    v.items.reserve(s.len())
+    v.items.copy_from_slice(at, s, 0, s.len())
+}
+
+/// Append Latin1 to two-byte units.
+fn append_latin1(mut v: Vec<u16>, s: [u8]) {
+    v.items.reserve(s.len())
+    let block: [u16; 64] = [0; 64]
+    let i: u64 = 0
+    while i < s.len() {
+        let n = std.num.min(s.len() - i, 64)
+        for j in 0..n { block[j] = s[i + j].to_u16() }
+        append_units(mut v, block[0..n])
+        i += n
+    }
 }
 
 pub fn Text.from_utf8(s: [u8]) -> Text fails { std.Malformed } {
@@ -41,7 +76,7 @@ pub fn Text.slice(t: Text, from: u64, to: u64) -> Text {
     if from >= end { return .Latin1([]) }
     match t {
         .Latin1(b) => .Latin1(b[from..end].to_vec())
-        .Utf16(u) => Text.compact(u[from..end].to_vec())
+        .Utf16(u) => if fits_latin1(u[from..end]) { .Latin1(narrow(u[from..end])) } else { .Utf16(u[from..end].to_vec()) }
     }
 }
 
@@ -54,13 +89,21 @@ pub fn Text.concat(a: Text, b: Text) -> Text {
         return .Latin1(move bytes)
     }
     let units: Vec<u16> = Vec.with_capacity(n)
-    for i in 0..a.len() { units.push(a.unit(i)) }
-    for i in 0..b.len() { units.push(b.unit(i)) }
+    match a { .Latin1(x) => append_latin1(mut units, x), .Utf16(x) => units.append_copy(x) }
+    match b { .Latin1(y) => append_latin1(mut units, y), .Utf16(y) => units.append_copy(y) }
     Text.compact(move units)
 }
 
-pub fn Text.eq(a: Text, b: Text) -> bool {
-    a.len() == b.len() && a.cmp(b) == 0
+pub fn Text.eq(a: Text, b: Text) -> bool { a.len() == b.len() && a.matches(b, 0) }
+
+/// Whether the units of t from `at` on start with those of q. Precondition: at <= t.len().
+fn Text.matches(t: Text, q: Text, at: u64) -> bool {
+    let m = q.len()
+    if m > t.len() - at { return false }
+    if t is .Latin1(x) && q is .Latin1(y) { return std.bytes.eq(x[at..at + m], y) }
+    if t is .Utf16(x) && q is .Utf16(y) { return x[at..at + m] == y[0..m] }
+    for i in 0..m { if t.unit(at + i) != q.unit(i) { return false } }
+    true
 }
 
 /// Lexicographic code-unit order, including unpaired surrogates.
@@ -69,7 +112,9 @@ pub fn Text.cmp(a: Text, b: Text) -> i32 {
         return match std.bytes.cmp(x, y) { .Less => -1, .Equal => 0, .Greater => 1 }
     }
     let n = std.num.min(a.len(), b.len())
-    for i in 0..n {
+    let i: u64 = 0
+    if a is .Utf16(x) && b is .Utf16(y) { while i + 16 <= n && x[i..i + 16] == y[i..i + 16] { i += 16 } }
+    for i in i..n {
         let x = a.unit(i)
         let y = b.unit(i)
         if x != y { return if x < y { -1 } else { 1 } }
@@ -81,7 +126,10 @@ pub fn Text.cmp(a: Text, b: Text) -> i32 {
 @overflow(wrap)
 pub fn Text.hash(t: Text) -> u32 {
     let h: u32 = 1
-    for i in 0..t.len() { h = h * 263 + t.unit(i).to_u32() }
+    match t {
+        .Latin1(b) => { for u in b { h = h * 263 + u.to_u32() } }
+        .Utf16(w) => { for u in w { h = h * 263 + u.to_u32() } }
+    }
     h
 }
 
@@ -94,12 +142,32 @@ pub fn Text.find(t: Text, needle: Text, from: u64) -> Option<u64> {
         let i = std.bytes.find(x, from, n, y)
         return if i == n { .None } else { .Some(i) }
     }
-    for i in from..=n - m {
-        let j: u64 = 0
-        while j < m && t.unit(i + j) == needle.unit(j) { j += 1 }
-        if j == m { return .Some(i) }
+    let last = n - m
+    let i = from
+    while i <= last {
+        // Compare the whole needle only where its first unit is.
+        i = t.find_unit(needle.unit(0), i, last + 1)
+        if i <= last && t.matches(needle, i) { return .Some(i) }
+        i += 1
     }
     .None
+}
+
+/// The first place of unit u in from..to, or `to`.
+fn Text.find_unit(t: Text, u: u16, from: u64, to: u64) -> u64 {
+    match t {
+        .Latin1(b) => if u > 255 { to } else { std.bytes.find_byte(b, from, to, u.to_u8()) }
+        .Utf16(w) => {
+            let i = from
+            while i + 16 <= to {
+                let same = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(w, i) == std.simd.u16x16.splat(u))
+                if same != 0 { return i + same.trailing_zeros().to_u64() }
+                i += 16
+            }
+            while i < to && w[i] != u { i += 1 }
+            i
+        }
+    }
 }
 
 /// Canonical decimal array index. 2^32-1 is a property name, never an index.

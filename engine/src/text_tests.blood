@@ -107,3 +107,93 @@ test "Text reports malformed UTF-8 at the offending byte or end" {
     assert text_malformed_at([0xf0, 0x9f, 0x92]) == .Some(3)
     assert text_malformed_at([0xf4, 0x8f, 0xbf, 0xbf]) == .None
 }
+
+/// Few enough distinct units that searches hit, chosen where a width, a case mapping or a surrogate begins or ends.
+const NARROW_UNITS: [u16; 16] = [
+    'A', 'Z', '[', 'a', 'z', '{', 0x7f, 0x80, 0xb5, 0xc0, 0xd7, 0xde, 0xdf, 0xe0, 0xf7, 0xff,
+]
+const WIDE_UNITS: [u16; 8] = [0x100, 0x130, 0x3a3, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xffff]
+
+/// Lengths near zero and near the block sizes 16 and 64.
+fn draw_size(mut g: std.Tape) -> u64 {
+    match g.pick(4) { 0 => g.pick(4), 1 => 14 + g.pick(5), 2 => 62 + g.pick(5), _ => g.pick(150) }
+}
+
+fn draw_units(mut g: std.Tape, n: u64) -> Vec<u16> {
+    let v: Vec<u16> = []
+    let first = g.pick(16)
+    let few = 1 + g.pick(16)
+    let wide = if g.pick(2) == 0 { 0u64 } else { 1 + g.pick(40) }
+    for _ in 0..n {
+        let u = NARROW_UNITS[(first + g.pick(few)) % 16]
+        if wide != 0 && g.pick(wide) == 0 { u = WIDE_UNITS[g.pick(8)] }
+        v.push(u)
+    }
+    v
+}
+
+fn same_units(t: Text, v: [u16]) -> bool {
+    if t.len() != v.len() { return false }
+    let wide = false
+    for i in 0..v.len() {
+        if t.unit(i) != v[i] { return false }
+        if v[i] > 255 { wide = true }
+    }
+    // A string has two bytes a unit only when it needs them.
+    wide == (t is .Utf16(_))
+}
+
+priv fn slow_matches(v: [u16], q: [u16], at: u64) -> bool {
+    if at + q.len() > v.len() { return false }
+    for i in 0..q.len() { if v[at + i] != q[i] { return false } }
+    true
+}
+
+priv fn slow_order(v: [u16], w: [u16]) -> i32 {
+    for i in 0..std.num.min(v.len(), w.len()) {
+        if v[i] != w[i] { return if v[i] < w[i] { -1 } else { 1 } }
+    }
+    if v.len() == w.len() { 0 } else if v.len() < w.len() { -1 } else { 1 }
+}
+
+priv fn check_text_blocks(mut g: std.Tape) {
+    let n = draw_size(mut g)
+    let v = draw_units(mut g, n)
+    let a = Text.compact(v.view_of().to_vec())
+    assert same_units(a, v)
+
+    let from = g.pick(n + 1)
+    let to = from + g.pick(n + 2 - from)
+    let part = v[from..std.num.min(to, n)].to_vec()
+    let q = a.slice(from, to)
+    assert same_units(q, part)
+
+    // Now and then the needle is found only in part.
+    if !part.is_empty() && g.pick(3) == 0 {
+        let k = part.len() - 1 - g.pick(std.num.min(part.len(), 3))
+        part[k] = if g.pick(2) == 0 { part[k] ^ 1 } else { part[k] ^ 0x100 }
+        q = Text.compact(part.view_of().to_vec())
+    }
+    let start = g.pick(n + 1)
+    let expected: Option<u64> = .None
+    for i in start..=n { if slow_matches(v, part, i) { expected = .Some(i); break } }
+    assert a.find(q, start) == expected
+    assert a.matches(q, start) == slow_matches(v, part, start)
+
+    let m = draw_size(mut g)
+    let w = if g.pick(2) == 0 { draw_units(mut g, m) } else { v.view_of().to_vec() }
+    if !w.is_empty() && g.pick(2) == 0 { let k = g.pick(w.len()); w[k] = w[k] ^ (1u16 << g.pick(16).to_u16()) }
+    let b = Text.compact(w.view_of().to_vec())
+    assert a.cmp(b) == slow_order(v, w)
+    assert a.eq(b) == (slow_order(v, w) == 0)
+    if a.eq(b) { assert a.hash() == b.hash() }
+    let both = v.view_of().to_vec()
+    for u in w { both.push(u) }
+    assert same_units(a.concat(b), both)
+    assert a.concat(b).hash() == Text.Utf16(move both).hash()
+}
+
+test "Text blocks agree with single units" (seed: u64) {
+    let g = std.tape.fresh(seed)
+    for _ in 0..40 { check_text_blocks(mut g) }
+}
