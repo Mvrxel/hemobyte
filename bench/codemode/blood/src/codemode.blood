@@ -79,8 +79,7 @@ priv layer Tools(task: Task): hb.Host, Desk needs { std.sys.Clock } {
         if specifier == "./script.mjs" { .Some(script.with { mut s => s.clone() }) } else { .None }
     }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
-        let args = vm.snapshot_args(c, DATA)?
-        let text = if args.is_empty() { "" } else { args[0].encode() }
+        let text = if c.argc == 0 { "" } else { vm.snapshot_json(vm.arg(c, 0), DATA)? }
         if !task.sync[id.to_u64()] {
             let (promise, ticket) = vm.host_pending()?
             queue.with { mut q => q.push(Request { ticket, tool: id, args: text.clone() }) }
@@ -88,8 +87,7 @@ priv layer Tools(task: Task): hb.Host, Desk needs { std.sys.Clock } {
         }
         let i = sync_calls.fetch_add(1, .Relaxed)
         if i >= task.calls.len() || task.calls[i].args != text { fail vm.error(.Type, "unexpected call") }
-        let value = std.json.Value.parse_bytes(task.calls[i].reply) catch { _ => fail hb.Stop.Halt(.Internal) }
-        vm.import_data(value, DATA)?
+        vm.import_json(task.calls[i].reply, DATA)? ?? fail hb.Stop.Halt(.Internal)
     }
 }
 
@@ -106,14 +104,14 @@ priv fn module_text(source: [u8]) -> Vec<u8> {
 }
 
 priv fn Engine.begin(mut e: Engine, task: Task, source: [u8]) -> Flight needs { hb.Host, Desk } fails { Broken } {
-    let input = std.json.Value.parse_bytes(task.input) catch { _ => fail Broken { message: "the input is not JSON" } }
+    let input = hb.JsonText { text: task.input }
     Desk.begin_sync()
     let text = module_text(source)
     if e.program.len() != 0 {
         Desk.open_script(text)
-        return Flight { run: e.program[0].start_module(MAX_CALLS, input, DATA) }
+        return Flight { run: e.program[0].start_module_with(MAX_CALLS, input, DATA) }
     }
-    Flight { run: hb.AgentRun.start_module(e.limits, MAX_CALLS, task.tools, move text, "task.js", "default", input, DATA) }
+    Flight { run: hb.AgentRun.start_module_with(e.limits, MAX_CALLS, task.tools, move text, "task.js", "default", input, DATA) }
 }
 
 /// Take the run to where it waits, or to its end.
@@ -132,10 +130,9 @@ priv fn Flight.settle(mut f: Flight, task: Task) needs { hb.Host, Desk } fails {
 priv fn Flight.answer(mut f: Flight, task: Task) needs { hb.Host } fails { Broken } {
     if f.open.is_empty() { fail Broken { message: "${task.name}: waits for nothing" } }
     let open = f.open.swap_remove((f.made * 7 + 3) % f.open.len()) catch { _ => fail Broken { message: "no call" } }
-    let value = std.json.Value.parse_bytes(task.calls[open.call].reply) catch { _ => fail Broken { message: "the reply is not JSON" } }
     let reject = task.calls[open.call].reject
     let settled = try f.run.settle(open.ticket) { mut vm => try {
-        let v = vm.import_data(value, DATA)?
+        let v = vm.import_json(task.calls[open.call].reply, DATA)? ?? fail hb.Stop.Halt(.Internal)
         if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
     } }
     if settled.is_err() { fail Broken { message: "${task.name}: a ticket is stale" } }
@@ -154,10 +151,9 @@ priv fn kind_name(kind: hb.AgentFailureKind) -> str {
 
 /// The answer as JSON, or why it is not plain data.
 priv fn read_answer(mut vm: hb.Vm, value: hb.Value) -> Result<str, str> {
-    match try vm.snapshot_data(value, DATA) {
-        .Ok(data) => .Ok(data.encode())
-        .Err(.Throw(e)) => .Err(vm.describe(.Thrown(e)))
-        .Err(.Halt(h)) => .Err(vm.describe(.Halted(h)))
+    try { .Ok(vm.snapshot_json(value, DATA)?) } catch {
+        hb.Stop.Throw(e) => .Err(vm.describe(.Thrown(e)))
+        hb.Stop.Halt(h) => .Err(vm.describe(.Halted(h)))
     }
 }
 
