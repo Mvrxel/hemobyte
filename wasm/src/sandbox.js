@@ -5,7 +5,7 @@ const DONE = 2, FAILED = 3, WAITING = 4;                                // hbc_K
 const LATER = 0, RESOLVE = 3, FAIL = 5, STARTED = 6;                    // hbc_AnswerKind
 const FIRST_CALL = 2 ** 31;                                             // The host's own call numbers start here.
 const MOST_RUNS = 1000;                                                 // The module has room for 1,023 open runs.
-const EVENT_BYTES = 32, PROFILE_BYTES = 104, CONTEXT_BYTES = 40, NAME_BYTES = 256;
+const EVENT_BYTES = 32, PROFILE_BYTES = 112, CONTEXT_BYTES = 40, NAME_BYTES = 256;
 
 // The place of each limit in hbc_Profile, in units of 8 bytes, with its default and its highest value.
 const LIMITS = {
@@ -21,7 +21,8 @@ const LIMITS = {
     sourceBytes: [10, 2 ** 20, 2 ** 24],
     jsonBytes: [12, 4 * 2 ** 20, 2 ** 28],
 };
-const EXACT_INTEGERS = 72;                                              // The place of this flag, in bytes.
+// The place of each flag, in bytes, with its default.
+const FLAGS = { exactIntegers: [72, false], codeFromStrings: [104, true] };
 const FAILURES = {
     steps: 'step limit reached',
     memory: 'out of memory',
@@ -122,7 +123,7 @@ class Engine {
 class Run {
     #engine;
     #limits;
-    #exactIntegers;
+    #flags;
     #options;
     #tools;
     #id;
@@ -134,14 +135,14 @@ class Run {
     #wake = () => {};
     #deadline;
 
-    constructor(engine, limits, exactIntegers, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, ...unknown }) {
+    constructor(engine, limits, flags, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, ...unknown }) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
         for (const name in tools) if (typeof tools[name] !== 'function') throw new TypeError(`the tool ${name} is not a function`);
         if (!(timeoutMs >= 0)) throw new RangeError('timeoutMs must be a positive number');
         if (now !== undefined && !(Math.abs(now) <= 8.64e15)) throw new RangeError('now is not a time');
         this.#engine = engine;
         this.#limits = limits;
-        this.#exactIntegers = exactIntegers;
+        this.#flags = flags;
         this.#options = { input, log, signal, now, seed };
         this.#tools = Object.entries(tools);
         this.#deadline = performance.now() + timeoutMs;
@@ -180,7 +181,7 @@ class Run {
         this.#engine.call('hb_default_profile', profile);
         const view = this.#engine.view();
         for (const name in this.#limits) view.setBigUint64(profile + 8 * LIMITS[name][0], BigInt(this.#limits[name]), true);
-        view.setUint8(profile + EXACT_INTEGERS, this.#exactIntegers ? 1 : 0);
+        for (const name in FLAGS) view.setUint8(profile + FLAGS[name][0], this.#flags[name] ? 1 : 0);
         return profile;
     }
 
@@ -325,15 +326,19 @@ const json = value => JSON.stringify(value) ?? 'null';
 export class Sandbox {
     #module;
     #limits = {};
-    #exactIntegers;
+    #flags = {};
     #keepBytes;
     #engine;
 
-    constructor({ module, keepBytes = 64 * 2 ** 20, exactIntegers = false, ...limits } = {}) {
-        if (typeof exactIntegers !== 'boolean') throw new TypeError('exactIntegers must be true or false');
+    constructor({ module, keepBytes = 64 * 2 ** 20, ...limits } = {}) {
         this.#module = module;
         this.#keepBytes = keepBytes;
-        this.#exactIntegers = exactIntegers;
+        for (const name in FLAGS) {
+            const { [name]: value = FLAGS[name][1] } = limits;
+            if (typeof value !== 'boolean') throw new TypeError(`${name} must be true or false`);
+            this.#flags[name] = value;
+            delete limits[name];
+        }
         for (const name in LIMITS) {
             const [, standard, most] = LIMITS[name], value = limits[name] ?? standard;
             if (!Number.isSafeInteger(value) || value < 0 || value > most) throw new RangeError(`${name} must be an integer from 0 to ${most}`);
@@ -360,7 +365,7 @@ export class Sandbox {
     async #use(options, begin) {
         // A tool can start another run. That one waits until the module has left the stack.
         if (this.#engine?.busy) await null;
-        const run = new Run(this.#ready(), this.#limits, this.#exactIntegers, options);
+        const run = new Run(this.#ready(), this.#limits, this.#flags, options);
         try {
             begin(run);
             return await run.finish();

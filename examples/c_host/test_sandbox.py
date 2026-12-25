@@ -90,6 +90,11 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.box.names('a', ['a', 'a'])
 
+    async def test_code_from_strings_is_an_option(self):
+        script = 'try { return [eval("1 + 1"), Function("return 3")()] } catch (e) { return String(e) }'
+        self.assertEqual(await self.box.run(script, {}), [2, 3])
+        self.assertEqual(await Sandbox(LIBRARY, code_from_strings=False).run(script, {}), 'EvalError: code from strings is not allowed')
+
     async def test_runs_interleave_and_threads_have_their_own(self):
         script = 'globalThis.n = (globalThis.n ?? 0) + 1; await later(1); return [n, input]'
         out = await asyncio.gather(*(self.box.run(script, {'later': later}, i) for i in range(20)))

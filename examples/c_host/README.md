@@ -210,6 +210,15 @@ Pass `&options` last to `hb_start_with_options`, `hb_start_task_with_options` or
 
 The option rejects numeric magnitudes above 9,007,199,254,740,991 in input, tool arguments, replies (including rejections) and results. It checks incoming JSON tokens before rounding and outgoing JS numbers before dispatch. An unsafe argument raises `RangeError` without queuing a call. An unsafe reply consumes its ticket and fails the run. Send large IDs as strings: `"9007199254740993"` survives unchanged. Fractions still use JS floating-point arithmetic.
 
+## Refuse code from strings
+
+```c
+hbc_Profile p = hb_default_profile();
+p.code_from_strings = false;
+```
+
+`eval`, `Function`, the constructors of async and generator functions and `ShadowRealm.prototype.evaluate` then throw an `EvalError`, however the script gets hold of them. The source that you pass is all that runs. The flag is true by default, and a prepared program keeps it for every run. `Sandbox('build/libhemobyte.so', code_from_strings=False)` sets it in Python. Hosts that embed the engine in Blood set `code_from_strings` in `hb.Limits`.
+
 ## Build for WebAssembly
 
 The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 40 and an `hbc_Event` 32.

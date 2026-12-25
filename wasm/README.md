@@ -85,6 +85,16 @@ It refuses every number beyond that limit, positive or negative, in the input, i
 
 **Let large IDs travel as strings.** `response.json()` in your tool has already rounded a number before the sandbox sees it. The sandbox still refuses the rounded number, because it is as large, but it cannot tell you the right one. Strings such as `"9007199254740993"` pass unchanged.
 
+## Run only the code that you were given
+
+```js
+const sandbox = new Sandbox({ codeFromStrings: false });
+await sandbox.run('return eval(input)', { input: '1 + 1' });
+// ScriptError: EvalError: code from strings is not allowed
+```
+
+Without the option a script can build more code while it runs. With it, `eval`, `Function`, the constructors of async and generator functions and `ShadowRealm.prototype.evaluate` throw an `EvalError`, however the script gets hold of them. Then the source that you logged or that somebody approved is all that runs. It protects nothing by itself: a script can still call every tool that you give it.
+
 ## In a Worker
 
 **Set `steps`.** The clock of a deployed Worker stands still while code runs, so `timeoutMs` cannot end a loop there. It still ends a script that waits. The local runtime takes about 7 ms per million steps on our machine. Keep the limit well below the [CPU time](https://developers.cloudflare.com/workers/platform/limits/) of your plan, because Cloudflare ends the whole request there.

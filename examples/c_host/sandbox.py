@@ -22,7 +22,8 @@ class Options(Structure):
 
 
 class Profile(Structure):
-    _fields_ = [('options', Options), ('source_bytes', c_uint64), ('manifest_bytes', c_uint64), ('json_bytes', c_uint64)]
+    _fields_ = [('options', Options), ('source_bytes', c_uint64), ('manifest_bytes', c_uint64), ('json_bytes', c_uint64),
+                ('code_from_strings', c_bool)]
 
 
 class Context(Structure):
@@ -61,7 +62,7 @@ class Sandbox:
     """Each run gets a VM of its own. Runs on several threads execute in parallel."""
 
     def __init__(self, library, **limits):
-        """`limits` are fields of the C profile, such as steps=10_000_000."""
+        """`limits` are fields of the C profile, such as steps=10_000_000 or code_from_strings=False."""
         c = self._c = ctypes.CDLL(library)
         c.hb_default_profile.restype = c.hb_native_profile.restype = Profile
         c.hb_start_profile_with_context.restype = c_uint64

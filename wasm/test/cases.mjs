@@ -137,6 +137,19 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         same(await box.run('return await ask("Date.now(); ask()")', { tools: { ask: async script => box.names(script, { tools: { ask() {} } }) } }), { tools: ['ask'], globals: ['Date'] });
     },
 
+    async 'code from strings is refused on request'() {
+        const script = 'const all = []; for (const f of [eval, Function, (() => {}).constructor, (async () => {}).constructor]) try { all.push(typeof f("1")) } catch (e) { all.push(String(e)) } return all';
+        same(await new Sandbox().run(script), ['number', 'function', 'function', 'function']);
+        same(await new Sandbox({ codeFromStrings: false }).run(script), Array(4).fill('EvalError: code from strings is not allowed'));
+        // It keeps no other setting of the run from its place.
+        await fails(new Sandbox({ codeFromStrings: false, exactIntegers: true }).run('return 1e300'), { name: 'ScriptError', message: /unsafe integer/ });
+        for (const wrong of [0, 'false', null]) {
+            let error;
+            try { new Sandbox({ codeFromStrings: wrong }) } catch (e) { error = e }
+            same(error?.name, 'TypeError');
+        }
+    },
+
     async 'a tool can fail for the script or for the host'() {
         const box = new Sandbox();
         for (const later of [false, true]) {

@@ -25,6 +25,11 @@ export interface SandboxOptions extends Limits {
      * have rounded to another ID. False by default.
      */
     exactIntegers?: boolean;
+    /**
+     * With `false`, `eval`, `Function`, the constructors of async and generator functions, and `ShadowRealm.evaluate`
+     * throw an `EvalError` in the script. True by default.
+     */
+    codeFromStrings?: boolean;
     /** An idle WebAssembly instance whose memory is larger than this is replaced. 64 MiB by default. */
     keepBytes?: number;
     /** Another build of the engine, as a WebAssembly.Module. */

@@ -221,6 +221,24 @@ static void names(void) {
     CHECK(!hb_names(BYTES(source), BYTES(tools), &p));
 }
 
+static void code_from_strings(void) {
+    hbc_Profile p = hb_default_profile();
+    CHECK(p.code_from_strings && hb_native_profile().code_from_strings);
+    const char source[] = "export default () => { try { return (() => {}).constructor('return 1')() } catch (e) { return String(e) } }";
+    const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"export const run = () => eval('1')\"}}";
+    const char refused[] = "\"EvalError: code from strings is not allowed\"";
+    for (int allowed = 0; allowed < 2; allowed++) {
+        p.code_from_strings = allowed;
+        uint64_t h = hb_start_with_profile(BYTES(source), BYTES("null"), BYTES("[]"), &p);
+        expect(h, hbc_Kind_Done, "", allowed ? "1" : refused);
+        CHECK(hb_release(h));
+        hbc_Preparation prep = hb_prepare_task_with_profile(BYTES(task), BYTES("[]"), &p);
+        h = hb_start_prepared(prep.program, BYTES("null"));
+        expect(h, allowed ? hbc_Kind_Done : hbc_Kind_Failed, allowed ? "" : "script", allowed ? "1" : refused);
+        CHECK(hb_release(h) && hb_release_program(prep.program));
+    }
+}
+
 static void modules(void) {
     /* The static dependency runs before dispatch; the dynamic one loads after a reply. */
     uint8_t task[] = "{\"entry\":\"app/main\",\"export\":\"quote\",\"modules\":{"
@@ -1149,6 +1167,7 @@ int main(void) {
     guest_diagnostics();
     failures();
     names();
+    code_from_strings();
     out_of_memory();
     modules();
     required_tools();
