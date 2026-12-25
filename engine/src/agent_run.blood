@@ -34,9 +34,9 @@ fn Vm.charge_host_call(mut vm: Vm) fails { Stop } {
 }
 
 /// The list for AgentRun.realm, so that nothing moves the Vm again.
-fn agent_realm(limits: Limits, tools: [AgentTool]) -> Vec<Vm> fails { AgentFailureRecord } {
+fn agent_realm(limits: Limits, tools: [AgentTool], src: [u8]) -> Vec<Vm> fails { AgentFailureRecord } {
     let realm: Vec<Vm> = Vec.with_capacity(1)
-    realm.push(Vm.new(limits))
+    realm.push(Vm.new_for(limits, src))
     for tool in tools {
         realm[0].host_fn(tool.name, tool.length, tool.id) catch { s => fail realm[0].agent_failure(.Setup, eval_stop(s), UNDEF) }
     }
@@ -53,7 +53,7 @@ priv fn AgentRun.setup_failure(move record: AgentFailureRecord) -> AgentRun {
 /// The script completion is the answer, or a Promise for it. Every Host.call counts,
 /// even if the tool throws or rejects. Zero permits no calls. Built-ins are free.
 pub fn AgentRun.start(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentRun needs { hb.Host } {
-    let realm = agent_realm(limits, tools) catch { record => return AgentRun.setup_failure(move record) }
+    let realm = agent_realm(limits, tools, src) catch { record => return AgentRun.setup_failure(move record) }
     realm[0].call_budget = .Left(max_calls)
     let result = try realm[0].eval(move src, name, false)
     AgentRun.after_script(move realm, move result)
@@ -82,7 +82,7 @@ pub fn AgentRun.start_module(limits: Limits, max_calls: u32, tools: [AgentTool],
 /// The same with an input that may be JSON text.
 pub fn AgentRun.start_module_with<T: HostData>(limits: Limits, max_calls: u32, tools: [AgentTool], move src: Vec<u8>, name: str,
                                                export_name: str, input: T, data_limits: DataLimits) -> AgentRun needs { hb.Host } {
-    let realm = agent_realm(limits, tools) catch { record => return AgentRun.setup_failure(move record) }
+    let realm = agent_realm(limits, tools, src) catch { record => return AgentRun.setup_failure(move record) }
     realm[0].call_budget = .Left(max_calls)
     let module = try { realm[0].begin_eval()?; realm[0].link_agent(move src, name, export_name)? } catch {
         e => {
@@ -238,14 +238,14 @@ pub fn AgentRun.finish<T>(move run: AgentRun, read: (mut Vm, Value) -> T) -> Opt
 }
 
 /// One script or module and its tools, loaded once. No guest code ever runs in the image: each start gets a copy.
-/// The lists in added are FIRST_VM's in the image.
+/// The lists in added are those of FIRST_VM or FULL_VM in the image.
 pub struct AgentProgram { priv image: Vec<Vm>, priv added: AddedLists, priv task: AgentTask }
 @derive(Copy)
 priv enum AgentTask { Script(u32), Module(AgentModule) }
 
 /// Fails for the reason AgentRun.start gives when the script cannot load.
 pub fn AgentProgram.prepare(limits: Limits, tools: [AgentTool], move src: Vec<u8>, name: str) -> AgentProgram fails { AgentFailure } {
-    let realm = agent_realm(limits, tools) catch { record => fail AgentFailure.Script(move record.message) }
+    let realm = agent_realm(limits, tools, src) catch { record => fail AgentFailure.Script(move record.message) }
     let (entry, _) = realm[0].compile_source(move src, name, Goal {}) catch { e => fail realm[0].prepare_failure(e) }
     AgentProgram.create(move realm, .Script(entry))
 }
@@ -254,14 +254,15 @@ pub fn AgentProgram.prepare(limits: Limits, tools: [AgentTool], move src: Vec<u8
 /// import here, not at each start.
 pub fn AgentProgram.prepare_module(limits: Limits, tools: [AgentTool], move src: Vec<u8>, name: str,
                                    export_name: str) -> AgentProgram needs { hb.Host } fails { AgentFailure } {
-    let realm = agent_realm(limits, tools) catch { record => fail AgentFailure.Script(move record.message) }
+    let realm = agent_realm(limits, tools, src) catch { record => fail AgentFailure.Script(move record.message) }
     let module = try { realm[0].begin_eval()?; realm[0].link_agent(move src, name, export_name)? } catch { e => fail realm[0].prepare_failure(e) }
     AgentProgram.create(move realm, .Module(module))
 }
 
 priv fn AgentProgram.create(move realm: Vec<Vm>, task: AgentTask) -> AgentProgram {
     assert realm[0].heap.resources.is_empty()     // A host resource cannot belong to two copies of the image.
-    let added = realm[0].heap.take_added()
+    // No guest code has run, so this tells which image the Vm is a copy of.
+    let added = if realm[0].protos.late == 0u8 { realm[0].heap.take_added(FULL_VM.heap) } else { realm[0].heap.take_added(FIRST_VM.heap) }
     AgentProgram { image: move realm, added: move added, task }
 }
 

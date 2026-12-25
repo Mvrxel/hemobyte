@@ -99,13 +99,13 @@ Without the option a script can build more code while it runs. With it, `eval`, 
 
 **`Intl`, `Temporal` and the locale methods work in every language and time zone, and a script does nothing special for them.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`.
 
-**Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** The sandbox does not search the script for names. The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. `localeCompare` and `toLocaleString` need it even without arguments. It then serves all later runs of the instance.
+**Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** Loading does not depend on names in the script. The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. `localeCompare` and `toLocaleString` need it even without arguments. It then serves all later runs of the instance.
 
 | | without it | with it |
 |---|---:|---:|
-| memory of one WebAssembly instance | 1.0 MB | 10.3 MB |
-| first run of a Node process, with loading | 28 ms | 55 ms |
-| download, with gzip | 1.2 MB | 4.2 MB |
+| memory of one WebAssembly instance | 1.2 MB | 10.6 MB |
+| first run of a Node process, with loading | 29 ms | 55 ms |
+| download, with gzip | 1.3 MB | 4.2 MB |
 
 `npm install` always gets both modules, but Node reads `intl.wasm` only when a script needs it. V8 then keeps a copy of the module, which takes another 10 MB once per process. **The first use counts against the `timeoutMs` of its run.**
 
@@ -117,7 +117,7 @@ With your own build, pass both modules: `new Sandbox({ module, intl: () => secon
 
 **Set `steps`.** The clock of a deployed Worker stands still while code runs, so `timeoutMs` cannot end a loop there. It still ends a script that waits. The local runtime takes about 7 ms per million steps on our machine. Keep the limit well below the [CPU time](https://developers.cloudflare.com/workers/platform/limits/) of your plan, because Cloudflare ends the whole request there.
 
-An isolate has 128 MB for everything. The engine takes about 1 MB of it, and with `Intl` 10 MB. V8 also keeps both modules from the start, 13 MB, whether a script uses `Intl` or not. Memory that a WebAssembly instance took never goes back to the system. The sandbox therefore starts a new instance when an idle one has more than `keepBytes`, by default 64 MiB. Lower that and `memoryBytes` if you need the room yourself.
+An isolate has 128 MB for everything. The engine takes about 1.2 MB of it, and with `Intl` 11 MB. V8 also keeps both modules from the start, 13 MB, whether a script uses `Intl` or not. Memory that a WebAssembly instance took never goes back to the system. The sandbox therefore starts a new instance when an idle one has more than `keepBytes`, by default 64 MiB. Lower that and `memoryBytes` if you need the room yourself.
 
 **On the Free plan, warm the sandbox up outside of `fetch`.** A request has [10 ms of CPU time](https://developers.cloudflare.com/workers/platform/limits/#cpu-time) there, and Cloudflare only tolerates it if a Worker goes over that now and then. The first run of an isolate takes 20 ms, because V8 compiles the engine as it goes. The first use of `Intl` takes another 14 ms, although `intl.wasm` is compiled already. Code outside of `fetch` has one second instead:
 
@@ -126,9 +126,11 @@ const sandbox = new Sandbox();
 await sandbox.run('return (1).toLocaleString()');       // 'return 1' if your scripts need no Intl
 ```
 
+Cloudflare allows no timers and no network calls out there. This script needs neither, but one that waits for a tool would fail, because its time limit is a timer.
+
 After this, the first run in a request took 2.5 ms, and the first price in German 5 ms. We measured all of this in Cloudflare's local runtime, not in a deployed Worker.
 
-Your upload contains both modules, 13.2 MB together. Cloudflare allows 64 MiB on every plan, measured before compression.
+Your upload contains both modules, 13.4 MB together. Cloudflare allows 64 MiB on every plan, measured before compression.
 
 ## What is missing
 
@@ -149,8 +151,8 @@ There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give th
 | 300,000 turns of a loop | 4.3 ms | 12.7 ms |
 | first run of a process, with loading | 31 ms | 26 ms |
 | memory of a run that waits for a tool | 148 KiB | 90 KiB |
-| engine, with gzip | 1.2 MB | 0.2 MB |
-| `intl.wasm`, with gzip | 2.9 MB | |
+| engine, with gzip | 1.3 MB | 0.2 MB |
+| `intl.wasm`, with gzip | 2.8 MB | |
 
 ## Build and test
 
