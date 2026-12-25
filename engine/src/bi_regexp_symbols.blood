@@ -110,11 +110,11 @@ priv fn rxs_matcher(vm: Vm, rx: Value) -> view Regexp { vm.heap.matcher(vm.heap.
 
 // The next match at or after pos of a regexp that rx_plain accepted. Collects as a call of exec would, so the caller
 // must have rooted what it holds.
-priv fn rxs_find(mut vm: Vm, id: u64, s: Value, pos: u64, mut work: RegexpWork) -> bool needs { hb.Host } fails { Stop } {
+priv fn rxs_find(mut vm: Vm, id: u64, s: Value, pos: u64) -> bool needs { hb.Host } fails { Stop } {
     let before = vm.fuel
     vm.tick()?
     vm.safe_point()?
-    let end = rx_run(vm.heap.matcher(id), vm.heap.flat(s), pos, mut work, mut vm.fuel)
+    let end = rx_run(vm.heap.matcher(id), vm.heap.flat(s), pos, mut vm.regexp_seen.work, mut vm.fuel)
     if end == .Steps { fail Stop.Halt(.Steps) }
     if end == .Stack { fail vm.error(.Internal, "out of memory in regexp execution") }
     // The matcher's steps can jump past a poll boundary.
@@ -131,22 +131,21 @@ priv fn rxs_scan(mut vm: Vm, rx: Value, s: Value, replace: bool) -> Value needs 
     vm.root(list)
     let items = vm.heap.objs[list.id()].data.to_u64()
     let _ = vm.text(s)
-    let work = RegexpWork.new()
     let pos: u64 = 0
     loop {
         // An error leaves lastIndex where the last call of exec would have.
         if flags & RE_G != 0 { vm.heap.objs[rx.id()].slots[0] = Value.int(pos.to_i32()) }
-        if !rxs_find(mut vm, id, s, pos, mut work)? { break }
-        let start = work.caps[0].to_u64()
-        pos = work.caps[1].to_u64()
+        if !rxs_find(mut vm, id, s, pos)? { break }
+        let start = vm.regexp_seen.work.caps[0].to_u64()
+        pos = vm.regexp_seen.work.caps[1].to_u64()
         if flags & RE_G != 0 { vm.heap.objs[rx.id()].slots[0] = Value.int(pos.to_i32()) }
-        rx_matched(mut vm, rx, id, s, work.caps)
+        rx_matched(mut vm, rx, id, s)
         if replace {
             let groups = vm.heap.matcher(id).groups.to_u64()
             Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[items], groups * 2) catch { Full {} => fail vm.full() }
             for i in 0..groups {
-                let a = work.caps[i * 2]
-                let b = work.caps[i * 2 + 1]
+                let a = vm.regexp_seen.work.caps[i * 2]
+                let b = vm.regexp_seen.work.caps[i * 2 + 1]
                 let unset = a == RE_NONE || b == RE_NONE
                 vm.heap.arrays[items].push(if unset { UNDEF } else { Value.int(a.to_i32()) })
                 vm.heap.arrays[items].push(if unset { UNDEF } else { Value.int(b.to_i32()) })
@@ -165,7 +164,7 @@ priv fn rxs_scan(mut vm: Vm, rx: Value, s: Value, replace: bool) -> Value needs 
 // @@match wants just strings for a global search. @@replace needs the original
 // result objects and must finish all exec calls before invoking any replacer.
 priv fn rxs_collect(mut vm: Vm, rx: Value, s: Value, replace: bool) -> Value needs { hb.Host } fails { Stop } {
-    if !replace && rx_plain(vm, rx) {
+    if !replace && rx_plain(mut vm, rx) {
         return if rxs_matcher(vm, rx).flags & RE_G != 0 { rxs_scan(mut vm, rx, s, false)? } else { regexp_builtin_exec(mut vm, rx, s)? }
     }
     let flags = rxs_flags(mut vm, rx)?
@@ -256,8 +255,8 @@ fn rxs_slice(mut vm: Vm, s: Value, start: u64, end: u64) -> Value fails { Stop }
 }
 
 // Whether @@split of rx by the rules only copies it, unseen by scripts. A sticky one would need its flag ignored.
-priv fn rxs_split_plain(vm: Vm, rx: Value, arg: Value) -> bool {
-    if !(arg == UNDEF || arg.is_num()) || !rx_plain(vm, rx) || rxs_matcher(vm, rx).flags & RE_Y != 0 { return false }
+priv fn rxs_split_plain(mut vm: Vm, rx: Value, arg: Value) -> bool {
+    if !(arg == UNDEF || arg.is_num()) || !rx_plain(mut vm, rx) || rxs_matcher(vm, rx).flags & RE_Y != 0 { return false }
     let proto = vm.protos.regexp.id()
     let ctor = vm.protos.regexp_ctor
     let Some(link) = vm.heap.find_own(proto, K_CONSTRUCTOR) else { return false }
@@ -278,15 +277,14 @@ priv fn rxs_split_scan(mut vm: Vm, rx: Value, s: Value, limit: u32) -> Value nee
     if limit == 0 { return list }
     let size = vm.heap.text_len(s)
     let _ = vm.text(s)
-    let work = RegexpWork.new()
     let start: u64 = 0
     let pos: u64 = 0
-    while rxs_find(mut vm, id, s, pos, mut work)? {
-        let at = work.caps[0].to_u64()
-        let end = work.caps[1].to_u64()
+    while rxs_find(mut vm, id, s, pos)? {
+        let at = vm.regexp_seen.work.caps[0].to_u64()
+        let end = vm.regexp_seen.work.caps[1].to_u64()
         // The rules never try a match at the end, except in an empty string.
         if at >= size && size != 0 { break }
-        rx_record(mut vm, id, s, work.caps)     // the rules match with a copy that this realm's constructor makes
+        rx_record(mut vm, id, s)     // the rules match with a copy that this realm's constructor makes
         if size == 0 { return list }
         if end == start {
             pos = rxs_advance(mut vm, s, at, flags)
@@ -297,8 +295,8 @@ priv fn rxs_split_scan(mut vm: Vm, rx: Value, s: Value, limit: u32) -> Value nee
         if vm.heap.length(list.id()) == limit { return list }
         for i in 1..groups {
             vm.poll_tick()?
-            let a = work.caps[i * 2]
-            let b = work.caps[i * 2 + 1]
+            let a = vm.regexp_seen.work.caps[i * 2]
+            let b = vm.regexp_seen.work.caps[i * 2 + 1]
             let capture = if a == RE_NONE || b == RE_NONE { UNDEF } else { rxs_slice(mut vm, s, a.to_u64(), b.to_u64())? }
             rxs_push(mut vm, list, capture)?
             if vm.heap.length(list.id()) == limit { return list }
@@ -312,7 +310,7 @@ priv fn rxs_split_scan(mut vm: Vm, rx: Value, s: Value, limit: u32) -> Value nee
 }
 
 priv fn rxs_split(mut vm: Vm, rx: Value, s: Value, arg: Value) -> Value needs { hb.Host } fails { Stop } {
-    if rxs_split_plain(vm, rx, arg) {
+    if rxs_split_plain(mut vm, rx, arg) {
         let limit = if arg == UNDEF { std.u32.MAX } else { to_uint32(arg.as_num()) }
         return rxs_split_scan(mut vm, rx, s, limit)?
     }
@@ -431,7 +429,7 @@ priv fn rxs_replace(mut vm: Vm, rx: Value, s: Value, replacement: Value) -> Valu
     let rep = if functional { replacement } else { rxs_string(mut vm, replacement)? }
     vm.root(rep)
     // Named groups need an object for each match, so they take the general path.
-    let plain = rx_plain(vm, rx) && rxs_matcher(vm, rx).names.len() == 0
+    let plain = rx_plain(mut vm, rx) && rxs_matcher(vm, rx).names.len() == 0
         && (rxs_matcher(vm, rx).flags & RE_G != 0 || (rxs_matcher(vm, rx).flags & RE_Y == 0 && vm.heap.objs[rx.id()].slots[0].is_int()))
     let width = if plain { rxs_matcher(vm, rx).groups.to_u64() } else { 0 }
     let results = if plain { rxs_scan(mut vm, rx, s, true)? } else { rxs_collect(mut vm, rx, s, true)? }

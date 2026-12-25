@@ -40,3 +40,171 @@ test "RegExp backtracking can use the last VM step but cannot turn zero into unl
     fuel = std.u64.MAX
     assert rx_run(re, input, 0, mut work, mut fuel) == .Match && fuel == std.u64.MAX
 }
+
+/// What a script can see of a match: every property in order with its attributes, the prototypes, and what the match left.
+priv const RX_SHOW: str = r#"
+    var P = RegExp.prototype, original = P.exec, getters = Object.getOwnPropertyDescriptors(P), species = Object.getOwnPropertyDescriptor(RegExp, Symbol.species);
+    var rs = [], last = null;
+    function show(o) {
+        if (typeof o !== 'object' || o === null) return typeof o + ' ' + String(o);
+        let out = '{';
+        for (const k of Reflect.ownKeys(o)) {
+            const d = Object.getOwnPropertyDescriptor(o, k);
+            out += String(k) + (d.enumerable ? 'e' : '') + (d.writable ? 'w' : '') + (d.configurable ? 'c' : '') + ':' + show(d.value) + ',';
+        }
+        const proto = Object.getPrototypeOf(o);
+        return out + (proto === null ? 'null}' : proto === Array.prototype ? 'Array}' : 'other}');
+    }
+    // Runs f on a pattern and tells the outcome, lastIndex and the legacy captures.
+    function run(r, f) {
+        let out;
+        try { last = f(r); out = show(last) } catch (e) { out = e.name + ': ' + e.message }
+        return out + ' ' + show(r.lastIndex) + ' ' + ['lastMatch', 'lastParen', 'leftContext', '$1', '$2'].map(n => { try { return RegExp[n] } catch (e) { return e.name } }).join('|');
+    }
+"#
+
+test "RegExp results look the same however many like them were made before" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        let _ = vm.eval(std.bytes.of_str(RX_SHOW), "show.js", false)?
+        let v = vm.eval(std.bytes.of_str(r#"
+            const many = Array.from({ length: 200 }, (_, i) => `(?<n${i}>${i % 3 ? 'a' : 'b'})?`).join('');
+            // More patterns with names than the Vm remembers, and names that repeat, stay unset or mean something on objects.
+            const patterns = [/a(b)?/, /(?<x>a)(?<y>z)?/, /(?<x>a)|(?<x>b)/, /(?<x>z)|(?<y>b)|(?<x>c)/, /(?<__proto__>b)(?<length>c)/, /(?<x>a)(?<y>z)?/d, new RegExp(many), new RegExp(many, 'd')];
+            for (let i = 0; i < 20; i++) patterns.push(new RegExp(`(?<k${i}>b)(?<x>c)|(?<z${i}>a)`));
+            const round = () => {
+                const out = [];
+                for (const p of patterns) for (const s of ['abc', 'bc', 'c', 'q']) {
+                    const r = p.exec(s);
+                    out.push(show(r));
+                    if (r === null) continue;
+                    const names = new Set(Array.from(p.source.matchAll(/\?<(\w+)>/g), m => m[1]));
+                    if (r.groups && Reflect.ownKeys(r.groups).join() !== [...names].join()) throw new Error('names of ' + p);
+                    // What a script does to one result must not show in the next.
+                    delete r.input;
+                    r.index = 'changed';
+                    r.extra = 1;
+                    if (r.groups) { delete r.groups.x; r.groups.more = 1; Object.freeze(r.groups); }
+                    Object.setPrototypeOf(r, null);
+                }
+                return out.join('\n');
+            };
+            const first = round();
+            if (round() !== first || round() !== first) throw new Error('later results differ');
+            first
+        "#), "results.js", false)?
+        let out = std.bytes.Bytes.new()
+        vm.text(v).push_utf8(mut out)
+        let text = std.text.from_utf8_lossy(out.view_of())
+        let index = "lengthw:number"
+        assert text.starts_with("{0ewc:string ab,1ewc:string b,$index 2,indexewc:number 0,inputewc:string abc,groupsewc:undefined undefined,Array}\n")
+        assert text.contains("\n{0ewc:string a,1ewc:string a,2ewc:undefined undefined,$index 3,indexewc:number 0,inputewc:string abc,groupsewc:{xewc:string a,yewc:undefined undefined,null},Array}\n")
+        assert text.contains("groupsewc:{xewc:undefined undefined,yewc:string b,null},Array}\n")
+        assert text.contains("groupsewc:{__proto__ewc:string b,lengthewc:string c,null},Array}\n")
+    }
+}
+
+priv const RX_PATTERNS: [str; 16] = [
+    "a", "(a)(b)?", "(?<x>a)(?<y>b)?", "(?<y>a)(?<x>b)?", "(?<x>a)|(?<x>b)", "(?<y>b)|(?<x>a)", "(?<x>b)|(?<y>a)|(?<x>c)", "(?:)"
+    "(?<z>c)?(?<y>a)(?<x>b)?", "b(c)", "(a|b)*", "(?<length>a)(?<index>b)?", "[^a]", "(?<x>.)(?<y>.)(?<z>.)?", "x", "$"
+]
+priv const RX_FLAG_SETS: [str; 10] = ["", "", "", "g", "g", "y", "gy", "d", "dg", "iu"]
+priv const RX_INPUTS: [str; 8] = ["abcab", "bca", "", "aaaa", "ab", "cab😀ba", "xyz", "b"]
+/// What is done with a pattern r and a string s.
+priv const RX_USES: [str; 14] = [
+    "r.exec(s)", "r.exec(s)", "r.exec(s)", "r.test(s)", "r.test(s)", "s.match(r)", "s.replace(r, '[$1$<x>$&]')", "s.replace(r, (...a) => show(a.at(-1)) + a.length)"
+    "s.split(r)", "s.split(r, 3)", "s.search(r)", "[...s.matchAll(new RegExp(r, 'g' + r.flags.replace('g', '')))]", "original.call(r, s)", "s.split(r).length"
+]
+/// What a script can change between two uses. Each undoes others at times, so that the fast path comes back.
+priv const RX_CHANGES: [str; 27] = [
+    "P.exec = original", "P.exec = original", "Object.defineProperties(P, getters)", "Object.defineProperties(P, getters)", "Object.defineProperty(RegExp, Symbol.species, species)"
+    "P.exec = function (s) { const v = original.call(this, s); if (v && v.groups) { const { x } = v.groups; delete v.groups.x; v.groups.x = x } return v }"
+    "P.exec = () => null", "P.exec = 1", "Object.defineProperty(P, 'exec', { get() { return original } })", "delete P.exec, P.exec = original"
+    "Object.defineProperty(P, 'global', { get() { return false } })", "Object.defineProperty(P, 'flags', { get() { return 'g' } })", "Object.defineProperty(P, 'hasIndices', { get() { last = 'read'; return true } })"
+    "Object.defineProperty(RegExp, Symbol.species, { get() { return function (r, f) { return new RegExp('(?<y>b)(?<x>c)?', f) } } })"
+    "Object.defineProperty(RegExp, Symbol.species, { get() { return class extends RegExp { exec(s) { const v = super.exec(s); if (v) v.push('more'); return v } } } })"
+    "rs[0].compile('(?<y>.)(?<x>.)', 'g')", "rs[1].compile('(?<x>.)(?<y>.)')", "rs[1].compile(rs[2])", "rs[2].exec = () => ['own']", "Object.freeze(rs[3])", "rs[3].lastIndex = { valueOf() { /(.)(.)(.)/.exec('xyz'); return 1 } }"
+    "rs[0].lastIndex = 2", "Object.setPrototypeOf(rs[1], { __proto__: P })", "rs[2] = new (class extends RegExp {})('(?<x>a)(?<y>b)?')"
+    "if (last && last.groups) { delete last.groups.x; last.groups.x = 'moved' }", "if (last) { delete last.index; last.extra = 1 }", "if (last) Object.freeze(last)"
+]
+
+test "RegExp matching gives what the general path does, whatever a script changed in between" (seed: u64) {
+    provide { IterTestHost } {
+        let t = std.tape.fresh(seed)
+        // The second Vm forgets every shape before each statement, and never sees the original exec.
+        let (fast, slow) = (Vm.new(Limits { steps: 200000 }), Vm.new(Limits { steps: 200000 }))
+        let _ = slow.eval(b"{ const { exec } = RegExp.prototype; RegExp.prototype.exec = function (s) { return exec.call(this, s) } }", "slow.js", false)?
+        for i in 0..2 {
+            let _ = if i == 0 { fast.eval(std.bytes.of_str(RX_SHOW), "show.js", false)? } else { slow.eval(std.bytes.of_str(RX_SHOW), "show.js", false)? }
+        }
+        let done = ""
+        for i in 0u64..40 {
+            let pattern = RX_PATTERNS[t.pick(RX_PATTERNS.len)]
+            let flags = RX_FLAG_SETS[t.pick(RX_FLAG_SETS.len)]
+            let src = if i < 4 || t.pick(6) == 0 { "rs[${if i < 4 { i } else { t.pick(4) }}] = new RegExp('$pattern', '$flags'); ''" }
+                else if t.pick(4) == 0 { "try { ${RX_CHANGES[t.pick(RX_CHANGES.len)]}; '' } catch (e) { String(e) }" }
+                else { "{ const s = '${RX_INPUTS[t.pick(RX_INPUTS.len)]}'; run(rs[${t.pick(4)}], r => ${RX_USES[t.pick(RX_USES.len)]}) }" }
+            if t.pick(8) == 0 { fast.collect() }
+            slow.regexp_seen = RegexpSeen {}
+            let a = try fast.eval(std.bytes.of_str(src), "t.js", false)
+            let b = try slow.eval(std.bytes.of_str(src), "t.js", false)
+            done = "$done$src\n"
+            // An exec that always matches makes a global search endless.
+            if a is .Err(.Halted(.Steps)) && b is .Err(.Halted(.Steps)) { return }
+            let (x, y) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            fast.text(a?).push_utf8(mut x)
+            slow.text(b?).push_utf8(mut y)
+            assert "${std.text.from_utf8_lossy(x.view_of())} after\n$done" == "${std.text.from_utf8_lossy(y.view_of())} after\n$done"
+        }
+    }
+}
+
+test "RegExp matching notices each change to what it takes for granted" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        let src = r#"
+            const P = RegExp.prototype, { exec } = P, bad = [];
+            const check = (name, ok) => { if (ok !== true) bad.push(name) };
+            const getters = Object.getOwnPropertyDescriptors(P);
+            const plain = () => 'abab'.replace(/b/g, 'c') === 'acac' && /b/.test('ab') && !/c/.test('ab');
+            for (const name of ['flags', 'hasIndices', 'global', 'ignoreCase', 'multiline', 'dotAll', 'unicode', 'unicodeSets', 'sticky']) {
+                check('before ' + name, plain());
+                let reads = 0;
+                Object.defineProperty(P, name, { get() { reads++; return getters[name].get.call(this) } });
+                check(name, plain() && reads === 1);
+                Object.defineProperty(P, name, getters[name]);
+            }
+            for (const change of [r => { r.exec = () => null }, () => { P.exec = () => null }, () => { Object.defineProperty(P, 'exec', { get: () => () => null }) },
+                r => { Object.setPrototypeOf(r, { __proto__: P, exec: () => null }) }]) {
+                const r = /b/;
+                check('match', plain() && r.test('ab'));
+                change(r);
+                check(String(change), !r.test('ab') && r[Symbol.replace]('ab', 'c') === 'ab' && r[Symbol.search]('ab') === -1);
+                Object.defineProperty(P, 'exec', getters.exec);
+            }
+            // A conversion can match, too, or change the pattern. The outer match keeps its own offsets.
+            const nested = r => ({ toString() { /(.)(.)(.)/.test('xyz'); if (r) r.compile('(b)(c)?'); return 'ab' }, valueOf() { return +/(..)()()/.test('12') } });
+            const a = /(a)(b)/, b = /(a)/;
+            check('input', a.exec(nested()).join() === 'ab,a,b' && a.test(nested()) && b.exec(nested(b)).join() === 'b,b,');
+            const g = /(b)/g;
+            g.lastIndex = nested();
+            check('lastIndex', g.exec('bab').join() === 'b,b' && g.lastIndex === 3 && !g.test('bab') && g.lastIndex === 0);
+            for (const r of [/a/g, /b/y]) {
+                Object.freeze(r);
+                for (const f of [() => r.test('a'), () => r.exec('a')]) { try { f(); check('frozen', false) } catch (e) { check('frozen error', e instanceof TypeError) } }
+            }
+            const fixed = Object.preventExtensions(/a/g);
+            check('fixed', fixed.test('a') && fixed.lastIndex === 1);
+            class Sub extends RegExp { get [Symbol.toStringTag]() { return 'Sub' } }
+            const made = [/a/, new Sub('a'), /a/, new Sub('a')];
+            check('new', made.map(r => String(Object.prototype.toString.call(r)) + (r instanceof Sub) + Reflect.ownKeys(r)).join() ===
+                '[object RegExp]falselastIndex,[object Sub]truelastIndex,[object RegExp]falselastIndex,[object Sub]truelastIndex');
+            bad.join()
+        "#
+        let bad = vm.eval(std.bytes.of_str(src), "changes.js", false)?
+        let out = std.bytes.Bytes.new()
+        vm.text(bad).push_utf8(mut out)
+        let text = std.text.from_utf8_lossy(out.view_of())
+        assert text == ""
+    }
+}

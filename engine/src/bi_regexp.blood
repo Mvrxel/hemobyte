@@ -13,6 +13,15 @@ priv const RX_FLAG: u16 = 8
 // The names from K_HAS_INDICES on, in the same order.
 priv const RX_NAMES: [str; 8] = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]
 priv const RX_LETTERS: str = "dgimsuvy"
+priv const RX_EXEC_SLOT: u64 = 10   // of `exec` in RegExp.prototype
+
+/// What the Vm keeps from one match to the next. A collection empties it, because it can free the ids.
+struct RegexpSeen {
+    work: RegexpWork = RegexpWork { caps: [], stack: [] }
+    proto: Value = UNDEF, epoch: u32 = 0        // the RegExp.prototype that rx_plain found unchanged, and Heap.proto_epoch then
+    fresh: u32 = NO_ID, result: u32 = NO_ID     // the shapes of the last new RegExp and of the last result without indices
+    named: [u32; 16] = [NO_ID; 16], groups: [u32; 16] = [0; 16]     // matchers and the shapes of their groups, by the low bits of a matcher
+}
 
 pub fn regexp_install(mut vm: Vm) fails { Stop } {
     let proto = vm.new_object(.Object, vm.protos.object)?
@@ -45,7 +54,7 @@ pub fn regexp_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
     match index.to_u16() {
         0 => rx_construct(mut vm, c.new_target, arg, flags)?
         RX_EXEC => regexp_builtin_exec(mut vm, c.this, arg)?
-        RX_TEST => Value.bool(regexp_exec(mut vm, c.this, arg)? != NULL)
+        RX_TEST => Value.bool(regexp_exec(mut vm, c.this, arg, false)? != NULL)
         RX_STRING => rx_to_string(mut vm, c.this)?
         RX_COMPILE => rx_recompile(mut vm, c.this, arg, flags)?
         RX_ESCAPE => {
@@ -77,31 +86,36 @@ fn rx_native(vm: Vm, v: Value, id: u16) -> bool {
     vm.class_of(v) == .Function && vm.heap.funcs[vm.heap.objs[v.id()].data.to_u64()].native == id && vm.realm_of(v) == vm.realm
 }
 
-/// Whether matching rx runs only built-in code: its one own property is a writable lastIndex, and RegExp.prototype still
-/// has the original `exec`, `flags` and getters that `flags` reads. Then a script cannot tell how often they are used.
-/// Nothing is remembered between calls, because assigning a new `exec` does not change proto_epoch.
-fn rx_plain(vm: Vm, rx: Value) -> bool {
+/// Whether rx.exec is this realm's original: rx has no property of its own but lastIndex, and inherits from RegExp.prototype.
+fn rx_has_exec(vm: Vm, rx: Value) -> bool {
     if vm.class_of(rx) != .RegExp { return false }
     let own = vm.heap.objs[rx.id()].shape.to_u64()
-    if vm.heap.shapes[own].proto != vm.protos.regexp || vm.heap.shapes[own].keys.len() != 1 || vm.heap.shapes[own].flags[0] != PF_WRITE { return false }
+    if vm.heap.shapes[own].proto != vm.protos.regexp || vm.heap.shapes[own].keys.len() != 1 { return false }
     let proto = vm.protos.regexp.id().to_u64()
     let shape = vm.heap.objs[proto].shape.to_u64()
-    if vm.heap.shapes[shape].keys.len() < 11 { return false }
+    // The slot of an accessor holds a pair, which is no function.
+    vm.heap.shapes[shape].keys.len() > RX_EXEC_SLOT && vm.heap.shapes[shape].keys[RX_EXEC_SLOT] == K_EXEC
+        && rx_native(vm, vm.heap.objs[proto].slots[RX_EXEC_SLOT], RX_ID | RX_EXEC)
+}
+
+/// Whether matching rx runs only built-in code: its one own property is a writable lastIndex, and RegExp.prototype still
+/// has the original `exec`, `flags` and getters that `flags` reads. Then a script cannot tell how often they are used.
+/// Every call checks `exec`, because assigning a new one does not change proto_epoch.
+fn rx_plain(mut vm: Vm, rx: Value) -> bool {
+    if !rx_has_exec(vm, rx) || vm.heap.shapes[vm.heap.objs[rx.id()].shape.to_u64()].flags[0] != PF_WRITE { return false }
+    let proto = vm.protos.regexp.id().to_u64()
+    if vm.regexp_seen.proto == vm.protos.regexp && vm.regexp_seen.epoch == vm.heap.proto_epoch { return true }
+    let shape = vm.heap.objs[proto].shape.to_u64()
     // The slots are in the order of regexp_install. A script that moves one only loses the short cut.
-    for slot in 0u64..11 {
+    for slot in 0u64..RX_EXEC_SLOT {
         if slot == 1 { continue }   // source
         let bit = (slot + 7) % 8    // slots 2 to 8 hold bits 1 to 7, slot 9 bit 0
-        let (key, id) = match slot {
-            0 => (K_FLAGS, RX_FLAGS)
-            10 => (K_EXEC, RX_EXEC)
-            _ => (Key { raw: K_HAS_INDICES.raw + bit.to_u32() }, RX_FLAG + bit.to_u16())
-        }
-        if vm.heap.shapes[shape].keys[slot] != key { return false }
-        let v = vm.heap.objs[proto].slots[slot]
-        if (vm.heap.shapes[shape].flags[slot] & PF_ACCESSOR != 0) != (slot != 10) { return false }
-        if slot != 10 { v = vm.heap.pairs[v.id().to_u64()].0 }
-        if !rx_native(vm, v, RX_ID | id) { return false }
+        let (key, id) = if slot == 0 { (K_FLAGS, RX_FLAGS) } else { (Key { raw: K_HAS_INDICES.raw + bit.to_u32() }, RX_FLAG + bit.to_u16()) }
+        if vm.heap.shapes[shape].keys[slot] != key || vm.heap.shapes[shape].flags[slot] & PF_ACCESSOR == 0 { return false }
+        if !rx_native(vm, vm.heap.pairs[vm.heap.objs[proto].slots[slot].id().to_u64()].0, RX_ID | id) { return false }
     }
+    vm.regexp_seen.proto = vm.protos.regexp
+    vm.regexp_seen.epoch = vm.heap.proto_epoch
     true
 }
 
@@ -148,9 +162,14 @@ priv fn rx_compile(mut vm: Vm, pattern: Value, flags: Value) -> Value needs { hb
 
 /// A fresh object. Its matcher may be shared, because lastIndex and the other mutable state belong to the object.
 priv fn rx_new(mut vm: Vm, proto: Value, pattern: Value, matcher: Value) -> Value fails { Stop } {
+    let shape = vm.regexp_seen.fresh
+    if shape != NO_ID && vm.heap.shapes[shape.to_u64()].proto == proto {
+        return vm.heap.add_regexp_as(shape, RegexpData { pattern, matcher, realm: vm.realm }) catch { Full {} => fail vm.full() }
+    }
     let obj = vm.heap.add_regexp(proto, pattern, matcher) catch { Full {} => fail vm.full() }
     vm.heap.regexps[vm.heap.objs[obj.id()].data.to_u64()].realm = vm.realm
     vm.put(obj, K_LAST_INDEX, Value.int(0), PF_WRITE)?
+    vm.regexp_seen.fresh = vm.rx_shape(obj)
     obj
 }
 
@@ -240,15 +259,27 @@ priv fn rx_recompile(mut vm: Vm, obj: Value, arg: Value, flags: Value) -> Value 
 }
 
 /// QuickJS passes the original test argument to an overridden exec. Only builtin exec coerces it.
-pub fn regexp_exec(mut vm: Vm, receiver: Value, input: Value) -> Value needs { hb.Host } fails { Stop } {
+/// Without `result` a match can give TRUE instead of an object.
+pub fn regexp_exec(mut vm: Vm, receiver: Value, input: Value, result: bool = true) -> Value needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
     defer { vm.roots.truncate(mark) }
+    if rx_has_exec(vm, receiver) {
+        // What Vm.call would do: the same limit on depth, and a collection at the same place.
+        if vm.depth >= vm.limits.native_depth { fail vm.limit_error(.Internal, "stack overflow") }
+        vm.depth += 1
+        defer { vm.depth -= 1 }
+        vm.root(receiver)
+        vm.root(input)
+        vm.safe_point()?
+        if result { return regexp_builtin_exec(mut vm, receiver, input)? }
+        return if rx_match(mut vm, receiver, input)? is .Some(_) { TRUE } else { NULL }
+    }
     let method = vm.get(receiver, K_EXEC)?
     if !vm.is_callable(method) { return regexp_builtin_exec(mut vm, receiver, input)? }
     vm.root(method)
-    let result = vm.call(method, receiver, [input])?
-    if result != NULL && !result.is_obj() { fail vm.error(.Type, "RegExp exec method must return an object or null") }
-    result
+    let found = vm.call(method, receiver, [input])?
+    if found != NULL && !found.is_obj() { fail vm.error(.Type, "RegExp exec method must return an object or null") }
+    found
 }
 
 /// The matcher uses zero for unlimited fuel and stops at one. The VM stops at zero.
@@ -261,39 +292,58 @@ fn rx_run(re: Regexp, text: Text, start: u64, mut work: RegexpWork, mut fuel: u6
 }
 
 pub fn regexp_builtin_exec(mut vm: Vm, receiver: Value, input: Value) -> Value needs { hb.Host } fails { Stop } {
+    match rx_match(mut vm, receiver, input)? {
+        .Some(str) => rx_result(mut vm, vm.heap.objs[receiver.id()].data.to_u64(), str)?
+        .None => NULL
+    }
+}
+
+/// exec up to its result: the string that was searched if there is a match, whose offsets are in regexp_seen.work.caps.
+/// No JS runs after the search.
+priv fn rx_match(mut vm: Vm, receiver: Value, input: Value) -> Option<Value> needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
     defer { vm.roots.truncate(mark) }
     let id = rx_id(mut vm, receiver)?
     let str = vm.to_string(input)?
     vm.root(str)
-    let last = vm.get(receiver, K_LAST_INDEX)?
+    // lastIndex is the first property of every RegExp, and nothing can delete it or make it an accessor.
+    let last = vm.heap.objs[receiver.id()].slots[0]
     vm.root(last)
     // Even non-global regexps coerce lastIndex. Either conversion may call compile().
     let pos = if last.is_int() { last.as_int().to_f64() } else { vm.to_integer(last)? }
     let update = vm.heap.matcher(id).flags & (RE_G | RE_Y) != 0
     let start = if update && pos > 0.0 { pos.to_u64() } else { 0 }
     let _ = vm.text(str)
-    let work = RegexpWork.new()
-    let end = rx_run(vm.heap.matcher(id), vm.heap.flat(str), start, mut work, mut vm.fuel)
-    match end {
-        .Steps => fail Stop.Halt(.Steps)
-        .Stack => fail vm.error(.Internal, "out of memory in regexp execution")
-        .Miss | .Match => {
-            if update {
-                let next = if end == .Match { work.caps[1].to_i32() } else { 0 }
-                vm.set(receiver, K_LAST_INDEX, Value.int(next), true)?
-            }
-            if end == .Miss { return NULL }
-            rx_matched(mut vm, receiver, id, str, work.caps)
-            rx_result(mut vm, id, str, work.caps)?
-        }
+    let end = rx_run(vm.heap.matcher(id), vm.heap.flat(str), start, mut vm.regexp_seen.work, mut vm.fuel)
+    if end == .Steps { fail Stop.Halt(.Steps) }
+    if end == .Stack { fail vm.error(.Internal, "out of memory in regexp execution") }
+    if update {
+        let next = Value.int(if end == .Match { vm.regexp_seen.work.caps[1].to_i32() } else { 0 })
+        let shape = vm.heap.objs[receiver.id()].shape.to_u64()
+        if vm.heap.shapes[shape].flags[0] & PF_WRITE != 0 { vm.heap.objs[receiver.id()].slots[0] = next } else { vm.set(receiver, K_LAST_INDEX, next, true)? }
     }
+    if end == .Miss { return .None }
+    rx_matched(mut vm, receiver, id, str)
+    .Some(str)
+}
+
+/// The shape of v for regexp_seen, or NO_ID if it belongs to v alone.
+priv fn Vm.rx_shape(vm: Vm, v: Value) -> u32 {
+    let shape = vm.heap.objs[v.id()].shape
+    if vm.heap.shapes[shape.to_u64()].dictionary { NO_ID } else { shape }
 }
 
 /// No calls into JS while populating these fresh objects. Each named pair aliases its numbered pair.
 priv fn rx_groups(mut vm: Vm, id: u64, items: [Value]) -> Value fails { Stop } {
     let n = vm.heap.matcher(id).names.len()
     if n == 0 { return UNDEF }
+    let matcher = vm.heap.regexps[id].matcher.id()
+    let at = (matcher & 15).to_u64()
+    if vm.regexp_seen.named[at] == matcher {
+        let slots: Vec<Value> = Vec.with_capacity(n)
+        for i in 0..n { slots.push(items[vm.heap.matcher(id).names[i].group.to_u64()]) }
+        return vm.heap.place_as(.Object, vm.regexp_seen.groups[at], NO_ID, move slots, 0) catch { Full {} => fail vm.full() }
+    }
     let obj = vm.new_object(.Object, NULL)?
     for i in 0..n {
         let value = items[vm.heap.matcher(id).names[i].group.to_u64()]
@@ -303,17 +353,23 @@ priv fn rx_groups(mut vm: Vm, id: u64, items: [Value]) -> Value fails { Stop } {
         if value == UNDEF && vm.heap.find_own(obj.id(), k).is_some() { continue }
         let _ = vm.heap.put_own(obj.id(), k, value, PF_DATA) catch { Full {} => fail vm.full() }
     }
+    // With a name for every slot, they are in the same order.
+    let shape = vm.rx_shape(obj)
+    if shape != NO_ID && vm.heap.shapes[shape.to_u64()].keys.len() == n {
+        vm.regexp_seen.named[at] = matcher
+        vm.regexp_seen.groups[at] = shape
+    }
     obj
 }
 
-priv fn rx_result(mut vm: Vm, id: u64, str: Value, caps: [u32]) -> Value fails { Stop } {
+priv fn rx_result(mut vm: Vm, id: u64, str: Value) -> Value fails { Stop } {
     let n = vm.heap.matcher(id).groups.to_u64()
     let indices = vm.heap.matcher(id).flags & RE_D != 0
     let matches: Vec<Value> = Vec.with_capacity(n)
     let pairs: Vec<Value> = Vec.with_capacity(if indices { n } else { 0 })
     for i in 0..n {
-        let a = caps[i * 2]
-        let b = caps[i * 2 + 1]
+        let a = vm.regexp_seen.work.caps[i * 2]
+        let b = vm.regexp_seen.work.caps[i * 2 + 1]
         if a == RE_NONE || b == RE_NONE {
             matches.push(UNDEF)
             if indices { pairs.push(UNDEF) }
@@ -327,8 +383,13 @@ priv fn rx_result(mut vm: Vm, id: u64, str: Value, caps: [u32]) -> Value fails {
         }
     }
     let groups = rx_groups(mut vm, id, matches)?
+    let index = Value.int(vm.regexp_seen.work.caps[0].to_i32())
+    let shape = vm.regexp_seen.result
+    if !indices && shape != NO_ID && vm.heap.shapes[shape.to_u64()].proto == vm.protos.array {
+        return vm.heap.add_array_as(shape, move matches, [index, str, groups]) catch { Full {} => fail vm.full() }
+    }
     let array = vm.new_array(move matches)?
-    vm.put(array, K_INDEX, Value.int(caps[0].to_i32()), PF_DATA)?
+    vm.put(array, K_INDEX, index, PF_DATA)?
     vm.put(array, K_INPUT, str, PF_DATA)?
     vm.put(array, K_GROUPS, groups, PF_DATA)?
     if indices {
@@ -336,7 +397,7 @@ priv fn rx_result(mut vm: Vm, id: u64, str: Value, caps: [u32]) -> Value fails {
         let offsets = vm.new_array(move pairs)?
         vm.put(offsets, K_GROUPS, named, PF_DATA)?
         vm.put(array, K_INDICES, offsets, PF_DATA)?
-    }
+    } else { vm.regexp_seen.result = vm.rx_shape(array) }
     array
 }
 
