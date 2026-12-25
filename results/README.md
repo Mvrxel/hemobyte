@@ -1,5 +1,34 @@
 # Performance history
 
+## Speed phase round 4: 1.013×, with the next step at 1.175× as a release build
+
+`7af873e` runs the 84 tuning workloads at 1.013× the speed of the faster reference (95% interval 1.008–1.016×), up from 0.939× for `15f0a8b` in the same session. It is the first ordinary build of the phase that is reliably faster than the reference. Peak memory is at 1.71× the reference's and 46 of the 84 are still slower.
+
+**The next step reaches 1.175× (1.167–1.179×) as a [release build](../docs/release.md), with peak memory at 1.25×.** 27 of the 84 are slower than the faster reference. It gives the command line two host layers in place of about 19, so each engine function copies less, and runs 1.071× (1.066–1.077×) as fast as `7af873e` in ordinary builds. It is not on `main` yet: `mb-prop-rw` took 5.8% longer than at `15f0a8b`, over the limit of 5%, and is being timed again. No release build of `7af873e` itself was timed.
+
+`plain-add` and `throw-add` lift these means. Without them, `7af873e` is at 0.961× and the release build of the next step at 1.111×. The references use a profile too, but not the function order that the release command adds.
+
+| Group | Workloads | `15f0a8b` | `7af873e` | Next step, release build | Peak memory, release build | Slower on, release build |
+|---|---:|---:|---:|---:|---:|---:|
+| `load` | 4 | 1.17× | 1.179× (1.152–1.205) | 1.327× (1.295–1.356) | 1.37× | 0 |
+| `roots` | 3 | 3.33× | 3.625× (3.511–3.674) | 4.809× (4.690–4.882) | 1.23× | 1 |
+| `control` | 1 | 1.92× | 1.924× (1.886–1.981) | 1.628× (1.588–1.674) | 0.84× | 0 |
+| `micro` | 10 | 1.25× | 1.267× (1.255–1.282) | 1.311× (1.299–1.327) | 1.07× | 2 |
+| `real` | 10 | 0.91× | 1.005× (0.992–1.020) | 1.163× (1.149–1.180) | 1.36× | 4 |
+| `memory` | 1 | 0.46× | 0.492× (0.470–0.506) | 0.667× (0.629–0.691) | 1.79× | 1 |
+| `octane` | 8 | 1.27× | 1.292× (1.280–1.315) | 1.371× (1.357–1.399) | 1.24× | 1 |
+| `app` | 3 | 0.87× | 0.885× (0.862–0.909) | 1.037× (0.995–1.068) | 1.24× | 1 |
+| `quickjs` | 15 | 0.74× | 0.862× (0.849–0.870) | 1.007× (0.993–1.016) | 1.22× | 7 |
+| `everyday` | 23 | 0.71× | 0.785× (0.776–0.792) | 0.970× (0.959–0.977) | 1.28× | 10 |
+| `code` | 6 | 1.05× | 1.059× (1.034–1.070) | 1.253× (1.201–1.275) | 1.26× | 0 |
+| All | 84 | 0.939× | 1.013× (1.008–1.016) | 1.175× (1.167–1.179) | 1.25× | 27 |
+
+No workload takes over 5% longer on `7af873e` than on `15f0a8b`. The slowest is `mb-prop-rw` at 0.962× (0.927–1.001×). The release build of the next step takes 6.9% longer on `int` than that of `15f0a8b`, 32.4 against 30.3 ms, and stays at 2.26× the faster reference.
+
+The widest gaps in that release build are `mb-bigint` at 0.34×, `mb-typed` at 0.54×, `string-case` at 0.59× and `collections` at 0.62×.
+
+[Raw samples](speed-round4.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.31 at the start. In the file, `m-spread` has the engine of `15f0a8b`, `m-iter` that of `6931b08`, `m-lookup` that of `ac25bd3`, `m-sorts` that of `7af873e`, and `m-hosts` adds the host layers. `m-spread-pgo` and `m-hosts-pgo` are release builds.
+
 ## Speed phase round 3: 1.070× as a release build
 
 **Built with the [release command](../docs/release.md), `15f0a8b` runs the 84 tuning workloads at 1.070× the speed of the faster reference** (95% interval 1.064–1.075×), with peak memory at 1.26× the reference's. 38 of the 84 are still slower. The ordinary build of the same commit reaches 0.939× (0.933–0.944×). `ab0f925` from round 1 is at 0.747× in this session.
