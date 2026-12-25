@@ -1,5 +1,32 @@
 # Performance history
 
+## Speed phase round 1: 0.749× the faster reference
+
+`ab0f925` runs the 84 tuning workloads at 0.749× the speed of the faster reference (95% interval 0.745–0.753×), up from 0.614× for `4a4e3c1` in the same session. Its peak memory is 1.68× the reference's, down from 2.65×. It is still slower on 60 of the 84.
+
+`main` has two more changes that were timed on their own and not yet together with these: callbacks (`a61bbe7`, 1.058×) and joined loop ends (`dec209a`, 1.020×). If their gains multiply, `dec209a` is near 0.81×. That is an estimate until the next session.
+
+| Group | Workloads | `4a4e3c1` | `cad824e` | `ab0f925` | Peak memory of `ab0f925` | Slower on |
+|---|---:|---:|---:|---:|---:|---:|
+| `load` | 4 | 0.77× | 0.86× | 0.910× (0.897–0.931) | 1.74× | 3 |
+| `roots` | 3 | 0.54× | 2.98× | 2.958× (2.880–3.015) | 1.73× | 1 |
+| `control` | 1 | 1.57× | 1.59× | 1.647× (1.510–1.704) | 1.31× | 0 |
+| `micro` | 10 | 0.92× | 1.05× | 1.066× (1.054–1.080) | 1.53× | 4 |
+| `real` | 10 | 0.64× | 0.66× | 0.715× (0.709–0.725) | 1.73× | 9 |
+| `memory` | 1 | 0.35× | 0.37× | 0.436× (0.422–0.472) | 2.04× | 1 |
+| `octane` | 8 | 0.94× | 0.94× | 1.146× (1.127–1.160) | 1.59× | 2 |
+| `app` | 3 | 0.68× | 0.69× | 0.711× (0.699–0.722) | 1.68× | 3 |
+| `quickjs` | 15 | 0.51× | 0.56× | 0.570× (0.562–0.577) | 1.69× | 11 |
+| `everyday` | 23 | 0.44× | 0.50× | 0.526× (0.520–0.530) | 1.72× | 20 |
+| `code` | 6 | 0.77× | 0.79× | 0.856× (0.841–0.867) | 1.72× | 6 |
+| All | 84 | 0.614× | 0.707× | 0.749× (0.745–0.753) | 1.68× | 60 |
+
+**Two workloads carry a large part of the first step.** `plain-add` and `throw-add` ran 12 times as fast after `cad824e`, which alone moved the headline from 0.666× to 0.707×.
+
+The widest gaps in `ab0f925` are `array-edit` at 0.07×, `mb-array-fill` at 0.13×, `mb-bigint` at 0.17× and `mb-string-join` at 0.22×. Callbacks ran `array-edit` 3.80× and `mb-array-fill` 2.40× as fast.
+
+[Raw samples](speed-round1.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.33 at the start. In the file, `s4` has the engine of `cad824e`, `s10` that of `ab0f925`, `r1` that of `6cd2b72`, `cb` is `r1` with the callback change and `inc` is `r1` with joined loop ends. These engines were built with `blood build --release --lto full shell.main`, without a profile. The references use one.
+
 ## Speed phase baseline: 0.617× the faster reference
 
 `4a4e3c1` runs the 84 tuning workloads at 0.617× the speed of the faster reference (95% interval 0.615–0.621×). Its peak memory is 2.65× the reference's as a geometric mean, and it is slower on 66 of the 84. The held-out set gives 0.612× (0.607–0.616×) and 2.66×, slower on 24 of 28.
