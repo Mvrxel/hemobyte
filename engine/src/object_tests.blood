@@ -455,3 +455,60 @@ test "object spread and rest copy what their definition says" (seed: u64) {
         assert vm.eval(std.bytes.of_str("Hides.has(new Hides) && !Hides.has({ ...new Hides })"), "hides.js", false)? == TRUE
     }
 }
+
+/// One instruction reads strings and objects in turn.
+priv const STRING_PATHS: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    // Reads of strings and objects by the same instruction, while String.prototype changes. way 0 is a dot, 1 Reflect.get.
+    function strings(seed, way) {
+        const r = random(seed), log = [], own = Object.getOwnPropertyDescriptors(String.prototype), parent = Object.prototype;
+        const make = [() => 'text' + r(3), () => '', () => 'é'.repeat(r(4)), () => ['a', 'b'].join('🚀'), () => 'long '.repeat(40) + r(9), () => [1, 2, 3], () => ({ length: 'own', extra: 1, charCodeAt: 2 }), () => 7, () => new String('box'), () => [, 1], () => Object.create(new String('in'))];
+        const read = way == 0
+            ? [s => s.length, s => s.charCodeAt, s => s.extra, s => s.charCodeAt(1), s => s.trim().length]
+            : [s => Reflect.get(Object(s), 'length', s), s => Reflect.get(Object(s), 'charCodeAt', s), s => Reflect.get(Object(s), 'extra', s),
+                s => Reflect.apply(Reflect.get(Object(s), 'charCodeAt', s), s, [1]), s => { const t = Reflect.apply(Reflect.get(Object(s), 'trim', s), s, []); return Reflect.get(Object(t), 'length', t); }];
+        let s = 'first', on = String.prototype;
+        try {
+            for (let turn = 0; turn < 30; turn++) {
+                const f = read[r(read.length)], what = r(24);
+                for (let again = 0; again < 3; again++) {
+                    try { const v = f(s); log.push(typeof v == 'function' ? v.name : String(v)); } catch (e) { log.push(e.name); }
+                }
+                if (what < 9) s = make[r(make.length)](); else if (what < 12 && typeof s == 'string') s += s + turn;
+                else if (what == 12) on.extra = turn; else if (what == 13) delete on.extra;
+                else if (what == 14) Object.defineProperty(on, 'extra', { get() { 'use strict'; return typeof this + turn; }, configurable: true });
+                else if (what == 15) on.charCodeAt = function late(i) { return 'late' + i; }; else if (what == 16) Object.defineProperty(on, 'charCodeAt', own.charCodeAt);
+                else if (what == 17) on = on == parent ? String.prototype : parent;
+                else if (what == 18) Object.setPrototypeOf(String.prototype, r(2) ? parent : { __proto__: parent, extra: 'between' });
+                else if (what == 19) delete String.prototype.trim; else if (what == 20) Object.defineProperty(String.prototype, 'trim', own.trim);
+            }
+        } finally {
+            Object.setPrototypeOf(String.prototype, parent);
+            for (const o of [String.prototype, parent]) { delete o.extra; delete o.charCodeAt; delete o.trim; }
+            for (const k of ['charCodeAt', 'trim']) Object.defineProperty(String.prototype, k, own[k]);
+        }
+        return log.join(' ');
+    }
+    return seed => strings(seed, 0) === strings(seed, 1);
+})()"#
+
+test "reads of strings find what Reflect.get finds while String.prototype changes" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let check = vm.eval(std.bytes.of_str(STRING_PATHS), "paths", false)?
+        vm.root(check)
+        for i in 0..2u64 {
+            let n = Value.num(((seed * 2 + i) % 0x1_0000_0000).to_f64())
+            assert vm.call(check, UNDEF, [n])? == TRUE
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+    }
+}
