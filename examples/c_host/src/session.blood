@@ -4,20 +4,21 @@ namespace hbc
 priv struct Pending { ticket: hb.HostTicket, tool: u32, args: str }
 priv service Outbox { fn take() -> Vec<Pending> }
 
-priv layer Capture(files: taskmap.Task, data: hb.DataLimits, context: RunContext, json_bytes: u64): hb.Host, Outbox needs { Desk } {
+// Each value that this holds goes along with every call in the engine that can run JS.
+priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs { Desk } {
     let watch: Watch = Watch.open(context)
     let queue: std.sync.Mutex<Vec<Pending>> = std.sync.Mutex.new(Vec.new<Pending>())
     defer Watch.close(move watch)
-    fn cancelled() -> bool { watch.cancelled(true) }
+    fn cancelled() -> bool { watch.poll() }
     fn take() -> Vec<Pending> { queue.with { mut q => std.mem.take(mut q) } }
     fn write(_stream: u8, _bytes: [u8]) {}
-    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { files.load(specifier, referrer) }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { config.files.load(specifier, referrer) }
     fn now_ms() -> f64 { context.epoch_ms.to_f64() }
     fn monotonic_ms() -> u64 { 0 } // Wall time may run backwards. The adapter has no timer driver.
     fn seed() -> u64 { context.seed }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
-        let args = std.json.encode(vm.snapshot_args(c, data)?)
-        if Desk.answer(context, id, args, json_bytes) is .Some((kind, json)) { return answered(mut vm, kind, json, data)? }
+        let args = std.json.encode(vm.snapshot_args(c, config.data)?)
+        if Desk.answer(context, id, args, config.json_bytes) is .Some((kind, json)) { return answered(mut vm, kind, json, config.data)? }
         let (promise, ticket) = vm.host_pending()?
         queue.with { mut q => q.push(Pending { ticket, tool: id, args }) }
         promise
@@ -59,7 +60,7 @@ fn Config.limits(c: Config, interruptible: bool) -> Option<hb.Limits> {
 fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> needs { Desk } {
     // Only a run owns a clock, random stream and optional interruption token.
     let .Some(limits) = c.limits(true) else { return .Err(failure("requirements")) }
-    provide { Capture(c.files, c.data, RunContext {}, 0) } {
+    provide { Capture(c, RunContext {}) } {
         let image = hb.AgentProgram.prepare_module(limits, c.tools, c.files.source(), c.files.entry, c.files.export_name) catch {
             hb.AgentFailure.Steps => return .Err(failure("steps"))
             hb.AgentFailure.Script(text) => return .Err(failure("script", text))
@@ -72,7 +73,7 @@ fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> needs { Desk } 
 fn Session.start(c: Config, input: std.json.Value, context: RunContext) -> Session needs { Desk } {
     let s = Session { context, json_bytes: c.json_bytes }
     let .Some(limits) = c.limits(context.attempt != 0) else { s.finish(failure("requirements")); return move s }
-    provide { Capture(c.files, c.data, context, c.json_bytes) } {
+    provide { Capture(c, context) } {
         let task = hb.AgentRun.start_module(limits, c.policy.max_calls.to_u32(), c.tools, c.files.source(),
                                             c.files.entry, c.files.export_name, input, c.data)
         s.advance(c, move task, finish_once)
@@ -82,7 +83,7 @@ fn Session.start(c: Config, input: std.json.Value, context: RunContext) -> Sessi
 
 fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: std.json.Value, context: RunContext) -> Session needs { Desk } {
     let s = Session { context, json_bytes: c.json_bytes }
-    provide { Capture(c.files, c.data, context, c.json_bytes) } {
+    provide { Capture(c, context) } {
         let task = image.start_module(c.policy.max_calls.to_u32(), input, c.data)
         s.advance(c, move task) { move run, limits => recycle(mut image, move run, limits) }
     }
@@ -101,7 +102,7 @@ fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.
     // A stale ticket cannot change the snapshot. Settlement itself can reenter JS.
     if epoch_ms is .Some(ms) { s.context.epoch_ms = ms }
     let context = s.context
-    provide { Capture(c.files, c.data, context, c.json_bytes) } {
+    provide { Capture(c, context) } {
         let delivered = try task.settle(ticket) { mut vm => try {
             let v = vm.import_data(value, c.data)?
             if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
@@ -115,10 +116,7 @@ fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.
 }
 
 fn Session.check_interrupt(mut s: Session) {
-    if s.context.attempt == 0 { return }
-    let watch = Watch.open(s.context)
-    if watch.cancelled(false) { let _ = s.cancel() }
-    watch.close()
+    if interrupted(s.context.attempt) { let _ = s.cancel() }
 }
 
 fn Session.cancel(mut s: Session) -> bool {

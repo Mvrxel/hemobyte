@@ -3,6 +3,7 @@ namespace hbc
 
 priv struct Signal { stop: std.sync.Atomic<bool>, polls: std.sync.Atomic<i64> }
 priv struct Attempt { bound: bool = false, signal: std.sync.Shared<Signal> }
+priv const ATTEMPTS: std.hot.BoxKey<Attempt> = std.hot.box_key<Attempt>()
 
 priv fn dispose(move a: Attempt) { std.sync.Shared.release(move a.signal) }
 
@@ -19,9 +20,8 @@ priv fn dispose(move a: Attempt) { std.sync.Shared.release(move a.signal) }
 // mistaking a competing signal for a stale token could lose an accepted interruption.
 // No lease spans a VM call. The VM polls its own reference to the shared atomics.
 priv fn claim(id: u64) -> Option<(std.hot.BoxLease<Attempt>, Attempt)> {
-    let key = std.hot.box_key<Attempt>()
     loop {
-        match std.hot.try_box_lease<Attempt>(id, key) {
+        match std.hot.try_box_lease<Attempt>(id, ATTEMPTS) {
             .Claimed(pair) => return .Some(move pair)
             .Invalid => return .None
             .Busy => continue
@@ -73,6 +73,15 @@ fn end_attempt(id: u64) -> bool {
     stopped
 }
 
+/// Between two steps of the VM. Unlike Watch.poll, this is no checkpoint and counts as none.
+fn interrupted(id: u64) -> bool {
+    if id == 0 { return false }
+    let .Some((lease, a)) = claim(id) else { return false }
+    let stopped = a.signal.with { s => s.stop.load(.Relaxed) }
+    std.hot.box_restore(move lease, move a)
+    stopped
+}
+
 struct Watch { priv signal: Option<std.sync.Shared<Signal>> = .None }
 
 fn Watch.open(context: RunContext) -> Watch {
@@ -87,10 +96,10 @@ fn Watch.close(move w: Watch) {
     if move w.signal is .Some(signal) { std.sync.Shared.release(move signal) }
 }
 
-fn Watch.cancelled(w: Watch, poll: bool) -> bool {
+fn Watch.poll(w: Watch) -> bool {
     let .Some(signal) = w.signal else { return false }
     signal.with { s =>
-        if poll { let _ = s.polls.fetch_add(1, .Relaxed) }
+        let _ = s.polls.fetch_add(1, .Relaxed)
         s.stop.load(.Relaxed)
     }
 }

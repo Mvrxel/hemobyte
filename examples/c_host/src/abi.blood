@@ -30,11 +30,29 @@ priv struct Program { config: Config, image: hb.AgentProgram, runs: u64 = 0 }
 priv enum Owner { Single(Config), Prepared(u64) }
 priv struct Run { owner: Owner, session: Session }
 
+// A handle names a list of one. To lend a value, its cell moves it out and back, and these have thousands of bytes. The
+// keys are constants because making one takes a hash.
+priv const RUNS: std.hot.BoxKey<Vec<Run>> = std.hot.box_key<Vec<Run>>()
+priv const PROGRAMS: std.hot.BoxKey<Vec<Program>> = std.hot.box_key<Vec<Program>>()
+
+// None for a handle that is stale, of another kind or thread, or in use.
+priv fn borrow<T: std.Storable, R>(handle: u64, key: std.hot.BoxKey<Vec<T>>, f: (mut T) -> R) -> Option<R> {
+    match std.hot.try_box_lease<Vec<T>>(handle, key) {
+        .Claimed(pair) => {
+            let (lease, one) = move pair
+            let result = f(mut one[0])
+            std.hot.box_restore(move lease, move one)
+            .Some(move result)
+        }
+        .Invalid | .Busy => .None
+    }
+}
+
 @export("hb_default_policy") pub fn default_policy() -> taskmap.RunPolicy { taskmap.CEILING }
 
 /// Query without consuming an event. An invalid handle returns all zeros.
 @export("hb_effective_limits") pub fn effective_limits(handle: u64) -> taskmap.RunPolicy {
-    let limits = std.hot.try_with_box<Run, taskmap.RunPolicy>(handle) { run => match run.owner {
+    let limits = borrow(handle, RUNS) { mut run => match run.owner {
         .Single(c) => c.policy.clone()
         .Prepared(id) => program_limits(id)
     } }
@@ -42,7 +60,7 @@ priv struct Run { owner: Owner, session: Session }
 }
 
 priv fn program_limits(id: u64) -> taskmap.RunPolicy {
-    let limits = std.hot.try_with_box<Program, taskmap.RunPolicy>(id) { p => p.config.policy.clone() }
+    let limits = borrow(id, PROGRAMS) { mut p => p.config.policy.clone() }
     limits ?? taskmap.RunPolicy {}
 }
 
@@ -136,9 +154,9 @@ priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], profile: Profi
 }
 
 priv fn register(move owner: Owner, move session: Session) -> u64 {
-    match std.hot.try_box_new<Run>(Run { owner: move owner, session: move session }) {
+    match std.hot.try_box_new<Vec<Run>>([move Run { owner: move owner, session: move session }]) {
         .Ok(handle) => handle
-        .Err(run) => { let _ = end_attempt(run.session.context.attempt); 0 }
+        .Err(run) => { let _ = end_attempt(run[0].session.context.attempt); 0 }
     }
 }
 
@@ -165,7 +183,7 @@ priv fn prepare(manifest: [u8], tools: [u8], profile: Profile) -> Preparation ne
     let .Some(config) = Config.new(move files, tools, profile) else { return Preparation {} }
     match config.prepare() {
         .Ok(image) => {
-            let .Ok(id) = std.hot.try_box_new<Program>(Program { config: move config, image: move image }) else { return Preparation {} }
+            let .Ok(id) = std.hot.try_box_new<Vec<Program>>([move Program { config: move config, image: move image }]) else { return Preparation {} }
             Preparation { program: id }
         }
         .Err(message) => {
@@ -191,7 +209,7 @@ priv fn prepare(manifest: [u8], tools: [u8], profile: Profile) -> Preparation ne
 
 priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 needs { Desk } {
     if !valid_epoch(context.epoch_ms) { return 0 }
-    let handle = std.hot.try_with_box_mut<Program, u64>(program) { mut p =>
+    let handle = borrow(program, PROGRAMS) { mut p =>
         if input.len() > p.config.json_bytes { return 0u64 }
         let arg = std.json.Value.parse_bytes(input) ?? return 0u64
         if !bind_attempt(context.attempt) { return 0u64 }
@@ -204,13 +222,13 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
 }
 
 @export("hb_release_program") pub fn release_program(program: u64) -> bool {
-    let unused = std.hot.try_with_box<Program, bool>(program) { p => p.runs == 0 }
-    (unused ?? false) && std.hot.try_box_drop<Program>(program)
+    let unused = borrow(program, PROGRAMS) { mut p => p.runs == 0 }
+    (unused ?? false) && std.hot.try_box_drop<Vec<Program>>(program)
 }
 
 /// Short buffers report the required sizes without copying or consuming anything.
 @export("hb_next") pub fn next(handle: u64, mut name: [u8], mut data: [u8]) -> Event {
-    let event = std.hot.try_with_box_mut<Run, Event>(handle) { mut run =>
+    let event = borrow(handle, RUNS) { mut run =>
         run.session.check_interrupt()
         let .Some(msg) = run.session.messages.front() else {
             return Event { kind: if run.session.active.is_some() { Kind.Waiting } else { Kind.Closed } }
@@ -218,8 +236,8 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
         let call = if msg.ticket.is_some() { run.session.delivered + 1 } else { 0u32 }
         let e = Event { kind: msg.kind, call, name_len: msg.name.len(), data_len: msg.data.len() }
         if name.len() < e.name_len || data.len() < e.data_len { return move e }
-        for i in 0..e.name_len { name[i] = std.text.byte(msg.name, i) }
-        for i in 0..e.data_len { data[i] = std.text.byte(msg.data, i) }
+        put(mut name, msg.name)
+        put(mut data, msg.data)
         if msg.ticket is .Some(ticket) {
             run.session.delivered = call
             run.session.tickets.insert(call, ticket)
@@ -228,6 +246,12 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
         move e
     }
     event ?? Event { kind: .Invalid }
+}
+
+priv fn put(mut to: [u8], text: str) {
+    // A list of the bytes costs an allocation, which pays from a few dozen bytes on.
+    if text.len() > 48 { let _ = std.slice.copy_bytes(mut to, std.bytes.of_str(text)) }
+    else { for i in 0..text.len() { to[i] = std.text.byte(text, i) } }
 }
 
 @export("hb_reply") pub fn reply(handle: u64, call: u32, reject: bool, json: [u8]) -> bool {
@@ -240,7 +264,7 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
 }
 
 priv fn deliver(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
-    let accepted = std.hot.try_with_box_mut<Run, bool>(handle) { mut run =>
+    let accepted = borrow(handle, RUNS) { mut run =>
         if json.len() > run.session.json_bytes { return false }
         let value = std.json.Value.parse_bytes(json) ?? return false
         run.session.check_interrupt()
@@ -253,7 +277,7 @@ priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool,
     match owner {
         .Single(c) => session.reply(c, call, reject, value, epoch_ms, finish_once)
         .Prepared(id) => {
-            let ok = std.hot.try_with_box_mut<Program, bool>(id) { mut p =>
+            let ok = borrow(id, PROGRAMS) { mut p =>
                 session.reply_prepared(p.config, mut p.image, call, reject, value, epoch_ms)
             }
             ok ?? false
@@ -262,15 +286,15 @@ priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool,
 }
 
 @export("hb_cancel") pub fn cancel(handle: u64) -> bool {
-    let accepted = std.hot.try_with_box_mut<Run, bool>(handle) { mut run => run.session.cancel() }
+    let accepted = borrow(handle, RUNS) { mut run => run.session.cancel() }
     accepted ?? false
 }
 
 @export("hb_release") pub fn release(handle: u64) -> bool {
-    let .Some(run) = std.hot.try_box_into_inner<Run>(handle) else { return false }
-    let _ = end_attempt(run.session.context.attempt)
-    if run.owner is .Prepared(id) {
-        let _ = std.hot.try_with_box_mut<Program, ()>(id) { mut p => p.runs -= 1 }
+    let .Some(run) = std.hot.try_box_into_inner<Vec<Run>>(handle) else { return false }
+    let _ = end_attempt(run[0].session.context.attempt)
+    if run[0].owner is .Prepared(id) {
+        let _ = borrow(id, PROGRAMS) { mut p => p.runs -= 1 }
     }
     true
 }
