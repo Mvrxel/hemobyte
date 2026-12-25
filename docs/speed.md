@@ -27,6 +27,8 @@ The phase stops when all of that holds, when three measured rounds in a row gain
 - A benchmark of a few hundred scripts that a model wrote, which counts how many run correctly.
 - yt-dlp takes hemobyte as its JavaScript engine.
 
+**All of these are on `main` since `f4d1a38`, with two exceptions.** Saving a paused VM left the public API: a run that waits goes on from its checkpoint instead. And full downloads with yt-dlp are still untested, because YouTube blocks the addresses of our machines. The [last report](../results/README.md) has the costs and what is left.
+
 The goals below stay as they were written, but nobody works any more on the interpreter workloads that are still slower than the reference, on the process's peak memory in general, or on gains of a few percent. The rules for a change still hold: no passing test is lost, and no workload gets more than 5% slower. A new feature adds no work to a step of the VM.
 
 ## Code mode comes first

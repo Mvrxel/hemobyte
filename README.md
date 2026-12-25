@@ -274,16 +274,16 @@ Speed is relative to the faster of QuickJS and QuickJS-NG on each program, as a 
 
 | Programs | Build | Speed | Slower on | Peak memory |
 | --- | --- | ---: | ---: | ---: |
-| 84 benchmarks | Interpreter | 1.474× | 10 | 1.27× |
-| 84 benchmarks | Machine code | 2.334× | 3 | 1.48× |
-| 12 agent scripts | C library, release build | 1.72× | 0 | 1.72× |
+| 84 benchmarks | Interpreter | 1.482× | 10 | 1.26× |
+| 84 benchmarks | Machine code | 2.351× | 1 | 1.47× |
+| 12 agent scripts | C library, release build | 1.86× | 0 | 1.58× |
 | 12 agent scripts | Blood API | 1.89× | 0 | 1.56× |
 
 The agent scripts take 0.04 to 2.4 ms each, while a model takes seconds to reply, so this difference hardly shows in an agent. It counts when you run many of them.
 
-Runs through the C library now always keep the record for [Fix and resume](#fix-and-resume). Since then the agent scripts take 2.5% longer there, and peak memory rose from 1.62× to 1.72×.
+Runs through the C library now always keep the record for [Fix and resume](#fix-and-resume). That and the other new features cost 2.5% of their time, which is included above.
 
-We tune on the 84 benchmarks. On 28 others that we hold back, an earlier build reached 1.204× and was slower on 9, or 1.742× and 6 with machine code. All engines use `x86-64-v3` and profile-guided optimization. [Results and raw samples](results/README.md) · [Method](docs/benchmark.md)
+We tune on the 84 benchmarks. On 28 others that we hold back, it reaches 1.355× and is slower on 5, or 2.038× and 2 with machine code. All engines use `x86-64-v3` and profile-guided optimization. [Results and raw samples](results/README.md) · [Method](docs/benchmark.md)
 
 ## Build
 

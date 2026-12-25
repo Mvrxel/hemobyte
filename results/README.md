@@ -1,5 +1,111 @@
 # Performance history
 
+## Agent features: every run keeps a checkpoint, at 1.86× through the C API
+
+**A script that failed can be corrected and run again without repeating a payment.** Every run now records its tool calls, and the next run takes their answers from the [checkpoint](../docs/checkpoint.md). This is always on. Together with the other new features it makes the 12 agent scripts take 2.5% longer (2.3% to 2.8%) in the same kind of build, and on average no script takes over 5% longer. A better build of the C library then took 7.7% off. **It now runs the scripts at 1.86× the speed of the faster of QuickJS and QuickJS-NG, with 1.58× its peak memory, and is slower on none.**
+
+The features are for programs in which a model writes the code and the host runs it. This section has what they cost, how we tested that no write goes out twice, and what is left. `ff8278f` is the build that was timed first. The better build came with `9c4558f`, from the same engine source.
+
+### `warehouse` loses most, 4.6%
+
+Median µs per run through the C API with LTO and a profile, over 16 rounds with fresh copies of the programs:
+
+| Script | Faster reference | `6f12283` | `ff8278f` | Change |
+|---|---:|---:|---:|---:|
+| `issues` | 150 | 42.1 | 43.6 | +2.8% (1.8% to 3.8%) |
+| `triage` | 554 | 418 | 418 | +0.8% (−0.8% to 2.4%) |
+| `dashboard` | 575 | 247 | 256 | +3.7% (2.9% to 4.5%) |
+| `orders` | 518 | 208 | 214 | +2.7% (1.5% to 3.8%) |
+| `logs` | 1,361 | 1,044 | 1,073 | +2.5% (1.4% to 3.5%) |
+| `products` | 1,471 | 684 | 703 | +2.8% (1.2% to 4.4%) |
+| `invoices` | 2,770 | 1,631 | 1,678 | +3.3% (2.1% to 4.6%) |
+| `contacts` | 564 | 319 | 332 | +3.7% (2.8% to 4.7%) |
+| `search` | 2,303 | 2,211 | 2,213 | +0.8% (0.0% to 1.6%) |
+| `warehouse` | 2,097 | 1,183 | 1,231 | **+4.6% (3.2% to 5.9%)** |
+| `config` | 1,028 | 716 | 725 | +2.2% (0.9% to 3.5%) |
+| `pivot` | 2,489 | 1,872 | 1,892 | +0.7% (−0.5% to 2.0%) |
+
+A program's speed also depends on where its code lands in memory. We timed four scripts over 8 such placements of each build: `contacts` takes 4.0% longer (3.4% to 4.7%), `products` 4.5% (3.6% to 5.3%), `config` 2.4% (1.7% to 3.0%) and `dashboard` 3.0% (2.4% to 3.6%).
+
+**Peak memory rose too.** One full session gives, against the faster reference:
+
+| Host | `6f12283` | `ff8278f` | Slower on | Peak memory before | Peak memory now |
+|---|---:|---:|---|---:|---:|
+| C API as documented | 1.58× (1.55–1.60) | 1.55× (1.52–1.57) | `search`, 0.97× | 1.73× | 1.86× |
+| C API with LTO and a profile | 1.76× (1.71–1.77) | 1.72× (1.68–1.74) | none | 1.62× | 1.72× |
+
+**A tool call itself lost more than 5%.** The scripts below do little else, and we accepted this for the checkpoint:
+
+| Through the C API with LTO and a profile | `6f12283` | `ff8278f` | Change |
+|---|---:|---:|---:|
+| 30 calls that return at once (`cost-sync`), µs | 23.4 | 25.9 | +10.8% (8.4% to 13.1%) |
+| 30 awaited calls (`cost-await`), µs | 37.8 | 40.4 | +6.7% (5.0% to 8.4%) |
+| The first VM of a process (`vm-first`), µs | 269 | 279 | +5.5% (1.7% to 9.6%) |
+
+An argument of 54 kB takes 5.8% longer (4.4% to 7.3%). Replies, `JSON.parse`, `JSON.stringify` and compiling stay within 2%. Through the C API as documented the first VM takes 308 instead of 287 µs, where the faster reference needs about 232.
+
+### The C library now trains on itself, which pays for the checkpoint
+
+**`9c4558f` builds the fast library with a profile of its own, and it takes 7.7% less time (5.2% to 10.1%) than `ff8278f` over the 12 scripts.** Before, it used the profile of the command line program. Clang dropped the counts of 412 functions from that one, the interpreter loop and the collector among them. The engine's source is the same.
+
+| C API with LTO and a profile | Against the faster reference | Slower on | Peak memory |
+|---|---:|---:|---:|
+| `ff8278f`, profile of the command line program | 1.72× (1.68–1.76) | 0 | 1.72× |
+| `9c4558f`, profile of its own | **1.86× (1.81–1.90)** | 0 | **1.58×** |
+
+No script is slower with the new profile. The first VM of a process takes 227 instead of 262 µs, about as long as in the faster reference (224). Tool calls gain nothing: 30 that return at once take 24.0 µs and 30 awaited ones 37.9, against 93 and 107 in the faster reference.
+
+`6f12283` had the same fault and would gain as well. So this is a better build, and the engine itself still pays the 2.5%. [How to build it](../docs/release.md#the-c-library-needs-a-profile-of-its-own)
+
+### The larger programs keep their speed
+
+| Build | Set | `6f12283` | `ff8278f` | Slower on | Peak memory |
+|---|---|---:|---:|---:|---:|
+| Interpreter | 84 tuning | 1.479× | 1.482× (1.475–1.487) | 10 | 1.26× |
+| Native tier | 84 tuning | 2.348× | 2.351× (2.337–2.359) | 1 | 1.47× |
+| Interpreter | 28 held-out | 1.360× | 1.355× (1.338–1.370) | 5 | 1.25× |
+| Native tier | 28 held-out | 2.061× | 2.038× (2.023–2.065) | 2 | 1.45× |
+
+Both columns are from one session. Six fresh loads of nine tuning workloads found none over 5%. The largest change is `mb-bigint`, at +3.0% (1.5% to 4.7%) in the interpreter.
+
+### No write went out twice in 69,000 random chains
+
+A chain is a script whose tools fail, time out or wait for a person. After each stop the script is changed at random and goes on from its checkpoint.
+
+| Test | Size | Writes sent twice | Writes sent without approval |
+|---|---:|---:|---:|
+| Chains with equal writes, pauses, approvals and `skip` | 24,000 | 0 | 0 |
+| Chains that also plan their writes first | 45,000 | 0 | 0 |
+| Short histories of equal calls, with any subset approved | 6,524 | 0 | 0 |
+
+The chains do find engines with a planted error, such as one that keeps old approvals or sends some writes of a plan. They also found a real one before it reached `main`: after `skip`, a payment that had already been made could go out again. In one of the 45,000 chains with plans, the plan missed a write that had failed before. The next run asked before it sent that write.
+
+### What else is new
+
+- **Plans** list the writes of a script before any of them goes out, and the next run sends only what a person approved.
+- **Sessions** keep the variables of one piece of code for the next. They can be saved as text and go on in another process. None of 108,000 damaged texts crashed the library.
+- **Errors** say which names the script may have meant, with the kind of error, the line and the column.
+- **TypeScript** runs without a compiler step, by skipping the types. The result matches the tree of TypeScript 5.9.2's own parser on its 16,906 test sources and on 11,963 files of VS Code. `enum`, `namespace` with values and parameter properties are refused, with a hint.
+- **Time limits hold in long built-ins.** Of 299 scripts that repeat one expensive call, 278 now ask the host at least every 20 ms, up from 138 in an earlier build. The slowest takes 78 ms instead of over 20 seconds.
+- **The first try works as before:** 299 of 300 scripts that a model wrote [run right](../docs/first-try.md), in the command line and in the npm package.
+
+### What changes for a host
+
+- C hosts have to be compiled again, because `hbc_Profile` has a new field, `typescript`.
+- Long built-ins now charge a step for each 64 units of work, so a low `steps` limit is reached sooner.
+- A saved session in which a cell was stopped or met a limit goes on only in a build that counts steps the same way.
+
+### What is left
+
+- **Use less memory for large programs.** A patch lowers the peak of 24 large ones by 22% on average, from 436 to 339 MB. One of its tests fails on about one random program in 3,000, because the test compares the sizes of reused buffers.
+- **Offer programs for download.** A static build runs on any x86-64 Linux. It contains glibc, so whoever publishes it has to follow the LGPL. We tried musl, whose license is MIT, and rejected it: 42 of the 84 programs take over 5% longer in the interpreter, and the 12 agent scripts take 87% longer on average.
+- **Copy a tool's reply less often.** One copy for the record explains most of what `products` lost. Avoiding it needs a change of the C API.
+- **Speed up the first VM of a process** in the C API as documented. It takes 308 µs, against 232 in the faster reference.
+- **Some programs still lose.** Ten of the 84 tuning programs are slower than the faster reference in the interpreter and one in the native tier, and `search` is through the C API as documented.
+- **Nothing is published.** The npm package builds and passes its 77 tests from this repository, but it is not on npm.
+
+There are raw samples of [the agent scripts](codemode-round5.json.gz), [their 16 rounds with fresh copies](codemode-round5-repeat.json.gz), [the two profiles](codemode-round5-profile.json.gz) and [the 84 programs](speed-round14.json.gz). A session has 2 warmups and 15 interleaved timings per program and engine. The repeated loads of single programs are not in these files. The held-out agent scripts, the Blood API and the 16 rounds through the C API as documented were not run for this build.
+
 ## Code mode, fourth round: 1.74× through the C API, 1.89× through the Blood API
 
 **`pivot`, the last script that lost clearly, now beats both references in every host, and a VM that waits for a tool takes 16% less memory.** `004a955` installs `Intl` and `Temporal` in a VM only when a script uses them, and it makes the small arrays and literals of callbacks in place.
