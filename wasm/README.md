@@ -242,7 +242,7 @@ const later = sandbox.session({ tools: { search }, saved });    // in another pr
 
 `save` throws while a cell runs, and when all this takes more than `checkpointBytes`. `sandbox.session` throws if a cell does not do the same again, for example because a tool is missing or there is less memory. After an update of hemobyte, that can also happen to a cell that was stopped or met a limit. The new limits may be different. `steps` and `maxCalls` count for new cells only.
 
-Treat the string like a checkpoint. It holds all your data, and whoever edits it can forge answers.
+Treat the string like a checkpoint. It holds all your data, and whoever edits it can forge answers. Such a person can also give an old cell more steps than your limits allow, and then restoring can take hours and nothing stops it.
 
 ## Limits
 

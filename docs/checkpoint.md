@@ -60,7 +60,7 @@ Two rules differ in these runs, so that the script makes the writes of the plan 
 
 Give a payment its own key against doubles too, if the service has one: `Math.random()` repeats, so a key that the script makes stays the same.
 
-An id names a call by its place and its content, such as `3-09b840c0`. An id from another checkpoint is refused, unless it means the same call.
+An id names a call by its place and its content, such as `3-09b840c0`. An id from another checkpoint is refused, unless it means the same call. Read `pending` again after each run instead of keeping old ids: a call that waited can turn out to be a write that was already made. It then gets the recorded answer, and its id is gone. If the script makes the same call once more, the person is asked under a new id.
 
 ## Limits
 

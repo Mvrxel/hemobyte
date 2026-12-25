@@ -122,6 +122,8 @@ The text has one line for each cell: its source, how it ended and [the record](.
 
 The first event of the new session is `Closed`, or `Failed` with the name `restore` and the reason if a cell ends in another way than the first time. Then no cell can run in it. A cell that got the error of a limit, such as `out of memory`, has to get it at the same step again, also if it caught the error. If all cells stayed below the limits, you may raise them. A build that counts steps in another way refuses a session with a cell that was stopped or met a limit.
 
+**Keep the text where only the host can write.** It holds all data of the session, and whoever edits it can forge answers. It also says how many steps each old cell may take, up to 1,000,000,000,000 whatever your profile says, and nothing stops `hb_restore_session` before its end.
+
 | `status` | Why there is no text |
 | --- | --- |
 | `Running` | A cell runs. Wait for its end or cancel it |
