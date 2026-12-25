@@ -482,3 +482,126 @@ test "for-in over an array that changes visits the indices that it still has" (s
         assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
     }
 }
+
+/// Random next methods whose literals lack, repeat or inherit done and value.
+priv const LITERAL_PATHS: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    // next methods that return a literal at once. way 0 calls them from the loop's own frame, 1 behind bind, which natives call.
+    function literals(seed, way) {
+        const r = random(seed), log = [], n = r(5), form = r(15), at = r(n + 1), odd = [0, '', NaN, null, 'x', {}, 1n, -1][r(8)];
+        const wrap = f => way == 1 ? f.bind(undefined) : f, says = (name, v) => { log.push(name); return v; };
+        let i = 0;
+        const kept = { value: 'kept', get done() { return i++ >= n; } };
+        const next = [
+            () => i < n ? { value: 'v' + i++, done: false } : { value: undefined, done: true },
+            () => { if (i < n) return { done: false, value: 'v' + i++ }; return { done: true }; },
+            () => ({ value: 'v' + i, done: i++ >= n }),
+            () => i < n ? { value: 'v' + i++ } : { value: 'last', done: true },
+            () => ({ done: i++ >= n }),
+            () => ({ done: i < n, value: 'v' + i, done: i++ >= n, value: 'w' + i }),
+            () => ({ value: says('value', i), done: says('done', i++ == at ? odd : i > n), extra: says('extra', i) }),
+            () => { try { return { value: i, done: i++ >= n }; } finally { log.push('finally'); } },
+            () => { try { return { value: i, done: i++ >= n }; } finally { if (i > n) return { value: 'other', done: true }; } },
+            () => { const o = { value: i, done: i++ >= n }; log.push(Object.keys(o).length); return o; },
+            () => ({ value: i, done: i++ >= n, get later() { return 1; } }),
+            () => ({ value: i, __proto__: { done: i++ >= n } }),
+            () => i++ == at ? null : { value: [i, 'x' + i], done: i > n },
+            ,
+            () => { const local = kept; ({ value: 'unused', done: true }); return local; },
+        ][form];
+        const source = { [Symbol.iterator]: () => ({ next: wrap(next), return: wrap(() => { log.push('return'); return {}; }) }) };
+        if (form == 13) source[Symbol.iterator] = function* () { while (i < n) yield 'g' + i++; return { value: 'returned', done: false }; };
+        const inherited = r(9), kind = r(7), stop = r(6);
+        if (inherited == 0) Object.prototype.done = r(2) == 0;
+        if (inherited == 1) Object.prototype.value = 'inherited';
+        if (inherited == 2) Object.defineProperty(Object.prototype, 'done', { get() { log.push('getter'); return i > n; }, configurable: true });
+        let turns = 0;
+        try {
+            if (kind == 0) { for (const v of source) { log.push(String(v)); if (turns++ == stop) break; } }
+            else if (kind == 1) { for (const [a, b = 'none'] of source) { log.push(a, b); if (turns++ == stop) break; } }
+            else if (kind == 2) { const [a, , b = 'none', ...c] = source; log.push(a, b, c.length); }
+            else if (kind == 3) { let a, b; [a, [b] = 'z'] = source; log.push(a, b); }
+            else if (kind == 4) log.push(...source);
+            else if (kind == 5) { const f = function* () { log.push('sent' + (yield* source)); }; for (const v of f()) { log.push(String(v)); if (turns++ == stop) break; } }
+            else { let v; const inner = () => { for (v of source) { if (turns++ == stop) return v; } return 'end'; }; log.push(String(inner()), String(v)); }
+        } catch (e) { log.push(String(e.name)); }
+        finally { delete Object.prototype.done; delete Object.prototype.value; }
+        return log.map(String).join(' ');
+    }
+    return seed => literals(seed, 0) === literals(seed, 1);
+})()"#
+
+test "a next method that returns a literal hands the loop what the object would hold" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let check = vm.eval(std.bytes.of_str(LITERAL_PATHS), "paths", false)?
+        vm.root(check)
+        for i in 0..10u64 {
+            let n = Value.num(((seed * 10 + i) % 0x1_0000_0000).to_f64())
+            assert vm.call(check, UNDEF, [n])? == TRUE
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+    }
+}
+
+/// Random objects of all kinds that change between reads of the same names.
+priv const NAMED_PATHS: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    // Reads by a string in a variable, of objects that change between them. way 0 is r[k], 1 is Reflect.get.
+    function named(seed, way) {
+        const r = random(seed), log = [], names = ['a', 'b', 'length', 'name', '0', '1', '3', '01', 'x' + r(3), '-1', 'constructor'];
+        class Base { get a() { log.push('a of ' + typeof this); return 'got'; } }
+        const make = [
+            () => ({ a: 1, b: 2, x0: 3 }), () => ({ b: 1, a: 2 }), () => [10, 11, 12, 13], () => [1, , 3], () => new Base, () => Object.create({ a: 'up', x1: 4 }),
+            () => new Uint8Array([7, 8]), () => 'text', () => 5, () => function f(a, b) { }, () => (function () { return arguments; })(1, 2),
+            () => new Proxy({ a: 1 }, { get: (o, k) => { log.push('trap ' + k); return o[k]; } }), () => { const o = {}; for (let i = 0; i < 200; i++) o['x' + i] = i; return o; }, () => class { static a = 1; static 1 = 2; },
+        ];
+        const pool = Array.from({ length: 4 }, () => make[r(make.length)]());
+        // A string that was a key before keeps it, and a fresh one with the same text has none yet.
+        const read = way == 0 ? (o, k) => o[k] : (o, k) => typeof o == 'object' || typeof o == 'function' ? Reflect.get(o, k) : Object(o)[k];
+        for (let turn = 0; turn < 40; turn++) {
+            const at = r(4), o = pool[at], k = names[r(names.length)], what = r(16), thing = Object(o) === o;
+            const name = r(3) ? k : k.slice(0, 1) + k.slice(1);
+            try {
+                if (k == 'a' && r(2)) log.push(String(o.a));
+                for (let again = 0; again < 2; again++) { const v = read(o, name); log.push(typeof v == 'function' ? v.name : String(v)); }
+                if (!thing) pool[at] = make[r(make.length)]();
+                else if (what == 0) delete o[k]; else if (what == 1) o[k] = turn; else if (what == 2) Object.defineProperty(o, k, { get() { log.push('get ' + k); return turn; }, configurable: true });
+                else if (what == 3) Object.setPrototypeOf(o, r(2) ? { a: 'new', 1: 'one' } : null); else if (what == 4) Object.freeze(o);
+                else if (what == 5) pool[at] = make[r(make.length)](); else if (what == 6 && Array.isArray(o)) o.length = r(5);
+                else if (what == 7) Object.defineProperty(o, k, { value: 'fixed' + turn, writable: false, configurable: true });
+            } catch (e) { log.push(e.name); }
+        }
+        return log.join(' ');
+    }
+    return seed => named(seed, 0) === named(seed, 1);
+})()"#
+
+test "a read by a string in a variable finds what Reflect.get finds" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let check = vm.eval(std.bytes.of_str(NAMED_PATHS), "paths", false)?
+        vm.root(check)
+        for i in 0..3u64 {
+            let n = Value.num(((seed * 3 + i) % 0x1_0000_0000).to_f64())
+            assert vm.call(check, UNDEF, [n])? == TRUE
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+    }
+}
