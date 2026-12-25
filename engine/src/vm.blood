@@ -4,6 +4,7 @@ namespace hb
 /// A property name with a cache for the last shape seen.
 /// holder NO_ID: slots[slot] of the object itself, or of the object after it changes to next_shape.
 /// Otherwise slots[slot] of that prototype, while Heap.proto_epoch still equals epoch.
+/// The site of an absent property has Vm.nothing as its holder, so that a read needs no other case.
 /// shape SCRIPT_CELL: the name is a script's let, const or class, in cells[slot]. next_shape is NO_ID unless it is a const.
 /// shape STRING_VALUE: the object was a string value, and holder is a prototype as above.
 /// A shared site for reads has next_shape GETTER when the slot holds an accessor.
@@ -13,7 +14,8 @@ const SCRIPT_CELL: u32 = 0xffff_fffeu32
 const STRING_VALUE: u32 = 0xffff_fffdu32
 const GETTER: u32 = 0u32
 // Sites that no instruction names. find_plain_array fills the first. Then get_known has WAYS for each of nine keys. The
-// last are shared by instructions that meet objects of several shapes: SEEN for reads, then SEEN for stores.
+// last are shared by instructions that meet objects of several shapes: SEEN for reads, then STORED for stores. Reads have
+// more, because two names that a loop reads in turn can replace each other each time around.
 const PLAIN_ARRAY: u64 = 0u64
 const WAYS: u64 = 8u64
 const OPEN_SITES: u64 = 1u64
@@ -26,8 +28,10 @@ const CONSTRUCTOR_SITES: u64 = THEN_SITES + WAYS
 const DONE_SITES: u64 = CONSTRUCTOR_SITES + WAYS
 const VALUE_SITES: u64 = DONE_SITES + WAYS
 const SEEN_SITES: u64 = VALUE_SITES + WAYS
-const SEEN: u64 = 128u64
-const CODE_SITES: u64 = SEEN_SITES + SEEN * 2u64     // the first that instructions can use
+const SEEN: u64 = 512u64
+const STORED_SITES: u64 = SEEN_SITES + SEEN
+const STORED: u64 = 128u64
+const CODE_SITES: u64 = STORED_SITES + STORED     // the first that instructions can use
 
 /// func is the running closure's object id, or NO_ID, and data its entry in Heap.funcs. pc is the current instruction.
 @derive(Copy)
@@ -96,6 +100,7 @@ pub struct Vm {
     depth: u32         // nested interpreter entries, native calls and bound calls on the Blood stack
     random_state: u64 = 0
     jobs: Jobs = Jobs {}
+    nothing: Value = UNDEF  // an object that no script can reach, whose slot 0 stays undefined, see Site
     kept: Value = UNDEF     // WeakRef targets until the script and its queued jobs finish
     call_budget: CallBudget = .Unlimited
     agent_site: AgentSite = .None
@@ -243,6 +248,10 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
     vm.protos.error = vm.plain(.Object, vm.protos.object)?
     vm.protos.iterator = vm.plain(.Object, vm.protos.object)?
     vm.global_object = vm.plain(.Object, vm.protos.object)?
+    if vm.nothing == UNDEF {
+        vm.nothing = vm.plain(.Object, NULL)?
+        vm.put(vm.nothing, K_VALUE, UNDEF, 0u8)?
+    }
     vm.thrower = vm.native_value("", 0u32, 1u16)?
     vm.settle(vm.thrower.id())?
     vm.put(vm.thrower, K_LENGTH, Value.int(0), 0u8)?
@@ -863,6 +872,7 @@ pub fn Vm.collect(mut vm: Vm) {
     vm.heap.mark_realm(0u16)
     for r in vm.host_realms { vm.heap.mark_realm(r) }
     vm.heap.mark(vm.kept)
+    vm.heap.mark(vm.nothing)
     vm.jobs.mark(mut vm.heap)
     // The shared sites are about to be emptied, so they must not keep names alive.
     for s in SEEN_SITES..CODE_SITES { vm.sites[s].key = Key { raw: 0u32 } }

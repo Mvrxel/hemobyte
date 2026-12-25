@@ -345,7 +345,8 @@ fn Vm.find_string_method(mut vm: Vm, s: u64) {
 }
 
 /// Where the slot of k in objects of this shape is remembered for every instruction.
-@inline fn seen_site(shape: u32, k: Key) -> u64 { SEEN_SITES + ((shape.wrapping_mul(37u32) ^ k.raw).to_u64() & (SEEN - 1u64)) }
+@inline fn seen_site(shape: u32, k: Key) -> u64 { SEEN_SITES + (shared_hash(shape, k) & (SEEN - 1u64)) }
+@inline fn shared_hash(shape: u32, k: Key) -> u64 { (shape.wrapping_mul(37u32) ^ k.raw).to_u64() }
 
 /// r[b].S
 fn Vm.load_field(mut vm: Vm, o: Value, s: u64) -> Value needs { hb.Host } fails { Stop } {
@@ -365,11 +366,7 @@ fn Vm.load_field(mut vm: Vm, o: Value, s: u64) -> Value needs { hb.Host } fails 
             if p.slot != NO_ID && (own || !vm.heap.shapes[shape.to_u64()].dictionary) {
                 let site = Site { key: k, shape, slot: p.slot, holder: if own { NO_ID } else { at.id() }, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
                 if p.flags & PF_ACCESSOR != 0u8 { site.next_shape = GETTER; vm.sites[seen_site(shape, k)] = site }
-                else {
-                    // An instruction that has seen another shape is likely to see both again.
-                    if vm.sites[s].shape != NO_ID { vm.sites[seen_site(shape, k)] = site }
-                    vm.sites[s] = site
-                }
+                else { vm.install(s, site) }
             }
             if p.flags & PF_ACCESSOR != 0u8 { return vm.get_from(at, k, o)? }
             return p.value
@@ -377,11 +374,20 @@ fn Vm.load_field(mut vm: Vm, o: Value, s: u64) -> Value needs { hb.Host } fails 
         if vm.heap.is_numeric(at.id(), k) { return UNDEF }
         at = vm.proto_of(at.id())
     }
-    vm.absent(o, k)?
+    let v = vm.absent(o, k)?
+    if !vm.maybe_missing(k) && vm.heap.lacks(o.id(), k) {
+        vm.install(s, Site { key: k, shape: vm.heap.objs[o.id().to_u64()].shape, slot: 0u32, holder: vm.nothing.id(), epoch: vm.heap.proto_epoch, next_shape: NO_ID })
+    }
+    v
+}
+/// Make site s remember what it just found.
+fn Vm.install(mut vm: Vm, s: u64, site: Site) {
+    // An instruction that has seen another shape is likely to see both again.
+    if vm.sites[s].shape != NO_ID { vm.sites[seen_site(site.shape, site.key)] = site }
+    vm.sites[s] = site
 }
 
-/// Vm.get for the key of the WAYS sites from `first` on, one of which o's shape picks. Unlike other sites they also
-/// remember that a key is absent, as slot NO_ID, which holds for as long as a slot found on a prototype would.
+/// Vm.get for the key of the WAYS sites from `first` on, one of which o's shape picks.
 fn Vm.get_known(mut vm: Vm, o: Value, first: u64) -> Value needs { hb.Host } fails { Stop } {
     if !o.is_obj() { return vm.get(o, vm.sites[first].key)? }
     let i = o.id().to_u64()
@@ -389,15 +395,9 @@ fn Vm.get_known(mut vm: Vm, o: Value, first: u64) -> Value needs { hb.Host } fai
     let s = first + (shape.to_u64() & (WAYS - 1u64))
     let site = vm.sites[s]
     if site.shape == shape && (site.holder == NO_ID || site.epoch == vm.heap.proto_epoch) {
-        if site.slot == NO_ID { return UNDEF }
         return vm.heap.objs[if site.holder == NO_ID { i } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
     }
-    let v = vm.load_field(o, s)?
-    // The value can also come from a getter, which may have changed anything.
-    if v == UNDEF && vm.heap.objs[i].shape == shape && vm.heap.lacks(o.id(), site.key) {
-        vm.sites[s] = Site { key: site.key, shape, slot: NO_ID, holder: 0u32, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
-    }
-    v
+    vm.load_field(o, s)?
 }
 
 /// What get_known would return, if that takes no lookup and calls nothing. o is an object.
@@ -406,12 +406,12 @@ fn Vm.peek_known(vm: Vm, o: Value, first: u64) -> Option<Value> {
     let i = o.id().to_u64()
     let shape = vm.heap.objs[i].shape
     let s = first + (shape.to_u64() & (WAYS - 1u64))
-    if vm.sites[s].shape != shape || (vm.sites[s].holder != NO_ID && vm.sites[s].epoch != vm.heap.proto_epoch) || vm.sites[s].slot == NO_ID { return .None }
+    if vm.sites[s].shape != shape || (vm.sites[s].holder != NO_ID && vm.sites[s].epoch != vm.heap.proto_epoch) { return .None }
     .Some(vm.heap.objs[if vm.sites[s].holder == NO_ID { i } else { vm.sites[s].holder.to_u64() }].slots[vm.sites[s].slot.to_u64()])
 }
 
 /// Where a store to k in objects of this shape is remembered for every SetField.
-@inline fn stored_site(shape: u32, k: Key) -> u64 { seen_site(shape, k) + SEEN }
+@inline fn stored_site(shape: u32, k: Key) -> u64 { STORED_SITES + (shared_hash(shape, k) & (STORED - 1u64)) }
 
 /// Give object id the new property that site remembers. False when there is no memory for it.
 @inline fn Vm.add_known(mut vm: Vm, id: u32, site: Site, v: Value) -> bool {

@@ -1555,3 +1555,49 @@ test "recursion through accessors, conversions, traps and new cannot outrun the 
         }
     }
 }
+
+/// Read names through instructions that remember what they found, while objects and their prototypes change at random.
+/// Reflect.get remembers nothing. The answer is the first difference, or the empty string.
+priv const READS: str = r#"(seed, steps) => {
+    let x = seed | 1;
+    const pick = n => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) % n; };
+    const names = ['a', 'b', 'c', 'length', 'name', 'prototype', 'NaN'];
+    const read = names.map(n => [0, 1].map(() => eval('(o => o.' + n + ')')));
+    const protos = [{}, { b: 'b0' }, {}, function () {}];
+    for (let i = 1; i < 4; i++) Object.setPrototypeOf(protos[i], protos[i - 1]);
+    const kinds = [p => Object.create(p), p => ({ __proto__: p, a: 1 }), p => ({ __proto__: p, c: 1, a: 2 }), () => [1, 2], () => () => 1, () => function () {},
+        () => new Error('e'), () => new String('abc'), () => new Uint8Array(2), () => new Map, () => (function () { return arguments; })(1)];
+    const make = () => { const p = protos[pick(4)], o = kinds[pick(kinds.length)](p); return pick(3) ? Object.setPrototypeOf(o, p) : o; };
+    const objects = Array.from({ length: 10 }, make);
+    for (let step = 0; step < steps; step++) {
+        const n = names[pick(names.length)], o = pick(2) ? objects[pick(10)] : protos[pick(4)], v = 'v' + step;
+        switch (pick(9)) {
+        case 0: Reflect.set(o, n, n === 'length' ? pick(4) : v); break;
+        case 1: Reflect.deleteProperty(o, n); break;
+        case 2: Reflect.defineProperty(o, n, { get() { return v; }, configurable: true }); break;
+        case 3: Reflect.defineProperty(o, n, { value: n === 'length' ? pick(4) : v, configurable: pick(4) > 0, writable: pick(2) > 0 }); break;
+        case 4: { const i = pick(4), j = pick(i + 2); Reflect.setPrototypeOf(protos[i], j < i ? protos[j] : j > i ? null : new Proxy({}, { get: (t, k) => k === n ? v : undefined })); break; }
+        case 5: Reflect.setPrototypeOf(objects[pick(10)], protos[pick(4)]); break;
+        case 6: if (!pick(8)) Reflect.preventExtensions(o); break;
+        default: objects[pick(10)] = make();
+        }
+        for (let i = 0; i < names.length; i++) for (const o of objects) {
+            const got = read[i][pick(2)](o), want = Reflect.get(o, names[i]);
+            if (!Object.is(got, want)) return step + ' ' + names[i] + ' ' + String(got) + ' ' + String(want);
+        }
+    }
+    return '';
+}"#
+
+test "reads that remember a property, a getter or an absence agree with a plain lookup" (seed: u64) {
+    provide { Recorder } {
+        let gc_stress = seed % 16 == 0
+        let steps: u32 = if gc_stress { 4 } else { 150 }
+        let vm = hb.Vm.new(hb.Limits { gc_stress })
+        let src = std.bytes.of_str("print((")
+        src.push_str(READS)
+        src.push_str(")(${(seed * 2654435761) % 4294967296}, $steps))")
+        let _ = vm.eval(src, "reads.js", false)?
+        assert std.text.from_utf8_lossy(Captured.take()) == "\n"
+    }
+}
