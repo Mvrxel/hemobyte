@@ -134,6 +134,9 @@ static void failures(void) {
     uint64_t h = start("export default async () => {\n  const rows = await ask();\n  return rows.missing.name\n}");
     CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[]"), false, BYTES("{}")));
     failed_at(h, "\"TypeError: cannot read property 'name' of undefined\"", 3, 22);
+    h = start("const load = async id => {\n  const row = await ask(id);\n  return row.items.length\n};\nexport default () => load(1)");
+    CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[1]"), false, BYTES("{}")));
+    failed_at(h, "\"TypeError: cannot read property 'length' of undefined\"", 3, 19);
     failed_at(start("export default () => {\n  const = 1\n}"), "\"SyntaxError: variable name expected\"", 2, 9);
     failed_at(start("export default () => new Promise(() => {})"), "\"\"", 0, 0);
 

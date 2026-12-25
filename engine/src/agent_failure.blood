@@ -68,6 +68,37 @@ priv fn Vm.agent_preview(mut vm: Vm, v: Value) -> (str, bool) {
     ("$label: ${std.text.from_utf8_lossy(bytes.view_of())}", false)
 }
 
+/// Where the engine made this Error, from the trace it keeps beside the object: "    at f (source:line:column)" and more
+/// lines. No property is read, and an assignment to `stack` leaves that trace alone.
+priv fn Vm.error_place(mut vm: Vm, v: Value) -> Option<AgentLocation> {
+    if !v.is_obj() { return .None }
+    let trace = vm.heap.error_stack(v.id().to_u64())
+    if trace == UNDEF { return .None }
+    let text = std.bytes.Bytes.new()
+    vm.text(trace).push_utf8(mut text)
+    let at: [u8] = text.view_of()
+    let end = std.bytes.find_byte(at, 0, at.len(), '\n')
+    if end == 0 { return .None }
+    let (column, before) = number_ending(at, end - 1)?
+    let (line, stop) = number_ending(at, before)?
+    // A function's name can hold anything, so accept only a source that this Vm has.
+    for s in vm.scripts {
+        let name = s.shown_name().to_owned()
+        if name.len() + 2 > stop || at[stop - name.len() - 1] != '(' || std.bytes.cmp(at[stop - name.len()..stop], name) != .Equal { continue }
+        return .Some(AgentLocation { source: clipped(name, SOURCE_BYTES), line, column, truncated: name.len() > SOURCE_BYTES })
+    }
+    .None
+}
+/// The number that ends before `end`, and where the colon before it is.
+priv fn number_ending(text: [u8], end: u64) -> Option<(u32, u64)> {
+    let i = end
+    while i > 0 && std.text.is_ascii_digit(text[i - 1]) { i -= 1 }
+    if i == 0 || i == end || end - i > 9 || text[i - 1] != ':' { return .None }
+    let n = 0u32
+    for k in i..end { n = n * 10 + (text[k] - '0').to_u32() }
+    .Some((n, i - 1))
+}
+
 fn Vm.agent_failure(mut vm: Vm, from: AgentPhase, e: EvalError, rejected: Value) -> AgentFailureRecord {
     let phase = from
     let location: Option<AgentLocation> = .None
@@ -79,6 +110,8 @@ fn Vm.agent_failure(mut vm: Vm, from: AgentPhase, e: EvalError, rejected: Value)
         }
         _ => {}
     }
+    // What passed an Error on says less than where it was made.
+    if e is .Thrown(v) && vm.error_place(v) is .Some(place) { location = .Some(move place) }
     let (kind, message, omitted) = match e {
         .Compile(d, _) => {
             let (kind, label) = match d.kind {
