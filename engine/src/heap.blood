@@ -96,6 +96,10 @@ pub struct Heap {
     units: Vec<Value> = Vec.filled(356u64, UNDEF)
     spare: u64 = 0             // the part of bytes in buffers that the slots of dead strings keep
     kept_from: u64 = 0         // the free slots of strings before this one have no buffer
+    // Since the last collection, how many strings took the buffer that their slot kept, and how many brought their own.
+    reused: u64 = 0
+    replaced: u64 = 0
+    spare_shapes: Vec<Shape> = []    // blank ones with the buffers of dead ones, which are part of spare
     old_strs: u64 = 0          // how many strings the last collection left
     turns: u64 = 0             // collections begun so far. What it freed can have its id reused.
     evicted: bool = false      // the last collection found no room for them
@@ -140,6 +144,9 @@ const SMALL_INTS: u64 = 256u64
 /// allocating such buffers took longer than filling them.
 const KEPT_TEXT: u64 = 56u64
 const SPARE_BYTES: u64 = 786432u64
+/// The next shapes with up to KEPT_KEYS keys take the buffers of dead ones. The smallest buffer has room for as many, so
+/// each fits. Keeping larger ones too made objects with more properties slower, as those often did not fit.
+const KEPT_KEYS: u64 = 6u64
 /// Bytes to allocate before the first collection and at least between later ones. With few survivors, 1 MiB beat
 /// 8 and 32 MiB in a synthetic loop on a CPU with 1.3 MiB of L2 cache. Provisional until measured in the whole VM.
 const MIN_GROWTH: u64 = 1048576u64
@@ -235,6 +242,7 @@ pub fn Heap.charge(mut h: Heap, n: u64) fails { Full } {
 fn Heap.fits_without_spare(mut h: Heap, n: u64) -> bool {
     if h.spare == 0u64 { return false }
     for id in h.marks.strs.free { h.texts[id.to_u64()] = Text.Latin1([]) }
+    h.spare_shapes = []
     h.bytes -= h.spare
     h.spare = 0u64
     h.fits(n)
@@ -269,6 +277,7 @@ fn Heap.begin_text(mut h: Heap, n: u64) -> NewText {
             // The buffer counts already.
             h.bytes += STR_BYTES
             h.spare -= old.cap()
+            h.reused += 1u64
             h.marks.strs.free.truncate(free - 1u64)
             h.marks.strs.state[at] = h.marks.color
             if std.mem.replace(mut h.texts[at], Text.Latin1([])) is .Latin1(kept) { kept.clear(); return move NewText { slot, bytes: move kept } }
@@ -302,8 +311,11 @@ fn Heap.put_str(mut h: Heap, move t: Text, s: Str) -> Value {
     let free = h.marks.strs.free.len()
     if h.spare > 0u64 && free > 0u64 {
         let old = h.texts[h.marks.strs.free[free - 1u64].to_u64()].heap_bytes()
-        h.bytes -= old
-        h.spare -= old
+        if old != 0u64 {
+            h.bytes -= old
+            h.spare -= old
+            h.replaced += 1u64
+        }
     }
     let id = h.marks.strs.put(mut h.texts, h.marks.color, move t)
     if id.to_u64() == h.strs.len() { h.strs.push(s) } else { h.strs[id.to_u64()] = s }
@@ -608,6 +620,16 @@ pub fn Heap.add_pair(mut h: Heap, getter: Value, setter: Value) -> Value fails {
 
 fn Shape.heap_bytes(s: Shape) -> u64 { std.mem.size_of<Shape>() + (s.keys.cap() * 4u64) + s.flags.cap() + (s.index.cap() * 4u64) }
 
+/// A shape without keys but with room for n, in buffers that a dead one left if there are any.
+fn Heap.blank_shape(mut h: Heap, n: u64) -> Shape {
+    if n <= KEPT_KEYS && (try h.spare_shapes.pop()) is .Ok(kept) {
+        let size = kept.keys.cap() * 4u64 + kept.flags.cap()
+        h.bytes -= size
+        h.spare -= size
+        return move kept
+    }
+    move Shape { proto: NULL, keys: Vec.with_capacity(n), flags: Vec.with_capacity(n), dictionary: false }
+}
 /// Every shape is created here, so a freed id can be reused.
 pub fn Heap.add_shape(mut h: Heap, move s: Shape) -> u32 fails { Full } {
     h.charge(s.heap_bytes())?
@@ -1250,6 +1272,7 @@ fn Slots.reap(mut s: Slots, i: u64, color: u8, keep_id: bool) -> bool {
 fn Heap.sweep(mut h: Heap) {
     let color = h.marks.color
     let stress = h.stress
+    h.spare = 0u64
     for i in 0u64..h.objs.len() {
         if h.marks.objs.reap(i, color, stress) {
             if h.objs[i].data != NO_ID { h.free_data(h.objs[i].class, h.objs[i].data) }
@@ -1257,21 +1280,37 @@ fn Heap.sweep(mut h: Heap) {
             h.objs[i] = move Obj { shape: NO_ID, data: NO_ID, class: .Object, flags: 0u8, slots: [] }
         }
     }
-    let old = std.num.min(h.kept_from, h.marks.strs.free.len())
-    let made = h.strs.len() - h.marks.strs.free.len() - h.old_strs
-    for i in 0u64..h.strs.len() { if h.marks.strs.reap(i, color, stress) && stress { h.texts[i] = Text.Latin1([]) } }
+    // Every buffer in a free slot counts at first. Few slots were free before.
+    let before = h.marks.strs.free.len()
+    let old = std.num.min(h.kept_from, before)
+    let made = h.strs.len() - before - h.old_strs
+    // Keeping buffers is a loss where nearly every string brings its own, as those of regular expressions do. It paid from
+    // about one reused for four replaced. Try again at times.
+    let keep = !stress && (h.reused * 8u64 >= h.replaced || h.turns % 16u64 == 0u64)
+    h.reused = 0u64
+    h.replaced = if keep { 0u64 } else { 1u64 }
+    let kept: u64 = 0
+    for at in old..before { kept += h.texts[h.marks.strs.free[at].to_u64()].heap_bytes() }
+    for i in 0u64..h.strs.len() {
+        if !h.marks.strs.reap(i, color, stress) { continue }
+        let size = h.texts[i].heap_bytes()
+        // Ropes have no buffer.
+        if size == 0u64 { continue }
+        if keep && size <= KEPT_TEXT && h.texts[i] is .Latin1(_) { kept += size } else { h.texts[i] = Text.Latin1([]) }
+    }
     // New strings take the last free slots first, so those are the ones to keep buffers in.
     let free = h.marks.strs.free.len()
     let from = std.num.max(old, free - std.num.min(made, free))
-    for at in old..from { h.texts[h.marks.strs.free[at].to_u64()] = Text.Latin1([]) }
-    h.spare = 0u64
     let most = std.num.min(SPARE_BYTES, h.limit / 64u64)
-    for back in 1u64..=free - from {
-        let slot = h.marks.strs.free[free - back].to_u64()
-        let size = h.texts[slot].heap_bytes()
-        if size <= KEPT_TEXT && h.spare + size <= most && h.texts[slot] is .Latin1(_) { h.spare += size } else { h.texts[slot] = Text.Latin1([]) }
+    let at = old
+    while kept > 0u64 && (at < from || kept > most) {
+        let slot = h.marks.strs.free[at].to_u64()
+        kept -= h.texts[slot].heap_bytes()
+        h.texts[slot] = Text.Latin1([])
+        at += 1u64
     }
-    h.kept_from = from
+    h.kept_from = std.num.max(at, from)
+    h.spare += kept
     h.old_strs = h.strs.len() - free
     for i in 0u64..h.cells.len() { let _ = h.marks.cells.reap(i, color, stress) }
     for i in 0u64..h.pairs.len() { let _ = h.marks.pairs.reap(i, color, stress) }
@@ -1292,10 +1331,18 @@ fn Heap.sweep(mut h: Heap) {
     }
     if names_died { h.index_atoms(h.atom_index.len()) }
     let shapes_died = false
+    // The ones that no new shape took since the last collection are more than the program needs.
+    h.spare_shapes.clear()
     for i in 0u64..h.shapes.len() {
         if h.marks.shapes.reap(i, color, stress) {
             shapes_died = true
-            h.shapes[i] = move Shape { proto: NULL, keys: [], flags: [], dictionary: false }
+            let old = std.mem.replace(mut h.shapes[i], move Shape { proto: NULL, keys: [], flags: [], dictionary: false })
+            let size = old.keys.cap() * 4u64 + old.flags.cap()
+            if stress || old.keys.cap() > KEPT_KEYS || old.dictionary || old.index.cap() > 0u64 || h.spare + size > most { continue }
+            h.spare += size
+            old.keys.clear()
+            old.flags.clear()
+            h.spare_shapes.push(move old)
         }
     }
     if shapes_died {

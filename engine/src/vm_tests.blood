@@ -210,7 +210,7 @@ test "native calls that skip the general call agree with it" (seed: u64) {
         let src = r#"
             const calls = [0], shared = {}, long = 'x'.repeat(50);
             const pool = [undefined, null, true, NaN, -0, 0.5, -0.5, 2.5, 7, 31, 2147483647, -2147483648, 4294967295, 1e300, Infinity,
-                -Infinity, '', '1', 'ab', long + 'y', long + 'y', 1n, BigInt('1'), Symbol.iterator, shared, {}, [],
+                -Infinity, '', '1', 'ab', long + 'y', long + 'y', 1n, BigInt('1'), Symbol.iterator, Symbol.for('ab'), shared, {}, [],
                 { valueOf() { calls[0]++; return 3 } }, { valueOf() { calls[0]++; throw 1 } }];
             const math = Object.getOwnPropertyNames(Math).filter(n => typeof Math[n] == 'function' && n != 'random' && n != 'sumPrecise');
             const map = ['get', 'set', 'set', 'has', 'delete'], set = ['add', 'add', 'has', 'delete'], ends = ['push', 'push', 'push', 'pop', 'shift'];
@@ -223,7 +223,7 @@ test "native calls that skip the general call agree with it" (seed: u64) {
                 [() => borrow(Map.prototype, map), map], [() => borrow(Set.prototype, set), set], [() => [], ends], [() => [1, , 3, , ], ends],
                 [() => Object.assign([1], { name: 1 }), ends], [() => Object.freeze([1]), ends], [() => Object.preventExtensions([1, 2]), ends],
                 [() => Object.defineProperty([1, 2], 'length', { writable: false }), ends], [() => new (class extends Array {}), ends],
-                [() => borrow(Array.prototype, ends), ends]];
+                [() => borrow(Array.prototype, ends), ends], [() => Symbol, ['for', 'keyFor']]];
             const pairs = makers.map(([make, names]) => [make(), make(), names]);
             function direct(o, name, a) {
                 switch (a.length) {
@@ -1806,24 +1806,26 @@ test "stores that remember where they went agree with a plain store" (seed: u64)
 priv const ELEMENTS: str = r#"(seed, steps) => {
     let x = seed | 1;
     const pick = n => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) % n; };
-    const get = (o, k) => o[k], put = (o, k, v) => { o[k] = v; }, has = (o, k) => k in o;
+    const get = (o, k) => o[k], put = (o, k, v) => { o[k] = v; }, has = (o, k) => k in o, remove = (o, k) => delete o[k];
     const symbol = Symbol(), late = 'late', up = { late: 'up', get wide() { return 'got'; } };
     const make = () => {
-        const kind = pick(5), o = kind === 0 ? Object.create(up) : kind === 1 ? Object.create(null) : kind === 2 ? [] : kind === 3 ? function () {} : {};
-        const model = new Map;
+        const kind = pick(6), x = pick(40), o = kind === 0 ? Object.create(up) : kind === 1 ? Object.create(null) : kind === 2 ? [] : kind === 3 ? function () {} : kind === 4 ? {} : { ['x' + x]: 0, ['x' + x]: x, [symbol]: 0 };
+        const model = new Map(kind === 5 ? [['x' + x, x], [symbol, 0]] : []);
         for (let i = [0, 3, 70][pick(3)]; i > 0; i--) { o['n' + i] = i; model.set('n' + i, i); }
         return { o, model, frozen: false };
     };
     const all = Array.from({ length: 6 }, make);
     const names = ['n1', 'n2', 'n50', 'n70', 'late', 'wide', symbol, '4294967294', '4294967295', '-1', '1.5'];
+    // Half the names are strings that spelled no key before.
+    const name = () => pick(2) ? names[pick(names.length)] : 'x' + pick(40);
     for (let step = 0; step < steps; step++) {
         if (pick(8) === 0) all[pick(6)] = make();
-        const e = all[pick(6)], k = names[pick(names.length)], what = pick(9);
-        if (what === 0 && Reflect.deleteProperty(e.o, k)) e.model.delete(k);
+        const e = all[pick(6)], k = name(), what = pick(9);
+        if ((what === 0 || what === 3) && remove(e.o, k)) e.model.delete(k);
         if (what === 1 && pick(4) === 0) { Object.freeze(e.o); e.frozen = true; }
         if (what === 2) up[late] = 'up' + step;
         for (let turn = 0; turn < 12; turn++) {
-            const e = all[pick(6)], k = names[pick(names.length)], proto = Reflect.getPrototypeOf(e.o);
+            const e = all[pick(6)], k = name(), proto = Reflect.getPrototypeOf(e.o);
             if (pick(3) === 0) {
                 put(e.o, k, turn);
                 // An inherited accessor without a setter refuses the store.
@@ -1832,6 +1834,8 @@ priv const ELEMENTS: str = r#"(seed, steps) => {
             const own = e.model.has(k), want = own ? e.model.get(k) : proto === null ? undefined : Reflect.get(proto, k);
             if (get(e.o, k) !== want) return [step, 'get', String(k), String(get(e.o, k)), String(want)].join(' ');
             if (has(e.o, k) !== (own || proto !== null && Reflect.has(proto, k))) return [step, 'in', String(k)].join(' ');
+            const ordered = [...e.model.keys()].filter(k => k !== symbol && k !== '4294967294').join();
+            if (Reflect.ownKeys(e.o).filter(k => k !== symbol && k !== '4294967294' && e.model.has(k)).join() !== ordered) return [step, 'order', String(k), ordered].join(' ');
             let s = String.fromCharCode(...Array.from({ length: pick(5) }, () => pick(3) ? 97 + pick(3) : pick(65536)));
             if (pick(4) === 0) s = s + 'x'.repeat(300) + s;
             const at = pick(3) ? pick(6) : [-1, 0.5, s.length - 1, s.length, 4294967295, '1', '01'][pick(7)], index = Number(at);

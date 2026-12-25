@@ -540,9 +540,11 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
             .SEq | .SNe | .JumpSEq => { if vm.same_here(i, base) { continue } }
             .Lt | .Le | .Gt | .Ge | .JumpLt | .JumpLe | .JumpGt | .JumpGe => { if vm.order_here(i, base) { continue } }
             .Delegate => { if vm.stack[base + i.c.to_u64()] == Value.int(C_NORMAL) && vm.step_generator(base + i.b.to_u64(), vm.stack[base + i.a.to_u64()])? { continue } }
-            .SetElem => { if vm.append(i, base) || vm.store_item(i, base) || vm.store_named(i, base) { continue } }
+            .SetElem => { if vm.append(i, base) || vm.store_item(i, base) || vm.store_named(i, base) || vm.store_new(i, base) { continue } }
             .GetElem => { if if vm.stack[base + i.b.to_u64()].is_str() { vm.load_unit(i, base) } else { vm.load_item(i, base) || vm.load_named(i, base) } { continue } }
             .In => { if vm.has_named(i, base) { continue } }
+            .DefElem => { if vm.define_here(i, base) { continue } }
+            .DelElem => { if vm.delete_here(i, base) { continue } }
             .InstanceOf => { if vm.instance_here(i, base) { continue } }
             .GetField | .GetLength => { if vm.read_again(i, base) || vm.getter_here(i, base)? { continue } }
             .SetField | .DefField => { if vm.write_again(i, base) { continue } }
@@ -636,6 +638,14 @@ fn Vm.store_item(mut vm: Vm, i: Ins, base: u64) -> bool {
     if v.is_int() { return Key { raw: if v.as_int() < 0i32 { 0u32 } else { INDEX_BIT | v.as_int().to_u32() } } }
     if v.is_sym() { v.sym_key() } else { Key { raw: if v.is_str() { vm.heap.strs[v.id().to_u64()].key } else { 0u32 } } }
 }
+/// With at most this many names, looking through a shape is as cheap as asking what a site remembers.
+const FEW_NAMES: u64 = 4
+/// The key that a symbol, integer or flat string spells. No key while a collection is due or if there is no room for it.
+@inline fn Vm.quick_key(mut vm: Vm, v: Value) -> Key {
+    let k = vm.known_key(v)
+    if k.raw != 0u32 || !v.is_str() || vm.heap.is_rope(v) || vm.heap.wants_collect() { return k }
+    vm.heap.key(v) catch { _ => k }
+}
 /// GetElem of a character of a string, r[b]. Like append, not an arm of window.
 @inline(never)
 fn Vm.load_unit(mut vm: Vm, i: Ins, base: u64) -> bool {
@@ -656,7 +666,7 @@ fn Vm.load_unit(mut vm: Vm, i: Ins, base: u64) -> bool {
 fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.b.to_u64()]
     let key = vm.stack[base + i.c.to_u64()]
-    let k = vm.known_key(key)
+    let k = vm.quick_key(key)
     if !o.is_obj() || k.raw == 0u32 { return false }
     let at = o.id().to_u64()
     if k.raw >= INDEX_BIT && vm.heap.objs[at].class != .Object {
@@ -667,10 +677,14 @@ fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
         return true
     }
     let shape = vm.heap.objs[at].shape
-    if vm.heap.shapes[shape.to_u64()].dictionary {
+    let site = vm.sites[seen_site(shape, k)]
+    let table = vm.heap.shapes[shape.to_u64()].dictionary
+    if table || site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) {
+        if !table && vm.heap.shapes[shape.to_u64()].keys.len() > FEW_NAMES { return false }
         let slot = vm.table_slot(at, k)
         if slot == NO_ID {
             if !vm.table_lacks(o, k) { return false }
+            if !table { vm.remember_absent(o, k, seen_site(shape, k)) }
             vm.stack[base + i.a.to_u64()] = UNDEF
             return true
         }
@@ -678,8 +692,7 @@ fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
         vm.stack[base + i.a.to_u64()] = vm.heap.objs[at].slots[slot.to_u64()]
         return true
     }
-    let site = vm.sites[seen_site(shape, k)]
-    if site.shape != shape || site.key != k || site.next_shape == GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
+    if site.next_shape == GETTER { return false }
     vm.stack[base + i.a.to_u64()] = vm.heap.objs[if site.holder == NO_ID { at } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
     true
 }
@@ -703,7 +716,7 @@ fn Vm.table_lacks(vm: Vm, o: Value, k: Key) -> bool {
 @inline(never)
 fn Vm.store_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.a.to_u64()]
-    let k = vm.known_key(vm.stack[base + i.b.to_u64()])
+    let k = vm.quick_key(vm.stack[base + i.b.to_u64()])
     if !vm.slot_name(o, k) { return false }
     let v = vm.stack[base + i.c.to_u64()]
     let at = o.id().to_u64()
@@ -720,15 +733,58 @@ fn Vm.store_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     vm.heap.objs[at].slots[site.slot.to_u64()] = v
     true
 }
+/// DefElem in an ordinary object.
+@inline(never)
+fn Vm.define_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.a.to_u64()]
+    let k = vm.quick_key(vm.stack[base + i.b.to_u64()])
+    if vm.class_of(o) != .Object || k.raw == 0u32 || vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0u8 || vm.heap.wants_collect() { return false }
+    (try vm.heap.put_own(o.id(), k, vm.stack[base + i.c.to_u64()], PF_DATA)) is .Ok(_)
+}
+/// DelElem of a property that an ordinary object can lose.
+@inline(never)
+fn Vm.delete_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.b.to_u64()]
+    let k = vm.quick_key(vm.stack[base + i.c.to_u64()])
+    if vm.class_of(o) != .Object || k.raw == 0u32 || vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0u8 || vm.heap.wants_collect() { return false }
+    if (try vm.heap.delete_own(o.id(), k)) is .Ok(gone) && gone { vm.stack[base + i.a.to_u64()] = TRUE; return true }
+    false
+}
+/// SetElem of a name that a table lacks, or that no object of this shape was given before, so that remembering it would
+/// seldom pay.
+@inline(never)
+fn Vm.store_new(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.a.to_u64()]
+    let k = vm.known_key(vm.stack[base + i.b.to_u64()])
+    if vm.class_of(o) != .Object || k.raw == 0u32 || k.raw >= INDEX_BIT || vm.heap.wants_collect() { return false }
+    let at = o.id().to_u64()
+    let s = vm.heap.objs[at].shape
+    if vm.heap.objs[at].flags & (OF_FIXED | OF_PROTO | OF_MODULE) != 0u8 { return false }
+    if !vm.heap.shapes[s.to_u64()].dictionary {
+        if s >= SHAPE_IDS || vm.heap.shapes[s.to_u64()].keys.len() > FEW_NAMES || vm.heap.transitions.lookup(shape_edge(s, k, PF_DATA)) is .Some(_) { return false }
+    }
+    if !vm.table_lacks(o, k) { return false }
+    (try vm.heap.add_slot(o.id(), k, vm.stack[base + i.c.to_u64()], PF_DATA)) is .Ok(_)
+}
 /// In for such a name.
 @inline(never)
 fn Vm.has_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.c.to_u64()]
-    let k = vm.known_key(vm.stack[base + i.b.to_u64()])
+    let k = vm.quick_key(vm.stack[base + i.b.to_u64()])
     if !vm.slot_name(o, k) { return false }
     let shape = vm.heap.objs[o.id().to_u64()].shape
     let site = vm.sites[seen_site(shape, k)]
-    if site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
+    if site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) {
+        let table = vm.heap.shapes[shape.to_u64()].dictionary
+        if !table && vm.heap.shapes[shape.to_u64()].keys.len() > FEW_NAMES { return false }
+        let own = vm.table_slot(o.id().to_u64(), k) != NO_ID
+        if !own {
+            if !vm.table_lacks(o, k) { return false }
+            if !table { vm.remember_absent(o, k, seen_site(shape, k)) }
+        }
+        vm.stack[base + i.a.to_u64()] = Value.bool(own)
+        return true
+    }
     vm.stack[base + i.a.to_u64()] = Value.bool(site.holder != vm.nothing.id())
     true
 }
@@ -870,7 +926,8 @@ fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
         4u16 => if index != 0u8 && index <= STR_POINT && index != STR_CONCAT { vm.heap.quick_unit(index, this, x, argc) } else { vm.quick_text(index, this, x, y, argc) }
         5u16 => vm.heap.quick_number(index, this, x, y)
         6u16 => quick_math(index, x, y, argc)
-        // A new entry takes memory, so where a collection is due the general call makes it first.
+        // A new symbol or entry takes memory, so where a collection is due the general call makes it first.
+        9u16 => if vm.heap.wants_collect() { HOLE } else { vm.heap.quick_symbol(index, x) }
         11u16 => if vm.heap.wants_collect() { HOLE } else { vm.heap.quick_collection(index, this, x, y) }
         _ => HOLE
     }
