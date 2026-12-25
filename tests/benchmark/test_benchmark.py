@@ -108,6 +108,12 @@ class Harness(unittest.TestCase):
         self.assertLess(peak['small'], 6 << 10)
         self.assertGreater(peak['large'], 64 << 10)
 
+    def test_training_stops_at_a_wrong_answer(self):
+        command = self.engine('good', GOOD).partition('=')[2]
+        done = subprocess.run([sys.executable, str(ROOT / 'tools/benchmark.py'), 'train', command], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('throw-spread: wrong output', done.stderr)  # The first workload after startup.
+
     def test_psychoscript_outcomes(self):
         adapter = ['--adapter', 'bad=psychoscript']
         status, record = self.run_engines(self.engine('good', GOOD), self.engine('bad', envelope()), options=adapter)

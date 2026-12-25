@@ -3,13 +3,13 @@
 `tools/benchmark.py` runs the same JavaScript files on several engines, checks every answer and reports speedups over a baseline. It needs Python 3.13 and the packages that `.agents/setup` installs.
 
 ```sh
-tools/references.sh quickjs quickjs-ng    # once: the reference engines
-python3 tools/benchmark.py fetch          # once: the Octane programs
+python3 tools/benchmark.py fetch                    # once: the Octane programs
+tools/references.sh quickjs-fast quickjs-ng-fast    # once: the reference engines
 python3 tools/benchmark.py list
 
 python3 tools/benchmark.py run \
-    --engine 'qjs=build/qjs --script' \
-    --engine 'qjs-ng=build/qjs-ng --script' \
+    --engine 'qjs=build/qjs-fast --script' \
+    --engine 'qjs-ng=build/qjs-ng-fast --script' \
     --engine control=build/hemobyte-control \
     --engine candidate=build/hemobyte-candidate \
     --baseline control
@@ -28,7 +28,7 @@ The held-out workloads are a quarter of the suite and come only from the ones ad
 
 ## The headline compares with the faster reference
 
-Engines named `qjs` and `qjs-ng` are the references; `--reference NAME` picks others. On each workload the reference is the one with the lower median, and the ratio is its time divided by the engine's. The report ends with one row per engine and set:
+Engines named `qjs` and `qjs-ng` are the references; `--reference NAME` picks others. Give those names to the [fast builds](references.md#the-fast-builds-are-the-fastest-we-measured), as above. On each workload the reference is the one with the lower median, and the ratio is its time divided by the engine's. The report ends with one row per engine and set:
 
 - the geometric mean of those ratios with its 95% interval. The `tuning` row is the headline;
 - how many workloads of the set count. **It is the headline only when that is all of them**;

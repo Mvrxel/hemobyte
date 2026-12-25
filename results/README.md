@@ -1,5 +1,31 @@
 # Performance history
 
+## Speed phase baseline: 0.617× the faster reference
+
+`4a4e3c1` runs the 84 tuning workloads at 0.617× the speed of the faster reference (95% interval 0.615–0.621×). Its peak memory is 2.65× the reference's as a geometric mean, and it is slower on 66 of the 84. The held-out set gives 0.612× (0.607–0.616×) and 2.66×, slower on 24 of 28.
+
+These numbers can't be compared with the rounds below. The references are now the [fast builds](../docs/references.md#the-fast-builds-are-the-fastest-we-measured), about 1.2× as fast as the ordinary ones, and 74 of the 112 workloads are new.
+
+| Group | Workloads | Speed vs faster reference | Peak memory | Slower on |
+|---|---:|---:|---:|---:|
+| `load` | 4 | 0.790× (0.765–0.805) | 2.72× | 3 |
+| `roots` | 3 | 0.537× (0.519–0.551) | 2.92× | 3 |
+| `control` | 1 | 1.618× (1.536–1.676) | 2.41× | 0 |
+| `micro` | 10 | 0.934× (0.922–0.951) | 2.54× | 4 |
+| `real` | 10 | 0.643× (0.633–0.651) | 2.65× | 10 |
+| `memory` | 1 | 0.375× (0.348–0.400) | 3.05× | 1 |
+| `octane` | 8 | 0.936× (0.925–0.951) | 2.33× | 4 |
+| `app` | 3 | 0.678× (0.665–0.692) | 2.60× | 3 |
+| `quickjs` | 15 | 0.507× (0.501–0.513) | 2.70× | 11 |
+| `everyday` | 23 | 0.445× (0.441–0.450) | 2.70× | 21 |
+| `code` | 6 | 0.770× (0.752–0.784) | 2.78× | 6 |
+
+The widest gaps are `array-edit` at 0.071×, `mb-array-fill` at 0.139×, `mb-typed` and `mb-string-join` at 0.153× and `mb-bigint` at 0.161×. The best results are `int` at 1.986×, `float` at 1.861× and `crypto` at 1.832×. QuickJS is the faster reference on 75 workloads and QuickJS-NG on nine.
+
+[Raw samples](speed-baseline.json.gz) of the tuning set have 15 interleaved timings and three memory readings per verified pair. The load average was 1.66 at the start, because the builds had just finished. No build ran during the measurement. The file also holds the first candidate builds of the phase, which ran in the same session: `07-1`, `10b-1`, `11-1`, `08-1` and `all4`. Raw held-out results stay out of the repository, so that nobody tunes on them.
+
+Build `4a4e3c1` with `blood build --release --lto full shell.main` and the references with `tools/references.sh quickjs-fast quickjs-ng-fast`. The baseline build uses no profile-guided optimization. The references do.
+
 ## Round 27: memory accounting and realm collection cost no measurable time
 
 `d5ccf74` ran at 1.017× `1523f9a` across ten workloads (95% interval 0.992–1.044×), so this round claims no speed gain. It landed for correctness and memory. No workload has a clear regression. `5ee2352` took 4.2% longer than `1523f9a` on the interpreter workload. With realm collection added the difference was 3.8%, inside noise. The five commits in `5ee2352` were not timed one by one.

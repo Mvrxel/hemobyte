@@ -492,6 +492,20 @@ def run(options):
     return 1 if rejected else 0
 
 
+def train(options):
+    """Run each tuning workload once and check it, so that an instrumented build records its profile."""
+    argv = named_command(f'train={options.command}')[1]
+    with tempfile.TemporaryDirectory(prefix='train-') as directory:
+        scratch = Path(directory)
+        for workload in select_workloads(None, ('tuning',)):
+            path = scratch / f'{workload["name"]}.js'
+            path.write_bytes(program(workload))
+            sample, output, errors = execute([*argv, str(path)], scratch, options.timeout)
+            if reason := failure(sample, output, printed, workload['expect']):
+                sys.exit(f'{workload["name"]}: {reason} {errors[-500:].decode(errors="replace")}')
+    return 0
+
+
 def positive(text):
     value = int(text)
     if value < 1:
@@ -504,6 +518,9 @@ def main():
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('list', help='show workloads and groups')
     commands.add_parser('fetch', help='download the pinned Octane programs into .deps/octane')
+    trainer = commands.add_parser('train', help='run the tuning set once with a build that records a PGO profile')
+    trainer.add_argument('command', help='command that takes a JavaScript file as its last argument')
+    trainer.add_argument('--timeout', type=float, default=600, help='seconds before a run is killed (default: 600)')
     runner = commands.add_parser('run', help='measure engines; exits with 1 when any pair is rejected')
     runner.add_argument('--engine', action='append', type=named_command, required=True, metavar='NAME=COMMAND',
                         help='command that takes a JavaScript file as its last argument; repeat for each engine')
@@ -526,6 +543,8 @@ def main():
     options = parser.parse_args()
     if options.action == 'fetch':
         return fetch()
+    if options.action == 'train':
+        return train(options)
     if options.action == 'list':
         for w in MANIFEST['workloads']:
             print(f'{w["group"]:8} {w["set"]:8} {w["name"]:19} {w["about"]}')

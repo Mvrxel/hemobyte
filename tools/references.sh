@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 [[ $# -gt 0 ]] || set -- quickjs quickjs-ng test262 psychoscript
 for target; do
     case $target in
-        quickjs|quickjs-ng|test262|psychoscript) ;;
-        *) echo "usage: $0 [quickjs] [quickjs-ng] [test262] [psychoscript]" >&2; exit 2 ;;
+        quickjs|quickjs-ng|test262|psychoscript|quickjs-fast|quickjs-ng-fast) ;;
+        *) echo "usage: $0 [quickjs] [quickjs-ng] [test262] [psychoscript] [quickjs-fast] [quickjs-ng-fast]" >&2; exit 2 ;;
     esac
 done
 
@@ -18,9 +18,11 @@ unset BLOOD_CPU BLOOD_LTO BLOOD_NO_LTO BLOOD_TOOLCHAIN
 export GIT_CEILING_DIRECTORIES=$PWD/.deps
 mkdir -p .deps build
 clang_version=$(clang-19 --version | head -n 1)
+quickjs=6daaa0f12ac4614ffe81376f6f86cc962d4693e7
+quickjs_ng=1be9d97be830a174ac53ff64fa3d819d264c62df
 
 checkout() {
-    local dir=.deps/$target
+    local dir=.deps/${target%-fast}
     repository=https://github.com/$1 revision=$2
     [[ -d $dir/.git ]] || git init -q "$dir"
     if [[ $(git -C "$dir" rev-parse -q --verify HEAD) != "$revision" ]]; then
@@ -35,6 +37,22 @@ checkout() {
 
 publish() {
     cmp -s "$1" "$2" || install -m 755 "$1" "$2"
+}
+
+# Build with the given options, run the tuning set to record a profile, and build again with that profile.
+# The caller defines compile, which takes all compiler options as one argument and leaves an engine in $built.
+# Without -ffp-contract=off, x86-64-v3 code rounds a * b + c once, and JavaScript has to round it twice.
+train() {
+    local options="$1 -ffp-contract=off" profile=$PWD/build/$target.profile
+    rm -rf "$profile" "$profile.merged"
+    compile "$options -fprofile-generate=$profile"
+    python3 tools/benchmark.py train "$built --script"
+    llvm-profdata-19 merge -o "$profile.merged" "$profile"
+    options="$options -fprofile-use=$profile.merged"
+    compile "$options"
+    publish "$built" "$fast"
+    smoke "$("$fast" -e "$program")"
+    record "binary=$fast" "compiler=$clang_version" "options=$options" "suite=$(sha256sum < bench/workloads.json | cut -d' ' -f1)"
 }
 
 program='let sum = 0
@@ -76,7 +94,7 @@ for target; do
     start=$SECONDS
     case $target in
         quickjs)
-            checkout bellard/quickjs 6daaa0f12ac4614ffe81376f6f86cc962d4693e7
+            checkout bellard/quickjs "$quickjs"
             make=(make -C .deps/quickjs CONFIG_CLANG=y CC=clang-19 HOST_CC=clang-19 AR=llvm-ar-19)
             "${make[@]}" -s -j"$(nproc)" qjs
             publish .deps/quickjs/qjs build/qjs
@@ -88,7 +106,7 @@ for target; do
                 "link=$(grep -F -- ' -o qjs ' <<< "$commands")"
             ;;
         quickjs-ng)
-            checkout quickjs-ng/quickjs 1be9d97be830a174ac53ff64fa3d819d264c62df
+            checkout quickjs-ng/quickjs "$quickjs_ng"
             configure=(cmake -S .deps/quickjs-ng -B build/quickjs-ng -G Ninja
                 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-19)
             "${configure[@]}" --log-level=WARNING
@@ -100,6 +118,32 @@ for target; do
                 "build=${configure[*]} && ninja -C build/quickjs-ng qjs_exe" \
                 "compile=$(grep -F -- ' -o CMakeFiles/qjs.dir/quickjs.c.o ' <<< "$commands")" \
                 "link=$(grep -F -- ' -o qjs ' <<< "$commands")"
+            ;;
+        quickjs-fast)
+            checkout bellard/quickjs "$quickjs"
+            built=$PWD/build/quickjs-fast/qjs fast=build/qjs-fast
+            compile() {
+                # Upstream's Makefile keeps its objects beside the sources.
+                rm -rf build/quickjs-fast
+                mkdir build/quickjs-fast
+                git -C .deps/quickjs archive HEAD | tar -x -C build/quickjs-fast
+                make -C build/quickjs-fast -s -j"$(nproc)" CONFIG_CLANG=y CC=clang-19 HOST_CC=clang-19 AR=llvm-ar-19 \
+                    "CFLAGS_OPT=\$(CFLAGS) $1" "LDFLAGS=$1 -fuse-ld=lld-19" qjs
+            }
+            train '-O3 -march=x86-64-v3 -flto'
+            ;;
+        quickjs-ng-fast)
+            checkout quickjs-ng/quickjs "$quickjs_ng"
+            built=$PWD/build/quickjs-ng-fast/qjs fast=build/qjs-ng-fast
+            compile() {
+                rm -rf build/quickjs-ng-fast
+                cmake -S .deps/quickjs-ng -B build/quickjs-ng-fast -G Ninja --log-level=WARNING \
+                    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-19 -DCMAKE_AR=/usr/bin/llvm-ar-19 \
+                    -DCMAKE_RANLIB=/usr/bin/llvm-ranlib-19 "-DCMAKE_C_FLAGS_RELEASE=$1 -DNDEBUG" \
+                    -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-19
+                ninja -C build/quickjs-ng-fast --quiet qjs_exe
+            }
+            train '-O2 -march=x86-64-v3 -flto'
             ;;
         test262)
             checkout tc39/test262 3bdf15a6e251c469fea90cc613486b84272785a7
