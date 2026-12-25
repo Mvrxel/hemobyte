@@ -500,8 +500,9 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
             }
             .Eq | .Ne | .JumpEq => { if vm.loose_here(i, base) { continue } }
             .Delegate => { if vm.stack[base + i.c.to_u64()] == Value.int(C_NORMAL) && vm.step_generator(base + i.b.to_u64(), vm.stack[base + i.a.to_u64()])? { continue } }
-            .SetElem => { if vm.append(i, base) || vm.store_item(i, base) { continue } }
-            .GetElem => { if vm.load_item(i, base) { continue } }
+            .SetElem => { if vm.append(i, base) || vm.store_item(i, base) || vm.store_named(i, base) { continue } }
+            .GetElem => { if vm.load_item(i, base) || vm.load_named(i, base) { continue } }
+            .In => { if vm.has_named(i, base) { continue } }
             .GetField | .GetLength => { if vm.read_again(i, base) || vm.getter_here(i, base)? { continue } }
             .SetField | .DefField => { if vm.write_again(i, base) { continue } }
             .GlobalSet => { if vm.store_script(i, base) { continue } }
@@ -574,6 +575,85 @@ fn Vm.store_item(mut vm: Vm, i: Ins, base: u64) -> bool {
     let k = vm.stack[base + i.b.to_u64()]
     if vm.class_of(o) != .TypedArray || !k.is_int() { return false }
     vm.heap.quick_store(vm.heap.objs[o.id().to_u64()].data.to_u64(), k.as_int().to_u32().to_u64(), vm.stack[base + i.c.to_u64()])
+}
+
+/// The key that a symbol or string spells, if finding it takes no work, or no key.
+@inline fn Vm.known_key(vm: Vm, v: Value) -> Key {
+    if v.is_sym() { v.sym_key() } else { Key { raw: if v.is_str() { vm.heap.strs[v.id().to_u64()].key } else { 0u32 } } }
+}
+/// GetElem of a character of a string, of a name that a table has or a shared site remembers, or of an array element whose
+/// index is a string, as in for-in. Like append, not arms of window.
+@inline(never)
+fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.b.to_u64()]
+    let key = vm.stack[base + i.c.to_u64()]
+    if o.is_str() {
+        if !key.is_int() || vm.heap.is_rope(o) { return false }
+        let n = key.as_int().to_u32().to_u64()
+        if n >= vm.heap.text_len(o) { return false }
+        let u = vm.heap.flat(o).unit(n)
+        if u > 255u16 || vm.heap.units[u.to_u64()] == UNDEF { return false }
+        vm.stack[base + i.a.to_u64()] = vm.heap.units[u.to_u64()]
+        return true
+    }
+    let k = vm.known_key(key)
+    if !o.is_obj() || k.raw == 0u32 { return false }
+    let at = o.id().to_u64()
+    if k.raw >= INDEX_BIT {
+        let v = vm.heap.dense_item(o.id(), (k.raw - INDEX_BIT).to_u64())
+        if v == HOLE { return false }
+        vm.stack[base + i.a.to_u64()] = v
+        return true
+    }
+    let shape = vm.heap.objs[at].shape
+    if vm.heap.shapes[shape.to_u64()].dictionary {
+        let slot = vm.table_slot(at, k)
+        if slot == NO_ID || vm.heap.shapes[shape.to_u64()].flags[slot.to_u64()] & PF_ACCESSOR != 0u8 { return false }
+        vm.stack[base + i.a.to_u64()] = vm.heap.objs[at].slots[slot.to_u64()]
+        return true
+    }
+    let site = vm.sites[seen_site(shape, k)]
+    if site.shape != shape || site.key != k || site.next_shape == GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
+    vm.stack[base + i.a.to_u64()] = vm.heap.objs[if site.holder == NO_ID { at } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
+    true
+}
+/// The slot of k in an ordinary object with a dictionary shape. NO_ID also for any other object.
+@inline fn Vm.table_slot(vm: Vm, at: u64, k: Key) -> u32 {
+    if vm.heap.objs[at].class != .Object || vm.heap.objs[at].flags & OF_MODULE != 0 { return NO_ID }
+    vm.heap.shapes[vm.heap.objs[at].shape.to_u64()].slot(k)
+}
+/// SetElem of such a name.
+@inline(never)
+fn Vm.store_named(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.a.to_u64()]
+    let k = vm.known_key(vm.stack[base + i.b.to_u64()])
+    if !o.is_obj() || k.raw == 0u32 || k.raw >= INDEX_BIT { return false }
+    let v = vm.stack[base + i.c.to_u64()]
+    let at = o.id().to_u64()
+    let shape = vm.heap.objs[at].shape
+    if vm.heap.shapes[shape.to_u64()].dictionary {
+        let slot = vm.table_slot(at, k)
+        if slot == NO_ID || vm.heap.shapes[shape.to_u64()].flags[slot.to_u64()] & (PF_WRITE | PF_ACCESSOR) != PF_WRITE { return false }
+        vm.heap.objs[at].slots[slot.to_u64()] = v
+        return true
+    }
+    let site = vm.sites[stored_site(shape, k)]
+    if site.shape != shape || site.key != k { return false }
+    if site.next_shape != NO_ID { return site.epoch == vm.heap.proto_epoch && vm.add_known(o.id(), site, v) }
+    vm.heap.objs[at].slots[site.slot.to_u64()] = v
+    true
+}
+/// In for such a name.
+@inline(never)
+fn Vm.has_named(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.c.to_u64()]
+    let k = vm.known_key(vm.stack[base + i.b.to_u64()])
+    if !o.is_obj() || k.raw == 0u32 || k.raw >= INDEX_BIT { return false }
+    let shape = vm.heap.objs[o.id().to_u64()].shape
+    let site = vm.sites[seen_site(shape, k)]
+    if site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
+    vm.stack[base + i.a.to_u64()] = Value.bool(site.holder != vm.nothing.id())
+    true
 }
 
 /// Eq, Ne or JumpEq, unless that converts an operand or compares strings or BigInts. Like append, not arms of window.
