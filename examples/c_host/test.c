@@ -645,6 +645,37 @@ static void no_handle_left(void) {
     CHECK(hb_release_program(prep.program));
 }
 
+static hbc_Answer begin(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+    (void)args, (void)len;
+    uint64_t first = UINT64_C(1) << 31;
+    if (tool == 0) return (hbc_Answer){hbc_AnswerKind_Started, NULL, first + (*host)++};
+    if (tool == 1) return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
+    return (hbc_Answer){hbc_AnswerKind_Started, NULL, tool == 2 ? first - 1 : first * 2};
+}
+
+/* The host starts calls itself and replies to its own numbers, in any order and beside calls that it gets from hb_next. */
+static void started(void) {
+    uint8_t count = 0;
+    hbc_Profile p = hb_default_profile();
+    hbc_RunContext ctx = {.seed = 1, .answer = begin, .host = &count};
+    uint64_t h = hb_start_profile_with_context(BYTES("export default async () => {"
+        "const refused = [low, high].map(f => { try { f() } catch (e) { return String(e) } });"
+        "const all = [go(1), queued(2), go(3)]; go(4);"
+        "return [refused, (await Promise.allSettled(all)).map(r => r.value ?? r.reason.message)] }"),
+        BYTES("0"), BYTES("[\"go\",\"queued\",\"low\",\"high\"]"), &p, &ctx);
+    CHECK(count == 3);
+    uint32_t call = expect(h, hbc_Kind_Call, "queued", "[2]");
+    expect(h, hbc_Kind_Waiting, "", "");
+    CHECK(!hb_reply(h, UINT32_C(0x80000003), false, BYTES("0")));
+    CHECK(hb_fail(h, UINT32_C(0x80000001), BYTES("no")));
+    CHECK(!hb_fail(h, UINT32_C(0x80000001), BYTES("twice")));
+    CHECK(hb_reply(h, call, false, BYTES("\"b\"")));
+    CHECK(hb_reply(h, UINT32_C(0x80000000), false, BYTES("\"a\"")));
+    expect(h, hbc_Kind_Done, "", "[[\"TypeError: invalid tool answer\",\"TypeError: invalid tool answer\"],[\"a\",\"b\",\"no\"]]");
+    CHECK(!hb_reply(h, UINT32_C(0x80000002), false, BYTES("0")));
+    CHECK(hb_release(h));
+}
+
 typedef struct { char text[128]; size_t len; int asked, limit; } Console;
 
 static void write_line(uint8_t *host, uint32_t stream, const uint8_t *text, size_t len) {
@@ -1060,6 +1091,7 @@ int main(void) {
     raised_limits();
     at_once();
     no_handle_left();
+    started();
     output_and_stop();
     preparation();
     prepared_runs();

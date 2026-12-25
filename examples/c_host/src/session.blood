@@ -1,7 +1,10 @@
 /// One realm per session. Queue owned messages, never guest values or C pointers.
 namespace hbc
 
-priv struct Pending { ticket: hb.HostTicket, tool: u32, args: str }
+/// `call` is a number from the host, or 0 for a call that it gets from hb_next.
+priv struct Pending { ticket: hb.HostTicket, tool: u32, args: str, call: u32 = 0 }
+/// hb_next counts its calls from 1. The host's own numbers start here.
+priv const FIRST_OWN_CALL: u64 = 0x8000_0000
 priv service Outbox { fn take() -> Vec<Pending> }
 
 // Each value that this holds goes along with every call in the engine that can run JS.
@@ -18,9 +21,14 @@ priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs {
     fn seed() -> u64 { context.seed }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         let args = vm.snapshot_args_json(c, config.data)?
-        if Desk.answer(context, id, args, config.json_bytes) is .Some((kind, json)) { return answered(mut vm, kind, json, config.data)? }
+        let own = 0u32
+        if Desk.answer(context, id, args, config.json_bytes) is .Some((a, json)) {
+            if !(a.kind is .Started) { return answered(mut vm, a.kind, json, config.data)? }
+            if a.data_len < FIRST_OWN_CALL || a.data_len > 0xffff_ffff { fail vm.error(.Type, "invalid tool answer") }
+            own = a.data_len.to_u32()
+        }
         let (promise, ticket) = vm.host_pending()?
-        queue.with { mut q => q.push(Pending { ticket, tool: id, args }) }
+        queue.with { mut q => q.push(Pending { ticket, tool: id, args: if own == 0 { args } else { "" }, call: own }) }
         promise
     }
 }
@@ -168,6 +176,7 @@ priv fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun,
     while task.state() is .Ready { task.pump(16) }
     if task.state() is .Waiting(_) {
         for item in move Outbox.take() {
+            if item.call != 0 { s.tickets.insert(item.call, item.ticket); continue }
             s.messages.push_back(Message { kind: .Call, name: c.tools[item.tool.to_u64()].name.clone(),
                                            data: move item.args, ticket: .Some(item.ticket) })
         }

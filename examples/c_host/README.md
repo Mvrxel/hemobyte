@@ -122,9 +122,12 @@ uint64_t run = hb_start_profile_with_context(source, len, input, input_len, tool
 | `Later` | a pending promise, and `hb_next` delivers the call as usual |
 | `Resolve`, `Reject` | a promise that is already settled |
 | `Fail` | a promise rejected with an `Error`, whose message is the plain text in `data` |
+| `Started` | a pending promise for a call that your function has started itself. Reply to the number that you put into `data_len` |
 | `Return`, `Throw` | the value itself, for a tool you describe to the script's author as synchronous |
 
 Use either promises or plain values for a tool, never both. `await` accepts both, but `price(1).then(...)` needs a promise. An answer counts toward `max_calls`, not `pending_calls`. It can overtake an earlier call that still waits in the queue. Invalid JSON, or more than `json_bytes` of it, throws a `TypeError` in the script.
+
+`Started` saves the way through `hb_next`: begin the work in the function, and call `hb_reply` or `hb_fail` with your number when it is done. Take a new number from 2^31 to 2^32 − 1 for each call of a run. Count the open ones, because a call above `pending_calls` throws in the script only after your function has returned.
 
 The function runs on the VM's thread, inside `hb_start...` or `hb_reply`, and the script waits for it. Return `Later` for slow work. **Do not call `hb_*` with this run or its program from it, and do not leave it with `longjmp` or a C++ exception.**
 
@@ -195,11 +198,8 @@ The option rejects numeric magnitudes above 9,007,199,254,740,991 in input, tool
 
 ## Build for WebAssembly
 
-```sh
-tools/wasm.sh             # writes build/hemobyte.wasm
-node tests/wasm/test.mjs
-```
+The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 40 and an `hbc_Event` 32.
 
-The module exports the same functions as the library and imports nothing. The [test](../../tests/wasm/test.mjs) contains a small host in JavaScript, which starts a run, reads its events and answers its calls. Then it runs hostile scripts in one instance and checks that the next script still works.
+A WebAssembly table takes only functions of a module, so the module brings three of its own for the run context. `hb_callback(0)`, `(1)` and `(2)` give their addresses for `answer`, `write` and `stop`. They call the imports `host.answer`, `host.write` and `host.stop`, with `host` from the context as an integer first. [callbacks.c](../../wasm/callbacks.c) has their signatures, and [sandbox.js](../../wasm/src/sandbox.js) shows their use.
 
 **If a call into the module throws, drop the instance.** The script that caused it can leave memory in any state. No script we tried does that with `native_depth` up to 100. Higher values can overflow the stack of the JavaScript engine around the module, which is about 1 MB in V8, also in Node.

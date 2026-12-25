@@ -1,0 +1,312 @@
+// What a sandbox has to do. node.test.mjs and workerd.js run the same cases, so nothing here may need Node.
+
+function same(actual, expected, what = '') {
+    const [a, b] = [actual, expected].map(value => JSON.stringify(value) ?? 'undefined');
+    if (a !== b) throw new Error(`${what} gave ${a} instead of ${b}`);
+}
+
+async function fails(promise, expected, what = '') {
+    let error;
+    try {
+        const value = await promise;
+        error = `no error, but ${JSON.stringify(value)}`;
+    } catch (thrown) {
+        error = thrown;
+    }
+    for (const [key, value] of Object.entries(expected)) {
+        const found = error[key];
+        if (value instanceof RegExp ? !value.test(found) : found !== value) throw new Error(`${what} failed with ${key} ${found} instead of ${value} (${error})`);
+    }
+}
+
+const sleep = (ms, value) => new Promise(resolve => setTimeout(resolve, ms, value));
+const never = () => new Promise(() => {});
+/** How many instances of the module the runs in f make. */
+async function instances(f) {
+    const { Instance } = WebAssembly;
+    let made = 0;
+    WebAssembly.Instance = class extends Instance {
+        constructor(...args) {
+            super(...args);
+            made++;
+        }
+    };
+    try {
+        await f();
+    } finally {
+        WebAssembly.Instance = Instance;
+    }
+    return made;
+}
+const block = ms => { for (const end = performance.now() + ms; performance.now() < end;); };
+
+export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
+    async 'a script awaits its tools and returns a value'() {
+        const calls = [];
+        const tools = {
+            search: async team => (await sleep(team === 'east' ? 10 : 1), [{ team, cents: 420 }, { team, cents: 315 }]),
+            rate: (...args) => (calls.push(args), 1.25),
+            nothing: () => {},
+        };
+        const script = `const rows = (await Promise.all(input.teams.map(team => search(team)))).flat();
+            return { teams: rows.map(row => row.team), total: rows.reduce((sum, row) => sum + row.cents, 0) * await rate('EUR', { day: 1 }), nothing: await nothing() }`;
+        same(await new Sandbox().run(script, { input: { teams: ['east', 'west'] }, tools }),
+            { teams: ['east', 'east', 'west', 'west'], total: 1837.5, nothing: null });
+        same(calls, [['EUR', { day: 1 }]]);
+    },
+
+    async 'values have the form of JSON'() {
+        const box = new Sandbox();
+        same(await box.run(''), null);
+        same(await box.run('return input'), null);
+        const text = '\u0000 "é" 🩸 \u2028 ﻿';
+        same(await box.run('return [input, input.length] // the end', { input: text }), [text, text.length]);
+        same(Object.keys(await box.run('return JSON.parse(\'{"__proto__": 1, "a": 2}\')')), ['__proto__', 'a']);
+        await fails(box.run('return 1n'), { name: 'ScriptError', code: 'script' });
+        await fails(box.run('await tool()', { tools: { tool: () => 1n } }), { name: 'TypeError', message: /BigInt/ });
+    },
+
+    async 'long values fit in both directions'() {
+        const long = 'é'.repeat(300_000), tools = { grow: text => text + text, later: async text => text + '!' };
+        same(await new Sandbox().run(`const twice = await grow(input), more = await later(twice);
+            return [twice === input + input, more.length, more]`, { input: long, tools }), [true, 600_001, long + long + '!']);
+        const box = new Sandbox({ jsonBytes: 1000 }), most = 'é'.repeat(499);
+        same(await box.run('return await same(input)', { input: most, tools: { same: x => x } }), most);
+        await fails(box.run('', { input: most + 'x' }), { name: 'RangeError', message: /input/ });
+        for (const tool of [() => most + 'x', async () => most + 'x']) await fails(box.run('try { await tool() } catch {}', { tools: { tool } }), { name: 'RangeError', message: /tool/ });
+        await fails(new Sandbox({ sourceBytes: 1000 }).run(' '.repeat(1000)), { name: 'RangeError', message: /script/ });
+    },
+
+    async 'the host gets what the script prints'() {
+        const lines = [], log = (...args) => lines.push(args);
+        await new Sandbox().run('console.log("a", { b: 1 }); console.error("c\\nd"); await tool(); console.warn("\\ufeffe")', { log, tools: { tool: () => log('tool') } });
+        same(lines, [['a { b: 1 }', 'stdout'], ['c\nd', 'stderr'], ['tool'], ['\ufeffe', 'stderr']]);
+        await fails(new Sandbox().run('console.log(1)', { log() { throw new TypeError('bug') } }), { name: 'TypeError', message: 'bug' });
+    },
+
+    async 'an error names its place in the script'() {
+        const box = new Sandbox();
+        for (const [script, line, column, message] of [
+            ['null.x', 1, 5, /TypeError/],
+            ['\n\n    throw new RangeError("no")', 3, 25, /^RangeError: no$/],
+            ['const a = 1;\nconst = 2', 2, 7, /SyntaxError/],
+            ['await tool();\nmissing()', 2, 1, /ReferenceError: .*missing/],
+            ['const f = async () => {\n  await tool();\n  null.x };\nawait f()', 3, 7, /TypeError/],
+        ]) await fails(box.run(script, { tools: { tool: () => sleep(1) } }), { name: 'ScriptError', code: 'script', message, line, column }, script);
+    },
+
+    async 'a tool can fail for the script or for the host'() {
+        const box = new Sandbox();
+        for (const later of [false, true]) {
+            const wrap = f => later ? async () => (await sleep(1), f()) : f;
+            const tool = wrap(() => { throw new ToolError('HTTP 404') }), bug = wrap(() => { throw new TypeError('bug') });
+            same(await box.run('try { await tool() } catch (e) { return [e instanceof Error, e.message] }', { tools: { tool } }), [true, 'HTTP 404']);
+            await fails(box.run('\nawait tool()', { tools: { tool } }), { name: 'ScriptError', message: 'Error: HTTP 404', line: 2 });
+            await fails(box.run('try { await bug() } catch {} return 1', { tools: { bug } }), { name: 'TypeError', message: 'bug' });
+        }
+        let calls = 0;
+        const tools = { bug: () => { throw new TypeError('bug') }, count: () => { calls++ } };
+        await fails(box.run('bug(); count()', { tools }), { name: 'TypeError' });
+        same(calls, 0);
+        await fails(box.run('await tool()', { tools: { tool: () => { throw undefined } } }).then(() => 0, error => { throw { was: error } }), { was: undefined });
+    },
+
+    async 'every limit ends a run'() {
+        const box = new Sandbox({ steps: 1e5, maxCalls: 3, memoryBytes: 4 * 2 ** 20 }), tools = { tool: () => 1 };
+        await fails(box.run('for (;;);'), { name: 'ScriptError', code: 'steps', message: /step limit/, line: 1 });
+        await fails(box.run('for (;;) await tool()', { tools }), { name: 'ScriptError', code: 'call_limit' });
+        await fails(box.run('const all = []; for (;;) all.push(new Array(1000).fill(1))'), { name: 'ScriptError', message: /out of memory/ });
+        await fails(box.run('await new Promise(() => {})'), { name: 'ScriptError', code: 'stalled' });
+        const unlimited = new Sandbox({ steps: 1e12 });
+        await fails(unlimited.run('for (;;);', { timeoutMs: 20 }), { name: 'ScriptError', code: 'timeout' });
+        await fails(unlimited.run('await tool()', { timeoutMs: 20, tools: { tool: never } }), { name: 'ScriptError', code: 'timeout' });
+        same(await box.run('return await tool() + 41', { tools }), 42);
+    },
+
+    async 'no tool runs without room for its promise'() {
+        let calls = 0;
+        const box = new Sandbox({ pendingCalls: 2 });
+        const tool = async () => (calls++, await sleep(1), calls);
+        await fails(box.run('await Promise.all([tool(), tool(), tool()])', { tools: { tool } }), { name: 'ScriptError' });
+        same(calls, 2);
+        same(await box.run('for (let i = 0; i < 5; i++) await Promise.all([tool(), tool()]); return 1', { tools: { tool } }), 1);
+        same(calls, 12);
+    },
+
+    async 'a signal ends a run with its reason'() {
+        const box = new Sandbox();
+        for (const [tool, script] of [[never, 'await tool()'], [() => 1, 'await tool(); for (;;);']]) {
+            const control = new AbortController(), reason = new Error('enough');
+            const run = box.run(script, { signal: control.signal, tools: { tool: () => (control.abort(reason), tool()) } });
+            await fails(run, { message: 'enough' }, script);
+        }
+        const control = new AbortController();
+        setTimeout(() => control.abort(new Error('later')), 5);
+        await fails(Promise.race([box.run('await tool()', { signal: control.signal, tools: { tool: never } }), sleep(1000, 'too late')]), { message: 'later' });
+        await fails(box.run('return 1', { signal: control.signal }), { message: 'later' });
+    },
+
+    async 'runs share no values, also when they wait at the same time'() {
+        const box = new Sandbox();
+        const run = i => box.run(`const before = [typeof globalThis.mine, typeof [].mine]; globalThis.mine = Array.prototype.mine = input;
+            await tool(); return [before, mine, [].mine]`, { input: i, tools: { tool: () => sleep(i % 3) } });
+        same(await Promise.all([1, 2, 3, 4, 5].map(run)), [1, 2, 3, 4, 5].map(i => [['undefined', 'undefined'], i, i]));
+    },
+
+    async 'a tool can run another script'() {
+        const box = new Sandbox();
+        const lines = [], log = line => lines.push(line);
+        const tools = { tool: () => box.run('console.log("inside"); return await two() * 21', { log, tools: { two: () => 2 } }), after: x => x };
+        same(await box.run('const it = tool(); console.log("outside"); return [await after(1), await it]', { log, tools }), [1, 42]);
+        same(lines, ['outside', 'inside']);
+        let levels = 0;
+        const down = () => ++levels < 200 ? box.run('return await down() + 1', { tools: { down } }) : 0;
+        same(await down(), 199);
+    },
+
+    async 'more runs can wait than one instance holds'() {
+        const box = new Sandbox(), gate = Promise.withResolvers();
+        const runs = Array.from({ length: 2500 }, (_, i) => box.run('return await tool() + input', { input: i, tools: { tool: () => gate.promise }, timeoutMs: 60_000 }));
+        setTimeout(gate.resolve, 1, 1);
+        same((await Promise.all(runs)).every((value, i) => value === i + 1), true);
+    },
+
+    async 'the clock and the random numbers come from the host'() {
+        const box = new Sandbox(), script = 'return [Date.now(), new Date().toISOString(), Math.random()]';
+        const [now, text, random] = await box.run(script, { now: 1e12 + 0.5, seed: 7 });
+        same([now, text], [1e12, '2001-09-09T01:46:40.000Z']);
+        same(await box.run(script, { now: 1e12, seed: 7 }), [now, text, random]);
+        same((await box.run(script, { now: 1e12 }))[2] !== random, true);
+        same(await box.run('await tool(); return Date.now()', { now: 1e12, tools: { tool: () => sleep(5) } }), 1e12);
+        const start = Date.now(), [before, after] = await box.run('const before = Date.now(); await tool(); return [before, Date.now()]', { tools: { tool: () => sleep(30) } });
+        same([before >= start, after - before >= 25, after <= Date.now()], [true, true, true], `${start} ${before} ${after}`);
+    },
+
+    async 'there is no Intl and no Temporal, and locale methods speak English'() {
+        const box = new Sandbox();
+        for (const name of ['Intl', 'Temporal']) await fails(box.run(name), { code: 'script', message: `ReferenceError: '${name}' is not defined` });
+        same(await box.run(`return [(1234.5).toLocaleString(), (0.5).toLocaleString('en', { style: 'percent' }), (1234.5).toLocaleString('de'),
+            new Date(0).toLocaleDateString('en-US', { timeZone: 'America/New_York', dateStyle: 'long' }), ['b', 'ä', 'a'].sort((a, b) => a.localeCompare(b))]`),
+            ['1,234.5', '50%', '1,234.5', 'December 31, 1969', ['a', 'ä', 'b']]);
+    },
+
+    async 'a wrong option is an error'() {
+        const box = new Sandbox();
+        for (const options of [{ step: 1 }, { steps: -1 }, { steps: 1.5 }, { nativeDepth: 101 }]) await fails((async () => new Sandbox(options))(), { name: /TypeError|RangeError/ });
+        for (const options of [{ timeout: 1 }, { timeoutMs: NaN }, { tools: { a: 1 } }, { tools: { '': () => 1 } }, { now: 1e300 }]) await fails(box.run('return 1', options), { name: /TypeError|RangeError/ }, Object.keys(options)[0]);
+        same(await box.run('return 1'), 1);
+    },
+
+    async 'a run that has ended leaves nothing in the instance'() {
+        const box = new Sandbox();
+        const tools = { fine: () => 1, bad: () => { throw new TypeError('bug') }, later: () => sleep(0) };
+        same(await instances(async () => {
+            for (let i = 0; i < 260; i++) {
+                await box.run('await later(); return 1', { tools });
+                await fails(box.run('throw 1'), { name: 'ScriptError' });
+                await fails(box.run('await bad()', { tools }), { name: 'TypeError' });
+                await fails(box.run('return 1', { tools: { '': () => 1 } }), { name: 'TypeError' });
+            }
+        }), 1);
+    },
+
+    async 'an instance that has grown makes room for a new one'() {
+        const box = new Sandbox({ keepBytes: 0 });
+        same(await instances(async () => {
+            const left = fails(box.run('await tool()', { timeoutMs: 10, tools: { tool: never } }), { code: 'timeout' });
+            const waits = box.run('return await tool()', { tools: { tool: () => sleep(40, 1) } });
+            block(20);          // The first run is over, but its timer had no chance to say so.
+            same(await box.run('return 2'), 2);
+            await left;
+            same(await waits, 1);
+        }), 1);
+        same(await instances(async () => {
+            const left = fails(box.run('await tool()', { timeoutMs: 10, tools: { tool: never } }), { code: 'timeout' });
+            block(20);
+            same(await box.run('return 2'), 2);
+            await left;
+        }), 2);
+    },
+
+    async 'no hostile script breaks the instance for the next one'() {
+        const box = new Sandbox({ steps: 1e7 });
+        for (const [script, expected] of [
+            ['const f = () => f(); f()', /stack overflow/],
+            ['const o = { toString: () => `${o}` }; `${o}`', /stack overflow/],
+            ['const all = []; for (;;) all.push(new Array(1000).fill(1))', /out of memory/],
+            ["'x'.repeat(2 ** 29)", /out of memory|string/i],
+            ['new ArrayBuffer(2 ** 31)', /memory|length/i],
+            ["/(a+)+$/.test('a'.repeat(40) + 'b')", /step limit/],
+            ["JSON.parse('['.repeat(1e5))", /stack overflow/],
+            ['let data = {}; for (let i = 0; i < 1e5; i++) data = { data }; return data', /./],
+            ['let data = {}; for (let i = 0; i < 1e5; i++) data = { data }; await tool(data)', /./],
+            ['}); for (;;) {', /SyntaxError/],
+        ]) {
+            await fails(box.run(script, { tools: { tool: () => 1 } }), { name: 'ScriptError', message: expected }, script);
+            same(await box.run('return input.a + 2', { input: { a: 40 } }), 42, script);
+        }
+    },
+
+    async 'a full stack of the host harms only the runs that share its instance'() {
+        const box = new Sandbox(), script = 'const f = n => n && [0].map(() => f(n - 1)); f(25); return 1', results = [];
+        // Go down until nothing fits, and start runs at many depths on the way back.
+        const down = depth => {
+            try { down(depth + 1) } catch {}
+            if (depth % 20 === 0) results.push(box.run(script).catch(error => error.message));
+        };
+        const made = await instances(async () => {
+            try { down(0) } catch {}
+            results.splice(0, results.length, ...await Promise.all(results));
+            same(await box.run(script), 1);
+        });
+        same([made > 1, results.includes(1)], [true, true], `${made} instances and ${[...new Set(results)]}`);
+    },
+
+    ...deepSource(Sandbox),
+});
+
+// Compiling nested source and calling back into the script both recurse, on two stacks: the module's own and that of
+// the JavaScript engine around it. Neither may overflow, however a script combines them.
+const recursions = {
+    callback: '[0].map(() => down(n - 1))',
+    setter: '({ set x(value) { down(n - 1) } }).x = 0',
+    conversion: '`${{ toString() { down(n - 1); return "" } }}`',
+    eval: 'eval("down(n - 1)")',
+};
+const levels = { callback: 2, setter: 1, conversion: 1, eval: 1 };           // How much of nativeDepth each of them takes.
+const sources = {
+    array: n => '['.repeat(n) + ']'.repeat(n),
+    parentheses: n => '0' + '+(0'.repeat(n) + ')'.repeat(n),
+    call: n => 'Object('.repeat(n) + ')'.repeat(n),
+    template: n => '`${'.repeat(n) + '0' + '}`'.repeat(n),
+    arrow: n => '(() => '.repeat(n) + '0' + ')'.repeat(n),
+    class: n => '(class { x = '.repeat(n) + '0' + '})'.repeat(n),
+    block: n => '{'.repeat(n) + '}'.repeat(n),
+    function: n => 'function f() {'.repeat(n) + '}'.repeat(n),
+    try: n => 'try {'.repeat(n) + '} finally {}'.repeat(n),
+    'chain of calls': n => '(function f() { return f })' + '(0)'.repeat(n),
+    'chain of members': n => 'Object' + '.constructor'.repeat(n),
+    'chain of conditions': n => '0' + ' && 0'.repeat(n),
+    pattern: n => '/' + '(?:'.repeat(n) + ')'.repeat(n) + '/',
+};
+
+function deepSource(Sandbox) {
+    return Object.fromEntries(Object.entries(recursions).map(([name, again]) => [`deep source fits on the stack below deep recursion: ${name}`, async () => {
+        for (const nativeDepth of [64, 100]) {
+            const box = new Sandbox({ steps: 1e7, nativeDepth });
+            const script = `let said = 'not reached';
+                const down = n => { if (n) { ${again} } else try { eval(input.source); said = 'ran' } catch (e) { said = e.message } };
+                down(input.calls);
+                return said`;
+            for (const [kind, source] of Object.entries(sources)) for (const left of [nativeDepth, 44, 24, 9, 2]) for (const n of [60, 250, 580, 900, 1900]) {
+                const calls = Math.floor((nativeDepth - left) / levels[name]), what = `${kind} ${n} below ${calls} calls of ${nativeDepth}`;
+                // The compiler has a third limit, which only ends the run.
+                const said = await box.run(script, { input: { source: source(n), calls } }).catch(error => error.message);
+                same(await box.run('return 42'), 42, what);
+                if (n === 60 && !calls) same(said, 'ran', what);
+                else if (n === 1900) same(/stack overflow|too deeply|250 registers/.test(said), true, `${what}: ${said}`);
+                else same(/^ran$|^stack overflow$|too deeply|250 registers/.test(said), true, `${what}: ${said}`);
+            }
+        }
+    }]));
+}

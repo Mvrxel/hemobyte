@@ -31,7 +31,7 @@ console.log(total)   // 42
 ```
 
 > [!NOTE]
-> The TypeScript package for Node and Cloudflare Workers is not on npm yet. The hosts below work today.
+> The TypeScript package for Node and Cloudflare Workers is not on npm yet. You can [build it from this repository](wasm/README.md), where it still lacks `Intl` and `Temporal`. The hosts below work today.
 
 <details>
 <summary><b>Python</b></summary>
@@ -238,6 +238,7 @@ python3 tools/differential.py --engine build/hemobyte   # compare output with Qu
 | [`jit/`](jit/src) | The compiler to x86-64 machine code |
 | [`cli/`](cli/src) | The `hemobyte` shell |
 | [`examples/`](examples) | Host programs |
+| [`wasm/`](wasm) | The npm package for Node and Cloudflare Workers |
 | `tests/`, `bench/`, `tasks/` | Test cases, benchmarks and agent workflows |
 | `tools/` | Test runners and generators for Unicode, CLDR and time zone tables |
 
