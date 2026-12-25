@@ -13,13 +13,13 @@ Since 01:36 UTC eight workers go on, each on one of the largest measured gaps. P
 | 13a | `T-01a2aa66-429e-7467-bbb1-23ae123234b8` | Native tier: baseline JIT |
 | 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Property lookups and inline caches |
 | 08 | `T-01a2aa65-effd-7689-8fd3-daefe0e76ab0` | Strings, and numbers to and from text |
-| 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | Generators, async, iteration, agent workload |
-| 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Calls, constructors, spread, object literals, exceptions |
+| 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | Generators, async, iteration, agent workload, then iterators and exceptions in the native tier |
+| 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Calls, constructors, spread, object literals, exceptions, then creating objects in the native tier |
 | 10b | `T-01a2aa66-1ed0-7289-80d8-2608719ad54a` | Arrays, sort, Map and Set |
 
 These have stopped: 06 `T-01a2aa65-d922-769c-b6d8-ebd65277b75e`, 11 `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047`, 04a `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1`, 07 `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6`, 02 `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7`, 03 `T-01a2aa65-9e7b-75d9-a398-30016b6a8c96`, 04b `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4`, 05b `T-01a2aa65-cea9-7029-bd55-5c3fe3847044` and 13b `T-01a2aa66-5079-7434-ab53-1ce94f1e45a2`.
 
-[Round 4](results/README.md) puts the ordinary build of `7af873e` at 1.013× the faster reference, and the release build of the next step at 1.175×. The held-out set was at 0.957× for the release build of `15f0a8b`. The phase started at 0.614× and 0.612×. Waiting for their timings or gates, as one growing stack: host layers in `cli/` that pass less state to each engine function, more property lookups by shape, string reads and comparisons, and iterator steps, script names and array patterns that make no objects. The four LLVM options of experiment 41 come on top. The native tier follows once no workload is over 5% slower with it.
+[Round 4](results/README.md) puts the ordinary build of `7af873e` at 1.013× the faster reference, and the release build of `899826f` at 1.175×. The held-out set was at 0.957× for the release build of `15f0a8b`. The phase started at 0.614× and 0.612×. Waiting for their timings or gates, as one growing stack: more property lookups by shape, string reads and comparisons, iterator steps, script names and array patterns that make no objects, and Map and Set. The four LLVM options of experiment 41 come on top. The native tier lands as a separate build, `native.main`, once its first step passes the gate.
 
 An unofficial pass over the 38 existing workloads, five timings each on the coordinator's orb, put `4a4e3c1` at 0.96× QuickJS. The widest gaps were typed arrays 0.38×, name churn and mixed iterators 0.50×, startup 0.54×, raytrace 0.55×, collections 0.57×, and sorting and throwing 0.60×. These numbers chose the first assignments and are not results.
 

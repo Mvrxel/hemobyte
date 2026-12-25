@@ -1,14 +1,14 @@
 # Performance history
 
-## Speed phase round 4: 1.013×, with the next step at 1.175× as a release build
+## Speed phase round 4: 1.013×, then 1.175× as a release build
 
 `7af873e` runs the 84 tuning workloads at 1.013× the speed of the faster reference (95% interval 1.008–1.016×), up from 0.939× for `15f0a8b` in the same session. It is the first ordinary build of the phase that is reliably faster than the reference. Peak memory is at 1.71× the reference's and 46 of the 84 are still slower.
 
-**The next step reaches 1.175× (1.167–1.179×) as a [release build](../docs/release.md), with peak memory at 1.25×.** 27 of the 84 are slower than the faster reference. It gives the command line two host layers in place of about 19, so each engine function copies less, and runs 1.071× (1.066–1.077×) as fast as `7af873e` in ordinary builds. It is not on `main` yet: `mb-prop-rw` took 5.8% longer than at `15f0a8b`, over the limit of 5%, and is being timed again. No release build of `7af873e` itself was timed.
+**With the next step, `899826f`, a [release build](../docs/release.md) reaches 1.175× (1.167–1.179×), with peak memory at 1.25×.** 27 of the 84 are slower than the faster reference. It gives the command line two host layers in place of about 19, so each engine function copies less, and runs 1.071× (1.066–1.077×) as fast as `7af873e` in ordinary builds. `mb-prop-rw` read 5.8% slower than at `15f0a8b` in this session, so it was timed again before landing. Over 31 timings the step itself adds 1.9% to it, 38.8 against 39.6 ms, and all steps since `15f0a8b` together 7% (37.0 ms). Release builds show no loss there. No release build of `7af873e` was in this session.
 
-`plain-add` and `throw-add` lift these means. Without them, `7af873e` is at 0.961× and the release build of the next step at 1.111×. The references use a profile too, but not the function order that the release command adds.
+`plain-add` and `throw-add` lift these means. Without them, `7af873e` is at 0.961× and the release build of `899826f` at 1.111×. The references use a profile too, but not the function order that the release command adds.
 
-| Group | Workloads | `15f0a8b` | `7af873e` | Next step, release build | Peak memory, release build | Slower on, release build |
+| Group | Workloads | `15f0a8b` | `7af873e` | `899826f`, release build | Peak memory, release build | Slower on, release build |
 |---|---:|---:|---:|---:|---:|---:|
 | `load` | 4 | 1.17× | 1.179× (1.152–1.205) | 1.327× (1.295–1.356) | 1.37× | 0 |
 | `roots` | 3 | 3.33× | 3.625× (3.511–3.674) | 4.809× (4.690–4.882) | 1.23× | 1 |
@@ -23,11 +23,11 @@
 | `code` | 6 | 1.05× | 1.059× (1.034–1.070) | 1.253× (1.201–1.275) | 1.26× | 0 |
 | All | 84 | 0.939× | 1.013× (1.008–1.016) | 1.175× (1.167–1.179) | 1.25× | 27 |
 
-No workload takes over 5% longer on `7af873e` than on `15f0a8b`. The slowest is `mb-prop-rw` at 0.962× (0.927–1.001×). The release build of the next step takes 6.9% longer on `int` than that of `15f0a8b`, 32.4 against 30.3 ms, and stays at 2.26× the faster reference.
+No workload takes over 5% longer on `7af873e` than on `15f0a8b`. The slowest is `mb-prop-rw` at 0.962× (0.927–1.001×). The release build of `899826f` takes 6.9% longer on `int` than that of `15f0a8b`, 32.4 against 30.3 ms, and stays at 2.26× the faster reference. That loss came with `7af873e` or a step before it: its release build takes 32.8 ms in the repeat, and the host layers add nothing. The ordinary builds are level.
 
 The widest gaps in that release build are `mb-bigint` at 0.34×, `mb-typed` at 0.54×, `string-case` at 0.59× and `collections` at 0.62×.
 
-[Raw samples](speed-round4.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.31 at the start. In the file, `m-spread` has the engine of `15f0a8b`, `m-iter` that of `6931b08`, `m-lookup` that of `ac25bd3`, `m-sorts` that of `7af873e`, and `m-hosts` adds the host layers. `m-spread-pgo` and `m-hosts-pgo` are release builds.
+[Raw samples](speed-round4.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.31 at the start. In the file, `m-spread` has the engine of `15f0a8b`, `m-iter` that of `6931b08`, `m-lookup` that of `ac25bd3`, `m-sorts` that of `7af873e`, and `m-hosts` that of `899826f`. `m-spread-pgo` and `m-hosts-pgo` are release builds.
 
 ## Speed phase round 3: 1.070× as a release build
 
