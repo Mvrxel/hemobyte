@@ -155,6 +155,19 @@ export function saveCases({ Pause, SaveError, Sandbox, ScriptError, ToolError })
         }
     },
 
+    async 'equal writes keep their own answers when one of them paused'() {
+        const script = 'return await Promise.all([pay(1), pay(1).then(async first => [first, await pay(2)])])';
+        for (const [way, goOn] of Object.entries(ways)) {
+            const paid = [], pay = id => (paid.push(id), `${id} as number ${paid.length}`);
+            let calls = 0;
+            const error = await stop(script, { tools: { pay: id => calls++ ? pay(id) : pause() } });
+            same(paid, [1, 2]);
+            same(await goOn(script, {}, error, { tools: { pay } }), ['1 as number 3', ['1 as number 1', '2 as number 2']], way);
+            // A script that wants only one of them gets the answer of the one that was made.
+            if (way === 'checkpoint') same(await goOn('const a = await pay(1); return [a, await pay(2), await pay(3)]', {}, error, { tools: { pay } }), ['1 as number 1', '2 as number 2', '3 as number 4']);
+        }
+    },
+
     async 'hooks and plans can pause'() {
         const script = 'const a = await look(1); return [a, await pay(a)]';
         for (const [way, goOn] of Object.entries(ways)) {

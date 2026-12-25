@@ -927,6 +927,45 @@ static void checkpoints(void) {
         CHECK(!strcmp(asked(next), "[]") && strstr(next, "\"value\":7}\n"));
     }
 
+    /* Of two equal calls no tool got the first, and the second was made. Each keeps its place, and a made one never goes out again. */
+    static const char side[] = "export default async () => { await Promise.all([later(1), later(1).then(() => later(3))]); return 4 }", grant[] = "[\"later\"]";
+    hbc_RunContext beside = from(&s, "", "");
+    beside.answer = NULL;
+    h = shopping(side, grant, &beside, 0);
+    a = expect(h, hbc_Kind_Call, "later", "[1]"), b = expect(h, hbc_Kind_Call, "later", "[1]");
+    CHECK(hb_unsend(h, a) && hb_reply(h, b, false, BYTES("7")) && hb_reply(h, expect(h, hbc_Kind_Call, "later", "[3]"), false, BYTES("8")) && hb_cancel(h));
+    expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
+    keep(h, first, sizeof first);
+    static const struct { const char *source, *result; bool skip; const char *sends; } later_runs[] = {
+        {side, "4", false, "[1]"},
+        {"export default async () => [await later(1), await later(3)]", "[7,8]", false, NULL},
+        {"export default () => { later(1); later(3); return 5 }", "5", false, NULL},
+        {"export default async () => [await later(3), await later(2), await later(1)]", "[8,9,7]", true, "[2]"},
+        {"export default () => Promise.all([later(1), later(3)])", "[7,8]", true, NULL},
+        {"export default async () => [await later(3), await later(1), await later(1)]", "[8,7,9]", true, "[1]"},
+    };
+    for (size_t i = 0; i < sizeof later_runs / sizeof *later_runs; i++) {
+        beside = from(&s, first, later_runs[i].skip ? "{\"skip\":[\"2-5be5c33a\"]}" : "");
+        beside.answer = NULL;
+        h = shopping(later_runs[i].source, grant, &beside, 0);
+        if (later_runs[i].sends) CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "later", later_runs[i].sends), false, BYTES("9")));
+        expect(h, hbc_Kind_Done, "", later_runs[i].result);
+        CHECK(hb_release(h));
+    }
+
+    /* The first call waits until it gets the answer of the second one. The next run gives it that at once, so the read keeps its answer too. */
+    static const char *ends[] = {"null.x }", "return 6 }"};
+    for (int turn = 0; turn < 2; turn++) {
+        char source[256];
+        snprintf(source, sizeof source, "export default async () => { const one = later(1); await later(3); await later(2); await find(1); await one; %s", ends[turn]);
+        beside = from(&s, first, "");
+        beside.answer = NULL;
+        h = shopping(source, "[\"later\",{\"name\":\"find\",\"read\":true}]", &beside, 0);
+        if (!turn) CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "later", "[2]"), false, BYTES("9")) && hb_reply(h, expect(h, hbc_Kind_Call, "find", "[1]"), false, BYTES("0")));
+        expect(h, turn ? hbc_Kind_Done : hbc_Kind_Failed, turn ? "" : "script", turn ? "6" : NULL);
+        keep(h, first, sizeof first);
+    }
+
     /* The end of a run comes before it reads an answer, which counts if it is JSON. */
     for (int good = 0; good < 2; good++) {
         hbc_RunContext closing = from(&s, "", "");

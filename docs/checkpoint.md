@@ -73,7 +73,7 @@ A checkpoint has one JSON object per line. A run only appends lines, so a store 
 | `queue`, `wait`, `plan` | The script calls a tool, but the tool has not started. After `wait` and `plan` a person has to agree first |
 | `sent`, `queued` | A call has gone to the tool after all, or came back before the tool did anything |
 | `answer` | What the tool said: `value`, `reason` or `error` |
-| `repeat` | The script makes a call of an earlier run again |
+| `repeat` | The script makes a call of an earlier run again. `instead` is another call that waited and now gets this answer |
 | `given` | The moment at which the script gets a repeated or late answer |
 
 `id` counts the calls through all runs. Treat the text as opaque if you can: `pending` lists the calls that need you.

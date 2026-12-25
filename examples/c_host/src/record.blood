@@ -208,6 +208,9 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
     let approved = false
     let instead = 0u32
     let found = r.find(name, args, read)
+    // The writes that are left now are the ones that the script may leave out. If it makes one after all, it gets the answer,
+    // and no equal call goes out instead.
+    if r.made_left == 0 && !r.exact && found is .Some(i) && !r.old[i].made() && r.made_like(name, args) is .Some(k) { found = .Some(k) }
     // A plan lists every write that a later run would send, so it also takes back what a person has approved before.
     if found is .Some(i) && (r.old[i].again || plan && r.old[i].fate == .Waiting) {
         if r.old[i].fate == .Waiting { r.waiting_left -= 1 }
@@ -375,7 +378,7 @@ priv fn Record.finish_write(mut r: Record, i: u64) {
     if r.old[i].made() { r.done += 1; r.last_done = std.num.max(r.last_done, r.old[i].answered) }
 }
 
-priv fn Record.repeat(mut r: Record, i: u64) {
+priv fn Record.repeat(mut r: Record, i: u64, instead: u32 = 0) {
     r.old[i].used = true
     if r.old[i].made() {
         if !r.old[i].skip { r.made_left -= 1 }
@@ -384,12 +387,12 @@ priv fn Record.repeat(mut r: Record, i: u64) {
     }
     if r.old[i].fate == .Waiting { r.waiting_left -= 1 }
     let e = r.old[i]
-    r.log.mark(.Repeat, e.id)
+    r.log.repeat(e.id, instead)
     r.calls.push(Entry { id: e.id, tool: e.tool.clone(), args: e.args.clone(), read: e.read, fate: e.fate, old: i.to_u32() })
 }
 
 /// A waiting run first gets every answer that is due. Then its writes go out, if it has repeated the ones that were made.
-fn Record.next(r: Record) -> Move {
+fn Record.next(mut r: Record) -> Move {
     if !r.due.is_empty() {
         let first = 0u64
         for i in 1..r.due.len() { if r.due[i].at < r.due[first].at { first = i } }
@@ -397,7 +400,29 @@ fn Record.next(r: Record) -> Move {
     }
     if !r.held.is_empty() && r.made_left == 0 && (r.flying < r.pending || r.flying == 0) { return .Release }
     if r.flying > 0 || r.held.is_empty() && r.waiting == 0 { return .Host }
-    if r.made_left > 0 { .Differ } else { .Pause }
+    if r.made_left == 0 { return .Pause }
+    // The script can go no further. Maybe an equal write answers one of those that it waits for.
+    for k in 0..r.held.len() { if r.take_made(r.held[k]) { let _ = try r.held.remove(k); return .Answer(0) } }
+    .Differ
+}
+
+/// The first equal write that was made and that the script has not repeated.
+priv fn Record.made_like(r: Record, tool: str, args: str) -> Option<u64> {
+    let .Some(places) = r.places.get_view(call_key(tool, args)) else { return .None }
+    for k in 0..places.len() {
+        let i = places[k].to_u64()
+        if !r.old[i].used && r.old[i].made() { return .Some(i) }
+    }
+    .None
+}
+/// Give a call that waits the answer of such a write, so that it does not go out.
+priv fn Record.take_made(mut r: Record, h: Held) -> bool {
+    let at = h.call.to_u64()
+    let .Some(i) = r.made_like(r.calls[at].tool, r.calls[at].args) else { return false }
+    r.calls[at].fate = .Queued
+    r.due.push(Due { at: r.old[i].answered, call: r.calls.len().to_u32(), ticket: h.ticket })
+    r.repeat(i, r.calls[at].id)
+    true
 }
 
 /// Send the writes that waited, as many as may be open. The host finds the ones for hb_next in the result.
@@ -407,6 +432,7 @@ fn Record.release(mut r: Record, c: Config, context: RunContext) -> Vec<Pending>
     let rest: Vec<Held> = []
     for h in std.mem.take(mut r.held) {
         if r.ended { break }
+        if r.take_made(h) { continue }
         if h.ask {
             r.calls[h.call.to_u64()].fate = .Waiting
             r.waiting += 1
@@ -455,6 +481,11 @@ fn Record.take_due(mut r: Record, i: u64, shown: i64) -> (Due, AnswerKind, str, 
 /// What such a run ends with instead of the result or failure of its script.
 fn Record.verdict(mut r: Record, c: Config, context: RunContext, done: bool, mut queue: Vec<Pending>) -> Option<Message> needs { Desk } {
     if !r.ended && done {
+        if r.made_left > 0 {
+            let rest: Vec<Held> = []
+            for h in std.mem.take(mut r.held) { if !r.take_made(h) { rest.push(h) } }
+            r.held = move rest
+        }
         if r.made_left > 0 { return .Some(r.different()) }
         // The script did not await these. No call for hb_next outlives the script.
         r.pending = NONE
@@ -637,6 +668,16 @@ priv fn Record.read_line(mut r: Record, mut run: Reader, n: std.json.DocNode, st
             e.tool = old.tool.clone(); e.args = old.args.clone(); e.data = old.data.clone()
             e.read = old.read; e.fate = old.fate; e.way = old.way; e.time = old.time
             e.approved = old.approved; e.decided = old.decided; e.skip = old.skip
+            if field_u64(n, "instead") is .Some(other) {
+                // The script made this call earlier, and it waited. An approval for that one is still there.
+                let at = run.places.remove(other.to_u32()) ?? return false
+                if r.position(other.to_u32()) is .Some(k) { r.old[k].used = false }
+                e.way = .Later
+                e.at = run.calls[at.to_u64()].at
+                run.places.insert(id, at)
+                run.calls[at.to_u64()] = move e
+                return true
+            }
             if e.way != .Later { e.answered = tick }
         } else {
             if id <= r.log.calls { return false }
@@ -689,7 +730,7 @@ priv fn Record.position(r: Record, id: u32) -> Option<u64> {
 /// Whether the script did not reach a call that no later run may forget.
 priv fn Entry.stays(e: Entry) -> bool { !e.used && (e.made() || e.approved || e.decided) }
 
-/// The end of a run, which counts if it has calls. Those that no tool got never happened. What the script repeated has its answer, even if it did not wait
+/// The end of a run, which counts if it has calls. Those that no tool got only keep their place. What the script repeated has its answer, even if it did not wait
 /// for that. What it did not reach comes last, except for reads, which may go out again if there is no plan.
 priv fn Record.merge(mut r: Record, mut run: Reader) {
     if run.calls.is_empty() {
@@ -703,7 +744,6 @@ priv fn Record.merge(mut r: Record, mut run: Reader) {
     }
     let list: Vec<Entry> = []
     for e in move std.mem.take(mut run.calls) {
-        if e.fate == .Queued && !r.exact { continue }
         if e.fate != .Waiting { e.approved = false }
         if e.answered == 0 && !(e.fate == .Sent || e.fate == .Waiting || e.fate == .Queued) { run.ticks += 1; e.answered = run.ticks }
         list.push(move e)
@@ -784,7 +824,7 @@ priv fn call_id(e: Entry) -> str {
     "${e.id}-${std.text.from_utf8_lossy(digits.view_of())}"
 }
 
-/// Find what goes out again: reads without an answer, and failures that no made or waiting call came after.
+/// Find what goes out again: calls that no tool got, reads without an answer, and failures that no made or waiting call came after.
 priv fn Record.settle_old(mut r: Record) {
     let last = 0u32
     for e in r.old { if (e.made() || e.fate == .Waiting) && !e.unreached { last = std.num.max(last, e.at) } }
@@ -793,7 +833,7 @@ priv fn Record.settle_old(mut r: Record) {
     let answers: Vec<u32> = []
     let kept: Vec<Entry> = []
     for e in move std.mem.take(mut r.old) {
-        e.again = !r.exact && (e.read && e.fate == .Sent || (e.fate == .Reason || e.fate == .Error) && !e.decided && last <= e.answered)
+        e.again = !r.exact && (e.fate == .Queued || e.read && e.fate == .Sent || (e.fate == .Reason || e.fate == .Error) && !e.decided && last <= e.answered)
         e.before = made
         if e.read { for a in answers { if a < e.at { e.done += 1 } } }
         if e.made() { made += 1; answers.push(e.answered) }
