@@ -471,13 +471,15 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 vm.poll_tick()?
                 let at = base + i.b.to_u64()
                 let argc = if i.op == .CallSpread { vm.spread_out(at)? } else { i.c.to_u32() }
-                // Before anything else can read the arguments: the last one of CallApply may be a placeholder.
+                // The last argument of CallApply may be a placeholder.
+                let quick = if i.op == .CallApply { HOLE } else { vm.quick_native(at, argc) }
+                if quick != HOLE { vm.stack[base + i.a.to_u64()] = quick; continue }
+                // Before anything else can read the arguments.
                 if i.op == .CallApply || vm.forwards(vm.stack[at]) { vm.call_rest(i, base, argc)?; continue }
                 let target = vm.closure_code(vm.stack[at])
                 if target == NO_ID && vm.has_frame(vm.stack[at]) && vm.enter_native(at, argc)? { continue }
                 if !vm.runs_here(target) {
-                    let quick = vm.quick_native(at, argc)
-                    let v = if quick == HOLE { vm.call_other(at, argc, UNDEF, true)? } else { quick }
+                    let v = vm.call_other(at, argc, UNDEF, true)?
                     vm.stack[base + i.a.to_u64()] = v
                 }
                 else { vm.push_frame(target, vm.stack[at].id(), at, argc, 0u32, UNDEF)? }
@@ -512,11 +514,13 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 vm.leave_generator(i)?
                 continue
             }
-            .JumpEq => { if vm.loose_here(i, base) || vm.test_text(i, base) { continue } }
-            .SEq | .SNe | .Lt | .Le | .Gt | .Ge | .JumpSEq | .JumpLt | .JumpLe | .JumpGt | .JumpGe => { if vm.test_text(i, base) { continue } }
+            .Add => { if vm.join_here(i, base) { continue } }
+            .JumpEq => { if vm.loose_here(i, base) || vm.same_here(i, base) { continue } }
+            .SEq | .SNe | .JumpSEq => { if vm.same_here(i, base) { continue } }
+            .Lt | .Le | .Gt | .Ge | .JumpLt | .JumpLe | .JumpGt | .JumpGe => { if vm.order_here(i, base) { continue } }
             .Delegate => { if vm.stack[base + i.c.to_u64()] == Value.int(C_NORMAL) && vm.step_generator(base + i.b.to_u64(), vm.stack[base + i.a.to_u64()])? { continue } }
             .SetElem => { if vm.append(i, base) || vm.store_item(i, base) || vm.store_named(i, base) { continue } }
-            .GetElem => { if vm.load_item(i, base) || vm.load_named(i, base) { continue } }
+            .GetElem => { if if vm.stack[base + i.b.to_u64()].is_str() { vm.load_unit(i, base) } else { vm.load_item(i, base) || vm.load_named(i, base) } { continue } }
             .In => { if vm.has_named(i, base) { continue } }
             .InstanceOf => { if vm.instance_here(i, base) { continue } }
             .GetField | .GetLength => { if vm.read_again(i, base) || vm.getter_here(i, base)? { continue } }
@@ -601,21 +605,25 @@ fn Vm.store_item(mut vm: Vm, i: Ins, base: u64) -> bool {
     if v.is_int() { return Key { raw: if v.as_int() < 0i32 { 0u32 } else { INDEX_BIT | v.as_int().to_u32() } } }
     if v.is_sym() { v.sym_key() } else { Key { raw: if v.is_str() { vm.heap.strs[v.id().to_u64()].key } else { 0u32 } } }
 }
-/// GetElem of a character of a string, of a name that a table has or a shared site remembers, or of an array element whose
-/// index is a string, as in for-in. Like append, not arms of window.
+/// GetElem of a character of a string, r[b]. Like append, not an arm of window.
+@inline(never)
+fn Vm.load_unit(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let s = vm.stack[base + i.b.to_u64()]
+    let k = vm.stack[base + i.c.to_u64()]
+    if !k.is_int() || vm.heap.is_rope(s) { return false }
+    let n = k.as_int().to_u32().to_u64()
+    if n >= vm.heap.text_len(s) { return false }
+    let v = vm.heap.quick_text_of(vm.heap.flat(s).unit(n))
+    if v == HOLE { return false }
+    vm.stack[base + i.a.to_u64()] = v
+    true
+}
+/// GetElem of a name that a table has or a shared site remembers, or of an array element whose index is a string, as in
+/// for-in. Like append, not arms of window.
 @inline(never)
 fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.b.to_u64()]
     let key = vm.stack[base + i.c.to_u64()]
-    if o.is_str() {
-        if !key.is_int() || vm.heap.is_rope(o) { return false }
-        let n = key.as_int().to_u32().to_u64()
-        if n >= vm.heap.text_len(o) { return false }
-        let u = vm.heap.flat(o).unit(n)
-        if u > 255u16 || vm.heap.units[u.to_u64()] == UNDEF { return false }
-        vm.stack[base + i.a.to_u64()] = vm.heap.units[u.to_u64()]
-        return true
-    }
     let k = vm.known_key(key)
     if !o.is_obj() || k.raw == 0u32 { return false }
     let at = o.id().to_u64()

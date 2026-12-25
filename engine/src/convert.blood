@@ -81,9 +81,10 @@ fn Vm.same_text(mut vm: Vm, a: Value, b: Value) -> bool {
 fn Heap.same_flat(h: Heap, a: Value, b: Value) -> bool {
     let n = h.text_len(a)
     if n != h.text_len(b) { return false }
+    if n == 0u64 { return true }
     // Different strings of one length mostly differ in the first unit.
-    if n == 0u64 || h.flat(a).unit(0) != h.flat(b).unit(0) { return n == 0u64 }
-    n == 1u64 || h.flat(a).eq(h.flat(b))
+    if h.flat(a) is .Latin1(x) && h.flat(b) is .Latin1(y) { return x[0u64] == y[0u64] && (n == 1u64 || std.bytes.eq(x, y)) }
+    h.flat(a).eq(h.flat(b))
 }
 pub fn Vm.strict_eq(mut vm: Vm, a: Value, b: Value) -> bool {
     match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => if a.is_str() { vm.same_text(a, b) } else { vm.heap.big(a) == vm.heap.big(b) } }
@@ -141,29 +142,51 @@ fn Heap.text_order(h: Heap, x: Value, y: Value) -> i32 {
     }
     h.flat(x).cmp(h.flat(y))
 }
-/// The comparison or conditional jump i, if both operands are flat strings. Like append, not arms of window.
+/// Give the comparison i its result, or take its jump if it is one.
+@inline
+fn Vm.decide(mut vm: Vm, i: Ins, base: u64, jumps: bool, r: bool) {
+    if !jumps { vm.stack[base + i.a.to_u64()] = Value.bool(r) }
+    else if r == (i.c != 0u8) {
+        let last = vm.frames.len() - 1u64
+        vm.frames[last].pc = i.imm.to_u32().wrapping_sub(1u32)
+    }
+}
+/// SEq, SNe or a jump on equality, if both operands are strings and need no flattening. Like append, not arms of window.
 @inline(never)
-fn Vm.test_text(mut vm: Vm, i: Ins, base: u64) -> bool {
-    let jumps = match i.op { .JumpSEq | .JumpEq | .JumpLt | .JumpLe | .JumpGt | .JumpGe => true, _ => false }
+fn Vm.same_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let jumps = i.op == .JumpSEq || i.op == .JumpEq
+    let x = vm.stack[base + (if jumps { i.a } else { i.b }).to_u64()]
+    let y = vm.stack[base + (if jumps { i.b } else { i.c }).to_u64()]
+    if !x.is_str() || !y.is_str() { return false }
+    let same = vm.heap.text_len(x) == vm.heap.text_len(y)
+    if same {
+        if vm.heap.is_rope(x) || vm.heap.is_rope(y) { return false }
+        same = vm.heap.same_flat(x, y)
+    }
+    vm.decide(i, base, jumps, same != (i.op == .SNe))
+    true
+}
+/// Lt, Le, Gt, Ge or a jump on one, if both operands are flat strings. Like append, not arms of window.
+@inline(never)
+fn Vm.order_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let jumps = match i.op { .JumpLt | .JumpLe | .JumpGt | .JumpGe => true, _ => false }
     let x = vm.stack[base + (if jumps { i.a } else { i.b }).to_u64()]
     let y = vm.stack[base + (if jumps { i.b } else { i.c }).to_u64()]
     if !x.is_str() || !y.is_str() || vm.heap.is_rope(x) || vm.heap.is_rope(y) { return false }
-    let r = match i.op {
-        .SEq | .JumpSEq | .JumpEq => vm.heap.same_flat(x, y)
-        .SNe => !vm.heap.same_flat(x, y)
-        .Lt | .JumpLt => vm.heap.text_order(x, y) < 0i32
-        .Le | .JumpLe => vm.heap.text_order(x, y) <= 0i32
-        .Gt | .JumpGt => vm.heap.text_order(x, y) > 0i32
-        _ => vm.heap.text_order(x, y) >= 0i32
-    }
-    if !jumps { vm.stack[base + i.a.to_u64()] = Value.bool(r); return true }
-    let last = vm.frames.len() - 1u64
-    if r == (i.c != 0u8) { vm.frames[last].pc = i.imm.to_u32().wrapping_sub(1u32) }
+    let order = vm.heap.text_order(x, y)
+    vm.decide(i, base, jumps, match i.op {
+        .Lt | .JumpLt => order < 0i32
+        .Le | .JumpLe => order <= 0i32
+        .Gt | .JumpGt => order > 0i32
+        _ => order >= 0i32
+    })
     true
 }
-/// The string of unit u, if it is shared and made already, or HOLE.
-@inline fn Heap.shared_unit(h: Heap, u: u64) -> Value {
-    if u > 255u64 || h.units[u] == UNDEF { HOLE } else { h.units[u] }
+/// The string of unit u, or HOLE when making it has to wait for a collection or does not fit.
+@inline fn Heap.quick_text_of(mut h: Heap, u: u16) -> Value {
+    if u < 256u16 && h.units[u.to_u64()] != UNDEF { return h.units[u.to_u64()] }
+    if h.wants_collect() { return HOLE }
+    h.unit_text(u) catch { _ => HOLE }
 }
 /// IterNext of a loop over a string that is not over yet. Like append, not an arm of window.
 @inline(never)
@@ -174,7 +197,9 @@ fn Vm.step_text(mut vm: Vm, i: Ins, base: u64) -> bool {
     let d = vm.heap.objs[it.iterator.id().to_u64()].data.to_u64()
     let at = vm.heap.iters[d]
     if at.kind != ITER_STRING || !at.target.is_str() || vm.heap.is_rope(at.target) || at.index >= vm.heap.text_len(at.target) { return false }
-    let v = vm.heap.shared_unit(vm.heap.flat(at.target).unit(at.index).to_u64())
+    let u = vm.heap.flat(at.target).unit(at.index)
+    if std.utf16.is_high_surrogate(u) { return false }
+    let v = vm.heap.quick_text_of(u)
     if v == HOLE { return false }
     vm.heap.iters[d].index = at.index + 1u64
     vm.stack[base + i.a.to_u64()] = v
@@ -205,6 +230,22 @@ fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { hb.Host } fails { Sto
         return vm.join(s, vm.primitive_text(y)?)?
     }
     vm.arithmetic(.Add, x, y)?
+}
+/// Add of two strings, or of a short one and an integer, when no collection is due and the result fits. Like append, not
+/// an arm of window.
+@inline(never)
+fn Vm.join_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let x = vm.stack[base + i.b.to_u64()]
+    let y = vm.stack[base + i.c.to_u64()]
+    let (s, n) = if x.is_int() { (y, x) } else { (x, y) }
+    if !s.is_str() || vm.heap.wants_collect() { return false }
+    // The general path reports what fails here.
+    let v = if n.is_str() { vm.heap.join(x, y) catch { _ => return false } }
+        else if !n.is_int() || vm.heap.text_len(s) > FLAT_JOIN { return false }
+        else if vm.heap.text_len(s) == 0u64 { vm.heap.int_text(n.as_int()) catch { _ => return false } }
+        else { vm.heap.join_short([x, y]) catch { _ => return false } }
+    vm.stack[base + i.a.to_u64()] = v
+    true
 }
 /// v as Join takes it: strings and numbers stay, an object is converted as String() or, for_add, as + does it.
 fn Vm.to_piece(mut vm: Vm, v: Value, for_add: bool) -> Value needs { hb.Host } fails { Stop } {
