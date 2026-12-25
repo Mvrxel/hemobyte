@@ -4,6 +4,8 @@ namespace hb
 priv const SET_BIT: u8 = 32
 const MAP_NEXT: u16 = (11u16 << 8) | 10
 const SET_NEXT: u16 = MAP_NEXT | SET_BIT.to_u16()
+priv const MAP_SET: u16 = (11u16 << 8) | 1
+priv const SET_ADD: u16 = MAP_SET | SET_BIT.to_u16()
 const MAP_SIZE: u16 = (11u16 << 8) | 5
 const SET_SIZE: u16 = MAP_SIZE | SET_BIT.to_u16()
 priv const WEAK_BIT: u8 = 64
@@ -87,16 +89,21 @@ priv fn Vm.collection_property(mut vm: Vm, o: Value, name: str) -> Value needs {
     vm.get(o, k)?
 }
 
-/// The constructor calls the actual adder, including a subclass override. Both reads of a pair may run JS.
-priv fn Vm.collection_add_item(mut vm: Vm, set: bool, result: Value, adder: Value, item: Value) needs { hb.Host } fails { Stop } {
+/// The constructor calls the actual adder, including a subclass override, unless direct says that this is the built-in
+/// one of a Map or Set. Both reads of a pair may run JS.
+priv fn Vm.collection_add_item(mut vm: Vm, set: bool, result: Value, adder: Value, item: Value, direct: bool) needs { hb.Host } fails { Stop } {
+    if direct && set { vm.collection_store(vm.collection_data(result), item, UNDEF)?; return }
     vm.root(item)
     if set {
         let _ = vm.call(adder, result, [item])?
     } else {
         if !item.is_obj() { fail vm.error(.Type, "not an object") }
-        let key = vm.get(item, Key { raw: 0x8000_0000 })?
+        let key = vm.heap.dense_item(item.id(), 0)
+        if key == HOLE { key = vm.get(item, Key { raw: 0x8000_0000 })? }
         vm.root(key)
-        let value = vm.get(item, Key { raw: 0x8000_0001 })?
+        let value = vm.heap.dense_item(item.id(), 1)
+        if value == HOLE { value = vm.get(item, Key { raw: 0x8000_0001 })? }
+        if direct { vm.collection_store(vm.collection_data(result), key, value)?; return }
         vm.root(value)
         let _ = vm.call(adder, result, [key, value])?
     }
@@ -114,11 +121,16 @@ priv fn Vm.collection_construct(mut vm: Vm, c: Call, class: Class) -> Value need
     let adder = vm.collection_property(result, if set { "add" } else { "set" })?
     if !vm.is_callable(adder) { fail vm.error(.Type, "set/add is not a function") }
     vm.root(adder)
-    let it = vm.iter_open(input)?
+    // At the nesting limit the call still throws.
+    let direct = class is .Map | .Set && vm.depth < vm.limits.native_depth && rx_native(vm, adder, if set { SET_ADD } else { MAP_SET })
+    let method = vm.iter_method(input)?
+    let l = vm.loop_open_with(input, method)?
     let mark = vm.roots.len()
-    while vm.iter_next(it)? is .Some(item) {
-        if (try vm.collection_add_item(set, result, adder, item)) is .Err(e) { fail vm.iter_close_throw(it, e) }
+    let k = 0u64
+    while vm.loop_step(mut l, k)? is .Some(item) {
+        if (try vm.collection_add_item(set, result, adder, item, direct)) is .Err(e) { fail vm.loop_close_throw(mut l, e) }
         vm.roots.truncate(mark)
+        k += 1
     }
     result
 }
@@ -163,11 +175,12 @@ fn Vm.collection_step(mut vm: Vm, o: Value, set: bool) -> Option<Value> fails { 
 priv fn Vm.collection_each(mut vm: Vm, c: Call, d: u64, set: bool) needs { hb.Host } fails { Stop } {
     let f = vm.arg(c, 0)
     if !vm.is_callable(f) { fail vm.error(.Type, "not a function") }
+    let callback = vm.callback(f)
     let receiver = vm.arg(c, 1)
     let it = Iter { target: c.this, serial: 0, index: 0, kind: 0 }
     while vm.heap.collections[d].next(mut it) is .Some(e) {
         let value = if set { e.key } else { e.value }
-        let _ = vm.enter(f, receiver, [value, e.key, c.this])?
+        let _ = vm.recall(callback, receiver, [value, e.key, c.this])?
     }
 }
 
@@ -184,15 +197,17 @@ priv fn Vm.map_insert(mut vm: Vm, d: u64, key: Value, arg: Value, computed: bool
 }
 
 /// Groups are fresh, dense arrays. Neither a replaced Map.prototype.set nor a user-defined push is involved.
-priv fn Vm.group_item(mut vm: Vm, d: u64, f: Value, item: Value, index: u64) needs { hb.Host } fails { Stop } {
+priv fn Vm.group_item(mut vm: Vm, d: u64, f: Callback, item: Value, index: u64) needs { hb.Host } fails { Stop } {
     if index >= 9007199254740991 { fail vm.error(.Type, "too many items") }
     vm.root(item)
-    let key = vm.enter(f, UNDEF, [item, Value.num(index.to_f64())])?
+    let key = vm.recall(f, UNDEF, [item, Value.num(index.to_f64())])?
     if vm.heap.collection_get(d, key) is .Some(list) {
         let n = vm.heap.length(list.id())
         if n == NO_ID { fail vm.error(.Range, "invalid array length") }
-        let k = vm.array_index_key(n.to_u64())?
-        vm.put(list, k, item, PF_DATA)?
+        if !vm.heap.dense_define(list.id(), n.to_u64(), item) {
+            let k = vm.array_index_key(n.to_u64())?
+            vm.put(list, k, item, PF_DATA)?
+        }
     } else {
         let group = vm.new_array([item])?
         vm.collection_store(d, key, group)?
@@ -205,11 +220,13 @@ priv fn Vm.collection_group_by(mut vm: Vm, input: Value, f: Value) -> Value need
     let result = vm.collection_alloc(.Map, vm.protos.map)?
     vm.root(result)
     let d = vm.collection_data(result)
-    let it = vm.iter_open(input)?
+    let callback = vm.callback(f)
+    let method = vm.iter_method(input)?
+    let l = vm.loop_open_with(input, method)?
     let mark = vm.roots.len()
     let index: u64 = 0
-    while vm.iter_next(it)? is .Some(item) {
-        if (try vm.group_item(d, f, item, index)) is .Err(e) { fail vm.iter_close_throw(it, e) }
+    while vm.loop_step(mut l, index)? is .Some(item) {
+        if (try vm.group_item(d, callback, item, index)) is .Err(e) { fail vm.loop_close_throw(mut l, e) }
         vm.roots.truncate(mark)
         index += 1
     }
@@ -299,20 +316,24 @@ priv fn Vm.set_operation(mut vm: Vm, source: Value, d: u64, arg: Value, op: u8) 
     vm.set_via_keys(d, other, op, result)?
 }
 
-/// A call of get, set, add or has on a Map or Set, or HOLE when it is anything else or fails. The general call can repeat
-/// each of them, so one that lent text or found no room is left to it.
+/// A call of get, set, add, has or delete on a collection, or HOLE when it is anything else or fails. The general call can
+/// repeat the first four, so one that lent text or found no room is left to it.
 fn Heap.quick_collection(mut h: Heap, index: u8, this: Value, key: Value, value: Value) -> Value {
-    if index & WEAK_BIT != 0 || !this.is_obj() { return HOLE }
+    if !this.is_obj() { return HOLE }
     let set = index & SET_BIT != 0
     let at = this.id().to_u64()
-    if h.objs[at].class != (if set { Class.Set } else { Class.Map }) || h.objs[at].data == NO_ID { return HOLE }
+    if index & WEAK_BIT == 0 { if h.objs[at].class != (if set { Class.Set } else { Class.Map }) { return HOLE } }
+    // The general call looks at a key that is no object, which a weak collection may refuse.
+    else if !key.is_obj() || h.objs[at].class != (if set { Class.WeakSet } else { Class.WeakMap }) { return HOLE }
+    if h.objs[at].data == NO_ID { return HOLE }
     let d = h.objs[at].data.to_u64()
-    let r = match index & ~SET_BIT {
+    let r = match index & ~(SET_BIT | WEAK_BIT) {
         1 => {
             h.collection_put(d, key, if set { UNDEF } else { value }) catch { _ => return HOLE }
             this
         }
         2 => Value.bool(h.collection_get(d, key).is_some())
+        3 if h.loans.len() == 0 && !(key.is_str() && h.is_rope(key)) => Value.bool(h.collection_delete(d, key))
         11 if !set => h.collection_get(d, key) ?? UNDEF
         _ => return HOLE
     }

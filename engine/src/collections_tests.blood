@@ -123,3 +123,208 @@ test "collections: an iterator keeps live keys and values, not removed keys or a
     h.begin(); h.mark(it); h.finish([], [], [])
     assert h.is_live(it) && !h.is_live(map) && !h.is_live(a)
 }
+
+test "collections: random operations agree with a plain list of the entries" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let h = Heap.new(0)
+    let map = h.add_collection(.Map, NULL)?
+    let d = h.objs[map.id().to_u64()].data.to_u64()
+    let long = h.add_text(move Text.Latin1(Vec.filled(130, 'x')))?
+    let objects = [h.add_object(.Object, NULL, NO_ID)? for _ in 0..60]
+    // Which key, its value and when it was added. Two keys are the same if they were made as the same kind and number.
+    let list: Vec<(u64, Value, u64)> = []
+    let added = 0u64
+    let it = cursor(map)
+    let last = 0u64
+    let over = false
+    let range: u64 = [3u64, 12, 60][t.pick(3)]
+    for step in 0..400 {
+        let n = t.pick(range)
+        let kind = t.pick(7)
+        let x = n.to_f64() - 1.0
+        let name = h.add_text(move Text.Latin1(std.bytes.of_str("k$n")))?
+        let key = match kind {
+            0 => if t.bool() { Value.num(x) } else { Value.f64(if x == 0.0 && t.bool() { -0.0 } else { x }) }
+            1 => name
+            2 => if t.bool() { h.join(long, name)? } else { h.add_text(move Text.Latin1(std.bytes.of_str("${"x".repeat(130)}k$n")))? }
+            3 => h.add_big(move std.bigint.BigInt.from_i64(n.to_i64() - 1))?
+            4 => objects[n]
+            5 => { n = n % 4; [UNDEF, NULL, TRUE, FALSE][n] }
+            _ => { n = 0; Value { raw: [0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0000, 0x7ff8_0000_0000_0001][t.pick(3)] } }
+        }
+        let which = kind * 100 + n
+        let at = NO_ID.to_u64()
+        for i in 0..list.len() { if list[i].0 == which { at = i } }
+        let found = at != NO_ID.to_u64()
+        match t.pick(16) {
+            0 | 1 | 2 | 3 | 4 | 5 => {
+                h.collection_put(d, key, Value.int(step.to_i32()))?
+                if found { list[at].1 = Value.int(step.to_i32()) } else { added += 1; list.push((which, Value.int(step.to_i32()), added)) }
+            }
+            6 | 7 | 8 | 9 => {
+                assert h.collection_delete(d, key) == found
+                if found { let _ = list.remove(at)? }
+            }
+            10 | 11 | 12 => { assert (h.collection_get(d, key) ?? HOLE) == (if found { list[at].1 } else { HOLE }) }
+            13 => { if t.pick(12) == 0 { h.collections[d].clear(); list.clear() } }
+            _ => {
+                let next = HOLE
+                if !over { for e in list { if e.2 > last { next = e.1; last = e.2; break } } }
+                over = next == HOLE
+                let got = h.collections[d].next(mut it)
+                assert (if got is .Some(e) { e.value } else { HOLE }) == next
+            }
+        }
+        assert h.collections[d].size.to_u64() == list.len()
+    }
+    let all = cursor(map)
+    for e in list { assert h.collections[d].next(mut all) is .Some(entry) && entry.value == e.1 }
+    assert h.collections[d].next(mut all).is_none()
+}
+
+/// Runs each operation as the built-in and as a loop in JavaScript, on equal inputs and the same random choices.
+/// Both must end the same way: entries and their order, error, and the calls that a script can see.
+priv const COLLECTION_TWINS: str = r#"
+    ((seed, rounds) => {
+        const pick = n => (seed = seed * 16807 % 2147483647) % n;
+        const keys = [0, -0, 1, 1.5, NaN, "a", "ab", "a" + "b", "", null, undefined, true, 7n, 7n, Symbol.iterator, {}, []];
+        const key = () => keys[pick(keys.length)];
+        const text = v => {
+            if (typeof v !== "object" || !v) return typeof v + (Object.is(v, -0) ? "-0" : String(v));
+            return keys.includes(v) ? "object" + keys.indexOf(v) : v instanceof Map || v instanceof Set ? "collection" : `[${Object.values(v).map(text)}]`;
+        };
+        let log;
+        const note = (...parts) => { log += parts.map(text).join() + ";" };
+        class M extends Map { set(k, v) { return super.set(k, v) } }
+        class S extends Set { add(k) { return super.add(k) } }
+        const pair = () => {
+            const k = key(), v = pick(9);
+            switch (pick(12)) {
+                case 0: return { 0: k, get 1() { note("one"); return v } };
+                case 1: { const p = [k, v]; Object.defineProperty(p, 0, { get() { note("zero"); p[1] = 50; return k } }); return p }
+                case 2: return [k];
+                case 3: return [, v];
+                case 4: return pick(6) ? new String("xy") : 5;
+                case 5: return { get 0() { return [k, v] }, get 1() { return [[v], [k]] } };
+                default: return [k, v];
+            }
+        };
+        const inputs = [
+            items => items,
+            items => new Set(items),
+            items => ({ [Symbol.iterator]: () => {
+                let i = 0;
+                return { next: () => ({ done: i >= items.length, value: items[i++] }), return() { note("closed"); return {} } };
+            } }),
+            function* (items) { try { yield* items } finally { note("finally") } }
+        ];
+        // Each returns a function that a built-in calls. It may change the collection c that is being visited.
+        const callbacks = [
+            c => (v, k) => { note(v, k); return key() },
+            c => function (v, k, all) { "use strict"; note(this, v, k, all === c, arguments.length); return key() },
+            c => function (v) { note(typeof this, v); return pick(3) },
+            c => (v, k) => { note(v); if (pick(3) === 0) c?.delete(key()); return pick(2) },
+            c => (v, k) => { note(v); if (c && c.size < 20) c instanceof Map ? c.set(key(), pick(9)) : c.add(key()); return v },
+            c => (v, k) => { note(v); if (pick(4) === 0) c?.clear(); return "g" + pick(3) },
+            c => (v, k) => { note(v); if (pick(5) === 0) throw k; return [v] },
+            c => (v, k) => { note(v); c?.forEach(x => { note("inner", x) }); return NaN },
+            c => function (v, k) { note(v, k); return key() }.bind(5, 6),
+            c => new Proxy(v => { note(v); return -0 }, {}),
+            c => function* () { note("never") },
+            c => class { },
+            c => 5
+        ];
+        const check = f => { if (typeof f !== "function") throw TypeError("not a function") };
+        const fill = (map, c, input) => {
+            for (const item of input) {
+                if (map && Object(item) !== item) throw TypeError("not an object");
+                map ? c.set(item[0], item[1]) : c.add(item);
+            }
+            return c;
+        };
+        const visit = (c, f, receiver) => { check(f); for (const [k, v] of c.entries()) f.call(receiver, v, k, c) };
+        const map1 = (input, f) => { check(f); const out = []; let i = 0; for (const item of input) out.push(f.call(undefined, item, i++)); return out };
+        const group = (input, f) => {
+            check(f);
+            const groups = new Map;
+            let i = 0;
+            for (const item of input) {
+                const k = f.call(undefined, item, i++);
+                groups.has(k) ? groups.get(k).push(item) : groups.set(k, [item]);
+            }
+            return groups;
+        };
+        const all = (...runs) => {
+            const start = seed;
+            const results = runs.map(run => {
+                seed = start;
+                log = "";
+                let out;
+                try { const c = run(); out = (c.size ?? c.length) + ":" + [...c].map(text).join("|") } catch (e) { out = e?.name ? e.name + e.message : text(e) }
+                return out + log;
+            });
+            if (results.some(r => r !== results[0])) throw Error(results.join(" / "));
+        };
+        for (let round = 0; round < rounds; round++) {
+            const map = pick(2) === 1, how = pick(inputs.length), which = pick(callbacks.length);
+            const items = Array.from({ length: pick(9) }, () => map ? pair() : key()), some = Array.from({ length: pick(12) }, key);
+            const input = list => inputs[how](list), plain = map ? Map : Set;
+            all(() => new plain(input(items)), () => new (map ? M : S)(input(items)), () => fill(map, new plain, input(items)));
+            const each = visitor => () => {
+                const c = fill(map, new plain, map ? some.map((k, i) => [k, i]) : some);
+                visitor(c, callbacks[which](c), some[0]);
+                return c;
+            };
+            all(each((c, f, receiver) => c.forEach(f, receiver)), each(visit));
+            all(() => plain.groupBy(input(some), callbacks[which]()), () => group(input(some), callbacks[which]()));
+            // Here the callback can change what is being stepped through.
+            const live = run => () => { const c = fill(false, how ? new Set : some.slice(0, 0), how ? some : []); return run(c, callbacks[which](how ? c : undefined)) };
+            all(live((c, f) => Array.from(c, f)), live(map1));
+            all(live((c, f) => Set.groupBy(c, f)), live(group));
+        }
+        // An adder that is replaced on the prototype is still called, and a group ignores a setter on Array.prototype.
+        const add = Set.prototype.add, seen = [];
+        Set.prototype.add = function (k) { seen.push(k); return add.call(this, k) };
+        const size = new Set([3, 4, 3]).size;
+        Set.prototype.add = add;
+        Object.defineProperty(Array.prototype, 1, { set() { seen.push("setter") }, configurable: true });
+        const grouped = Map.groupBy([1, 2, 3], () => 0).get(0).join();
+        delete Array.prototype[1];
+        // The built-in adder of a Map still refuses a WeakMap.
+        const set = WeakMap.prototype.set;
+        WeakMap.prototype.set = Map.prototype.set;
+        let weak = "stored";
+        try { new WeakMap([[{}, 1]]) } catch (e) { weak = e.name }
+        WeakMap.prototype.set = set;
+        // Only the built-in holds this key, and then this item, while more is allocated. The locals overwrite registers
+        // that a finished call left behind.
+        const busy = (...values) => { let a = 1, b = 2, c = 3, d = 4, e = 5, f = 6; return [[7], [8]] };
+        const [held] = new Map([{ get 0() { return [1, 2] }, get 1() { let a = 1, b = 2, c = 3, d = 4; return busy(a, b, c, d) } }]);
+        let left = 1;
+        const once = { [Symbol.iterator]: () => ({ next: () => ({ done: left-- === 0, value: [5, 6] }) }) };
+        const [[, group1]] = Map.groupBy(once, v => { v = null; let a = 1, b = 2, c = 3, d = 4; return busy(a, b, c, d) });
+        // A return method that every array iterator inherits is called when a pair is no object.
+        const steps = Object.getPrototypeOf([][Symbol.iterator]());
+        let closed = 0;
+        steps.return = function () { closed += this.next().value; return {} };
+        try { new Map([5, 6]) } catch { closed += 0.5 }
+        try { Array.from([7, 8], () => { throw 0 }) } catch { closed += 0.25 }
+        delete steps.return;
+        return `${size} ${seen} ${grouped} ${weak} ${held} ${group1} ${closed}`;
+    })
+"#
+
+test "Map and Set constructors, forEach and groupBy agree with loops in JavaScript" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { IterTestHost } {
+        // A collection at every call is slow, so these seeds take fewer rounds.
+        let stress = seed % 8 == 5
+        let vm = Vm.new(Limits { gc_stress: stress })
+        let rounds: u64 = if stress { 12 } else { 60 }
+        let src = "try { $COLLECTION_TWINS(${t.uint_span(1, 2147483646)}, $rounds) } catch (e) { e.message }"
+        let v = vm.eval(std.bytes.of_str(src), "twins.js", false)?
+        let bytes = std.bytes.Bytes.new()
+        vm.text(v).push_utf8(mut bytes)
+        std.test.assert_eq("result", bytes.to_str() ?? "?", "2 3,4,3 1,2,3 TypeError 1,2,7,8 5,6 14.75")
+    }
+}
