@@ -3,6 +3,8 @@ namespace hb
 
 priv const ARRAY_FAMILY: u16 = 3u16 << 8u16
 const ARRAY_MAX_SAFE: u64 = 9007199254740991
+/// A direct copy asks for cancellation after this many elements, where poll_chunk does in a loop over single ones.
+priv const ARRAY_BLOCK: u64 = POLL_MASK + 1
 
 @derive(Copy, Eq)
 enum ArrayOp {
@@ -178,6 +180,10 @@ pub fn Vm.array_len(mut vm: Vm, o: Value) -> u64 needs { hb.Host } fails { Stop 
 }
 
 fn Vm.array_set_len(mut vm: Vm, o: Value, n: u64) needs { hb.Host } fails { Stop } {
+    if n <= std.u32.MAX.to_u64() && vm.plain_elements(o) is .Some(_) {
+        let _ = vm.heap.set_length(o.id(), n.to_u32()) catch { _ => fail vm.full() }
+        return
+    }
     vm.set(o, K_LENGTH, Value.num(n.to_f64()), true)?
 }
 
@@ -204,14 +210,15 @@ priv fn Vm.array_new(mut vm: Vm, n: u64) -> Value needs { hb.Host } fails { Stop
     vm.array_sized(proto, Value.num(n.to_f64()))?
 }
 
-priv fn Vm.array_species(mut vm: Vm, o: Value, n: u64) -> Value needs { hb.Host } fails { Stop } {
-    if !vm.array_is_array(o)? { return vm.array_new(n)? }
+/// The result of a method of o: what the species constructor makes of n, or an ordinary array of `len` holes.
+priv fn Vm.array_species(mut vm: Vm, o: Value, n: u64, len: u64) -> Value needs { hb.Host } fails { Stop } {
+    if !vm.array_is_array(o)? { return vm.array_new(len)? }
     let fallback = vm.protos.array_ctor
     let own = vm.get(o, K_CONSTRUCTOR)?
     // An array of another realm does not carry that realm's Array over to this one.
-    if vm.class_of(own) == .Function && vm.realm_of(own) != vm.realm && vm.realms[vm.realm_of(own).to_u64()].protos.array_ctor == own { return vm.array_new(n)? }
+    if vm.class_of(own) == .Function && vm.realm_of(own) != vm.realm && vm.realms[vm.realm_of(own).to_u64()].protos.array_ctor == own { return vm.array_new(len)? }
     let ctor = vm.species_of(own, fallback)?
-    if ctor == fallback { return vm.array_new(n)? }
+    if ctor == fallback { return vm.array_new(len)? }
     vm.root(ctor)
     let result = vm.construct(ctor, ctor, [Value.num(n.to_f64())])?
     vm.root(result)
@@ -302,17 +309,38 @@ priv fn Vm.array_at(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Val
     }
     if op == .At { return vm.array_get(o, at.to_u64(), false)? }
     let result = vm.array_new(len)?
-    let mark = vm.roots.len()
-    for i in 0..len {
-        vm.poll_chunk(i)?
-        let v = if i == at.to_u64() { vm.arg(c, 1) } else { vm.array_get(o, i, false)? }
-        vm.array_define(result, i, v)?
-        vm.roots.truncate(mark)
-    }
+    let i = at.to_u64()
+    vm.array_copy_all(result, 0, o, 0, i, false)?
+    vm.poll_chunk(i)?
+    vm.array_define(result, i, vm.arg(c, 1))?
+    vm.array_copy_all(result, i + 1, o, i + 1, len - i - 1, false)?
     result
 }
 
+/// Vm.plain_elements for an array that has all n elements from `from` on. Some may be holes, which inherit nothing.
+priv fn Vm.plain_run(mut vm: Vm, v: Value, from: u64, n: u64) -> Option<u64> {
+    let .Some(d) = vm.plain_elements(v) else { return .None }
+    if from + n <= vm.heap.arrays[d].len() { .Some(d) } else { .None }
+}
+
 priv fn Vm.array_move(mut vm: Vm, o: Value, to: u64, from: u64, count: u64, backward: bool) needs { hb.Host } fails { Stop } {
+    if count != 0 && vm.plain_run(o, from, count) is .Some(d) {
+        // A hole that lands past the end does not lengthen the array, so the loop below moves a run that ends in one.
+        let more = (to + count).saturating_sub(vm.heap.arrays[d].len())
+        if more == 0 || vm.heap.arrays[d][from + count - 1] != HOLE {
+            Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[d], more) catch { _ => fail vm.full() }
+            for _hole in 0..more { vm.heap.arrays[d].push(HOLE) }
+            let done = 0u64
+            while done < count {
+                vm.poll_chunk(done)?
+                let n = std.num.min(count - done, ARRAY_BLOCK)
+                let i = if backward { count - done - n } else { done }
+                vm.heap.arrays[d].copy_within(to + i, from + i, n)
+                done += n
+            }
+            return
+        }
+    }
     let mark = vm.roots.len()
     for k in 0..count {
         vm.poll_chunk(k)?
@@ -361,6 +389,25 @@ priv fn Vm.array_pop(mut vm: Vm, o: Value, len: u64, front: bool) -> Value needs
 }
 
 priv fn Vm.array_copy_present(mut vm: Vm, result: Value, to: u64, o: Value, from: u64, n: u64) needs { hb.Host } fails { Stop } {
+    if vm.plain_run(o, from, n) is .Some(d) && vm.plain_elements(result) is .Some(r) {
+        // Append the run when it starts where the result ends. A species constructor can return o itself.
+        if d != r && vm.heap.arrays[r].len() == to {
+            // Holes at the end do not lengthen the result.
+            let end = n
+            while end != 0 && vm.heap.arrays[d][from + end - 1] == HOLE { end -= 1 }
+            Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[r], end) catch { _ => fail vm.full() }
+            let done = 0u64
+            while done < end {
+                vm.poll_chunk(done)?
+                let count = std.num.min(end - done, ARRAY_BLOCK)
+                let out = std.mem.take(mut vm.heap.arrays[r])
+                out.items.copy_from_slice(to + done, vm.heap.arrays[d], from + done, count)
+                vm.heap.arrays[r] = move out
+                done += count
+            }
+            return
+        }
+    }
     let mark = vm.roots.len()
     for k in 0..n {
         vm.poll_chunk(k)?
@@ -370,8 +417,36 @@ priv fn Vm.array_copy_present(mut vm: Vm, result: Value, to: u64, o: Value, from
     }
 }
 
+/// Fill n elements of an array this file just made, from `to` on, with o's from `from` on, the last one first if `down`.
+/// An absent element becomes undefined. The polls count the elements of the result.
+priv fn Vm.array_copy_all(mut vm: Vm, result: Value, to: u64, o: Value, from: u64, n: u64, down: bool) needs { hb.Host } fails { Stop } {
+    if vm.plain_run(o, from, n) is .Some(d) && vm.plain_run(result, to, n) is .Some(r) {
+        let done = 0u64
+        while done < n {
+            vm.poll_chunk(to + done)?
+            let end = std.num.min(done + ARRAY_BLOCK - (to + done) % ARRAY_BLOCK, n)
+            let out = std.mem.take(mut vm.heap.arrays[r])
+            for k in done..end {
+                let v = vm.heap.arrays[d][from + (if down { n - k - 1 } else { k })]
+                out[to + k] = if v == HOLE { UNDEF } else { v }
+            }
+            vm.heap.arrays[r] = move out
+            done = end
+        }
+        return
+    }
+    let mark = vm.roots.len()
+    for k in 0..n {
+        vm.poll_chunk(to + k)?
+        let v = vm.array_get(o, from + (if down { n - k - 1 } else { k }), false)?
+        vm.array_define(result, to + k, v)?
+        vm.roots.truncate(mark)
+    }
+}
+
 priv fn Vm.array_slice(mut vm: Vm, o: Value, start: u64, count: u64) -> Value needs { hb.Host } fails { Stop } {
-    let result = vm.array_species(o, count)?
+    // The copy appends to an empty result without writing holes first, and the length is set in the end.
+    let result = vm.array_species(o, count, if vm.plain_elements(o) is .Some(_) { 0 } else { count })?
     vm.array_copy_present(result, 0, o, start, count)?
     vm.array_set_len(result, count)?
     result
@@ -384,7 +459,7 @@ priv fn Vm.array_spreadable(mut vm: Vm, v: Value) -> bool needs { hb.Host } fail
 }
 
 priv fn Vm.array_concat(mut vm: Vm, o: Value, c: Call) -> Value needs { hb.Host } fails { Stop } {
-    let result = vm.array_species(o, 0)?
+    let result = vm.array_species(o, 0, 0)?
     let n = 0u64
     for k in 0u64..=c.argc.to_u64() {
         let v = if k == 0 { o } else { vm.arg(c, k.to_u32() - 1) }
@@ -399,26 +474,41 @@ priv fn Vm.array_concat(mut vm: Vm, o: Value, c: Call) -> Value needs { hb.Host 
 }
 
 priv fn Vm.array_reverse(mut vm: Vm, o: Value, len: u64, copy: bool) -> Value needs { hb.Host } fails { Stop } {
-    let result = if copy { vm.array_new(len)? } else { o }
-    let count = if copy { len } else { len / 2 }
+    if copy {
+        let result = vm.array_new(len)?
+        vm.array_copy_all(result, 0, o, 0, len, true)?
+        return result
+    }
+    let count = len / 2
+    if vm.plain_run(o, 0, len) is .Some(d) {
+        let lo = 0u64
+        while lo < count {
+            vm.poll_chunk(lo)?
+            let end = std.num.min(lo + ARRAY_BLOCK, count)
+            let items = std.mem.take(mut vm.heap.arrays[d])
+            for i in lo..end {
+                let v = items[i]
+                items[i] = items[len - i - 1]
+                items[len - i - 1] = v
+            }
+            vm.heap.arrays[d] = move items
+            lo = end
+        }
+        return o
+    }
     let mark = vm.roots.len()
     for lo in 0..count {
         vm.poll_chunk(lo)?
         let hi = len - lo - 1
-        if copy {
-            let v = vm.array_get(o, hi, false)?
-            vm.array_define(result, lo, v)?
-        } else {
-            let left = vm.array_get(o, lo, true)?
-            let right = vm.array_get(o, hi, true)?
-            if left != HOLE || right != HOLE {
-                vm.array_write(o, lo, right)?
-                vm.array_write(o, hi, left)?
-            }
+        let left = vm.array_get(o, lo, true)?
+        let right = vm.array_get(o, hi, true)?
+        if left != HOLE || right != HOLE {
+            vm.array_write(o, lo, right)?
+            vm.array_write(o, hi, left)?
         }
         vm.roots.truncate(mark)
     }
-    result
+    o
 }
 
 priv fn Vm.array_splice(mut vm: Vm, o: Value, len: u64, c: Call, copy: bool) -> Value needs { hb.Host } fails { Stop } {
@@ -433,21 +523,19 @@ priv fn Vm.array_splice(mut vm: Vm, o: Value, len: u64, c: Call, copy: bool) -> 
     if size > ARRAY_MAX_SAFE { fail vm.error(.Type, "Array too long") }
     if copy {
         let result = vm.array_new(size)?
-        let mark = vm.roots.len()
-        for i in 0..size {
+        vm.array_copy_all(result, 0, o, 0, start, false)?
+        for i in start..start + add {
             vm.poll_chunk(i)?
-            let v = if i < start { vm.array_get(o, i, false)? }
-                else if i < start + add { vm.arg(c, (i - start).to_u32() + 2) }
-                else { vm.array_get(o, i - add + remove, false)? }
-            vm.array_define(result, i, v)?
-            vm.roots.truncate(mark)
+            vm.array_define(result, i, vm.arg(c, (i - start).to_u32() + 2))?
         }
+        vm.array_copy_all(result, start + add, o, start + remove, len - start - remove, false)?
         return result
     }
     let result = vm.array_slice(o, start, remove)?
     if add != remove {
         vm.array_move(o, start + add, start + remove, len - start - remove, add > remove)?
-        let k = len
+        // Setting the length below drops the tail of a plain array at once.
+        let k = if vm.plain_elements(o) is .Some(_) { size } else { len }
         while k > size {
             vm.poll_chunk(len - k)?
             k -= 1
@@ -491,8 +579,8 @@ priv fn Vm.array_visit(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> 
     let find = find_index || op is .Find | .FindLast
     let reduce = op is .Reduce | .ReduceRight
     let result = match op {
-        .Map => vm.array_species(o, len)?
-        .Filter => vm.array_species(o, 0)?
+        .Map => vm.array_species(o, len, len)?
+        .Filter => vm.array_species(o, 0, 0)?
         .Reduce | .ReduceRight => if c.argc >= 2 { second } else { HOLE }
         .Some => FALSE
         .Every => TRUE
@@ -599,7 +687,7 @@ priv fn Vm.array_flat(mut vm: Vm, o: Value, len: u64, c: Call, map: bool) -> Val
     if map && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
     let depth = if map || arg == UNDEF { 1u64 } else { array_clamp(vm.to_integer(arg)?, ARRAY_MAX_SAFE) }
     let f = vm.callback(arg)
-    let result = vm.array_species(o, 0)?
+    let result = vm.array_species(o, 0, 0)?
     // Keep a stack rather than recursing on the Blood stack for flat(Infinity).
     let levels: Vec<ArrayLevel> = [ArrayLevel { source: o, len, mark: vm.roots.len() }]
     let n = 0u64

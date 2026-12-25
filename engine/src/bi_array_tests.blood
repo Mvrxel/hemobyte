@@ -174,3 +174,146 @@ test "Array.fromAsync: a host halt bypasses return and rejection handlers" {
         assert vm.eval(b"closed", "check.js", false)? == FALSE
     }
 }
+
+/// Runs a method on a plain array and on a twin that differs only in having a named property, which keeps the twin on
+/// the loops over single elements. Both must end the same way: result, error, contents, holes, attributes and calls.
+priv const ARRAY_TWINS: str = r#"
+    const nop = () => {}, species = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+    let log = '', a, made, twin;
+    // Text, since pushing to an array would run the setters that some kinds put on Array.prototype.
+    const note = (...parts) => { log += parts.join() + ';'; };
+    const item = i => i % 5 === 3 ? undefined : i % 7 === 4 ? 's' + i : i;
+    const make = (len, holes) => {
+        const a = [];
+        for (let i = 0; i < len; i++) if (!(holes >> i % 9 & 1)) a[i] = item(i);
+        a.length = len;
+        return a;
+    };
+    const piece = (len, holes) => twin ? Object.assign(make(len, holes), { tag: 1 }) : make(len, holes);
+    const accessor = (o, k, get) => Object.defineProperty(o, k, {
+        get, set(v) { note('set', k, v); }, configurable: true, enumerable: true
+    });
+    const watch = o => new Proxy(o, {
+        get(t, k, r) { note('get', String(k)); return Reflect.get(t, k, r); },
+        has(t, k) { note('has', String(k)); return k in t; },
+        defineProperty(t, k, d) { note('define', String(k)); return Reflect.defineProperty(t, k, d); },
+        deleteProperty(t, k) { note('delete', String(k)); return delete t[k]; }
+    });
+    const bySpecies = f => Object.defineProperty(Array, Symbol.species, {
+        get() { return function (n) { note('species', n); return made = f(n); }; }, configurable: true
+    });
+    // Each changes the array or the realm, and may return another receiver.
+    const kinds = [
+        nop,
+        () => { accessor(a, 1, () => 77); },
+        () => { accessor(a, 1, () => { a.length = 1; return 5; }); },
+        () => { Object.freeze(a); },
+        () => { Object.seal(a); },
+        () => { Object.preventExtensions(a); },
+        () => { Object.defineProperty(a, 'length', { writable: false }); },
+        () => { Object.setPrototypeOf(a, class Sub extends Array {}.prototype); },
+        () => { Object.prototype[3] = 'inherited'; },
+        () => watch(a),
+        () => { bySpecies(() => [9, , 8, 7, 6, 5, 4]); },
+        () => { bySpecies(() => a); },
+        () => { bySpecies(() => { a.length = 2; return []; }); },
+        () => { bySpecies(() => { a.push('late'); return [1]; }); },
+        () => { bySpecies(() => ({})); },
+        () => { bySpecies(() => Object.freeze([1, 2])); },
+        () => { bySpecies(() => accessor([1, 2, 3], 1, () => 6)); },
+        () => { bySpecies(n => watch(new Array(n))); },
+        // These two leave Array.prototype changed, which ends the direct copies in this realm.
+        () => { Array.prototype[2] = 'inherited'; },
+        () => { accessor(Array.prototype, 2, () => 'got'); }
+    ];
+    // p, q and r are positions. late runs f while the method converts its arguments, after it has read the length.
+    const late = (n, f) => ({ valueOf() { f(); return n; } });
+    // concat asks this argument whether to spread it, and it looks at the unfinished result of a species constructor.
+    const peek = { get [Symbol.isConcatSpreadable]() { note('unfinished', made?.length); return false; } };
+    const ops = [
+        (o, p, q) => o.slice(p, q),
+        (o, p, q) => o.slice(late(p, () => { a.length >>= 1; }), q),
+        (o, p, q, r, add) => o.splice(p, q, ...add),
+        (o, p) => o.splice(p),
+        (o, p, q, r, add) => o.splice(p, late(q, () => { a.length >>= 1; }), ...add),
+        (o, p, q, r, add) => o.splice(p, late(q, () => { a.push(1, 2); }), ...add),
+        (o, p, q, r, add) => o.toSpliced(p, q, ...add),
+        (o, p, q, r, add) => o.toSpliced(p, late(q, () => { a.length >>= 1; }), ...add),
+        (o, p) => o.with(p, 'new'),
+        (o, p) => o.with(late(p, () => { a.length >>= 1; }), 'new'),
+        o => o.reverse(),
+        o => o.toReversed(),
+        (o, p, q, r) => o.copyWithin(p, q, r),
+        (o, p, q, r) => o.copyWithin(p, q, late(r, () => { a.length >>= 1; })),
+        (o, p, q) => o.concat(piece(5, p & 511), piece(3, 4), peek, 'one', o, piece(4, q & 511)),
+        (o, p, q, r, add) => o.unshift(...add),
+        o => o.shift()
+    ];
+    const show = o => {
+        if (o === null || typeof o !== 'object') return typeof o + String(o);
+        let out = `${Array.isArray(o)} ${Object.isExtensible(o)}`;
+        for (const k of Object.getOwnPropertyNames(o)) if (k !== 'tag') {
+            const d = Object.getOwnPropertyDescriptor(o, k);
+            out += ` ${k}:${d.get ? 'accessor' : typeof d.value + String(d.value)} ${d.writable} ${d.enumerable} ${d.configurable}`;
+        }
+        return out;
+    };
+    const run = (asTwin, kind, len, holes, steps) => {
+        log = '';
+        made = undefined;
+        twin = asTwin;
+        a = piece(len, holes);
+        let out = '';
+        const o = kinds[kind]() ?? a;
+        for (const [op, p, q, r, add] of steps) {
+            let v;
+            try { v = ops[op](o, p, q, r, make(add, 0)); } catch (e) { v = e.name + e.message; }
+            out += `${v === a} ${v === o || show(v)}\n${show(a)}\n`;
+        }
+        Object.defineProperty(Array, Symbol.species, species);
+        delete Array.prototype[2];
+        delete Object.prototype[3];
+        return out + log;
+    };
+    const same = (...args) => run(false, ...args) === run(true, ...args);
+"#
+
+test "Array methods that copy elements directly agree with the loops over single elements" (seed: u64) {
+    provide { IterTestHost } {
+        let t = std.tape.fresh(seed)
+        // A collection at every call is slow, so few seeds ask for it, and only on short arrays.
+        let stress = seed % 16 == 5
+        let vm = Vm.new(Limits { gc_stress: stress })
+        let _ = vm.eval(std.bytes.of_str(ARRAY_TWINS), "twins.js", false)?
+        for src in [
+            // The argument shortens the array to 5, and the run 0..5 ends in a hole that lands past the new end.
+            "same(0, 10, 16, [[13, 3, 0, 5, 0]])"
+            // What the species constructor put in its array shows through a hole.
+            "same(10, 6, 4, [[0, 0, 6, 0, 0]])"
+            // A hole at the end of a piece does not lengthen the unfinished result.
+            "same(12, 4, 0, [[14, 0, 0, 0, 0]])"
+        ] { std.test.assert_eq(src, vm.eval(std.bytes.of_str(src), "holes.js", false)? == TRUE, true) }
+        let rounds: u64 = if stress { 8 } else { 40 }
+        for round in 0..rounds {
+            let last = round == rounds - 1
+            if last {
+                // Until here the array of each pair took the direct copies and its twin did not.
+                let plain = vm.eval(b"make(4, 2)", "plain.js", false)?
+                assert vm.plain_elements(plain) is .Some(_)
+                let twin = vm.eval(b"Object.assign(make(4, 2), { tag: 1 })", "twin.js", false)?
+                assert vm.plain_elements(twin) is .None
+            }
+            let kind = if last { 18 + t.pick(2) } else if t.bool() { 0u64 } else { t.pick(18) }
+            let len = if round == 0 && !stress { 1023 * (1 + t.pick(3)) + t.pick(4) } else { t.pick(12) }
+            let steps = ""
+            for _ in 0..1 + t.pick(3) {
+                let reach = len.to_i64() + 2
+                let at = [t.int_span(-reach, reach) for _ in 0..3]
+                steps = "$steps[${t.pick(17)}, ${at[0]}, ${at[1]}, ${at[2]}, ${t.pick(5)}], "
+            }
+            let holes = if t.bool() { 0u64 } else { t.pick(512) }
+            let src = "same($kind, $len, $holes, [$steps])"
+            std.test.assert_eq(src, vm.eval(std.bytes.of_str(src), "round.js", false)? == TRUE, true)
+        }
+    }
+}
