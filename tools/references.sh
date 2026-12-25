@@ -39,20 +39,32 @@ publish() {
     cmp -s "$1" "$2" || install -m 755 "$1" "$2"
 }
 
-# Build with the given options, run the tuning set to record a profile, and build again with that profile.
-# The caller defines compile, which takes all compiler options as one argument and leaves an engine in $built.
+# Build with the given options, run the tuning set to record a profile, and build again with that profile and with
+# the given link options. A target that links in the function order sets order to a file name and names it there.
+# The caller defines compile, which takes the compiler and the link options as one argument each and leaves an engine in $built.
 # Without -ffp-contract=off, x86-64-v3 code rounds a * b + c once, and JavaScript has to round it twice.
 train() {
-    local options="$1 -ffp-contract=off" profile=$PWD/build/$target.profile
+    local options="$1 -ffp-contract=off" link=$2 profile=$PWD/build/$target.profile
     rm -rf "$profile" "$profile.merged"
-    compile "$options -fprofile-generate=$profile"
-    python3 tools/benchmark.py train "$built --script"
+    if [[ $order ]]; then
+        # Every run writes its own file, because the function order counts the workloads that use a function.
+        mkdir "$profile"
+        compile "$options -fprofile-generate" ''
+        python3 tools/benchmark.py train "env LLVM_PROFILE_FILE=$profile/%p.profraw $built --script"
+        python3 -c 'import sys; sys.path.insert(0, "tools"); import release; print(*release.order(sys.argv[1:]), sep="\n")' \
+            "$profile"/*.profraw > "$order"
+    else
+        # All runs add to one file, which loses the targets of indirect calls, because every run has other addresses.
+        # That helps: with one file per run Clang turns those calls into direct ones, and QuickJS is 9% slower.
+        compile "$options -fprofile-generate=$profile" ''
+        python3 tools/benchmark.py train "$built --script"
+    fi
     llvm-profdata-19 merge -o "$profile.merged" "$profile"
     options="$options -fprofile-use=$profile.merged"
-    compile "$options"
+    compile "$options" "$link"
     publish "$built" "$fast"
     smoke "$("$fast" -e "$program")"
-    record "binary=$fast" "compiler=$clang_version" "options=$options" "suite=$(sha256sum < bench/workloads.json | cut -d' ' -f1)"
+    record "binary=$fast" "compiler=$clang_version" "options=$options" "link=$link" "suite=$(sha256sum < bench/workloads.json | cut -d' ' -f1)"
 }
 
 program='let sum = 0
@@ -121,29 +133,37 @@ for target; do
             ;;
         quickjs-fast)
             checkout bellard/quickjs "$quickjs"
-            built=$PWD/build/quickjs-fast/qjs fast=build/qjs-fast
+            built=$PWD/build/quickjs-fast/qjs fast=build/qjs-fast order=
+            # The interpreter loop runs fastest when JS_CallInternal starts 16 bytes into a cache line, so the link puts it behind a pad.
+            pad=$PWD/build/quickjs-fast.pad
+            printf '.section .text.loop_pad,"ax",@progbits\n.p2align 6\nloop_pad:\n.fill 16, 1, 0xcc\n' |
+                clang-19 -c -x assembler - -o "$pad.o"
+            printf 'loop_pad\nJS_CallInternal\n' > "$pad.order"
             compile() {
                 # Upstream's Makefile keeps its objects beside the sources.
                 rm -rf build/quickjs-fast
                 mkdir build/quickjs-fast
                 git -C .deps/quickjs archive HEAD | tar -x -C build/quickjs-fast
                 make -C build/quickjs-fast -s -j"$(nproc)" CONFIG_CLANG=y CC=clang-19 HOST_CC=clang-19 AR=llvm-ar-19 \
-                    "CFLAGS_OPT=\$(CFLAGS) $1" "LDFLAGS=$1 -fuse-ld=lld-19" qjs
+                    "CFLAGS_OPT=\$(CFLAGS) $1" "LDFLAGS=$1 -fuse-ld=lld-19 $2" qjs
             }
-            train '-O3 -march=x86-64-v3 -flto'
+            train '-O3 -march=x86-64-v3 -flto' "$pad.o -Wl,--symbol-ordering-file=$pad.order -Wl,--no-warn-symbol-ordering"
             ;;
         quickjs-ng-fast)
             checkout quickjs-ng/quickjs "$quickjs_ng"
-            built=$PWD/build/quickjs-ng-fast/qjs fast=build/qjs-ng-fast
+            built=$PWD/build/quickjs-ng-fast/qjs fast=build/qjs-ng-fast order=$PWD/build/quickjs-ng-fast.order
             compile() {
                 rm -rf build/quickjs-ng-fast
                 cmake -S .deps/quickjs-ng -B build/quickjs-ng-fast -G Ninja --log-level=WARNING \
                     -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-19 -DCMAKE_AR=/usr/bin/llvm-ar-19 \
                     -DCMAKE_RANLIB=/usr/bin/llvm-ranlib-19 "-DCMAKE_C_FLAGS_RELEASE=$1 -DNDEBUG" \
-                    -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-19
+                    "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld-19 $2"
                 ninja -C build/quickjs-ng-fast --quiet qjs_exe
             }
-            train '-O2 -march=x86-64-v3 -flto'
+            # LLVM options that keep an interpreter loop's state in registers. They work at the link, which generates the code.
+            loop_options=$(printf -- '-Wl,-mllvm,%s ' -disable-constant-hoisting -regalloc-csr-first-time-cost=20 \
+                -enable-misched=false -disable-tail-duplicate)
+            train '-O2 -march=x86-64-v3 -flto' "-Wl,--symbol-ordering-file=$order -Wl,--no-warn-symbol-ordering $loop_options"
             ;;
         test262)
             checkout tc39/test262 3bdf15a6e251c469fea90cc613486b84272785a7

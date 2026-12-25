@@ -27,7 +27,7 @@ On the [recorded orb](orb.json), a cold run of all four targets takes 3 min 54 s
 
 ## The fast builds are the fastest we measured
 
-They get every option that hemobyte's build can get: the optimization level, full link-time optimization, the `x86-64-v3` CPU target and profile-guided optimization. The script builds each engine with counters, runs every tuning workload once with it and builds again with that profile. No held-out workload takes part.
+They get every option that hemobyte's build can get: the optimization level, full link-time optimization, the `x86-64-v3` CPU target, profile-guided optimization and the link options below. The script builds each engine with counters, runs every tuning workload once with it and builds again with that profile. No held-out workload takes part.
 
 We timed nine configurations of each engine on the 84 tuning workloads. The table gives the geometric mean speedup over upstream's own release settings, from three timings per workload:
 
@@ -44,6 +44,19 @@ We timed nine configurations of each engine on the 84 tuning workloads. The tabl
 | `-O3 -march=x86-64-v3 -flto`, PGO | **1.212×** | 1.195× |
 
 The script uses the bold ones. For QuickJS-NG the best three are within noise of each other. Without PGO no option helped by more than 3%.
+
+**The link options are measured too**, because hemobyte's release build has the same three kinds. An order file places the functions that most tuning workloads run next to each other. Four LLVM options (`loop_options` in the script) keep the state of an interpreter loop in registers. A pad fixes where `JS_CallInternal`, the function with the interpreter loop, starts in a cache line, because its speed depends on that. The speedup here is over the bold build of the same engine, on the same 84 workloads:
+
+| Added at the link | QuickJS | QuickJS-NG |
+|---|---:|---:|
+| Order file | 1.002× | not timed |
+| LLVM options | 0.955× | 1.016× |
+| Order file and LLVM options | 0.981× | **1.035×** |
+| Function 16 bytes into a cache line | **1.010×** | not timed |
+
+The script adds the bold ones. We chose the position by timing `int` and `crypto` with the function 0, 16, 32 and 48 bytes into a cache line. For QuickJS-NG no position was faster on both.
+
+**The two engines record their profiles differently.** The order file needs one profile file per run, so QuickJS-NG gets that. All runs of QuickJS add to one file instead, which loses the targets of indirect calls. With the targets Clang turns those calls into direct ones, and QuickJS is 9% slower (0.914×).
 
 All of them add `-ffp-contract=off` and link with LLD. Otherwise Clang fuses `a * b + c` into one instruction on `x86-64-v3`, which rounds once where JavaScript rounds twice. Both fast builds print the expected answer on every workload.
 
