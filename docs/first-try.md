@@ -11,8 +11,11 @@ An agent in code mode writes one script and runs it once. If the engine lacks so
 | QuickJS `--experimental` | 195 (97.5%) | 92 (92%) | 287 (95.7%) |
 | QuickJS | 187 (93.5%) | 88 (88%) | 275 (91.7%) |
 | QuickJS-NG | 187 (93.5%) | 88 (88%) | 275 (91.7%) |
+| *Later run:* hemobyte npm package `004a955` | 199 (99.5%) | 100 (100%) | 299 (99.7%) |
 
-This is the first run on the frozen files. The hemobyte that ran is the command line program with all of `Intl` and `Temporal`. It was built from commit `29a72cc`.
+All rows but the last are the first run on the frozen files. The hemobyte in it is the command line program with all of `Intl` and `Temporal`, built from commit `29a72cc`.
+
+**The npm package gave the same result as the command line program on every script.** We ran the same files through it once, after we knew the results of the first run. It is the engine as WebAssembly in Node, with the default options of `Sandbox`, built from commit `004a955`.
 
 ## Why scripts failed
 
@@ -51,7 +54,7 @@ This is the first run on the frozen files. The hemobyte that ran is the command 
 - **The prompt does not say that `Intl` may be missing.** A product on QuickJS could say so, or load a library for dates, and some of these scripts would then work.
 - **300 scripts are a sample.** 299 of 300 fits a true rate between about 98% and 99.9%, and 275 of 300 one between about 88% and 94%.
 - **A pilot of 30 other scripts came first**, in [`bench/agents/pilot/`](../bench/agents/pilot). hemobyte ran all 30 right and each of the three others 29. They are not in the numbers above. The rules changed after it, so `run --set pilot` refuses to start.
-- The host is JavaScript and runs in the engine that is tested. In a product the host is native code.
+- **The host is JavaScript and runs in the engine that is tested.** In a product the host is native code. The npm package too got the host, the tools and the script as one text, so its row does not test how `Sandbox` passes calls to the tools of a Node program. [`npm.mjs`](../bench/agents/npm.mjs) adds only a last line that waits for the outcome.
 
 ## Run it again
 
@@ -62,5 +65,7 @@ python3 tools/first_try.py run --out build/first-try.json --names \
     --engine node=node --engine hemobyte=build/hemobyte --engine quickjs=build/qjs \
     --engine 'quickjs --experimental=build/qjs --experimental' --engine quickjs-ng=build/qjs-ng
 ```
+
+For the npm package, build it with `tools/wasm.sh` and add `--engine "npm=node $PWD/bench/agents/npm.mjs"`.
 
 `run` refuses to start when a file differs from the frozen one. `report build/first-try.json --names` prints the tables again with each script that is not right.

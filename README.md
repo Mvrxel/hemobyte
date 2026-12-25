@@ -203,7 +203,7 @@ Models write code for the JavaScript they know, so an engine for agents has to r
 | QuickJS | 275 of 300 |
 | QuickJS-NG | 275 of 300 |
 
-One model wrote all of it, and other models may do better or worse. [Method, causes and every script](docs/first-try.md)
+The TypeScript package gives the same result on every script. One model wrote all of them, and other models may do better or worse. [Method, causes and every script](docs/first-try.md)
 
 ## Performance
 
