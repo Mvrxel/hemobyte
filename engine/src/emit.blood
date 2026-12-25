@@ -49,6 +49,7 @@ const M_FALSE: i32 = 2i32
 const M_TRUE: i32 = 3i32
 const M_UNINIT: i32 = 4i32
 const M_HOLE: i32 = 5i32
+const M_LATER: i32 = 0x1_0000i32       // plus a register, see Value.is_later
 
 fn Fn.new(fun: u32, f: Fun) -> Fn {
     Fn {
@@ -507,10 +508,9 @@ fn Emitter.prologue(mut e: Emitter, f: Fun) fails { Diag } {
     e.f.out.params = f.param_count
     e.f.out.length = f.length.to_u32()
     let rest = f.param_count > 0u32 && e.get(e.item(f.params, f.param_count - 1u32)).kind == .Rest
-    let all: u8 = 0u8
     if f.shares { e.f.out.flags = e.f.out.flags | CF_SHARES }
     if !f.simple { e.f.out.flags = e.f.out.flags | CF_COMPLEX }
-    if f.args || rest { e.f.out.flags = e.f.out.flags | CF_ARGS; all = e.alloc()? }
+    if f.args || rest { e.f.out.flags = e.f.out.flags | CF_ARGS; let _ = e.alloc()? }
     if f.flags & (CF_CTOR | CF_DERIVED) == CF_CTOR { e.run_fields(f.scope, 0u8)? }
     // Plain parameters live where the caller put them. A repeated name means the last one.
     for i in 0u32..f.param_count {
@@ -518,7 +518,7 @@ fn Emitter.prologue(mut e: Emitter, f: Fun) fails { Diag } {
         let target = if p.kind is .Default | .Rest { e.get(p.a) } else { p }
         // One that can be read too early gets a register of its own, and its value in its turn.
         if target.kind == .Ident && !e.tree.binds[target.b.to_u64()].tdz { e.tree.binds[target.b.to_u64()].slot = params + i }
-        if p.kind == .Rest { let _ = e.op(.Rest, (params + i).to_u8(), all, 0u8, i.to_i32()) }
+        if p.kind == .Rest { e.op1(.Rest, (params + i).to_u8(), i.to_i32()) }
     }
     for i in 0u32..f.param_count {
         let p = e.get(e.item(f.params, i))
@@ -527,7 +527,7 @@ fn Emitter.prologue(mut e: Emitter, f: Fun) fails { Diag } {
         let bind = e.tree.binds[target.b.to_u64()]
         if bind.captured && bind.slot == params + i { e.op3(.NewCell, (params + i).to_u8(), (params + i).to_u8(), 0u8) }
     }
-    e.implicit_names(f, all)?
+    e.implicit_names(f)?
     e.pack_scope(f.scope)?
     let b = e.tree.scopes[f.scope.to_u64()].first
     while b != NO_ID {
@@ -587,7 +587,7 @@ fn Emitter.parameter(mut e: Emitter, id: u32, r: u8) fails { Diag } {
 }
 
 /// Bindings the function fills itself: `this`, `arguments`, new.target and its own name.
-fn Emitter.implicit_names(mut e: Emitter, f: Fun, all: u8) fails { Diag } {
+fn Emitter.implicit_names(mut e: Emitter, f: Fun) fails { Diag } {
     let b = e.tree.scopes[f.scope.to_u64()].first
     while b != NO_ID {
         let bind = e.tree.binds[b.to_u64()]
@@ -603,7 +603,7 @@ fn Emitter.implicit_names(mut e: Emitter, f: Fun, all: u8) fails { Diag } {
             let r = e.alloc()?
             e.tree.binds[b.to_u64()].slot = r.to_u32()
             match bind.kind {
-                .Args => e.op1(.Arguments, r, all.to_i32())
+                .Args => { if e.makes_later(b) { e.misc(r, M_LATER | r.to_i32()) } else { e.op1(.Arguments, r, 0i32) } }
                 .Own | .Home => e.op1(.Callee, r, 0i32)
                 _ => e.op1(.NewTarget, r, 0i32)
             }
@@ -613,6 +613,14 @@ fn Emitter.implicit_names(mut e: Emitter, f: Fun, all: u8) fails { Diag } {
     }
 }
 
+/// Whether the object of the `arguments` variable b waits until something needs it. A suspended function has lost the
+/// arguments, and a closure or direct eval would see the placeholder.
+fn Emitter.makes_later(e: Emitter, b: u32) -> bool {
+    let bind = e.tree.binds[b.to_u64()]
+    let f = e.tree.funs[e.tree.scopes[bind.scope.to_u64()].func.to_u64()]
+    bind.kind == .Args && !bind.captured && !f.leaks && f.flags & (CF_GENERATOR | CF_ASYNC) == 0u32
+}
+
 fn Emitter.program(mut e: Emitter) fails { Diag } {
     let f = e.tree.funs[0u64]
     // Module grammar allows await. Only an actual top-level suspension needs an async entry.
@@ -620,7 +628,7 @@ fn Emitter.program(mut e: Emitter) fails { Diag } {
     let _ = e.alloc()?   // this
     if e.tree.eval { return e.eval_program(f)? }
     if !e.module { e.declare_script()? }
-    e.implicit_names(f, 0u8)?
+    e.implicit_names(f)?
     e.enter(f.scope)?
     let snapshot = NO_ID
     for i in 0u64..e.tree.links.exports.len() {

@@ -37,6 +37,7 @@ pub enum Op {
     NewRegExp                                   // r[a] = fresh RegExp from pattern r[b] and its own consts[imm], see regexp_literal
     Call, New                                   // callee r[b], this r[b + 1], c arguments from r[b + 2], result r[a]
     CallSpread, NewSpread                       // same, but r[b + 2] is an array holding the arguments
+    CallApply                                   // same as Call for f.apply(x, arguments), when that object may still have to be made
     Eval                                        // r[a] = direct eval at evals[c] and jump to imm, unless callee r[b] is another function
     Return, ReturnUndef, Throw, ThrowError      // r[a] | | r[a] | ErrKind b, message consts[imm]
     Using                                       // add r[b] and its method to r[a]. c: 1 async
@@ -44,7 +45,7 @@ pub enum Op {
     Suppress                                    // merge throw r[c] into completion (kind r[a], payload r[b])
     Import, ImportMeta                          // r[a] = import(r[b], r[c]) (imm: ImportPhase tag) | import.meta
     BindThis, Callee, NewTarget                 // coerce r0 as sloppy code sees it | r[a] = running function | r[a] = new.target
-    Arguments, Rest                             // r[a] from the argument array: r[imm] for Arguments, r[b] from item imm for Rest
+    Arguments, Rest                             // r[a] = the arguments object | an array of the arguments from number imm on. Both need CF_ARGS
     IterOpen                                    // r[a] = iterator record for r[b]. c: 0 sync iterator, 1 for-in keys, 2 for Delegate
     IterNext                                    // step r[b]; r[a] = value or undefined, r[c] = done
     IterClose                                   // close r[a] unless done. b: 1 preserves a pending throw over JS close errors
@@ -55,7 +56,7 @@ pub enum Op {
     DefMethod                                   // set closure r[c]'s name and home r[a] under key r[b]. imm: 0 method, 1 get, 2 set, +4 enumerable
     SuperBase                                   // r[a] = prototype of closure r[b]'s home (imm 0) or of the closure itself (imm 1)
     GetSuper, SetSuper                          // read into / write from r[a], base r[b], receiver r[b + 1], key r[c]. SetSuper imm: strict
-    SuperCall                                   // like New with new.target in r[b + 1]; imm 1 takes the arguments from the array in r[b + 2]
+    SuperCall                                   // like New with new.target in r[b + 1]; imm 1 takes the arguments from the array in r[b + 2], 2 those of the function
     CheckThis                                   // require r[a] initialized (imm 0) or still UNINIT (imm 1), else ReferenceError
     SetHome, SetName                            // set closure r[a]'s home or inferred name from r[b]
     DefClassField                               // define own data property r[a][r[b]] = r[c], throwing on failure
@@ -97,7 +98,7 @@ pub const CF_ARROW: u32 = 2u32
 pub const CF_METHOD: u32 = 4u32
 pub const CF_CTOR: u32 = 8u32
 pub const CF_DERIVED: u32 = 16u32
-pub const CF_ARGS: u32 = 32u32       // r[params + 1] receives an array of every argument at entry
+pub const CF_ARGS: u32 = 32u32       // the arguments stay below the frame's callee slot, and r[params + 1] is their number
 pub const CF_GENERATOR: u32 = 64u32
 pub const CF_ASYNC: u32 = 128u32
 pub const CF_GETTER: u32 = 256u32
@@ -136,11 +137,11 @@ fn regs0(imm: Imm) -> Shape8 { Shape8 { a: false, b: false, c: false, imm } }
 fn Op.operands(op: Op) -> Shape8 {
     match op {
         .Move | .NewCell | .CellGet | .CellSet | .Neg | .BitNot | .Not | .TypeOf | .ToNumber | .ToNumeric | .ToStr => regs2(.Plain)
-        .AddInt | .SubInt | .Inc | .SetProto | .CopyProps | .Rest | .ToObject => regs2(.Plain)
+        .AddInt | .SubInt | .Inc | .SetProto | .CopyProps | .ToObject => regs2(.Plain)
         .IterOpen | .AsyncIterOpen => regs2(.Plain)
         .IterNext | .AsyncIterCall | .IterUnpack | .Yield | .Delegate | .AsyncDelegate => regs3(.Plain)
         .IterClose => regs1(.Plain)
-        .LoadInt | .LoadMisc | .Fill | .Return | .Throw | .Callee | .NewTarget | .NewObject | .Arguments | .CheckCoercible => regs1(.Plain)
+        .LoadInt | .LoadMisc | .Fill | .Return | .Throw | .Callee | .NewTarget | .NewObject | .Arguments | .Rest | .CheckCoercible => regs1(.Plain)
         .LoadConst | .CheckInit => regs1(.Const)
         .NewRegExp => regs2(.Const)
         .CapGet | .CapSet => regs1(.Capture)
@@ -159,7 +160,7 @@ fn Op.operands(op: Op) -> Shape8 {
         .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined => regs1(.Target)
         .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq | .Eval => regs2(.Target)
         .GetField | .GetLength | .SetField | .DefField | .DelField => regs2(.Site)
-        .NewArray | .ArrayPush | .Call | .New | .CallSpread | .NewSpread | .Await => regs2(.Plain)
+        .NewArray | .ArrayPush | .Call | .New | .CallSpread | .NewSpread | .CallApply | .Await => regs2(.Plain)
         .NewFunc => regs1(.Child)
         .InitClass | .DefMethod | .GetSuper | .SetSuper | .DefClassField => regs3(.Plain)
         .SuperBase | .SuperCall | .SetHome | .SetName | .NewPrivate => regs2(.Plain)
@@ -194,7 +195,7 @@ pub fn Code.verify(code: Code, sites: u64) -> bool {
     for i in code.ins {
         // Ranges of registers.
         let last: u32 = match i.op {
-            .Call | .New | .SuperCall => i.b.to_u32() + 2u32 + i.c.to_u32()
+            .Call | .New | .SuperCall | .CallApply => i.b.to_u32() + 2u32 + i.c.to_u32()
             .GetSuper | .SetSuper => i.b.to_u32() + 2u32
             .Decorate => { if i.imm != DEC_CLASS && (i.imm & ~DEC_STATIC).to_u32() > DEC_FIELD.to_u32() { return false }; 0u32 }
             .RunInitializers => { if i.imm.to_u32() > 2u32 { return false }; 0u32 }
@@ -212,10 +213,12 @@ pub fn Code.verify(code: Code, sites: u64) -> bool {
                 let args = code.evals[i.c.to_u64()].args
                 i.b.to_u32() + 2u32 + (if args == NO_ID { 1u32 } else { args })
             }
-            .Arguments => { if i.imm < 0i32 { return false }; i.imm.to_u32() + 1u32 }
+            .Arguments | .Rest => { if i.imm < 0i32 || code.flags & CF_ARGS == 0u32 { return false }; code.params + 2u32 }
             _ => 0u32
         }
-        if i.op == .SuperCall && i.imm != 0i32 && (i.imm != 1i32 || i.c != 1u8) { return false }
+        if i.op == .SuperCall && i.imm != 0i32 && (i.imm != 1i32 || i.c != 1u8) && (i.imm != 2i32 || code.flags & CF_ARGS == 0u32) { return false }
+        // The placeholder of an object that a frame without its arguments could not make.
+        if i.op == .LoadMisc && i.imm >= LATER_BIT.to_i32() && (code.flags & (CF_ARGS | CF_GENERATOR | CF_ASYNC) != CF_ARGS || i.imm != (LATER_BIT.to_i32() | i.a.to_i32())) { return false }
         if last > regs { return false }
     }
     for e in code.evals {

@@ -432,10 +432,12 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
         // The window moves between frames without telling top, and spread arguments raise it for one call.
         vm.top = base + vm.codes[code].regs.to_u64()
         match i.op {
-            .Call | .CallSpread => {
+            .Call | .CallSpread | .CallApply => {
                 vm.poll_tick()?
                 let at = base + i.b.to_u64()
-                let argc = if i.op == .Call { i.c.to_u32() } else { vm.spread_out(at)? }
+                let argc = if i.op == .CallSpread { vm.spread_out(at)? } else { i.c.to_u32() }
+                // Before anything else can read the arguments: the last one of CallApply may be a placeholder.
+                if i.op == .CallApply || vm.forwards(vm.stack[at]) { vm.call_rest(i, base, argc)?; continue }
                 let target = vm.closure_code(vm.stack[at])
                 if !vm.runs_here(target) {
                     let unit = if argc == 1u32 && vm.stack[at + 1u64].is_str() { vm.read_unit(at) } else { UNDEF }
@@ -677,18 +679,18 @@ fn Vm.read_unit(vm: Vm, at: u64) -> Value {
 fn Vm.push_frame(mut vm: Vm, code: u32, func: u32, at: u64, argc: u32, flags: u32, new_target: Value) fails { Stop } {
     let c = code.to_u64()
     if vm.codes[c].flags & CF_CTOR != 0u32 && flags & FF_NEW == 0u32 { fail vm.error(.Type, "class constructors must be invoked with 'new'") }
-    let base = at + 1u64
     let regs = vm.codes[c].regs.to_u64()
     let params = vm.codes[c].params
-    let given = base + argc.to_u64()
-    if std.num.max(given, base) + (WINDOW * 2u64) > vm.stack.len() { vm.grow(given + (WINDOW * 2u64))? }
-    for i in argc..params { vm.stack[base + 1u64 + i.to_u64()] = UNDEF }
+    let given = at + 1u64 + argc.to_u64()
+    if given + (WINDOW * 2u64) > vm.stack.len() { vm.grow(given + (WINDOW * 2u64))? }
+    let base = at + 1u64
     if vm.codes[c].flags & CF_ARGS != 0u32 {
-        // The extra arguments share slots with the callee's locals, so set them aside first.
-        let items = vm.stack[base + 1u64..given + 1u64].to_vec()
-        let v = vm.new_array(move items)?
-        vm.stack[base + 1u64 + params.to_u64()] = v
+        // Extra arguments would share slots with the callee's locals. Leave them all where they are and start above them.
+        base = given + 2u64
+        for i in 0u64..2u64 + std.num.min(argc, params).to_u64() { vm.stack[base - 1u64 + i] = vm.stack[at + i] }
+        vm.stack[base + 1u64 + params.to_u64()] = Value.int(argc.to_i32())
     }
+    for i in argc..params { vm.stack[base + 1u64 + i.to_u64()] = UNDEF }
     vm.frames.push(Frame { code, func, data: vm.func_data(func).to_u32(), base: base.to_u32(), pc: std.u32.MAX, flags, new_target })
     vm.top = base + regs
     if vm.top > vm.high { vm.high = vm.top }

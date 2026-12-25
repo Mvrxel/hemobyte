@@ -90,11 +90,27 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
         .JumpEq => { return vm.loose_eq(vm.stack[a], vm.stack[b])? == (i.c != 0u8) }
         .JumpSEq => { return vm.strict_eq(vm.stack[a], vm.stack[b]) == (i.c != 0u8) }
         .Poll => vm.poll_tick()?
-        .GetField | .GetLength => { let v = vm.load_field(vm.stack[b], s)?; vm.stack[a] = v }
+        .GetField | .GetLength => {
+            let o = vm.stack[b]
+            if o.is_later() {
+                if i.op == .GetLength && vm.stack[base + (o.raw & 255u64)] == o { vm.stack[a] = Value.int(vm.arguments_of(base).0.to_i32()); return false }
+                o = vm.arguments_in(base, o)?
+            }
+            let v = vm.load_field(o, s)?
+            vm.stack[a] = v
+        }
         .SetField => vm.store_field(vm.stack[a], s, vm.stack[b], i.c != 0u8)?
         .DefField => vm.define_field(vm.stack[a], s, vm.stack[b])?
-        .DelField => { let r = vm.remove(vm.stack[b], vm.sites[s].key, i.c != 0u8)?; vm.stack[a] = Value.bool(r) }
-        .GetElem => { let v = vm.load_element(vm.stack[b], vm.stack[c])?; vm.stack[a] = v }
+        .DelField => { let o = vm.arguments_in(base, vm.stack[b])?; let r = vm.remove(o, vm.sites[s].key, i.c != 0u8)?; vm.stack[a] = Value.bool(r) }
+        .GetElem => {
+            let o = vm.stack[b]
+            if o.is_later() {
+                if vm.argument_at(base, o, vm.stack[c]) is .Some(v) { vm.stack[a] = v; return false }
+                o = vm.arguments_in(base, o)?
+            }
+            let v = vm.load_element(o, vm.stack[c])?
+            vm.stack[a] = v
+        }
         .SetElem => {
             let o = vm.stack[a]
             if o == UNDEF || o == NULL { let k = vm.shown_key(vm.stack[b])?; fail vm.no_property("set", k, o) }
@@ -104,7 +120,7 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
             if (plain.epoch != vm.heap.proto_epoch || plain.shape == NO_ID) && vm.class_of(o) == .Array { vm.find_plain_array() }
         }
         .DefElem => { let k = vm.to_key(vm.stack[b])?; let _ = vm.define(vm.stack[a], k, vm.stack[c], PF_DATA)? }
-        .DelElem => { let k = vm.to_key(vm.stack[c])?; let r = vm.remove(vm.stack[b], k, i.imm != 0i32)?; vm.stack[a] = Value.bool(r) }
+        .DelElem => { let k = vm.to_key(vm.stack[c])?; let o = vm.arguments_in(base, vm.stack[b])?; let r = vm.remove(o, k, i.imm != 0i32)?; vm.stack[a] = Value.bool(r) }
         .DefAccessor => vm.define_accessor(vm.stack[a], vm.stack[b], vm.stack[c], i.imm)?
         .SetProto => {
             let p = vm.stack[b]
@@ -170,9 +186,8 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
         .Callee => { vm.stack[a] = vm.stack[base - 1u64] }
         .NewTarget => { vm.stack[a] = vm.frames[vm.frames.len() - 1u64].new_target }
         .Rest => {
-            let data = vm.heap.objs[vm.stack[b].id().to_u64()].data.to_u64()
-            let from = std.num.min(s, vm.heap.arrays[data].len())
-            let items = vm.heap.arrays[data][from..].to_vec()
+            let (n, from) = vm.arguments_of(base)
+            let items = vm.stack[from + std.num.min(s, n)..from + n].to_vec()
             let v = vm.new_array(move items)?
             vm.stack[a] = v
         }
@@ -187,7 +202,7 @@ fn Vm.finish(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { St
             vm.stack[a] = Value.int(C_THROW)
             vm.stack[b] = error
         }
-        .Arguments => { let v = vm.new_arguments(vm.stack[base + s], base)?; vm.stack[a] = v }
+        .Arguments => { let v = vm.new_arguments(base)?; vm.stack[a] = v }
         .IterOpen => {
             let record = if i.c == 2u8 { vm.loop_open_pair(vm.stack[b])? } else { vm.loop_open(vm.stack[b], i.c != 0u8)? }
             vm.stack[a] = record
@@ -257,13 +272,9 @@ fn Vm.define_accessor(mut vm: Vm, o: Value, key: Value, f: Value, imm: i32) need
 fn Vm.spread_out(mut vm: Vm, at: u64) -> u32 fails { Stop } {
     let data = vm.heap.objs[vm.stack[at + 2u64].id().to_u64()].data.to_u64()
     let n = vm.heap.arrays[data].len()
-    if n > 65534u64 { fail vm.error(.Range, "too many arguments in function call (only 65534 allowed)") }
-    let end = at + 2u64 + n
-    if end + WINDOW > vm.stack.len() { vm.grow(end + WINDOW)? }
+    if n > MAX_ARGUMENTS { fail vm.error(.Range, "too many arguments in function call (only 65534 allowed)") }
+    vm.reserve_arguments(at + 2u64, n)?
     for i in 0u64..n { vm.stack[at + 2u64 + i] = vm.heap.arrays[data][i] }
-    // They may reach past this frame's registers, and a native can collect.
-    vm.top = std.num.max(vm.top, end)
-    vm.high = std.num.max(vm.high, end)
     n.to_u32()
 }
 /// `{...from}` without the keys in `skip`.
@@ -282,17 +293,13 @@ fn Vm.copy_props(mut vm: Vm, to: Value, from: Value, skip: Vec<Key>) needs { hb.
     }
 }
 
-/// The arguments object. `all` is the array push_frame made, which becomes the object unless a rest parameter reads it.
-fn Vm.new_arguments(mut vm: Vm, all: Value, base: u64) -> Value fails { Stop } {
+/// The arguments object of the running function, whose registers start at base.
+fn Vm.new_arguments(mut vm: Vm, base: u64) -> Value fails { Stop } {
     let frame = vm.frames[vm.frames.len() - 1u64]
     let code = frame.code.to_u64()
-    let items = vm.heap.arrays[vm.heap.objs[all.id().to_u64()].data.to_u64()].clone()
-    let count = items.len()
-    // A parameter that has a cell here shares it. Emitter boxes parameters only when that matters.
-    for i in 0u64..std.num.min(count, vm.codes[code].params.to_u64()) {
-        let r = vm.stack[base + 1u64 + i]
-        if r.raw >> 48u64 == TAG_CELL && vm.codes[code].flags & CF_SHARES != 0u32 { items[i] = r }
-    }
+    let (count, from) = vm.arguments_of(base)
+    let items: Vec<Value> = Vec.with_capacity(count)
+    for i in 0u64..count { items.push(vm.argument(base, from, i)) }
     let o = vm.new_array_with(vm.protos.object, move items)?
     vm.heap.objs[o.id().to_u64()].class = .Arguments
     vm.put(o, K_LENGTH, Value.int(count.to_i32()), PF_METHOD)?
