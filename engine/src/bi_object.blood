@@ -431,18 +431,93 @@ priv fn object_add_entry(mut vm: Vm, result: Value, pair: Value) needs { hb.Host
     if !vm.define(result, k, value, PF_DATA)? { fail vm.error(.Type, "property is not configurable") }
 }
 
-priv fn object_from_entries(mut vm: Vm, source: Value) -> Value needs { hb.Host } fails { Stop } {
-    let result = vm.new_object(.Object, vm.protos.object)?
-    vm.root(result)
-    let it = vm.iter_open_entries(source)?
-    let mark = vm.roots.len()
+/// The key and the value of the next entry, if finding both runs no JS and makes no object. Otherwise the pair that the
+/// general path goes on from, or General when it has to take the step too.
+priv enum QuickEntry { Entry(Key, Value), Pair(Value), Over, General }
+@inline
+priv fn object_quick_entry(mut vm: Vm, mut l: Loop) -> QuickEntry fails { Stop } {
+    // The steps of the general path collect.
+    if vm.heap.wants_collect() { return .General }
+    let key = HOLE
+    let value = HOLE
+    let pair = HOLE
+    match vm.loop_quick_step(mut l) {
+        .General => return .General
+        .Over => return .Over
+        .Pair(k, v) => { key = k; value = v }
+        .One(p) => {
+            pair = p
+            if p.is_obj() { key = vm.heap.dense_item(p.id(), 0); value = vm.heap.dense_item(p.id(), 1) }
+        }
+    }
+    if value != HOLE {
+        if key.is_str() { return .Entry(vm.string_key(key)?, value) }
+        if key.is_int() && key.as_int() >= 0 { return .Entry(Key { raw: INDEX_BIT | key.as_int().to_u32() }, value) }
+    }
+    .Pair(if pair == HOLE { vm.new_array([key, value])? } else { pair })
+}
+
+/// For each first name, by its Key.raw, the shape + 1 of the last object that Object.fromEntries made. Ids stay valid until a
+/// collection, and a shape belongs to the realm of its prototype.
+struct EntryShapes { turn: u64 = 0, realm: u16 = 0, last: [u32; 16] = [0; 16] }
+
+/// Object.fromEntries for the entries up to the first that needs the general path. Objects made one after another mostly
+/// have the same names in the same order. As long as the names follow such an object, only the values are kept, and the
+/// object is made last with its shape. Returns the object, and the entry to go on with unless all are done.
+priv fn object_quick_entries(mut vm: Vm, mut l: Loop) -> (Value, QuickEntry) needs { hb.Host } fails { Stop } {
+    if vm.entry_shapes.turn != vm.heap.turns || vm.entry_shapes.realm != vm.realm { vm.entry_shapes = EntryShapes { turn: vm.heap.turns, realm: vm.realm } }
+    let result = UNDEF
+    let shape = NO_ID.to_u64()      // the shape to follow, while result is UNDEF
+    let values: Vec<Value> = []
+    let n: u64 = 0
     loop {
-        // QuickJS closes even on step failures here, unlike groupBy.
-        let next = vm.iter_next(it) catch { e => fail vm.iter_close_throw(it, e) }
+        vm.poll_chunk(n)?
+        let entry = object_quick_entry(mut vm, mut l)?
+        if result == UNDEF {
+            if entry is .Entry(k, v) {
+                if n == 0 {
+                    let guess = vm.entry_shapes.last[(k.raw & 15).to_u64()]
+                    if guess != 0 { shape = (guess - 1).to_u64(); values.reserve(vm.heap.shapes[shape].keys.len()) }
+                }
+                if shape != NO_ID.to_u64() && n < vm.heap.shapes[shape].keys.len() && vm.heap.shapes[shape].keys[n] == k { values.push(v); n += 1; continue }
+            } else if entry is .Over && shape != NO_ID.to_u64() && n == vm.heap.shapes[shape].keys.len() {
+                let o = vm.heap.place_as(.Object, shape.to_u32(), NO_ID, move values, 0) catch { _ => fail vm.full() }
+                return (o, .Over)
+            }
+            result = vm.new_object(.Object, vm.protos.object)?
+            for i in 0..values.len() { let _ = vm.heap.put_own(result.id(), vm.heap.shapes[shape].keys[i], values[i], PF_DATA) catch { _ => fail vm.full() } }
+        }
+        let .Entry(k, v) = entry else {
+            let made = vm.heap.objs[result.id().to_u64()].shape.to_u64()
+            if entry is .Over && n != 0 && !vm.heap.shapes[made].dictionary { vm.entry_shapes.last[(vm.heap.shapes[made].keys[0].raw & 15).to_u64()] = made.to_u32() + 1 }
+            return (result, entry)
+        }
+        let _ = vm.heap.put_own(result.id(), k, v, PF_DATA) catch { _ => fail vm.full() }
+        n += 1
+    }
+}
+
+priv fn object_from_entries(mut vm: Vm, source: Value) -> Value needs { hb.Host } fails { Stop } {
+    let l = vm.loop_open_entries(source)?
+    let (result, first) = object_quick_entries(mut vm, mut l) catch { e => fail vm.loop_close_throw(mut l, e) }
+    if first is .Over { return result }
+    vm.root(result)
+    let mark = vm.roots.len()
+    if first is .Pair(p) {
+        vm.root(p)
+        object_add_entry(mut vm, result, p) catch { e => fail vm.loop_close_throw(mut l, e) }
+        vm.roots.truncate(mark)
+    }
+    let k: u64 = 0
+    loop {
+        // QuickJS closes even on step failures here, unlike groupBy. A failed step clears l.it.
+        let it = l.it
+        let next = vm.loop_step(mut l, k) catch { e => { l.it = it; fail vm.loop_close_throw(mut l, e) } }
         let .Some(pair) = next else { break }
         vm.root(pair)
-        object_add_entry(mut vm, result, pair) catch { e => fail vm.iter_close_throw(it, e) }
+        object_add_entry(mut vm, result, pair) catch { e => fail vm.loop_close_throw(mut l, e) }
         vm.roots.truncate(mark)
+        k += 1
     }
     result
 }

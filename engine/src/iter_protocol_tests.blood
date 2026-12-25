@@ -54,6 +54,166 @@ test "only the fromEntries opener closes on a throwing next getter" {
     }
 }
 
+/// Object.fromEntries against its definition written in JS, for sources and pairs of every kind. Objects made one after
+/// another have nearly the same names, so that some follow the shape of an earlier one to the end and others leave it.
+priv const FROM_ENTRIES: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    function byHand(source) {
+        const it = source[Symbol.iterator](), result = {};
+        const close = e => { try { it.return?.(); } catch { } throw e; };
+        let next;
+        try { next = it.next; } catch (e) { close(e); }
+        for (;;) {
+            try {
+                const step = Reflect.apply(next, it, []);
+                if (Object(step) !== step) throw new TypeError('step');
+                if (step.done) return result;
+                const pair = step.value;
+                if (Object(pair) !== pair) throw new TypeError('pair');
+                const name = pair[0], value = pair[1];
+                Object.defineProperty(result, name, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+            } catch (e) { close(e); }
+        }
+    }
+    const show = v => typeof v == 'symbol' ? v.toString() : typeof v == 'object' && v ? 'object' : typeof v + ' ' + v;
+    const dump = o => Object.getPrototypeOf(o) !== Object.prototype ? 'prototype' : Reflect.ownKeys(o).map(k => {
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        return show(k) + ':' + show(d.value) + (d.writable && d.enumerable && d.configurable ? '' : ' attributes');
+    }).join() + '|' + Object.keys(o).join();
+    const names = ['a', 'b', 'c', 'region', 'month', 'long name with spaces', '', '__proto__', 'length', 'a"b', '\u0100', '1', '07', '-1', '4294967295', 'NaN'];
+    const listProto = Object.getPrototypeOf([].values()), next = listProto.next, open = Array.prototype[Symbol.iterator];
+
+    function entries(seed, way) {
+        const r = random(seed), log = [], make = way ? byHand : Object.fromEntries;
+        const template = Array.from({ length: r(6) }, () => names[r(names.length)]);
+        const name = k => {
+            switch (r(way < 0 ? 1 : 26)) {
+            case 0: return r(9);
+            case 1: return -1;
+            case 2: return 1.5;
+            case 3: return 2147483648;
+            case 4: return Symbol.iterator;
+            case 5: return { toString() { log.push('name'); source.length > 1 && source.pop?.(); return k; } };
+            case 6: return names[r(names.length)];
+            case 7: return null;
+            case 8: return k.slice(0, 1) + k.slice(1);      // the same name in a string that was no property name yet
+            default: return k;
+            }
+        };
+        const value = () => { switch (r(5)) { case 0: return 'text' + r(3); case 1: return {}; case 2: return undefined; default: return r(100) - 50; } };
+        const pair = k => {
+            const p = [name(k), value()];
+            switch (r(40)) {
+            case 0: p.length = 1; return p;
+            case 1: delete p[r(2)]; return p;
+            case 2: return p[0];
+            case 3: return { 0: p[0], 1: p[1] };
+            case 4: Object.defineProperty(p, r(2), { get() { log.push('get'); source.push?.(['late', 1]); return 'got'; } }); return p;
+            case 5: return new Proxy(p, { get(o, k) { log.push('trap ' + String(k)); return o[k]; } });
+            case 6: p[100000] = 1; return p;
+            case 7: return Object.freeze(p);
+            case 8: return new Float64Array([1, 2]);
+            case 9: return new String('xy');
+            case 10: return 'xy';
+            case 11: p.push(3, 4); return p;
+            default: return p;
+            }
+        };
+        let source = [], out = [];
+        for (let round = 0; round < 6; round++) {
+            const list = template.map(pair);
+            if (r(4) == 0) list.splice(r(list.length + 1), r(2), pair(names[r(names.length)]));
+            if (r(9) == 0) delete list[r(list.length)];
+            const kind = r(12);
+            source = list;
+            if (kind == 1) source = new Set(list);
+            else if (kind == 2) source = new Map(list.filter(p => Array.isArray(p)));
+            else if (kind == 3) { source = list.values(); if (r(2)) source.next(); }
+            else if (kind == 4) source = list.entries();
+            else if (kind == 5) source = function* () { try { yield* list; } finally { log.push('closed'); } }();
+            else if (kind == 6) { let i = 0; const at = r(5); source = { [Symbol.iterator]() { return this; }, next() { if (i == at) throw 'next'; return { done: i >= list.length, value: list[i++] }; }, get return() { log.push('return'); } }; }
+            else if (kind == 7) source = { __proto__: list, [Symbol.iterator]: open, length: list.length };
+            else if (kind == 8) { source = list.values(); source.return = function () { log.push('close'); return this; }; }
+            else if (kind == 9) {
+                source = r(2) ? new Set(list).values() : new Map(list.filter(p => Array.isArray(p))).entries();
+                if (r(2)) { const step = source.next; source.next = function () { log.push('own'); return step.call(this); }; }
+            }
+            else if (kind == 10) {
+                const odd = r(3), inner = list.values();
+                source = { [Symbol.iterator]: () => ({ get next() { log.push('getter'); if (odd == 0) throw 'getter'; return odd == 1 ? 5 : () => inner.next(); }, return() { log.push('returned'); return {}; } }) };
+            }
+            const patch = r(20);
+            if (patch == 0) listProto.next = function () { log.push('step'); return next.call(this); };
+            if (patch == 1) Array.prototype[1] = 'inherited';
+            if (patch == 2) Array.prototype[Symbol.iterator] = function () { log.push('open'); return open.call(this); };
+            // What is left shows where the iterator stands, which exists only if this method does.
+            if (patch < 6 && patch > 2) listProto.return = function () { log.push('left ' + next.call(this).value); return this; };
+            let made, error;
+            try { made = make(source); } catch (e) { error = e; }
+            finally { listProto.next = next; delete Array.prototype[1]; delete listProto.return; Array.prototype[Symbol.iterator] = open; }
+            if (error) { out.push('throws ' + (error.name ?? error)); }
+            else {
+                out.push(dump(made));
+                // What follows must not change what the next object starts with.
+                const k = names[r(names.length)];
+                if (r(3) == 0) made[k] = 1; else if (r(3) == 0) delete made[k]; else if (r(9) == 0) Object.freeze(made);
+                out.push(dump({ ...made }));
+            }
+            if (kind == 3 || kind == 4 || kind == 8 || kind == 9) out.push('left ' + [...source].length);
+            // JSON keeps shapes in a list of its own, since it compares a name with the source as it stands there.
+            const text = '{' + template.map(k => '"' + k + '":1').join() + '}';
+            try { out.push(dump(JSON.parse(text))); } catch (e) { out.push(e.name); }
+        }
+        return out.concat(log).join('; ');
+    }
+    return (seed, way) => entries(seed, way);
+})()"#
+
+test "Object.fromEntries does what its definition does, whatever the entries are" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 4 == 3 })
+        let check = vm.eval(std.bytes.of_str(FROM_ENTRIES), "entries", false)?
+        vm.root(check)
+        for i in 0..4u64 {
+            let n = Value.num(((seed * 4 + i) % 0x1_0000_0000).to_f64())
+            let results: Vec<str> = []
+            for way in 0i32..2i32 {
+                let bytes = std.bytes.Bytes.new()
+                let r = vm.call(check, UNDEF, [n, Value.int(way)])?
+                vm.text(r).push_utf8(mut bytes)
+                results.push(bytes.to_str() ?? "?")
+            }
+            std.test.assert_eq("seed ${seed * 4 + i}", results[0], results[1])
+            // The next objects must not follow a shape that is gone.
+            if i == 1 { vm.collect() }
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+    }
+}
+
+test "Object.fromEntries follows no shape of another realm and none that a collection freed" {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        let make = "Object.getPrototypeOf(Object.fromEntries([['first', 1], ['second', 2]])) === Object.prototype"
+        assert vm.eval(std.bytes.of_str(make), "make", false)? == TRUE
+        assert vm.eval(std.bytes.of_str("new ShadowRealm().evaluate(`$make`)"), "realm", false)? == TRUE
+        assert vm.eval(std.bytes.of_str(make), "make", false)? == TRUE
+        vm.collect()
+        // Objects with the same names and no prototype take the ids of the freed shapes.
+        let others = "Array.from({ length: 9 }, () => { const o = { __proto__: null }; o.first = 1; o.second = 2; return o; }).length"
+        assert vm.eval(std.bytes.of_str(others), "others", false)? == Value.int(9)
+        assert vm.eval(std.bytes.of_str(make), "make", false)? == TRUE
+    }
+}
+
 test "a halt inside return overrides a pending throw" {
     provide { IterTestHost } {
         let vm = Vm.new(Limits { steps: 1000 })
