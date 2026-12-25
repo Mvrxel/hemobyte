@@ -114,8 +114,16 @@ def named_adapter(text):
 
 
 def files(argv):
-    return {a: {'sha256': sha256(Path(a).read_bytes()), 'bytes': os.path.getsize(a), 'realpath': os.path.realpath(a)}
-            for a in argv if os.path.isfile(a)}
+    found = {}
+    for a in filter(os.path.isfile, argv):
+        with open(a, 'rb') as file:
+            # A file just linked can sit in fewer blocks of physical memory than a copy of it, and then it starts faster.
+            # Reading every engine from disk again removes that advantage.
+            os.fsync(file.fileno())
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            data = file.read()
+        found[a] = {'sha256': sha256(data), 'bytes': len(data), 'realpath': os.path.realpath(a)}
+    return found
 
 
 def select_workloads(names, sets):

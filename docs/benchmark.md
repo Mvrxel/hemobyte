@@ -133,6 +133,8 @@ Geometric means come in two forms. "Own" covers workloads that both this engine 
 
 The interval covers noise within one session. It doesn't cover a different orb or code layout changes between builds, so repeat a small gain in a second session before trusting it.
 
+**Judge `startup` over several runs of the harness, with about 100 rounds each.** Its time depends on where the engine's file sits in memory, which changes each time the file is read from disk. One build lost 5% to its control in a single session and 0.6% over 20. The harness therefore reads every engine from disk again when it starts, so that a freshly linked file has no advantage. Take the median of each run, and get the interval from the ratios of the runs. Name each file once: a file that ran twice in every round measured about 5% faster than identical copies that ran once.
+
 ## Engines with another interface use an adapter
 
 PsychoScript has no `print` and writes a JSON outcome, so it needs an adapter:
