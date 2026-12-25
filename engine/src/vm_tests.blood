@@ -38,6 +38,77 @@ test "scripts share globals, and an error leaves the Vm usable" {
     }
 }
 
+/// The compiler turns both operators into jumps. The model follows IsLooselyEqual with ===, typeof and conversions.
+test "== and != agree with their definition wherever they stand" (seed: u64) {
+    provide { Recorder } {
+        let t = std.tape.fresh(seed)
+        let vm = hb.Vm.new(hb.Limits {})
+        let setup = r#"
+            let log = [];
+            const note = v => { log.push(typeof v); return v; };
+            const plain = v => {
+                const hook = v[Symbol.toPrimitive];
+                if (hook != undefined) return hook.call(v, 'default');
+                for (const name of v instanceof Date ? ['toString', 'valueOf'] : ['valueOf', 'toString']) { const r = v[name](); if (Object(r) !== r) return r; }
+            };
+            const kind = v => v === null ? 'null' : Object(v) === v ? 'object' : typeof v;
+            const model = (x, y) => {
+                const a = kind(x), b = kind(y);
+                if (a === b) return x === y;
+                if (a === 'null' || a === 'undefined' || b === 'null' || b === 'undefined') return (a === 'null' || a === 'undefined') && (b === 'null' || b === 'undefined');
+                if (a === 'boolean') return model(Number(x), y);
+                if (b === 'boolean') return model(x, Number(y));
+                if (a === 'object') return model(plain(x), y);
+                if (b === 'object') return model(x, plain(y));
+                if (a === 'symbol' || b === 'symbol') return false;
+                if (a === 'number' && b === 'string') return x === Number(y);
+                if (a === 'string' && b === 'number') return Number(x) === y;
+                if (a === 'bigint' && b === 'number') return !(x < y || x > y) && y === y;
+                if (a === 'number' && b === 'bigint') return !(x < y || x > y) && x === x;
+                const text = a === 'string' ? x : y, big = a === 'string' ? y : x;
+                try { return BigInt(text) === big; } catch { return false; }
+            };
+            const one = {}, spy = v => ({ valueOf() { log.push('spy'); return v; } }), sym = Symbol();
+        "#
+        let _ = vm.eval(std.bytes.of_str(setup), "setup.js", false)?
+        let values = [
+            "null", "undefined", "void 0", "0", "-0", "1", "2.5", "NaN", "Infinity", "''", "'0'", "'1'", "' 2.5 '", "'x'", "true", "false", "0n", "1n", "'1n'", "one", "{}", "[]", "[1]", "[null]", "sym", "Object(1)"
+            "Object(sym)", "spy(1)", "spy('1')", "spy(null)", "note(null)", "note(1)", "note(undefined)", "new Date(0)", "function () {}", "/x/", "missing", "a", "b", "a[0]", "b?.c"
+        ]
+        for _i in 0u64..200u64 {
+            // Half of the comparisons have null on one side.
+            let i = if t.pick(4u64) == 0u64 { 0u64 } else { t.pick(values.len()) }
+            let j = if t.pick(3u64) == 0u64 { 0u64 } else { t.pick(values.len()) }
+            let x = values[i]
+            let y = values[j]
+            let z = values[t.pick(values.len())]
+            let no = t.bool()
+            let op = if no { "!=" } else { "==" }
+            let not = if no { "!" } else { "" }
+            let (form, plain) = match t.pick(9u64) {
+                0 => ("return $x $op $y;", "return ${not}model($x, $y);")
+                1 => ("if ($x $op $y) return 1; return 2;", "if (${not}model($x, $y)) return 1; return 2;")
+                2 => ("let n = 0; while (n < 3 && $x $op $y) n++; return n;", "let n = 0; while (n < 3 && ${not}model($x, $y)) n++; return n;")
+                3 => ("return $x $op $y || $z;", "return ${not}model($x, $y) || $z;")
+                4 => ("return !($x $op $y) ? $z : 'other';", "return !${not}model($x, $y) ? $z : 'other';")
+                5 => ("a = a $op $y; return a;", "a = ${not}model(a, $y); return a;")
+                6 => ("return $x $op $y $op $z;", "return ${not}model(${not}model($x, $y), $z);")
+                7 => ("let n = 0; do n++; while (!($x $op $y) && n < 3 || n < 2); return n;", "let n = 0; do n++; while (!${not}model($x, $y) && n < 3 || n < 2); return n;")
+                _ => ("return a $op (a = $y);", "const was = a; return ${not}model(was, a = $y);")
+            }
+            let start = values[t.pick(values.len() - 5u64)]
+            let head = "(() => { let missing, a = $start, b = [a]; log = []; const f = () => {"
+            let tail = "}; try { return [typeof (globalThis.r = f()), String(r), log].join(); } catch (e) { return [e.name, log].join(); } })()"
+            let src = "$head $form $tail === $head $plain $tail"
+            match try vm.eval(std.bytes.of_str(src), "equal.js", false) {
+                .Ok(v) if v == hb.TRUE => {}
+                .Ok(_) => std.test.fail_msg(src)
+                .Err(e) => std.test.fail_msg("${vm.describe(e)} in $src")
+            }
+        }
+    }
+}
+
 test "IsHTMLDDA is opt-in, callable and falsy but not nullish" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })

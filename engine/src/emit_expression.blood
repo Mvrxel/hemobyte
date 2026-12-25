@@ -307,13 +307,23 @@ fn binary_op(k: Tok) -> Op {
         .Le => .Le
         .Gt => .Gt
         .Ge => .Ge
-        .EqEq => .Eq
-        .Ne => .Ne
         .EqEqEq => .SEq
         .NeEq => .SNe
         .KIn => .In
         _ => .InstanceOf
     }
+}
+
+/// A jump, still to be patched, for when r[l] == the right operand. Only undefined, null and [[IsHTMLDDA]] objects equal
+/// null, and JumpNullish tests for the first two without leaving the main loop.
+fn Emitter.loosely(mut e: Emitter, n: Node, l: u8, right: u32) -> u32 fails { Diag } {
+    if e.get(right).kind == .Null && !e.has_dda {
+        e.at = n.at
+        return e.op(.JumpNullish, l, 0u8, 0u8, 0i32)
+    }
+    let r = e.value(right)?
+    e.at = n.at
+    e.op(.JumpEq, l, r, 1u8, 0i32)
 }
 
 /// Works along the left operands without recursion, so `a + b + c + ...` needs one temporary however long it is.
@@ -370,6 +380,15 @@ fn Emitter.immediate(e: Emitter, op: Op, right: u32) -> Option<i32> {
 }
 /// dst = r[l] op the expression `right`.
 fn Emitter.apply(mut e: Emitter, n: Node, l: u8, right: u32, dst: u8) fails { Diag } {
+    if n.op is .EqEq | .Ne {
+        let equal = e.loosely(n, l, right)?
+        e.misc(dst, if n.op == .Ne { M_TRUE } else { M_FALSE })
+        let end = e.jump()
+        e.patch(equal)
+        e.misc(dst, if n.op == .Ne { M_FALSE } else { M_TRUE })
+        e.patch(end)
+        return
+    }
     let op = binary_op(n.op)
     if e.immediate(op, right) is .Some(i) {
         e.at = n.at
@@ -479,9 +498,15 @@ fn Emitter.test_of(mut e: Emitter, id: u32, sense: bool, mut out: Vec<u32>) fail
         }
         .Binary if precedence(n.op) == 7u8 || (n.op is .Lt | .Le | .Gt | .Ge) => {
             let l = e.operand(n.a, (n.flags & NF_LATER) != 0u16)?
+            let want = if n.op is .Ne | .NeEq { !sense } else { sense }
+            if (n.op is .EqEq | .Ne) && e.get(n.b).kind == .Null {
+                let equal = e.loosely(n, l, n.b)?
+                if want { out.push(equal) } else { out.push(e.jump()); e.patch(equal) }
+                e.f.top = mark
+                return
+            }
             let r = e.value(n.b)?
             e.at = n.at
-            let want = if n.op is .Ne | .NeEq { !sense } else { sense }
             let op: Op = match n.op { .Lt => .JumpLt, .Le => .JumpLe, .Gt => .JumpGt, .Ge => .JumpGe, .EqEq | .Ne => .JumpEq, _ => .JumpSEq }
             out.push(e.op(op, l, r, if want { 1u8 } else { 0u8 }, 0i32))
         }
