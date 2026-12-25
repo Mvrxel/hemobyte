@@ -45,13 +45,31 @@ pub struct Iter { target: Value, serial: u64, index: u64, kind: u8 }
 @derive(Copy)
 pub struct RegexpData { pattern: Value, matcher: Value, realm: u16 = 0 }
 
-/// What is known about string id i without its units. left NO_ID: texts[i] holds the units, and right is the first of them,
-/// 0 if there is none, which settles most comparisons.
-/// Otherwise the string is left followed by right, two string ids, and texts[i] is empty.
+/// What is known about string id i without its units.
+/// left below FLAT: the string is left followed by right, two string ids, and texts[i] is empty. Otherwise texts[i] holds the
+/// units, and left is NO_ID until Heap.look first compares or hashes the string. Few strings ever are, so making one does not
+/// pay for it. From then on, right is the first four units as one number that orders like them: the first on top, 0 for each
+/// that is missing, and 255 for the first above that and all after it. left has the next four in the same way and FLAT, or is
+/// VAGUE if that does not say what they are. This settles most comparisons.
 /// key is the cached Key.raw, 0 until Heap.key first computes it. Once set it stays for the string's life, and the string
 /// keeps that atom alive; symbol.blood reads it.
 @derive(Copy)
 pub struct Str { len: u32, left: u32, right: u32, key: u32 }
+pub const FLAT: u32 = 0x8000_0000u32
+priv const VAGUE: u32 = 0xffff_fffeu32
+@inline fn Str.is_rope(s: Str) -> bool { s.left < FLAT }
+/// Whether left and right have all units. Heap.look has seen the strings of this and the next two.
+@inline fn Str.is_whole(s: Str) -> bool { s.len <= 8u32 && s.left < VAGUE }
+/// Whether two strings are equal: 0 no, 1 yes, 2 compare the texts.
+@inline fn Str.same(p: Str, q: Str) -> u8 {
+    if p.len != q.len || p.right != q.right || p.left != q.left { 0u8 } else if p.is_whole() { 1u8 } else { 2u8 }
+}
+/// Below, at or above zero as p sorts before, with or after q, if that is certain. Zero also if it is not.
+@inline fn Str.order(p: Str, q: Str) -> i32 {
+    if p.right != q.right { return if p.right < q.right { -1i32 } else { 1i32 } }
+    if p.left != q.left && p.left != VAGUE && q.left != VAGUE { return if p.left < q.left { -1i32 } else { 1i32 } }
+    if p.is_whole() && q.is_whole() { p.len.to_i32() - q.len.to_i32() } else { 0i32 }
+}
 
 /// A rope whose text was built past the limit, and the two strings it can go back to.
 @derive(Copy)
@@ -104,6 +122,7 @@ pub struct Heap {
     turns: u64 = 0             // collections begun so far. What it freed can have its id reused.
     evicted: bool = false      // the last collection found no room for them
     lifted: u64 = std.u64.MAX  // the limit from before Vm.error lifted it, which text of ropes still has to respect
+    sought: [Sought; 64] = [Sought {}; 64]    // see Sought, each at a place that its key picks
     stress: bool               // collect at every safe point and never reuse an id, so a missing root is caught
     /// See Heap.restock: the first object of each list or NO_ID, and the list that was empty. Then how many objects each list
     /// got since the last sweep, with those it had left, and how many dead ones it still wants.
@@ -258,7 +277,69 @@ fn Heap.fits_without_spare(mut h: Heap, n: u64) -> bool {
 fn Heap.add_code_bytes(mut h: Heap, n: u64) { h.bytes += n; h.code_bytes += n }
 fn Heap.drop_code_bytes(mut h: Heap, n: u64) { h.bytes -= n; h.code_bytes -= n; h.schedule() }
 
-fn Text.first_unit(t: Text) -> u32 { match t { .Latin1(b) => if b.len() == 0u64 { 0u32 } else { b[0u64].to_u32() }, .Utf16(u) => if u.len() == 0u64 { 0u32 } else { u[0u64].to_u32() } } }
+/// What Heap.look keeps of this text.
+@overflow(wrap)
+fn Text.record(t: Text) -> Str {
+    let n = t.len()
+    let units = 0u64      // the first eight
+    match t {
+        .Latin1(b) => {
+            if n >= 8u64 { units = std.bytes.load_u64_be(b, 0u64) }
+            else if n >= 4u64 { units = (std.bytes.load_u32_be(b, 0u64).to_u64() << 32u64) | ((std.bytes.load_u32_be(b, n - 4u64).to_u64() << (64u64 - n * 8u64)) & 0xffff_ffffu64) }
+            else { for i in 0u64..n { units |= b[i].to_u64() << (56u64 - i * 8u64) } }
+        }
+        .Utf16(w) => {
+            for i in 0u64..std.num.min(n, 8u64) {
+                if w[i] > 255u16 { return Str { len: n.to_u32(), left: VAGUE, right: ((units | (std.u64.MAX >> (i * 8u64))) >> 32u64).to_u32(), key: 0u32 } }
+                units |= w[i].to_u64() << (56u64 - i * 8u64)
+            }
+        }
+    }
+    let next = units.to_u32()
+    Str { len: n.to_u32(), left: if next < FLAT { std.num.min(next | FLAT, VAGUE) } else { VAGUE }, right: (units >> 32u64).to_u32(), key: 0u32 }
+}
+/// Equal strings have the same hash, whichever width stores them. s is the record of t.
+@inline(always)
+fn Text.content_hash(t: Text, s: Str) -> u32 { if s.is_whole() { s.hash() } else { t.long_hash() } }
+/// Precondition: is_whole.
+@inline(always)
+priv fn Str.hash(s: Str) -> u32 {
+    std.hash.wymix(((s.left.to_u64() << 32u64) | s.len.to_u64()) ^ 0xa076_1d64_78bd_642fu64, 0xe703_7ed1_a0b4_28dbu64 ^ s.right.to_u64()).to_u32()
+}
+@inline(never)
+priv fn Text.long_hash(t: Text) -> u32 {
+    match t {
+        .Latin1(b) => std.hash.wyhash(b, 0u64).to_u32()
+        .Utf16(w) => {
+            for u in w { if u > 255u16 { return t.hash() } }
+            let narrow: Vec<u8> = Vec.with_capacity(w.len())
+            for u in w { narrow.push(u.to_u8()) }
+            std.hash.wyhash(narrow, 0u64).to_u32()
+        }
+    }
+}
+/// Precondition: v is a string. Flattens a rope, and sees to it that Str has what comparisons and hashes read. Returns that,
+/// because reading back what was just written is slow. key is missing.
+@overflow(wrap) @inline(always)
+fn Heap.look(mut h: Heap, v: Value) -> Str {
+    let s = h.strs[v.id().to_u64()]
+    if s.left + 1u32 <= FLAT { h.look_first(v) } else { s }
+}
+@inline(never)
+priv fn Heap.look_first(mut h: Heap, v: Value) -> Str {
+    h.unrope(v)
+    let i = v.id().to_u64()
+    let s = h.texts[i].record()
+    h.strs[i].left = s.left
+    h.strs[i].right = s.right
+    s
+}
+/// Precondition: v is a string.
+@inline(always)
+fn Heap.string_hash(mut h: Heap, v: Value) -> u32 {
+    let s = h.look(v)
+    h.texts[v.id().to_u64()].content_hash(s)
+}
 @inline fn Text.heap_bytes(t: Text) -> u64 { match t { .Latin1(b) => b.cap(), .Utf16(u) => u.cap() * 2u64 } }
 
 /// t must be canonical, as every function in prim returns it.
@@ -266,8 +347,7 @@ pub fn Heap.add_text(mut h: Heap, move t: Text) -> Value fails { Full } {
     let len = t.len()
     if len > MAX_TEXT { fail Full {} }
     h.charge(STR_BYTES + t.heap_bytes())?
-    let first = t.first_unit()
-    h.put_str(move t, Str { len: len.to_u32(), left: NO_ID, right: first, key: 0u32 })
+    h.put_str(move t, Str { len: len.to_u32(), left: NO_ID, right: 0u32, key: 0u32 })
 }
 
 /// A string of Latin1 units that is being written: the slot it took, NO_ID if it has none yet, and its buffer.
@@ -295,7 +375,7 @@ fn Heap.begin_text(mut h: Heap, n: u64) -> NewText {
 fn Heap.end_text(mut h: Heap, move t: NewText) -> Value fails { Full } {
     if t.slot == NO_ID { return h.add_text(.Latin1(move t.bytes))? }
     let at = t.slot.to_u64()
-    h.strs[at] = Str { len: t.bytes.len().to_u32(), left: NO_ID, right: t.bytes[0u64].to_u32(), key: 0u32 }
+    h.strs[at] = Str { len: t.bytes.len().to_u32(), left: NO_ID, right: 0u32, key: 0u32 }
     h.texts[at] = Text.Latin1(move t.bytes)
     Value { raw: (TAG_STR << 48u64) | at }
 }
@@ -339,7 +419,7 @@ fn Heap.error_stack(h: Heap, id: u64) -> Value {
 @inline pub fn Heap.text_len(h: Heap, v: Value) -> u64 { h.strs[v.id().to_u64()].len.to_u64() }
 
 /// Whether reading string v would first have to build its text.
-@inline fn Heap.is_rope(h: Heap, v: Value) -> bool { h.strs[v.id().to_u64()].left != NO_ID }
+@inline fn Heap.is_rope(h: Heap, v: Value) -> bool { h.strs[v.id().to_u64()].is_rope() }
 
 /// String concatenation. Precondition: both are strings. May store a rope.
 pub fn Heap.join(mut h: Heap, a: Value, b: Value) -> Value fails { Full } {
@@ -442,19 +522,23 @@ fn push_int(mut to: Vec<u8>, n: i32) {
 
 /// Precondition: is_str. Flattens a rope first. To read two strings at once, call this on each and then use Heap.flat.
 pub fn Heap.text(mut h: Heap, v: Value) -> view Text {
-    if h.is_rope(v) { h.flatten(v.id()) }
+    h.unrope(v)
     h.texts[v.id().to_u64()]
 }
 
 /// Precondition: is_str and already flat, because Heap.text, Heap.key or Heap.add_text saw it.
 @inline
 pub fn Heap.flat(h: Heap, v: Value) -> view Text {
-    assert h.strs[v.id().to_u64()].left == NO_ID
+    assert !h.is_rope(v)
     h.texts[v.id().to_u64()]
 }
 
+/// Heap.text for a caller that may not need the text itself.
+@inline(always) fn Heap.unrope(mut h: Heap, v: Value) { if h.is_rope(v) { h.flatten(v.id()) } }
+
 /// Cannot fail. A script can hold many ropes that each fit alone, so text built past the limit is only lent: the next
 /// collection keeps it if it fits by then. A caller needs at most two texts at once, so a third loan ends the first.
+@inline(never)
 fn Heap.flatten(mut h: Heap, id: u32) {
     let len = h.strs[id.to_u64()].len.to_u64()
     let narrow: Vec<u8> = Vec.with_capacity(len)
@@ -465,7 +549,7 @@ fn Heap.flatten(mut h: Heap, id: u32) {
         let at = todo[todo.len() - 1u64].to_u64()
         todo.truncate(todo.len() - 1u64)
         let s = h.strs[at]
-        if s.left != NO_ID {
+        if s.is_rope() {
             todo.push(s.right)
             todo.push(s.left)
             continue
@@ -493,7 +577,6 @@ fn Heap.flatten(mut h: Heap, id: u32) {
     }
     h.bytes += t.heap_bytes()
     h.strs[id.to_u64()].left = NO_ID
-    h.strs[id.to_u64()].right = t.first_unit()
     h.texts[id.to_u64()] = move t
 }
 
@@ -513,7 +596,7 @@ fn Heap.end_loans(mut h: Heap) {
 pub fn Heap.key(mut h: Heap, v: Value) -> Key fails { Full } {
     let i = v.id().to_u64()
     if h.strs[i].key != 0u32 { return Key { raw: h.strs[i].key } }
-    if h.strs[i].left != NO_ID { h.flatten(v.id()) }
+    h.unrope(v)
     // An atom needs its text for good.
     for s in h.loans { if s.id == v.id() { fail Full {} } }
     let raw = match h.texts[i].array_index() {
@@ -526,19 +609,23 @@ pub fn Heap.key(mut h: Heap, v: Value) -> Key fails { Full } {
 
 /// Find or add the atom for a flat string. The atom keeps this string as its spelling.
 fn Heap.atom(mut h: Heap, v: Value) -> u32 fails { Full } {
-    let hash = h.texts[v.id().to_u64()].hash()
-    let at = h.atom_place(h.texts[v.id().to_u64()], hash)
+    let hash = h.string_hash(v)
+    let at = h.atom_place(h.texts[v.id().to_u64()], h.strs[v.id().to_u64()], hash)
     if h.atom_index[at] != 0u32 { return h.atom_index[at] }
     h.new_atom(v, hash, at)?
 }
 
-/// The entry of atom_index with the atom for t, or the free one where that atom belongs.
-fn Heap.atom_place(h: Heap, t: Text, hash: u32) -> u64 {
+/// The entry of atom_index with the atom for t, or the free one where that atom belongs. s is what Str keeps of t.
+fn Heap.atom_place(h: Heap, t: Text, s: Str, hash: u32) -> u64 {
     let mask = h.atom_index.len() - 1u64
     let at = hash.to_u64() & mask
     while h.atom_index[at] != 0u32 {
         let a = h.atom_index[at].to_u64()
-        if h.atom_hash[a] == hash && h.texts[h.atoms[a].id().to_u64()].eq(t) { return at }
+        if h.atom_hash[a] == hash {
+            let i = h.atoms[a].id().to_u64()
+            let same = h.strs[i].same(s)
+            if same == 1u8 || same == 2u8 && h.texts[i].eq(t) { return at }
+        }
         at = (at + 1u64) & mask
     }
     at
@@ -546,6 +633,7 @@ fn Heap.atom_place(h: Heap, t: Text, hash: u32) -> u64 {
 
 fn Heap.new_atom(mut h: Heap, v: Value, hash: u32, at: u64) -> u32 fails { Full } {
     h.charge(ATOM_BYTES)?
+    let _ = h.look(v)
     let a = h.put_atom(v, hash)
     h.atom_index[at] = a
     if h.atoms.len() * 2u64 > h.atom_index.len() { h.index_atoms(h.atom_index.len() * 2u64) }
@@ -555,8 +643,9 @@ fn Heap.new_atom(mut h: Heap, v: Value, hash: u32, at: u64) -> u32 fails { Full 
 /// The same as key for text that is not in the heap. Stores it only as the spelling of a new atom.
 pub fn Heap.text_key(mut h: Heap, move t: Text) -> Key fails { Full } {
     if t.array_index() is .Some(n) && n < INDEX_BIT { return Key { raw: INDEX_BIT | n } }
-    let hash = t.hash()
-    let at = h.atom_place(t, hash)
+    let s = t.record()
+    let hash = t.content_hash(s)
+    let at = h.atom_place(t, s, hash)
     if h.atom_index[at] != 0u32 { return Key { raw: h.atom_index[at] } }
     let v = h.add_text(move t)?
     let raw = h.new_atom(v, hash, at)?
@@ -1111,7 +1200,7 @@ fn Heap.trace(mut h: Heap, waits: Waits, codes: [Code], realms: [Realm], modules
         } else if kind == GRAY_STR {
             bytes += STR_BYTES + h.texts[i].heap_bytes()
             let s = h.strs[i]
-            if s.left != NO_ID {
+            if s.is_rope() {
                 Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, s.left)
                 Marks.id(mut h.marks.strs, mut h.marks.gray, h.marks.color, GRAY_STR, s.right)
             }
@@ -1333,6 +1422,7 @@ fn Heap.sweep(mut h: Heap) {
     let color = h.marks.color
     let stress = h.stress
     h.spare = 0u64
+    h.sought = [Sought {}; 64]
     let wanted = if !stress && h.has_stock() { h.plan_stock() } else { 0u32 }
     for i in 0u64..h.objs.len() {
         if h.marks.objs.reap(i, color, stress || wanted != 0u32) {

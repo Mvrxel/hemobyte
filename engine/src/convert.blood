@@ -79,16 +79,14 @@ pub fn Vm.truthy(vm: Vm, v: Value) -> bool {
 fn Vm.same_text(mut vm: Vm, a: Value, b: Value) -> bool {
     if a == b { return true }
     if vm.heap.text_len(a) != vm.heap.text_len(b) { return false }
-    let _ = vm.heap.text(a).len()
-    let _ = vm.heap.text(b).len()
+    let _ = vm.heap.look(a)
+    let _ = vm.heap.look(b)
     vm.heap.same_flat(a, b)
 }
-/// Precondition: both are flat.
+/// Precondition: Heap.look saw both.
 fn Heap.same_flat(h: Heap, a: Value, b: Value) -> bool {
-    let p = h.strs[a.id().to_u64()]
-    let q = h.strs[b.id().to_u64()]
-    // Different strings of one length mostly differ in the first unit.
-    p.len == q.len && p.right == q.right && (p.len <= 1u32 || h.flat(a).eq(h.flat(b)))
+    let same = h.strs[a.id().to_u64()].same(h.strs[b.id().to_u64()])
+    same == 1u8 || same == 2u8 && h.flat(a).eq(h.flat(b))
 }
 pub fn Vm.strict_eq(mut vm: Vm, a: Value, b: Value) -> bool {
     match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => if a.is_str() { vm.same_text(a, b) } else { vm.heap.same_big(a, b) } }
@@ -125,8 +123,8 @@ fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> 
     let x = if swapped { second } else { first }
     let y = if swapped { first } else { second }
     if x.is_str() && y.is_str() {
-        let _ = vm.heap.text(x).len()
-        let _ = vm.heap.text(y).len()
+        let _ = vm.heap.look(x)
+        let _ = vm.heap.look(y)
         let order = vm.heap.text_order(x, y)
         return if or_equal { order <= 0i32 } else { order < 0i32 }
     }
@@ -136,16 +134,17 @@ fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> 
     let n = vm.to_numeric(second)?
     if swapped { vm.ordered(n, .Some(m), or_equal) } else { vm.ordered(m, .Some(n), or_equal) }
 }
-/// Below, at or above zero as string x sorts before, with or after y. Precondition: both are flat.
+/// Below, at or above zero as string x sorts before, with or after y. Precondition: Heap.look saw both.
 fn Heap.text_order(h: Heap, x: Value, y: Value) -> i32 {
-    // Most strings compared differ in the first unit. That of an empty one is 0, and no other is less.
-    let p = h.strs[x.id().to_u64()].right
-    let q = h.strs[y.id().to_u64()].right
-    if p != q { return if p < q { -1i32 } else { 1i32 } }
+    // Most strings compared differ in the first eight units.
+    let p = h.strs[x.id().to_u64()]
+    let q = h.strs[y.id().to_u64()]
+    let first = p.order(q)
+    if first != 0i32 || p.is_whole() && q.is_whole() { return first }
     if h.flat(x) is .Latin1(a) && h.flat(y) is .Latin1(b) {
         // Most others differ soon after it or end early, where a call costs more than the comparison.
         let n = std.num.min(std.num.min(a.len(), b.len()), 8u64)
-        for i in 0u64..n { if a[i] != b[i] { return if a[i] < b[i] { -1i32 } else { 1i32 } } }
+        for i in 4u64..n { if a[i] != b[i] { return if a[i] < b[i] { -1i32 } else { 1i32 } } }
         if n < 8u64 { return if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 } }
     }
     h.flat(x).cmp(h.flat(y))
@@ -169,10 +168,10 @@ fn Vm.same_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     if !x.is_str() || !y.is_str() { return false }
     let p = vm.heap.strs[x.id().to_u64()]
     let q = vm.heap.strs[y.id().to_u64()]
-    let same = p.len == q.len
-    if same {
-        if p.left != NO_ID || q.left != NO_ID { return false }
-        same = p.right == q.right && (p.len <= 1u32 || vm.heap.texts[x.id().to_u64()].eq(vm.heap.texts[y.id().to_u64()]))
+    let same = false
+    if p.len == q.len {
+        if p.is_rope() || q.is_rope() { return false }
+        same = vm.same_text(x, y)
     }
     vm.decide(i, base, jumps, same != (i.op == .SNe))
     true
@@ -185,7 +184,11 @@ fn Vm.order_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     let y = vm.stack[base + (if jumps { i.b } else { i.c }).to_u64()]
     let bigs = x.is_big() && y.is_big()
     if !bigs && (!x.is_str() || !y.is_str() || vm.heap.is_rope(x) || vm.heap.is_rope(y)) { return false }
-    let order = if bigs { match vm.heap.big_order(x, y) { .Less => -1i32, .Equal => 0i32, .Greater => 1i32 } } else { vm.heap.text_order(x, y) }
+    let order = if bigs { match vm.heap.big_order(x, y) { .Less => -1i32, .Equal => 0i32, .Greater => 1i32 } } else {
+        let _ = vm.heap.look(x)
+        let _ = vm.heap.look(y)
+        vm.heap.text_order(x, y)
+    }
     vm.decide(i, base, jumps, match i.op {
         .Lt | .JumpLt => order < 0i32
         .Le | .JumpLe => order <= 0i32
@@ -234,7 +237,7 @@ fn Vm.step_text(mut vm: Vm, i: Ins, base: u64) -> bool {
     let s = vm.stack[b]
     if !s.is_str() { return false }
     let p = vm.heap.strs[s.id().to_u64()]
-    if p.left != NO_ID { return false }
+    if p.is_rope() { return false }
     // An index of 2^31 or more would be a double, but no string is that long.
     let at = vm.stack[b + 1u64].as_int().to_u32().to_u64()
     let over = at >= p.len.to_u64()

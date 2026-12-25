@@ -328,28 +328,52 @@ priv fn Vm.set_operation(mut vm: Vm, source: Value, d: u64, arg: Value, op: u8) 
     vm.set_via_keys(d, other, op, result)?
 }
 
-/// A call of get, set, add, has or delete on a collection, or HOLE when it is anything else or fails. The general call can
-/// repeat the first four, so one that lent text or found no room is left to it.
+/// A call of get, set, add, has or delete on a collection, or HOLE when it is anything else or fails, after which the general
+/// call can do it. What needs a call here comes last, so that the rest needs no frame.
+@inline(never)
 fn Heap.quick_collection(mut h: Heap, index: u8, this: Value, key: Value, value: Value) -> Value {
     if !this.is_obj() { return HOLE }
-    let set = index & SET_BIT != 0
     let at = this.id().to_u64()
-    if index & WEAK_BIT == 0 { if h.objs[at].class != (if set { Class.Set } else { Class.Map }) { return HOLE } }
+    let class: Class = match index >> 5 { 0 => .Map, 1 => .Set, 2 => .WeakMap, _ => .WeakSet }
     // The general call looks at a key that is no object, which a weak collection may refuse.
-    else if !key.is_obj() || h.objs[at].class != (if set { Class.WeakSet } else { Class.WeakMap }) { return HOLE }
-    if h.objs[at].data == NO_ID { return HOLE }
+    if h.objs[at].class != class || (index & WEAK_BIT != 0 && !key.is_obj()) { return HOLE }
     let d = h.objs[at].data.to_u64()
-    let r = match index & ~(SET_BIT | WEAK_BIT) {
+    // Before its constructor is done, an object has no data.
+    if d >= h.collections.len() { return HOLE }
+    if has_content(key) { return h.quick_content(index, d, this, key, value) }
+    let k = if key.is_num() { collection_key(key) } else { key }
+    let hash = mixed(k.raw)
+    h.quick_at(index, d, this, k, value, h.collections[d].find(k, hash), hash)
+}
+/// The same for a key that is a string or BigInt. Text that was lent has to go before anything else is done.
+@inline(never)
+priv fn Heap.quick_content(mut h: Heap, index: u8, d: u64, this: Value, key: Value, value: Value) -> Value {
+    let (slot, hash) = h.collection_seek(d, key)
+    if h.loans.len() != 0 { return HOLE }
+    h.quick_at(index, d, this, key, value, slot, hash)
+}
+/// The call, once the slot of its key is known.
+@inline(always)
+priv fn Heap.quick_at(mut h: Heap, index: u8, d: u64, this: Value, k: Value, value: Value, place: u32, hash: u32) -> Value {
+    let slot = place.to_u64()
+    let found = slot < h.collections[d].entries.len()
+    match index & ~(SET_BIT | WEAK_BIT) {
         1 => {
-            h.collection_put(d, key, if set { UNDEF } else { value }) catch { _ => return HOLE }
+            let v = if index & SET_BIT != 0 { UNDEF } else { value }
+            if !found { return h.quick_add(d, this, k, v, hash) }
+            h.collections[d].entries[slot].value = v
             this
         }
-        2 => Value.bool(h.collection_get(d, key).is_some())
-        3 if h.loans.len() == 0 && !(key.is_str() && h.is_rope(key)) => Value.bool(h.collection_delete(d, key))
-        11 if !set => h.collection_get(d, key) ?? UNDEF
-        _ => return HOLE
+        2 => Value.bool(found)
+        3 => { if found { h.collections[d].remove(slot) }; Value.bool(found) }
+        11 => if found { h.collections[d].entries[slot].value } else { UNDEF }
+        _ => HOLE
     }
-    if h.loans.len() == 0 { r } else { HOLE }
+}
+@inline(never)
+priv fn Heap.quick_add(mut h: Heap, d: u64, this: Value, k: Value, value: Value, hash: u32) -> Value {
+    h.collection_add(d, k, value, hash) catch { _ => return HOLE }
+    this
 }
 
 pub fn collection_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {

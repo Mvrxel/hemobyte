@@ -1,13 +1,17 @@
 /// Insertion-ordered storage shared by Map and Set. A Set stores its member in key alone.
 namespace hb
 
-/// next links entries with the same bucket. A deleted entry keeps its place there and in the order until a rebuild.
+/// next links entries with the same bucket, or all of them while the collection has no index. A deleted entry keeps its
+/// place there and in the order until a rebuild.
 @derive(Copy)
 pub struct CollectionEntry { key: Value, value: Value, serial: u64, hash: u32, next: u32 }
 
 /// Insertion serials survive clear and compaction, so an iterator can recover its position after either. Every entry
 /// before `first` is deleted: a queue or cache that drops its oldest key would otherwise walk over them each time.
+/// Until there are more than SMALL entries, index is empty: a second buffer would cost more than looking at each of them.
 pub struct Collection { entries: Vec<CollectionEntry>, index: Vec<u32>, size: u32, first: u32, serial: u64 }
+
+priv const SMALL: u64 = 4
 
 pub fn Collection.new() -> Collection { Collection { entries: [], index: [], size: 0u32, first: 0u32, serial: 0u64 } }
 
@@ -16,77 +20,113 @@ pub fn Collection.heap_bytes(c: Collection) -> u64 {
 }
 
 /// SameValueZero also determines which representation of zero a callback or iterator sees.
+@inline
 pub fn collection_key(k: Value) -> Value {
     if !k.is_double() { return k }
     let x = k.as_num()
     if x == 0.0 { Value.int(0) } else { Value.num(x) }
 }
 
-/// Hash contents without interning strings: dropping the key must let the string die.
-priv fn Heap.collection_hash(mut h: Heap, k: Value) -> u32 {
-    if k.is_str() { return h.text(k).hash() }
-    let bits = if k.is_big() { h.big_hash(k) } else { k.raw }
+/// A string or BigInt that a Map or Set was asked for and its hash, and the equal key that the entry in this slot of some
+/// collection had. Neither ever changes, and a sweep forgets both, so wherever that slot has that key, it is the right one.
+@derive(Copy)
+struct Sought { key: Value = HOLE, stored: Value = UNINIT, hash: u32 = 0, slot: u32 = 0 }
+const SOUGHT: u64 = 64
+
+@overflow(wrap) @inline
+fn mixed(bits: u64) -> u32 {
     let x = (bits ^ (bits >> 32)).to_u32()
-    let y = (x ^ (x >> 16)).wrapping_mul(0x9e37_79b1u32)
+    let y = (x ^ (x >> 16)) * 0x9e37_79b1u32
     y ^ (y >> 16)
 }
+/// Whether finding a key takes more than its bits.
+@inline fn has_content(k: Value) -> bool { k.is_str() || k.is_big() }
 
 @inline priv fn Collection.bucket(c: Collection, hash: u32) -> u64 { hash.to_u64() & (c.index.len() - 1) }
+/// The last entry added of those that can have a key with this hash, or NO_ID. n is how many entries there are.
+@overflow(wrap) @inline(always)
+priv fn Collection.head(c: Collection, hash: u32, n: u64) -> u32 { if c.index.is_empty() { n.to_u32() - 1 } else { c.index[c.bucket(hash)] } }
 
-/// The slot of a key that collection_key made, or NO_ID. d is the collection's Obj.data throughout.
-@inline
-priv fn Heap.collection_find(mut h: Heap, d: u64, k: Value, hash: u32) -> u32 {
-    if h.collections[d].size == 0 { return NO_ID }
-    if k.is_str() || k.is_big() { h.collection_find_same(d, k, hash) } else { h.collections[d].find(k, hash) }
-}
-/// Such keys of any other type are the same value only if they have the same bits.
-priv fn Collection.find(c: Collection, k: Value, hash: u32) -> u32 {
-    let slot = c.index[c.bucket(hash)]
-    while slot != NO_ID && c.entries[slot.to_u64()].key != k { slot = c.entries[slot.to_u64()].next }
+/// The slot of a key that collection_key made and that has no content, or NO_ID.
+@overflow(wrap) @inline(always)
+fn Collection.find(c: Collection, k: Value, hash: u32) -> u32 {
+    let slot = c.head(hash, c.entries.len())
+    while slot.to_u64() < c.entries.len() && c.entries[slot.to_u64()].key != k { slot = c.entries[slot.to_u64()].next }
     slot
 }
-priv fn Heap.collection_find_same(mut h: Heap, d: u64, k: Value, hash: u32) -> u32 {
-    let slot = h.collections[d].index[h.collections[d].bucket(hash)]
+/// The slot of a key with content, or NO_ID, and its hash. Hashes text without interning it: dropping the key must let the
+/// string die.
+@inline(always)
+fn Heap.collection_seek(mut h: Heap, d: u64, k: Value) -> (u32, u32) {
+    let last = h.sought[k.raw & (SOUGHT - 1)]
+    if last.key != k { return h.collection_probe(d, k, .None) }
+    if last.slot.to_u64() < h.collections[d].entries.len() && h.collections[d].entries[last.slot.to_u64()].key == last.stored { return (last.slot, last.hash) }
+    h.collection_probe(d, k, .Some(last.hash))
+}
+@inline(never)
+priv fn Heap.collection_probe(mut h: Heap, d: u64, k: Value, known: Option<u32>) -> (u32, u32) {
+    let s = if k.is_str() { h.look(k) } else { Str { len: 0, left: 0, right: 0, key: 0 } }
+    let hash = if known is .Some(x) { x } else if k.is_big() { mixed(h.big_hash(k)) } else { h.texts[k.id().to_u64()].content_hash(s) }
+    let slot = h.collections[d].head(hash, h.collections[d].entries.len())
+    let stored = UNINIT
     while slot != NO_ID {
         let e = h.collections[d].entries[slot.to_u64()]
-        if e.hash == hash && h.same(e.key, k) { return slot }
+        if e.hash == hash {
+            let same = if e.key.is_str() && k.is_str() { h.look(e.key).same(s) } else if h.same(e.key, k) { 1 } else { 0 }
+            // Text that was only lent is gone again after two more loans, so this looks at both.
+            if same == 1 || same == 2 && h.same(e.key, k) { stored = e.key; break }
+        }
         slot = e.next
     }
-    NO_ID
+    h.sought[k.raw & (SOUGHT - 1)] = Sought { key: k, stored, hash, slot }
+    (slot, hash)
+}
+@inline(always)
+priv fn Heap.collection_find(mut h: Heap, d: u64, k: Value) -> (u32, u32) {
+    if has_content(k) { return h.collection_seek(d, k) }
+    let hash = mixed(k.raw)
+    (h.collections[d].find(k, hash), hash)
 }
 
 /// A stored undefined and an absent key must be distinguishable even in a Set.
 pub fn Heap.collection_get(mut h: Heap, d: u64, key: Value) -> Option<Value> {
-    let k = collection_key(key)
-    let slot = h.collection_find(d, k, h.collection_hash(k))
+    let (slot, _) = h.collection_find(d, collection_key(key))
     if slot == NO_ID { .None } else { .Some(h.collections[d].entries[slot.to_u64()].value) }
 }
 
 /// Add an entry, for which there must be room.
+@inline(always)
 priv fn Collection.add(mut c: Collection, key: Value, value: Value, hash: u32) {
-    let bucket = c.bucket(hash)
     let at = c.entries.len()
     c.serial += 1
-    c.entries.push(CollectionEntry { key, value, serial: c.serial, hash, next: c.index[bucket] })
-    c.index[bucket] = at.to_u32()
+    c.entries.push(CollectionEntry { key, value, serial: c.serial, hash, next: c.head(hash, at) })
+    if !c.index.is_empty() { let bucket = c.bucket(hash); c.index[bucket] = at.to_u32() }
     c.size += 1
 }
 /// Close the gaps that deleted entries left, and fill an empty index.
+@overflow(wrap)
 priv fn Collection.rebuild(mut c: Collection) {
     let dst: u64 = 0
-    for i in 0..c.entries.len() {
-        if c.entries[i].key == HOLE { continue }
-        if i != dst { c.entries[dst] = c.entries[i] }
-        let bucket = c.bucket(c.entries[dst].hash)
-        c.entries[dst].next = c.index[bucket]
-        c.index[bucket] = dst.to_u32()
+    let entries = c.entries.slice_mut(0, c.entries.len())
+    let index = c.index.slice_mut(0, c.index.len())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.key == HOLE { continue }
+        e.next = dst.to_u32() - 1
+        if !index.is_empty() {
+            let bucket = e.hash.to_u64() & (index.len() - 1)
+            e.next = index[bucket]
+            index[bucket] = dst.to_u32()
+        }
+        entries[dst] = e
         dst += 1
     }
     c.entries.truncate(dst)
     c.first = 0
 }
 /// Leave a deleted entry in this slot.
-priv fn Collection.remove(mut c: Collection, slot: u64) {
+@inline
+fn Collection.remove(mut c: Collection, slot: u64) {
     c.entries[slot].key = HOLE
     c.entries[slot].value = UNDEF
     c.size -= 1
@@ -95,35 +135,46 @@ priv fn Collection.remove(mut c: Collection, slot: u64) {
 
 /// Make room in a full table. At least a quarter dead: reuse storage. Otherwise double both buffers with one charge, so a
 /// refused growth leaves the original table and its iteration order intact.
+@inline(never)
 priv fn Heap.collection_room(mut h: Heap, d: u64) fails { Full } {
     let cap = h.collections[d].entries.cap()
     if cap == 0 || h.collections[d].size.to_u64() * 4 > cap * 3 {
-        let n = std.num.max(4u64, cap * 2)
+        let n = std.num.max(SMALL, cap * 2)
         if n > NO_ID.to_u64() { fail Full {} }
-        h.charge((n - cap) * (std.mem.size_of<CollectionEntry>() + std.mem.size_of<u32>()))?
+        let places = if n > SMALL { n } else { 0u64 }
+        h.charge((n - cap) * std.mem.size_of<CollectionEntry>() + (places - h.collections[d].index.len()) * std.mem.size_of<u32>())?
         h.collections[d].entries.reserve(n - cap)
-        h.collections[d].index = Vec.filled(n, NO_ID)
+        if places != 0 { h.collections[d].index = Vec.filled(places, NO_ID) }
     } else {
-        for i in 0..cap { h.collections[d].index[i] = NO_ID }
+        for i in 0..h.collections[d].index.len() { h.collections[d].index[i] = NO_ID }
     }
     h.collections[d].rebuild()
 }
 
 pub fn Heap.collection_put(mut h: Heap, d: u64, key: Value, value: Value) fails { Full } {
     let k = collection_key(key)
-    let hash = h.collection_hash(k)
-    let slot = h.collection_find(d, k, hash)
+    let (slot, hash) = h.collection_find(d, k)
     if slot != NO_ID {
         h.collections[d].entries[slot.to_u64()].value = value
         return
     }
+    h.collection_add(d, k, value, hash)?
+}
+/// Precondition: collection_find just gave no slot for this key.
+@inline
+fn Heap.collection_add(mut h: Heap, d: u64, k: Value, value: Value, hash: u32) fails { Full } {
     if h.collections[d].entries.len() == h.collections[d].entries.cap() { h.collection_room(d)? }
+    let slot = h.collections[d].entries.len()
     h.collections[d].add(k, value, hash)
+    if has_content(k) {
+        let at = k.raw & (SOUGHT - 1)
+        h.sought[at].stored = k
+        h.sought[at].slot = slot.to_u32()
+    }
 }
 
 pub fn Heap.collection_delete(mut h: Heap, d: u64, key: Value) -> bool {
-    let k = collection_key(key)
-    let slot = h.collection_find(d, k, h.collection_hash(k))
+    let (slot, _) = h.collection_find(d, collection_key(key))
     if slot == NO_ID { return false }
     h.collections[d].remove(slot.to_u64())
     true

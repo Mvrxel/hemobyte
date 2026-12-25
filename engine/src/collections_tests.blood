@@ -128,17 +128,39 @@ test "collections: an iterator keeps live keys and values, not removed keys or a
     assert h.is_live(it) && !h.is_live(map) && !h.is_live(a)
 }
 
-test "collections: random operations agree with a plain list of the entries" (seed: u64) {
-    let t = std.tape.fresh(seed)
+test "collections: a key whose text was only lent is found while it is, and once it is a rope again" {
     let h = Heap.new(0)
     let map = h.add_collection(.Map, NULL)?
     let d = h.objs[map.id().to_u64()].data.to_u64()
+    let part = h.add_text(move Text.Latin1(Vec.filled(50_000, 'x')))?
+    let rope = h.join(part, part)?
+    let flat = h.add_text(move Text.Latin1(Vec.filled(100_000, 'x')))?
+    h.collection_put(d, TRUE, NULL)?
+    let limit = h.limit
+    h.limit = h.bytes
+    // The general call ends the loan.
+    assert h.quick_collection(1, map, rope, FALSE) == HOLE && h.loans.len() == 1 && h.collections[d].size == 1
+    h.collection_put(d, rope, FALSE)?
+    assert h.collection_get(d, flat) is .Some(v) && v == FALSE
+    h.begin(); h.mark(map); h.mark(flat); h.finish([], [], [])
+    assert h.is_rope(rope) && h.loans.len() == 0
+    h.limit = limit
+    assert h.quick_collection(11, map, flat, UNDEF) == FALSE && !h.is_rope(rope)
+    assert h.quick_collection(3, map, rope, UNDEF) == TRUE && h.collection_get(d, flat).is_none()
+}
+
+/// Two Maps that share their keys, half of them the same strings again and half made anew.
+test "collections: random operations agree with a plain list of the entries" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let h = Heap.new(0)
+    let maps = [h.add_collection(.Map, NULL)?, h.add_collection(.Map, NULL)?]
     let long = h.add_text(move Text.Latin1(Vec.filled(130, 'x')))?
     let objects = [h.add_object(.Object, NULL, NO_ID)? for _ in 0..60]
     // Which key, its value and when it was added. Two keys are the same if they were made as the same kind and number.
-    let list: Vec<(u64, Value, u64)> = []
+    let lists: [Vec<(u64, Value, u64)>; 2] = [[], []]
+    let made: Vec<(u64, Value)> = []
     let added = 0u64
-    let it = cursor(map)
+    let it = cursor(maps[0])
     let last = 0u64
     let over = false
     let range: u64 = [3u64, 12, 60][t.pick(3)]
@@ -157,33 +179,58 @@ test "collections: random operations agree with a plain list of the entries" (se
             _ => { n = 0; Value { raw: [0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0000, 0x7ff8_0000_0000_0001][t.pick(3)] } }
         }
         let which = kind * 100 + n
+        if t.bool() { for m in made { if m.0 == which { key = m.1 } } }
+        made.push((which, key))
+        let m = if t.pick(4) == 0 { 1u64 } else { 0u64 }
+        let d = h.objs[maps[m].id().to_u64()].data.to_u64()
         let at = NO_ID.to_u64()
-        for i in 0..list.len() { if list[i].0 == which { at = i } }
+        for i in 0..lists[m].len() { if lists[m][i].0 == which { at = i } }
         let found = at != NO_ID.to_u64()
+        // As a script calls it, unless that leaves the call to the general one.
+        let quick = t.bool()
         match t.pick(16) {
             0 | 1 | 2 | 3 | 4 | 5 => {
-                h.collection_put(d, key, Value.int(step.to_i32()))?
-                if found { list[at].1 = Value.int(step.to_i32()) } else { added += 1; list.push((which, Value.int(step.to_i32()), added)) }
+                let v = Value.int(step.to_i32())
+                if quick { assert h.quick_collection(1, maps[m], key, v) == maps[m] } else { h.collection_put(d, key, v)? }
+                if found { lists[m][at].1 = v } else { added += 1; lists[m].push((which, v, added)) }
             }
             6 | 7 | 8 | 9 => {
-                assert h.collection_delete(d, key) == found
-                if found { let _ = list.remove(at)? }
+                let r = if quick { h.quick_collection(3, maps[m], key, UNDEF) } else { HOLE }
+                if r == HOLE { r = Value.bool(h.collection_delete(d, key)) }
+                assert r == Value.bool(found)
+                if found { let _ = lists[m].remove(at)? }
             }
-            10 | 11 | 12 => { assert (h.collection_get(d, key) ?? HOLE) == (if found { list[at].1 } else { HOLE }) }
-            13 => { if t.pick(12) == 0 { h.collections[d].clear(); list.clear() } }
+            10 | 11 | 12 => {
+                let want = if found { lists[m][at].1 } else { UNDEF }
+                assert (h.collection_get(d, key) ?? UNDEF) == want && h.collection_get(d, key).is_some() == found
+                assert h.quick_collection(11, maps[m], key, UNDEF) == want && h.quick_collection(2, maps[m], key, UNDEF) == Value.bool(found)
+            }
+            13 => {
+                if t.pick(12) == 0 { h.collections[d].clear(); lists[m].clear() }
+                // The next strings take the ids of dead ones.
+                if t.pick(12) == 0 {
+                    h.begin()
+                    h.mark_all(maps); h.mark(long); h.mark_all(objects)
+                    h.finish([], [], [])
+                    made.clear()
+                }
+            }
             _ => {
                 let next = HOLE
-                if !over { for e in list { if e.2 > last { next = e.1; last = e.2; break } } }
+                if !over { for e in lists[0] { if e.2 > last { next = e.1; last = e.2; break } } }
                 over = next == HOLE
-                let got = h.collections[d].next(mut it)
+                let got = h.collections[h.objs[maps[0].id().to_u64()].data.to_u64()].next(mut it)
                 assert (if got is .Some(e) { e.value } else { HOLE }) == next
             }
         }
-        assert h.collections[d].size.to_u64() == list.len()
+        assert h.collections[d].size.to_u64() == lists[m].len()
     }
-    let all = cursor(map)
-    for e in list { assert h.collections[d].next(mut all) is .Some(entry) && entry.value == e.1 }
-    assert h.collections[d].next(mut all).is_none()
+    for m in 0..2 {
+        let d = h.objs[maps[m].id().to_u64()].data.to_u64()
+        let all = cursor(maps[m])
+        for e in lists[m] { assert h.collections[d].next(mut all) is .Some(entry) && entry.value == e.1 }
+        assert h.collections[d].next(mut all).is_none()
+    }
 }
 
 /// Runs each operation as the built-in and as a loop in JavaScript, on equal inputs and the same random choices.
