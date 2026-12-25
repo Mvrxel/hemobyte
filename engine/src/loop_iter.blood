@@ -297,6 +297,9 @@ priv fn Vm.find_return(mut vm: Vm) -> bool {
 // not enumerability. Every captured name, even a non-enumerable one, shadows prototypes.
 priv const ENUM_KEYS: u8 = 4
 priv const ENUM_DENSE: u8 = 5
+/// The target still has all the names it had when it had the shape in Iter.serial, which never changes. Iter.index is the
+/// next slot to look at.
+const ENUM_SHAPE: u8 = 6
 
 priv fn Vm.enum_snapshot(mut vm: Vm, owner: Value, seen: Value) -> Value needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
@@ -329,9 +332,21 @@ priv fn Vm.for_in_open(mut vm: Vm, owner: Value) -> Value needs { hb.Host } fail
             return vm.heap.add_iter(NULL, Iter { target: owner, index: 0, serial: bound, kind: ENUM_DENSE }) catch { _ => fail vm.full() }
         }
     }
+    vm.settle(owner.id())?
+    let shape = vm.heap.objs[owner.id().to_u64()].shape
+    if (vm.class_of(owner) is .Object | .Function) && vm.lists_names(shape) {
+        return vm.heap.add_iter(NULL, Iter { target: owner, index: 0, serial: shape.to_u64(), kind: ENUM_SHAPE }) catch { _ => fail vm.full() }
+    }
     let seen = vm.new_object(.Object, NULL)?
     let target = vm.enum_snapshot(owner, seen)?
     vm.heap.add_iter(NULL, Iter { target, index: 2, serial: 0, kind: ENUM_KEYS }) catch { _ => fail vm.full() }
+}
+
+/// Whether for-in visits the keys of this shape in their order and the shape can't change. A namespace has a dictionary, too.
+priv fn Vm.lists_names(vm: Vm, shape: u32) -> bool {
+    if vm.heap.shapes[shape.to_u64()].dictionary { return false }
+    for k in vm.heap.shapes[shape.to_u64()].keys { if vm.heap.key_index(k) is .Some(_) { return false } }
+    true
 }
 
 // QuickJS probes for an enumerable prototype before walking the chain. Proxies observe both passes.
@@ -345,6 +360,7 @@ priv fn Vm.enum_has_more(mut vm: Vm, owner: Value) -> bool needs { hb.Host } fai
             if hops >= vm.limits.native_depth { fail vm.limit_error(.Internal, "stack overflow") }
             hops += 1
         }
+        else if (vm.class_of(at) is .Object | .Function) && !vm.has_enumerable(at) { continue }
         let mark = vm.roots.len()
         defer vm.roots.truncate(mark)
         vm.root(at)
@@ -352,9 +368,42 @@ priv fn Vm.enum_has_more(mut vm: Vm, owner: Value) -> bool needs { hb.Host } fai
     }
 }
 
+/// Whether an own property of an ordinary object, possibly a symbol, is enumerable.
+priv fn Vm.has_enumerable(vm: Vm, o: Value) -> bool {
+    let i = o.id().to_u64()
+    if vm.heap.objs[i].flags & OF_MODULE != 0 { return true }
+    for f in vm.heap.shapes[vm.heap.objs[i].shape.to_u64()].flags { if f & PF_ENUM != 0 { return true } }
+    false
+}
+
 priv fn Vm.for_in_next(mut vm: Vm, d: u64) -> Option<Value> needs { hb.Host } fails { Stop } {
     let it = vm.heap.iters[d]
     if it.target == UNDEF { return .None }
+    if it.kind == ENUM_SHAPE {
+        let s = it.serial
+        let o = it.target.id()
+        while it.index < vm.heap.shapes[s].keys.len() {
+            let slot = it.index
+            it.index += 1
+            let k = vm.heap.shapes[s].keys[slot]
+            if vm.heap.shapes[s].flags[slot] & PF_ENUM == 0 || !vm.heap.atoms[k.raw.to_u64()].is_str() { continue }
+            if vm.heap.objs[o.to_u64()].shape.to_u64() == s || object_flags(mut vm, it.target, k)?.is_some() {
+                vm.heap.iters[d].index = it.index
+                return .Some(vm.heap.atoms[k.raw.to_u64()])
+            }
+        }
+        if !vm.enum_has_more(it.target)? { vm.heap.iters[d].target = UNDEF; return .None }
+        let parent = vm.proto_of(o)
+        if !parent.is_obj() { vm.heap.iters[d].target = UNDEF; return .None }
+        let seen = vm.new_object(.Object, NULL)?
+        for slot in 0u64..vm.heap.shapes[s].keys.len() {
+            let k = vm.heap.shapes[s].keys[slot]
+            if vm.heap.atoms[k.raw.to_u64()].is_str() { vm.put(seen, k, UNDEF, PF_DATA)? }
+        }
+        let target = vm.enum_snapshot(parent, seen)?
+        it = Iter { target, index: 2, serial: 1, kind: ENUM_KEYS }
+        vm.heap.iters[d] = it
+    }
     if it.kind == ENUM_DENSE {
         while it.index < it.serial {
             let k = Key { raw: INDEX_BIT | it.index.to_u32() }

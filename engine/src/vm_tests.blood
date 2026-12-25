@@ -1762,3 +1762,66 @@ test "elements of strings, tables and objects agree with charAt, Reflect and a m
         assert std.text.from_utf8_lossy(Captured.take()) == "\n"
     }
 }
+
+/// Loop with for-in over an object and step a model of it over an equal one, while both change in the same way at random.
+/// An array comes only as a prototype, because one without other names is not copied before the loop, as in QuickJS. The
+/// answer is the first difference, or the empty string.
+priv const FOR_IN: str = r#"(seed, steps) => {
+    let x = seed | 1;
+    const pick = n => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) % n; };
+    const names = ['a', 'b', 'c', 'name', 'prototype', '1', '0', '4294967294', Symbol()];
+    function* model(o) {
+        for (const seen = new Set; o !== null; o = Reflect.getPrototypeOf(o)) {
+            const found = [];
+            for (const k of Reflect.ownKeys(o)) {
+                if (typeof k === 'symbol' || seen.has(k)) continue;
+                seen.add(k);
+                if (Reflect.getOwnPropertyDescriptor(o, k).enumerable) found.push(k);
+            }
+            for (const k of found) if (Reflect.getOwnPropertyDescriptor(o, k)) yield k;
+        }
+    }
+    const kinds = [() => ({}), () => ({}), () => ({ a: 1, b: 2 }), () => function () {}, () => new String('xy'), () => Object.create(null), () => class { static c = 1; }, () => [1, 2]];
+    const change = (chain, at, what, k, from) => {
+        const o = chain[at];
+        if (what < 4) Reflect.set(o, k, from);
+        else if (what < 6) Reflect.deleteProperty(o, k);
+        else if (what === 6) Reflect.defineProperty(o, k, { value: from, enumerable: false, configurable: true });
+        else if (what === 7) Reflect.defineProperty(o, k, { get() { return from; }, enumerable: true, configurable: true });
+        else if (what === 8 && at + 1 < chain.length) Reflect.setPrototypeOf(o, from % 2 ? null : chain[at + 1]);
+        else for (let i = 0; from === 1 && i < 70; i++) o['n' + i] = i;
+    };
+    for (let step = 0; step < steps; step++) {
+        const made = Array.from({ length: 1 + pick(3) }, (_, i) => kinds[pick(i > 0 ? 8 : 7)]);
+        const [real, plain] = [0, 1].map(() => {
+            const chain = made.map(make => make());
+            for (let i = 1; i < chain.length; i++) Object.setPrototypeOf(chain[i - 1], chain[i]);
+            return chain;
+        });
+        const both = () => { const args = [pick(made.length), pick(10), names[pick(names.length)], pick(4)]; for (const chain of [real, plain]) change(chain, ...args); };
+        for (let i = pick(6); i > 0; i--) both();
+        const want = model(plain[0]), walked = [];
+        for (const k in real[0]) {
+            const next = want.next();
+            walked.push(k);
+            if (next.value !== k) return step + ' ' + walked + ' not ' + next.value;
+            if (pick(3) === 0) both();
+        }
+        const next = want.next();
+        if (!next.done) return step + ' ' + walked + ' then ' + next.value;
+    }
+    return '';
+}"#
+
+test "for-in agrees with a model while the object and its prototypes change" (seed: u64) {
+    provide { Recorder } {
+        let gc_stress = seed % 16 == 0
+        let steps: u32 = if gc_stress { 10 } else { 300 }
+        let vm = hb.Vm.new(hb.Limits { gc_stress })
+        let src = std.bytes.of_str("print((")
+        src.push_str(FOR_IN)
+        src.push_str(")(${(seed * 2654435761) % 4294967296}, $steps))")
+        let _ = vm.eval(src, "for-in.js", false)?
+        assert std.text.from_utf8_lossy(Captured.take()) == "\n"
+    }
+}
