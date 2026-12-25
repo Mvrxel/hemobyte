@@ -1,5 +1,32 @@
 # Performance history
 
+## Speed phase round 3: 1.070× as a release build
+
+**Built with the [release command](../docs/release.md), `15f0a8b` runs the 84 tuning workloads at 1.070× the speed of the faster reference** (95% interval 1.064–1.075×), with peak memory at 1.26× the reference's. 38 of the 84 are still slower. The ordinary build of the same commit reaches 0.939× (0.933–0.944×). `ab0f925` from round 1 is at 0.747× in this session.
+
+Two workloads carry a large part of this: `plain-add` and `throw-add` run about ten times as fast as the references. Without them, the release build is at 1.013× and the ordinary build at 0.892×. The references use a profile too, but not yet the function order that the release command adds. The held-out set is being timed next.
+
+| Group | Workloads | `ab0f925` | `15f0a8b` | `15f0a8b`, release build | Peak memory, release build | Slower on, release build |
+|---|---:|---:|---:|---:|---:|---:|
+| `load` | 4 | 0.88× | 1.189× (1.152–1.216) | 1.317× (1.286–1.346) | 1.38× | 0 |
+| `roots` | 3 | 2.97× | 3.416× (3.314–3.453) | 4.300× (4.190–4.373) | 1.34× | 1 |
+| `control` | 1 | 1.58× | 1.887× (1.831–1.928) | 1.602× (1.589–1.637) | 0.85× | 0 |
+| `micro` | 10 | 1.07× | 1.255× (1.241–1.273) | 1.298× (1.277–1.315) | 1.06× | 2 |
+| `real` | 10 | 0.71× | 0.910× (0.900–0.919) | 1.036× (1.022–1.047) | 1.38× | 7 |
+| `memory` | 1 | 0.45× | 0.470× (0.451–0.486) | 0.611× (0.584–0.623) | 1.67× | 1 |
+| `octane` | 8 | 1.14× | 1.255× (1.232–1.273) | 1.327× (1.308–1.348) | 1.26× | 1 |
+| `app` | 3 | 0.71× | 0.870× (0.844–0.882) | 0.976× (0.953–0.999) | 1.28× | 2 |
+| `quickjs` | 15 | 0.57× | 0.743× (0.737–0.752) | 0.860× (0.849–0.872) | 1.23× | 9 |
+| `everyday` | 23 | 0.52× | 0.707× (0.700–0.713) | 0.850× (0.844–0.858) | 1.28× | 14 |
+| `code` | 6 | 0.84× | 1.031× (1.005–1.046) | 1.193× (1.167–1.209) | 1.28× | 1 |
+| All | 84 | 0.747× | 0.939× (0.933–0.944) | 1.070× (1.064–1.075) | 1.26× | 38 |
+
+The release build took over 5% longer than the ordinary one on `short-loop` (+17.8%), `crypto` (+11.1%), `mb-loops` (+8.7%) and `mb-array-rw` (+5.8%). All four stay ahead of both references. `mb-int-text` grew a little with most changes of the phase and now takes 5.8% longer in the ordinary build than at `ab0f925`.
+
+The widest gaps in the release build are `mb-bigint` at 0.33×, `mb-string-join` at 0.34×, `string-case` at 0.53× and `object-shapes` at 0.54×.
+
+[Raw samples](speed-round3.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.55 at the start. In the file, `m-s10-main` has the engine of `ab0f925`, `m-regexp` that of `eaefac4`, `m-spread` that of `15f0a8b`, and `m-spread-pgo` is its release build. `963e330` was not in this session.
+
 ## Speed phase round 2: 0.904×, and 1.005× as a release build
 
 `963e330` runs the 84 tuning workloads at 0.904× the speed of the faster reference (95% interval 0.898–0.907×), up from 0.750× for `ab0f925` in the same session. Peak memory is level at 1.68× the reference's, and 50 of the 84 are still slower.
