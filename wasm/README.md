@@ -39,6 +39,17 @@ Complete programs: [Node](examples/node.mjs) and a [Worker](examples/worker/inde
 
 A run that ends early does not stop its tools. Pass them the same `signal` if they should stop.
 
+## See what a script uses before it runs
+
+```js
+await sandbox.names('const user = await find(input.id); if (user.age > Math.PI) await remove(user)', { tools });
+// { tools: ['find', 'remove'], globals: ['Math'] }
+```
+
+`names` reads the script without running it. `tools` has the names of your tools that the script uses, and `globals` all other names that it uses and does not declare itself, both in alphabetical order. Show them to a person who approves the script. Or look in `globals` for names that do not exist here, such as `fetch`, and ask the model for another script. `input`, `undefined`, `NaN` and `Infinity` are left out. An error in the source rejects with the same `ScriptError` as `run`.
+
+**The list is a hint, no security check.** A script can reach a tool without writing its name, as in `eval('rem' + 'ove(1)')` or `globalThis['rem' + 'ove'](1)`, and `names` cannot know that. Check a call when it happens, in the tool.
+
 ## Limits
 
 `new Sandbox({ steps: 5e6 })` sets limits for all its runs.

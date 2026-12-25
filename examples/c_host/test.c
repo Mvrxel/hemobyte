@@ -203,6 +203,24 @@ static void failures(void) {
     failed_at(h, "\"Error: HTTP 404\"", 2, 3);
 }
 
+/* What a script uses, without running it. */
+static void names(void) {
+    hbc_Profile p = hb_default_profile();
+    const char source[] = "ask(1); export default x => { const y = keep(x); return JSON.stringify([y, fetch]) }", tools[] = "[\"other\",\"keep\",\"ask\"]";
+    uint64_t h = hb_names(BYTES(source), BYTES(tools), &p);
+    expect(h, hbc_Kind_Done, "", "{\"tools\":[\"ask\",\"keep\"],\"globals\":[\"JSON\",\"fetch\"]}");
+    expect(h, hbc_Kind_Closed, "", "");
+    CHECK(hb_effective_limits(h).steps == p.options.limits.steps && hb_release(h));
+    failed_at(hb_names(BYTES("a;\n  const = 1"), BYTES("[]"), &p), "\"SyntaxError: variable name expected\"", 2, 9);
+    p.options.limits.steps = 1;
+    h = hb_names(BYTES(source), BYTES(tools), &p);
+    expect(h, hbc_Kind_Failed, "steps", "\"\"");
+    CHECK(hb_release(h));
+    CHECK(!hb_names(BYTES(source), BYTES("[1]"), &p) && !hb_names(BYTES("\xff"), BYTES("[]"), &p));
+    p.source_bytes = 10;
+    CHECK(!hb_names(BYTES(source), BYTES(tools), &p));
+}
+
 static void modules(void) {
     /* The static dependency runs before dispatch; the dynamic one loads after a reply. */
     uint8_t task[] = "{\"entry\":\"app/main\",\"export\":\"quote\",\"modules\":{"
@@ -1130,6 +1148,7 @@ int main(void) {
     cancelled_and_stale();
     guest_diagnostics();
     failures();
+    names();
     out_of_memory();
     modules();
     required_tools();

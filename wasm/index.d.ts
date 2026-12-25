@@ -55,6 +55,12 @@ export class Sandbox {
     constructor(options?: SandboxOptions);
     /** Runs the body of an async function in a fresh sandbox and resolves to what it returns, copied as JSON. */
     run(script: string, options?: RunOptions): Promise<any>;
+    /**
+     * Reads the script without running it. `tools` are the names of those tools that it uses, and `globals` all other
+     * names that it uses and does not declare. A hint for people and prompts, no security check: a script can make up
+     * names while it runs.
+     */
+    names(script: string, options?: Pick<RunOptions, 'tools'>): Promise<{ tools: string[]; globals: string[] }>;
 }
 
 /** A tool throws it to let its call fail in the script. Any other exception ends the run. */

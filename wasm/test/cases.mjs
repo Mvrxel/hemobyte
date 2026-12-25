@@ -122,6 +122,21 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         ]) await fails(box.run(script, { tools: { tool: () => sleep(1) } }), { name: 'ScriptError', code: 'script', message, line, column }, script);
     },
 
+    async 'the names that a script uses are known before it runs'() {
+        const box = new Sandbox({ sourceBytes: 1000 }), tools = Object.fromEntries(['remove', 'find', 'other'].map(name => [name, () => { throw new Error('it ran') }]));
+        same(await box.names('const user = await find(input.id); if (user.age > Math.PI) remove(user); { const other = 1; other } undefined; fetch', { tools }),
+            { tools: ['find', 'remove'], globals: ['Math', 'fetch'] });
+        same(await box.names(''), { tools: [], globals: [] });
+        same(await box.names("eval('find()'); globalThis['fi' + 'nd']()", { tools }), { tools: [], globals: ['eval', 'globalThis'] });
+        await fails(box.names('a;\nconst = 1'), { name: 'ScriptError', code: 'script', message: 'SyntaxError: variable name expected', line: 2, column: 7 });
+        await fails(new Sandbox({ steps: 1 }).names('a;'.repeat(100)), { name: 'ScriptError', code: 'steps' });
+        await fails(new Sandbox({ memoryBytes: 10_000 }).names('a;'.repeat(400)), { name: 'ScriptError', code: 'memory' });
+        await fails(box.names('a;'.repeat(600)), { name: 'RangeError', message: /script/ });
+        await fails(box.names('a', { tools: { '': () => 1 } }), { name: 'TypeError' });
+        // Also from a tool, while the module is on the stack.
+        same(await box.run('return await ask("Date.now(); ask()")', { tools: { ask: async script => box.names(script, { tools: { ask() {} } }) } }), { tools: ['ask'], globals: ['Date'] });
+    },
+
     async 'a tool can fail for the script or for the host'() {
         const box = new Sandbox();
         for (const later of [false, true]) {

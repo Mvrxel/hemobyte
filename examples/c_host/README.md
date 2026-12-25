@@ -48,6 +48,20 @@ The script reads the third argument as `input`. A tool that raises `ToolError('H
 
 Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
 
+`box.names(script, ['search', 'remove'])` gives [the names that a script uses](#see-what-a-script-uses-before-it-runs) before it runs, as in `{'tools': ['search'], 'globals': ['Math']}`.
+
+## See what a script uses before it runs
+
+`hb_names(source, len, tools, tools_len, &profile)` reads a single source without running it. It returns a run handle with one event, or zero if the host request failed. `Done` carries the names that the source uses and does not declare, sorted, with those of your tools apart:
+
+```json
+{"tools":["search"],"globals":["Math"]}
+```
+
+Show them to a person, or tell a model that `fetch` does not exist here. `undefined`, `NaN` and `Infinity` are left out. `Failed` is what a start would give for source that does not compile, with its line and column. Release the handle as usual.
+
+**The list is a hint, no security check.** Names that go through `eval`, `Function` or `globalThis[x]` cannot be known before the run, so authorize each `Call`.
+
 ## Interrupt active JavaScript from another thread
 
 ```sh

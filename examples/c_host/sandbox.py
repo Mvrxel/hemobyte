@@ -53,6 +53,10 @@ def encode(value):
     return encoder.encode(value).encode()
 
 
+def as_module(script):
+    return b'export default async input => (await (async input => {\n' + script.encode() + b'\n})(input)) ?? null'
+
+
 class Sandbox:
     """Each run gets a VM of its own. Runs on several threads execute in parallel."""
 
@@ -62,6 +66,7 @@ class Sandbox:
         c.hb_default_profile.restype = c.hb_native_profile.restype = Profile
         c.hb_start_profile_with_context.restype = c_uint64
         c.hb_start_profile_with_context.argtypes = [c_char_p, c_size_t] * 3 + [POINTER(Profile), POINTER(Context)]
+        c.hb_names.restype, c.hb_names.argtypes = c_uint64, [c_char_p, c_size_t] * 2 + [POINTER(Profile)]
         c.hb_next.restype, c.hb_next.argtypes = Event, [c_uint64, c_char_p, c_size_t, c_char_p, c_size_t]
         c.hb_reply.restype, c.hb_reply.argtypes = c_bool, [c_uint64, c_uint32, c_bool, c_char_p, c_size_t]
         c.hb_fail.restype, c.hb_fail.argtypes = c_bool, [c_uint64, c_uint32, c_char_p, c_size_t]
@@ -98,7 +103,7 @@ class Sandbox:
         self._enter()
         tools = dict(tools)
         deadline = time.monotonic() + seconds
-        source = b'export default async input => (await (async input => {\n' + script.encode() + b'\n})(input)) ?? null'
+        source = as_module(script)
         names, arg = encode(list(tools)), encode(input)
         context = Context(
             epoch_ms=time.time_ns() // 1_000_000 if epoch_ms is None else epoch_ms, seed=seed,
@@ -133,15 +138,36 @@ class Sandbox:
                             self._fail(run, call, e)
                 elif event.kind == DONE:
                     return data
-                elif event.kind != FAILED:
-                    raise RuntimeError(f'the library failed, trap {self._c.blood_last_trap_code()}')
                 else:
-                    line = max(event.line - 1, 0)
-                    raise ScriptError('timeout' if name == 'cancelled' else name, data, line, event.column if line else 0)
+                    raise self._error(event, name, data)
         finally:
             for task in pending:
                 task.cancel()
             self._c.hb_release(run)
+
+    def names(self, script, tools=()):
+        """What `script` uses, read without running it: {'tools': [...], 'globals': [...]}, both sorted.
+
+        `tools` are the names of your tools. `globals` gets all other names that the script uses and does not declare.
+        A hint for people and prompts, no security check: a script can make up names while it runs."""
+        self._enter()
+        source, names = as_module(script), encode(list(tools))
+        run = self._c.hb_names(source, len(source), names, len(names), byref(self._profile))
+        if not run:
+            raise ValueError('the script, the tool names or the limits were refused')
+        try:
+            event, name, data = self._next(run)
+            if event.kind != DONE:
+                raise self._error(event, name, data)
+            return data
+        finally:
+            self._c.hb_release(run)
+
+    def _error(self, event, name, data):
+        if event.kind != FAILED:
+            return RuntimeError(f'the library failed, trap {self._c.blood_last_trap_code()}')
+        line = max(event.line - 1, 0)
+        return ScriptError('timeout' if name == 'cancelled' else name, data, line, event.column if line else 0)
 
     # A reply may come too late: another call can have ended the run. Then hb_next says how it ended.
     def _reply(self, run, call, value):

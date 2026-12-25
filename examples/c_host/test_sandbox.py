@@ -79,6 +79,17 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.box.run('return 1', {'no name': None, '': None})
 
+    async def test_names_of_a_script_that_does_not_run(self):
+        names = self.box.names('const user = await find(input.id); if (user.age > Math.PI) remove(user); undefined', ['remove', 'find', 'other'])
+        self.assertEqual(names, {'tools': ['find', 'remove'], 'globals': ['Math']})
+        self.assertEqual(self.box.names(''), {'tools': [], 'globals': []})
+        with self.assertRaises(ScriptError) as caught:
+            self.box.names('a;\nconst = 1')
+        e = caught.exception
+        self.assertEqual((e.code, e.message, e.line, e.column), ('script', 'SyntaxError: variable name expected', 2, 7))
+        with self.assertRaises(ValueError):
+            self.box.names('a', ['a', 'a'])
+
     async def test_runs_interleave_and_threads_have_their_own(self):
         script = 'globalThis.n = (globalThis.n ?? 0) + 1; await later(1); return [n, input]'
         out = await asyncio.gather(*(self.box.run(script, {'later': later}, i) for i in range(20)))

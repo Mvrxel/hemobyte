@@ -154,12 +154,9 @@ class Run {
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         if (spans[3] > this.#limits.jsonBytes) throw new RangeError('the input is longer than jsonBytes');
 
-        const profile = engine.fixed + EVENT_BYTES, context = profile + PROFILE_BYTES;
-        engine.call('hb_default_profile', profile);
+        const profile = this.#profile(), context = profile + PROFILE_BYTES;
         const callbacks = [0, 1, 2].map(which => engine.call('hb_callback', which));
         const view = engine.view();
-        for (const name in this.#limits) view.setBigUint64(profile + 8 * LIMITS[name][0], BigInt(this.#limits[name]), true);
-        view.setUint8(profile + EXACT_INTEGERS, this.#exactIntegers ? 1 : 0);
         view.setBigInt64(context, BigInt(Math.trunc(now)), true);
         view.setBigUint64(context + 8, BigInt.asUintN(64, BigInt(seed)), true);
         view.setBigUint64(context + 16, 0n, true);
@@ -167,6 +164,24 @@ class Run {
         view.setUint32(context + 36, this.#id, true);
         this.#handle = engine.call('hb_start_profile_with_context', ...spans, profile, context);
         if (!this.#handle) throw new TypeError('the engine refused the names of the tools or the input');
+    }
+
+    /** Instead of start(): only read the script, so that finish() gives the names in it. */
+    read(script) {
+        const spans = this.#engine.lend(HEAD + script + TAIL, JSON.stringify(this.#tools.map(([name]) => name)));
+        if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
+        this.#handle = this.#engine.call('hb_names', ...spans, this.#profile());
+        if (!this.#handle) throw new TypeError('the engine refused the names of the tools');
+    }
+
+    /** Write the limits of this run where the module reads them, and return that address. */
+    #profile() {
+        const profile = this.#engine.fixed + EVENT_BYTES;
+        this.#engine.call('hb_default_profile', profile);
+        const view = this.#engine.view();
+        for (const name in this.#limits) view.setBigUint64(profile + 8 * LIMITS[name][0], BigInt(this.#limits[name]), true);
+        view.setUint8(profile + EXACT_INTEGERS, this.#exactIntegers ? 1 : 0);
+        return profile;
     }
 
     release() {
@@ -338,12 +353,16 @@ export class Sandbox {
         return this.#engine;
     }
 
-    async run(script, options = {}) {
+    run(script, options = {}) { return this.#use(options, run => run.start(script)); }
+
+    names(script, { tools } = {}) { return this.#use({ tools }, run => run.read(script)); }
+
+    async #use(options, begin) {
         // A tool can start another run. That one waits until the module has left the stack.
         if (this.#engine?.busy) await null;
         const run = new Run(this.#ready(), this.#limits, this.#exactIntegers, options);
         try {
-            run.start(script);
+            begin(run);
             return await run.finish();
         } finally {
             run.release();
