@@ -6,19 +6,20 @@ namespace hb
 /// such as `new`, an accessor, a conversion, a proxy trap or a callback, costs its step here.
 fn Vm.call_other(mut vm: Vm, at: u64, argc: u32, new_target: Value, paid: bool) -> Value needs { hb.Host } fails { Stop } {
     let f = vm.stack[at]
+    if vm.class_of(f) == .Native && vm.realm_of(f) == vm.realm { return vm.run_native(vm.native_of(f), at, argc, new_target)? }
     if vm.class_of(f) == .Proxy { return vm.proxy_invoke(f, at, argc, new_target)? }
-    if vm.class_of(f) != .Function { fail vm.error(.Type, "not a function") }
-    let data = vm.heap.objs[f.id().to_u64()].data.to_u64()
+    if !vm.is_function(f) { fail vm.error(.Type, "not a function") }
     // A bound function has no context of its own: its target switches, and an error of the caller stays the caller's.
-    if vm.heap.funcs[data].realm != vm.realm && !vm.heap.funcs[data].target.is_obj() {
+    if vm.realm_of(f) != vm.realm && !vm.bound_target(f).is_obj() {
         // A closure's return leaves top at its own slot, below the registers of a frame that called it.
         let top = vm.top
-        let from = vm.switch_realm(vm.heap.funcs[data].realm)
+        let from = vm.switch_realm(vm.realm_of(f))
         let r = try vm.call_other(at, argc, new_target, paid)
         let _ = vm.switch_realm(from)
         vm.top = top
         return r?
     }
+    let data = vm.func_data(f.id())
     // An async function is a native around its closure. A generator pays when it starts. The poll is left to run.
     if !paid && (vm.heap.funcs[data].code != NO_ID || vm.heap.funcs[data].native == ASYNC_CALL) { vm.tick()? }
     if vm.heap.funcs[data].code != NO_ID {
@@ -26,15 +27,24 @@ fn Vm.call_other(mut vm: Vm, at: u64, argc: u32, new_target: Value, paid: bool) 
         vm.push_frame(vm.heap.funcs[data].code, f.id(), at, argc, FF_ENTRY | (if new_target == UNDEF { 0u32 } else { FF_NEW }), new_target)?
         return vm.run(floor)?
     }
+    if vm.heap.funcs[data].target.is_obj() {
+        if vm.depth >= vm.limits.native_depth { fail vm.limit_error(.Internal, "stack overflow") }
+        vm.depth += 1u32
+        defer { vm.depth -= 1u32 }
+        return vm.call_bound(data, at, argc, new_target)?
+    }
+    vm.run_native(vm.heap.funcs[data].native, at, argc, new_target)?
+}
+/// The same for native function `id` of the running realm.
+fn Vm.run_native(mut vm: Vm, id: u16, at: u64, argc: u32, new_target: Value) -> Value needs { hb.Host } fails { Stop } {
     // Native calls can recurse without entering run, e.g. join on a cyclic array.
     if vm.depth >= vm.limits.native_depth { fail vm.limit_error(.Internal, "stack overflow") }
     vm.depth += 1u32
     defer { vm.depth -= 1u32 }
-    if vm.heap.funcs[data].target.is_obj() { return vm.call_bound(data, at, argc, new_target)? }
     vm.safe_point()?
     let mark = vm.roots.len()
-    let c = Call { this: vm.stack[at + 1u64], new_target, base: (at + 2u64).to_u32(), argc, callee: f }
-    let r = try vm.call_native(vm.heap.funcs[data].native, c)
+    let c = Call { this: vm.stack[at + 1u64], new_target, base: (at + 2u64).to_u32(), argc, callee: vm.stack[at] }
+    let r = try vm.call_native(id, c)
     // A native that read strings past the limit fails itself, not whatever runs next.
     if vm.heap.loans.len() > 0 {
         if r is .Ok(v) {
@@ -48,10 +58,9 @@ fn Vm.call_other(mut vm: Vm, at: u64, argc: u32, new_target: Value, paid: bool) 
 
 /// Whether f is a bound function, or the built-in Function.prototype.call or apply.
 @inline fn Vm.forwards(vm: Vm, f: Value) -> bool {
-    if vm.class_of(f) != .Function { return false }
-    let data = vm.heap.objs[f.id().to_u64()].data.to_u64()
-    let native = vm.heap.funcs[data].native
-    native == FUNCTION_CALL || native == FUNCTION_APPLY || vm.heap.funcs[data].target.is_obj()
+    if vm.class_of(f) != .Native { return vm.bound_target(f).is_obj() }
+    let native = vm.native_of(f)
+    native == FUNCTION_CALL || native == FUNCTION_APPLY
 }
 
 /// CallApply, or a call of a function that `forwards`. The step is paid. The result goes to r[a], where
@@ -78,12 +87,11 @@ fn Vm.call_rest(mut vm: Vm, i: Ins, base: u64, argc: u32) needs { hb.Host } fail
 fn Vm.unwrap_call(mut vm: Vm, at: u64, argc: u32, base: u64) -> Option<u32> fails { Stop } {
     let f = vm.stack[at]
     if !vm.forwards(f) || vm.depth >= vm.limits.native_depth { return .None }
-    let own = vm.func_data(f.id())
-    if vm.heap.funcs[own].target.is_obj() { return vm.unwrap_bound(own, at, argc)? }
+    if vm.class_of(f) != .Native { return vm.unwrap_bound(vm.func_data(f.id()), at, argc)? }
     if !vm.is_callable(vm.stack[at + 1u64]) { return .None }
-    if vm.heap.funcs[own].realm != vm.realm { return .None }
+    if vm.realm_of(f) != vm.realm { return .None }
     if argc == 0u32 { vm.stack[at + 2u64] = UNDEF; return .Some(0u32) }
-    if vm.heap.funcs[own].native == FUNCTION_CALL { return .Some(argc - 1u32) }
+    if vm.native_of(f) == FUNCTION_CALL { return .Some(argc - 1u32) }
     let list = if argc == 1u32 { UNDEF } else { vm.stack[at + 3u64] }
     if list == UNDEF || list == NULL { return .Some(0u32) }
     if list.is_later() && vm.stack[base + (list.raw & 255u64)] == list { return .Some(vm.pass_arguments(base, at + 3u64)?) }
@@ -336,8 +344,9 @@ priv fn Vm.call_quickly(mut vm: Vm, i: Ins, base: u64) -> bool {
 
 pub fn Vm.is_constructor(vm: Vm, f: Value) -> bool {
     if vm.class_of(f) == .Proxy { return vm.heap.objs[f.id().to_u64()].flags & OF_CTOR != 0u8 }
-    if vm.class_of(f) != .Function { return false }
     let o = f.id().to_u64()
+    if vm.class_of(f) == .Native { return vm.heap.objs[o].flags & OF_CTOR != 0u8 }
+    if vm.class_of(f) != .Function { return false }
     let d = vm.heap.objs[o].data.to_u64()
     let code = vm.heap.funcs[d].code
     if code != NO_ID { return vm.codes[code.to_u64()].flags & CF_NOT_NEW == 0u32 }
@@ -348,7 +357,7 @@ pub fn Vm.is_constructor(vm: Vm, f: Value) -> bool {
 /// QuickJS names a non-constructible function without invoking a name getter.
 @cold
 fn Vm.not_constructor(mut vm: Vm, f: Value) -> Stop needs { hb.Host } {
-    if vm.class_of(f) == .Function {
+    if vm.is_function(f) {
         let name = vm.own(f.id(), K_NAME) catch { s => return s }
         let parent = vm.proto_of(f.id())
         if name is .None && parent.is_obj() {
@@ -459,8 +468,8 @@ fn Vm.function_realm(mut vm: Vm, value: Value) -> u16 fails { Stop } {
     let f = value
     loop {
         if vm.class_of(f) == .Proxy { f = vm.proxy_pair(f)?.0; continue }
-        if vm.class_of(f) != .Function { return vm.realm }
-        let target = vm.heap.funcs[vm.func_data(f.id())].target
+        if !vm.is_function(f) { return vm.realm }
+        let target = vm.bound_target(f)
         if target.is_obj() { f = target; continue }
         return vm.realm_of(f)
     }
@@ -595,7 +604,8 @@ priv const CONSOLE_ERROR: u8 = 4
 /// do not find it equal to null.
 pub fn Vm.new_html_dda(mut vm: Vm) -> Value fails { Stop } {
     vm.has_dda = true
-    vm.native_value("IsHTMLDDA", 0, HTML_DDA.to_u16())?
+    // Not a Class.Native: those are always true and never equal to null.
+    vm.native_with("IsHTMLDDA", 0, HTML_DDA.to_u16(), UNDEF)?
 }
 
 /// The native id is the slot. A bound function or a proxy around it has no slot of its own.

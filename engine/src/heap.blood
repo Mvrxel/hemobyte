@@ -9,7 +9,7 @@ pub struct Full {}
 /// data indexes one arena, chosen by class. NO_ID: the object wraps or owns nothing.
 ///   arrays: Array, Arguments, and private values of AsyncGenerator, Intl and Job. Use add_array then change the class.
 ///           A WeakRef holds just its weak target here. registries: FinalizationRegistry.
-///   funcs: Function. iters: Iterator. generators: Generator. promises: Promise. collections: Map, Set, WeakMap and WeakSet. regexps: RegExp.
+///   funcs: Function. builtins: Native. iters: Iterator. generators: Generator. promises: Promise. collections: Map, Set, WeakMap and WeakSet. regexps: RegExp.
 ///   buffers: ArrayBuffer. views: TypedArray and DataView.
 ///   temporals: Temporal. The payload kind distinguishes the eight brands.
 ///   pairs: Proxy (target, handler), both UNDEF after revocation.
@@ -32,8 +32,14 @@ pub struct Shape { proto: Value, keys: Vec<Key>, flags: Vec<u8>, dictionary: boo
 
 /// Obj.data of a Class.Function. code NO_ID: native `native`, or a bound function when target is an object.
 /// While a native function is OF_LAZY, target is its length and home its name. What a native keeps for itself goes in this.
+/// Only natives that keep something are here, see Builtin.
 /// realm is the Vm's running realm when it was created.
 pub struct Func { code: u32, native: u16, realm: u16, cells: Vec<u32>, this: Value, target: Value, bound: Vec<Value>, home: Value }
+
+/// Obj.data of a Class.Native: a built-in function that keeps nothing for itself. length and name are for Vm.settle.
+/// Nothing writes to an entry, so a Vm shares those of its first realm with the image that it was copied from.
+@derive(Copy)
+pub struct Builtin { native: u16, realm: u16, length: u32, name: Value }
 
 /// Progress of a built-in iterator. It keeps target alive; set target to UNDEF once exhausted.
 /// The iterator's creator defines kind and serial.
@@ -78,7 +84,7 @@ struct Loan { id: u32, left: u32, right: u32 }
 pub struct Heap {
     objs: Vec<Obj>, shapes: Vec<Shape>, cells: Vec<Value>, texts: Vec<Text>
     arrays: Vec<Vec<Value>>    // Obj.data of a Class.Array; HOLE marks an absent element
-    funcs: Vec<Func>, pairs: Vec<(Value, Value)>
+    funcs: Vec<Func>, builtins: Vec<Builtin> = [], free_builtins: Vec<u32> = [], pairs: Vec<(Value, Value)>
     wides: Vec<Wide> = [], bigs: Vec<std.bigint.BigInt>, iters: Vec<Iter>, collections: Vec<Collection>, regexps: Vec<RegexpData>
     matchers: Vec<Regexp>      // compiled patterns, immutable, shared by RegExp objects and the literals that make them
     registries: Vec<Registry> = [], free_registries: Vec<u32> = []
@@ -90,7 +96,9 @@ pub struct Heap {
     strs: Vec<Str>             // parallel to texts
     atoms: Vec<Value>          // Key.raw below 2^31 indexes this. Entry 0 is unused, so Key 0 is never a real key.
     atom_hash: Vec<u32>        // parallel to atoms
-    atom_index: Vec<u32>       // open addressing, power of two, 0 is empty. Holds string atoms only.
+    /// Two tables with open addressing, a power of two long, where 0 is empty: first the string atoms below pinned, which
+    /// no Vm ever changes, then the others.
+    known_atoms: Vec<u32>, atom_index: Vec<u32>
     symbols: Symbols           // a symbol's value and key are its atom id
     pinned: u32 = 0            // atoms below this are never freed, so constants such as K_LENGTH stay valid
     key_holders: u32 = 0       // Blood callers that may hold a Key no collection can see. While there are any, no atom is freed.
@@ -202,13 +210,15 @@ const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
 const WIDE_BYTES: u64 = std.mem.size_of<Wide>()
 /// Room for the built-ins. The large arenas would double to this size anyway and copy everything at each step.
 const REALM_ITEMS: u64 = 1024u64
+/// The first size of Heap.atom_index.
+const OWN_ATOMS: u64 = 64u64
 
 /// memory_bytes 0 means unlimited. The compiler can't draw a serial, so a heap it builds passes 0.
 pub fn Heap.new(memory_bytes: u64, serial: u64 = std.sync.next_unique_id()) -> Heap {
     let limit = if memory_bytes == 0u64 { std.u64.MAX } else { memory_bytes }
     let h = Heap {
         objs: Vec.with_capacity(REALM_ITEMS), shapes: [], cells: [], texts: Vec.with_capacity(REALM_ITEMS), arrays: [], funcs: Vec.with_capacity(REALM_ITEMS), pairs: [], bigs: [], iters: [], collections: [], regexps: [], matchers: [], buffers: [], views: []
-        strs: Vec.with_capacity(REALM_ITEMS), atoms: [UNDEF], atom_hash: [0u32], atom_index: Vec.filled(REALM_ITEMS * 2u64, 0u32), symbols: Symbols.new(), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
+        strs: Vec.with_capacity(REALM_ITEMS), atoms: [UNDEF], atom_hash: [0u32], known_atoms: [0u32], atom_index: Vec.filled(OWN_ATOMS, 0u32), symbols: Symbols.new(), proto_shapes: Map.new(), transitions: Map.new(), code_marks: []
         marks: Marks { objs: Slots.new(), strs: Slots.new(), cells: Slots.new(), shapes: Slots.new(), pairs: Slots.new(), wides: Slots.new(), bigs: Slots.new(), matchers: Slots.new(), atoms: Slots { state: [0u8], free: [] }, gray: [], color: 1u8 }
         handles: [], free_arrays: [], free_funcs: [], free_iters: [], free_collections: [], free_regexps: [], free_buffers: [], free_views: [], free_handles: [], serial
         proto_epoch: 0u32, bytes: 0u64, limit: std.u64.MAX, next_collect: std.num.min(MIN_GROWTH, limit / 2u64), stress: false
@@ -220,7 +230,13 @@ pub fn Heap.new(memory_bytes: u64, serial: u64 = std.sync.next_unique_id()) -> H
 }
 
 /// Never free the atoms that exist now. Precondition: none has been freed yet.
-fn Heap.pin_atoms(mut h: Heap) { h.pinned = h.atoms.len().to_u32() }
+fn Heap.pin_atoms(mut h: Heap) {
+    h.pinned = h.atoms.len().to_u32()
+    let size = OWN_ATOMS
+    while size < h.atoms.len() * 2u64 { size *= 2u64 }
+    h.known_atoms = h.indexed(1u64, h.atoms.len(), size)
+    h.atom_index = Vec.filled(OWN_ATOMS, 0u32)
+}
 
 /// In the order of the K_ constants.
 fn Heap.add_fixed_atoms(mut h: Heap) fails { Full } {
@@ -610,17 +626,24 @@ pub fn Heap.key(mut h: Heap, v: Value) -> Key fails { Full } {
 /// Find or add the atom for a flat string. The atom keeps this string as its spelling.
 fn Heap.atom(mut h: Heap, v: Value) -> u32 fails { Full } {
     let hash = h.string_hash(v)
-    let at = h.atom_place(h.texts[v.id().to_u64()], h.strs[v.id().to_u64()], hash)
-    if h.atom_index[at] != 0u32 { return h.atom_index[at] }
+    let (known, at) = h.find_atom(h.texts[v.id().to_u64()], h.strs[v.id().to_u64()], hash)
+    if known != 0u32 { return known }
     h.new_atom(v, hash, at)?
 }
 
-/// The entry of atom_index with the atom for t, or the free one where that atom belongs. s is what Str keeps of t.
-fn Heap.atom_place(h: Heap, t: Text, s: Str, hash: u32) -> u64 {
-    let mask = h.atom_index.len() - 1u64
+/// The atom for t, or 0 and the free entry of atom_index where that atom belongs. s is what Str keeps of t.
+fn Heap.find_atom(h: Heap, t: Text, s: Str, hash: u32) -> (u32, u64) {
+    let known = h.known_atoms[h.atom_place(h.known_atoms, t, s, hash)]
+    if known != 0u32 { return (known, 0u64) }
+    let at = h.atom_place(h.atom_index, t, s, hash)
+    (h.atom_index[at], at)
+}
+/// The entry of this index with the atom for t, or the free one that ends the search.
+@inline fn Heap.atom_place(h: Heap, index: [u32], t: Text, s: Str, hash: u32) -> u64 {
+    let mask = index.len() - 1u64
     let at = hash.to_u64() & mask
-    while h.atom_index[at] != 0u32 {
-        let a = h.atom_index[at].to_u64()
+    while index[at] != 0u32 {
+        let a = index[at].to_u64()
         if h.atom_hash[a] == hash {
             let i = h.atoms[a].id().to_u64()
             let same = h.strs[i].same(s)
@@ -636,7 +659,7 @@ fn Heap.new_atom(mut h: Heap, v: Value, hash: u32, at: u64) -> u32 fails { Full 
     let _ = h.look(v)
     let a = h.put_atom(v, hash)
     h.atom_index[at] = a
-    if h.atoms.len() * 2u64 > h.atom_index.len() { h.index_atoms(h.atom_index.len() * 2u64) }
+    if (h.atoms.len() - h.pinned.to_u64()) * 2u64 > h.atom_index.len() { h.index_atoms(h.atom_index.len() * 2u64) }
     a
 }
 
@@ -645,8 +668,8 @@ pub fn Heap.text_key(mut h: Heap, move t: Text) -> Key fails { Full } {
     if t.array_index() is .Some(n) && n < INDEX_BIT { return Key { raw: INDEX_BIT | n } }
     let s = t.record()
     let hash = t.content_hash(s)
-    let at = h.atom_place(t, s, hash)
-    if h.atom_index[at] != 0u32 { return Key { raw: h.atom_index[at] } }
+    let (known, at) = h.find_atom(t, s, hash)
+    if known != 0u32 { return Key { raw: known } }
     let v = h.add_text(move t)?
     let raw = h.new_atom(v, hash, at)?
     h.strs[v.id().to_u64()].key = raw
@@ -660,16 +683,18 @@ fn Heap.put_atom(mut h: Heap, v: Value, hash: u32) -> u32 {
     a
 }
 
-/// Rebuild the index with room for size entries, a power of two and at least twice atoms.len().
-fn Heap.index_atoms(mut h: Heap, size: u64) {
+/// Rebuild the index of the atoms that are not pinned, with this many entries.
+fn Heap.index_atoms(mut h: Heap, size: u64) { h.atom_index = h.indexed(std.num.max(h.pinned.to_u64(), 1u64), h.atoms.len(), size) }
+/// An index of the string atoms in this range. size is a power of two and at least twice their number.
+fn Heap.indexed(h: Heap, from: u64, to: u64, size: u64) -> Vec<u32> {
     let index: Vec<u32> = Vec.filled(size, 0u32)
-    for a in 1u64..h.atoms.len() {
+    for a in from..to {
         if !h.atoms[a].is_str() { continue }
         let at = h.atom_hash[a].to_u64() & (size - 1u64)
         while index[at] != 0u32 { at = (at + 1u64) & (size - 1u64) }
         index[at] = a.to_u32()
     }
-    h.atom_index = move index
+    index
 }
 
 priv const INDEX_TEXTS: u64 = 1024
@@ -779,7 +804,7 @@ pub fn Heap.add_shape(mut h: Heap, move s: Shape) -> u32 fails { Full } {
 
 /// An access cache checks only the shape. Keep special names (length, lazy function properties, numeric
 /// elements) and proxy traps separate from ordinary slots, even when the shape is empty.
-fn shape_group(class: Class) -> u64 { match class { .Array => 1u64, .Function => 2u64, .TypedArray => 3u64, .Proxy => 4u64, _ => 0u64 } }
+fn shape_group(class: Class) -> u64 { match class { .Array => 1u64, .Function | .Native => 2u64, .TypedArray => 3u64, .Proxy => 4u64, _ => 0u64 } }
 
 /// The shape of an object with this class, this prototype and no properties. Marks the prototype OF_PROTO.
 pub fn Heap.proto_shape(mut h: Heap, class: Class, proto: Value) -> u32 fails { Full } {
@@ -860,6 +885,12 @@ fn Heap.add_array_as(mut h: Heap, shape: u32, move items: Vec<Value>, move slots
 pub fn Heap.add_func(mut h: Heap, proto: Value, move f: Func) -> Value fails { Full } {
     let v = h.place(.Function, proto, next_data(h.funcs, h.free_funcs), OF_CALLABLE, f.heap_bytes())?
     put_data(mut h.funcs, mut h.free_funcs, move f)
+    v
+}
+
+fn Heap.add_builtin(mut h: Heap, proto: Value, b: Builtin) -> Value fails { Full } {
+    let v = h.place(.Native, proto, next_data(h.builtins, h.free_builtins), OF_CALLABLE | OF_LAZY, std.mem.size_of<Builtin>())?
+    put_data(mut h.builtins, mut h.free_builtins, b)
     v
 }
 
@@ -1330,6 +1361,11 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64, modules: [Module]) -> u64 
             h.marks.value(h.funcs[d].home)
             h.funcs[d].heap_bytes()
         }
+        .Native => {
+            h.mark_realm(h.builtins[d].realm)
+            h.marks.value(h.builtins[d].name)
+            std.mem.size_of<Builtin>()
+        }
         .Map | .Set => {
             for e in h.collections[d].entries {
                 h.marks.value(e.key)
@@ -1397,6 +1433,7 @@ fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
             h.funcs[d.to_u64()].bound = []
             if !h.stress { h.free_funcs.push(d) }
         }
+        .Native => { if !h.stress { h.free_builtins.push(d) } }
         .Map | .Set | .WeakMap | .WeakSet => { h.collections[d.to_u64()] = Collection.new(); if !h.stress { h.free_collections.push(d) } }
         .Iterator => { if !h.stress { h.free_iters.push(d) } }
         .RegExp => { if !h.stress { h.free_regexps.push(d) } }

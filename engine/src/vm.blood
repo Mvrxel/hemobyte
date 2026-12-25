@@ -14,9 +14,7 @@ pub const SCRIPT_CELL: u32 = 0xffff_fffeu32
 pub const STRING_VALUE: u32 = 0xffff_fffdu32
 pub const NUMBER_VALUE: u32 = 0xffff_fffbu32
 pub const GETTER: u32 = 0u32
-// Sites that no instruction names. find_plain_array fills the first. Then get_known has WAYS for each of nine keys. The
-// last are shared by instructions that meet objects of several shapes: SEEN for reads, then STORED for stores. Reads have
-// more, because two names that a loop reads in turn can replace each other each time around.
+// Sites that no instruction names. find_plain_array fills the first. Then get_known has WAYS for each of nine keys.
 pub const PLAIN_ARRAY: u64 = 0u64
 pub const WAYS: u64 = 8u64
 pub const OPEN_SITES: u64 = 1u64
@@ -30,11 +28,20 @@ const DONE_SITES: u64 = CONSTRUCTOR_SITES + WAYS
 const VALUE_SITES: u64 = DONE_SITES + WAYS
 pub const MAKER_SITES: u64 = VALUE_SITES + WAYS   // see maker_site
 pub const MAKERS: u64 = 64u64
-pub const SEEN_SITES: u64 = MAKER_SITES + MAKERS
+const CODE_SITES: u64 = MAKER_SITES + MAKERS     // the first that instructions can use
+// Vm.shared holds those for instructions that meet objects of several shapes, and for lookups by built-ins: SEEN for reads,
+// then STORED for stores. Reads have more, because two names that a loop reads in turn can replace each other each time
+// around.
+pub const SEEN_SITES: u64 = 0u64
 pub const SEEN: u64 = 512u64
 pub const STORED_SITES: u64 = SEEN_SITES + SEEN
 pub const STORED: u64 = 128u64
-const CODE_SITES: u64 = STORED_SITES + STORED     // the first that instructions can use
+/// A place in Vm.shared has this added wherever a function takes any site.
+const SHARED: u64 = 0x1_0000_0000u64
+const NO_SITE: Site = Site { key: Key { raw: 0u32 }, shape: NO_ID, slot: 0u32, holder: NO_ID, epoch: 0u32, next_shape: NO_ID }
+/// So many times Vm.share forgets what it is told. A short script asks for a few entries, and the first one that stays
+/// copies the whole table from the image.
+const SHARE_AFTER: u32 = 32u32
 
 /// func is the running closure's object id, or NO_ID, and data its entry in Heap.funcs. pc is the current instruction.
 @derive(Copy)
@@ -114,6 +121,7 @@ pub struct Vm {
     regexp_seen: RegexpSeen = RegexpSeen {}
     step_slots: StepSlots = StepSlots {}
     has_dda: bool = false      // see new_html_dda
+    shared: Vec<Site> = [], share_after: u32 = SHARE_AFTER    // see SEEN_SITES and Vm.share
     native: u64 = 0         // belongs to a tier outside the engine, see Host.window. 0 until one runs, and while `rests` counts
     enter: u64 = 0          // so does this, the address that leads to the code in natives. While it is 0, native is too
     natives: Vec<Native> = []   // so does this, with an entry for each of the first codes
@@ -213,6 +221,7 @@ fn first_vm() -> Vm {
         let key = if s >= MAKER_SITES { K_PROTOTYPE } else if s >= VALUE_SITES { K_VALUE } else if s >= DONE_SITES { K_DONE } else if s >= CONSTRUCTOR_SITES { K_CONSTRUCTOR } else if s >= THEN_SITES { K_THEN } else if s >= INSTANCE_SITES { K_HAS_INSTANCE } else if s >= PROTOTYPE_SITES { K_PROTOTYPE } else if s >= RETURN_SITES { K_RETURN } else if s >= NEXT_SITES { K_NEXT } else { K_ITERATOR }
         vm.sites.push(Site { key, shape: NO_ID, slot: 0u32, holder: NO_ID, epoch: 0u32, next_shape: NO_ID })
     }
+    vm.shared = Vec.filled(SEEN + STORED, NO_SITE)
     // The realm is built before the limits apply, so nothing here can fail.
     let built = try vm.build()
     assert built is .Ok(_)
@@ -220,12 +229,15 @@ fn first_vm() -> Vm {
     vm
 }
 
+const NEW_SHAPES: u64 = 32u64
 pub fn Vm.new(limits: Limits) -> Vm { Vm.from_image(FIRST_VM, limits) }
 
 /// A Vm that starts as a copy of `image`: a constant that a host made from FIRST_VM, with what all its scripts share.
 /// The image can't hold handles, tickets or resources, which name one Vm.
 pub fn Vm.from_image(image: Vm, limits: Limits) -> Vm {
     let vm = image.clone()
+    // Every host and script adds a few. While the list is still the image's, one copy gives it exactly this room.
+    vm.heap.shapes.reserve(NEW_SHAPES)
     vm.heap.serial = std.sync.next_unique_id()
     vm.limits = limits
     vm.fuel = limits.fuel()
@@ -246,7 +258,8 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
     assert vm.key_of("raw")? == K_RAW && vm.key_of("sticky")?.raw == K_HAS_INDICES.raw + 7 && vm.key_of("then")? == K_THEN
     vm.protos.object = vm.plain(.Object, NULL)?
     vm.protos.function = vm.protos.object
-    vm.protos.function = vm.native_value("", 0u32, FUNCTION_BASE | 5)?
+    // In the first realm this is entry 0 of Heap.funcs, see Vm.func_data.
+    vm.protos.function = vm.native_with("", 0u32, FUNCTION_BASE | 5, UNDEF)?
     vm.settle(vm.protos.function.id())?   // before anything is installed on it
     vm.protos.array = vm.new_array_with(vm.protos.object, [])?
     vm.protos.boolean = vm.box_value(.Boolean, vm.protos.object, FALSE)?
@@ -615,7 +628,7 @@ fn Vm.source_text(mut vm: Vm, texts: [Text], mut strings: Vec<Value>, id: u32) -
     if strings[i] != UNDEF { return strings[i] }
     // Most names have an atom, whose string serves as well as a new one.
     let s = texts[i].record()
-    let atom = if s.len <= 32u32 { vm.heap.atom_index[vm.heap.atom_place(texts[i], s, texts[i].content_hash(s))] } else { 0u32 }
+    let atom = if s.len <= 32u32 { vm.heap.find_atom(texts[i], s, texts[i].content_hash(s)).0 } else { 0u32 }
     strings[i] = if atom != 0u32 { vm.heap.atoms[atom.to_u64()] } else { vm.heap.add_text(texts[i].clone())? }
     strings[i]
 }
@@ -838,7 +851,15 @@ pub fn Vm.native_value(mut vm: Vm, name: str, length: u32, id: u16) -> Value fai
 }
 fn Vm.native_named(mut vm: Vm, name: Key, length: u32, id: u16) -> Value fails { Stop } {
     let label = vm.key_value(name)?
-    vm.lazy_native(id, length, label, [])?
+    vm.heap.add_builtin(vm.protos.function, Builtin { native: id, realm: vm.realm, length, name: label }) catch { _ => fail vm.full() }
+}
+/// A native function that finds `this` in its entry in Heap.funcs.
+fn Vm.native_with(mut vm: Vm, name: str, length: u32, id: u16, this: Value) -> Value fails { Stop } {
+    let k = vm.key_of(name)?
+    let label = vm.key_value(k)?
+    let f = vm.lazy_native(id, length, label, [])?
+    vm.heap.funcs[vm.func_data(f.id())].this = this
+    f
 }
 /// Vm.settle stores length and name as properties once something asks for them.
 fn Vm.lazy_native(mut vm: Vm, id: u16, length: u32, name: Value, move bound: Vec<Value>) -> Value fails { Stop } {
@@ -939,8 +960,8 @@ pub fn Vm.collect(mut vm: Vm) {
     vm.heap.mark(vm.kept)
     vm.heap.mark(vm.nothing)
     vm.jobs.mark(mut vm.heap)
-    // The shared sites are about to be emptied, so they must not keep names alive.
-    for s in SEEN_SITES..CODE_SITES { vm.sites[s].key = Key { raw: 0u32 } }
+    // Shape ids can be reused, and these must not keep names alive.
+    if vm.share_after == 0u32 { for s in 0u64..vm.shared.len() { vm.shared[s] = NO_SITE } }
     for s in vm.sites { vm.heap.mark_key(s.key) }
     vm.heap.finish(vm.codes, vm.realms, vm.modules)
     for i in 0u64..vm.heap.marks.cleanups.len() {

@@ -7,8 +7,9 @@ fn Vm.settle(mut vm: Vm, id: u32) fails { Stop } {
     if vm.heap.objs[i].flags & OF_LAZY == 0u8 { return }
     let f = Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }
     let code = vm.closure_code(f)
-    let d = vm.func_data(id)
-    let (length, name) = if code == NO_ID { (vm.heap.funcs[d].target, vm.heap.funcs[d].home) }
+    let d = vm.heap.objs[i].data.to_u64()
+    let (length, name) = if vm.heap.objs[i].class == .Native { (Value.num(vm.heap.builtins[d].length.to_f64()), vm.heap.builtins[d].name) }
+        else if code == NO_ID { (vm.heap.funcs[d].target, vm.heap.funcs[d].home) }
         else { (Value.int(vm.codes[code.to_u64()].length.to_i32()), vm.codes[code.to_u64()].name) }
     for (k, v) in [(K_LENGTH, length), (K_NAME, name)] { let _ = vm.heap.put_own(id, k, v, PF_CONFIG) catch { _ => fail vm.full() } }
     // Only now, so that running out of memory above loses nothing.
@@ -26,7 +27,7 @@ fn Vm.settle(mut vm: Vm, id: u32) fails { Stop } {
 fn Vm.own(mut vm: Vm, id: u32, k: Key) -> Option<Prop> needs { hb.Host } fails { Stop } {
     // Most objects keep everything in slots or in an array. A cell stands for the variable that has the value.
     let o = vm.heap.objs[id.to_u64()]
-    if (o.class == .Object && o.flags & OF_MODULE == 0) || (o.class == .Function && o.flags & OF_LAZY == 0) {
+    if (o.class == .Object && o.flags & OF_MODULE == 0) || ((o.class is .Function | .Native) && o.flags & OF_LAZY == 0) {
         let slot = vm.heap.shapes[o.shape.to_u64()].slot(k)
         if slot == NO_ID { return .None }
         let v = o.slots[slot.to_u64()]
@@ -93,7 +94,7 @@ fn Vm.get_named(mut vm: Vm, o: Value, k: Key, receiver: Value) -> Value needs { 
     if k.raw >= INDEX_BIT { return vm.get_from(o, k, receiver)? }
     let shape = vm.heap.objs[o.id().to_u64()].shape
     let s = seen_site(shape, k)
-    let site = vm.sites[s]
+    let site = vm.shared_at(s)
     if site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return vm.look_up(o, k, receiver, s)? }
     let v = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
     if site.next_shape != GETTER { return v }
@@ -298,7 +299,7 @@ pub fn Vm.has(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { St
     let shape = if named { vm.heap.objs[o.id().to_u64()].shape } else { NO_ID }
     let s = seen_site(shape, k)
     if named {
-        let site = vm.sites[s]
+        let site = vm.shared_at(s)
         if site.shape == shape && site.key == k && (site.holder == NO_ID || site.epoch == vm.heap.proto_epoch) { return site.holder != vm.nothing.id() }
     }
     let at = o
@@ -396,7 +397,14 @@ fn Vm.find_method(mut vm: Vm, o: Value, s: u64) {
     o.is_obj() && k.raw != 0u32 && (k.raw < INDEX_BIT || vm.heap.objs[o.id().to_u64()].class == .Object)
 }
 /// Where the slot of k in objects of this shape is remembered for every instruction.
-@inline fn seen_site(shape: u32, k: Key) -> u64 { SEEN_SITES + (shared_hash(shape, k) & (SEEN - 1u64)) }
+@inline fn seen_site(shape: u32, k: Key) -> u64 { SHARED + SEEN_SITES + (shared_hash(shape, k) & (SEEN - 1u64)) }
+/// What is remembered at the place that seen_site or stored_site gave.
+@inline fn Vm.shared_at(vm: Vm, s: u64) -> Site { vm.shared[s - SHARED] }
+/// Remember it there. Nothing may depend on finding it again.
+@inline fn Vm.share(mut vm: Vm, s: u64, site: Site) {
+    if vm.share_after != 0u32 { vm.share_after -= 1u32; return }
+    vm.shared[s - SHARED] = site
+}
 @inline fn shared_hash(shape: u32, k: Key) -> u64 { (shape.wrapping_mul(37u32) ^ k.raw).to_u64() }
 
 /// r[b].S
@@ -434,7 +442,7 @@ fn Vm.remember(mut vm: Vm, o: Value, k: Key, p: Prop, s: u64) {
     let own = p.holder == o.id()
     if p.slot == NO_ID || (!own && vm.heap.shapes[shape.to_u64()].dictionary) { return }
     let site = Site { key: k, shape, slot: p.slot, holder: if own { NO_ID } else { p.holder }, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
-    if p.flags & PF_ACCESSOR != 0u8 { site.next_shape = GETTER; vm.sites[seen_site(shape, k)] = site }
+    if p.flags & PF_ACCESSOR != 0u8 { site.next_shape = GETTER; vm.share(seen_site(shape, k), site) }
     else { vm.install(s, site) }
 }
 /// Make site s remember that a lookup of k from o found nothing, if that depends on o's shape only.
@@ -446,12 +454,13 @@ fn Vm.remember_absent(mut vm: Vm, o: Value, k: Key, s: u64) {
 /// it did not know when it was made.
 fn Vm.remember_own(mut vm: Vm, o: Value, k: Key, slot: u32) {
     let shape = vm.heap.seen_shape(o.id())
-    vm.sites[seen_site(shape, k)] = Site { key: k, shape, slot, holder: NO_ID, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
+    vm.share(seen_site(shape, k), Site { key: k, shape, slot, holder: NO_ID, epoch: vm.heap.proto_epoch, next_shape: NO_ID })
 }
 /// Make site s remember what it just found.
 fn Vm.install(mut vm: Vm, s: u64, site: Site) {
+    if s >= SHARED { vm.share(s, site); return }
     // An instruction that has seen another shape is likely to see both again.
-    if vm.sites[s].shape != NO_ID { vm.sites[seen_site(site.shape, site.key)] = site }
+    if vm.sites[s].shape != NO_ID { vm.share(seen_site(site.shape, site.key), site) }
     vm.sites[s] = site
 }
 
@@ -466,7 +475,7 @@ fn Vm.get_known(mut vm: Vm, o: Value, first: u64) -> Value needs { hb.Host } fai
         return vm.heap.objs[if site.holder == NO_ID { i } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
     }
     // Another shape may have taken the site since. Then the shared one often still knows.
-    let shared = vm.sites[seen_site(shape, site.key)]
+    let shared = vm.shared_at(seen_site(shape, site.key))
     if shared.shape != shape || shared.key != site.key || shared.next_shape == GETTER || (shared.holder != NO_ID && shared.epoch != vm.heap.proto_epoch) { return vm.load_field(o, s)? }
     vm.sites[s] = shared
     vm.heap.objs[if shared.holder == NO_ID { i } else { shared.holder.to_u64() }].slots[shared.slot.to_u64()]
@@ -486,13 +495,13 @@ fn Vm.peek_known(vm: Vm, o: Value, first: u64) -> Option<Value> {
 /// The same from the shared site, for the object at i.
 @inline(never)
 fn Vm.peek_shared(vm: Vm, i: u64, shape: u32, k: Key) -> Option<Value> {
-    let site = vm.sites[seen_site(shape, k)]
+    let site = vm.shared_at(seen_site(shape, k))
     if site.shape != shape || site.key != k || site.next_shape == GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return .None }
     .Some(vm.heap.objs[if site.holder == NO_ID { i } else { site.holder.to_u64() }].slots[site.slot.to_u64()])
 }
 
 /// Where a store to k in objects of this shape is remembered for every SetField.
-@inline fn stored_site(shape: u32, k: Key) -> u64 { STORED_SITES + (shared_hash(shape, k) & (STORED - 1u64)) }
+@inline fn stored_site(shape: u32, k: Key) -> u64 { SHARED + STORED_SITES + (shared_hash(shape, k) & (STORED - 1u64)) }
 
 /// Give object id the new property that site remembers. False when there is no memory for it.
 @inline fn Vm.add_known(mut vm: Vm, id: u32, site: Site, v: Value) -> bool {
@@ -507,7 +516,7 @@ fn Vm.store_field(mut vm: Vm, o: Value, s: u64, v: Value, strict: bool) needs { 
 }
 /// Assign to a name of an ordinary object as site s remembers, or remember there how it was done.
 fn Vm.store(mut vm: Vm, o: Value, k: Key, v: Value, strict: bool, s: u64) needs { hb.Host } fails { Stop } {
-    let site = vm.sites[s]
+    let site = if s >= SHARED { vm.shared_at(s) } else { vm.sites[s] }
     let i = o.id().to_u64()
     let before = vm.heap.objs[i].shape
     if site.shape == before && site.key == k {
@@ -536,7 +545,8 @@ fn Vm.store(mut vm: Vm, o: Value, k: Key, v: Value, strict: bool, s: u64) needs 
         }
         now.next_shape = after
     } else { let _ = vm.heap.seen_shape(o.id()) }
-    if vm.sites[s].shape != NO_ID { vm.sites[stored_site(before, k)] = now }
+    if s >= SHARED { vm.share(s, now); return }
+    if vm.sites[s].shape != NO_ID { vm.share(stored_site(before, k), now) }
     vm.sites[s] = now
 }
 

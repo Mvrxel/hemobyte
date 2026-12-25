@@ -741,7 +741,7 @@ fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
         return true
     }
     let shape = vm.heap.objs[at].shape
-    let site = vm.sites[seen_site(shape, k)]
+    let site = vm.shared_at(seen_site(shape, k))
     let table = vm.heap.shapes[shape.to_u64()].dictionary
     if table || site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) {
         if !table && vm.heap.shapes[shape.to_u64()].keys.len() > FEW_NAMES { return false }
@@ -792,7 +792,7 @@ fn Vm.store_named(mut vm: Vm, i: Ins, base: u64) -> bool {
         vm.heap.objs[at].slots[slot.to_u64()] = v
         return true
     }
-    let site = vm.sites[stored_site(shape, k)]
+    let site = vm.shared_at(stored_site(shape, k))
     if site.shape != shape || site.key != k { return false }
     if site.next_shape != NO_ID { return site.epoch == vm.heap.proto_epoch && vm.add_known(o.id(), site, v) }
     vm.heap.objs[at].slots[site.slot.to_u64()] = v
@@ -838,7 +838,7 @@ fn Vm.has_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let k = vm.quick_key(vm.stack[base + i.b.to_u64()])
     if !vm.slot_name(o, k) { return false }
     let shape = vm.heap.objs[o.id().to_u64()].shape
-    let site = vm.sites[seen_site(shape, k)]
+    let site = vm.shared_at(seen_site(shape, k))
     if site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) {
         let table = vm.heap.shapes[shape.to_u64()].dictionary
         if !table && vm.heap.shapes[shape.to_u64()].keys.len() > FEW_NAMES { return false }
@@ -859,11 +859,9 @@ fn Vm.has_named(mut vm: Vm, i: Ins, base: u64) -> bool {
 @inline(never)
 fn Vm.instance_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     let f = vm.stack[base + i.c.to_u64()]
-    if vm.class_of(f) != .Function || vm.depth >= vm.limits.native_depth || vm.heap.funcs[vm.func_data(f.id())].target.is_obj() { return false }
+    if !vm.is_function(f) || vm.depth >= vm.limits.native_depth || vm.bound_target(f).is_obj() { return false }
     let .Some(method) = vm.peek_known(f, INSTANCE_SITES) else { return false }
-    if vm.class_of(method) != .Function { return false }
-    let data = vm.func_data(method.id())
-    if vm.heap.funcs[data].native != FUNCTION_HAS_INSTANCE || vm.heap.funcs[data].realm != vm.realm { return false }
+    if !vm.is_builtin(method, FUNCTION_HAS_INSTANCE) { return false }
     let o = vm.stack[base + i.b.to_u64()]
     let found = false
     if o.is_obj() {
@@ -910,7 +908,7 @@ fn Vm.read_again(mut vm: Vm, i: Ins, base: u64) -> bool {
         return true
     }
     let shape = vm.heap.objs[o.id().to_u64()].shape
-    let site = vm.sites[seen_site(shape, vm.sites[s].key)]
+    let site = vm.shared_at(seen_site(shape, vm.sites[s].key))
     if site.shape != shape || site.key != vm.sites[s].key || site.next_shape == GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
     vm.sites[s] = site
     vm.stack[a] = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
@@ -925,7 +923,7 @@ fn Vm.getter_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails
     if !o.is_obj() { return false }
     let shape = vm.heap.objs[o.id().to_u64()].shape
     let k = vm.sites[i.imm.to_u32().to_u64()].key
-    let site = vm.sites[seen_site(shape, k)]
+    let site = vm.shared_at(seen_site(shape, k))
     if site.shape != shape || site.key != k || site.next_shape != GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
     let pair = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
     let f = vm.heap.pairs[pair.id().to_u64()].0
@@ -957,7 +955,7 @@ fn Vm.write_again(mut vm: Vm, i: Ins, base: u64) -> bool {
     let v = vm.stack[base + i.b.to_u64()]
     if i.op == .DefField { return site.shape == shape && vm.add_known(o.id(), site, v) }
     if site.shape != shape {
-        site = vm.sites[stored_site(shape, vm.sites[s].key)]
+        site = vm.shared_at(stored_site(shape, vm.sites[s].key))
         if site.shape != shape || site.key != vm.sites[s].key { return false }
         vm.sites[s] = site
     }
@@ -982,8 +980,8 @@ fn Vm.store_script(mut vm: Vm, i: Ins, base: u64) -> bool {
 fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
     let w: [Value] = vm.stack[at..at + 4u64]
     let f = w[0u64]
-    if vm.class_of(f) != .Function || vm.depth >= vm.limits.native_depth { return HOLE }
-    let id = vm.heap.funcs[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
+    if vm.class_of(f) != .Native || vm.depth >= vm.limits.native_depth { return HOLE }
+    let id = vm.heap.builtins[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
     let this = w[1u64]
     let x = if argc > 0u32 { w[2u64] } else { UNDEF }
     let y = if argc > 1u32 { w[3u64] } else { UNDEF }
@@ -1002,6 +1000,21 @@ fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
 
 /// The closure's entry in Heap.funcs. Entry 0 belongs to a function without captures and serves scripts.
 @inline fn Vm.func_data(vm: Vm, func: u32) -> u64 { if func == NO_ID { 0u64 } else { vm.heap.objs[func.to_u64()].data.to_u64() } }
+/// Whether v is a function. Of these, one of Class.Function has an entry in Heap.funcs, and a Class.Native in builtins.
+@inline fn Vm.is_function(vm: Vm, v: Value) -> bool { vm.class_of(v) is .Function | .Native }
+/// Whether v is the running realm's built-in function `id`, one that keeps nothing for itself.
+@inline fn Vm.is_builtin(vm: Vm, v: Value, id: u16) -> bool {
+    if vm.class_of(v) != .Native { return false }
+    let b = vm.heap.builtins[vm.heap.objs[v.id().to_u64()].data.to_u64()]
+    b.native == id && b.realm == vm.realm
+}
+/// The native id of the function f, 0 for a closure or bound function.
+@inline fn Vm.native_of(vm: Vm, f: Value) -> u16 {
+    let d = vm.heap.objs[f.id().to_u64()].data.to_u64()
+    if vm.class_of(f) == .Native { vm.heap.builtins[d].native } else { vm.heap.funcs[d].native }
+}
+/// What the function f is bound to, which is no object unless f is a bound function.
+@inline fn Vm.bound_target(vm: Vm, f: Value) -> Value { if vm.class_of(f) == .Function { vm.heap.funcs[vm.func_data(f.id())].target } else { UNDEF } }
 /// The code of a JS closure, or NO_ID for anything else.
 @inline fn Vm.closure_code(vm: Vm, f: Value) -> u32 {
     if !f.is_obj() { return NO_ID }
