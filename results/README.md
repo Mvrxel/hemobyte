@@ -1,5 +1,66 @@
 # Performance history
 
+## Code mode, first round: 1.26× through the C API, 1.36× through the Blood API
+
+**Over 12 short agent scripts, hemobyte runs at 1.26× (95% interval 1.24–1.28) the speed of the faster of QuickJS and QuickJS-NG** when a host embeds it through the C library, built with LTO and a profile. Through the Blood API it is 1.36× (1.34–1.38). Each script runs once in a new VM inside one host process, awaits recorded tools and reshapes their JSON. [Benchmarks](../docs/benchmark.md#code-mode-agents-scripts-through-the-embedding-api) has the method.
+
+**The [goal](../docs/speed.md#code-mode-comes-first) is to win on every script with no more memory than the reference. Neither is met.** Three of the 12 scripts are still slower through the C API and two through the Blood API, and peak memory is 1.65 to 1.85 times the reference's.
+
+| Host | Start, `2586bb7`, 9 scripts | `4767035`, same 9 | `3853d12`, same 9 | `4767035`, all 12 | `3853d12`, all 12 | Slower on | Peak memory |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C API as documented | 1.12× | 1.09× | 1.23× | 1.07× (1.06–1.09) | 1.16× (1.15–1.18) | 4 | 1.85× |
+| C API with LTO and a profile | 1.21× | 1.18× | 1.34× | 1.14× (1.12–1.16) | 1.26× (1.24–1.28) | 3 | 1.68× |
+| Blood API | 1.42× | 1.43× | 1.46× | 1.33× (1.30–1.35) | 1.36× (1.34–1.38) | 2 | 1.65× |
+
+The C host of `2586bb7` refused three scripts because of its fixed limits. Now the host chooses them. The six held-out scripts give 1.53×, 1.69× and 1.86×, and none is slower than the reference.
+
+**An awaited tool call through the C API fell from 3.7 to 0.83 µs**, the same as in QuickJS (0.83) and less than in QuickJS-NG (0.97). The library used to move the whole VM about twenty times per call. That is the step in `3853d12`.
+
+Median µs per run, C API with LTO and a profile:
+
+| Script | QuickJS | QuickJS-NG | Start | Now | Blood API now |
+|---|---:|---:|---:|---:|---:|
+| `issues` | 151 | 151 | 65 | 53 | 48 |
+| `triage` | 566 | 673 | 574 | 502 | 468 |
+| `dashboard` | 580 | 612 | 422 | 371 | 334 |
+| `orders` | 507 | 494 | 398 | 338 | 300 |
+| `logs` | 1,365 | 1,417 | 1,393 | **1,386** | 1,309 |
+| `products` | 1,458 | 1,541 | refused | **1,696** | **1,611** |
+| `invoices` | 2,763 | 3,090 | 2,016 | 2,002 | 1,914 |
+| `contacts` | 576 | 590 | 560 | 450 | 402 |
+| `search` | 2,330 | 2,283 | refused | 2,237 | 2,176 |
+| `warehouse` | 2,098 | 2,213 | refused | 1,569 | 1,473 |
+| `config` | 1,031 | 1,057 | 892 | 827 | 782 |
+| `pivot` | 2,463 | 2,621 | 2,852 | **2,898** | **2,571** |
+
+Bold means slower than the faster reference.
+
+What is left, largest first:
+
+- **A tool's reply costs 10.1 µs per kB, against 7.3 in QuickJS.** It is 66% of `products` in the Blood host. The reply becomes a tree first and then objects, which look up the same property names again for each row. `JSON.parse` in a script takes 4.9 µs per kB.
+- **Small arrays made in callbacks** are most of the loss in `pivot`: `row.map((v, i) => [columns[i].name, v])` takes 944 µs against 703.
+- **A waiting VM holds 260 kB, against 167.**
+- **The first VM of a process takes 362 µs, against 285.** Later ones take 11, against 67. The first varies by 20% to 30% between processes.
+- **A prepared program is slower than a fresh VM**, 25 against 12 µs.
+- **Under limits, the C API passes 20 of 30 checks and both references 29.** It does not report the line and column of a failure yet, and `undefined`, dates and other values that are not plain JSON end a run.
+
+### The larger programs keep their speed
+
+The two steps for evaluated code and number text were timed on the 84 tuning workloads as well, `4767035` against `2002009`.
+
+| Build | Speed | Over `2002009` | Slower on | Peak memory |
+|---|---:|---:|---:|---:|
+| Interpreter, `shell.main` | 1.418× (1.408–1.426) | 1.005 (0.997–1.009) | 12 | 1.30× |
+| Native tier, `native.main` | 2.229× (2.216–2.240) | 0.996 (0.988–1.002) | 3 | **1.51×** |
+
+**The native tier is now just over our memory limit of 1.5×.** It was at 1.499× before.
+
+**The held-out workload that took 74% longer in the native tier now takes 11% longer**, 54.5 against 49.2 ms, and is 1.42 times as fast as the faster reference. Code that a script evaluates now waits longer before it is compiled. The other 27 held-out workloads did not move, and that set as a whole went from 1.757× to 1.782×.
+
+Three workloads got slower without running more instructions, which points to where the code lies in memory: `mb-array-rw` 4.0% and `mb-prop-rw` 2.9% in the interpreter, and `generators` 3.7% in the native tier.
+
+[Raw samples](codemode-round1.json.gz) have 2 warmups and 15 interleaved timings per script and engine, with no wrong answer. `before` is `2586bb7`, `now` is `4767035` and `cand` is `3853d12`, whose LTO build reuses the profile of `4767035`. An [earlier session](codemode-start.json.gz) timed `2586bb7` alone. [The samples of the 84 workloads](speed-round10.json.gz) have 15 timings each. There, `m-shell-2002` and `m-native-2002` are `2002009`, `r38-shell` and `r38-native` have the engine of `4767035`, and `r38-13a` is the native tier with only the step for evaluated code. The held-out samples stay out of the repository.
+
 ## Speed phase checkpoint after ten hours: 2.234× with machine code, 1.415× without
 
 **hemobyte started this phase at 0.608× the speed of the faster of QuickJS and QuickJS-NG and is now at 1.415×** (95% interval 1.407–1.421) over the 84 tuning workloads. With the [native tier](../docs/native-tier.md), a separate build that compiles to machine code, it reaches **2.234×** (2.219–2.248). That is 2.33 and 3.67 times as fast as at the start. All of these were timed in one session. Earlier rounds put the start at 0.614×, against slightly slower builds of the references.
