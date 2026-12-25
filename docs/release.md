@@ -14,6 +14,7 @@ It builds an instrumented engine, runs the tuning set once on it, and builds the
 | `--pgo use=PROFILE` | Tells Clang which functions and branches run often |
 | Linker order file | Places the functions that most programs run next to each other |
 | Four LLVM options | Keep the interpreter loop's own state in registers |
+| A second link | Puts the loop's dispatch block inside one cache line |
 
 The CPU target stays Blood's default, `x86-64-v3`. The script ignores every `BLOOD_*` variable in your environment, so none of them can change the flags.
 
@@ -64,6 +65,25 @@ Together they take 3.0% off the tuning set (2.7% to 3.9%). `short-loop`, `crypto
 
 **Judge them together and by time.** With only the first two, `float` took 11% longer although it ran fewer instructions. They depend on the shape of the loop, so after a large change to it, compare with a build whose `CODEGEN` list in `tools/release.py` is empty. A profile stays valid when the list changes, because training does not use it.
 
+## The dispatch block must fit in one cache line
+
+Every bytecode instruction goes through the same 51 bytes or so, which read the next instruction and jump to its case. If they cross from one 64-byte line of code into the next, every instruction pays for it. These builds have identical instructions and differ only in where the interpreter loop starts:
+
+| Offset of the block in its line | `int` | `crypto` | `navier-stokes` | `throw-spread` | `typed-matrix` |
+|---|---|---|---|---|---|
+| 6 bytes, inside one line | 31.1 ms | 98 ms | 565 ms | 108 ms | 89 ms |
+| 22 bytes | 36.8 ms | 113 ms | 604 ms | 106 ms | 87 ms |
+| 38 bytes | 36.8 ms | 112 ms | 615 ms | 106 ms | 91 ms |
+| 54 bytes | 33.8 ms | 115 ms | 636 ms | 111 ms | 86 ms |
+
+These are medians of 11 interleaved timings. Programs that stay in the interpreter loop take 7% to 18% longer when the block crosses a line. `throw-spread` and `typed-matrix` leave it all the time and do not depend on its place.
+
+So a change that adds a few bytes above that block can look much slower than it is, or faster. The script removes this chance. After the link, [`tools/align.py`](../tools/align.py) finds the block in the machine code and links again, which takes a fraction of a second, with padding before the loop that puts the block in the middle of a line. It then reads the block's address from the finished program.
+
+It fails if the loop has no such block or more than one, for example after `-disable-tail-duplicate` is dropped. Then decide which blocks need a line of their own and change the step.
+
+An ordinary build has no such step. Two of them can differ by this effect alone, so compare release builds before you blame a change to the interpreter loop.
+
 ## Blood has no option for the linker settings
 
-The script gives Blood a small `clang-19` wrapper through `BLOOD_CC`. The wrapper passes compile steps through unchanged and adds the order file and the four LLVM options to the link, where full link-time optimization generates the machine code. It must be called `clang-19`, because Blood decides from the name whether a compiler supports link-time optimization and profiles.
+The script gives Blood a small `clang-19` wrapper through `BLOOD_CC`. The wrapper passes compile steps through unchanged, adds the order file and the four LLVM options to the link, where full link-time optimization generates the machine code, and then runs the second link. It must be called `clang-19`, because Blood decides from the name whether a compiler supports link-time optimization and profiles.
