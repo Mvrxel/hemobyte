@@ -95,7 +95,7 @@ Each row is one step, timed on the benchmark machine as a speedup over the build
 | One probe for a Map or Set key | 1.005 | `mb-weakmap` 1.16 |
 | Buffers of dead short strings used again | 1.003 | `mb-string-join` 1.18, `string-csv` 1.07 |
 
-The last stack of the native tier made `native.main` 1.109× (1.103–1.115) as fast as the one from round 9: `mb-iterate` 1.97×, `generators` 1.79×, `recursion-numbers` 1.75× and `raytrace` 1.58×. Timed again with 31 timings, no workload of the interpreter is slower than in round 9. In the native tier, `array-pipeline` takes 5.5% longer (2.4% to 8.6%), and that is still open.
+The last stack of the native tier made `native.main` 1.109× (1.103–1.115) as fast as the one from round 9: `mb-iterate` 1.97×, `generators` 1.79×, `recursion-numbers` 1.75× and `raytrace` 1.58×. In the interpreter, `splay`, `string` and `sort` read 4% to 8% slower than in round 9, and 31 more timings of each showed no loss. In the native tier, `array-pipeline` takes 5.5% longer (2.4% to 8.6%), and that is still open.
 
 ### Where it still loses
 
