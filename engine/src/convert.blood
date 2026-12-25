@@ -74,10 +74,15 @@ fn Vm.same_text(mut vm: Vm, a: Value, b: Value) -> bool {
     if vm.heap.text_len(a) != vm.heap.text_len(b) { return false }
     let _ = vm.heap.text(a).len()
     let _ = vm.heap.text(b).len()
-    let n = vm.heap.text_len(a)
+    vm.heap.same_flat(a, b)
+}
+/// Precondition: both are flat.
+fn Heap.same_flat(h: Heap, a: Value, b: Value) -> bool {
+    let n = h.text_len(a)
+    if n != h.text_len(b) { return false }
     // Different strings of one length mostly differ in the first unit.
-    if n == 0u64 || vm.heap.flat(a).unit(0) != vm.heap.flat(b).unit(0) { return n == 0u64 }
-    n == 1u64 || vm.heap.flat(a).eq(vm.heap.flat(b))
+    if n == 0u64 || h.flat(a).unit(0) != h.flat(b).unit(0) { return n == 0u64 }
+    n == 1u64 || h.flat(a).eq(h.flat(b))
 }
 pub fn Vm.strict_eq(mut vm: Vm, a: Value, b: Value) -> bool {
     match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => if a.is_str() { vm.same_text(a, b) } else { vm.heap.big(a) == vm.heap.big(b) } }
@@ -116,7 +121,7 @@ fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> 
     if x.is_str() && y.is_str() {
         let _ = vm.heap.text(x).len()
         let _ = vm.heap.text(y).len()
-        let order = vm.heap.flat(x).cmp(vm.heap.flat(y))
+        let order = vm.heap.text_order(x, y)
         return if or_equal { order <= 0i32 } else { order < 0i32 }
     }
     if x.is_big() && y.is_str() { return vm.ordered(x, vm.text_to_big(y)?, or_equal) }
@@ -124,6 +129,56 @@ fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> 
     let m = vm.to_numeric(first)?
     let n = vm.to_numeric(second)?
     if swapped { vm.ordered(n, .Some(m), or_equal) } else { vm.ordered(m, .Some(n), or_equal) }
+}
+/// Below, at or above zero as string x sorts before, with or after y. Precondition: both are flat.
+fn Heap.text_order(h: Heap, x: Value, y: Value) -> i32 {
+    if h.text_len(x) > 0u64 && h.text_len(y) > 0u64 {
+        // Most strings compared differ in the first unit.
+        let p = h.flat(x).unit(0)
+        let q = h.flat(y).unit(0)
+        if p != q { return if p < q { -1i32 } else { 1i32 } }
+    }
+    h.flat(x).cmp(h.flat(y))
+}
+/// The comparison or conditional jump i, if both operands are flat strings. Like append, not arms of window.
+@inline(never)
+fn Vm.test_text(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let jumps = match i.op { .JumpSEq | .JumpEq | .JumpLt | .JumpLe | .JumpGt | .JumpGe => true, _ => false }
+    let x = vm.stack[base + (if jumps { i.a } else { i.b }).to_u64()]
+    let y = vm.stack[base + (if jumps { i.b } else { i.c }).to_u64()]
+    if !x.is_str() || !y.is_str() || vm.heap.is_rope(x) || vm.heap.is_rope(y) { return false }
+    let r = match i.op {
+        .SEq | .Eq | .JumpSEq | .JumpEq => vm.heap.same_flat(x, y)
+        .SNe | .Ne => !vm.heap.same_flat(x, y)
+        .Lt | .JumpLt => vm.heap.text_order(x, y) < 0i32
+        .Le | .JumpLe => vm.heap.text_order(x, y) <= 0i32
+        .Gt | .JumpGt => vm.heap.text_order(x, y) > 0i32
+        _ => vm.heap.text_order(x, y) >= 0i32
+    }
+    if !jumps { vm.stack[base + i.a.to_u64()] = Value.bool(r); return true }
+    let last = vm.frames.len() - 1u64
+    if r == (i.c != 0u8) { vm.frames[last].pc = i.imm.to_u32().wrapping_sub(1u32) }
+    true
+}
+/// The string of unit u, if it is shared and made already, or HOLE.
+@inline fn Heap.shared_unit(h: Heap, u: u64) -> Value {
+    if u > 255u64 || h.units[u] == UNDEF { HOLE } else { h.units[u] }
+}
+/// IterNext of a loop over a string that is not over yet. Like append, not an arm of window.
+@inline(never)
+fn Vm.step_text(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let b = base + i.b.to_u64()
+    let it = IterRecord { iterator: vm.stack[b], next: vm.stack[b + 1u64] }
+    if vm.class_of(it.iterator) != .Iterator || vm.depth >= vm.limits.native_depth || vm.direct_next(it) != STRING_NEXT { return false }
+    let d = vm.heap.objs[it.iterator.id().to_u64()].data.to_u64()
+    let at = vm.heap.iters[d]
+    if at.kind != ITER_STRING || !at.target.is_str() || vm.heap.is_rope(at.target) || at.index >= vm.heap.text_len(at.target) { return false }
+    let v = vm.heap.shared_unit(vm.heap.flat(at.target).unit(at.index).to_u64())
+    if v == HOLE { return false }
+    vm.heap.iters[d].index = at.index + 1u64
+    vm.stack[base + i.a.to_u64()] = v
+    vm.stack[base + i.c.to_u64()] = FALSE
+    true
 }
 fn Vm.ordered(vm: Vm, x: Value, y: Option<Value>, or_equal: bool) -> bool {
     match y {

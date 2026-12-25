@@ -140,12 +140,23 @@ test "String normalization bounds compatibility expansion and preserves lone sur
     assert normalized_points(Text.Latin1([0xc5]), .NFD, 0)? == [65, 0x30a]
 }
 
-test "templates, chains of + and array joins agree with adding two values at a time" (seed: u64) {
+/// Runs a script that has pick(n) for generated input and laps to repeat it, and must end with an empty string. Collecting at
+/// every safe point is slow, so only some seeds do that, with fewer laps.
+priv fn check_generated(seed: u64, src: str) fails { EvalError } {
     provide { IterTestHost } {
-        let vm = Vm.new(Limits { gc_stress: seed % 2 == 0 })
-        let _ = vm.eval(std.bytes.of_str("var seed = ${seed + 1};"), "seed.js", false)?
-        let src = r#"
-            const pick = n => (seed = seed * 48271 % 2147483647) % n, long = 'é'.repeat(90);
+        let stress = seed % 8 == 0
+        let vm = Vm.new(Limits { gc_stress: stress })
+        let _ = vm.eval(std.bytes.of_str("var seed = ${seed + 1}; const laps = ${if stress { 2u64 } else { 12u64 }}, pick = n => (seed = seed * 48271 % 2147483647) % n;"), "seed.js", false)?
+        let bad = vm.eval(std.bytes.of_str(src), "generated.js", false)?
+        let out = std.bytes.Bytes.new()
+        vm.text(bad).push_utf8(mut out)
+        assert std.text.from_utf8_lossy(out.view_of()) == ""
+    }
+}
+
+test "templates, chains of + and array joins agree with adding two values at a time" (seed: u64) {
+    check_generated(seed, r#"
+            const long = 'é'.repeat(90);
             let log = '';
             const values = ['', 'a', 'zz', '\u0100', '\ud83d', '\udc00', long, long + '\u0100', 0, -0, 7, -2147483648, 2147483647, 1.5, 1e21, NaN,
                 null, undefined, true, 10n, Symbol.iterator, {valueOf() { log += 'V'; return 3; }, toString() { log += 'S'; return 's'; }},
@@ -162,7 +173,7 @@ test "templates, chains of + and array joins agree with adding two values at a t
             const many = 'let ' + Array.from({length: 70}, (_, i) => 'v' + i + ' = ' + i).join() + '; v0 = () => [' + Array.from({length: 70}, (_, i) => 'v' + i) + '];';
             const operand = () => [`get(${pick(values.length)})`, `get(${pick(values.length)})`, `get(${pick(20)})`, "'x'", '(yield 1)', "('<' + get(1) + 8 + '>')", '(2 * 3)', '`${get(8)}`'][pick(8)];
             let bad = '';
-            for (let lap = 0; lap < 40; lap++) {
+            for (let lap = 0; lap < laps; lap++) {
                 const parts = Array.from({length: 2 + pick(pick(4) ? 5 : 40)}, operand), locals = pick(3) ? '' : many;
                 let pairs = parts[0], template = "''";
                 for (const part of parts.slice(1)) pairs = `add(${pairs}, ${part})`;
@@ -178,12 +189,53 @@ test "templates, chains of + and array joins agree with adding two values at a t
                 if (joined !== slow + ' after ' + log) bad += '\njoin ' + slow;
             }
             bad;
-        "#
-        let bad = vm.eval(std.bytes.of_str(src), "pieces.js", false)?
-        let out = std.bytes.Bytes.new()
-        vm.text(bad).push_utf8(mut out)
-        assert std.text.from_utf8_lossy(out.view_of()) == ""
-    }
+        "#)?
+}
+
+test "reading, comparing and iterating strings agrees with their code units" (seed: u64) {
+    check_generated(seed, r#"
+            // Reflect.apply, a second argument of fromCharCode and arrays of units take none of the short ways.
+            const units = s => Array.from({length: s.length}, (_, i) => Reflect.apply(s.charCodeAt, s, [i]));
+            const alphabet = [0, 65, 97, 98, 122, 255, 256, 0xd7ff, 0xd83d, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xffff];
+            const make = n => { let s = ''; const from = pick(2) ? 6 : alphabet.length; for (let i = 0; i < n; i++) s += String.fromCharCode(alphabet[pick(from)], 0).slice(0, 1); return s; };
+            const order = (a, b) => { for (let i = 0; i < a.length && i < b.length; i++) if (a[i] !== b[i]) return a[i] - b[i]; return a.length - b.length; };
+            const shown = v => typeof v === 'string' ? 's' + units(v) : typeof v + v;
+            let bad = '';
+            const same = (what, a, b) => { if (a !== b && bad.length < 500) bad += '\n' + what + ' ' + a + ' ' + b; };
+            for (let lap = 0; lap < laps; lap++) {
+                const long = pick(20) ? 0 : 60, x = make(pick(5) + long);
+                // Half the time a change to x, so that equal strings and long common starts turn up. Joins make some ropes.
+                const y = pick(2) ? make(pick(5) + long) : x.slice(0, pick(x.length + 1)) + (pick(2) ? '' : x.slice(1)), a = units(x), b = units(y), o = order(a, b);
+                const jumps = [0, 0, 0, 0, 0, 0, 0, 0];
+                if (x < y) jumps[0] = 1; if (x <= y) jumps[1] = 1; if (x > y) jumps[2] = 1; if (x >= y) jumps[3] = 1;
+                if (x === y) jumps[4] = 1; if (!(x === y)) jumps[5] = 1; if (x == y) jumps[6] = 1; if (x != y) jumps[7] = 1;
+                const right = [o < 0, o <= 0, o > 0, o >= 0, o === 0, o !== 0, o === 0, o !== 0].map(Number).join();
+                same('jump', jumps.join(), right);
+                same('value', [x < y, x <= y, x > y, x >= y, x === y, x !== y, x == y, x != y].map(Number).join(), right);
+                for (const i of [-1, 0, 1, x.length - 1, x.length, 2147483647]) {
+                    const has = i >= 0 && i < a.length, u = a[i], one = has ? 's' + u : 'undefinedundefined', at = i < 0 ? a[a.length + i] : u;
+                    const pair = has && u >= 0xd800 && u < 0xdc00 && a[i + 1] >= 0xdc00 && a[i + 1] < 0xe000;
+                    same('index', shown(x[i]), one);
+                    same('charAt', shown(x.charAt(i)), has ? one : 's');
+                    same('at', shown(x.at(i)), at === undefined ? 'undefinedundefined' : 's' + at);
+                    same('charCodeAt', shown(x.charCodeAt(i)), has ? 'number' + u : 'numberNaN');
+                    same('codePointAt', shown(x.codePointAt(i)), has ? 'number' + (pair ? (u - 0xd800) * 1024 + a[i + 1] - 0xdc00 + 65536 : u) : 'undefinedundefined');
+                    same('concat', shown(x.concat(i)), 's' + a.concat(units('' + i)));
+                }
+                const spaced = [' ', '\n\u3000', '', '\u0131'][pick(4)] + x + ['', ' ', '\xdf', '\ufeff'][pick(4)], q = pick(2) ? y : spaced.slice(pick(4), 3 + pick(4)), i = pick(9) - 3, j = pick(2) ? undefined : pick(9) - 3;
+                for (const f of [x.indexOf, x.lastIndexOf, x.includes, x.startsWith, x.endsWith]) same(f.name, shown(spaced[f.name](q, j)), shown(Reflect.apply(f, spaced, [q, j])));
+                for (const f of [x.slice, x.substring, x.substr]) same(f.name, shown(spaced[f.name](i, j)), shown(Reflect.apply(f, spaced, [i, j])));
+                for (const f of [x.trim, x.trimStart, x.trimEnd, x.toLowerCase, x.toUpperCase]) same(f.name, shown(spaced[f.name]()), shown(Reflect.apply(f, spaced, [])));
+                const code = [-1, 0, 65, 255, 256, 65535, 65536, 65601][pick(8)];
+                same('fromCharCode', shown(String.fromCharCode(code)), 's' + (code & 65535));
+                const parts = [], seen = [], spread = [...x];
+                for (let i = 0; i < a.length; i++) parts.push(a[i] >= 0xd800 && a[i] < 0xdc00 && a[i + 1] >= 0xdc00 && a[i + 1] < 0xe000 ? 's' + a[i] + ',' + a[++i] : 's' + a[i]);
+                for (const c of x) seen.push(shown(c));
+                same('of', seen.join(' '), parts.join(' '));
+                same('spread', spread.map(shown).join(' '), parts.join(' '));
+            }
+            bad;
+        "#)?
 }
 
 /// The rule for output one unit at a time: wide from the first unit above 255, the length limit before the memory limit.

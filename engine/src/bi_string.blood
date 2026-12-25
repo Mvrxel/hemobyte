@@ -7,7 +7,6 @@ priv const STR_FROM_POINT: u8 = 2
 priv const STR_RAW: u8 = 3
 priv const STR_AT: u8 = 4
 priv const STR_CHAR_CODE: u8 = 5
-const CHAR_CODE_AT: u16 = STRING_BASE + 5
 priv const STR_CHAR: u8 = 6
 priv const STR_CONCAT: u8 = 7
 priv const STR_POINT: u8 = 8
@@ -868,6 +867,46 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
     }
 }
 
+/// The result of a native of this file called on a flat string s, when no argument needs a conversion and there is room for
+/// the result. HOLE leaves the call to string_call.
+fn Vm.quick_text(mut vm: Vm, op: u8, s: Value, x: Value, y: Value, argc: u32) -> Value {
+    if op <= STR_POINT && op != STR_CONCAT { return vm.heap.quick_unit(op, s, x, argc) }
+    if op < STR_INDEX || op > STR_UPPER || !s.is_str() || vm.heap.is_rope(s) || !(y == UNDEF || y.is_int()) { return HOLE }
+    if op <= STR_STARTS {
+        if !x.is_str() || vm.heap.is_rope(x) { return HOLE }
+        let pos = if y.is_int() { y.as_num() } else if op == STR_ENDS { std.f64.INFINITY } else { std.f64.NAN }
+        return string_search(op, vm.heap.flat(s), vm.heap.flat(x), pos)
+    }
+    // A mapped unit takes at most three of two bytes, in a buffer that can be twice as long.
+    if vm.heap.wants_collect() || !vm.heap.fits(vm.heap.text_len(s) * 12 + 256) { return HOLE }
+    match op {
+        STR_SLICE | STR_SUBSTRING | STR_SUBSTR => {
+            if !x.is_int() { return HOLE }
+            let (from, to) = string_range(op, vm.heap.text_len(s), x.as_num(), if y.is_int() { y.as_num() } else { std.f64.INFINITY })
+            string_part(mut vm, s, from, to) catch { _ => HOLE }
+        }
+        STR_TRIM | STR_TRIM_START | STR_TRIM_END => {
+            let (from, to) = string_trim(vm.heap.flat(s), op)
+            string_part(mut vm, s, from, to) catch { _ => HOLE }
+        }
+        STR_LOWER | STR_UPPER => {
+            let limit = vm.limits.memory_bytes
+            string_mapped(mut vm, s, op, limit) catch { _ => HOLE }
+        }
+        _ => HOLE
+    }
+}
+/// The unit of s that at, charAt, charCodeAt or codePointAt reads at k, or for fromCharCode the string of unit k, if that is
+/// shared already.
+fn Heap.quick_unit(h: Heap, index: u8, s: Value, k: Value, argc: u32) -> Value {
+    if !k.is_int() { return HOLE }
+    let n = k.as_int().to_u32().to_u64()
+    if index == STR_FROM_CHAR { return if argc == 1 { h.shared_unit(n) } else { HOLE } }
+    if index < STR_AT || index > STR_POINT || index == STR_CONCAT || !s.is_str() || h.is_rope(s) || n >= h.text_len(s) { return HOLE }
+    let u = h.flat(s).unit(n)
+    if index == STR_AT || index == STR_CHAR { return h.shared_unit(u.to_u64()) }
+    if index == STR_POINT && std.utf16.is_high_surrogate(u) { HOLE } else { Value.int(u.to_i32()) }
+}
 pub fn string_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
     string_run(mut vm, index, c) catch {
         StringOverflow.Length => fail vm.error(.Range, "string too long")
