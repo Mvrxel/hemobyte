@@ -1,5 +1,36 @@
 # Performance history
 
+## Speed phase round 6: 1.282× as a release build
+
+**Built with the [release command](../docs/release.md), `f62247b` runs the 84 tuning workloads at 1.282× the speed of the faster reference** (95% interval 1.270–1.286), with peak memory at 1.30×. 20 of the 84 are still slower. The build before it, `beb90ba` with the options and the aligned loop of `02f9b0b`, is at 1.256× in the same session, and the phase started at 0.614×.
+
+**The other reference got faster too.** QuickJS runs 1.010× (1.006–1.018) as fast when its interpreter loop starts 16 bytes further on, so that build is now the reference next to the QuickJS-NG build of round 5. Our function order gives QuickJS nothing (1.002×, 0.998–1.009). Against the pair of round 5, `f62247b` is at 1.295× (1.284–1.301), which is the number to compare with 1.257×.
+
+`plain-add` and `throw-add` lift these means. Without them, the headline is 1.216× (1.205–1.220).
+
+| Group | Workloads | `beb90ba`, aligned | `f62247b` | Peak memory of `f62247b` | Slower on |
+|---|---:|---:|---:|---:|---:|
+| `load` | 4 | 1.284× | 1.293× (1.255–1.330) | 1.45× | 0 |
+| `roots` | 3 | 5.073× | 5.082× (4.904–5.173) | 1.28× | 0 |
+| `control` | 1 | 1.916× | 1.871× (1.848–1.885) | 0.88× | 0 |
+| `micro` | 10 | 1.410× | 1.425× (1.393–1.439) | 1.10× | 2 |
+| `real` | 10 | 1.224× | 1.227× (1.205–1.245) | 1.37× | 2 |
+| `memory` | 1 | 0.731× | 0.743× (0.673–0.781) | 1.78× | 1 |
+| `octane` | 8 | 1.481× | 1.500× (1.470–1.528) | 1.26× | 0 |
+| `app` | 3 | 1.099× | 1.098× (1.075–1.129) | 1.25× | 0 |
+| `quickjs` | 15 | 1.079× | 1.144× (1.130–1.162) | 1.33× | 6 |
+| `everyday` | 23 | 1.051× | 1.072× (1.058–1.083) | 1.30× | 9 |
+| `code` | 6 | 1.350× | 1.374× (1.327–1.396) | 1.44× | 0 |
+| All | 84 | 1.256× | 1.282× (1.270–1.286) | 1.30× | 20 |
+
+The step lets `delete` keep an object's shape when no site knows it, remembers integer keys of ordinary objects at the shared sites, and converts between numbers and short texts directly. It gives 1.021× (1.014–1.027) over the build before it: `mb-int-text` 1.60×, `mb-prop-shape` 1.47×, `number-text` 1.31×, `int` 1.07×. No workload takes reliably over 5% longer. The largest certain loss is `short-loop` at 2.4%.
+
+**The options and the placement of the loop each help.** On `beb90ba`, the four LLVM options alone give 1.019× (1.014–1.026), and keeping the dispatch block in one cache line adds 1.012× (1.006–1.017). Together they give 1.032× (1.026–1.036). That settles the doubt from round 5: both parts of the gain are real.
+
+The widest gaps are `mb-bigint` at 0.35×, `mb-typed` at 0.54×, `collections` at 0.63× and `churn` at 0.74×.
+
+[Raw samples](speed-round6.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.18 at the start. In the file, `m-collections-al` has the engine of `beb90ba` and `m-numbers-al` that of `f62247b`, both with the options and alignment. `m-collections-cross` has the options without the alignment, `m-collections-pgo` neither. `qjs-plain-16` and `qjs-ng` are the references, `qjs` is the QuickJS build of the earlier rounds, and `qjs-order` has the function order alone. `m-steps-al` has the next engine changes. They wait for a repeat, because `mb-string-join` took 6.3% longer.
+
 ## Speed phase round 5: 1.257× as a release build
 
 **Built with the [release command](../docs/release.md), `bfbebec` and the four LLVM options of `d7e7d94` run the 84 tuning workloads at 1.257× the speed of the faster reference** (95% interval 1.249–1.265×), with peak memory at 1.27×. 22 of the 84 are still slower. `899826f` from round 4 is at 1.164× in the same session, and the phase started at 0.614×.
