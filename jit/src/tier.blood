@@ -1,19 +1,30 @@
 /// Decides what becomes machine code, and moves between it, hb.window and Blood.
 namespace jit
 
-/// How much has to run before it is compiled. A unit takes about 20,000 cycles to compile, so what it saves has to come
-/// to about that before.
+/// How much has to run before it is compiled. To compile a unit takes some 200,000 instructions of the processor, for long
+/// functions more. That pays since most programs go on running what they ran for a while.
 @derive(Copy)
 pub struct Patience {
     sample: u64      // a power of 2: after half as many steps in the interpreter without a stop, the function it is in gets compiled
     warm: u32        // how often Blood starts or resumes a function before that is counted for each instruction
     called: u32      // how often machine code calls a function before that gets compiled
+    each: u32        // how much is added to both for each instruction of the function. If it is not 0, a sample must find it warm
+    rests: u32       // how often the interpreter goes on with functions that are not warm before machine code is asked again
     hot: u32         // how often an instruction must be resumed before a unit starts there
     long: u64        // in a function with more instructions than this it takes longer, see enough
 }
-const PATIENCE: Patience = Patience { sample: 1024, warm: 64, called: 16, hot: 64, long: 256 }
+const PATIENCE: Patience = Patience { sample: 1024, warm: 64, called: 16, each: 0, rests: 0, hot: 64, long: 256 }
+/// Code that a program evaluates while it runs is often gone after one use, before its units have paid. `late` is how many
+/// units such code has. The first few come as soon as any. From the 32nd on, a function must have run for about as long as
+/// it takes to compile.
+fn patience(late: u64) -> Patience {
+    if late == 0u64 { return PATIENCE }
+    let more = std.num.min(64u64 - late.leading_zeros(), 6u64)
+    Patience { each: 1u32 << (more - 1u64).to_u32(), rests: 64, ..PATIENCE }
+}
 const NEVER: u64 = 1
 const BRIEF: u64 = 255         // where there is no machine code, the interpreter takes at most this many steps: what it calls may have some
+const STEPS: u64 = 16          // as many steps in the interpreter take about as long as a stop
 
 // What Native.resume holds for an instruction that no unit has an entry for. Offsets start at PAGE, counts stay below these.
 const ALWAYS: u32 = 4094       // drive finishes this instruction in every case
@@ -25,8 +36,8 @@ fn no_units(ins: [hb.Ins]) -> Vec<u32> {
 }
 
 /// What all Vms of a process share. It is one value, because each value of a layer is one more argument of every call that
-/// reaches the layer. ready is what Compiler.enter returns.
-struct Tables { ready: std.sync.Atomic<u64>, machine: std.sync.Mutex<Machine> }
+/// reaches the layer. ready is what Compiler.enter returns, and late what patience takes.
+struct Tables { ready: std.sync.Atomic<u64>, late: std.sync.Atomic<u64>, machine: std.sync.Mutex<Machine> }
 struct Machine { arena: Arena, l: Layout, s: Stubs, last: Whole = Whole {}, marks: u64 = 0 }
 
 pub shareable service Compiler {
@@ -40,10 +51,11 @@ pub shareable service Compiler {
 pub layer Machines: Compiler needs { Memory, Probe } {
     let t: Tables = Tables {
         ready: std.sync.Atomic.new(0u64)
+        late: std.sync.Atomic.new(0u64)
         machine: std.sync.Mutex.new(Machine { arena: Arena {}, l: Layout {}, s: Stubs { enter: NEVER, out: 0u64, leave: 0u64 } })
     }
     defer end(move t)
-    fn patience() -> Patience { PATIENCE }
+    fn patience() -> Patience { patience(t.late.load(.Relaxed)) }
     fn enter() -> u64 { t.ready.load(.Acquire) }
     fn compile(mut vm: hb.Vm, c: u32, base: u64, pc: u32) { t.compile(mut vm, c, base, pc) }
 }
@@ -65,6 +77,8 @@ fn Tables.compile(t: Tables, mut vm: hb.Vm, c: u32, base: u64, pc: u32) needs { 
     // only. So forget it before the first new unit.
     if vm.enter != 0u64 && vm.enter != t.ready.load(.Acquire) {
         vm.enter = 0u64
+        vm.native = 0u64
+        vm.rests = 0u32
         for i in 0u64..vm.natives.len() { vm.natives[i] = move hb.Native {} }
     }
     let k = c.to_u64()
@@ -77,6 +91,7 @@ fn Tables.compile(t: Tables, mut vm: hb.Vm, c: u32, base: u64, pc: u32) needs { 
     // Not before the first unit: most short scripts never need one.
     if t.ready.load(.Acquire) == 0u64 { t.set_up(mut vm) }
     if t.ready.load(.Acquire) == NEVER { vm.natives[k].resume[pc.to_u64()] = REFUSED; return }
+    if vm.codes[k].script >= vm.late { let _ = t.late.fetch_add(1u64, .Relaxed) }
     let entries: Vec<(u32, u32)> = []
     let entry = 0u64
     t.machine.with { mut m =>
@@ -123,11 +138,35 @@ fn set_up(mut vm: hb.Vm) -> Machine needs { Memory, Probe } fails { Unavailable 
 
 /// hb.window with machine code where it pays: the same steps, state and result.
 pub fn window(mut vm: hb.Vm, mask: u64) -> u32 needs { Compiler, Enter } {
+    if vm.native == 0u64 { return rest(mut vm, mask) }
     // Most often there is a unit, and it runs up to an instruction for drive.
-    let result = if vm.enter != 0u64 { go(mut vm, mask) } else { MISS }
+    let result = go(mut vm, mask)
     if result & KIND == STOP { return result }
-    if result == COLD { return sampled(mut vm, mask) }
+    if result == COLD { return cold(mut vm, mask) }
     carry_on(mut vm, mask, result)
+}
+/// The function is not warm. Asking machine code costs a stop about as much again as the interpreter takes for it, so a
+/// program with much code of that kind asks only once in a while, and `rest` counts in between.
+@inline(never)
+fn cold(mut vm: hb.Vm, mask: u64) -> u32 needs { Compiler } {
+    vm.rests = Compiler.patience().rests
+    if vm.rests != 0u32 { vm.native = 0u64 }
+    sampled(mut vm, mask)
+}
+@inline(never)
+fn rest(mut vm: hb.Vm, mask: u64) -> u32 needs { Compiler, Enter } {
+    if vm.rests != 0u32 {
+        vm.rests -= 1u32
+        if vm.rests == 0u32 { vm.native = 1u64 }
+        let c = vm.frames[vm.frames.len() - 1u64].code.to_u64()
+        if c < vm.natives.len() && vm.natives[c].heat > 1u32 {
+            let before = vm.fuel
+            let pc = hb.window(mut vm, mask & BRIEF)
+            let _ = warmer(mut vm, c, before - vm.fuel)
+            return pc
+        }
+    }
+    carry_on(mut vm, mask, MISS)
 }
 
 /// hb.window for a place that has no unit yet. If the interpreter runs on and on, it is in a loop that should have one.
@@ -136,25 +175,37 @@ fn sampled(mut vm: hb.Vm, mask: u64) -> u32 needs { Compiler } {
     let most = Compiler.patience().sample - 1u64
     let before = vm.fuel
     let pc = hb.window(mut vm, mask & most)
-    if before - vm.fuel > most / 2u64 { hot(mut vm, pc) }
+    if before - vm.fuel > most / 2u64 { hot(mut vm, pc, before - vm.fuel) }
     pc
 }
+/// Count what the interpreter did for a function. Returns whether it is warm now.
+fn warmer(mut vm: hb.Vm, c: u64, steps: u64) -> bool needs { Compiler } {
+    let heat = vm.natives[c].heat
+    if heat == 0u32 { heat = for_size(Compiler.patience().warm, vm.codes[c].ins.len()) }
+    heat -= std.num.min(heat - 1u32, 1u32 + (steps / STEPS).to_u32())
+    vm.natives[c].heat = heat
+    heat == 1u32
+}
+/// `count` of a Patience for a function with n instructions.
+fn for_size(count: u32, n: u64) -> u32 needs { Compiler } { count + Compiler.patience().each * std.num.min(n, MAX_INS).to_u32() }
 /// The interpreter stopped at pc. drive finishes this instruction, so a unit starts at the next. A call goes on in the
 /// function it calls, and with recursion that may be long before it returns.
-fn hot(mut vm: hb.Vm, pc: u32) needs { Compiler } {
+fn hot(mut vm: hb.Vm, pc: u32, steps: u64) needs { Compiler } {
     let f = vm.frames[vm.frames.len() - 1u64]
     let i = vm.codes[f.code.to_u64()].ins[pc.to_u64()]
-    if i.op is .Poll | .Call { Compiler.compile(mut vm, f.code, f.base.to_u64(), pc + 1u32) }
+    let any = Compiler.patience().each == 0u32
+    if i.op is .Poll | .Call && (any || warmer(mut vm, f.code.to_u64(), steps)) { Compiler.compile(mut vm, f.code, f.base.to_u64(), pc + 1u32) }
     if i.op != .Call { return }
     let at = f.base.to_u64() + i.b.to_u64()
     let c = vm.closure_code(vm.stack[at]).to_u64()
-    if c < vm.natives.len() && callable(vm, c) && vm.natives[c].entry == 0u64 { Compiler.compile(mut vm, c.to_u32(), at + 1u64, 0u32) }
+    if c < vm.natives.len() && callable(vm, c) && vm.natives[c].entry == 0u64 && (any || warmer(mut vm, c, 0u64)) { Compiler.compile(mut vm, c.to_u32(), at + 1u64, 0u32) }
 }
 
 /// The rest of window: compile and enter machine code again until there is an instruction for drive.
 @inline(never)
 fn carry_on(mut vm: hb.Vm, mask: u64, first: u32) -> u32 needs { Compiler, Enter } {
     if Compiler.enter() == NEVER { return hb.window(mut vm, mask) }
+    if vm.natives.len() == 0u64 { vm.late = vm.scripts.len().to_u32() }
     // Only drive's slow instructions load functions.
     while vm.natives.len() < vm.codes.len() { vm.natives.push(move hb.Native {}) }
     let result = first
@@ -179,7 +230,7 @@ fn carry_on(mut vm: hb.Vm, mask: u64, first: u32) -> u32 needs { Compiler, Enter
             if !callable(vm, c.to_u64()) || vm.codes[to.code.to_u64()].ins[pc.to_u64()].op == .CallApply { return pc }
             vm.natives[c.to_u64()].called += 1u32
             // Its arguments are in place, so their types are known.
-            if vm.natives[c.to_u64()].called == Compiler.patience().called { Compiler.compile(mut vm, c, at + 1u64, 0u32) }
+            if vm.natives[c.to_u64()].called == for_size(Compiler.patience().called, vm.codes[c.to_u64()].ins.len()) { Compiler.compile(mut vm, c, at + 1u64, 0u32) }
             if vm.natives[c.to_u64()].entry == 0u64 { return hb.window(mut vm, mask & BRIEF) }
         } else {
             let at = seek(mut vm)
@@ -219,8 +270,7 @@ fn seek(mut vm: hb.Vm) -> u32 needs { Compiler } {
     let code = f.code.to_u64()
     if vm.natives[code].resume.len() == 0u64 {
         // Count from warm down to 1. `enter` does most of it.
-        let heat = vm.natives[code].heat
-        if heat != 1u32 { vm.natives[code].heat = if heat == 0u32 { Compiler.patience().warm } else { heat - 1u32 }; return 0u32 }
+        if vm.natives[code].heat != 1u32 { let _ = warmer(mut vm, code, 0u64); return 0u32 }
         vm.natives[code].resume = no_units(vm.codes[code].ins)
     }
     let at = vm.natives[code].resume[pc.to_u64()]

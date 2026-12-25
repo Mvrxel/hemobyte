@@ -20,7 +20,11 @@ The interpreter runs a function first. The tier compiles it once one of these co
 | Calls from machine code to a function that has none | 16 |
 | Times the engine goes on at one instruction, after it has started or resumed the function 64 times | 64, or half the number of instructions in a function with more than 256 |
 
-`Patience` in [tier.blood](../jit/src/tier.blood) holds these numbers. What gets compiled is a **unit**: the code that can be reached from the instruction where the function is.
+`Patience` in [tier.blood](../jit/src/tier.blood) holds these numbers.
+
+Code that a program evaluates while it runs, with `eval`, `Function` or a second script, has to run longer. It is often gone after one use, and then compiling it costs more than it saves. The first few units of such code come as soon as any. From the 32nd on, a function first has to stop 64 times and 32 times more for each of its instructions, where 16 steps without a stop count as one. Machine code has to call it 16 times and 32 times more for each instruction. Until then the interpreter runs such functions and mostly does not ask for machine code, since asking costs as much as a short stop.
+
+What gets compiled is a **unit**: the code that can be reached from the instruction where the function is.
 
 A unit covers arithmetic on numbers, jumps, globals, captured variables, properties, elements of arrays and typed arrays, and calls between compiled functions. It runs for-of, for-in and patterns over arrays, Sets and generators, and enters and leaves generators. It also reads, compares and joins strings, puts strings and int32s into template strings, and runs `push`, `pop`, `charCodeAt` and some `Math` functions without a call. It makes objects, arrays and closures, runs constructors and `super()`, calls getters, passes `arguments` on with `apply`, and answers `instanceof`, `in`, `super.name` and private names. At any other instruction it leaves machine code and the engine finishes that instruction. The program then enters machine code again, unless the next instruction is one for the engine too. A round trip costs about 10 ns. The interpreter's own loop pays about as much when it stops, so code with many such instructions gains little.
 
@@ -42,7 +46,7 @@ The compiler looks at the values that a function's registers hold right now, and
 
 ## Limits
 
-- All code of a process shares 64 MiB that are never reused. A unit takes at least one page of 4 KiB, so there is room for at most 16,384 units. When it is full, new functions stay in the interpreter. A process that keeps evaluating new source can get there.
+- All code of a process shares 64 MiB that are never reused. A unit takes at least one page of 4 KiB, so there is room for at most 16,384 units. When it is full, new functions stay in the interpreter. A process that keeps evaluating new source that runs long can get there.
 - It needs x86-64 and Linux. Without the right to map executable memory, it interprets.
 - The empty objects in the stock do not count toward the memory limit. There can be about as many of them as the program used up between two collections.
 - A collection can come earlier or later than in the interpreter, because the engine checks whether one is due only at the instructions that it finishes itself. Scripts can see that through `WeakRef` and `FinalizationRegistry`. Close to the memory limit, another allocation can be the one that fails.
