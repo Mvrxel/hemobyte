@@ -661,11 +661,62 @@ fn Vm.append(mut vm: Vm, i: Ins, base: u64) -> bool {
     let n = k.as_int().to_u32().to_u64()
     let data = vm.heap.objs[at].data.to_u64()
     let v = vm.stack[base + i.c.to_u64()]
-    // The array's capacity is already charged.
-    if n < vm.heap.arrays[data].len() { vm.heap.arrays[data][n] = v }
-    else if n == vm.heap.arrays[data].len() && n < vm.heap.arrays[data].cap() { vm.heap.arrays[data].push(v) }
-    else { return false }
+    let len = vm.heap.arrays[data].len()
+    if n < len { vm.heap.arrays[data][n] = v; return true }
+    if n != len || n == vm.heap.arrays[data].cap() { return vm.append_far(data, n, v) }
+    vm.heap.arrays[data].push(v)
     true
+}
+/// The same for an element that needs more room or leaves a gap.
+@inline(never)
+fn Vm.append_far(mut vm: Vm, d: u64, n: u64, v: Value) -> bool {
+    let gap = n - vm.heap.arrays[d].len()
+    if gap > MAX_GAP || !vm.room_here(d, gap + 1u64) { return false }
+    add_holes(mut vm.heap.arrays[d], gap)
+    vm.heap.arrays[d].push(v)
+    true
+}
+/// Room for `more` elements in Heap.arrays[d]. False, with nothing changed, if a collection is due first or memory is short.
+@inline fn Vm.room_here(mut vm: Vm, d: u64, more: u64) -> bool {
+    // The array's capacity is already charged.
+    vm.heap.arrays[d].len() + more <= vm.heap.arrays[d].cap()
+        || !vm.heap.wants_collect() && (try Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[d], more)) is .Ok(_)
+}
+/// SetField of the length of an array. Like append, not an arm of window.
+@inline(never)
+fn Vm.length_here(mut vm: Vm, o: Value, v: Value) -> bool {
+    if !v.is_int() { return false }
+    let .Some(d) = vm.plain_elements(o) else { return false }
+    let len = vm.heap.arrays[d].len()
+    let want = v.as_int().to_u32().to_u64()
+    if want <= len { vm.heap.arrays[d].truncate(want); return true }
+    if want > MAX_FILL || !vm.room_here(d, want - len) { return false }
+    add_holes(mut vm.heap.arrays[d], want - len)
+    true
+}
+/// Element k of an array where a prototype has no say in it, UNDEF if it is absent. HOLE: only the general path can tell.
+@inline(never)
+fn Vm.item_here(mut vm: Vm, o: Value, k: Value) -> Value {
+    if !k.is_int() || k.as_int() < 0i32 { return HOLE }
+    let .Some(d) = vm.plain_elements(o) else { return HOLE }
+    let n = k.as_int().to_u32().to_u64()
+    if n >= vm.heap.arrays[d].len() || vm.heap.arrays[d][n] == HOLE { UNDEF } else { vm.heap.arrays[d][n] }
+}
+
+/// Whether an array has element k, where a prototype has no say in it. HOLE as in item_here.
+fn Vm.owns_item(mut vm: Vm, o: Value, k: Value) -> Value {
+    if !k.is_int() || k.as_int() < 0i32 { return HOLE }
+    let .Some(d) = vm.plain_elements(o) else { return HOLE }
+    let n = k.as_int().to_u32().to_u64()
+    Value.bool(n < vm.heap.arrays[d].len() && vm.heap.arrays[d][n] != HOLE)
+}
+/// hasOwnProperty(x) of an array or an ordinary object.
+@inline(never)
+fn Vm.quick_own(mut vm: Vm, o: Value, x: Value) -> Value {
+    if vm.class_of(o) == .Array { return vm.owns_item(o, x) }
+    let k = vm.quick_key(x)
+    if vm.class_of(o) != .Object || k.raw == 0u32 || vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0u8 { return HOLE }
+    Value.bool(vm.heap.shapes[vm.heap.objs[o.id().to_u64()].shape.to_u64()].slot(k) != NO_ID)
 }
 
 /// ArrayPush of the values in r[b] and up, where the array has room. Like append, not an arm of window.
@@ -734,8 +785,7 @@ fn Vm.load_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     if !o.is_obj() || k.raw == 0u32 { return false }
     let at = o.id().to_u64()
     if k.raw >= INDEX_BIT && vm.heap.objs[at].class != .Object {
-        if key.is_int() { return false }
-        let v = vm.heap.dense_item(o.id(), (k.raw - INDEX_BIT).to_u64())
+        let v = if key.is_int() { vm.item_here(o, key) } else { vm.heap.dense_item(o.id(), (k.raw - INDEX_BIT).to_u64()) }
         if v == HOLE { return false }
         vm.stack[base + i.a.to_u64()] = v
         return true
@@ -806,10 +856,17 @@ fn Vm.define_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     if vm.class_of(o) != .Object || k.raw == 0u32 || vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0u8 || vm.heap.wants_collect() { return false }
     (try vm.heap.put_own(o.id(), k, vm.stack[base + i.c.to_u64()], PF_DATA)) is .Ok(_)
 }
-/// DelElem of a property that an ordinary object can lose.
+/// DelElem of a property that an ordinary object can lose, or of an element of an array.
 @inline(never)
 fn Vm.delete_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.b.to_u64()]
+    let n = vm.stack[base + i.c.to_u64()]
+    if vm.class_of(o) == .Array && n.is_int() && n.as_int() >= 0i32 {
+        let .Some(d) = vm.plain_elements(o) else { return false }
+        if n.as_int().to_u64() < vm.heap.arrays[d].len() { vm.heap.arrays[d][n.as_int().to_u64()] = HOLE }
+        vm.stack[base + i.a.to_u64()] = TRUE
+        return true
+    }
     let k = vm.quick_key(vm.stack[base + i.c.to_u64()])
     if vm.class_of(o) != .Object || k.raw == 0u32 || vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0u8 || vm.heap.wants_collect() { return false }
     if (try vm.heap.delete_own(o.id(), k)) is .Ok(gone) && gone { vm.stack[base + i.a.to_u64()] = TRUE; return true }
@@ -836,7 +893,12 @@ fn Vm.store_new(mut vm: Vm, i: Ins, base: u64) -> bool {
 fn Vm.has_named(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.c.to_u64()]
     let k = vm.quick_key(vm.stack[base + i.b.to_u64()])
-    if !vm.slot_name(o, k) { return false }
+    if !vm.slot_name(o, k) {
+        let v = vm.owns_item(o, vm.stack[base + i.b.to_u64()])
+        if v == HOLE { return false }
+        vm.stack[base + i.a.to_u64()] = v
+        return true
+    }
     let shape = vm.heap.objs[o.id().to_u64()].shape
     let site = vm.shared_at(seen_site(shape, k))
     if site.shape != shape || site.key != k || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) {
@@ -953,6 +1015,7 @@ fn Vm.write_again(mut vm: Vm, i: Ins, base: u64) -> bool {
     let shape = vm.heap.objs[n].shape
     let site = vm.sites[s]
     let v = vm.stack[base + i.b.to_u64()]
+    if site.key == K_LENGTH && vm.length_here(o, v) { return true }
     if i.op == .DefField { return site.shape == shape && vm.add_known(o.id(), site, v) }
     if site.shape != shape {
         site = vm.shared_at(stored_site(shape, vm.sites[s].key))
@@ -975,7 +1038,7 @@ fn Vm.store_script(mut vm: Vm, i: Ins, base: u64) -> bool {
 }
 
 /// The result of the call at stack[at] if it is one of a few natives and converts nothing here, or HOLE when the general
-/// call has to run. Such a call runs no JS and creates no value, but at the nesting limit it still throws.
+/// call has to run. Such a call runs no JS and collects nothing, but at the nesting limit it still throws.
 @inline(never)
 fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
     let w: [Value] = vm.stack[at..at + 4u64]
@@ -987,7 +1050,8 @@ fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
     let y = if argc > 1u32 { w[3u64] } else { UNDEF }
     let index = (id & 255u16).to_u8()
     match id >> 8u16 {
-        3u16 => vm.quick_ends(index, this, x, argc)
+        1u16 => if index == OBJECT_HAS_OWN { vm.quick_own(this, x) } else { HOLE }
+        3u16 => vm.quick_array(index, this, at + 2u64, argc)
         4u16 => if index != 0u8 && index <= STR_POINT && index != STR_CONCAT { vm.heap.quick_unit(index, this, x, argc) } else { vm.quick_text(index, this, x, y, argc) }
         5u16 => vm.heap.quick_number(index, this, x, y)
         6u16 => quick_math(index, x, y, argc)

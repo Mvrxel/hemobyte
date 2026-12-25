@@ -74,7 +74,9 @@ pub fn array_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
     let i = (index - 5).to_u64()
     if i >= ARRAY_METHODS.len() { fail vm.unsupported("Array method") }
     let op = ARRAY_METHODS[i].2
-    if op is .Push | .Pop | .Shift | .Unshift && vm.plain_elements(c.this) is .Some(d) { return vm.array_ends(d, c, op)? }
+    if op is .Push | .Pop | .Shift | .Unshift && vm.plain_elements(c.this) is .Some(d) {
+        return vm.array_ends(d, c.base.to_u64(), c.argc.to_u64(), op) catch { _ => fail vm.full() }
+    }
     if op is .Sort | .ToSorted && arg != UNDEF && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
     let o = vm.to_object(c.this)?
     if o != c.this { vm.root(o) }
@@ -153,6 +155,8 @@ priv fn Vm.array_get(mut vm: Vm, o: Value, i: u64, skip_holes: bool) -> Value ne
 @inline(never)
 priv fn Vm.array_look_up(mut vm: Vm, o: Value, i: u64, skip_holes: bool) -> Value needs { hb.Host } fails { Stop } {
     let key = vm.array_index_key(i)?
+    // As in Array.from({ length: n }).
+    if vm.class_of(o) == .Object && vm.table_lacks(o, key) { return if skip_holes { HOLE } else { UNDEF } }
     if skip_holes && !vm.has(o, key)? { return HOLE }
     let v = vm.get(o, key)?
     vm.array_hold(v)
@@ -214,6 +218,12 @@ fn Vm.array_bound(mut vm: Vm, arg: Value, len: u64, fallback: u64) -> u64 needs 
 // A write to the exotic length property validates the number without allocating
 // n HOLE slots: a legal length can be 2^32 - 1.
 priv fn Vm.array_sized(mut vm: Vm, proto: Value, length: Value) -> Value needs { hb.Host } fails { Stop } {
+    let few = if length.is_num() && length.as_num() >= 0.0 && length.as_num() <= ARRAY_BLOCK.to_f64() { length.as_num().to_u64() } else { 0u64 }
+    if few != 0 && few.to_f64() == length.as_num() {
+        let result = vm.new_array_with(proto, Vec.filled(few, HOLE))?
+        vm.root(result)
+        return result
+    }
     let result = vm.new_array_with(proto, [])?
     vm.root(result)
     if length != Value.int(0) { vm.set(result, K_LENGTH, length, true)? }
@@ -385,38 +395,121 @@ priv fn Vm.array_move(mut vm: Vm, o: Value, to: u64, from: u64, count: u64, back
     }
 }
 
-/// push, pop, shift and unshift where no JS can see the steps. d is what plain_elements returned.
-priv fn Vm.array_ends(mut vm: Vm, d: u64, c: Call, op: ArrayOp) -> Value fails { Stop } {
-    let len = vm.heap.arrays[d].len()
+/// push, pop, shift and unshift where no JS can see the steps. d is what plain_elements returned, and the arguments are in
+/// stack[at] and up.
+@inline
+priv fn Vm.array_ends(mut vm: Vm, d: u64, at: u64, count: u64, op: ArrayOp) -> Value fails { Full } {
     if op is .Pop | .Shift {
         let v = if op == .Pop { vm.heap.arrays[d].pop() ?? UNDEF } else { vm.heap.arrays[d].remove_copy(0) ?? UNDEF }
         return if v == HOLE { UNDEF } else { v }
     }
-    let count = c.argc.to_u64()
-    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[d], count) catch { _ => fail vm.full() }
-    for k in 0..count { vm.heap.arrays[d].push(vm.arg(c, k.to_u32())) }
+    let len = vm.heap.arrays[d].len()
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[d], count)?
+    for k in at..at + count { vm.heap.arrays[d].push(vm.stack[k]) }
     if op == .Unshift && count != 0 {
         vm.heap.arrays[d].copy_within(count, 0, len)
-        for k in 0..count { vm.heap.arrays[d][k] = vm.arg(c, k.to_u32()) }
+        for k in 0..count { vm.heap.arrays[d][k] = vm.stack[at + k] }
     }
     Value.num((len + count).to_f64())
 }
 
-/// pop, shift, or push of one value where the array has room, when no JS can see the steps. HOLE for any other call.
-fn Vm.quick_ends(mut vm: Vm, index: u8, this: Value, x: Value, argc: u32) -> Value {
+/// The result of an array method whose steps no JS can see and whose arguments, in stack[at] and up, need no conversion,
+/// or HOLE when the general call has to run.
+fn Vm.quick_array(mut vm: Vm, index: u8, this: Value, at: u64, argc: u32) -> Value {
     let i = index.to_u64().wrapping_sub(5u64)
-    if i >= ARRAY_METHODS.len() { return HOLE }
+    if i >= ARRAY_METHODS.len() { return vm.quick_static(index, this, at, argc.to_u64()) }
     let op = ARRAY_METHODS[i].2
     let takes = op is .Pop | .Shift
-    if !takes && (op != .Push || argc != 1u32) { return HOLE }
+    if !takes && (op != .Push || argc != 1u32) { return vm.quick_items(op, this, at, argc.to_u64()) }
     let .Some(d) = vm.plain_elements(this) else { return HOLE }
     if takes {
         let v = if op == .Pop { vm.heap.arrays[d].pop() ?? UNDEF } else { vm.heap.arrays[d].remove_copy(0) ?? UNDEF }
         return if v == HOLE { UNDEF } else { v }
     }
-    if vm.heap.arrays[d].len() == vm.heap.arrays[d].cap() { return HOLE }
-    vm.heap.arrays[d].push(x)
+    if vm.heap.arrays[d].len() == vm.heap.arrays[d].cap() && !vm.room_here(d, 1) { return HOLE }
+    vm.heap.arrays[d].push(vm.stack[at])
     Value.num(vm.heap.arrays[d].len().to_f64())
+}
+/// The same for Array(...), Array.isArray and Array.of.
+@inline(never)
+priv fn Vm.quick_static(mut vm: Vm, index: u8, this: Value, at: u64, argc: u64) -> Value {
+    if index == 1 && argc != 0 && vm.class_of(vm.stack[at]) != .Proxy { return Value.bool(vm.class_of(vm.stack[at]) == .Array) }
+    if index == 0 || index == 3 && this == vm.protos.array_ctor { vm.quick_list(at, argc, index == 3) } else { HOLE }
+}
+/// The array that Array.of, or `new Array` if listed is false, makes of the arguments in stack[at] and up, or HOLE where
+/// the general call has to.
+fn Vm.quick_list(mut vm: Vm, at: u64, argc: u64, listed: bool) -> Value {
+    if vm.heap.wants_collect() { return HOLE }
+    let x = if argc == 1 && !listed { vm.stack[at] } else { UNDEF }
+    if x.is_num() && (!x.is_int() || x.as_int() < 0i32 || x.as_int().to_u64() > ARRAY_BLOCK) { return HOLE }
+    let items = if x.is_num() { Vec.filled(x.as_int().to_u64(), HOLE) } else { vm.stack[at..at + argc].to_vec() }
+    vm.heap.add_array(vm.protos.array, move items) catch { _ => HOLE }
+}
+/// The same for the longer methods. The general call asks for cancellation between elements, so it takes the long arrays.
+@inline(never)
+priv fn Vm.quick_items(mut vm: Vm, op: ArrayOp, this: Value, at: u64, argc: u64) -> Value {
+    if !(op is .Push | .Unshift | .At | .IndexOf | .Includes | .Fill | .Reverse | .Slice | .Splice) { return HOLE }
+    let .Some(d) = vm.plain_elements(this) else { return HOLE }
+    if op is .Push | .Unshift {
+        if !vm.room_here(d, argc) { return HOLE }
+        return vm.array_ends(d, at, argc, op) catch { _ => HOLE }
+    }
+    let len = vm.heap.arrays[d].len()
+    let x = if argc != 0 { vm.stack[at] } else { UNDEF }
+    if len > ARRAY_BLOCK { return HOLE }
+    match op {
+        .At => {
+            if argc == 0 || !x.is_int() { return HOLE }
+            let n = if x.as_int() < 0i32 { len.to_i64() + x.as_int().to_i64() } else { x.as_int().to_i64() }
+            if n < 0 || n >= len.to_i64() { return UNDEF }
+            let v = vm.heap.arrays[d][n.to_u64()]
+            if v == HOLE { UNDEF } else { v }
+        }
+        .IndexOf | .Includes => {
+            // undefined and NaN are special to includes.
+            if argc != 1 || op == .Includes && (x == UNDEF || x.is_double()) { return HOLE }
+            for i in 0..len {
+                let r = quick_equal(x, vm.heap.arrays[d][i])
+                if r == 2u8 { return HOLE }
+                if r == 1u8 { return if op == .Includes { TRUE } else { Value.int(i.to_i32()) } }
+            }
+            if op == .Includes { FALSE } else { Value.int(-1i32) }
+        }
+        .Fill => {
+            if argc != 1 { return HOLE }
+            for i in 0..len { vm.heap.arrays[d][i] = x }
+            this
+        }
+        .Reverse => {
+            for i in 0..len / 2 {
+                let v = vm.heap.arrays[d][i]
+                vm.heap.arrays[d][i] = vm.heap.arrays[d][len - i - 1]
+                vm.heap.arrays[d][len - i - 1] = v
+            }
+            this
+        }
+        .Slice | .Splice => {
+            let y = if argc > 1 { vm.stack[at + 1] } else { UNDEF }
+            if argc == 0 || !x.is_int() || argc > 1 && !y.is_int() || vm.heap.wants_collect() || !vm.plain_species() { return HOLE }
+            let start = quick_bound(x.as_int(), len)
+            let take = if argc == 1 { len - start } else if op == .Slice { std.num.max(quick_bound(y.as_int(), len), start) - start }
+                else { std.num.min(std.num.max(y.as_int(), 0i32).to_u64(), len - start) }
+            let cut = vm.heap.add_array(vm.protos.array, vm.heap.arrays[d][start..start + take].to_vec()) catch { _ => return HOLE }
+            if op == .Slice { return cut }
+            let add = argc.saturating_sub(2)
+            if add > take && !vm.room_here(d, add - take) { return HOLE }
+            if add > take { add_holes(mut vm.heap.arrays[d], add - take) }
+            if add != take { vm.heap.arrays[d].copy_within(start + add, start + take, len - start - take) }
+            for k in 0..add { vm.heap.arrays[d][start + k] = vm.stack[at + 2 + k] }
+            vm.heap.arrays[d].truncate(len - take + add)
+            cut
+        }
+        _ => HOLE
+    }
+}
+/// The place from 0 to len that a relative index means.
+priv fn quick_bound(x: i32, len: u64) -> u64 {
+    std.num.clamp(if x < 0i32 { len.to_i64() + x.to_i64() } else { x.to_i64() }, 0, len.to_i64()).to_u64()
 }
 
 priv fn Vm.array_push(mut vm: Vm, o: Value, len: u64, c: Call, front: bool) -> Value needs { hb.Host } fails { Stop } {
