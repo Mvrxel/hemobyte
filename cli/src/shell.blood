@@ -2,10 +2,14 @@ namespace shell
 
 const NOW: u32 = 1
 
+/// How frames run. The default is the interpreter; hemobyte-jit has a layer that runs native code.
+pub service Tier { fn window(mut vm: hb.Vm, mask: u64) -> u32 }
+pub layer Interpreter: Tier { fn window(mut vm: hb.Vm, mask: u64) -> u32 { hb.window(mut vm, mask) } }
+
 /// What one agent of the CLI has to itself. Every function that can run JS passes the host on, one word for each value that
 /// its layers hold, and copies those words even when it calls no host. So there are only two layers with state, and each
 /// holds one struct: parameters that only build the state would be passed on too.
-service Shell {
+pub service Shell {
     fn pid() -> u32
     fn add_timer(due: u64, alarm: Alarm) -> i32
     fn cancel_timer(id: i32) -> Option<hb.Handle>
@@ -37,7 +41,7 @@ service Shell {
     fn replace_port_handler(peer: u64, next: Option<hb.Handle>) -> Option<hb.Handle>
 }
 /// What all agents of this process share.
-shareable service Process {
+pub shareable service Process {
     fn open_worker(name: Option<str>) -> Option<u64>
     fn worker_pending() -> bool
     fn start_worker() -> Option<Launch>
@@ -67,11 +71,11 @@ shareable service Process {
     fn agent_active(id: u64) -> bool
     fn failure() -> u8
 }
-struct ShellState { pid: u32, timers: Timers, pipes: Pipes, status: ExitStatus, files: Files, ports: Ports }
+pub struct ShellState { pid: u32, timers: Timers, pipes: Pipes, status: ExitStatus, files: Files, ports: Ports }
 priv struct ProcessState { workers: Workers, arena: SharedArena, agents: Agents }
 
 // Re-entering Output during JS coercion must see the same state, never a held lock.
-layer AgentShell(move state: ShellState): Shell {
+pub layer AgentShell(move state: ShellState): Shell {
     defer end_shell(move state)
     fn pid() -> u32 { state.pid }
     fn add_timer(due: u64, alarm: Alarm) -> i32 { state.timers.add(due, alarm) }
@@ -103,7 +107,7 @@ layer AgentShell(move state: ShellState): Shell {
     fn port_handler(peer: u64) -> Option<hb.Handle> { state.ports.handler(peer) }
     fn replace_port_handler(peer: u64, next: Option<hb.Handle>) -> Option<hb.Handle> { state.ports.replace(peer, next) }
 }
-layer CurrentProcess: Process {
+pub layer CurrentProcess: Process {
     let state: ProcessState = process_state()
     defer end_process(move state)
     fn open_worker(name: Option<str>) -> Option<u64> { state.workers.open(name) }
@@ -135,7 +139,7 @@ layer CurrentProcess: Process {
     fn agent_active(id: u64) -> bool { state.agents.active(id) }
     fn failure() -> u8 { state.agents.failure() }
 }
-fn shell_state(owner: u64, pid: u32, directory: str) -> ShellState {
+pub fn shell_state(owner: u64, pid: u32, directory: str) -> ShellState {
     ShellState {
         pid, timers: Timers { state: std.sync.Mutex.new(Queue {}) }, pipes: Pipes { state: std.sync.Mutex.new(PipeState {}) }
         status: ExitStatus { status: std.sync.Mutex.new<Option<u8>>(.None) }
@@ -165,7 +169,8 @@ priv fn end_process(move state: ProcessState) {
     release_blocks(move arena.store)
 }
 
-pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Shell, Process } {
+pub layer shell.Output: hb.Host needs { Tier, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Shell, Process } {
+    fn window(mut vm: hb.Vm, mask: u64) -> u32 { Tier.window(mut vm, mask) }
     fn shared_block(id: u64) -> Option<std.sync.Shared<std.sync.Mutex<hb.SharedBlock>>> { Process.block(id) }
     fn cancelled() -> bool { Process.stopping() }
     fn now_ms() -> f64 { (std.sys.Clock.wall().ns / 1000000i64).to_f64() }
@@ -264,7 +269,7 @@ fn shell_init(mut vm: hb.Vm, args: [str], test262: bool = false) -> bool needs {
     true
 }
 
-priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, test262: bool, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
+priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, test262: bool, args: [str]) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
     // The shell uses tickets only for sleepAsync. Leave the embedding default intact.
     let vm = hb.Vm.from_image(SHELL_VM, hb.Limits { memory_bytes: limits.memory_bytes, pending_calls: std.u32.MAX })
     defer { vm.heap.retire_resources(); drain_files(mut vm) }
@@ -283,7 +288,7 @@ priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, te
     }
 }
 
-priv fn execute(mut vm: hb.Vm, move source: Vec<u8>, name: str, module: bool) -> u8 needs { hb.Host, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
+priv fn execute(mut vm: hb.Vm, move source: Vec<u8>, name: str, module: bool) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
     if (try vm.eval(move source, name, module)) is .Err(e) {
         if Process.failure() != 0 { return Process.failure() }
         if Shell.status() is .Some(code) { return code }
@@ -330,60 +335,64 @@ pub fn main() -> u8 {
     let directory = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
     let state = shell_state(0, pid, directory)
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
-              AgentShell(move state), CurrentProcess, shell.Output } {
-        let args = std.os.args()
-        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-            let _ = try std.sys.Stdio.write_out("${USAGE}\n")
-            return 0
+              Interpreter, AgentShell(move state), CurrentProcess, shell.Output } {
+        start(std.os.args())
+    }
+}
+
+/// The program behind main, for a main that chooses another Tier.
+pub fn start(args: [str]) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        let _ = try std.sys.Stdio.write_out("${USAGE}\n")
+        return 0
+    }
+    let first: u64 = 0
+    let limits = hb.Limits {}
+    let memory_set = false
+    let test262 = false
+    while first < args.len() {
+        if args[first] == "--allow-write" {
+            Shell.allow_write()
+            first += 1
+        } else if args[first] == "--test262" {
+            test262 = true
+            first += 1
+        } else if args[first] == "--can-block" && test262 {
+            Process.allow_blocking()
+            first += 1
+        } else if args[first] == "--steps" && first + 1 < args.len() && limits.steps == 0 {
+            limits.steps = std.num.parse_u64(args[first + 1]) ?? 0
+            if limits.steps == 0 { return error("--steps expects a positive integer") }
+            first += 2
+        } else if args[first] == "--memory-limit" && first + 1 < args.len() && !memory_set {
+            limits.memory_bytes = memory_limit(args[first + 1])
+            if limits.memory_bytes == 0 { return error("--memory-limit expects a positive byte count, optionally ending in K, M or G") }
+            memory_set = true
+            first += 2
+        } else { break }
+    }
+    if first == args.len() { return error(USAGE) }
+    if args[first] == "-e" {
+        if first + 1 == args.len() { return error(USAGE) }
+        return run(std.bytes.of_str(args[first + 1]), "<cmdline>", false, limits, test262, args[first + 2..])
+    }
+    let module = args[first] == "-m" || args[first] == "--module"
+    if module || args[first] == "--script" { first += 1 }
+    if first == args.len() { return error(USAGE) }
+    let path = args[first].clone()
+    if path == "-" {
+        match try std.sys.Stdio.read_all_bytes(2147483647) {
+            .Ok(data) => run(std.bytes.Bytes.into_vec(move data), "<stdin>", module, limits, test262, args[first..]),
+            .Err(_) => error("cannot read standard input")
         }
-        let first: u64 = 0
-        let limits = hb.Limits {}
-        let memory_set = false
-        let test262 = false
-        while first < args.len() {
-            if args[first] == "--allow-write" {
-                Shell.allow_write()
-                first += 1
-            } else if args[first] == "--test262" {
-                test262 = true
-                first += 1
-            } else if args[first] == "--can-block" && test262 {
-                Process.allow_blocking()
-                first += 1
-            } else if args[first] == "--steps" && first + 1 < args.len() && limits.steps == 0 {
-                limits.steps = std.num.parse_u64(args[first + 1]) ?? 0
-                if limits.steps == 0 { return error("--steps expects a positive integer") }
-                first += 2
-            } else if args[first] == "--memory-limit" && first + 1 < args.len() && !memory_set {
-                limits.memory_bytes = memory_limit(args[first + 1])
-                if limits.memory_bytes == 0 { return error("--memory-limit expects a positive byte count, optionally ending in K, M or G") }
-                memory_set = true
-                first += 2
-            } else { break }
-        }
-        if first == args.len() { return error(USAGE) }
-        if args[first] == "-e" {
-            if first + 1 == args.len() { return error(USAGE) }
-            return run(std.bytes.of_str(args[first + 1]), "<cmdline>", false, limits, test262, args[first + 2..])
-        }
-        let module = args[first] == "-m" || args[first] == "--module"
-        if module || args[first] == "--script" { first += 1 }
-        if first == args.len() { return error(USAGE) }
-        let path = args[first].clone()
-        if path == "-" {
-            match try std.sys.Stdio.read_all_bytes(2147483647) {
-                .Ok(data) => run(std.bytes.Bytes.into_vec(move data), "<stdin>", module, limits, test262, args[first..]),
-                .Err(_) => error("cannot read standard input")
-            }
-        } else {
-            if !module && path.starts_with("-") { return error(USAGE) }
-            match try std.sys.Fs.read(path) {
-                .Ok(data) => {
-                    let name = std.sys.Fs.resolve(path) catch { _ => path.clone() }
-                    run(move data, name, module, limits, test262, args[first..])
-                },
-                .Err(_) => error("cannot read ${path}")
-            }
+    } else {
+        if !module && path.starts_with("-") { return error(USAGE) }
+        match try std.sys.Fs.read(path) {
+            .Ok(data) => {
+                let name = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+                run(move data, name, module, limits, test262, args[first..])
+            },
+            .Err(_) => error("cannot read ${path}")
         }
     }
 }
