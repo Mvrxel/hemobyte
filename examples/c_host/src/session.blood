@@ -33,8 +33,8 @@ priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs {
 }
 
 struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0, entry: u32 = 0 }
-/// `rules` has what the host says about each tool. `asks` is set if one of them can wait for a person.
-struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, rules: Vec<u8> = [], asks: bool = false, policy: taskmap.RunPolicy
+/// `rules` has what the host says about each tool. `asks` is set if a call can wait for a person, and `plan` if no write goes out.
+struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, rules: Vec<u8> = [], asks: bool = false, plan: bool = false, policy: taskmap.RunPolicy
                 data: hb.DataLimits, json_bytes: u64, log_bytes: u64, code_from_strings: bool }
 /// A call that the host has, with its number in the log.
 @derive(Copy)
@@ -50,7 +50,7 @@ struct Session {
 
 fn Config.rule(c: Config, tool: u32) -> u8 { if c.rules.is_empty() { 0u8 } else { c.rules[tool.to_u64()] } }
 
-/// Tools are names or `{"name": text, "read": bool, "approve": bool, "plain": bool, "ask": bool}`.
+/// Tools are names or `{"name": text, "read": bool, "approve": bool, "plain": bool, "ask": bool, "plan": bool}`.
 fn Config.new(move files: taskmap.Task, grants: [u8], profile: Profile) -> Option<Config> {
     if grants.len() > 131_072 { return .None }
     if (try std.json.decode_bytes<Vec<str>>(grants)) is .Ok(tools) { return Config.with_tools(move files, move tools, profile) }
@@ -66,14 +66,17 @@ fn Config.new(move files: taskmap.Task, grants: [u8], profile: Profile) -> Optio
         let fields = n.fields()
         while fields.next(n) is .Some(f) {
             if f.key_eq("name") { continue }
-            let bit = if f.key_eq("read") { READ } else if f.key_eq("approve") { APPROVE } else if f.key_eq("plain") { PLAIN } else if f.key_eq("ask") { ASK } else { return .None }
+            let bit = if f.key_eq("read") { READ } else if f.key_eq("approve") { APPROVE } else if f.key_eq("plain") { PLAIN } else if f.key_eq("ask") { ASK } else if f.key_eq("plan") { PLAN } else { return .None }
             if f.value.as_bool()? { rule = rule | bit }
         }
         tools.push(n.get("name")?.as_str()?)
         rules.push(rule)
     }
     let c = Config.with_tools(move files, move tools, profile)?
-    for rule in rules { if rule & (APPROVE | ASK) != 0 { c.asks = true } }
+    for rule in rules {
+        if rule & (APPROVE | ASK | PLAN) != 0 { c.asks = true }
+        if rule & PLAN != 0 { c.plan = true }
+    }
     c.rules = move rules
     .Some(move c)
 }
@@ -209,7 +212,7 @@ fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [
     }
     let .Some(task) = s.active.take() else { s.record[0].answer(c, s.context, open.entry, kind, data, .None); return true }
     // A stale ticket cannot change the snapshot. Settlement itself can reenter JS, whose calls come after the answer.
-    s.context.epoch_ms = s.record[0].clock(before, epoch_ms)
+    if !s.record[0].plans(open.entry) { s.context.epoch_ms = s.record[0].clock(before, epoch_ms) }
     s.record[0].answer(c, s.context, open.entry, kind, data, if s.context.epoch_ms != before { .Some(s.context.epoch_ms) } else { .None })
     let context = s.context
     let valid = false
@@ -225,7 +228,7 @@ fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [
         if !valid && !refused { valid = readable(kind, data) }
         if !valid {
             Outbox.swap_record(mut s.record)
-            s.record[0].take_back()
+            s.record[0].take_back(open.entry)
             Outbox.swap_record(mut s.record)
             s.tickets.insert(call, open)
         }
@@ -241,6 +244,13 @@ fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [
     }
     s.follow(c)
     valid
+}
+
+/// No tool got this call after all. The script gets no answer, and a later run may make the call again.
+fn Session.unsend(mut s: Session, c: Config, call: u32) -> bool needs { Desk } {
+    let .Some(open) = s.tickets.remove(call) else { return false }
+    s.record[0].unsend(c, s.context, open.entry)
+    true
 }
 
 fn readable(kind: AnswerKind, data: [u8]) -> bool { kind is .Fail || (try std.json.Doc.parse_bytes(data)).is_ok() }

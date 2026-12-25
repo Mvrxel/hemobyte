@@ -939,6 +939,21 @@ static void checkpoints(void) {
     expect(h, hbc_Kind_Done, "", "null");
     CHECK(strstr(s.stored, "{\"step\":\"call\",\"id\":2") && hb_release(h));
 
+    /* A plan that finds nothing new still takes back the approvals from before it. */
+    static const char dry[] = "[{\"name\":\"find\",\"read\":true},{\"name\":\"buy\",\"plan\":true}]", real[] = "[{\"name\":\"find\",\"read\":true},\"buy\"]";
+    static const char buys[] = "export default async () => { await find(1); await buy(1) }", breaks[] = "export default async () => { await find(1); null.x }";
+    first[0] = 0;
+    for (int turn = 0; turn < 4; turn++) {
+        ctx = from(&s, first, turn == 1 ? decisions : "");
+        ctx.store = shop_store;
+        h = shopping(turn % 3 ? breaks : buys, turn % 2 ? real : dry, &ctx, 0);
+        expect(h, (hbc_Kind[]){hbc_Kind_Done, hbc_Kind_Failed, hbc_Kind_Failed, hbc_Kind_Paused}[turn], turn % 3 ? "script" : "", turn ? turn == 3 ? "" : NULL : "null");
+        CHECK(!strcmp(s.log, turn ? "" : "0[1] 1[1] ") && hb_release(h));
+        if (turn == 2) CHECK(!strcmp(s.stored, "{\"step\":\"run\",\"plan\":true,\"decisions\":{}}\n"));
+        strcat(first, s.stored);
+        if (!turn) snprintf(decisions, sizeof decisions, "{\"approve\":[%.*s]}", 12, asked(first) + 7);
+    }
+
     /* Above its limit the run goes on, and no other can start from it. */
     ctx = from(&s, "", "");
     h = shopping("export default async () => { for (let i = 0; i < 9; i++) await buy(i); null.x }", "[\"find\",\"buy\"]", &ctx, 1000);

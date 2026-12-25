@@ -46,7 +46,7 @@ except ScriptError as e:
 
 The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run with a `ScriptError` whose `code` is `host` and whose `__cause__` is that exception, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output. Scripts see the current time unless you pass `epoch_ms`, and other random numbers in each run unless you pass `seed`.
 
-The error of a failed run has a `checkpoint`. Pass it to `run` with the corrected script, and [no write happens twice](#continue-a-run-from-its-record). Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person.
+The error of a failed run has a `checkpoint`. Pass it to `run` with the corrected script, and [no write happens twice](#continue-a-run-from-its-record). Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person. `box.plan` does a dry run, and `before` and `after` see each call of a tool.
 
 Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
 
@@ -182,6 +182,8 @@ run = hb_start_profile_with_context(fixed, fixed_len, input, input_len, tools, t
 A tool with `"ask":true` lets your `mark` function decide for each call. It returns 1 for a read, 2 for a call that needs a person, and 0 for any other write. A tool whose first call in a run answers with `Return` or `Throw` keeps doing so. If a run from a checkpoint can call such a tool for the first time, say `"plain":true`.
 
 **Set `store` to survive a crash of your process.** It gets the record in pieces, and it has each call before you do. Append them to a file, and the file is the checkpoint. Then `hb_checkpoint` has nothing.
+
+**For a dry run, say `"plan":true` beside the names of your tools.** Reads reach you as usual. A write reaches you too, but only for a made-up answer: do not send it. `hb_pending` then lists the writes, and a later run from this checkpoint sends only those that you approve. If a call cannot start after all, call `hb_unsend(run, call)` and end the run. The call then counts as not made.
 
 `hb_reply` and `hb_fail` also accept one answer for each open call after the end of the script, so that the record knows about a write that was still on its way. `pending_calls` counts the calls that you have, not the ones that wait for a person. The seed and the clock come from the checkpoint. `checkpoint_bytes` in the profile bounds the record, 8 MiB by default.
 

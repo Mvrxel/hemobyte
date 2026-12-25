@@ -32,6 +32,14 @@ The message is for the model that corrects the script. The host also gets `made`
 
 `Date.now()` and `Math.random()` give the same values as before until the script has repeated all made and waiting calls. Then the clock moves to the present.
 
+## Plans
+
+`plan` in the npm package and in `sandbox.py` runs a script without its writes. Each write goes into the record as a call that waits for a person, but the script goes on with a made-up answer: `null`, or what the tool's `preview` returns. A C host says `"plan":true` beside the name of a tool and answers its writes itself.
+
+**The next runs from this record send only writes that a person has approved**, whatever the tool says. A new plan takes back earlier approvals, so its list is always complete. Another write waits, also one whose arguments changed because an earlier write now gave a real id. The run then ends as `paused`.
+
+Two rules differ in these runs, so that the script makes the writes of the plan again. Every read returns its recorded answer, also after a write. The clock stands still until the script has made all writes of the plan.
+
 ## What tools and hosts have to do
 
 **Throw a `ToolError`, or answer with `hb_fail` or a rejection, only if nothing happened.** The record then says that the write was not made, and the next run sends it again. If a request timed out and the payment may have gone through, let another exception out, or do not answer in C. The write then counts as unknown, and the host is asked.
@@ -56,10 +64,10 @@ A checkpoint has one JSON object per line. A run only appends lines, so a store 
 
 | `step` | Meaning |
 |---|---|
-| `start` | The first line of the first run |
+| `start` | The first line of the first run. It and `run` have `"plan":true` if no write went out |
 | `run` | Another run goes on from here, with the `decisions` of the host |
 | `call` | The script calls a tool, and the tool starts |
-| `queue`, `wait` | The script calls a tool, but the tool has not started. After `wait` a person has to agree first |
+| `queue`, `wait`, `plan` | The script calls a tool, but the tool has not started. After `wait` and `plan` a person has to agree first |
 | `sent`, `queued` | A call has gone to the tool after all, or came back before the tool did anything |
 | `answer` | What the tool said: `value`, `reason` or `error` |
 | `repeat` | The script makes a call of an earlier run again |

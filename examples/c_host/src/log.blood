@@ -6,12 +6,13 @@ const VERSION: u64 = 1
 /// What a step takes in the text besides its JSON, more or less.
 priv const STEP_BYTES: u64 = 64
 
-/// The script makes a call: Call goes to the host's function at once, Queue waits for hb_next and Wait for a person. Later
+/// The script makes a call: Call goes to the host's function at once, Queue waits for hb_next and Wait for a person. Plan
+/// waits too, but the script went on with an answer that the host made up. Later
 /// Sent means that the host has a call that waited, and Queued that it does not have one yet. In a run from a
 /// checkpoint, Repeat is a call that is in there, and Given the moment at which the script gets its answer. Both is a Call with
 /// its Answer, which has two lines in the text.
 @derive(Copy, Eq)
-enum Step { Call, Queue, Wait, Sent, Queued, Answer, Repeat, Given, Both }
+enum Step { Call, Queue, Wait, Plan, Sent, Queued, Answer, Repeat, Given, Both }
 
 /// How the script gets an answer: while it waits, inside the call as a settled promise, or as a plain value. Due means that
 /// it gets it at the line Given.
@@ -33,6 +34,7 @@ struct Log {
     room: u64 = 0               // How much longer the text may get.
     stored: bool = false        // The host takes every line at once, so that nothing stays here.
     lost: bool = false          // The text got too long.
+    plan: bool = false          // No write of this run goes out.
     news: bool = false          // The host has had a call of this run, so its steps count.
     begun: bool = false         // The host has the first line of this run.
     resumed: bool = false       // It started from `from`, with these decisions of the host.
@@ -96,9 +98,9 @@ fn Log.answer(mut l: Log, call: u32, way: Way, fate: Fate, data: [u8], time: Opt
     l.add(Item { step: .Answer, way, fate, call, len: data.len().to_u32(), time: time ?? NO_TIME }, data)
 }
 
-/// The host's decisions count even if the run brings nothing new.
+/// The host's decisions count even if the run brings nothing new. So does a plan, which takes back earlier approvals.
 fn Log.open(mut l: Log, context: RunContext) needs { Desk } {
-    if l.stored && !l.decisions.is_empty() { l.begun = true; Desk.store(context, l.first_line()) }
+    if l.stored && (l.plan || !l.decisions.is_empty()) { l.begun = true; Desk.store(context, l.first_line()) }
 }
 
 /// Before a tool starts, and after it has answered, the host's store gets what is new.
@@ -116,7 +118,7 @@ fn Log.flush(mut l: Log, c: Config, context: RunContext) needs { Desk } {
 fn Log.text(l: Log, c: Config, idle: [u32]) -> str {
     if l.lost { return "{\"step\":\"start\",\"version\":$VERSION,\"lost\":true}\n" }
     if l.stored { return "" }
-    if l.resumed && !l.news { return if l.decisions.is_empty() { l.from.clone() } else { "${l.from}${l.first_line()}" } }
+    if l.resumed && !l.news { return if l.decisions.is_empty() && !l.plan { l.from.clone() } else { "${l.from}${l.first_line()}" } }
     "${l.from}${l.lines(c, idle)}"
 }
 
@@ -136,19 +138,20 @@ priv fn Log.lines(l: Log, c: Config, idle: [u32]) -> str {
 }
 
 priv fn Log.first_line(l: Log) -> str {
-    if !l.resumed { return "{\"step\":\"start\",\"version\":$VERSION,\"seed\":\"${l.seed}\",\"now\":${l.start}}\n" }
-    "{\"step\":\"run\",\"decisions\":${if l.decisions.is_empty() { "{}" } else { l.decisions }}}\n"
+    let plan = if l.plan { ",\"plan\":true" } else { "" }
+    if !l.resumed { return "{\"step\":\"start\",\"version\":$VERSION,\"seed\":\"${l.seed}\",\"now\":${l.start}$plan}\n" }
+    "{\"step\":\"run\"$plan,\"decisions\":${if l.decisions.is_empty() { "{}" } else { l.decisions }}}\n"
 }
 
 priv fn Item.push_line(i: Item, mut out: std.bytes.Bytes, c: Config, data: [u8]) {
     out.push_str("{\"step\":\"")
     out.push_str(match i.step {
-        .Call => "call", .Queue => "queue", .Wait => "wait", .Sent => "sent", .Queued => "queued", .Answer => "answer", .Repeat => "repeat", .Given => "given", .Both => ""
+        .Call => "call", .Queue => "queue", .Wait => "wait", .Plan => "plan", .Sent => "sent", .Queued => "queued", .Answer => "answer", .Repeat => "repeat", .Given => "given", .Both => ""
     })
     out.push_str("\",\"id\":")
     out.push_u64(i.call.to_u64())
     match i.step {
-        .Call | .Queue | .Wait => {
+        .Call | .Queue | .Wait | .Plan => {
             if i.instead != 0 { out.push_str(",\"instead\":"); out.push_u64(i.instead.to_u64()) }
             if i.read { out.push_str(",\"read\":true") }
             out.push_str(",\"tool\":")

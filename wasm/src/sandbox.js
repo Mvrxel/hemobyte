@@ -158,30 +158,36 @@ export class Run {
     #failure;                   // An exception of the host's code, which ends the run.
     #calls = 0;
     #open = 0;
-    #writes = new Set();        // The open calls whose outcome matters after the end of the script.
+    #writes = new Set();        // The open calls whose outcome matters after the end of the script,
+    #early = new Set();         // and the states of the ones whose tool has not started.
     #arrived = [];
     #wake = () => {};
     #stored;                    // A promise while the host's store works.
     #deadline;
     #record;                    // The text of the checkpoint, once the handle is gone.
+    #plan;                      // Writes only go into the record, and no tool gets them.
 
-    constructor(engine, limits, flags, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, checkpoint = '', approve, answers, skip, store, ...unknown }) {
+    constructor(engine, limits, flags, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, checkpoint = '', approve, answers, skip, store, before, after, ...unknown }, plan = false) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
         this.#tools = Object.entries(tools).map(([name, tool]) => {
-            const { run, ...marks } = typeof tool === 'function' ? { run: tool } : tool ?? {};
+            const { run, preview, ...marks } = typeof tool === 'function' ? { run: tool } : tool ?? {};
             if (typeof run !== 'function') throw new TypeError(`the tool ${name} is not a function and has no run function`);
+            if (preview !== undefined && typeof preview !== 'function') throw new TypeError(`the tool ${name} has a wrong preview`);
             for (const key in marks) if (!(key in MARKS) || !['boolean', 'function'].includes(typeof marks[key])) throw new TypeError(`the tool ${name} has a wrong ${key}`);
-            return { name, run: (...args) => tool === run ? run(...args) : tool.run(...args), marks };
+            return { name, run: (...args) => tool === run ? run(...args) : tool.run(...args), preview: (...args) => tool.preview?.(...args), marks };
         });
         if (!(timeoutMs >= 0)) throw new RangeError('timeoutMs must be a positive number');
         if (now !== undefined && !(Math.abs(now) <= 8.64e15)) throw new RangeError('now is not a time');
         if (typeof checkpoint !== 'string') throw new TypeError('checkpoint must be the string that a run gave');
+        for (const [name, hook] of Object.entries({ store, before, after })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
+        if (plan && store) throw new TypeError('a plan comes back as a whole and takes no store');
+        this.#plan = plan;
         const decisions = JSON.stringify({ approve, answers, skip });
         if (decisions !== '{}' && !checkpoint) throw new TypeError('approve, answers and skip need the checkpoint that they are about');
         this.#engine = engine;
         this.#limits = limits;
         this.#flags = flags;
-        this.#options = { input, log, signal, now, seed, checkpoint, decisions: decisions === '{}' ? '' : decisions, store };
+        this.#options = { input, log, signal, now, seed, checkpoint, decisions: decisions === '{}' ? '' : decisions, store, before, after };
         this.#deadline = performance.now() + timeoutMs;
         this.#id = engine.add(this);
     }
@@ -190,9 +196,18 @@ export class Run {
         this.start(script);
         try {
             const value = await this.finish();
+            // A script can forget to await a call. Its tool still starts before the run ends well.
+            while (this.#early.size) {
+                if (!this.#arrived.length) await this.#arrival();
+                if (this.stopped()) this.#stop();
+                for (const settled of this.#arrived.splice(0)) this.#reply(settled);
+            }
             await this.stored();
             if (this.#failure) this.#stop();
-            return value;
+            if (!this.#plan) return value;
+            const checkpoint = this.#checkpoint();
+            if (!checkpoint) throw new ScriptError('checkpoint_limit', 'the plan takes more than checkpointBytes');
+            return { writes: this.#engine.pending(checkpoint), value, checkpoint };
         } catch (error) {
             if (error instanceof ScriptError) await this.close(error);
             throw error;
@@ -202,7 +217,7 @@ export class Run {
     start(script) {
         const engine = this.#engine, { input, now = Date.now(), seed = Math.floor(Math.random() * 2 ** 53), checkpoint, decisions, store } = this.#options;
         const grants = this.#tools.map(({ name, marks }) => ({
-            name, read: marks.read === true, approve: marks.approve === true, ask: Object.values(marks).some(mark => typeof mark === 'function'),
+            name, read: marks.read === true, approve: marks.approve === true, plan: this.#plan, ask: Object.values(marks).some(mark => typeof mark === 'function'),
         }));
         const spans = engine.lend(HEAD + script + TAIL, json(input), JSON.stringify(grants), checkpoint, decisions);
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
@@ -244,10 +259,22 @@ export class Run {
         for (const name in FLAGS) view.setUint8(profile + FLAGS[name][0], this.#flags[name] ? 1 : 0);
         return profile;
     }
+
     /** Give the script to the engine. Returns the handle of the run. */
     launch(...args) { return this.#engine.call('hb_start_profile_with_context', ...args); }
 
+    /** No tool starts after the end of its run. */
+    #retract() {
+        for (const state of this.#early) {
+            state.over = true;
+            this.#writes.delete(state.call);
+            if (this.#handle && !this.#engine.broken) this.#engine.call('hb_unsend', this.#handle, state.call);
+        }
+        this.#early.clear();
+    }
+
     release() {
+        this.#retract();
         this.#engine.runs.delete(this.#id);
         if (this.#handle && !this.#engine.broken) this.#engine.call('hb_release', this.#handle);
         this.#handle = 0n;
@@ -255,6 +282,7 @@ export class Run {
 
     /** Another run needs the room of this one, which is over time but has not noticed yet. */
     evict() {
+        this.#retract();
         this.#record = this.#text();
         this.release();
     }
@@ -272,26 +300,54 @@ export class Run {
         };
         // Without room for another promise the engine throws into the script, and the tool must not run.
         if (this.#failure || this.#open >= this.#limits.pendingCalls) return reply(LATER, 0, 0);
-        const { run, marks } = this.#tools[tool];
+        const state = { started: false };
         let read = false;
         try {
             const values = JSON.parse(args);
-            read = says(marks.read, values);
-            const value = this.#stored ? this.#stored.then(() => run(...values)) : run(...values);
+            read = says(this.#tools[tool].marks.read, values);
+            const work = () => this.#work(this.#tools[tool], values, read, state, args);
+            const value = this.#stored ? this.#stored.then(work) : work();
             if (typeof value?.then !== 'function') return reply(RESOLVE, ...this.#lend(value));
-            const call = this.#begin(read);
+            const call = state.call = this.#begin(read || this.#plan);
+            if (!state.started) this.#early.add(state);
             const arrive = settled => {
-                this.#arrived.push({ call, ...settled });
+                this.#arrived.push({ call, state, ...settled });
                 this.#wake();
             };
             Promise.resolve(value).then(value => arrive({ value }), error => arrive({ error, failed: true }));
             reply(STARTED, 0, call);
         } catch (error) {
             const text = this.#explain(error);
-            // Nobody knows whether the tool did its work, so the call stays open and nothing more arrives.
-            if (text === undefined) reply(STARTED, 0, this.#begin(true));
+            // If the tool has started, nobody knows whether it did its work. Then the call stays open and nothing more arrives.
+            if (text === undefined) state.started ? reply(STARTED, 0, this.#begin(true)) : reply(LATER, 0, 0);
             else reply(FAIL, ...this.#engine.lend(text));
         }
+    }
+
+    /** A call of a tool between the two hooks of the host. A write of a plan gets a made-up answer instead. */
+    #work({ name, run, preview }, args, read, state, text) {
+        const { before, after } = this.#options;
+        if (this.#plan && !read) return preview(...args);
+        // The hooks get arguments of their own, so that the tool always gets the ones in the record.
+        const call = () => ({ tool: name, args: JSON.parse(text), read });
+        const tell = answer => { if (after) this.#chain(() => after({ ...call(), ...answer })); };
+        const go = () => {
+            if (state.over) throw new Error('the run has ended');
+            state.started = true;
+            if (this.#early.delete(state)) this.#wake();
+            let value;
+            try {
+                value = run(...args);
+            } catch (error) {
+                tell({ error });
+                throw error;
+            }
+            if (typeof value?.then !== 'function') tell({ value });
+            else if (after) value.then(value => tell({ value }), error => tell({ error }));
+            return value;
+        };
+        const allowed = before?.(call());
+        return typeof allowed?.then === 'function' ? allowed.then(go) : go();
     }
 
     /** The number of a call that the script waits for. */
@@ -313,9 +369,11 @@ export class Run {
     }
 
     /** The host's store gets one text after the other, and a tool starts only after its call is stored. */
-    store(text) {
+    store(text) { this.#chain(() => this.#options.store(text)); }
+
+    #chain(work) {
         try {
-            const { store } = this.#options, stored = this.#stored ? this.#stored.then(() => store(text)) : store(text);
+            const stored = this.#stored ? this.#stored.then(work) : work();
             if (typeof stored?.then !== 'function') return;
             const done = Promise.resolve(stored).then(() => { if (this.#stored === done) this.#stored = undefined; }, error => {
                 this.#failure ??= { error };
@@ -379,23 +437,29 @@ export class Run {
 
     /** After a failure, writes that are still open may tell what became of them. Then the error gets what the next run needs. */
     async close(error) {
+        this.#retract();
         while (this.#writes.size && !this.expired && !this.#options.signal?.aborted) {
             if (!this.#arrived.length) await this.#arrival();
             for (const settled of this.#arrived.splice(0)) this.#reply(settled);
         }
         await this.stored();
-        const checkpoint = this.#text();
-        if (!checkpoint) return;
-        if (JSON.parse(checkpoint.slice(0, checkpoint.indexOf('\n'))).lost) {
-            error.warning = 'No run can go on from this one: its calls and answers took more than checkpointBytes.';
-        } else {
+        const checkpoint = this.#checkpoint();
+        if (checkpoint) {
             // It holds data and can be forged, so it stays out of logs.
             Object.defineProperty(error, 'checkpoint', { value: checkpoint });
             error.pending = this.#engine.pending(checkpoint);
+        } else if (checkpoint === null) {
+            error.warning = 'No run can go on from this one: its calls and answers took more than checkpointBytes.';
         }
     }
 
-    /** Resolves when the host's store has everything, or has failed. */
+    /** The text for the next run. Empty if the host has it, and null if it got too long. */
+    #checkpoint() {
+        const text = this.#text();
+        return text && JSON.parse(text.slice(0, text.indexOf('\n'))).lost ? null : text;
+    }
+
+    /** Resolves when `store` and `after` are done, or one of them has failed. */
     async stored() { while (this.#stored && !this.#failure) await this.#stored.catch(() => {}); }
 
     #stop() {
@@ -421,9 +485,10 @@ export class Run {
         }
     }
 
-    #reply({ call, value, error, failed }) {
+    #reply({ call, state, value, error, failed }) {
         this.#open--;
         this.#writes.delete(call);
+        this.#early.delete(state);
         try {
             if (!failed) {
                 const now = Math.trunc(this.#options.now ?? Date.now());
@@ -438,6 +503,7 @@ export class Run {
         }
         const text = this.#explain(error);
         if (text !== undefined) this.#engine.call('hb_fail', this.#handle, call, ...this.#engine.lend(text));
+        else if (!state.started) this.#engine.call('hb_unsend', this.#handle, call);
     }
 
     #next(read = true) {
@@ -511,12 +577,18 @@ export class Sandbox {
 
     run(script, options = {}) { return this.#use(options, run => run.complete(script)); }
 
+    /**
+     * A dry run: reads are real, and writes only go into the list `writes`. A run from the `checkpoint` of the plan sends
+     * the ones that you approve, and stops before any other.
+     */
+    plan(script, options = {}) { return this.#use(options, run => run.complete(script), true); }
+
     names(script, { tools } = {}) { return this.#use({ tools }, run => run.read(script)); }
 
-    async #use(options, work) {
+    async #use(options, work, plan) {
         // A tool can start another run. That one waits until the module has left the stack.
         if (this.#engine?.busy) await null;
-        const run = new Run(this.#ready(), this.#limits, this.#flags, options);
+        const run = new Run(this.#ready(), this.#limits, this.#flags, options, plan);
         try {
             return await work(run);
         } finally {

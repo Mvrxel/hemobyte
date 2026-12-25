@@ -330,6 +330,132 @@ export function checkpointCases(hemobyte) {
         }
     },
 
+    async 'a plan lists the writes of a script, and exactly the approved ones go out'() {
+        for (const wait of [0, 1]) {
+            const sent = [], reads = [], answer = value => wait ? sleep(wait, value) : value;
+            const box = new Sandbox(), tools = {
+                orders: { read: true, run: () => (reads.push('orders'), answer([1, 2, 3])) },
+                status: { read: true, run: id => (reads.push(id), answer(sent.length ? 'changed' : 'open')) },
+                refund: { run: order => (sent.push(order), answer({ receipt: sent.length })), preview: ({ id }) => answer({ receipt: `for ${id}` }) },
+                close: { approve: true, run: id => (sent.push(id), answer(true)) },
+            };
+            const script = `const out = [];
+                for (const id of await orders()) if (await status(id) === 'open') out.push(await refund({ id, at: Date.now(), key: Math.random() }), await close(id, Date.now()));
+                return out`;
+            const plan = await box.plan(script, { tools });
+            same(plan.writes.map(({ tool, args, reason }) => [tool, args[0].id ?? args[0], reason]),
+                [1, 2, 3].flatMap(id => [['refund', id, 'approval'], ['close', id, 'approval']]));
+            same([plan.value.slice(0, 3), sent.length, reads.length], [[{ receipt: 'for 1' }, null, { receipt: 'for 2' }], 0, 4]);
+            await sleep(3);
+            // A plan can wait as JSON. The script sees the reads that the person saw, also after its first write.
+            const { checkpoint, writes } = JSON.parse(JSON.stringify(plan)), ids = writes.map(({ id }) => id);
+            same(await box.run(script, { tools, checkpoint, approve: ids }), [1, 2, 3].flatMap(id => [{ receipt: 2 * id - 1 }, true]));
+            same([sent, reads.length], [writes.map(({ args }) => args[0]), 4]);
+            // Without one approval the run waits for it, after everything before.
+            sent.length = 0;
+            const half = await box.run(script, { tools, checkpoint, approve: ids.filter(id => id !== ids[2]) }).catch(error => error);
+            same([half.code, half.pending.map(({ id }) => id), sent.length], ['paused', [ids[2]], 2]);
+            same((await box.run(script, { tools, checkpoint: half.checkpoint, approve: [ids[2]] })).length, 6);
+            same(sent, writes.map(({ args }) => args[0]));
+        }
+    },
+
+    async 'a run from a plan stops before a write that is not in it'() {
+        const sent = [], box = new Sandbox(), send = (...call) => (sent.push(call), { id: 41 + sent.length });
+        const tools = { create: { run: name => send('create', name), preview: () => ({ id: 'new' }) }, link: id => send('link', id) };
+        const script = "const { id } = await create('a'); return await link(id)";
+        const plan = await box.plan(script, { tools });
+        same(plan.writes.map(({ tool, args }) => [tool, args]), [['create', ['a']], ['link', ['new']]]);
+        const first = await box.run(script, { tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) }).catch(error => error);
+        same([first.code, first.pending.map(({ args }) => args), sent], ['paused', [[42]], [['create', 'a']]]);
+        same(await box.run(script, { tools, checkpoint: first.checkpoint, approve: [first.pending[0].id] }), { id: 43 });
+        same(sent, [['create', 'a'], ['link', 42]]);
+        // This holds for a corrected script too.
+        const other = await box.run("await create('a'); await create('b')", { tools, checkpoint: first.checkpoint }).catch(error => error);
+        same([other.code, other.pending.map(({ args }) => args).includes('b'), sent.length], ['paused', false, 2]);
+        same(other.pending.some(({ args }) => args[0] === 'b'), true);
+        await fails(box.plan('return 1', { store() {} }), { name: 'TypeError' });
+    },
+
+    async 'a script that fails in a plan gives no plan'() {
+        const sent = [], box = new Sandbox(), tools = { create: name => (sent.push(name), { id: 7 }) };
+        const error = await box.plan("const made = await create('a'); await create(made.id)", { tools }).catch(error => error);
+        same([error instanceof ScriptError, error.code, error.pending.map(({ args }) => args), sent], [true, 'script', [['a']], []]);
+        const plan = await box.plan("await create('a'); await create('b')", { tools, checkpoint: error.checkpoint });
+        same(plan.writes.map(({ args }) => args), [['a'], ['b']]);
+        // A new plan lists what was approved before as well.
+        const again = await box.plan("await create('b'); await create('a')", { tools, checkpoint: plan.checkpoint, approve: [plan.writes[0].id] });
+        same(again.writes.map(({ args }) => args), [['b'], ['a']]);
+        same((await box.run("await create('a')", { tools, checkpoint: again.checkpoint }).catch(error => error)).code, 'paused');
+        const less = await box.plan("await create('b')", { tools, checkpoint: plan.checkpoint, approve: [plan.writes[0].id] });
+        same((await box.run("await create('a')", { tools, checkpoint: less.checkpoint }).catch(error => error)).code, 'paused');
+        // A plan without writes allows none.
+        const { checkpoint: before } = await box.run('null.x', { tools }).catch(error => error);
+        for (const options of [{}, { checkpoint: before }, { checkpoint: plan.checkpoint }]) {
+            const none = await box.plan('return 1', { tools, ...options });
+            same([none.writes, (await box.run("await create('a')", { tools, checkpoint: none.checkpoint }).catch(error => error)).code, sent], [[], 'paused', []]);
+        }
+        // A plan can follow a run that has made some writes.
+        const half = await box.run("await create('a'); null.x", { tools }).catch(error => error);
+        same((await box.plan("await create('a'); await create('b'); return 1", { tools, checkpoint: half.checkpoint })).writes.map(({ args }) => args), [['b']]);
+        await fails(box.plan("await create('c')", { tools, checkpoint: half.checkpoint }), { code: 'different_write' });
+        same(sent, ['a']);
+        await fails(new Sandbox({ checkpointBytes: 60 }).plan("await create('a')", { tools }), { code: 'checkpoint_limit' });
+    },
+
+    async 'the host sees each call before and after its tool'() {
+        for (const wait of [0, 1]) {
+            const seen = [], box = new Sandbox(), later = value => wait ? sleep(wait, value) : value;
+            const tools = {
+                find: { read: true, run: id => (seen.push(['find', id]), later({ id })) },
+                pay: order => { seen.push(['pay', order.cents]); if (order.cents > 9) throw new ToolError('too much'); return later('paid'); },
+            };
+            const before = call => { seen.push(['before', call.tool, call.read]); if (call.tool === 'pay') { if (call.args[0].cents === 7) throw new ToolError('Ann said no'); call.args[0].cents = 1000; } return later(); };
+            const after = ({ tool, args, value, error }) => { seen.push(['after', tool, value ?? error.message]); return later(); };
+            const script = `await find(1); const out = [];
+                for (const cents of [5, 7, 10]) try { out.push(await pay({ cents })) } catch (e) { out.push(e.message) }
+                return out`;
+            same(await box.run(script, { tools, before, after }), ['paid', 'Ann said no', 'too much']);
+            same(seen, [['before', 'find', true], ['find', 1], ['after', 'find', { id: 1 }], ['before', 'pay', false], ['pay', 5], ['after', 'pay', 'paid'],
+                ['before', 'pay', false], ['before', 'pay', false], ['pay', 10], ['after', 'pay', 'too much']]);
+            // Nothing tells the host about writes that only go into a plan, or about calls that a run repeats.
+            seen.length = 0;
+            const plan = await box.plan("await find(1); await pay({ cents: 5 })", { tools, before, after });
+            same(seen.map(([what, tool]) => what + tool), ['beforefind', 'find1', 'afterfind']);
+            await box.run("await find(1); await pay({ cents: 5 })", { tools, before, after, checkpoint: plan.checkpoint, approve: [plan.writes[0].id] });
+            same(seen.slice(3).map(([what, tool]) => what + tool), ['beforepay', 'pay5', 'afterpay']);
+        }
+    },
+
+    async 'a hook that fails ends the run, and the record stays true'() {
+        for (const wait of [0, 1]) {
+            const box = new Sandbox(), sent = [], bug = async () => { await sleep(wait); throw new Error('bug'); }, hook = wait ? bug : () => { throw new Error('bug') };
+            const tools = { pay: id => (sent.push(id), 'paid') }, options = { tools, store: undefined };
+            const early = await box.run('try { await pay(1) } catch {}', { ...options, before: hook }).catch(error => error);
+            // No tool got the call, so there is nothing to ask, and the next run makes it.
+            same([early.code, early.cause.message, early.pending, sent], ['host', 'bug', [], []]);
+            same([await box.run('return await pay(1)', { tools, checkpoint: early.checkpoint }), sent], ['paid', [1]]);
+            const late = await box.run('try { await pay(2); await pay(3) } catch {}', { ...options, after: hook }).catch(error => error);
+            same([late.code, late.cause.message, late.pending], ['host', 'bug', []]);
+            const count = sent.length;
+            same([await box.run('return await pay(2)', { tools, checkpoint: late.checkpoint }), sent.length], ['paid', count]);
+        }
+        // Nobody has agreed when the time is over, so the tool never runs.
+        const box = new Sandbox(), sent = [], gate = Promise.withResolvers(), tools = { pay: id => { sent.push(id) } };
+        for (const [script, code] of [['await pay(1)', 'timeout'], ['pay(1); null.x', 'script'], ['pay(1); return 1', 'timeout']]) {
+            const { code: got, pending } = await box.run(script, { tools, before: () => gate.promise, timeoutMs: 30 }).then(() => ({}), error => error);
+            same([got, pending], [code, []], script);
+        }
+        // A script that forgets to await its last call still makes it.
+        for (const options of [{ before: () => sleep(5) }, { store: () => sleep(5) }]) {
+            const made = [];
+            same([await box.run('pay(1); return 2', { tools: { pay: id => { made.push(id) } }, ...options }), made], [2, [1]]);
+        }
+        gate.resolve();
+        await sleep(5);
+        same(sent, []);
+    },
+
     async 'the store of the host has a call before its tool starts'() {
         for (const wait of [0, 1]) {
             const lines = [], seen = [], pay = id => (seen.push(lines.join('').includes(`"args":[${id}]`)), { receipt: id });

@@ -50,6 +50,8 @@ export type Tool = ToolFunction | {
     read?: boolean | ((...args: any[]) => boolean);
     /** A person has to agree to the call before it goes out. */
     approve?: boolean | ((...args: any[]) => boolean);
+    /** The answer of a write in `Sandbox.plan`, where `run` is not called. Must not change anything. `null` by default. */
+    preview?: ToolFunction;
 };
 
 /** A call that was made, or that a script tried to make. */
@@ -62,6 +64,11 @@ export interface Call {
 export interface PendingCall extends Call {
     id: string;
     reason: 'approval' | 'unknown';
+}
+
+/** A call that a tool gets. */
+export interface ToolCall extends Call {
+    read: boolean;
 }
 
 export interface RunOptions {
@@ -89,6 +96,20 @@ export interface RunOptions {
     skip?: string[];
     /** Gets the record of the run in pieces, each call before its tool starts. Then the error has no `checkpoint`. */
     store?: (text: string) => void | Promise<void>;
+    /** Runs before each call of a tool, which waits for it. A `ToolError` rejects the call, and the tool does not run. */
+    before?: (call: ToolCall) => unknown;
+    /** Runs after each call of a tool, with what it returned or threw. */
+    after?: (call: ToolCall & { value?: any; error?: any }) => unknown;
+}
+
+/** What a script would do. Plain data. */
+export interface Plan {
+    /** The writes in the order of the calls. */
+    writes: PendingCall[];
+    /** What the script returned, computed from made-up answers. */
+    value: any;
+    /** For `run`, together with the ids of the approved writes in `approve`. */
+    checkpoint: string;
 }
 
 export class Sandbox {
@@ -101,6 +122,11 @@ export class Sandbox {
      * names while it runs.
      */
     names(script: string, options?: Pick<RunOptions, 'tools'>): Promise<{ tools: string[]; globals: string[] }>;
+    /**
+     * A dry run: reads are real, and writes only go into the plan. A run from the checkpoint of the plan sends the writes
+     * that you approve, and pauses at any other. Rejects like `run` if the script fails.
+     */
+    plan(script: string, options?: Omit<RunOptions, 'store'>): Promise<Plan>;
     /** The calls of a checkpoint that need a decision. */
     pending(checkpoint: string): PendingCall[];
 }

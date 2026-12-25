@@ -132,6 +132,71 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.box.run('return 1', tools, checkpoint='{}')
 
+    async def test_a_plan_and_a_run_that_makes_exactly_its_writes(self):
+        sent, read = [], []
+
+        def create(name):
+            sent.append(name)
+            return {'id': len(sent)}
+        tools = {'find': Tool(lambda: read.append(1) or ['a', 'b'], read=True), 'create': Tool(create, preview=lambda name: {'id': 'new ' + name}),
+                 'link': lambda id: sent.append(id)}
+        script = 'const out = []; for (const name of await find()) out.push((await create(name)).id); return out'
+        plan = await self.box.plan(script, tools)
+        self.assertEqual(([(w['args'], w['reason']) for w in plan.writes], plan.value, sent), ([(['a'], 'approval'), (['b'], 'approval')], ['new a', 'new b'], []))
+        self.assertEqual(await self.box.run(script, tools, checkpoint=plan.checkpoint, approve=[w['id'] for w in plan.writes]), [1, 2])
+        self.assertEqual((sent, read), (['a', 'b'], [1]))
+        script = 'await link((await create("c")).id)'
+        plan = await self.box.plan(script, tools)
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run(script, tools, checkpoint=plan.checkpoint, approve=[w['id'] for w in plan.writes])
+        self.assertEqual((caught.exception.code, caught.exception.pending[0]['args'], sent[2:]), ('paused', [3], ['c']))
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.plan('(await link(1)).x', tools)
+        self.assertEqual((caught.exception.code, len(caught.exception.pending), len(sent)), ('script', 1, 3))
+
+    async def test_hooks_run_around_each_call_of_a_tool(self):
+        seen = []
+
+        def pay(cents):
+            seen.append(cents)
+            return 'paid'
+
+        async def before(call):
+            await asyncio.sleep(0)
+            seen.append(('before', call['tool'], call['read'], list(call['args'])))
+            if call['args'] == [7]:
+                raise ToolError('Ann said no')
+            if call['args'] == [8]:
+                raise OSError('bug')
+            call['args'][0] = 1000
+
+        def after(call):
+            seen.append(('after', call.get('value')))
+            if call['value'] is None:
+                raise OSError('late bug')
+        script = 'const out = []; for (const n of input) try { out.push(await pay(n)) } catch (e) { out.push(e.message) } return out'
+        self.assertEqual(await self.box.run(script, {'pay': pay}, [5, 7], before=before, after=after), ['paid', 'Ann said no'])
+        self.assertEqual(seen, [('before', 'pay', False, [5]), 5, ('after', 'paid'), ('before', 'pay', False, [7])])
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run(script, {'pay': pay}, [8], before=before)
+        e = caught.exception
+        self.assertEqual((e.code, str(e.__cause__), e.pending, seen[4:]), ('host', 'bug', [], [('before', 'pay', False, [8])]))
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run(script, {'pay': lambda n: None}, [1, 2], after=after)
+        e = caught.exception
+        self.assertEqual((e.code, str(e.__cause__), e.pending, e.checkpoint.count('"answer"')), ('host', 'late bug', [], 1))
+        gate, count, tools = asyncio.Event(), len(seen), {'pay': pay, 'find': Tool(lambda: 1, read=True)}
+        pull = 'pay(1); await find(); '
+        for script, code in (('await pay(1)', 'timeout'), ('pay(1); null.x', 'script'), (pull + 'null.x', 'script'), (pull + 'return 1', 'timeout')):
+            with self.assertRaises(ScriptError) as caught:
+                await self.box.run(script, tools, before=lambda call: None if call['read'] else gate.wait(), seconds=0.05)
+            self.assertEqual((caught.exception.code, caught.exception.pending), (code, []))
+        gate.set()
+        await asyncio.sleep(0.01)
+        self.assertEqual(len(seen), count)
+        self.assertEqual(await self.box.run(pull + 'return 1', tools, before=lambda call: None if call['read'] else later(1)), 1)
+        self.assertEqual(seen[count:], [1])
+
     async def test_the_store_has_a_call_before_its_tool_and_keeps_a_good_run(self):
         record = []
 

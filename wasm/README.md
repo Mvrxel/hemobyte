@@ -18,7 +18,7 @@ const result = await sandbox.run(`
 });
 ```
 
-Complete programs: [Node](examples/node.mjs) and a [Worker](examples/worker/index.js). The same import works in both.
+Complete programs: [Node](examples/node.mjs), [fix, continue and plan](examples/resume.mjs), and a [Worker](examples/worker/index.js). The same import works in both.
 
 ## How a run works
 
@@ -32,7 +32,7 @@ Complete programs: [Node](examples/node.mjs) and a [Worker](examples/worker/inde
 |---|---|
 | The script throws, or its source has an error | rejects with a `ScriptError` with `code` `script`, `line` and `column` |
 | A tool throws a `ToolError` | goes on. The script's call rejects with an `Error` that has the same message |
-| A tool, `log` or `store` throws anything else | rejects with a `ScriptError` with `code` `host` and the exception as `cause`. The script cannot catch it |
+| A tool, a hook, `log` or `store` throws anything else | rejects with a `ScriptError` with `code` `host` and the exception as `cause`. The script cannot catch it |
 | The script reaches a limit | rejects with a `ScriptError` with `code` `steps`, `memory`, `call_limit` or `timeout` |
 | The script waits for a promise that nothing will settle | rejects with a `ScriptError` with `code` `stalled` |
 | `signal` is aborted | rejects with a `ScriptError` with `code` `aborted` and the signal's reason as `cause` |
@@ -103,6 +103,46 @@ await sandbox.names('const user = await find(input.id); if (user.age > Math.PI) 
 `names` reads the script without running it. `tools` has the names of your tools that the script uses, and `globals` all other names that it uses and does not declare itself, both in alphabetical order. Show them to a person who approves the script. Or look in `globals` for names that do not exist here, such as `fetch`, and ask the model for another script. `input`, `undefined`, `NaN` and `Infinity` are left out. An error in the source rejects with the same `ScriptError` as `run`.
 
 **The list is a hint, no security check.** A script can reach a tool without writing its name, as in `eval('rem' + 'ove(1)')` or `globalThis['rem' + 'ove'](1)`, and `names` cannot know that. Check a call when it happens, in the tool.
+
+## Plan first, then apply
+
+**`plan` runs a script without its writes.** Reads are real. Each write goes into a list instead of to your tool, and a person can look at the list before anything happens:
+
+```js
+const plan = await sandbox.plan(script, { input, tools });
+// plan.writes: [{ id: '2-5d1c07ab', tool: 'refund', args: [{ id: 17, cents: 500 }], reason: 'approval' }]
+if (await askPerson(plan.writes)) {
+    await sandbox.run(script, { input, tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) });
+}
+```
+
+**The second run makes exactly the approved writes.** Reads return the answers from the plan, because the person decided on the basis of those. If the script wants a write that is not in the plan, it is not sent, and the run ends with the code `paused`. `error.pending` then has the new write, and you go on from `error.checkpoint` in the same way. `plan` is plain data, so you can store it as JSON until the person answers.
+
+In a plan, a write answers `null`. A script that uses the answer needs something better, so give the tool a `preview`, which must not change anything:
+
+```js
+const tools = { createIssue: { run: createIssue, preview: ({ title }) => ({ id: 'new', title }) } };
+```
+
+A later write that contains the made-up `id` gets the real one when the plan is applied. That is another write than the one in the plan, so the run asks again.
+
+**A script that fails gives no plan**, because its list may be incomplete. `plan` rejects with the same error as `run`, and `error.pending` has the writes up to that point. Correct the script and call `plan` again with `error.checkpoint`.
+
+## Look at each call
+
+```js
+await sandbox.run(script, {
+    input, tools,
+    before: async ({ tool, args, read }) => { if (!read && !await allowed(tool, args)) throw new ToolError('not allowed'); },
+    after: ({ tool, args, value, error }) => audit.log(tool, args, error ?? value),
+});
+```
+
+`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run**, and the script can catch the error. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
+
+Any other exception in a hook ends the run with the code `host`. The record stays right: after a failed `before` the call counts as not made, and after a failed `after` as made.
+
+If the run ends while `before` still waits, for example because time is up, the tool never runs. To wait longer than `timeoutMs` for a person, use `approve` or `plan`.
 
 ## Limits
 
