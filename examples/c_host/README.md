@@ -190,3 +190,14 @@ taskmap_RunOptions options = {.limits = hb_default_policy(), .exact_integers = t
 Pass `&options` last to `hb_start_with_options`, `hb_start_task_with_options` or `hb_prepare_task_with_options`. Prepared programs keep the setting for every run. The original APIs keep the usual JavaScript rounding behavior.
 
 The option rejects numeric magnitudes above 9,007,199,254,740,991 in input, tool arguments, replies (including rejections) and results. It checks incoming JSON tokens before rounding and outgoing JS numbers before dispatch. An unsafe argument raises `RangeError` without queuing a call. An unsafe reply consumes its ticket and fails the run. Send large IDs as strings: `"9007199254740993"` survives unchanged. Fractions still use JS floating-point arithmetic.
+
+## Build for WebAssembly
+
+```sh
+tools/wasm.sh             # writes build/hemobyte.wasm
+node tests/wasm/test.mjs
+```
+
+The module exports the same functions as the library and imports nothing. The [test](../../tests/wasm/test.mjs) contains a small host in JavaScript, which starts a run, reads its events and answers its calls. Then it runs hostile scripts in one instance and checks that the next script still works.
+
+**If a call into the module throws, drop the instance.** The script that caused it can leave memory in any state. No script we tried does that with `native_depth` up to 100. Higher values can overflow the stack of the JavaScript engine around the module, which is about 1 MB in V8, also in Node.
