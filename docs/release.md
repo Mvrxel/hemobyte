@@ -16,7 +16,7 @@ It builds an instrumented engine, runs the tuning set once on it, and builds the
 | `--pgo use=PROFILE` | Tells Clang which functions and branches run often |
 | Linker order file | Places the functions that most programs run next to each other |
 | Four LLVM options | Keep the interpreter loop's own state in registers |
-| A second link | Puts the loop's dispatch block inside one cache line |
+| [`tools/align.py`](../tools/align.py) | Lays the interpreter loop out in 64-byte lines of code |
 
 The CPU target stays Blood's default, `x86-64-v3`. The script ignores every `BLOOD_*` variable in your environment, so none of them can change the flags.
 
@@ -67,25 +67,33 @@ On the benchmark machine they make the tuning set 1.019 times as fast (1.014 to 
 
 **Judge them together and by time.** With only the first two, `float` took 11% longer although it ran fewer instructions. They depend on the shape of the loop, so after a large change to it, compare with a build whose `CODEGEN` list in `tools/release.py` is empty. A profile stays valid when the list changes, because training does not use it.
 
-## The dispatch block must fit in one cache line
+## The interpreter loop is laid out in cache lines
 
-Every bytecode instruction goes through the same 51 bytes or so, which read the next instruction and jump to its case. If they cross from one 64-byte line of code into the next, every instruction pays for it. These builds have identical instructions and differ only in where the interpreter loop starts:
+The processor reads code in 64-byte lines, and each time the loop runs on from one line into the next costs it about a cycle. How often that happens depends on where each piece of code falls, so a change to one case of the loop used to make unrelated programs up to 13% slower. Adding BigInt cases moved the 24 bytes that store an integer result across the end of a line. Over half of the bytecode instructions in `short-loop` go through those bytes, and none of them runs the new code.
 
-| Offset of the block in its line | `int` | `crypto` | `navier-stokes` | `throw-spread` | `typed-matrix` |
-|---|---|---|---|---|---|
-| 6 bytes, inside one line | 31.1 ms | 98 ms | 565 ms | 108 ms | 89 ms |
-| 22 bytes | 36.8 ms | 113 ms | 604 ms | 106 ms | 87 ms |
-| 38 bytes | 36.8 ms | 112 ms | 615 ms | 106 ms | 91 ms |
-| 54 bytes | 33.8 ms | 115 ms | 636 ms | 111 ms | 86 ms |
+These builds run the same number of instructions in `short-loop`, within 0.1%:
 
-These are medians of 11 interleaved timings. Programs that stay in the interpreter loop take 7% to 18% longer when the block crosses a line. `throw-spread` and `typed-matrix` leave it all the time and do not depend on its place.
+| Build | Lines run into | `short-loop` | `crypto` |
+|---|---|---|---|
+| `4767035`, before the BigInt cases | 31M | 52.6 ms | 96.9 ms |
+| `f8cdd6f`, with them | 43M | 58.2 ms | 104.3 ms |
+| `f8cdd6f`, the whole loop moved by 3 bytes | 27M | 53.0 ms | 97.6 ms |
+| `f8cdd6f`, the block that picks the next case across two lines | 68M | 63.4 ms | 109.2 ms |
 
-So a change that adds a few bytes above that block can look much slower than it is, or faster. The script removes this chance. After the link, [`tools/align.py`](../tools/align.py) finds the block in the machine code and links again, which takes a fraction of a second, with padding before the loop that puts the block in the middle of a line. It then reads the block's address from the finished program.
+The script removes this chance. Link-time optimization stops at assembly, and [`tools/align.py`](../tools/align.py) starts a new line after each jump of the loop that is always taken. Each piece of code then keeps its place in its lines whatever happens to the others. A block that at least five jumps lead to, such as the one that picks the next case, also gets a new line if it would run over the end of one. The padding makes the loop 24 KB long instead of 16 KB.
 
-It fails if the loop has no such block or more than one, for example after `-disable-tail-duplicate` is dropped. Then decide which blocks need a line of their own and change the step.
+To see whether this survives a change, 0 to 52 bytes that never run were inserted at five places in the loop. The table has the fastest and slowest of the five builds, each a median of 9 interleaved timings:
+
+| What starts a line | `short-loop` | `crypto` | `typed-array` |
+|---|---|---|---|
+| Only the block that picks the next case | 54.9 to 59.3 ms | 96.5 to 103.1 ms | 59.8 to 61.8 ms |
+| Every block that five jumps lead to | 52.3 to 55.5 ms | 91.6 to 97.5 ms | 57.8 to 60.1 ms |
+| Every piece of code after a jump, as the script does | 50.0 to 52.6 ms | 91.2 to 96.9 ms | 58.5 to 59.2 ms |
+
+The step fails if the loop has no shared block that jumps to the cases, or more than one, for example after `-disable-tail-duplicate` is dropped. Then decide which blocks need a line of their own and change the step.
 
 An ordinary build has no such step. Two of them can differ by this effect alone, so compare release builds before you blame a change to the interpreter loop.
 
 ## Blood has no option for the linker settings
 
-The script gives Blood a small `clang-19` wrapper through `BLOOD_CC`. The wrapper passes compile steps through unchanged, adds the order file and the four LLVM options to the link, where full link-time optimization generates the machine code, and then runs the second link. It must be called `clang-19`, because Blood decides from the name whether a compiler supports link-time optimization and profiles.
+The script gives Blood a small `clang-19` wrapper through `BLOOD_CC`. The wrapper passes compile steps through unchanged, adds the order file and the four LLVM options to the link, where full link-time optimization generates the code, and hands its assembly to `tools/align.py`, which links the program. It must be called `clang-19`, because Blood decides from the name whether a compiler supports link-time optimization and profiles.

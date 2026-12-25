@@ -60,15 +60,16 @@ def order(counts):
 
 
 def linker(directory, functions):
-    """Write a clang-19 that also passes the linker an order file and CODEGEN, because Blood has no options for them, and
-    then links again to align the interpreter loop."""
+    """Write a clang-19 that also passes the linker an order file and CODEGEN, because Blood has no options for them. It
+    stops the link at assembly, which align.py completes and links."""
     extra = [f'-Wl,--symbol-ordering-file={functions}', '-Wl,--no-warn-symbol-ordering', *(f'-Wl,-mllvm,{o}' for o in CODEGEN)]
     script = directory / 'clang-19'
-    align = shlex.join([sys.executable, str(ROOT / 'tools' / 'align.py'), str(directory / 'program.o'), str(functions)])
+    program = directory / 'program'
+    align = shlex.join([sys.executable, str(ROOT / 'tools' / 'align.py'), f'{program}.lto.s'])
     script.write_text('#!/bin/sh\n'
                       'for a; do case $a in -c|--version|-v|-dump*|-print*|-E|"-###") exec /usr/bin/clang-19 "$@";; esac; done\n'
                       f'set -- "$@" {shlex.join(extra)}\n'
-                      f'/usr/bin/clang-19 "$@" -Wl,--lto-obj-path={shlex.quote(str(directory / "program.o"))} || exit\n'
+                      f'/usr/bin/clang-19 "$@" -Wl,--lto-emit-asm -o {shlex.quote(str(program))} || exit\n'
                       f'exec {align} "$@"\n')
     script.chmod(0o755)
     return str(script)
