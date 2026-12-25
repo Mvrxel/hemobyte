@@ -12,6 +12,8 @@ build/c-invoices < examples/c_host/invoices.mjs
 build/c-invoices --task < examples/task_map/invoices.json
 ```
 
+For a faster library, replace the `blood build` line with `python3 tools/release.py --entry hemobyte-c -o build/libhemobyte.so`. That takes a few minutes, because it [trains the library first](../../docs/release.md#the-c-library-needs-a-profile-of-its-own).
+
 `hb_start_task` takes a JSON module map instead of the single source passed to `hb_start`. The [invoice task](../task_map/invoices.json) names the entry file and export. It imports a grouping helper statically, then loads its reporter with `import()` after the first tool reply. Both commands above produce the same trace. Input and grants stay separate from the map.
 
 By default the manifest can use up to 65,536 encoded bytes, 32 files and 32,768 UTF-8 bytes of module text in total. Each key is a canonical relative path of up to 128 ASCII letters, digits, `_`, `-`, `.` and `/`. Use `./` and `../` relative to the importing file, or an exact key. The loader has no filesystem or network fallback. The export name takes 1 to 64 UTF-8 bytes.

@@ -188,8 +188,8 @@ In code mode a host runs a script that an agent wrote, once, in a fresh sandbox.
 ```sh
 tools/references.sh quickjs quickjs-fast quickjs-ng-fast            # once
 bench/codemode/build.sh build/codemode references                   # once
-python3 tools/release.py -o build/hemobyte                          # its profile also fits the hosts
-bench/codemode/build.sh build/codemode hemobyte build/hemobyte.profdata
+python3 tools/release.py -o build/hemobyte                          # for the profile of the Blood host
+bench/codemode/build.sh build/codemode hemobyte build/hemobyte.profdata    # trains the C library itself
 
 python3 tools/codemode.py run \
     --engine qjs=build/codemode/qjs --engine qjs-ng=build/codemode/qjs-ng \
@@ -201,8 +201,8 @@ python3 tools/codemode.py check --engine qjs=build/codemode/qjs --engine hb-c=bu
 |---|---|
 | `qjs`, `qjs-ng` | The references, linked into a C host with the options, profile and link settings of the [fast builds](references.md#the-fast-builds-are-the-fastest-we-measured) |
 | `hb-c` | The [C API](../examples/c_host/README.md), built as its README says |
-| `hb-c-fast` | The same with full LTO and the profile of the release build |
-| `hb` | `hb.AgentRun` from a Blood program, with those options too. The difference from `hb-c-fast` is what the C adapter costs. |
+| `hb-c-fast` | The [release build](release.md#the-c-library-needs-a-profile-of-its-own) of the same library: full LTO and a profile of its own |
+| `hb` | `hb.AgentRun` from a Blood program, with full LTO and the profile of the shell. Clang drops that profile for 342 functions, so the difference from `hb-c-fast` is more than what the C adapter costs. |
 
 **Every run gets a new VM and a script text that no run had before**, so nothing can reuse compiled code. Add `-p` to a host, as in `--engine 'hb-kept=build/codemode/hb -p'`, to prepare a realm once. Then `qjs` keeps its runtime and makes a new context for each run, `hb` copies an `AgentProgram` that imports the new script, and `hb-c` copies a prepared program that evaluates it. Report those on their own rows.
 

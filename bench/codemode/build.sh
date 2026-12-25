@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # usage: bench/codemode/build.sh OUT references        the QuickJS hosts, from the profiles of the fast references
-#        bench/codemode/build.sh OUT hemobyte PROFILE  the hemobyte hosts of this checkout. PROFILE is what tools/release.py
-#                                                      wrote beside the shell.main it built from the same source.
+#        bench/codemode/build.sh OUT hemobyte PROFILE  the hemobyte hosts of this checkout. PROFILE is what tools/release.py wrote beside
+#                                                      the shell.main it built from the same source. Only the Blood host uses it.
 # Run from the repository root. See docs/benchmark.md.
 set -euo pipefail
 out=$(realpath -m "$1") host=$PWD/bench/codemode/host
@@ -21,12 +21,11 @@ references)
     ;;
 hemobyte)
     profile=$(realpath "$3")
-    # hb-c is what examples/c_host/README.md says to build, and hb-c-fast is the same library with the options of a release.
+    mkdir -p "$out"/{hb-c,hb-c-fast}.lib
+    # hb-c is what examples/c_host/README.md says to build, and hb-c-fast is the release build of the same library.
+    blood build --release hemobyte-c --emit cdylib --emit-header "$out/hb-c.lib/hemobyte.h" -o "$out/hb-c.lib/libhemobyte.so"
+    python3 tools/release.py --entry hemobyte-c -o "$out/hb-c-fast.lib/libhemobyte.so"
     for name in hb-c hb-c-fast; do
-        options=()
-        [[ $name == hb-c ]] || options=(--lto full --pgo "use=$profile")
-        mkdir -p "$out/$name.lib"
-        blood build --release "${options[@]}" hemobyte-c --emit cdylib --emit-header "$out/$name.lib/hemobyte.h" -o "$out/$name.lib/libhemobyte.so"
         clang-19 "${flags[@]}" "-I$out/$name.lib" "$host"/{main,hb}.c "-L$out/$name.lib" -lhemobyte -lpthread "-Wl,-rpath,\$ORIGIN/$name.lib" -o "$out/$name"
     done
     # The Blood host is no part of the product, so it gets a workspace of its own.

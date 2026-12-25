@@ -36,7 +36,7 @@ To build again from the same tree without training, name the profile:
 python3 tools/release.py --profile build/hemobyte.profdata
 ```
 
-**The script stops if anything in the JSON file has changed**, and names what did. It also stops if Clang reports a stale function. Clang's own check is not enough: it compares only the shape of a function's control flow, and it accepted an old profile after we added a comparison to the interpreter loop.
+**The script stops if anything in the JSON file has changed**, and names what did. It also stops if Clang reports a stale function, or if the profile has no counts for the interpreter loop or the collector. Clang's own check is not enough: it compares only the shape of a function's control flow, and it accepted an old profile after we added a comparison to the interpreter loop.
 
 ## Training uses only the tuning set
 
@@ -51,6 +51,20 @@ It leaves out `context`. That workload starts worker threads, and their timing c
 Only one training can run at a time. If one is killed, delete that directory.
 
 **The binary depends on where your checkout is.** Two checkouts at different paths gave the same counts but different binaries, because Blood puts a hash of the path into the names of seven functions. Builds without a profile differ too. Build in the same directory to get the same bytes.
+
+## The C library needs a profile of its own
+
+```sh
+python3 tools/release.py --entry hemobyte-c -o build/libhemobyte.so    # writes build/hemobyte.h too
+```
+
+This trains an instrumented library on the same workloads and checks the same answers. [`tools/run_library.py`](../tools/run_library.py) runs each program as global code, as the shell does.
+
+**The profile of the shell does not fit the library, although both contain the same engine.** Clang dropped its counts for 412 functions, among them the interpreter loop (`window`) and the collector (`sweep` and `trace`). Their LLVM code is identical in both programs. But Blood groups functions into modules, and the loop had 16 neighbors in the library and 40 in the shell. Clang optimizes each module a little before it places its counters, so the loop's control flow no longer matched.
+
+With its own profile the library takes 6.8% less time (6.5% to 7.0%) over the 12 tuning scripts of [code mode](benchmark.md#code-mode-agents-scripts-through-the-embedding-api), from 1.6% on `dashboard` to 10.1% on `logs`, and 7% less peak memory. None of those scripts trains it. Each side was built at 8 places in memory and timed in 80 interleaved rounds, in an orb and not on the benchmark machine.
+
+The library has full link-time optimization and its profile, but not the linker settings below. Those were measured only on the shell.
 
 ## Four LLVM options keep the interpreter loop in registers
 
@@ -96,4 +110,4 @@ An ordinary build has no such step. Two of them can differ by this effect alone,
 
 ## Blood has no option for the linker settings
 
-The script gives Blood a small `clang-19` wrapper through `BLOOD_CC`. The wrapper passes compile steps through unchanged, adds the order file and the four LLVM options to the link, where full link-time optimization generates the code, and hands its assembly to `tools/align.py`, which links the program. It must be called `clang-19`, because Blood decides from the name whether a compiler supports link-time optimization and profiles.
+For a shell, the script gives Blood a small `clang-19` wrapper through `BLOOD_CC`. The wrapper passes compile steps through unchanged, adds the order file and the four LLVM options to the link, where full link-time optimization generates the code, and hands its assembly to `tools/align.py`, which links the program. It must be called `clang-19`, because Blood decides from the name whether a compiler supports link-time optimization and profiles.
