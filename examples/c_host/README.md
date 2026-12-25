@@ -44,7 +44,9 @@ except ScriptError as e:
     feedback = f'{e.message} on line {e.line}'
 ```
 
-The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run and reaches your code, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output and must not raise. Scripts see the current time unless you pass `epoch_ms`.
+The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run with a `ScriptError` whose `code` is `host` and whose `__cause__` is that exception, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output. Scripts see the current time unless you pass `epoch_ms`, and other random numbers in each run unless you pass `seed`.
+
+The error of a failed run has a `checkpoint`. Pass it to `run` with the corrected script, and [no write happens twice](#continue-a-run-from-its-record). Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person.
 
 Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
 
@@ -144,6 +146,44 @@ Use either promises or plain values for a tool, never both. `await` accepts both
 `Started` saves the way through `hb_next`: begin the work in the function, and call `hb_reply` or `hb_fail` with your number when it is done. Take a new number from 2^31 to 2^32 − 1 for each call of a run. Count the open ones, because a call above `pending_calls` throws in the script only after your function has returned.
 
 The function runs on the VM's thread, inside `hb_start...` or `hb_reply`, and the script waits for it. Return `Later` for slow work. **Do not call `hb_*` with this run or its program from it, and do not leave it with `longjmp` or a C++ exception.**
+
+## Continue a run from its record
+
+A run that fails halfway may already have written something. Every run records its calls and their answers, and a later run with a corrected script goes on from there:
+
+```c
+const char tools[] = "[{\"name\":\"find\",\"read\":true},\"refund\",{\"name\":\"pay\",\"approve\":true}]";
+uint64_t run = hb_start_profile_with_context(source, len, input, input_len, tools, tools_len, &profile, &context);
+/* ... hb_next and hb_reply as usual, until the run has failed ... */
+context.checkpoint_len = hb_checkpoint(run, buffer, sizeof buffer);   /* larger than the buffer: nothing was copied */
+context.checkpoint = buffer;
+hb_release(run);
+run = hb_start_profile_with_context(fixed, fixed_len, input, input_len, tools, tools_len, &profile, &context);
+```
+
+**The second run does not repeat a write.** [The rules](../../docs/checkpoint.md) say which calls go out again and what your tools have to do. These failure codes belong to it:
+
+| Code | Meaning |
+| --- | --- |
+| `different_write` | The script leaves out or changes a write that was made. The payload is an object with `message`, `made`, `tried` and `hint` |
+| `unknown_write` | A write has no answer, so nobody knows whether it happened. No script ran |
+| `checkpoint` | The checkpoint or the decisions cannot be used. No script ran |
+| `checkpoint_limit` | A call waits for a person, but the record took more than `checkpoint_bytes` |
+| `tool_answer` | Your `answer` function gave something that is not JSON, in a run from a checkpoint |
+
+`Paused` ends a run in which nothing can go on before a person has agreed to a call. `hb_pending` lists the calls that need you, as an array of `{"id","tool","args","reason"}`. The reason is `approval` or `unknown`. It works after a failure too. Pass your decisions as `decisions` in the context of the next start:
+
+```json
+{"approve": ["3-09b840c0"], "answers": {"5-1f0c9a2e": {"value": {"receipt": 7}}, "6-77d1b0c4": {"error": "Ann said no"}}, "skip": []}
+```
+
+`approve` sends a call, also one with an unknown outcome. `answers` gives the script an answer without sending it. `skip` names made writes that the script may leave out.
+
+A tool with `"ask":true` lets your `mark` function decide for each call. It returns 1 for a read, 2 for a call that needs a person, and 0 for any other write. A tool whose first call in a run answers with `Return` or `Throw` keeps doing so. If a run from a checkpoint can call such a tool for the first time, say `"plain":true`.
+
+**Set `store` to survive a crash of your process.** It gets the record in pieces, and it has each call before you do. Append them to a file, and the file is the checkpoint. Then `hb_checkpoint` has nothing.
+
+`hb_reply` and `hb_fail` also accept one answer for each open call after the end of the script, so that the record knows about a write that was still on its way. `pending_calls` counts the calls that you have, not the ones that wait for a person. The seed and the clock come from the checkpoint. `checkpoint_bytes` in the profile bounds the record, 8 MiB by default.
 
 ## Read the console and stop a run
 

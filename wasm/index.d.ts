@@ -17,6 +17,8 @@ export interface Limits {
     sourceBytes?: number;
     /** The input or one answer as JSON. */
     jsonBytes?: number;
+    /** The record of the calls. A run that needs more goes on, but no other can continue it. */
+    checkpointBytes?: number;
 }
 
 export interface SandboxOptions extends Limits {
@@ -39,16 +41,37 @@ export interface SandboxOptions extends Limits {
 }
 
 /** Gets copies of the script's arguments. The script gets a promise of what it returns. */
-export type Tool = (...args: any[]) => unknown;
+export type ToolFunction = (...args: any[]) => unknown;
+
+/** A function, or a function with what the sandbox should know about its calls. */
+export type Tool = ToolFunction | {
+    run: ToolFunction;
+    /** The call changes nothing, so it may go out twice. False by default, which makes it a write. */
+    read?: boolean | ((...args: any[]) => boolean);
+    /** A person has to agree to the call before it goes out. */
+    approve?: boolean | ((...args: any[]) => boolean);
+};
+
+/** A call that was made, or that a script tried to make. */
+export interface Call {
+    tool: string;
+    args: any[];
+}
+
+/** A call that needs a decision: a person has to agree, or nobody knows whether it happened. */
+export interface PendingCall extends Call {
+    id: string;
+    reason: 'approval' | 'unknown';
+}
 
 export interface RunOptions {
     /** What the script sees as `input`, copied as JSON. */
     input?: unknown;
-    /** Functions that the script can call by name. */
+    /** What the script can call, by name. */
     tools?: Record<string, Tool>;
     /** Gets every line that the script prints with `console`. */
     log?: (line: string, stream: 'stdout' | 'stderr') => void;
-    /** Ends the run with the signal's reason. */
+    /** Ends the run. The reason of the signal is the `cause` of the error. */
     signal?: AbortSignal;
     /** How long the run may take, including the time in which it waits. 5000 by default. */
     timeoutMs?: number;
@@ -56,6 +79,16 @@ export interface RunOptions {
     now?: number;
     /** Makes `Math.random` repeat its numbers. */
     seed?: number | bigint;
+    /** The `checkpoint` of an earlier error, or what `store` got. The script may be another one. */
+    checkpoint?: string;
+    /** Ids of pending calls that go out now. */
+    approve?: string[];
+    /** Answers for pending calls that do not go out, by id. */
+    answers?: Record<string, { value: unknown } | { error: string }>;
+    /** Ids of writes that were made, but that the script may leave out or replace. They stay made. */
+    skip?: string[];
+    /** Gets the record of the run in pieces, each call before its tool starts. Then the error has no `checkpoint`. */
+    store?: (text: string) => void | Promise<void>;
 }
 
 export class Sandbox {
@@ -68,15 +101,31 @@ export class Sandbox {
      * names while it runs.
      */
     names(script: string, options?: Pick<RunOptions, 'tools'>): Promise<{ tools: string[]; globals: string[] }>;
+    /** The calls of a checkpoint that need a decision. */
+    pending(checkpoint: string): PendingCall[];
 }
 
 /** A tool throws it to let its call fail in the script. Any other exception ends the run. */
 export class ToolError extends Error {}
 
-/** The script failed or reached a limit. */
+/** The script failed, reached a limit, was stopped by your code or waits for a person. */
 export class ScriptError extends Error {
-    readonly code: 'script' | 'steps' | 'memory' | 'call_limit' | 'stalled' | 'timeout';
+    /** After `host` and `aborted`, `cause` is what your code threw or the reason of the signal. */
+    readonly code: 'script' | 'steps' | 'memory' | 'call_limit' | 'stalled' | 'timeout' | 'host' | 'aborted' | 'paused'
+        | 'different_write' | 'unknown_write' | 'checkpoint_limit';
     /** Where, counted from 1, or 0 if that is unknown. */
     readonly line: number;
     readonly column: number;
+    /** What `run` needs to go on from here. Holds all arguments and answers. Not enumerable, so logs leave it out. */
+    readonly checkpoint?: string;
+    /** The calls of the checkpoint that need a decision. */
+    readonly pending?: PendingCall[];
+    /** Why there is no checkpoint. */
+    readonly warning?: string;
+    /** For `different_write`: the writes that were made and that this script has not repeated. */
+    readonly made?: (Call & { id: string })[];
+    /** For `different_write`: the first other call of the script, or null if it ended without one. */
+    readonly tried?: Call | null;
+    /** For `different_write`: how your code can allow it. The message for the model does not say this. */
+    readonly hint?: string;
 }

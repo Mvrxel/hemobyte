@@ -1,0 +1,365 @@
+// What a run from a checkpoint has to do, in Node and in workerd like cases.mjs.
+import { fails, same, sleep } from './check.mjs';
+
+const EARLY = Date.UTC(2026, 0, 5);
+
+/** Runs with fixed tools. `run` returns how the script ended and rejects only for a mistake of the host. */
+const runs = ({ Sandbox, ScriptError }) => ({ tools, ...limits }) => {
+    const box = new Sandbox(limits);
+    return { box, run: async (script, options) => {
+        try {
+            return { status: 'done', value: await box.run(script, { tools, ...options }), pending: [] };
+        } catch (error) {
+            if (!(error instanceof ScriptError)) throw error;
+            const { checkpoint, pending } = error;
+            return { status: error.code === 'paused' ? 'paused' : 'failed', error, checkpoint, pending };
+        }
+    } };
+};
+
+/** A bank whose refunds are real. */
+function bank(createRuntime, { refund, ...options } = {}) {
+    const paid = [], reads = [];
+    const pay = ({ id, amount, ...rest }) => (paid.push({ id, amount, ...rest }), { receipt: paid.length });
+    const tools = {
+        listTickets: { read: true, run: project => (reads.push(project), [{ id: 17, cents: 500 }, { id: 18, cents: 250 }]) },
+        refund: { run: refund ? (...args) => refund(pay, ...args) : pay },
+        payOut: { approve: true, run: pay },
+    };
+    return { paid, reads, runtime: createRuntime({ tools, ...options }) };
+}
+
+export function checkpointCases(hemobyte) {
+    const { Sandbox, ScriptError, ToolError } = hemobyte, createRuntime = runs(hemobyte);
+    return {
+    async 'a corrected script goes on without repeating a write'() {
+        for (const later of [false, true]) {
+            const { runtime, paid, reads } = bank(createRuntime, later ? { refund: async (pay, order) => (await sleep(1), pay(order)) } : {});
+            const script = end => `const tickets = await listTickets(input);
+                for (const { id, cents } of tickets) await refund({ id, amount: cents, at: Date.now(), key: Math.random() });
+                ${end}`;
+            const first = await runtime.run(script('return tickets.lenght.toFixed()'), { input: 'web', now: EARLY });
+            same([first.status, first.error.code, first.error.line, first.pending], ['failed', 'script', 3, []]);
+            same([paid.length, reads.length], [2, 1]);
+            const second = await runtime.run(script('return tickets.length'), { input: 'web', checkpoint: first.checkpoint });
+            same(second, { status: 'done', value: 2, pending: [] });
+            same([paid.length, reads.length, paid[0].at], [2, 1, EARLY]);
+            const more = await runtime.run(script('return [await refund({ id: 19, amount: 1 }), Date.now()]'), { input: 'web', checkpoint: first.checkpoint, now: EARLY + 1000 });
+            same([more.status, more.value], ['done', [{ receipt: 3 }, EARLY + 1000]]);
+        }
+    },
+
+    async 'another write than the one that was made stops the run'() {
+        const { runtime, paid } = bank(createRuntime);
+        const script = (amount, rest = '') => `const [ticket] = await listTickets();\nconst done = await refund({ id: ticket.id, amount: ${amount} });\n${rest}`;
+        const first = await runtime.run(script(500, 'done.missing.field'));
+        for (const [other, tried, line, column] of [
+            [script(400), { tool: 'refund', args: [{ id: 17, amount: 400 }] }, 2, 26],
+            [`try { await refund({ id: 17, amount: 400 }) } catch {} return 1`, { tool: 'refund', args: [{ id: 17, amount: 400 }] }, 1, 19],
+            ['return 1', null, 0, 0],
+        ]) {
+            const { status, error, checkpoint, pending } = await runtime.run(other, { checkpoint: first.checkpoint });
+            same([status, error instanceof ScriptError, error.code, error.line, error.column], ['failed', true, 'different_write', line, column], other);
+            const [{ id }] = error.made;
+            same([error.made, error.tried, pending], [[{ id, tool: 'refund', args: [{ id: 17, amount: 500 }] }], tried, []]);
+            for (const text of tried ? ['refund({"id":17,"amount":500})', 'refund({"id":17,"amount":400})'] : ['refund({"id":17,"amount":500})']) same(error.message.includes(text), true, error.message);
+            same([error.message.includes('skip'), error.hint.includes('skip'), error.hint.includes(id)], [false, true, true]);
+            same(checkpoint, first.checkpoint);
+        }
+        // The order of the members of an object does not make another call.
+        same((await runtime.run('return await refund({ amount: 500, id: 17 })', { checkpoint: first.checkpoint })).value, { receipt: 1 });
+        same(paid.length, 1);
+        // An error of the script itself comes first.
+        same((await runtime.run('null.x', { checkpoint: first.checkpoint })).error.code, 'script');
+    },
+
+    async 'the host can allow a script to leave out one write that was made'() {
+        const { runtime, paid } = bank(createRuntime);
+        const first = await runtime.run('await refund({ id: 17, amount: 500 }); await refund({ id: 18, amount: 1 }); null.x');
+        const run = (script, options) => runtime.run(script, { checkpoint: first.checkpoint, ...options });
+        const { error, checkpoint } = await run('await listTickets(); return await refund({ id: 17, amount: 400 })');
+        same(error.made.map(({ args }) => args[0].id), [17, 18]);
+        // A call keeps its id in every later checkpoint.
+        same(error.made.map(({ id }) => id), (await run('return 1')).error.made.map(({ id }) => id));
+        // One allowance covers one write.
+        const one = await run('return await refund({ id: 17, amount: 400 })', { checkpoint, skip: [error.made[0].id] });
+        same([one.status, one.error.made.map(({ args }) => args[0].id), paid.length], ['failed', [18], 2]);
+        // It stays in the checkpoint, and a write that the script still makes is not sent twice.
+        const both = await runtime.run('await refund({ id: 17, amount: 500 }); await refund({ id: 18, amount: 1 }); return await refund({ id: 17, amount: 400 })', { checkpoint: one.checkpoint });
+        same([both.status, both.value, paid.length], ['done', { receipt: 3 }, 3]);
+        const other = await runtime.run('await refund({ id: 18, amount: 1 }); return await refund({ id: 17, amount: 300 })', { checkpoint: one.checkpoint });
+        same([other.status, paid.length], ['done', 4]);
+        for (const skip of [[1], ['1'], 1]) await fails(run('return 1', { skip }), { name: 'TypeError', message: /skip is not|write that was made/ });
+    },
+
+    async 'a write that did nothing may change, and the same call goes out again'() {
+        let refuse = true;
+        const { runtime, paid } = bank(createRuntime, { refund: (pay, order) => {
+            if (refuse) throw new ToolError('invalid id');
+            return pay(order);
+        } });
+        const first = await runtime.run('await refund({ id: "17", amount: 5 })');
+        same([first.status, first.error.message, first.pending], ['failed', 'Error: invalid id', []]);
+        refuse = false;
+        same((await runtime.run('return await refund({ id: 17, amount: 5 })', { checkpoint: first.checkpoint })).status, 'done');
+        same((await runtime.run('return 1', { checkpoint: first.checkpoint })).status, 'done');
+        same((await runtime.run('return await refund({ id: "17", amount: 5 })', { checkpoint: first.checkpoint })).status, 'done');
+        same(paid.map(({ id }) => id), [17, '17']);
+        // With a made write after the answer, the way to that write stays the same.
+        refuse = true;
+        const script = end => `try { await refund({ id: 1, amount: 5 }) } catch (e) { await payOut({ id: 2, amount: 5, why: e.message }) } ${end}`;
+        const waits = await runtime.run(script('null.x'));
+        const made = await runtime.run(script('null.x'), { checkpoint: waits.checkpoint, approve: waits.pending.map(({ id }) => id) });
+        same([made.status, made.error.code], ['failed', 'script']);
+        refuse = false;
+        same((await runtime.run(script('return 1'), { checkpoint: made.checkpoint })).status, 'done');
+        same(paid.slice(2), [{ id: 2, amount: 5, why: 'invalid id' }]);
+    },
+
+    async 'a failure in a group of writes can be tried again'() {
+        let refuse = true;
+        const { runtime, paid } = bank(createRuntime, { refund: async (pay, order) => {
+            await sleep(order.id);
+            if (order.id === 2 && refuse) throw new ToolError('busy');
+            return pay(order);
+        } });
+        const script = 'return (await Promise.all([1, 2, 3].map(id => refund({ id, amount: 1 })))).length';
+        const first = await runtime.run(script);
+        // The run waits for the third write, although the script has failed.
+        same([first.status, first.pending, paid.map(({ id }) => id)], ['failed', [], [1, 3]]);
+        refuse = false;
+        const second = await runtime.run(script, { checkpoint: first.checkpoint });
+        same([second.status, second.value, paid.map(({ id }) => id)], ['done', 3, [1, 3, 2]]);
+    },
+
+    async 'equal calls keep their own answers when one of them failed'() {
+        let calls = 0;
+        const { runtime, paid } = bank(createRuntime, { refund: async (pay, order) => {
+            const fail = order.id === 5 && ++calls === 1;
+            await sleep(fail ? 30 : 1);
+            if (fail) throw new ToolError('busy');
+            return pay(order);
+        } });
+        const script = `const twice = [refund({ id: 5 }), refund({ id: 5 }).then(({ receipt }) => refund({ id: 6, receipt }))];
+            await Promise.allSettled(twice);
+            return (await Promise.all(twice)).length`;
+        const first = await runtime.run(script);
+        same([first.status, paid.map(({ id }) => id)], ['failed', [5, 6]]);
+        const second = await runtime.run(script, { checkpoint: first.checkpoint });
+        same([second.status, second.value, paid.map(({ id }) => id)], ['done', 2, [5, 6, 5]]);
+    },
+
+    async 'a call that was one too many fails again if a write came after it'() {
+        const { runtime, paid } = bank(createRuntime, { pendingCalls: 2, refund: async (pay, order) => (await sleep(1), pay(order)) });
+        const script = end => `const all = await Promise.all([1, 2, 3].map(id => { try { return refund({ id }) } catch (e) { return e.name } }));
+            await refund({ id: 4, all }); ${end}`;
+        const first = await runtime.run(script('null.x'));
+        const second = await runtime.run(script('return all'), { checkpoint: first.checkpoint });
+        same([second.status, second.value, paid.map(({ id }) => id)], ['done', [{ receipt: 1 }, { receipt: 2 }, 'RangeError'], [1, 2, 4]]);
+    },
+
+    async 'the host decides about a write with an unknown outcome'() {
+        for (const later of [false, true]) {
+            let fail = true;
+            const lost = pay => { if (fail) throw new TypeError('connection lost'); return pay({ id: 7, amount: 7 }) };
+            const { runtime, paid } = bank(createRuntime, { refund: later ? async (...args) => (await sleep(1), lost(...args)) : lost });
+            const script = 'try { return await refund({ id: 7 }) } catch (e) { return e.message }';
+            const first = await runtime.run(script);
+            same([first.status, first.error.code, first.error.cause.message], ['failed', 'host', 'connection lost']);
+            const [{ id }] = first.pending;
+            same(first.pending, [{ id, tool: 'refund', args: [{ id: 7 }], reason: 'unknown' }]);
+            const { checkpoint } = first, asked = await runtime.run(script, { checkpoint });
+            same([asked.status, asked.error.code, asked.pending, asked.checkpoint], ['failed', 'unknown_write', first.pending, checkpoint]);
+            fail = false;
+            same((await runtime.run(script, { checkpoint, answers: { [id]: { value: { receipt: 'x' } } } })).value, { receipt: 'x' });
+            same((await runtime.run(script, { checkpoint, answers: { [id]: { error: 'it never arrived' } } })).value, 'it never arrived');
+            same(paid.length, 0);
+            same((await runtime.run(script, { checkpoint, approve: [id] })).value, { receipt: 1 });
+            same(paid.length, 1);
+        }
+    },
+
+    async 'a write that answers after the end of the script is known'() {
+        const { runtime, paid } = bank(createRuntime, { refund: async (pay, order) => (await sleep(5), pay(order)) });
+        const first = await runtime.run('refund({ id: 1 }); null.x');
+        same([first.error.code, first.pending, paid.length], ['script', [], 1]);
+        same([(await runtime.run('return await refund({ id: 1 })', { checkpoint: first.checkpoint })).value, paid.length], [{ receipt: 1 }, 1]);
+    },
+
+    async 'a write that is still on its way when time runs out is unknown'() {
+        const { runtime } = bank(createRuntime, { refund: () => sleep(200) });
+        const { status, error, pending } = await runtime.run('await refund({ id: 1 })', { timeoutMs: 20 });
+        same([status, error.code, pending.map(({ reason }) => reason)], ['failed', 'timeout', ['unknown']]);
+        const loop = await runtime.run('refund({ id: 1 }); for (;;);', { timeoutMs: 20 });
+        same([loop.status, loop.error.code, loop.pending.length], ['failed', 'timeout', 1]);
+        const control = new AbortController();
+        setTimeout(() => control.abort(new Error('enough')), 5);
+        const stopped = await runtime.run('await refund({ id: 1 })', { signal: control.signal });
+        same([stopped.status, stopped.error.code, stopped.error.cause.message, stopped.pending.length], ['failed', 'aborted', 'enough', 1]);
+    },
+
+    async 'a run pauses until a person has approved exactly its calls'() {
+        const { runtime, paid, reads } = bank(createRuntime);
+        const script = amount => `const all = [payOut({ id: 1, amount: ${amount} }), payOut({ id: 2, amount: 5 }), listTickets()];
+            return (await Promise.allSettled(all)).map(r => r.reason?.message ?? r.value)`;
+        const first = await runtime.run(script(5));
+        same([first.status, paid.length, reads.length], ['paused', 0, 1]);
+        same(first.pending.map(({ args, reason }) => [args[0].id, reason]), [[1, 'approval'], [2, 'approval']]);
+        const [one, two] = first.pending.map(({ id }) => id), resume = (script, options, checkpoint = first.checkpoint) => runtime.run(script, { checkpoint, ...options });
+        same((await resume(script(5))).pending, first.pending);
+        const half = await resume(script(5), { approve: [one] });
+        same([half.status, half.pending.map(({ args }) => args[0].id), paid.map(({ id }) => id)], ['paused', [2], [1]]);
+        const refused = await resume(script(5), { answers: { [half.pending[0].id]: { error: 'Ann said no' } } }, half.checkpoint);
+        same([refused.status, refused.value, paid.length], ['done', [{ receipt: 1 }, 'Ann said no', [{ id: 17, cents: 500 }, { id: 18, cents: 250 }]], 1]);
+        // An approval is for the exact call.
+        const other = await resume(script(6), { approve: [one, two] });
+        same([other.status, other.pending.map(({ args }) => args[0]), paid.slice(1)], ['paused', [{ id: 1, amount: 6 }], [{ id: 2, amount: 5 }]]);
+        // A call that waited was never made, so a corrected script may drop it.
+        same((await resume('return 1')).status, 'done');
+        same(reads.length, 1);
+        // A script that does not wait for its answer waits for the person all the same.
+        same((await runtime.run('payOut({ id: 3 }); return 1')).status, 'paused');
+        // An id is good for its call, also if another checkpoint has a call in the same place.
+        const [strange] = (await runtime.run('payOut({ id: 9 })')).pending;
+        same(strange.id.split('-')[0], one.split('-')[0]);
+        for (const approve of [[1], ['1'], [strange.id], [other.pending[0].id], 'x']) await fails(resume('return 1', { approve }), { name: 'TypeError' });
+    },
+
+    async 'a later checkpoint still has every write that was made'() {
+        const { runtime, paid, reads } = bank(createRuntime);
+        const first = await runtime.run('await refund({ id: 1, amount: 1 }); await refund({ id: 2, amount: 2 }); null.x');
+        // This one does something new and fails before it reaches the second write.
+        const second = await runtime.run('await listTickets(); await refund({ id: 1, amount: 1 }); null.y', { checkpoint: first.checkpoint });
+        same([second.status, reads.length], ['failed', 1]);
+        const third = await runtime.run('await refund({ id: 1, amount: 1 }); return await refund({ id: 2, amount: 3 })', { checkpoint: second.checkpoint });
+        same([third.error.code, third.error.made.map(({ args }) => args[0].id)], ['different_write', [2]]);
+        const done = await runtime.run('await listTickets(); await refund({ id: 1, amount: 1 }); return await refund({ id: 2, amount: 2 })', { checkpoint: second.checkpoint });
+        same([done.value, paid.length, reads.length], [{ receipt: 2 }, 2, 1]);
+        // The ids in an error are those of the checkpoint beside it.
+        const skipped = await runtime.run('return await refund({ id: 9, amount: 9 })', { checkpoint: third.checkpoint, skip: third.error.made.map(({ id }) => id) });
+        same([skipped.error.made.map(({ args }) => args[0].id)], [[1]]);
+    },
+
+    async 'a later checkpoint still has the decisions that the script did not reach'() {
+        const { runtime, paid } = bank(createRuntime);
+        const script = end => `const all = await Promise.allSettled([payOut({ id: 1 }), payOut({ id: 2 })]); ${end}; return all.map(r => r.value ?? r.reason.message)`;
+        const first = await runtime.run(script(''));
+        const [one, two] = first.pending.map(({ id }) => id);
+        // This one does something new, and never makes the two calls.
+        const second = await runtime.run('await listTickets(); null.x', { checkpoint: first.checkpoint, approve: [one], answers: { [two]: { error: 'Ann said no' } } });
+        same([second.status, second.pending, paid.length], ['failed', [], 0]);
+        const third = await runtime.run(script(''), { checkpoint: second.checkpoint });
+        same([third.status, third.value, paid.length], ['done', [{ receipt: 1 }, 'Ann said no'], 1]);
+    },
+
+    async 'an approval covers one attempt'() {
+        let refuse = true;
+        const shop = createRuntime({ tools: { pay: { approve: true, run: () => { if (refuse) throw new ToolError('no money'); return 'paid' } } } });
+        const first = await shop.run('return await pay(1)');
+        const second = await shop.run('return await pay(1)', { checkpoint: first.checkpoint, approve: [first.pending[0].id] });
+        same([second.status, second.error.message, second.pending], ['failed', 'Error: no money', []]);
+        refuse = false;
+        const third = await shop.run('return await pay(1)', { checkpoint: second.checkpoint });
+        same([third.status, third.pending.length], ['paused', 1]);
+        same((await shop.run('return await pay(1)', { checkpoint: third.checkpoint, approve: [third.pending[0].id] })).value, 'paid');
+    },
+
+    async 'the clock stands still until every write is repeated'() {
+        const { runtime, paid } = bank(createRuntime);
+        const first = await runtime.run('await refund({ at: Date.now() }); null.x', { now: EARLY });
+        const second = await runtime.run('await listTickets(); await refund({ at: Date.now() }); await listTickets(); return Date.now()', { checkpoint: first.checkpoint });
+        same([second.status, second.value > EARLY + 1e6, paid.length], ['done', true, 1]);
+    },
+
+    async 'a read never tells less than the writes before it'() {
+        let open = true;
+        const reads = [], runtime = createRuntime({ tools: {
+            get: { read: true, run: id => (reads.push(id), open ? 'open' : 'closed') },
+            close: { run: async () => { await sleep(1); open = false; return true } },
+        } });
+        // The first script reads before the close and beside it.
+        const first = await runtime.run('await get(1); const it = close(1); await get(1); await it; null.x');
+        same([first.status, reads.length], ['failed', 2]);
+        const fixed = await runtime.run('await close(1); return await get(1)', { checkpoint: first.checkpoint });
+        same([fixed.value, reads.length], ['closed', 3]);
+        const again = await runtime.run('const before = await get(1), it = close(1), beside = await get(1); await it; return [before, beside]', { checkpoint: first.checkpoint });
+        same([again.value, reads.length], [['open', 'open'], 3]);
+    },
+
+    async 'a damaged checkpoint starts no script'() {
+        const { runtime, paid, reads } = bank(createRuntime);
+        const { checkpoint } = await runtime.run('await refund({ id: 1 }); null.x');
+        const cut = checkpoint.split('\n').slice(1).join('\n');
+        for (const [text, message] of [[checkpoint.replace('"version":1', '"version":2'), /version 2.*version 1/], [cut, /first line/], ['x', /not what a run wrote/],
+            ['\n', /empty/], [checkpoint.replace('"id":1', '"id":0'), /damaged/], [checkpoint + '{"step":"sent","id":7}', /damaged/]]) {
+            await fails(runtime.run('await listTickets()', { checkpoint: text }), { name: 'TypeError', message }, text);
+        }
+        await fails(runtime.run('return 1', { checkpoint: { checkpoint } }), { name: 'TypeError', message: /string/ });
+        same([paid.length, reads.length], [1, 0]);
+        // A store may write the JSON of a line in another way.
+        const other = checkpoint.trim().split('\n').map(line => JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(line)).sort()))).join('\n');
+        same((await runtime.run('return await refund({ id: 1 })', { checkpoint: other })).value, { receipt: 1 });
+    },
+
+    async 'a run whose record gets too long goes on without it'() {
+        const { runtime, paid } = bank(createRuntime, { checkpointBytes: 2 ** 20 });
+        const script = end => `for (let id = 0; id < 12; id++) await refund({ id, note: "x".repeat(1e5) }); ${end}`;
+        const { error } = await runtime.run(script('null.x'));
+        same([error.code, error.checkpoint, error.pending, /checkpointBytes/.test(error.warning), paid.length], ['script', undefined, undefined, true, 12]);
+        same((await runtime.run(script('return 1'))).value, 1);
+        // Then no call can wait for a person either.
+        const waits = await runtime.run(script('await payOut(1)'));
+        same([waits.status, /person/.test(waits.error.message), waits.error.code], ['failed', true, 'checkpoint_limit']);
+    },
+
+    async 'a tool can say for each call whether it is a read'() {
+        const sent = [], http = {
+            run: async ({ method, url }) => (await sleep(1), sent.push(method + url), sent.length),
+            read: ({ method }) => method === 'GET', approve: ({ method }) => method === 'DELETE',
+        };
+        const { run } = createRuntime({ tools: { http } });
+        const script = (get, end) => `const all = [await http({ method: "GET", url: "${get}" }), await http({ method: "POST", url: "/a" })]; ${end}; return all`;
+        const first = await run(script('/a', 'null.x'));
+        same((await run(script('/b', ''), { checkpoint: first.checkpoint })).value, [3, 2]);
+        same((await run('return 1', { checkpoint: first.checkpoint })).error.code, 'different_write');
+        const waits = await run('await http({ method: "DELETE", url: "/a" })');
+        same([waits.status, sent], ['paused', ['GET/a', 'POST/a', 'GET/b']]);
+        for (const read of [async () => false, () => undefined, () => { throw new Error('bug') }]) {
+            const { error } = await createRuntime({ tools: { http: { ...http, read } } }).run('await http({ method: "POST", url: "/x" })');
+            same([error.code, sent.length], ['host', 3]);
+        }
+    },
+
+    async 'the store of the host has a call before its tool starts'() {
+        for (const wait of [0, 1]) {
+            const lines = [], seen = [], pay = id => (seen.push(lines.join('').includes(`"args":[${id}]`)), { receipt: id });
+            const store = text => { if (!wait) lines.push(text); else return sleep(wait).then(() => { lines.push(text) }); };
+            const { box, run } = createRuntime({ tools: { pay, ask: { approve: true, run: pay } } });
+            const first = await run('await pay(1); await pay(2); null.x', { store });
+            same([first.error.code, first.checkpoint, seen], ['script', undefined, [true, true]]);
+            // As after a crash in the middle of the second call.
+            const cut = lines.join('').split('\n').filter(line => !line.startsWith('{"step":"answer","id":2')).join('\n');
+            same(box.pending(cut).map(({ args, reason }) => [args, reason]), [[[2], 'unknown']]);
+            const answers = { [box.pending(cut)[0].id]: { value: 'yes' } };
+            lines.splice(0, lines.length, cut);
+            const second = await run('return [await pay(1), await pay(2), await pay(3), await ask(4)]', { checkpoint: cut, answers, store });
+            same([second.status, seen], ['paused', [true, true, true]]);
+            const approve = box.pending(lines.join('')).map(({ id }) => id);
+            same((await run('return [await pay(1), await pay(2), await pay(3), await ask(4)]', { checkpoint: lines.join(''), approve, store })).value,
+                [{ receipt: 1 }, 'yes', { receipt: 3 }, { receipt: 4 }]);
+            same(seen, [true, true, true, true]);
+        }
+        // Also after a run that ended well, and beyond the limit for what hemobyte keeps.
+        const lines = [], { run } = createRuntime({ tools: { pay: id => ({ receipt: id, note: 'x'.repeat(500) }) }, checkpointBytes: 100 });
+        same((await run('return (await pay(1)).receipt', { store: text => { lines.push(text); } })).value, 1);
+        same((await createRuntime({ tools: { pay: () => 0 } }).run('return (await pay(1)).receipt', { checkpoint: lines.join('') })).value, 1);
+        const late = await createRuntime({ tools: { pay: () => 1 } }).run('return await pay(1)', { store: async text => { await sleep(1); if (text.includes('answer')) throw new Error('disk full'); } });
+        same([late.status, late.error?.code, late.error?.cause.message], ['failed', 'host', 'disk full']);
+        let calls = 0;
+        for (const store of [() => { throw new Error('disk full') }, async () => { throw new Error('disk full') }]) {
+            const { error } = await createRuntime({ tools: { pay: () => ++calls } }).run('await pay(1); return 1', { store });
+            same([error.code, error.cause.message, calls], ['host', 'disk full', 0]);
+        }
+    },
+    };
+}

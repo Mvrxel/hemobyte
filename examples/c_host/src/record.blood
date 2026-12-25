@@ -1,0 +1,770 @@
+/// The rules for a run that starts from the log of another one, or whose calls can wait for a person: docs/checkpoint.md.
+/// Every other run only writes its log.
+namespace hbc
+
+priv const NONE: u32 = 0xffff_ffff
+priv const TOO_MANY: str = "too many pending host calls"
+/// What the host says about a tool. With ASK it decides for each call.
+const READ: u8 = 1
+const APPROVE: u8 = 2
+const PLAIN: u8 = 4
+const ASK: u8 = 8
+
+/// A call in the order in which the last run made it. Calls and answers share one counter for that.
+priv struct Entry {
+    id: u32, tool: str, args: str, read: bool, fate: Fate
+    at: u32 = 0
+    answered: u32 = 0           // 0 while there is no answer.
+    way: Way = .Later
+    time: Option<i64> = .None   // The clock after an answer that moved it.
+    data: str = ""              // JSON, or the message of an Error.
+    approved: bool = false      // A person agreed to exactly this call, which no tool got so far.
+    decided: bool = false       // The answer is the host's own decision, so it stays.
+    skip: bool = false          // A made write that the script may leave out, because the host said so.
+    unreached: bool = false     // The last script ended before it made this call.
+    // In a run:
+    old: u32 = NONE             // The entry of the checkpoint that this call repeats.
+    used: bool = false          // For an entry of the checkpoint: a call has repeated it.
+    again: bool = false         // The same call goes out again. It keeps its place, so that equal calls get their own answers.
+    before: u32 = 0             // For a read of the checkpoint: how many made writes were called before it,
+    done: u32 = 0               // and how many of them had their answer.
+}
+/// A write that was made. No script may forget it.
+priv fn Entry.made(e: Entry) -> bool { !e.read && e.fate == .Value }
+
+/// An answer to give once the script waits, in the order of `at`.
+@derive(Copy)
+priv struct Due { at: u32, call: u32, ticket: hb.HostTicket }
+/// A write that waits until the script has repeated the ones that were made.
+@derive(Copy)
+priv struct Held { call: u32, ticket: hb.HostTicket, tool: u32, ask: bool, line: u32, column: u32 }
+
+/// What is wrong with a checkpoint or a decision, for the host.
+struct Misuse { text: str }
+
+struct Record {
+    log: Log = Log {}
+    strict: bool = false                        // This run needs the rest.
+    exact: bool = false                         // Every call has to be in the log of the earlier run, and none goes out.
+    calls: Vec<Entry> = []
+    pending: u32 = 0                            // The most calls that may wait for a tool at the same time.
+    flying: u32 = 0                             // Calls that the host has or finds in hb_next.
+    waiting: u32 = 0                            // Calls that wait for a person.
+    last_word: Option<Message> = .None          // Why the run ends, whatever the script says.
+    ended: bool = false
+
+    old: Vec<Entry> = [], places: Map<str, Vec<u32>> = Map.new()
+    plain: Set<str> = Set.new()                 // Tools that gave the script a plain value.
+    made_left: u32 = 0, waiting_left: u32 = 0   // What the script has not repeated yet.
+    repeated: u32 = 0, last: u32 = 0            // The made writes that it has, and the highest place among them,
+    done: u32 = 0, last_done: u32 = 0           // and the ones whose answer it has, with the highest `answered`.
+    live: bool = true                           // Writes go out at once.
+    now: i64 = 0                                // The real time, which counts once everything is repeated.
+    due: Vec<Due> = [], held: Vec<Held> = []
+}
+
+/// What a waiting run does next.
+@derive(Copy)
+enum Move { Host, Answer(u64), Release, Differ, Pause }
+
+/// Where a call went.
+priv enum Sent { Queue, Started(u32), Answered(Way), Ended }
+
+fn Record.new(c: Config, context: RunContext) -> Record {
+    Record {
+        log: Log { seed: context.seed, start: context.epoch_ms, room: c.log_bytes, stored: !context.store.is_null(), news: true }
+        strict: c.asks, pending: c.policy.pending_calls.to_u32(), now: context.epoch_ms
+    }
+}
+
+// Calls
+
+/// One call of the script. Its answer comes from the checkpoint, from the tool or later.
+fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, tool: u32, move args: str, mut queue: Vec<Pending>) -> hb.Value needs { Desk } fails { hb.Stop } {
+    if r.strict { return r.strict_call(mut vm, c, context, tool, args, mut queue)? }
+    let read = c.rule(tool) & READ != 0
+    if context.answer.is_null() {
+        // Without a store, the log needs no line for a call that hb_next takes: the ones that it did not take are known.
+        let call = r.log.call(if r.log.stored { Step.Queue } else { .Call }, tool, read, args)
+        return r.queue_up(mut vm, tool, move args, call, mut queue)?
+    }
+    // A store has the call before the host's function starts to work on it.
+    let stored = r.log.stored
+    let call = 0u32
+    if stored { call = r.log.call(.Call, tool, read, args); r.log.flush(c, context) }
+    let answer = Desk.answer(context, tool, args, c.json_bytes)
+    if answer is .Some((a, json)) && !(a.kind is .Started) {
+        // Invalid JSON gets no answer in the log, so that the host has to say what became of the call.
+        let reply = try reply_of(mut vm, a.kind, json, c.data)
+        let good = reply is .Ok(.Some(_)) || reply.is_err() && readable(a.kind, json)
+        if stored { if good { r.log.answer(call, way_of(a.kind), fate_of(a.kind), json); r.log.flush(c, context) } }
+        else if good { r.log.both(tool, read, args, way_of(a.kind), fate_of(a.kind), json) }
+        else { let _ = r.log.call(.Call, tool, read, args) }
+        return hand_over(mut vm, a.kind, reply? ?? fail vm.error(.Type, "invalid tool answer"))?
+    }
+    if !stored { call = r.log.call(.Call, tool, read, args) }
+    if answer is .Some((a, _)) {
+        if !a.own_call() { fail vm.error(.Type, "invalid tool answer") }
+        let (promise, ticket) = vm.host_pending()?
+        queue.push(Pending { ticket, tool, args: "", call: a.data_len.to_u32(), entry: call })
+        return promise
+    }
+    if stored { r.log.mark(.Queued, call) }
+    r.queue_up(mut vm, tool, move args, call, mut queue)?
+}
+
+/// The host gets the call from hb_next.
+priv fn Record.queue_up(mut r: Record, mut vm: hb.Vm, tool: u32, move args: str, call: u32, mut queue: Vec<Pending>) -> hb.Value fails { hb.Stop } {
+    let (promise, ticket) = vm.host_pending() catch { stop => { r.log.answer(call, .Plain, .Error, std.bytes.of_str(TOO_MANY)); fail stop } }
+    queue.push(Pending { ticket, tool, args: move args, entry: call })
+    promise
+}
+
+/// Give the script an answer inside its call.
+priv fn hand_over(mut vm: hb.Vm, kind: AnswerKind, reply: hb.HostReply) -> hb.Value fails { hb.Stop } {
+    match reply {
+        .Resolve(v) if kind is .Return => v
+        .Reject(v) if kind is .Throw => fail hb.Stop.Throw(v)
+        _ => vm.host_settled(reply)?
+    }
+}
+priv fn Answer.own_call(a: Answer) -> bool { a.data_len >= FIRST_OWN_CALL && a.data_len <= 0xffff_ffff }
+
+priv fn way_of(k: AnswerKind) -> Way { if k is .Return | .Throw { .Plain } else { .Settled } }
+priv fn fate_of(k: AnswerKind) -> Fate { if k is .Fail { .Error } else if k is .Reject | .Throw { .Reason } else { .Value } }
+priv fn kind_of(f: Fate, w: Way) -> AnswerKind {
+    if f == .Error { .Fail } else if f == .Reason { if w == .Plain { .Throw } else { .Reject } } else { if w == .Plain { .Return } else { .Resolve } }
+}
+
+/// Whether the log needs a line when the host gets a call from hb_next.
+fn Record.follows_calls(r: Record) -> bool { r.strict || r.log.stored }
+/// hb_next has given the call to the host.
+fn Record.pulled(mut r: Record, c: Config, context: RunContext, call: u32) needs { Desk } {
+    r.log.news = true
+    r.log.mark(.Sent, call)
+    r.log.flush(c, context)
+}
+
+/// The answer to a call that the host had, with the clock if it moved. It can come after the end of the script.
+fn Record.answer(mut r: Record, c: Config, context: RunContext, call: u32, kind: AnswerKind, data: [u8], time: Option<i64>) needs { Desk } {
+    if r.strict { r.flying -= 1 }
+    r.log.answer(call, .Later, fate_of(kind), data, time)
+    if r.log.stored { r.log.flush(c, context) }
+}
+fn Record.take_back(mut r: Record) {
+    if r.strict { r.flying += 1 }
+    r.log.take_back()
+}
+
+/// The clock for an answer that comes now. It stands still until the script has repeated what a write depends on.
+fn Record.clock(mut r: Record, shown: i64, epoch_ms: Option<i64>) -> i64 {
+    if !r.strict { return epoch_ms ?? shown }
+    r.now = epoch_ms ?? std.num.max(r.now, shown)
+    if r.live || r.made_left == 0 && r.waiting_left == 0 { r.now } else { shown }
+}
+
+// Runs from a checkpoint, and calls that wait for a person
+
+priv fn Record.end(mut r: Record, move message: Message) { r.last_word = .Some(move message); r.ended = true }
+
+priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, tool: u32, args: str, mut queue: Vec<Pending>) -> hb.Value needs { Desk } fails { hb.Stop } {
+    if r.ended { fail hb.Stop.Halt(.Steps) }
+    let name = c.tools[tool.to_u64()].name
+    let rule = c.rule(tool)
+    if rule & ASK != 0 { rule = rule | Desk.mark(context, tool, args) }
+    let read = rule & READ != 0
+    let plain = rule & PLAIN != 0 || r.plain.contains(name)
+    let at = r.calls.len().to_u32()
+    let approved = false
+    let instead = 0u32
+    let found = r.find(name, args, read)
+    if found is .Some(i) && r.old[i].again {
+        r.old[i].used = true
+        instead = r.old[i].id
+        found = .None
+    }
+    if found is .Some(i) {
+        r.repeat(i)
+        let fate = r.old[i].fate
+        if fate == .Sent || fate == .Queued {
+            // Only an exact run repeats a call whose answer never came.
+            let (promise, _) = vm.host_pending()?
+            return promise
+        }
+        if fate != .Waiting {
+            let way = r.old[i].way
+            if way != .Later {
+                r.finish_write(i)
+                if way == .Plain && fate == .Error { fail vm.error(.Range, TOO_MANY) }
+                let kind = kind_of(fate, way)
+                let reply = reply_of(mut vm, kind, std.bytes.of_str(r.old[i].data), c.data)? ?? fail vm.error(.Type, "invalid tool answer")
+                return hand_over(mut vm, kind, reply)?
+            }
+            let (promise, ticket) = vm.host_pending()?
+            r.due.push(Due { at: r.old[i].answered, call: at, ticket })
+            return promise
+        }
+        approved = r.old[i].approved
+        if !approved { return r.wait(mut vm, c, plain, at)? }
+    }
+    if r.exact && found is .None { r.end(failure("different_call", "${name}(${args[1u64..args.len() - 1]})")); fail hb.Stop.Halt(.Steps) }
+    let ask = rule & APPROVE != 0 && !approved
+    let hold = !r.live && (!read || ask || approved)
+    if found is .None {
+        let step = if ask { Step.Wait } else if hold || context.answer.is_null() { Step.Queue } else { Step.Call }
+        let id = r.log.call(step, tool, read, args, instead)
+        r.calls.push(Entry { id, tool: name.clone(), args: args.clone(), read, fate: if ask { .Waiting } else { .Queued } })
+    }
+    if hold {
+        let (line, column) = match vm.call_place() { .Some(p) => (p.line, p.column), .None => (0u32, 0u32) }
+        let (promise, ticket) = vm.host_pending()?
+        r.held.push(Held { call: at, ticket, tool, ask, line, column })
+        if !plain { return promise }
+        // The script wants the value now, so it cannot repeat anything else first.
+        if r.made_left > 0 { r.end(r.different()); fail hb.Stop.Halt(.Steps) }
+        let _ = try r.held.pop()
+        r.live = true
+    }
+    if ask { r.log.news = true; return r.wait(mut vm, c, plain, at)? }
+    match r.send(at, c, context, tool, hold || approved, false) {
+        .Ended => fail hb.Stop.Halt(.Steps)
+        .Answered(way) => {
+            if way == .Due {
+                let (promise, ticket) = vm.host_pending()?
+                r.due.push(Due { at: NONE, call: at, ticket })
+                return promise
+            }
+            let kind = kind_of(r.calls[at.to_u64()].fate, way)
+            let reply = reply_of(mut vm, kind, std.bytes.of_str(r.calls[at.to_u64()].data), c.data)? ?? fail vm.error(.Type, "invalid tool answer")
+            hand_over(mut vm, kind, reply)?
+        }
+        .Queue => {
+            let id = r.calls[at.to_u64()].id
+            if r.flying >= r.pending {
+                r.log.answer(id, .Plain, .Error, std.bytes.of_str(TOO_MANY))
+                fail vm.error(.Range, TOO_MANY)
+            }
+            let (promise, ticket) = vm.host_pending()?
+            r.flying += 1
+            queue.push(Pending { ticket, tool, args: args.clone(), entry: id })
+            promise
+        }
+        .Started(call) => {
+            // The tool works on it whether or not the script gets a promise.
+            r.flying += 1
+            if r.flying > r.pending { fail vm.error(.Range, TOO_MANY) }
+            let (promise, ticket) = vm.host_pending()?
+            queue.push(Pending { ticket, tool, args: "", call, entry: r.calls[at.to_u64()].id })
+            promise
+        }
+    }
+}
+
+/// The promise of a call that waits for a person never settles in this run.
+priv fn Record.wait(mut r: Record, mut vm: hb.Vm, c: Config, plain: bool, at: u32) -> hb.Value fails { hb.Stop } {
+    r.calls[at.to_u64()].fate = .Waiting
+    r.waiting += 1
+    if plain { r.end(r.paused(c)); fail hb.Stop.Halt(.Steps) }
+    let (promise, _) = vm.host_pending()?
+    promise
+}
+fn Record.paused(r: Record, c: Config) -> Message {
+    if r.log.lost { return failure("checkpoint_limit", "a call waits for a person, but the record of this run took more than ${c.log_bytes} bytes, so no run can start from it") }
+    Message { kind: .Paused, data: "" }
+}
+
+/// Give a call to the host. `waited` says that the log has it as one that waits, and `held` that its promise does too.
+priv fn Record.send(mut r: Record, at: u32, c: Config, context: RunContext, tool: u32, waited: bool, held: bool) -> Sent needs { Desk } {
+    let i = at.to_u64()
+    let id = r.calls[i].id
+    r.log.news = true
+    if context.answer.is_null() { return .Queue }
+    if waited { r.log.mark(.Sent, id) }
+    r.log.flush(c, context)
+    let .Some((a, json)) = Desk.answer(context, tool, r.calls[i].args, c.json_bytes) else { r.log.mark(.Queued, id); return .Queue }
+    r.calls[i].fate = .Sent
+    r.calls[i].old = NONE
+    if a.kind is .Started {
+        if !a.own_call() { r.end(failure("tool_answer", "invalid tool answer")); return .Ended }
+        return .Started(a.data_len.to_u32())
+    }
+    if !readable(a.kind, json) { r.end(failure("tool_answer", "invalid tool answer")); return .Ended }
+    // The clock of a run from a checkpoint can only move while the script waits, so before `live` it gets the answer then.
+    let way = if a.kind is .Return | .Throw { Way.Plain } else if held || !r.live { Way.Due } else { Way.Settled }
+    r.calls[i].data = std.text.from_utf8_lossy(json)
+    r.calls[i].fate = fate_of(a.kind)
+    r.log.answer(id, way, r.calls[i].fate, json)
+    r.log.flush(c, context)
+    .Answered(way)
+}
+
+/// Equal calls have the same tool and arguments, in whatever order the members of an object come.
+priv fn call_key(tool: str, args: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, tool)
+    // A text with half a surrogate pair has only its own spelling.
+    let doc = std.json.Doc.parse_bytes_with(std.bytes.of_str(args), std.json.ParseOptions { surrogates: .Reject }) catch { _ => {
+        out.push_str(args)
+        return std.text.from_utf8_lossy(out.view_of())
+    } }
+    push_sorted(mut out, doc.root())
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn push_sorted(mut out: std.bytes.Bytes, n: std.json.DocNode) {
+    if n.is_array() {
+        out.push_str("[")
+        let it = n.elems()
+        while it.next(n) is .Some(e) { push_sorted(mut out, e); out.push_str(",") }
+        out.push_str("]")
+    } else if n.is_object() {
+        let members: Vec<str> = []
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            let member = std.bytes.Bytes.new()
+            std.json.push_str(mut member, f.key_str())
+            member.push_str(":")
+            push_sorted(mut member, f.value)
+            members.push(std.text.from_utf8_lossy(member.view_of()))
+        }
+        members.sort()
+        out.push_str("{")
+        for m in members { out.push_str(m); out.push_str(",") }
+        out.push_str("}")
+    } else if n.as_str() is .Some(s) { std.json.push_str(mut out, s) }
+    else { out.push_str(std.text.from_utf8_lossy(n.raw_bytes())) }
+}
+
+/// The entry of the checkpoint that answers this call: the first equal one that is left. A read has to find the same
+/// writes made and answered as it did then, or its answer may be older than they are.
+priv fn Record.find(mut r: Record, tool: str, args: str, read: bool) -> Option<u64> {
+    if r.old.is_empty() { return .None }
+    let .Some(places) = r.places.get_view(call_key(tool, args)) else { return .None }
+    for k in 0..places.len() {
+        let i = places[k]
+        let e = r.old[i.to_u64()]
+        if e.used || e.read && !r.exact && (!read || r.live || !r.same_writes(e)) { continue }
+        return .Some(i.to_u64())
+    }
+    .None
+}
+
+/// Equal numbers mean equal sets, because no later one is among them.
+priv fn Record.same_writes(r: Record, e: Entry) -> bool {
+    e.before == r.repeated && e.done == r.done && r.last < e.at && r.last_done < e.at
+}
+priv fn Record.finish_write(mut r: Record, i: u64) {
+    if r.old[i].made() { r.done += 1; r.last_done = std.num.max(r.last_done, r.old[i].answered) }
+}
+
+priv fn Record.repeat(mut r: Record, i: u64) {
+    r.old[i].used = true
+    if r.old[i].made() {
+        if !r.old[i].skip { r.made_left -= 1 }
+        r.repeated += 1
+        r.last = std.num.max(r.last, r.old[i].at)
+    }
+    if r.old[i].fate == .Waiting { r.waiting_left -= 1 }
+    let e = r.old[i]
+    r.log.mark(.Repeat, e.id)
+    r.calls.push(Entry { id: e.id, tool: e.tool.clone(), args: e.args.clone(), read: e.read, fate: e.fate, old: i.to_u32() })
+}
+
+/// A waiting run first gets every answer that is due. Then its writes go out, if it has repeated the ones that were made.
+fn Record.next(r: Record) -> Move {
+    if !r.due.is_empty() {
+        let first = 0u64
+        for i in 1..r.due.len() { if r.due[i].at < r.due[first].at { first = i } }
+        return .Answer(first)
+    }
+    if !r.held.is_empty() && r.made_left == 0 && (r.flying < r.pending || r.flying == 0) { return .Release }
+    if r.flying > 0 || r.held.is_empty() && r.waiting == 0 { return .Host }
+    if r.made_left > 0 { .Differ } else { .Pause }
+}
+
+/// Send the writes that waited, as many as may be open. The host finds the ones for hb_next in the result.
+fn Record.release(mut r: Record, c: Config, context: RunContext) -> Vec<Pending> needs { Desk } {
+    r.live = true
+    let queue: Vec<Pending> = []
+    let rest: Vec<Held> = []
+    for h in std.mem.take(mut r.held) {
+        if r.ended { break }
+        if h.ask {
+            r.calls[h.call.to_u64()].fate = .Waiting
+            r.waiting += 1
+            r.log.news = true
+            continue
+        }
+        if r.flying >= r.pending && r.flying > 0 { rest.push(h); continue }
+        let entry = r.calls[h.call.to_u64()].id
+        match r.send(h.call, c, context, h.tool, true, true) {
+            .Ended => {}
+            .Answered(.Plain) => r.end(failure("tool_answer", "the tool ${c.tools[h.tool.to_u64()].name} answers with Return or Throw, and in a run from a checkpoint that needs \"plain\":true beside its name"))
+            // It follows everything in the checkpoint.
+            .Answered(_) => r.due.push(Due { at: NONE, call: h.call, ticket: h.ticket })
+            .Queue => {
+                r.flying += 1
+                queue.push(Pending { ticket: h.ticket, tool: h.tool, args: r.calls[h.call.to_u64()].args.clone(), entry })
+            }
+            .Started(call) => {
+                r.flying += 1
+                queue.push(Pending { ticket: h.ticket, tool: h.tool, args: "", call, entry })
+            }
+        }
+    }
+    r.held = move rest
+    r.log.flush(c, context)
+    move queue
+}
+
+/// Take an answer that is due, with its kind and the time that the script sees from then on.
+fn Record.take_due(mut r: Record, i: u64, shown: i64) -> (Due, AnswerKind, str, i64) {
+    let d = r.due[i]
+    let _ = try r.due.remove(i)
+    let e = r.calls[d.call.to_u64()]
+    if e.old != NONE {
+        let old = e.old.to_u64()
+        r.log.given(e.id)
+        r.finish_write(old)
+        return (d, kind_of(r.old[old].fate, .Later), r.old[old].data.clone(), r.old[old].time ?? shown)
+    }
+    let now = r.clock(shown, .None)
+    r.log.given(e.id, if now != shown { .Some(now) } else { .None })
+    (d, kind_of(e.fate, .Later), e.data.clone(), now)
+}
+
+/// What such a run ends with instead of the result or failure of its script.
+fn Record.verdict(mut r: Record, c: Config, context: RunContext, done: bool, mut queue: Vec<Pending>) -> Option<Message> needs { Desk } {
+    if !r.ended && done {
+        if r.made_left > 0 { return .Some(r.different()) }
+        // The script did not await these. No call for hb_next outlives the script.
+        r.pending = NONE
+        for call in move r.release(c, context) { queue.push(move call) }
+        if !r.ended && r.waiting > 0 { return .Some(r.paused(c)) }
+    }
+    r.last_word.take()
+}
+
+// Messages
+
+priv fn shown_call(e: Entry) -> str {
+    let inside = e.args[1u64..e.args.len() - 1]
+    if inside.len() <= 200 { return "${e.tool}($inside)" }
+    "${e.tool}(${inside[0u64..inside.floor_char_boundary(200)]}…)"
+}
+priv fn list_calls(calls: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min(calls.len(), 5) {
+        if i > 0 { out.push_str(if i + 1 == calls.len() { " and " } else { ", " }) }
+        out.push_str(calls[i])
+    }
+    if calls.len() > 5 { out.push_str(" and ${calls.len() - 5} more") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The script made another write than the ones that were made, or ended without them.
+fn Record.different(r: Record) -> Message {
+    // The first write in the order of the calls, or a call that waits for a person.
+    let line = 0u32
+    let column = 0u32
+    let first = NONE
+    for h in r.held { if h.call < first { first = h.call; line = h.line; column = h.column } }
+    if first == NONE { for i in 0..r.calls.len() { if r.calls[i].fate == .Waiting { first = i.to_u32(); break } } }
+    let missing: Vec<str> = []
+    let list = std.bytes.Bytes.new()
+    let ids = std.bytes.Bytes.new()
+    for e in r.old {
+        if e.used || e.skip || !e.made() { continue }
+        if !missing.is_empty() { list.push_str(","); ids.push_str(", ") }
+        let id = std.json.encode(call_id(e))
+        list.push_str("{\"id\":$id")
+        push_call(mut list, e)
+        list.push_str("}")
+        ids.push_str(id)
+        missing.push(shown_call(e))
+    }
+    let made = if missing.len() == 1 { missing[0].clone() } else { "${missing.len()} writes that this script has not repeated: ${list_calls(missing)}" }
+    let tried = "null"
+    let said = "The script ended without ${list_calls(missing)}, which an earlier attempt already made."
+    if first != NONE {
+        let e = r.calls[first.to_u64()]
+        said = "The script called ${shown_call(e)}, but an earlier attempt already made $made. The new call was not sent."
+        tried = "{\"tool\":${std.json.encode(e.tool)},\"args\":${e.args}}"
+    }
+    let message = "$said A write that was made cannot be changed or left out. The script runs from the top, so make every earlier write again with the same arguments: it returns its recorded answer and is not sent twice. New writes can follow after that."
+    // For the host only: a model that reads this may try to get around the rule.
+    let hint = "To let the script leave out or replace a write that was made, name its id in `skip` for the next run: [${std.text.from_utf8_lossy(ids.view_of())}]"
+    Message { kind: .Failed, name: "different_write", line, column
+              data: "{\"message\":${std.json.encode(message)},\"made\":[${std.text.from_utf8_lossy(list.view_of())}],\"tried\":$tried,\"hint\":${std.json.encode(hint)}}" }
+}
+
+/// Before the script runs: writes without an answer that the host has said nothing about.
+fn Record.unknown(r: Record) -> Option<Message> {
+    let calls: Vec<str> = []
+    for e in r.old { if !e.read && e.fate == .Sent { calls.push(shown_call(e)) } }
+    if calls.is_empty() || r.exact { return .None }
+    .Some(failure("unknown_write", "It is unknown whether ${list_calls(calls)} happened, because the earlier run ended before the answer. Give the answer in `answers`, or name the call in `approve` to send it again."))
+}
+
+priv fn push_call(mut out: std.bytes.Bytes, e: Entry) {
+    out.push_str(",\"tool\":")
+    std.json.push_str(mut out, e.tool)
+    out.push_str(",\"args\":")
+    out.push_str(e.args)
+}
+
+// The log of another run
+
+/// Continue from a log with what the host decided. Fails with a message for the host.
+/// An `exact` run gets every recorded answer in its order, also for reads and failures, and ends with `different_call` if it
+/// makes a call that is not in there.
+fn Record.load(mut r: Record, checkpoint: str, decisions: str, exact: bool = false) fails { Misuse } {
+    r.exact = exact
+    r.read(checkpoint)?
+    if !decisions.is_empty() {
+        let doc = std.json.Doc.parse_bytes(std.bytes.of_str(decisions)) catch { _ => fail Misuse { text: "the decisions are not JSON" } }
+        r.decide(doc.root())?
+    }
+    r.log.resumed = true
+    r.log.news = false
+    r.log.decisions = decisions.clone()
+    if !r.log.stored {
+        r.log.from = if checkpoint.ends_with("\n") { checkpoint.clone() } else { "$checkpoint\n" }
+        if checkpoint.len() > r.log.room { r.log.lose() } else { r.log.room -= checkpoint.len() }
+    }
+    r.strict = true
+    r.settle_old()
+    r.live = false
+    r.pending = std.num.max(r.pending, 1)
+}
+
+/// The calls of a log that need the host: writes with an unknown outcome and calls that wait for a person.
+fn asks(checkpoint: str) -> str {
+    let r = Record {}
+    if (try r.read(checkpoint)).is_err() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for e in r.old {
+        let unknown = !e.read && e.fate == .Sent
+        if !unknown && (e.fate != .Waiting || e.approved) { continue }
+        if out.len() > 1 { out.push_str(",") }
+        out.push_str("{\"id\":\"${call_id(e)}\"")
+        push_call(mut out, e)
+        out.push_str(if unknown { ",\"reason\":\"unknown\"}" } else { ",\"reason\":\"approval\"}" })
+    }
+    out.push_str("]")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn field_u64(n: std.json.DocNode, name: str) -> Option<u64> { n.get(name)?.as_u64() }
+priv fn flag(n: std.json.DocNode, name: str) -> bool { n.get(name) is .Some(v) && v.as_bool() == .Some(true) }
+
+/// A run as far as its lines are read.
+priv struct Reader { calls: Vec<Entry> = [], places: Map<u32, u32> = Map.new(), ticks: u32 = 0, begun: bool = false }
+
+priv fn Record.read(mut r: Record, text: str) fails { Misuse } {
+    let run = Reader {}
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        let doc = std.json.Doc.parse_bytes(std.bytes.of_str(line)) catch { _ => fail Misuse { text: "the checkpoint is not what a run wrote" } }
+        let n = doc.root()
+        let step = if n.get("step") is .Some(v) { v.as_str() ?? "" } else { "" }
+        if !run.begun {
+            if step != "start" { fail Misuse { text: "the first line of the checkpoint is missing" } }
+            let version = field_u64(n, "version") ?? 0
+            if version != VERSION { fail Misuse { text: "the checkpoint has version $version, but this library reads version $VERSION" } }
+            if flag(n, "lost") { fail Misuse { text: "no run can start from this one, because its calls and answers took too much room" } }
+        }
+        if !r.read_line(mut run, n, step)? { fail Misuse { text: "the checkpoint is damaged" } }
+        run.begun = true
+    }
+    if !run.begun { fail Misuse { text: "the checkpoint is empty" } }
+    r.merge(mut run)
+}
+
+/// Returns false for a line that does not fit the ones before it.
+priv fn Record.read_line(mut r: Record, mut run: Reader, n: std.json.DocNode, step: str) -> bool fails { Misuse } {
+    if step == "start" {
+        let .Some(seed) = n.get("seed") else { return false }
+        let .Some(digits) = seed.as_str() else { return false }
+        r.log.seed = std.json.decode<u64>(digits) catch { _ => return false }
+        let .Some(now) = n.get("now") else { return false }
+        r.log.start = now.as_i64() ?? return false
+        return !run.begun && valid_epoch(r.log.start)
+    }
+    if step == "run" {
+        r.merge(mut run)
+        let .Some(decisions) = n.get("decisions") else { return false }
+        r.decide(decisions)?
+        return true
+    }
+    let id64 = field_u64(n, "id") ?? return false
+    if id64 == 0 || id64 >= NONE.to_u64() { return false }
+    let id = id64.to_u32()
+    run.ticks += 1
+    let tick = run.ticks
+    let place = run.places.get(id) ?? NONE
+    if step == "call" || step == "queue" || step == "wait" || step == "repeat" {
+        if place != NONE { return false }
+        let e = Entry { id, tool: "", args: "", read: false, fate: .Queued, at: tick }
+        if step == "repeat" {
+            let .Some(i) = r.position(id) else { return false }
+            r.old[i].used = true
+            let old = r.old[i]
+            e.tool = old.tool.clone(); e.args = old.args.clone(); e.data = old.data.clone()
+            e.read = old.read; e.fate = old.fate; e.way = old.way; e.time = old.time
+            e.approved = old.approved; e.decided = old.decided; e.skip = old.skip
+            if e.way != .Later { e.answered = tick }
+        } else {
+            if id <= r.log.calls { return false }
+            r.log.calls = id
+            let .Some(args) = n.get("args") else { return false }
+            let .Some(tool) = n.get("tool") else { return false }
+            if !args.is_array() { return false }
+            e.tool = tool.as_str() ?? return false
+            e.args = args.encode()
+            e.read = flag(n, "read")
+            e.fate = if step == "call" { .Sent } else if step == "wait" { .Waiting } else { .Queued }
+            if field_u64(n, "instead") is .Some(other) {
+                let .Some(i) = r.position(other.to_u32()) else { return false }
+                r.old[i].used = true
+            }
+        }
+        run.places.insert(id, run.calls.len().to_u32())
+        run.calls.push(move e)
+        return true
+    }
+    if place == NONE { return false }
+    let i = place.to_u64()
+    if step == "sent" { run.calls[i].fate = .Sent; run.calls[i].approved = false; return true }
+    if step == "queued" { run.calls[i].fate = .Queued; return true }
+    if n.get("time") is .Some(t) {
+        let ms = t.as_i64() ?? return false
+        if !valid_epoch(ms) { return false }
+        run.calls[i].time = .Some(ms)
+    }
+    if step == "given" { run.calls[i].answered = tick; return true }
+    if step != "answer" { return false }
+    if n.get("value") is .Some(v) { run.calls[i].fate = .Value; run.calls[i].data = v.encode() }
+    else if n.get("reason") is .Some(v) { run.calls[i].fate = .Reason; run.calls[i].data = v.encode() }
+    else if n.get("error") is .Some(v) { run.calls[i].fate = .Error; run.calls[i].data = v.as_str() ?? return false }
+    else { return false }
+    let way = if n.get("way") is .Some(w) { w.as_str() ?? "" } else { "" }
+    run.calls[i].way = if way == "settled" { .Settled } else if way == "plain" { .Plain } else { .Later }
+    run.calls[i].answered = if way == "due" { 0u32 } else if run.calls[i].way == .Later { tick } else { run.calls[i].at }
+    true
+}
+priv fn Record.position(r: Record, id: u32) -> Option<u64> {
+    for i in 0..r.old.len() { if r.old[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the script did not reach a call that no later run may forget.
+priv fn Entry.stays(e: Entry) -> bool { !e.used && (e.made() || e.approved || e.decided) }
+
+/// The end of a run, which counts if it has calls. Those that no tool got never happened. What the script repeated has its answer, even if it did not wait
+/// for that. What it did not reach comes last, except for reads, which may go out again.
+priv fn Record.merge(mut r: Record, mut run: Reader) {
+    if run.calls.is_empty() { return }
+    let list: Vec<Entry> = []
+    for e in move std.mem.take(mut run.calls) {
+        if e.fate == .Queued && !r.exact { continue }
+        if e.answered == 0 && !(e.fate == .Sent || e.fate == .Waiting || e.fate == .Queued) { run.ticks += 1; e.answered = run.ticks }
+        list.push(move e)
+    }
+    for e in move std.mem.take(mut r.old) {
+        if !e.stays() { continue }
+        run.ticks += 1
+        e.at = run.ticks
+        if !(e.fate == .Sent || e.fate == .Waiting) {
+            if e.way == .Later { run.ticks += 1 }
+            e.answered = run.ticks
+        }
+        e.unreached = true
+        list.push(move e)
+    }
+    r.old = move list
+    run.places = Map.new()
+    run.ticks += 1
+}
+
+/// `{"approve": [id, ...], "answers": {"id": {"value": json} or {"error": message}}}` for calls that need the host, and
+/// `"skip": [id, ...]` for made writes that the script need not repeat.
+priv fn Record.decide(mut r: Record, root: std.json.DocNode) fails { Misuse } {
+    // Decisions come after everything that happened, in the order of the calls.
+    let end = 0u32
+    for e in r.old { end = std.num.max(end, std.num.max(e.at, e.answered)) }
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) { if !f.key_eq("approve") && !f.key_eq("answers") && !f.key_eq("skip") { fail Misuse { text: "unknown decision ${f.key_str()}" } } }
+    if root.get("approve") is .Some(list) {
+        if !list.is_array() { fail Misuse { text: "approve is not a list" } }
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let i = r.asked(n.as_str() ?? "")?
+            r.old[i].fate = .Waiting
+            r.old[i].approved = true
+        }
+    }
+    if root.get("skip") is .Some(list) {
+        if !list.is_array() { fail Misuse { text: "skip is not a list" } }
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let id = n.as_str() ?? ""
+            let found = false
+            for i in 0..r.old.len() { if r.old[i].made() && call_id(r.old[i]) == id { r.old[i].skip = true; found = true } }
+            if !found { fail Misuse { text: "no call $id of this checkpoint is a write that was made" } }
+        }
+    }
+    if root.get("answers") is .Some(all) {
+        if !all.is_object() { fail Misuse { text: "answers is not an object" } }
+        let it = all.fields()
+        while it.next(all) is .Some(f) {
+            let i = r.asked(f.key_str())?
+            if f.value.get("value") is .Some(v) { r.old[i].fate = .Value; r.old[i].data = v.encode() }
+            else if f.value.get("error") is .Some(v) && v.as_str() is .Some(text) { r.old[i].fate = .Error; r.old[i].data = move text }
+            else { fail Misuse { text: "the answer to call ${f.key_str()} has neither a value nor an error" } }
+            r.old[i].decided = true
+            r.old[i].answered = end + r.old[i].at
+        }
+    }
+}
+/// The entry of a call that waits for the host to decide.
+priv fn Record.asked(r: Record, id: str) -> u64 fails { Misuse } {
+    for i in 0..r.old.len() {
+        let e = r.old[i]
+        if (!e.read && e.fate == .Sent || e.fate == .Waiting && !e.approved) && call_id(e) == id { return i }
+    }
+    fail Misuse { text: "no call $id of this checkpoint waits for a decision" }
+}
+
+/// The host names a call by its place and by what it does. An id that belongs to another checkpoint fits only the same
+/// call, so nobody approves a payment by mistake.
+priv fn call_id(e: Entry) -> str {
+    let hash = 0x811c_9dc5u32
+    for b in std.bytes.of_str(call_key(e.tool, e.args)) { hash = (hash ^ b.to_u32()).wrapping_mul(0x0100_0193) }
+    let digits = std.bytes.Bytes.new()
+    for i in 0u32..8 { digits.push_str("0123456789abcdef"[(hash >> (28 - 4 * i) & 15).to_u64()..(hash >> (28 - 4 * i) & 15).to_u64() + 1]) }
+    "${e.id}-${std.text.from_utf8_lossy(digits.view_of())}"
+}
+
+/// Find what goes out again: reads without an answer, and failures that no made or waiting call came after.
+priv fn Record.settle_old(mut r: Record) {
+    let last = 0u32
+    for e in r.old { if (e.made() || e.fate == .Waiting) && !e.unreached { last = std.num.max(last, e.at) } }
+    let made = 0u32
+    let skipped = 0u32
+    let answers: Vec<u32> = []
+    let kept: Vec<Entry> = []
+    for e in move std.mem.take(mut r.old) {
+        e.again = !r.exact && (e.read && e.fate == .Sent || (e.fate == .Reason || e.fate == .Error) && !e.decided && last <= e.answered)
+        e.before = made
+        if e.read { for a in answers { if a < e.at { e.done += 1 } } }
+        if e.made() { made += 1; answers.push(e.answered) }
+        if e.skip { skipped += 1 }
+        if e.fate == .Waiting { r.waiting_left += 1 }
+        if e.way == .Plain && e.fate != .Error { r.plain.insert(e.tool.clone()) }
+        r.places.push_entry(call_key(e.tool, e.args), kept.len().to_u32())
+        kept.push(move e)
+    }
+    r.made_left = made - skipped
+    r.old = move kept
+}

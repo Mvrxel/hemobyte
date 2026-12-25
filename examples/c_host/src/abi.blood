@@ -3,7 +3,8 @@ namespace hbc
 
 @repr(C, u32)
 @derive(Copy)
-pub enum Kind { Invalid, Call, Done, Failed, Waiting, Closed }
+pub enum Kind { Invalid, Call, Done, Failed, Waiting, Closed, Paused }
+/// Paused ends a run when nothing can go on before a person has approved a call: see hb_pending.
 /// A failure has the one-based line and column in the source where the script threw, or zeros if that is unknown.
 @repr(C)
 pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 = 0, line: u32 = 0, column: u32 = 0 }
@@ -16,7 +17,13 @@ pub struct Preparation { program: u64 = 0, failure: u64 = 0 }
 /// Each start copies its own clock, initial random seed and optional interruption token. The functions are optional and
 /// get `host` first. Every tool call goes to `answer`, with the tool's index among the grants and the arguments as a JSON
 /// array. `write` gets each line that the script prints, with 1 for stdout or 2 for stderr. `stop` is asked whether to cancel
-/// the run, at every entry and job and after 1,024 steps at the latest.
+/// the run, at every entry and job and after 1,024 steps at the latest. `mark` says for one call of a tool with "ask" whether
+/// it is a read (1) and whether a person has to approve it (2). `store` gets every line of the checkpoint as soon as it is
+/// written, and then hb_checkpoint has nothing.
+///
+/// `checkpoint` is the text of an earlier run, from which this one goes on. `decisions` is empty or
+/// `{"approve":[id],"answers":{"id":{"value":json},"id":{"error":"text"}},"skip":[id]}`. Both are only read during the start. A
+/// checkpoint that cannot be used gives a Failed event with the name `checkpoint`.
 @repr(C)
 @derive(Copy)
 pub struct RunContext {
@@ -25,9 +32,13 @@ pub struct RunContext {
     write: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, u32, std.ffi.Ptr<u8>, std.ffi.CSize)> = std.ffi.CFn.null()
     stop: std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> bool> = std.ffi.CFn.null()
     host: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
+    mark: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, u32, std.ffi.Ptr<u8>, std.ffi.CSize) -> u32> = std.ffi.CFn.null()
+    store: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, std.ffi.Ptr<u8>, std.ffi.CSize)> = std.ffi.CFn.null()
+    checkpoint: std.ffi.Ptr<u8> = std.ffi.Ptr.null<u8>(), checkpoint_len: u64 = 0
+    decisions: std.ffi.Ptr<u8> = std.ffi.Ptr.null<u8>(), decisions_len: u64 = 0
 }
 
-priv fn valid_epoch(ms: i64) -> bool { ms >= -hb.T_LIMIT_MS && ms <= hb.T_LIMIT_MS }
+fn valid_epoch(ms: i64) -> bool { ms >= -hb.T_LIMIT_MS && ms <= hb.T_LIMIT_MS }
 
 // Prepared runs borrow their program's immutable files, grants and limits.
 // Keep it alive until the last run is released, including during late imports.
@@ -41,7 +52,7 @@ priv const RUNS: std.hot.BoxKey<Vec<Run>> = std.hot.box_key<Vec<Run>>()
 priv const PROGRAMS: std.hot.BoxKey<Vec<Program>> = std.hot.box_key<Vec<Program>>()
 
 // A literal would take room for four.
-priv fn one<T: std.Storable>(move value: T) -> Vec<T> {
+fn one<T: std.Storable>(move value: T) -> Vec<T> {
     let list: Vec<T> = Vec.with_capacity(1)
     list.push(move value)
     list
@@ -106,6 +117,25 @@ priv fn program_limits(id: u64) -> taskmap.RunPolicy {
 @export("hb_start_profile_with_context") pub fn start_profile_with_context(source: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
     let profile = profile.checked() ?? return 0
     provide { std.Unsafe } { provide { Callbacks } { start_source(source, input, tools, profile, context) } }
+}
+
+/// What a run did as text, for the `checkpoint` of a later one. Returns its length and copies nothing if `data` is shorter.
+/// It is complete at any time outside of hb_* calls, also after the end of the run, until hb_release.
+@export("hb_checkpoint") pub fn checkpoint(handle: u64, mut data: [u8]) -> u64 {
+    let text = borrow(handle, RUNS) { mut run => if run.session.record.is_empty() { "" } else { match run.owner {
+        .Single(c) => run.session.log_text(c)
+        .Prepared(id) => borrow(id, PROGRAMS) { mut p => run.session.log_text(p.config) } ?? ""
+    } } } ?? ""
+    give(mut data, text)
+}
+
+/// The calls in the text of a checkpoint that need the host, as a JSON array of `{"id","tool","args","reason"}`. The reason is
+/// `approval`, or `unknown` for a write without an answer. Works like hb_checkpoint. Zero for a text that cannot be read.
+@export("hb_pending") pub fn pending(checkpoint: [u8], mut data: [u8]) -> u64 { give(mut data, asks(std.text.from_utf8_lossy(checkpoint))) }
+
+priv fn give(mut to: [u8], text: str) -> u64 {
+    if text.len() <= to.len() { put(mut to, text) }
+    text.len()
 }
 
 priv fn start_source(source: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 needs { Desk } {
@@ -247,6 +277,7 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
 
 /// Short buffers report the required sizes without copying or consuming anything.
 @export("hb_next") pub fn next(handle: u64, mut name: [u8], mut data: [u8]) -> Event {
+    let entry = 0u32
     let event = borrow(handle, RUNS) { mut run =>
         run.session.check_interrupt()
         let .Some(msg) = run.session.messages.front() else {
@@ -259,11 +290,15 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
         put(mut data, msg.data)
         if msg.ticket is .Some(ticket) {
             run.session.delivered = call
-            run.session.tickets.insert(call, ticket)
+            run.session.tickets.insert(call, Open { ticket, entry: msg.entry })
+            if run.session.record[0].follows_calls() { entry = msg.entry }
         }
         let _ = run.session.messages.pop_front()
         move e
     }
+    if entry != 0 { provide { std.Unsafe } { provide { Callbacks } {
+        let _ = borrow(handle, RUNS) { mut run => run.owner.pulled(mut run.session, entry) }
+    } } }
     event ?? Event { kind: .Invalid }
 }
 
@@ -296,9 +331,21 @@ priv fn deliver(handle: u64, call: u32, kind: AnswerKind, data: [u8], epoch_ms: 
     accepted ?? false
 }
 
+priv fn Owner.pulled(owner: Owner, mut session: Session, entry: u32) needs { Desk } {
+    let context = session.context
+    match owner {
+        .Single(c) => session.record[0].pulled(c, context, entry)
+        .Prepared(id) => { let _ = borrow(id, PROGRAMS) { mut p => session.record[0].pulled(p.config, context, entry) } }
+    }
+}
+
 priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
     match owner {
-        .Single(c) => session.reply(c, call, kind, data, epoch_ms, finish_once)
+        .Single(c) => {
+            let ok = session.reply(c, call, kind, data, epoch_ms)
+            session.deliver(c, finish_once)
+            ok
+        }
         .Prepared(id) => {
             let ok = borrow(id, PROGRAMS) { mut p =>
                 session.reply_prepared(p.config, mut p.image, call, kind, data, epoch_ms)

@@ -123,7 +123,7 @@ static void cancelled_and_stale(void) {
     CHECK(!hb_reply(old, call, false, BYTES("1")));
     CHECK(hb_cancel(h));
     CHECK(!hb_cancel(h));
-    CHECK(!hb_reply(h, call, false, BYTES("1")));
+    CHECK(hb_reply(h, call, false, BYTES("1")) && !hb_reply(h, call, false, BYTES("1"))); /* For the record: see hb_checkpoint. */
     expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
     expect(h, hbc_Kind_Closed, "", "");
     CHECK(hb_release(h));
@@ -756,8 +756,203 @@ static void started(void) {
     CHECK(hb_reply(h, call, false, BYTES("\"b\"")));
     CHECK(hb_reply(h, UINT32_C(0x80000000), false, BYTES("\"a\"")));
     expect(h, hbc_Kind_Done, "", "[[\"TypeError: invalid tool answer\",\"TypeError: invalid tool answer\"],[\"a\",\"b\",\"no\"]]");
-    CHECK(!hb_reply(h, UINT32_C(0x80000002), false, BYTES("0")));
+    /* The record still wants to know what became of a call that the script did not wait for. */
+    CHECK(hb_reply(h, UINT32_C(0x80000002), false, BYTES("0")) && !hb_reply(h, UINT32_C(0x80000002), false, BYTES("0")));
     CHECK(hb_release(h));
+}
+
+typedef struct { char log[256]; size_t len; char stored[2048]; size_t stored_len; bool closed; } Shop;
+
+/* Tools by index: find (a read), buy, pay (needs an approval), later, price (a plain value). */
+static hbc_Answer shop(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+    Shop *s = (Shop *)host;
+    s->len += snprintf(s->log + s->len, sizeof s->log - s->len, "%u%.*s ", tool, (int)len, args);
+    if (tool == 3) return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
+    if (tool == 4) return len == 3 && args[1] == '0' ? (hbc_Answer){hbc_AnswerKind_Throw, BYTES("\"none\"")} : (hbc_Answer){hbc_AnswerKind_Return, BYTES("5")};
+    if (len > 3 && !memcmp(args, "[\"", 2)) return (hbc_Answer){hbc_AnswerKind_Fail, BYTES("invalid id")};
+    return (hbc_Answer){hbc_AnswerKind_Resolve, BYTES("{\"n\":1}")};
+}
+
+/* An order above 9 needs a person, and a call of "buy" with one argument 0 only reads. */
+static uint32_t shop_mark(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+    (void)host;
+    CHECK(tool == 1);
+    return len == 3 && args[1] == '0' ? 1 : len > 3 && args[1] != '"' && args[2] != ',' ? 2 : 0;
+}
+
+static void shop_store(uint8_t *host, const uint8_t *text, size_t len) {
+    Shop *s = (Shop *)host;
+    s->stored_len += snprintf(s->stored + s->stored_len, sizeof s->stored - s->stored_len, "%.*s", (int)len, text);
+}
+
+static bool shop_closed(uint8_t *host) { return ((Shop *)host)->closed; }
+
+static hbc_RunContext from(Shop *s, const char *checkpoint, const char *decisions) {
+    memset(s, 0, sizeof *s);
+    return (hbc_RunContext){.seed = 3, .epoch_ms = 1000, .answer = shop, .host = (uint8_t *)s, .checkpoint = (const uint8_t *)checkpoint,
+        .checkpoint_len = strlen(checkpoint), .decisions = (const uint8_t *)decisions, .decisions_len = strlen(decisions)};
+}
+
+static uint64_t shopping(const char *source, const char *tools, const hbc_RunContext *ctx, size_t room) {
+    hbc_Profile p = hb_default_profile();
+    if (room) p.checkpoint_bytes = room;
+    uint64_t h = hb_start_profile_with_context((const uint8_t *)source, strlen(source), BYTES("null"), (const uint8_t *)tools, strlen(tools), &p, ctx);
+    CHECK(h != 0);
+    return h;
+}
+
+static uint64_t recorded(Shop *s, const char *source, const char *checkpoint, const char *decisions) {
+    hbc_RunContext ctx = from(s, checkpoint, decisions);
+    return shopping(source, "[{\"name\":\"find\",\"read\":true},\"buy\",{\"name\":\"pay\",\"approve\":true},\"later\",\"price\"]", &ctx, 0);
+}
+
+static char *copy(uint64_t h, char *to, size_t room) {
+    size_t n = hb_checkpoint(h, NULL, 0);
+    CHECK(n && n < room && hb_checkpoint(h, (uint8_t *)to, room) == n);
+    to[n] = 0;
+    return to;
+}
+
+/* Release a run and keep its record. */
+static void keep(uint64_t h, char *to, size_t room) {
+    copy(h, to, room);
+    CHECK(hb_release(h));
+}
+
+static const char *asked(const char *checkpoint) {
+    static char text[512];
+    size_t n = hb_pending((const uint8_t *)checkpoint, strlen(checkpoint), (uint8_t *)text, sizeof text - 1);
+    CHECK(n < sizeof text);
+    text[n] = 0;
+    return text;
+}
+
+static void checkpoints(void) {
+    Shop s;
+    char first[2048], next[2048], decisions[128];
+    uint64_t h = recorded(&s, "export default async () => { await find(1); await buy(2, Math.random()); throw 1 }", "", "");
+    CHECK(!strncmp(s.log, "0[1] 1[2,0.", 11));
+    expect(h, hbc_Kind_Failed, "script", "\"1\"");
+    keep(h, first, sizeof first);
+    static const char lines[] = "{\"step\":\"start\",\"version\":1,\"seed\":\"3\",\"now\":1000}\n"
+        "{\"step\":\"call\",\"id\":1,\"read\":true,\"tool\":\"find\",\"args\":[1]}\n{\"step\":\"answer\",\"id\":1,\"way\":\"settled\",\"value\":{\"n\":1}}\n";
+    CHECK(!strncmp(first, lines, sizeof lines - 1));
+
+    /* The corrected script gets both answers and goes on. Another write stops, with the facts for the host. */
+    h = recorded(&s, "export default async () => { await find(1); await buy(2, Math.random()); return buy(3) }", first, "");
+    expect(h, hbc_Kind_Done, "", "{\"n\":1}");
+    CHECK(!strcmp(s.log, "1[3] ") && hb_release(h));
+    h = recorded(&s, "export default async () => { await find(1); try { await buy(4) } catch {} }", first, "");
+    uint8_t name[32], data[2048];
+    hbc_Event e = hb_next(h, name, sizeof name, data, sizeof data - 1);
+    data[e.data_len] = 0;
+    CHECK(e.kind == hbc_Kind_Failed && e.name_len == 15 && !memcmp(name, "different_write", 15) && e.line == 1 && e.column == 60);
+    CHECK(strstr((char *)data, "\"tried\":{\"tool\":\"buy\",\"args\":[4]}") && strstr((char *)data, "\"made\":[{\"id\":\"2-") && !s.len);
+    keep(h, next, sizeof next);
+    CHECK(!strcmp(first, next));
+
+    /* A person approves one exact call. */
+    h = recorded(&s, "export default () => pay(9)", "", "");
+    expect(h, hbc_Kind_Paused, "", "");
+    keep(h, first, sizeof first);
+    const char *ask = asked(first);
+    CHECK(!s.len && !memcmp(ask, "[{\"id\":\"1-", 10) && !strcmp(ask + 19, ",\"tool\":\"pay\",\"args\":[9],\"reason\":\"approval\"}]"));
+    snprintf(decisions, sizeof decisions, "{\"approve\":[%.*s]}", 12, ask + 7);
+    h = recorded(&s, "export default () => pay(9)", first, decisions);
+    expect(h, hbc_Kind_Done, "", "{\"n\":1}");
+    CHECK(!strcmp(s.log, "2[9] ") && hb_release(h));
+
+    /* A call for hb_next counts from the moment that the host takes it, and its answer after the end of the script. */
+    h = recorded(&s, "export default async () => { const it = later(1); await later(3); await buy(\"x\").catch(() => later(2)); throw 1 }", "", "");
+    CHECK(!strcmp(asked(copy(h, first, sizeof first)), "[]"));
+    uint32_t a = expect(h, hbc_Kind_Call, "later", "[1]"), b = expect(h, hbc_Kind_Call, "later", "[3]");
+    CHECK(!hb_reply(h, b, false, BYTES("{\"a\":")) && hb_reply(h, b, false, BYTES("7")));
+    b = expect(h, hbc_Kind_Call, "later", "[2]");
+    CHECK(hb_reply(h, b, false, BYTES("7")));
+    expect(h, hbc_Kind_Failed, "script", "\"1\"");
+    CHECK(strstr(asked(copy(h, first, sizeof first)), "\"args\":[1],\"reason\":\"unknown\""));
+    CHECK(!hb_reply(h, a, false, BYTES("{")) && hb_reply(h, a, false, BYTES("8")) && !hb_reply(h, a, false, BYTES("8")));
+    keep(h, first, sizeof first);
+    CHECK(!strcmp(asked(first), "[]"));
+
+    /* A call that no tool got never happened, and one that has started still gets its answer. */
+    hbc_RunContext pulling = from(&s, "", "");
+    pulling.answer = NULL;
+    h = shopping("export default () => { later(1); null.x }", "[\"later\"]", &pulling, 0);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    keep(h, first, sizeof first);
+    CHECK(!strcmp(asked(first), "[]") && strstr(first, "{\"step\":\"queued\",\"id\":1}\n"));
+    for (int again = 0; again < 2; again++) {
+        uint8_t count = 0;
+        hbc_RunContext starting = from(&s, again ? first : "", "");
+        starting.answer = begin, starting.host = &count;
+        h = shopping(again ? "export default () => { go(7) }" : "export default () => { go(7); null.x }", "[\"go\"]", &starting, 0);
+        expect(h, again ? hbc_Kind_Done : hbc_Kind_Failed, again ? "" : "script", again ? "null" : NULL);
+        CHECK(count == 1 && strstr(asked(copy(h, next, sizeof next)), "\"unknown\""));
+        CHECK(hb_reply(h, UINT32_C(0x80000000), false, BYTES("7")));
+        keep(h, next, sizeof next);
+        CHECK(!strcmp(asked(next), "[]") && strstr(next, "\"value\":7}\n"));
+    }
+
+    /* The end of a run comes before it reads an answer, which counts if it is JSON. */
+    for (int good = 0; good < 2; good++) {
+        hbc_RunContext closing = from(&s, "", "");
+        closing.stop = shop_closed;
+        h = shopping("export default () => later(1)", "[\"find\",\"buy\",\"pay\",\"later\"]", &closing, 0);
+        a = expect(h, hbc_Kind_Call, "later", "[1]");
+        s.closed = true;
+        CHECK(good ? hb_reply(h, a, false, BYTES("7")) : !hb_reply(h, a, false, BYTES("{")) && hb_reply(h, a, false, BYTES("7")));
+        expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
+        keep(h, first, sizeof first);
+        CHECK(!strcmp(asked(first), "[]") && strstr(first, "\"value\":7}\n"));
+    }
+
+    /* A script that expects a plain value gets it again, and a new write of such a tool cannot wait for the others. */
+    h = recorded(&s, "export default async () => { let e; try { price(0) } catch (x) { e = x } buy(1); return [e, price(1) + 1, null.x] }", "", "");
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    keep(h, first, sizeof first);
+    h = recorded(&s, "export default async () => { let e; try { price(0) } catch (x) { e = x } buy(1); return [e, price(1) + 1, price(2) + 1] }", first, "");
+    expect(h, hbc_Kind_Done, "", "[\"none\",6,6]");
+    CHECK(!strcmp(s.log, "4[2] ") && hb_release(h));
+    h = recorded(&s, "export default () => { try { price(0) } catch {} return price(3) + 1 }", first, "");
+    expect(h, hbc_Kind_Failed, "different_write", NULL);
+    CHECK(!s.len && hb_release(h));
+
+    /* The host can say for each call what it is, and take each line as it is written. */
+    hbc_RunContext ctx = from(&s, "", "");
+    ctx.mark = shop_mark, ctx.store = shop_store;
+    static const char ask_buy[] = "[\"find\",{\"name\":\"buy\",\"ask\":true}]";
+    h = shopping("export default async () => { await buy(0); await buy(1); await buy(10) }", ask_buy, &ctx, 0);
+    expect(h, hbc_Kind_Paused, "", "");
+    CHECK(!strcmp(s.log, "1[0] 1[1] ") && !hb_checkpoint(h, NULL, 0) && hb_release(h));
+    strcpy(first, s.stored);
+    CHECK(strstr(first, "\"id\":1,\"read\":true,\"tool\":\"buy\"") && strstr(first, "{\"step\":\"wait\",\"id\":3,\"tool\":\"buy\",\"args\":[10]}\n"));
+    ctx = from(&s, first, "");
+    ctx.mark = shop_mark, ctx.store = shop_store;
+    h = shopping("export default async () => { await buy(1); await buy(2); null.x }", ask_buy, &ctx, 0);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(!strcmp(s.log, "1[2] ") && !strncmp(s.stored, "{\"step\":\"run\",\"decisions\":{}}\n{\"step\":\"repeat\",\"id\":2}\n", 54) && hb_release(h));
+    /* The limit is about what the library keeps. */
+    ctx = from(&s, "", "");
+    ctx.store = shop_store;
+    h = shopping("export default async () => { await buy(1); await buy(2) }", ask_buy, &ctx, 50);
+    expect(h, hbc_Kind_Done, "", "null");
+    CHECK(strstr(s.stored, "{\"step\":\"call\",\"id\":2") && hb_release(h));
+
+    /* Above its limit the run goes on, and no other can start from it. */
+    ctx = from(&s, "", "");
+    h = shopping("export default async () => { for (let i = 0; i < 9; i++) await buy(i); null.x }", "[\"find\",\"buy\"]", &ctx, 1000);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    keep(h, first, sizeof first);
+    CHECK(!strcmp(first, "{\"step\":\"start\",\"version\":1,\"lost\":true}\n") && strstr(s.log, "1[8]"));
+    h = recorded(&s, "export default () => 1", first, "");
+    expect(h, hbc_Kind_Failed, "checkpoint", NULL);
+    CHECK(hb_release(h));
+
+    /* What cannot be used starts no script. */
+    h = recorded(&s, "export default () => find(1)", "{\"step\":\"start\",\"version\":2}\n", "");
+    expect(h, hbc_Kind_Failed, "checkpoint", "\"the checkpoint has version 2, but this library reads version 1\"");
+    CHECK(!s.len && hb_release(h) && !hb_checkpoint(0, NULL, 0) && !hb_pending(BYTES("{}"), NULL, 0));
 }
 
 typedef struct { char text[128]; size_t len; int asked, limit; } Console;
@@ -897,7 +1092,7 @@ static void prepared_runs(void) {
     a = hb_start_prepared(p.program, BYTES("1"));
     ca = expect(a, hbc_Kind_Call, "ask", "[\"init\"]");
     CHECK(hb_cancel(a));
-    CHECK(!hb_reply(a, ca, false, BYTES("1")));
+    CHECK(hb_reply(a, ca, false, BYTES("1")) && !hb_reply(a, ca, false, BYTES("1")));
     expect(a, hbc_Kind_Failed, "cancelled", "\"\"");
     CHECK(hb_release(a));
     b = hb_start_prepared(p.program, BYTES("2"));
@@ -1115,7 +1310,7 @@ static void interruption(void) {
     h = hb_start_prepared_attempt(p.program, BYTES("true"), token);
     uint32_t call = expect(h, hbc_Kind_Call, "ask", "[1]");
     CHECK(hb_interrupt(token));
-    CHECK(!hb_reply(h, call, false, BYTES("1")));
+    CHECK(hb_reply(h, call, false, BYTES("1")) && !hb_reply(h, call, false, BYTES("1")));
     cancelled(h, token);
 
     uint64_t old = token;
@@ -1180,6 +1375,7 @@ int main(void) {
     at_once();
     no_handle_left();
     started();
+    checkpoints();
     output_and_stop();
     preparation();
     prepared_runs();

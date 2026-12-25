@@ -32,12 +32,66 @@ Complete programs: [Node](examples/node.mjs) and a [Worker](examples/worker/inde
 |---|---|
 | The script throws, or its source has an error | rejects with a `ScriptError` with `code` `script`, `line` and `column` |
 | A tool throws a `ToolError` | goes on. The script's call rejects with an `Error` that has the same message |
-| A tool throws anything else | rejects with that exception, and the script cannot catch it |
+| A tool, `log` or `store` throws anything else | rejects with a `ScriptError` with `code` `host` and the exception as `cause`. The script cannot catch it |
 | The script reaches a limit | rejects with a `ScriptError` with `code` `steps`, `memory`, `call_limit` or `timeout` |
 | The script waits for a promise that nothing will settle | rejects with a `ScriptError` with `code` `stalled` |
-| `signal` is aborted | rejects with the signal's reason |
+| `signal` is aborted | rejects with a `ScriptError` with `code` `aborted` and the signal's reason as `cause` |
+| A call waits for a person | rejects with a `ScriptError` with `code` `paused` |
 
-A run that ends early does not stop its tools. Pass them the same `signal` if they should stop.
+A run that ends early does not stop its tools. Pass them the same `signal` if they should stop. After a failure, `run` still waits for writes that are on their way, at most until `timeoutMs`, so that you learn what became of them.
+
+## Fix a script and continue
+
+**Every run can be fixed and resumed. There is nothing to set up, and no write happens twice.** A script that a model wrote can fail after half of its work. The error then has a `checkpoint`, and the corrected script goes on from there:
+
+```js
+const tools = {
+    listOrders: { read: true, run: ({ team }) => db.orders(team) },
+    refund: ({ id, cents }) => bank.refund(id, cents),
+};
+try {
+    await sandbox.run(`
+        const orders = await listOrders({ team: input.team });
+        for (const { id, cents } of orders) await refund({ id, cents });
+        return orders.lenght.toString();
+    `, { input, tools });
+} catch (error) {
+    // A TypeError on line 4, after all refunds were made.
+    const corrected = await askModel(error.message);
+    await sandbox.run(corrected, { input, tools, checkpoint: error.checkpoint });
+}
+```
+
+**The second run starts at the top, and every call that was made returns its recorded answer.** Only new calls reach your tools. `Date.now()` and `Math.random()` repeat too, so the arguments come out the same.
+
+**Mark what only looks something up with `read: true`.** Every other tool counts as a write. `read` can be a function of the arguments, for a tool that does both: `read: ({ method }) => method === 'GET'`.
+
+**If the new script leaves out or changes a write that was made, it stops before any other write.** `error.code` is `different_write`, and `error.message` tells the model which call was made and which one it tried. You can allow it for these writes with `skip: error.made.map(({ id }) => id)` in the next run. That undoes nothing: the write stays made, and it stays in the record.
+
+`error.pending` lists the calls that need you, as `{ id, tool, args, reason }`. The reason is `unknown` for a write that was sent but never answered, because time ran out or your tool threw something other than a `ToolError`. It is `approval` for a call of a tool with `approve: true`, which waits for a person. `approve` can be a function of the arguments too. Decide about each call in the next run:
+
+```js
+await sandbox.run(script, {
+    input, tools, checkpoint: error.checkpoint,
+    approve: ['3-09b840c0'],                                   // send this call
+    answers: { '4-1f0c9a2e': { error: 'Ann said no' } },       // or answer it yourself, with an error or a value
+});
+```
+
+An approval is good for one call with exactly these arguments. `sandbox.pending(checkpoint)` gives the same list for a checkpoint that you have stored.
+
+Three rules for your side, with the reasons in [the full description](../docs/checkpoint.md):
+
+- Throw a `ToolError` from a write only if nothing happened. The next run may send it again.
+- Never show the checkpoint to the model or let a user edit it. It is a string with all arguments and answers, and an edited one can forge approvals. `console.log(error)` leaves it out.
+- If your process or the WebAssembly instance dies during a run, the record is lost, and a run from scratch repeats the writes. Pass a `store` to survive that.
+
+**`store` gets the record in pieces while the script runs**, and it has each call before the tool starts. It may return a promise. Then hemobyte keeps nothing, and the error has no `checkpoint`. This is also how you keep the record of a run that ended well:
+
+```js
+let checkpoint = '';
+const value = await sandbox.run(script, { input, tools, store: text => { checkpoint += text; } });
+```
 
 ## See what a script uses before it runs
 
@@ -61,6 +115,7 @@ await sandbox.names('const user = await find(input.id); if (user.age > Math.PI) 
 | `maxCalls` | 1,000 | 1,000,000 |
 | `pendingCalls` | 100 | 65,536 |
 | `jsonBytes`, `dataBytes` | 4 MiB | 256 MiB |
+| `checkpointBytes` | 8 MiB | 1 GiB |
 | `dataNodes` | 1,000,000 | 16,777,216 |
 | `dataDepth` | 64 | 64 |
 | `sourceBytes` | 1 MiB | 16 MiB |
@@ -68,6 +123,8 @@ await sandbox.names('const user = await find(input.id); if (user.age > Math.PI) 
 | `nativeDepth` | 64 | 100 |
 
 `run` takes `timeoutMs`, 5,000 by default, which includes the time spent waiting.
+
+`checkpointBytes` bounds the record of the calls, which `memoryBytes` does not count. A run whose record gets longer goes on, but nothing can continue it. If it fails, its error has a `warning` instead of a `checkpoint`.
 
 **`timeoutMs` and `steps` end loops, but not a single long operation.** The sandbox checks the time at least every 1,024 steps, and some built-in functions do much work in one step. A hostile script that calls `normalize` on long strings ran for 19 seconds with a limit of one. If you run scripts from people you do not trust, use a low `memoryBytes`, which bounds each operation, and a process or Worker that you can end.
 

@@ -1,25 +1,8 @@
 // What a sandbox has to do. node.test.mjs and workerd.js run the same cases, so nothing here may need Node.
 
-function same(actual, expected, what = '') {
-    const [a, b] = [actual, expected].map(value => JSON.stringify(value) ?? 'undefined');
-    if (a !== b) throw new Error(`${what} gave ${a} instead of ${b}`);
-}
+import { fails, same, sleep } from './check.mjs';
+import { checkpointCases } from './checkpoint.mjs';
 
-async function fails(promise, expected, what = '') {
-    let error;
-    try {
-        const value = await promise;
-        error = `no error, but ${JSON.stringify(value)}`;
-    } catch (thrown) {
-        error = thrown;
-    }
-    for (const [key, value] of Object.entries(expected)) {
-        const found = error[key];
-        if (value instanceof RegExp ? !value.test(found) : found !== value) throw new Error(`${what} failed with ${key} ${found} instead of ${value} (${error})`);
-    }
-}
-
-const sleep = (ms, value) => new Promise(resolve => setTimeout(resolve, ms, value));
 const never = () => new Promise(() => {});
 /** How many instances of the module the runs in f make. */
 async function instances(f) {
@@ -40,7 +23,9 @@ async function instances(f) {
 }
 const block = ms => { for (const end = performance.now() + ms; performance.now() < end;); };
 
-export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
+export const cases = hemobyte => ({ ...sandboxCases(hemobyte), ...checkpointCases(hemobyte) });
+
+const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
     async 'a script awaits its tools and returns a value'() {
         const calls = [];
         const tools = {
@@ -63,7 +48,7 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         same(await box.run('return [input, input.length] // the end', { input: text }), [text, text.length]);
         same(Object.keys(await box.run('return JSON.parse(\'{"__proto__": 1, "a": 2}\')')), ['__proto__', 'a']);
         await fails(box.run('return 1n'), { name: 'ScriptError', code: 'script' });
-        await fails(box.run('await tool()', { tools: { tool: () => 1n } }), { name: 'TypeError', message: /BigInt/ });
+        await fails(box.run('await tool()', { tools: { tool: () => 1n } }), { code: 'host', cause: { name: 'TypeError', message: /BigInt/ } });
     },
 
     async 'large integers are refused on request, also after the host has rounded them'() {
@@ -100,7 +85,7 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         const box = new Sandbox({ jsonBytes: 1000 }), most = 'é'.repeat(499);
         same(await box.run('return await same(input)', { input: most, tools: { same: x => x } }), most);
         await fails(box.run('', { input: most + 'x' }), { name: 'RangeError', message: /input/ });
-        for (const tool of [() => most + 'x', async () => most + 'x']) await fails(box.run('try { await tool() } catch {}', { tools: { tool } }), { name: 'RangeError', message: /tool/ });
+        for (const tool of [() => most + 'x', async () => most + 'x']) await fails(box.run('try { await tool() } catch {}', { tools: { tool } }), { code: 'host', cause: { name: 'RangeError', message: /tool/ } });
         await fails(new Sandbox({ sourceBytes: 1000 }).run(' '.repeat(1000)), { name: 'RangeError', message: /script/ });
     },
 
@@ -108,7 +93,7 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         const lines = [], log = (...args) => lines.push(args);
         await new Sandbox().run('console.log("a", { b: 1 }); console.error("c\\nd"); await tool(); console.warn("\\ufeffe")', { log, tools: { tool: () => log('tool') } });
         same(lines, [['a { b: 1 }', 'stdout'], ['c\nd', 'stderr'], ['tool'], ['\ufeffe', 'stderr']]);
-        await fails(new Sandbox().run('console.log(1)', { log() { throw new TypeError('bug') } }), { name: 'TypeError', message: 'bug' });
+        await fails(new Sandbox().run('console.log(1)', { log() { throw new TypeError('bug') } }), { code: 'host', cause: { name: 'TypeError', message: 'bug' } });
     },
 
     async 'an error names its place in the script'() {
@@ -157,13 +142,14 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
             const tool = wrap(() => { throw new ToolError('HTTP 404') }), bug = wrap(() => { throw new TypeError('bug') });
             same(await box.run('try { await tool() } catch (e) { return [e instanceof Error, e.message] }', { tools: { tool } }), [true, 'HTTP 404']);
             await fails(box.run('\nawait tool()', { tools: { tool } }), { name: 'ScriptError', message: 'Error: HTTP 404', line: 2 });
-            await fails(box.run('try { await bug() } catch {} return 1', { tools: { bug } }), { name: 'TypeError', message: 'bug' });
+            await fails(box.run('try { await bug() } catch {} return 1', { tools: { bug } }), { code: 'host', message: 'a function of the host failed', cause: { name: 'TypeError', message: 'bug' } });
         }
         let calls = 0;
         const tools = { bug: () => { throw new TypeError('bug') }, count: () => { calls++ } };
-        await fails(box.run('bug(); count()', { tools }), { name: 'TypeError' });
+        const both = await box.run('bug(); count()', { tools }).catch(error => error);
+        same([both.code, both.cause.name, both.pending.map(({ tool }) => tool)], ['host', 'TypeError', ['bug']]);
         same(calls, 0);
-        await fails(box.run('await tool()', { tools: { tool: () => { throw undefined } } }).then(() => 0, error => { throw { was: error } }), { was: undefined });
+        await fails(box.run('await tool()', { tools: { tool: () => { throw undefined } } }).then(() => 0, error => { throw { code: error.code, was: error.cause } }), { code: 'host', was: undefined });
     },
 
     async 'every limit ends a run'() {
@@ -193,12 +179,12 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         for (const [tool, script] of [[never, 'await tool()'], [() => 1, 'await tool(); for (;;);']]) {
             const control = new AbortController(), reason = new Error('enough');
             const run = box.run(script, { signal: control.signal, tools: { tool: () => (control.abort(reason), tool()) } });
-            await fails(run, { message: 'enough' }, script);
+            await fails(run, { code: 'aborted', cause: { message: 'enough' } }, script);
         }
         const control = new AbortController();
         setTimeout(() => control.abort(new Error('later')), 5);
-        await fails(Promise.race([box.run('await tool()', { signal: control.signal, tools: { tool: never } }), sleep(1000, 'too late')]), { message: 'later' });
-        await fails(box.run('return 1', { signal: control.signal }), { message: 'later' });
+        await fails(Promise.race([box.run('await tool()', { signal: control.signal, tools: { tool: never } }), sleep(1000, 'too late')]), { code: 'aborted', cause: { message: 'later' } });
+        await fails(box.run('return 1', { signal: control.signal }), { code: 'aborted', cause: { message: 'later' } });
     },
 
     async 'runs share no values, also when they wait at the same time'() {
@@ -309,7 +295,7 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
     async 'a wrong option is an error'() {
         const box = new Sandbox();
         for (const options of [{ step: 1 }, { steps: -1 }, { steps: 1.5 }, { nativeDepth: 101 }]) await fails((async () => new Sandbox(options))(), { name: /TypeError|RangeError/ });
-        for (const options of [{ timeout: 1 }, { timeoutMs: NaN }, { tools: { a: 1 } }, { tools: { '': () => 1 } }, { now: 1e300 }]) await fails(box.run('return 1', options), { name: /TypeError|RangeError/ }, Object.keys(options)[0]);
+        for (const options of [{ timeout: 1 }, { timeoutMs: NaN }, { tools: { a: 1 } }, { tools: { a: null } }, { tools: { a: { run: 1 } } }, { tools: { a: { run: () => 1, reads: true } } }, { tools: { a: { run: () => 1, read: 1 } } }, { tools: { '': () => 1 } }, { skip: [] }, { checkpoint: {} }, { now: 1e300 }]) await fails(box.run('return 1', options), { name: /TypeError|RangeError/ }, Object.keys(options)[0]);
         same(await box.run('return 1'), 1);
     },
 
@@ -320,7 +306,7 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
             for (let i = 0; i < 260; i++) {
                 await box.run('await later(); return 1', { tools });
                 await fails(box.run('throw 1'), { name: 'ScriptError' });
-                await fails(box.run('await bad()', { tools }), { name: 'TypeError' });
+                await fails(box.run('await bad()', { tools }), { code: 'host' });
                 await fails(box.run('return 1', { tools: { '': () => 1 } }), { name: 'TypeError' });
             }
         }), 1);

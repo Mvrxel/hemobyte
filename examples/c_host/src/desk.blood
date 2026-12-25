@@ -16,6 +16,8 @@ pub shareable extern service HostCode {
     @indirect fn answer(fp: u64, host: Option<std.ffi.MutPtr<u8>>, tool: u32, args: [u8]) -> Answer
     @indirect fn write(fp: u64, host: Option<std.ffi.MutPtr<u8>>, stream: u32, text: [u8])
     @indirect fn stop(fp: u64, host: Option<std.ffi.MutPtr<u8>>) -> bool
+    @indirect fn mark(fp: u64, host: Option<std.ffi.MutPtr<u8>>, tool: u32, args: [u8]) -> u32
+    @indirect fn store(fp: u64, host: Option<std.ffi.MutPtr<u8>>, text: [u8])
     fn copy(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memmove"
 }
 
@@ -24,6 +26,10 @@ service Desk {
     fn answer(context: RunContext, tool: u32, args: str, limit: u64) -> Option<(Answer, Vec<u8>)>
     fn write(context: RunContext, stream: u8, text: [u8])
     fn stop(context: RunContext) -> bool
+    fn mark(context: RunContext, tool: u32, args: str) -> u8
+    fn store(context: RunContext, text: str)
+    /// A copy of a text of the host.
+    fn text(from: std.ffi.Ptr<u8>, len: u64) -> str
 }
 
 priv fn RunContext.pointer(c: RunContext) -> Option<std.ffi.MutPtr<u8>> { if c.host.is_null() { .None } else { .Some(c.host) } }
@@ -44,20 +50,27 @@ layer CallHost: Desk needs { HostCode, std.Unsafe } {
         if !context.write.is_null() { HostCode.write(context.write.raw(), context.pointer(), stream.to_u32(), text) }
     }
     fn stop(context: RunContext) -> bool { !context.stop.is_null() && HostCode.stop(context.stop.raw(), context.pointer()) }
+    fn mark(context: RunContext, tool: u32, args: str) -> u8 {
+        if context.mark.is_null() { return 0 }
+        (HostCode.mark(context.mark.raw(), context.pointer(), tool, std.bytes.of_str(args)) & 0xff).to_u8()
+    }
+    fn text(from: std.ffi.Ptr<u8>, len: u64) -> str {
+        if len == 0 { return "" }
+        let copy = Vec.zeroed_u8(len)
+        let _ = HostCode.copy(mut copy, from, len)
+        std.text.from_utf8_lossy(copy)
+    }
+    fn store(context: RunContext, text: str) { HostCode.store(context.store.raw(), context.pointer(), std.bytes.of_str(text)) }
 }
 
 /// Provide this same bundle everywhere: the compiler makes one copy of the interpreter for each kind of host.
 bundle Callbacks = { HostCode, CallHost }
 
-fn answered(mut vm: hb.Vm, kind: AnswerKind, json: [u8], data: hb.DataLimits) -> hb.Value fails { hb.Stop } {
-    if kind is .Fail { return vm.host_settled(.Reject(tool_error(mut vm, std.text.from_utf8_lossy(json))?))? }
-    let v = vm.import_json(json, data)? ?? fail vm.error(.Type, "invalid tool answer")
-    match kind {
-        .Throw => fail hb.Stop.Throw(v)
-        .Resolve => vm.host_settled(.Resolve(v))?
-        .Reject => vm.host_settled(.Reject(v))?
-        .Return | .Later | .Fail | .Started => v
-    }
+/// The answer to a call as the engine takes it, or None if it is not JSON. For Fail, `data` is the message.
+fn reply_of(mut vm: hb.Vm, kind: AnswerKind, data: [u8], limits: hb.DataLimits) -> Option<hb.HostReply> fails { hb.Stop } {
+    if kind is .Fail { return .Some(.Reject(tool_error(mut vm, std.text.from_utf8_lossy(data))?)) }
+    let .Some(v) = vm.import_json(data, limits)? else { return .None }
+    .Some(if kind is .Reject | .Throw { .Reject(v) } else { .Resolve(v) })
 }
 
 /// What a script expects of a function that fails: an Error with a message.

@@ -7,7 +7,10 @@
 FROM_HOST("answer") void answer(void *out, uint32_t run, uint32_t tool, const uint8_t *args, size_t len);
 FROM_HOST("write") void write_line(uint32_t run, uint32_t stream, const uint8_t *text, size_t len);
 FROM_HOST("stop") int stop(uint32_t run);
+FROM_HOST("mark") uint32_t mark(uint32_t run, uint32_t tool, const uint8_t *args, size_t len);
+FROM_HOST("store") void store(uint32_t run, const uint8_t *text, size_t len);
 
 __attribute__((export_name("hb_callback"))) void *callback(int which) {
-    return which == 0 ? (void *)answer : which == 1 ? (void *)write_line : (void *)stop;
+    static void *const all[] = {(void *)answer, (void *)write_line, (void *)stop, (void *)mark, (void *)store};
+    return all[which];
 }

@@ -1,19 +1,25 @@
 /// One realm per session. Queue owned messages, never guest values or C pointers.
 namespace hbc
 
-/// `call` is a number from the host, or 0 for a call that it gets from hb_next.
-priv struct Pending { ticket: hb.HostTicket, tool: u32, args: str, call: u32 = 0 }
+/// `call` is a number from the host, or 0 for a call that it gets from hb_next. `entry` is its number in the log.
+struct Pending { ticket: hb.HostTicket, tool: u32, args: str, call: u32 = 0, entry: u32 = 0 }
 /// hb_next counts its calls from 1. The host's own numbers start here.
-priv const FIRST_OWN_CALL: u64 = 0x8000_0000
-priv service Outbox { fn take() -> Vec<Pending> }
+const FIRST_OWN_CALL: u64 = 0x8000_0000
+/// The record is in here while the VM runs.
+priv struct Queue { calls: Vec<Pending> = [], record: Vec<Record> = [] }
+priv service Outbox {
+    fn take() -> Vec<Pending>
+    fn swap_record(mut record: Vec<Record>)
+}
 
 // Each value that this holds goes along with every call in the engine that can run JS.
 priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs { Desk } {
     let watch: Watch = Watch.open(context)
-    let queue: std.sync.Mutex<Vec<Pending>> = std.sync.Mutex.new(Vec.new<Pending>())
+    let queue: std.sync.Mutex<Queue> = std.sync.Mutex.new(Queue {})
     defer Watch.close(move watch)
     fn cancelled() -> bool { watch.poll() || Desk.stop(context) }
-    fn take() -> Vec<Pending> { queue.with { mut q => std.mem.take(mut q) } }
+    fn take() -> Vec<Pending> { queue.with { mut q => std.mem.take(mut q.calls) } }
+    fn swap_record(mut record: Vec<Record>) { queue.with { mut q => std.mem.swap(mut q.record, mut record) } }
     fn write(stream: u8, bytes: [u8]) { Desk.write(context, stream, bytes) }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { config.files.load(specifier, referrer) }
     fn now_ms() -> f64 { context.epoch_ms.to_f64() }
@@ -21,33 +27,60 @@ priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs {
     fn seed() -> u64 { context.seed }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         let args = vm.snapshot_args_json(c, config.data)?
-        let own = 0u32
-        if Desk.answer(context, id, args, config.json_bytes) is .Some((a, json)) {
-            if !(a.kind is .Started) { return answered(mut vm, a.kind, json, config.data)? }
-            if a.data_len < FIRST_OWN_CALL || a.data_len > 0xffff_ffff { fail vm.error(.Type, "invalid tool answer") }
-            own = a.data_len.to_u32()
-        }
-        let (promise, ticket) = vm.host_pending()?
-        queue.with { mut q => q.push(Pending { ticket, tool: id, args: if own == 0 { args } else { "" }, call: own }) }
-        promise
+        let result: Result<hb.Value, hb.Stop> = queue.with { mut q => try q.record[0].call(mut vm, config, context, id, move args, mut q.calls) }
+        result?
     }
 }
 
-struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0 }
-struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, policy: taskmap.RunPolicy, data: hb.DataLimits, json_bytes: u64, code_from_strings: bool }
+struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0, entry: u32 = 0 }
+/// `rules` has what the host says about each tool. `asks` is set if one of them can wait for a person.
+struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, rules: Vec<u8> = [], asks: bool = false, policy: taskmap.RunPolicy
+                data: hb.DataLimits, json_bytes: u64, log_bytes: u64, code_from_strings: bool }
+/// A call that the host has, with its number in the log.
+@derive(Copy)
+struct Open { ticket: hb.HostTicket, entry: u32 }
 struct Session {
     json_bytes: u64 = 0
     context: RunContext = RunContext {}
     active: Option<hb.AgentRun> = .None
     messages: std.VecDeque<Message> = std.VecDeque.new()
-    tickets: Map<u32, hb.HostTicket> = Map.new(), delivered: u32 = 0
+    tickets: Map<u32, Open> = Map.new(), delivered: u32 = 0
+    record: Vec<Record> = []
 }
 
+fn Config.rule(c: Config, tool: u32) -> u8 { if c.rules.is_empty() { 0u8 } else { c.rules[tool.to_u64()] } }
+
+/// Tools are names or `{"name": text, "read": bool, "approve": bool, "plain": bool, "ask": bool}`.
 fn Config.new(move files: taskmap.Task, grants: [u8], profile: Profile) -> Option<Config> {
     if grants.len() > 131_072 { return .None }
+    if (try std.json.decode_bytes<Vec<str>>(grants)) is .Ok(tools) { return Config.with_tools(move files, move tools, profile) }
+    let doc = std.json.Doc.parse_bytes(grants) catch { _ => return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    let tools: Vec<str> = []
+    let rules: Vec<u8> = []
+    let it = root.elems()
+    while it.next(root) is .Some(n) {
+        if n.as_str() is .Some(name) { tools.push(name); rules.push(0); continue }
+        let rule = 0u8
+        let fields = n.fields()
+        while fields.next(n) is .Some(f) {
+            if f.key_eq("name") { continue }
+            let bit = if f.key_eq("read") { READ } else if f.key_eq("approve") { APPROVE } else if f.key_eq("plain") { PLAIN } else if f.key_eq("ask") { ASK } else { return .None }
+            if f.value.as_bool()? { rule = rule | bit }
+        }
+        tools.push(n.get("name")?.as_str()?)
+        rules.push(rule)
+    }
+    let c = Config.with_tools(move files, move tools, profile)?
+    for rule in rules { if rule & (APPROVE | ASK) != 0 { c.asks = true } }
+    c.rules = move rules
+    .Some(move c)
+}
+
+priv fn Config.with_tools(move files: taskmap.Task, move tools: Vec<str>, profile: Profile) -> Option<Config> {
     let limits = profile.options.limits
     let data = limits.data(profile.options.exact_integers)
-    let tools = std.json.decode_bytes<Vec<str>>(grants) ?? return .None
     if tools.len() > 1024 { return .None }
     let bindings: Vec<hb.AgentTool> = []
     let names: Set<str> = Set.new()
@@ -57,19 +90,21 @@ fn Config.new(move files: taskmap.Task, grants: [u8], profile: Profile) -> Optio
         bindings.push(hb.AgentTool { name: name.clone(), id: i.to_u32() })
     }
     .Some(Config { files: move files, tools: move bindings, policy: limits.clone(), data, json_bytes: profile.json_bytes
-                   code_from_strings: profile.code_from_strings })
+                   log_bytes: profile.checkpoint_bytes, code_from_strings: profile.code_from_strings })
 }
 
-fn Config.limits(c: Config, interruptible: bool) -> Option<hb.Limits> {
+fn Config.limits(c: Config, interruptible: bool, strict: bool) -> Option<hb.Limits> {
     let limits = c.files.limits(c.policy, c.tools)?
     limits.interruptible = interruptible
     limits.code_from_strings = c.code_from_strings
+    // Then calls wait that no tool has, and the record counts the others itself.
+    if strict { limits.pending_calls = c.policy.max_calls.to_u32() }
     .Some(limits)
 }
 
 fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> needs { Desk } {
     // Only a run owns a clock, random stream and optional interruption token.
-    let .Some(limits) = c.limits(true) else { return .Err(failure("requirements")) }
+    let .Some(limits) = c.limits(true, c.asks) else { return .Err(failure("requirements")) }
     provide { Capture(c, RunContext {}) } {
         let image = hb.AgentProgram.prepare_module(limits, c.tools, c.files.source(), c.files.entry, c.files.export_name) catch {
             hb.AgentFailure.Steps => return .Err(failure("steps"))
@@ -81,58 +116,134 @@ fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> needs { Desk } 
 }
 
 fn Session.start(c: Config, input: [u8], context: RunContext) -> Session needs { Desk } {
-    let s = Session { context, json_bytes: c.json_bytes }
-    let .Some(limits) = c.limits(context.attempt != 0 || !context.stop.is_null()) else { s.finish(failure("requirements")); return move s }
+    let s = Session.begin(c, context)
+    if !s.messages.is_empty() { return move s }
+    let context = s.context
+    let .Some(limits) = c.limits(context.attempt != 0 || !context.stop.is_null(), s.record[0].strict) else { s.finish(failure("requirements")); return move s }
     provide { Capture(c, context) } {
+        Outbox.swap_record(mut s.record)
         let task = hb.AgentRun.start_module_with(limits, c.policy.max_calls.to_u32(), c.tools, c.files.source(),
                                                  c.files.entry, c.files.export_name, hb.JsonText { text: input }, c.data)
-        s.advance(c, move task, finish_once)
+        s.advance(c, move task)
     }
+    s.follow(c)
+    s.deliver(c, finish_once)
     move s
 }
 
-fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: [u8], context: RunContext) -> Session needs { Desk } {
-    let s = Session { context, json_bytes: c.json_bytes }
-    provide { Capture(c, context) } {
-        let task = image.start_module_with(c.policy.max_calls.to_u32(), hb.JsonText { text: input }, c.data)
-        s.advance(c, move task) { move run, limits => recycle(mut image, move run, limits) }
+/// A session before its script. A checkpoint sets its clock and seed. One that cannot be used leaves a message. `exact` is
+/// for a run that has to do the same as the one in the checkpoint: see Record.load.
+fn Session.begin(c: Config, context: RunContext, exact: bool = false) -> Session needs { Desk } {
+    let s = Session { context, json_bytes: c.json_bytes, record: one(Record.new(c, context)) }
+    if context.checkpoint_len == 0 { return move s }
+    s.record[0].load(Desk.text(context.checkpoint, context.checkpoint_len), Desk.text(context.decisions, context.decisions_len), exact) catch {
+        Misuse { text } => { s.finish(failure("checkpoint", text)); return move s }
     }
+    s.record[0].log.open(context)
+    if s.record[0].unknown() is .Some(message) { s.finish(move message); return move s }
+    s.context.epoch_ms = s.record[0].log.start
+    s.context.seed = s.record[0].log.seed
+    move s
+}
+
+/// Take a waiting run as far as its record goes: give it the answers that are due, and send the writes that waited.
+priv fn Session.follow(mut s: Session, c: Config) needs { Desk } {
+    if !s.record[0].strict { return }
+    while s.active.take() is .Some(task) {
+        if task.state() is .Done(_) { s.active = .Some(move task); return }
+        match s.record[0].next() {
+            .Host => { s.active = .Some(move task); return }
+            .Pause => { task.abort(); s.finish(s.record[0].paused(c)) }
+            .Differ => { task.abort(); s.finish(s.record[0].different()) }
+            .Release => {
+                let queue = s.record[0].release(c, s.context)
+                if s.record[0].last_word.take() is .Some(message) { task.abort(); s.finish(move message); return }
+                s.enqueue(c, move queue)
+                s.active = .Some(move task)
+            }
+            .Answer(i) => {
+                let (due, kind, data, time) = s.record[0].take_due(i, s.context.epoch_ms)
+                s.context.epoch_ms = time
+                let context = s.context
+                provide { Capture(c, context) } {
+                    Outbox.swap_record(mut s.record)
+                    let _ = try task.settle(due.ticket) { mut vm => try {
+                        reply_of(mut vm, kind, std.bytes.of_str(data), c.data)? ?? hb.HostReply.Keep
+                    } }
+                    s.advance(c, move task)
+                }
+            }
+        }
+    }
+}
+
+fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: [u8], context: RunContext) -> Session needs { Desk } {
+    let s = Session.begin(c, context)
+    if !s.messages.is_empty() { return move s }
+    let context = s.context
+    provide { Capture(c, context) } {
+        Outbox.swap_record(mut s.record)
+        let task = image.start_module_with(c.policy.max_calls.to_u32(), hb.JsonText { text: input }, c.data)
+        s.advance(c, move task)
+    }
+    s.follow(c)
+    s.deliver(c) { move run, limits => recycle(mut image, move run, limits) }
     move s
 }
 
 fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, call: u32, kind: AnswerKind,
                           data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
-    s.reply(c, call, kind, data, epoch_ms) { move run, limits => recycle(mut image, move run, limits) }
-}
-
-/// data is JSON, or for .Fail the message.
-fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>,
-                 complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) -> bool needs { Desk } {
-    let .Some(ticket) = s.tickets.remove(call) else { return false }
-    let .Some(task) = s.active.take() else { return false }
-    // A stale ticket cannot change the snapshot. Settlement itself can reenter JS.
-    let before = s.context.epoch_ms
-    if epoch_ms is .Some(ms) { s.context.epoch_ms = ms }
-    let context = s.context
-    let valid = true
-    provide { Capture(c, context) } {
-        let delivered = try task.settle(ticket) { mut vm => try {
-            if kind is .Fail { return .Ok(hb.HostReply.Reject(tool_error(mut vm, std.text.from_utf8_lossy(data))?)) }
-            let .Some(v) = vm.import_json(data, c.data)? else { valid = false; return .Ok(.Keep) }
-            if kind is .Reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
-        } }
-        // Reading a text that turns out to be invalid can still end the run at its memory limit.
-        if !valid && task.state() is .Waiting(_) {
-            s.context.epoch_ms = before
-            s.tickets.insert(call, ticket)
-            s.active = .Some(move task)
-        } else if delivered.is_err() {
-            task.abort()
-            s.finish(failure("script", "invalid internal ticket"))
-        } else { s.advance(c, move task, complete) }
-    }
+    let valid = s.reply(c, call, kind, data, epoch_ms)
+    s.deliver(c) { move run, limits => recycle(mut image, move run, limits) }
     valid
 }
+
+/// `data` is JSON, or for .Fail the message. Session.deliver has to follow.
+fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
+    let .Some(open) = s.tickets.remove(call) else { return false }
+    let before = s.context.epoch_ms
+    // A store and the record of a run that has ended get nothing back.
+    if (s.record[0].log.stored || s.active.is_none()) && !readable(kind, data) {
+        s.tickets.insert(call, open)
+        return false
+    }
+    let .Some(task) = s.active.take() else { s.record[0].answer(c, s.context, open.entry, kind, data, .None); return true }
+    // A stale ticket cannot change the snapshot. Settlement itself can reenter JS, whose calls come after the answer.
+    s.context.epoch_ms = s.record[0].clock(before, epoch_ms)
+    s.record[0].answer(c, s.context, open.entry, kind, data, if s.context.epoch_ms != before { .Some(s.context.epoch_ms) } else { .None })
+    let context = s.context
+    let valid = false
+    provide { Capture(c, context) } {
+        Outbox.swap_record(mut s.record)
+        let delivered = try task.settle(open.ticket) { mut vm => try {
+            let .Some(reply) = reply_of(mut vm, kind, data, c.data)? else { return .Ok(.Keep) }
+            valid = true
+            reply
+        } }
+        let refused = !valid && delivered.is_ok() && task.state() is .Waiting(_)
+        // A run can end before it has read the text. The log keeps that answer too, unless it is not JSON.
+        if !valid && !refused { valid = readable(kind, data) }
+        if !valid {
+            Outbox.swap_record(mut s.record)
+            s.record[0].take_back()
+            Outbox.swap_record(mut s.record)
+            s.tickets.insert(call, open)
+        }
+        if refused {
+            Outbox.swap_record(mut s.record)
+            s.context.epoch_ms = before
+            s.active = .Some(move task)
+        } else if delivered.is_err() {
+            Outbox.swap_record(mut s.record)
+            task.abort()
+            s.finish(failure("script", "invalid internal ticket"))
+        } else { s.advance(c, move task) }
+    }
+    s.follow(c)
+    valid
+}
+
+fn readable(kind: AnswerKind, data: [u8]) -> bool { kind is .Fail || (try std.json.Doc.parse_bytes(data)).is_ok() }
 
 fn Session.check_interrupt(mut s: Session) {
     if interrupted(s.context.attempt) { let _ = s.cancel() }
@@ -168,29 +279,55 @@ priv fn run_failure(task: hb.AgentRun) -> Message {
     move message
 }
 
-// Completion invalidates both dispatched tickets and any calls not yet pulled.
+fn Session.log_text(s: Session, c: Config) -> str {
+    let r = s.record[0]
+    r.log.text(c, if r.follows_calls() { Vec.new<u32>() } else { s.idle() })
+}
+
+/// The calls that wait for hb_next, by their numbers in the log.
+fn Session.idle(s: Session) -> Vec<u32> {
+    let calls: Vec<u32> = []
+    for i in 0..s.messages.len() { if s.messages.get(i) is .Some(m) && m.ticket.is_some() { calls.push(m.entry) } }
+    move calls
+}
+
+// Completion drops the calls that were not pulled. The record still takes the answers to the others.
 fn Session.finish(mut s: Session, move message: Message) {
-    s.tickets.clear()
+    if !s.record.is_empty() && !s.record[0].follows_calls() { for call in s.idle() { s.record[0].log.mark(.Queued, call) } }
     s.messages.clear()
     if end_attempt(s.context.attempt) { s.messages.push_back(failure("cancelled")) }
     else { s.messages.push_back(move message) }
     s.context.attempt = 0
 }
 
-priv fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun,
-                        complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) needs { hb.Host, Outbox } {
+/// Leaves a run that is done in `active` for Session.deliver.
+priv fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun) needs { hb.Host, Outbox, Desk } {
     while task.state() is .Ready { task.pump(16) }
-    if task.state() is .Waiting(_) {
-        for item in move Outbox.take() {
-            if item.call != 0 { s.tickets.insert(item.call, item.ticket); continue }
-            s.messages.push_back(Message { kind: .Call, name: c.tools[item.tool.to_u64()].name.clone(),
-                                           data: move item.args, ticket: .Some(item.ticket) })
-        }
-        s.active = .Some(move task)
-        return
-    }
+    Outbox.swap_record(mut s.record)
+    if s.record[0].log.stored { s.record[0].log.flush(c, s.context) }
+    let queue = Outbox.take()
+    let last: Option<Message> = .None
+    if s.record[0].strict && !(task.state() is .Waiting(_)) { last = s.record[0].verdict(c, s.context, task.state() is .Done(_), mut queue) }
+    // Also at the end of a script: some tools may have started, and the log has to know which calls no tool got.
+    s.enqueue(c, move queue)
+    if last is .Some(message) { s.finish(move message); return }
     if task.state() is .Failed(_) { s.finish(run_failure(task)); return }
+    s.active = .Some(move task)
+}
+
+fn Session.deliver(mut s: Session, c: Config, complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) {
+    let done = if s.active is .Some(task) { task.state() is .Done(_) } else { false }
+    if !done { return }
+    let .Some(task) = s.active.take() else { return }
     s.finish(complete(move task, c.data) ?? failure("script", "missing result"))
+}
+
+priv fn Session.enqueue(mut s: Session, c: Config, move queue: Vec<Pending>) {
+    for item in move queue {
+        if item.call != 0 { s.tickets.insert(item.call, Open { ticket: item.ticket, entry: item.entry }); continue }
+        s.messages.push_back(Message { kind: .Call, name: c.tools[item.tool.to_u64()].name.clone(),
+                                       data: move item.args, ticket: .Some(item.ticket), entry: item.entry })
+    }
 }
 
 fn finish_once(move task: hb.AgentRun, data: hb.DataLimits) -> Option<Message> {

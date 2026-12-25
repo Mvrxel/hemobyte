@@ -5,6 +5,8 @@ const config :Workerd.Config = (
         modules = [
             (name = "test/workerd.js", esModule = embed "workerd.js"),
             (name = "test/cases.mjs", esModule = embed "cases.mjs"),
+            (name = "test/check.mjs", esModule = embed "check.mjs"),
+            (name = "test/checkpoint.mjs", esModule = embed "checkpoint.mjs"),
             (name = "src/worker.js", esModule = embed "../src/worker.js"),
             (name = "src/sandbox.js", esModule = embed "../src/sandbox.js"),
             (name = "src/late.js", esModule = embed "../src/late.js"),

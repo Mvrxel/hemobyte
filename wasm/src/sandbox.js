@@ -2,11 +2,11 @@
 // in 32-bit memory. node.js and worker.js only load the module.
 import { start } from './late.js';
 
-const DONE = 2, FAILED = 3, WAITING = 4;                                // hbc_Kind
+const DONE = 2, FAILED = 3, WAITING = 4, PAUSED = 6;                    // hbc_Kind
 const LATER = 0, RESOLVE = 3, FAIL = 5, STARTED = 6;                    // hbc_AnswerKind
 const FIRST_CALL = 2 ** 31;                                             // The host's own call numbers start here.
 const MOST_RUNS = 1000;                                                 // The module has room for 1,023 open runs.
-const EVENT_BYTES = 32, PROFILE_BYTES = 112, CONTEXT_BYTES = 40, NAME_BYTES = 256;
+const EVENT_BYTES = 32, PROFILE_BYTES = 120, CONTEXT_BYTES = 80, NAME_BYTES = 256;
 
 // The place of each limit in hbc_Profile, in units of 8 bytes, with its default and its highest value.
 const LIMITS = {
@@ -21,6 +21,7 @@ const LIMITS = {
     dataDepth: [8, 64, 64],
     sourceBytes: [10, 2 ** 20, 2 ** 24],
     jsonBytes: [12, 4 * 2 ** 20, 2 ** 28],
+    checkpointBytes: [14, 8 * 2 ** 20, 2 ** 30],
 };
 // The place of each flag, in bytes, with its default.
 const FLAGS = { exactIntegers: [72, false], codeFromStrings: [104, true] };
@@ -30,7 +31,12 @@ const FAILURES = {
     call_limit: 'call limit reached',
     stalled: 'the script waits for a promise that nothing will settle',
     timeout: 'time limit reached',
+    aborted: 'the host cancelled the run',
+    host: 'a function of the host failed',
+    paused: 'a call waits for the approval of a person',
 };
+/** What a tool can say about its calls, with the bits that the engine takes for it. */
+const MARKS = { read: 1, approve: 2 };
 const [HEAD, TAIL] = ['export default async input => (await (async input => {\n', '\n})(input)) ?? null'];
 
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBOM: true });
@@ -41,8 +47,8 @@ export class ToolError extends Error {
 
 export class ScriptError extends Error {
     name = 'ScriptError';
-    constructor(code, message, line = 0, column = 0) {
-        super(message || FAILURES[code] || code);
+    constructor(code, message, line = 0, column = 0, options) {
+        super(message || FAILURES[code] || code, options);
         this.code = code;
         this.line = line;
         this.column = column;
@@ -50,7 +56,7 @@ export class ScriptError extends Error {
 }
 
 /** One instance of the module. Its runs share a memory, but no values. */
-class Engine {
+export class Engine {
     runs = new Map();
     broken = false;
     busy = 0;                   // The calls into the module that are on the stack.
@@ -64,6 +70,8 @@ class Engine {
             answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
             write: (id, stream, at, length) => on(id, run => run.write(stream, this.text(at, length))),
             stop: id => on(id, run => run.stopped()) ? 1 : 0,
+            mark: (id, tool, at, length) => on(id, run => run.mark(tool, this.text(at, length))),
+            store: (id, at, length) => on(id, run => run.store(this.text(at, length))),
         }, intl);
         this.exports = exports;
         this.second = second;           // What only Intl, Temporal and the locale methods need.
@@ -108,6 +116,24 @@ class Engine {
         return [this.#data, this.#room];
     }
 
+    /** The text that a function of the module writes. */
+    copy(name, ...args) {
+        for (;;) {
+            const [at, room] = this.reserve(0), length = Number(this.call(name, ...args, at, room));
+            if (length <= room) return this.text(at, length);
+            this.reserve(length);
+        }
+    }
+
+    pending(checkpoint) {
+        const bytes = encoder.encode(checkpoint), at = this.call('blood_alloc', bytes.length + 1, 8) >>> 0;
+        new Uint8Array(this.exports.memory.buffer).set(bytes, at);
+        const calls = this.copy('hb_pending', at, bytes.length);
+        this.call('blood_free', at, bytes.length + 1);
+        if (!calls) throw new TypeError('this is not a checkpoint that a run can start from');
+        return JSON.parse(calls);
+    }
+
     /** Copy strings next to each other. Returns the address and length of each. */
     lend(...strings) {
         const parts = strings.map(string => encoder.encode(string));
@@ -121,7 +147,7 @@ class Engine {
     }
 }
 
-class Run {
+export class Run {
     #engine;
     #limits;
     #flags;
@@ -132,48 +158,81 @@ class Run {
     #failure;                   // An exception of the host's code, which ends the run.
     #calls = 0;
     #open = 0;
+    #writes = new Set();        // The open calls whose outcome matters after the end of the script.
     #arrived = [];
     #wake = () => {};
+    #stored;                    // A promise while the host's store works.
     #deadline;
+    #record;                    // The text of the checkpoint, once the handle is gone.
 
-    constructor(engine, limits, flags, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, ...unknown }) {
+    constructor(engine, limits, flags, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, checkpoint = '', approve, answers, skip, store, ...unknown }) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
-        for (const name in tools) if (typeof tools[name] !== 'function') throw new TypeError(`the tool ${name} is not a function`);
+        this.#tools = Object.entries(tools).map(([name, tool]) => {
+            const { run, ...marks } = typeof tool === 'function' ? { run: tool } : tool ?? {};
+            if (typeof run !== 'function') throw new TypeError(`the tool ${name} is not a function and has no run function`);
+            for (const key in marks) if (!(key in MARKS) || !['boolean', 'function'].includes(typeof marks[key])) throw new TypeError(`the tool ${name} has a wrong ${key}`);
+            return { name, run: (...args) => tool === run ? run(...args) : tool.run(...args), marks };
+        });
         if (!(timeoutMs >= 0)) throw new RangeError('timeoutMs must be a positive number');
         if (now !== undefined && !(Math.abs(now) <= 8.64e15)) throw new RangeError('now is not a time');
+        if (typeof checkpoint !== 'string') throw new TypeError('checkpoint must be the string that a run gave');
+        const decisions = JSON.stringify({ approve, answers, skip });
+        if (decisions !== '{}' && !checkpoint) throw new TypeError('approve, answers and skip need the checkpoint that they are about');
         this.#engine = engine;
         this.#limits = limits;
         this.#flags = flags;
-        this.#options = { input, log, signal, now, seed };
-        this.#tools = Object.entries(tools);
+        this.#options = { input, log, signal, now, seed, checkpoint, decisions: decisions === '{}' ? '' : decisions, store };
         this.#deadline = performance.now() + timeoutMs;
         this.#id = engine.add(this);
     }
 
+    async complete(script) {
+        this.start(script);
+        try {
+            const value = await this.finish();
+            await this.stored();
+            if (this.#failure) this.#stop();
+            return value;
+        } catch (error) {
+            if (error instanceof ScriptError) await this.close(error);
+            throw error;
+        }
+    }
+
     start(script) {
-        const engine = this.#engine, { input, now = Date.now(), seed = Math.floor(Math.random() * 2 ** 53) } = this.#options;
-        const spans = engine.lend(HEAD + script + TAIL, json(input), JSON.stringify(this.#tools.map(([name]) => name)));
+        const engine = this.#engine, { input, now = Date.now(), seed = Math.floor(Math.random() * 2 ** 53), checkpoint, decisions, store } = this.#options;
+        const grants = this.#tools.map(({ name, marks }) => ({
+            name, read: marks.read === true, approve: marks.approve === true, ask: Object.values(marks).some(mark => typeof mark === 'function'),
+        }));
+        const spans = engine.lend(HEAD + script + TAIL, json(input), JSON.stringify(grants), checkpoint, decisions);
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         if (spans[3] > this.#limits.jsonBytes) throw new RangeError('the input is longer than jsonBytes');
 
         const profile = this.#profile(), context = profile + PROFILE_BYTES;
-        const callbacks = [0, 1, 2].map(which => engine.call('hb_callback', which));
+        const callbacks = [0, 1, 2, 3, 4].map(which => engine.call('hb_callback', which));
         const view = engine.view();
         view.setBigInt64(context, BigInt(Math.trunc(now)), true);
         view.setBigUint64(context + 8, BigInt.asUintN(64, BigInt(seed)), true);
         view.setBigUint64(context + 16, 0n, true);
-        callbacks.forEach((callback, i) => view.setUint32(context + 24 + 4 * i, callback, true));
+        callbacks.slice(0, 3).forEach((callback, i) => view.setUint32(context + 24 + 4 * i, callback, true));
         view.setUint32(context + 36, this.#id, true);
-        this.#handle = engine.call('hb_start_profile_with_context', ...spans, profile, context);
+        view.setUint32(context + 40, callbacks[3], true);
+        view.setUint32(context + 44, store ? callbacks[4] : 0, true);
+        view.setUint32(context + 48, spans[6], true);
+        view.setBigUint64(context + 56, BigInt(spans[7]), true);
+        view.setUint32(context + 64, spans[8], true);
+        view.setBigUint64(context + 72, BigInt(spans[9]), true);
+        this.#handle = this.launch(...spans.slice(0, 6), profile, context);
         if (!this.#handle) throw new TypeError('the engine refused the names of the tools or the input');
     }
 
-    /** Instead of start(): only read the script, so that finish() gives the names in it. */
+    /** Only read the script, for the names in it. */
     read(script) {
-        const spans = this.#engine.lend(HEAD + script + TAIL, JSON.stringify(this.#tools.map(([name]) => name)));
+        const spans = this.#engine.lend(HEAD + script + TAIL, JSON.stringify(this.#tools.map(({ name }) => name)));
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         this.#handle = this.#engine.call('hb_names', ...spans, this.#profile());
         if (!this.#handle) throw new TypeError('the engine refused the names of the tools');
+        return this.finish();
     }
 
     /** Write the limits of this run where the module reads them, and return that address. */
@@ -185,13 +244,24 @@ class Run {
         for (const name in FLAGS) view.setUint8(profile + FLAGS[name][0], this.#flags[name] ? 1 : 0);
         return profile;
     }
+    /** Give the script to the engine. Returns the handle of the run. */
+    launch(...args) { return this.#engine.call('hb_start_profile_with_context', ...args); }
 
     release() {
         this.#engine.runs.delete(this.#id);
         if (this.#handle && !this.#engine.broken) this.#engine.call('hb_release', this.#handle);
+        this.#handle = 0n;
     }
 
-    // The module calls these three while it runs, so nothing may escape from them.
+    /** Another run needs the room of this one, which is over time but has not noticed yet. */
+    evict() {
+        this.#record = this.#text();
+        this.release();
+    }
+
+    #text() { return this.#record ?? (this.#engine.broken ? '' : this.#engine.copy('hb_checkpoint', this.#handle)); }
+
+    // The module calls these while it runs, so nothing may escape from them.
 
     answer(out, tool, args) {
         const reply = (kind, at, length) => {
@@ -200,13 +270,16 @@ class Run {
             view.setUint32(out + 4, at, true);
             view.setBigUint64(out + 8, BigInt(length), true);
         };
+        // Without room for another promise the engine throws into the script, and the tool must not run.
+        if (this.#failure || this.#open >= this.#limits.pendingCalls) return reply(LATER, 0, 0);
+        const { run, marks } = this.#tools[tool];
+        let read = false;
         try {
-            // Without room for another promise the engine throws into the script, and the tool must not run.
-            if (this.#open >= this.#limits.pendingCalls) return reply(LATER, 0, 0);
-            const value = this.#tools[tool][1](...JSON.parse(args));
+            const values = JSON.parse(args);
+            read = says(marks.read, values);
+            const value = this.#stored ? this.#stored.then(() => run(...values)) : run(...values);
             if (typeof value?.then !== 'function') return reply(RESOLVE, ...this.#lend(value));
-            const call = FIRST_CALL + this.#calls++;
-            this.#open++;
+            const call = this.#begin(read);
             const arrive = settled => {
                 this.#arrived.push({ call, ...settled });
                 this.#wake();
@@ -214,7 +287,45 @@ class Run {
             Promise.resolve(value).then(value => arrive({ value }), error => arrive({ error, failed: true }));
             reply(STARTED, 0, call);
         } catch (error) {
-            reply(FAIL, ...this.#engine.lend(this.#explain(error)));
+            const text = this.#explain(error);
+            // Nobody knows whether the tool did its work, so the call stays open and nothing more arrives.
+            if (text === undefined) reply(STARTED, 0, this.#begin(true));
+            else reply(FAIL, ...this.#engine.lend(text));
+        }
+    }
+
+    /** The number of a call that the script waits for. */
+    #begin(read) {
+        const call = FIRST_CALL + this.#calls++;
+        this.#open++;
+        if (!read) this.#writes.add(call);
+        return call;
+    }
+
+    mark(tool, args) {
+        try {
+            const { marks } = this.#tools[tool];
+            return Object.keys(MARKS).reduce((bits, key) => says(marks[key], JSON.parse(args)) ? bits | MARKS[key] : bits, 0);
+        } catch (error) {
+            this.#failure ??= { error };
+            return 0;
+        }
+    }
+
+    /** The host's store gets one text after the other, and a tool starts only after its call is stored. */
+    store(text) {
+        try {
+            const { store } = this.#options, stored = this.#stored ? this.#stored.then(() => store(text)) : store(text);
+            if (typeof stored?.then !== 'function') return;
+            const done = Promise.resolve(stored).then(() => { if (this.#stored === done) this.#stored = undefined; }, error => {
+                this.#failure ??= { error };
+                this.#wake();
+                throw error;
+            });
+            done.catch(() => {});
+            this.#stored = done;
+        } catch (error) {
+            this.#failure ??= { error };
         }
     }
 
@@ -232,11 +343,10 @@ class Run {
 
     get expired() { return performance.now() > this.#deadline; }
 
-    /** What the script gets to know about an exception of the host's code. */
+    /** What the script gets to know about an exception of the host's code. Nothing if the run ends with it. */
     #explain(error) {
         if (error instanceof ToolError) return String(error.message);
         this.#failure ??= { error };
-        return '';
     }
 
     /** The address and length of a tool's result as JSON. */
@@ -248,12 +358,17 @@ class Run {
 
     async finish() {
         for (;;) {
+            // Before hb_next hands out calls that no tool will get.
+            if (this.#failure) this.#stop();
             const { kind, name, data, line, column } = this.#next();
-            if (this.#failure) throw this.#failure.error;
             if (kind === DONE) return JSON.parse(data);
+            if (kind === PAUSED) throw new ScriptError('paused');
             if (kind === FAILED) {
                 if (name === 'cancelled') this.#stop();
-                throw new ScriptError(name, JSON.parse(data), Math.max(line - 1, 0), line > 1 ? column : 0);
+                const said = JSON.parse(data), { message, ...facts } = typeof said === 'string' ? { message: said } : said;
+                // A mistake of the host. No script ran.
+                if (name === 'checkpoint') throw new TypeError(message);
+                throw Object.assign(new ScriptError(name, message, Math.max(line - 1, 0), line > 1 ? column : 0), facts);
             }
             if (kind !== WAITING) throw new Error('the engine lost the run');
             if (!this.#arrived.length) await this.#arrival();
@@ -262,9 +377,31 @@ class Run {
         }
     }
 
+    /** After a failure, writes that are still open may tell what became of them. Then the error gets what the next run needs. */
+    async close(error) {
+        while (this.#writes.size && !this.expired && !this.#options.signal?.aborted) {
+            if (!this.#arrived.length) await this.#arrival();
+            for (const settled of this.#arrived.splice(0)) this.#reply(settled);
+        }
+        await this.stored();
+        const checkpoint = this.#text();
+        if (!checkpoint) return;
+        if (JSON.parse(checkpoint.slice(0, checkpoint.indexOf('\n'))).lost) {
+            error.warning = 'No run can go on from this one: its calls and answers took more than checkpointBytes.';
+        } else {
+            // It holds data and can be forged, so it stays out of logs.
+            Object.defineProperty(error, 'checkpoint', { value: checkpoint });
+            error.pending = this.#engine.pending(checkpoint);
+        }
+    }
+
+    /** Resolves when the host's store has everything, or has failed. */
+    async stored() { while (this.#stored && !this.#failure) await this.#stored.catch(() => {}); }
+
     #stop() {
-        if (this.#failure) throw this.#failure.error;
-        this.#options.signal?.throwIfAborted();
+        const { signal } = this.#options;
+        if (this.#failure) throw new ScriptError('host', '', 0, 0, { cause: this.#failure.error });
+        if (signal?.aborted) throw new ScriptError('aborted', '', 0, 0, { cause: signal.reason });
         throw new ScriptError('timeout');
     }
 
@@ -286,17 +423,21 @@ class Run {
 
     #reply({ call, value, error, failed }) {
         this.#open--;
-        let accepted;
-        if (failed) {
-            const text = this.#explain(error);
-            if (this.#failure) return;
-            accepted = this.#engine.call('hb_fail', this.#handle, call, ...this.#engine.lend(text));
-        } else {
-            const now = Math.trunc(this.#options.now ?? Date.now());
-            accepted = this.#engine.call('hb_reply_at', this.#handle, call, 0, ...this.#lend(value), BigInt(now));
+        this.#writes.delete(call);
+        try {
+            if (!failed) {
+                const now = Math.trunc(this.#options.now ?? Date.now());
+                const accepted = this.#engine.call('hb_reply_at', this.#handle, call, 0, ...this.#lend(value), BigInt(now));
+                // A reply can end the run before the next one arrives.
+                if (!accepted && this.#next(false).kind === WAITING) throw new TypeError('the engine refused the value of a tool');
+                return;
+            }
+        } catch (problem) {
+            if (this.#engine.broken) throw problem;
+            error = problem;
         }
-        // A reply can end the run before the next one arrives.
-        if (!accepted && this.#next(false).kind === WAITING) throw new TypeError('the engine refused the value of a tool');
+        const text = this.#explain(error);
+        if (text !== undefined) this.#engine.call('hb_fail', this.#handle, call, ...this.#engine.lend(text));
     }
 
     #next(read = true) {
@@ -323,6 +464,13 @@ class Run {
 
 /** What JSON.stringify leaves out becomes null, so that every value has a text. */
 const json = value => JSON.stringify(value) ?? 'null';
+
+/** Whether a mark holds for a call. */
+const says = (mark, args) => {
+    const said = typeof mark === 'function' ? mark(...args) : mark ?? false;
+    if (typeof said !== 'boolean') throw new TypeError('read and approve must return true or false');
+    return said;
+};
 
 export class Sandbox {
     #module;
@@ -355,25 +503,27 @@ export class Sandbox {
     #ready() {
         const engine = this.#engine, grown = engine?.size > this.#keepBytes;
         // The code of a cancelled request never goes on in a Worker, so other runs have to end what it left.
-        if (grown || engine?.runs.size >= MOST_RUNS) for (const run of engine.runs.values()) if (run.expired) run.release();
+        if (grown || engine?.runs.size >= MOST_RUNS) for (const run of engine.runs.values()) if (run.expired) run.evict();
         // Memory that a module took once never goes back, so an idle instance that has grown makes room for a new one.
         if (!engine || engine.broken || engine.runs.size >= MOST_RUNS || grown && !engine.runs.size) this.#engine = new Engine(this.#module, this.#intl);
         return this.#engine;
     }
 
-    run(script, options = {}) { return this.#use(options, run => run.start(script)); }
+    run(script, options = {}) { return this.#use(options, run => run.complete(script)); }
 
     names(script, { tools } = {}) { return this.#use({ tools }, run => run.read(script)); }
 
-    async #use(options, begin) {
+    async #use(options, work) {
         // A tool can start another run. That one waits until the module has left the stack.
         if (this.#engine?.busy) await null;
         const run = new Run(this.#ready(), this.#limits, this.#flags, options);
         try {
-            begin(run);
-            return await run.finish();
+            return await work(run);
         } finally {
             run.release();
         }
     }
+
+    /** The calls in the text of a checkpoint that need a decision. */
+    pending(checkpoint) { return this.#ready().pending(checkpoint); }
 }

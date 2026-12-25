@@ -1,0 +1,171 @@
+/// What a run did, in order, so that a later run can go on from it. docs/checkpoint.md describes the lines. A run only
+/// appends to two lists beside the VM, and the text is made when somebody wants it.
+namespace hbc
+
+const VERSION: u64 = 1
+/// What a step takes in the text besides its JSON, more or less.
+priv const STEP_BYTES: u64 = 64
+
+/// The script makes a call: Call goes to the host's function at once, Queue waits for hb_next and Wait for a person. Later
+/// Sent means that the host has a call that waited, and Queued that it does not have one yet. In a run from a
+/// checkpoint, Repeat is a call that is in there, and Given the moment at which the script gets its answer. Both is a Call with
+/// its Answer, which has two lines in the text.
+@derive(Copy, Eq)
+enum Step { Call, Queue, Wait, Sent, Queued, Answer, Repeat, Given, Both }
+
+/// How the script gets an answer: while it waits, inside the call as a settled promise, or as a plain value. Due means that
+/// it gets it at the line Given.
+@derive(Copy, Eq)
+enum Way { Later, Settled, Plain, Due }
+
+/// Whether a sent call did its work is unknown. A failed one did nothing, with an error message (Error) or any JSON (Reason).
+@derive(Copy, Eq)
+enum Fate { Queued, Waiting, Sent, Value, Reason, Error }
+
+@derive(Copy)
+priv struct Item { step: Step, way: Way = .Later, fate: Fate = .Queued, read: bool = false, call: u32, tool: u32 = 0
+                   instead: u32 = 0, len: u32 = 0, more: u32 = 0, time: i64 = NO_TIME }
+priv const NO_TIME: i64 = std.i64.MIN
+
+/// Every run has one.
+struct Log {
+    seed: u64 = 1, start: i64 = 0
+    room: u64 = 0               // How much longer the text may get.
+    stored: bool = false        // The host takes every line at once, so that nothing stays here.
+    lost: bool = false          // The text got too long.
+    news: bool = false          // The host has had a call of this run, so its steps count.
+    begun: bool = false         // The host has the first line of this run.
+    resumed: bool = false       // It started from `from`, with these decisions of the host.
+    calls: u32 = 0              // The number of the last call.
+    from: str = "", decisions: str = ""
+    items: Vec<Item> = [], data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn Log.add(mut l: Log, item: Item, data: [u8]) {
+    let size = data.len() + STEP_BYTES
+    if !l.stored {
+        if size > l.room { l.lose() }
+        if l.lost { return }
+        l.room -= size
+    }
+    l.start_lists()
+    l.items.push(item)
+    l.data.push_bytes(data)
+}
+/// Most scripts make a few calls, so growing from nothing would cost more than the calls.
+priv fn Log.start_lists(mut l: Log) {
+    if l.items.is_empty() { l.items = Vec.with_capacity(8); l.data = std.bytes.Bytes.with_capacity(512) }
+}
+/// The answer that was added last was not valid.
+fn Log.take_back(mut l: Log) {
+    let item = l.items.pop() catch { _ => return }
+    l.data.truncate(l.data.len() - item.len.to_u64())
+    l.room += item.len.to_u64() + STEP_BYTES
+}
+/// The run goes on, but no other can start from it.
+fn Log.lose(mut l: Log) {
+    l.lost = true
+    l.items = []
+    l.data = std.bytes.Bytes.new()
+    l.from = ""
+}
+
+/// Returns the number of the call. `instead` is the one of the checkpoint that goes out again.
+fn Log.call(mut l: Log, step: Step, tool: u32, read: bool, args: str, instead: u32 = 0) -> u32 {
+    l.calls += 1
+    let call = l.calls
+    l.add(Item { step, call, tool, read, instead, len: args.len().to_u32() }, std.bytes.of_str(args))
+    call
+}
+/// A call that the host's function answered at once.
+fn Log.both(mut l: Log, tool: u32, read: bool, args: str, way: Way, fate: Fate, data: [u8]) {
+    l.calls += 1
+    let size = args.len() + data.len() + 2 * STEP_BYTES
+    if size > l.room { l.lose() }
+    if l.lost { return }
+    l.room -= size
+    l.start_lists()
+    l.items.push(Item { step: .Both, way, fate, read, call: l.calls, tool, len: args.len().to_u32(), more: data.len().to_u32() })
+    l.data.push_str(args)
+    l.data.push_bytes(data)
+}
+fn Log.mark(mut l: Log, step: Step, call: u32) { l.add(Item { step, call }, []) }
+fn Log.given(mut l: Log, call: u32, time: Option<i64> = .None) { l.add(Item { step: .Given, call, time: time ?? NO_TIME }, []) }
+/// `data` is JSON, or for an Error its message.
+fn Log.answer(mut l: Log, call: u32, way: Way, fate: Fate, data: [u8], time: Option<i64> = .None) {
+    l.add(Item { step: .Answer, way, fate, call, len: data.len().to_u32(), time: time ?? NO_TIME }, data)
+}
+
+/// The host's decisions count even if the run brings nothing new.
+fn Log.open(mut l: Log, context: RunContext) needs { Desk } {
+    if l.stored && !l.decisions.is_empty() { l.begun = true; Desk.store(context, l.first_line()) }
+}
+
+/// Before a tool starts, and after it has answered, the host's store gets what is new.
+fn Log.flush(mut l: Log, c: Config, context: RunContext) needs { Desk } {
+    if !l.stored || !l.news || l.begun && l.items.is_empty() { return }
+    let text = l.lines(c, [])
+    l.begun = true
+    l.items.clear()
+    l.data = std.bytes.Bytes.new()
+    Desk.store(context, text)
+}
+
+/// The whole text, or nothing if the host keeps it. A run without news leaves only its decisions behind. `idle`
+/// has the calls that hb_next has not given to the host yet.
+fn Log.text(l: Log, c: Config, idle: [u32]) -> str {
+    if l.lost { return "{\"step\":\"start\",\"version\":$VERSION,\"lost\":true}\n" }
+    if l.stored { return "" }
+    if l.resumed && !l.news { return if l.decisions.is_empty() { l.from.clone() } else { "${l.from}${l.first_line()}" } }
+    "${l.from}${l.lines(c, idle)}"
+}
+
+priv fn Log.lines(l: Log, c: Config, idle: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    if !l.begun { out.push_str(l.first_line()) }
+    let all = l.data.view_of()
+    let at = 0u64
+    for i in l.items {
+        let end = at + i.len.to_u64()
+        if i.step == .Both { Item { step: .Call, ..i }.push_line(mut out, c, all[at..end]) } else { i.push_line(mut out, c, all[at..end]) }
+        at = end + i.more.to_u64()
+        if i.step == .Both { Item { step: .Answer, ..i }.push_line(mut out, c, all[end..at]) }
+    }
+    for call in idle { Item { step: .Queued, call }.push_line(mut out, c, []) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn Log.first_line(l: Log) -> str {
+    if !l.resumed { return "{\"step\":\"start\",\"version\":$VERSION,\"seed\":\"${l.seed}\",\"now\":${l.start}}\n" }
+    "{\"step\":\"run\",\"decisions\":${if l.decisions.is_empty() { "{}" } else { l.decisions }}}\n"
+}
+
+priv fn Item.push_line(i: Item, mut out: std.bytes.Bytes, c: Config, data: [u8]) {
+    out.push_str("{\"step\":\"")
+    out.push_str(match i.step {
+        .Call => "call", .Queue => "queue", .Wait => "wait", .Sent => "sent", .Queued => "queued", .Answer => "answer", .Repeat => "repeat", .Given => "given", .Both => ""
+    })
+    out.push_str("\",\"id\":")
+    out.push_u64(i.call.to_u64())
+    match i.step {
+        .Call | .Queue | .Wait => {
+            if i.instead != 0 { out.push_str(",\"instead\":"); out.push_u64(i.instead.to_u64()) }
+            if i.read { out.push_str(",\"read\":true") }
+            out.push_str(",\"tool\":")
+            std.json.push_str(mut out, c.tools[i.tool.to_u64()].name)
+            out.push_str(",\"args\":")
+            out.push_bytes(data)
+        }
+        .Answer => {
+            if i.way == .Settled { out.push_str(",\"way\":\"settled\"") }
+            if i.way == .Due { out.push_str(",\"way\":\"due\"") }
+            if i.way == .Plain { out.push_str(",\"way\":\"plain\"") }
+            if i.time != NO_TIME { out.push_str(",\"time\":${i.time}") }
+            out.push_str(if i.fate == .Value { ",\"value\":" } else if i.fate == .Reason { ",\"reason\":" } else { ",\"error\":" })
+            if i.fate == .Error { std.json.push_str(mut out, std.text.from_utf8_lossy(data)) } else { out.push_bytes(data) }
+        }
+        .Given => { if i.time != NO_TIME { out.push_str(",\"time\":${i.time}") } }
+        .Sent | .Queued | .Repeat | .Both => {}
+    }
+    out.push_str("}\n")
+}

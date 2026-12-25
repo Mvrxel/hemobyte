@@ -1,15 +1,22 @@
 """Run an agent's script inside this process, through the C library. Python 3.11+, standard library only."""
 import asyncio
+import contextlib
 import ctypes
+import dataclasses
 import inspect
 import json
+import random
 import threading
 import time
+from collections.abc import Callable
 from ctypes import CFUNCTYPE, POINTER, Structure, byref, c_bool, c_char_p, c_int32, c_int64, c_size_t, c_uint32, c_uint64, c_void_p
 
-CALL, DONE, FAILED, WAITING = 1, 2, 3, 4
+CALL, DONE, FAILED, WAITING, PAUSED = 1, 2, 3, 4, 6
+READ, APPROVE = 1, 2
 WRITE = CFUNCTYPE(None, c_void_p, c_uint32, c_void_p, c_size_t)
 STOP = CFUNCTYPE(c_bool, c_void_p)
+MARK = CFUNCTYPE(c_uint32, c_void_p, c_uint32, c_void_p, c_size_t)
+STORE = CFUNCTYPE(None, c_void_p, c_void_p, c_size_t)
 
 
 class Limits(Structure):
@@ -23,16 +30,27 @@ class Options(Structure):
 
 class Profile(Structure):
     _fields_ = [('options', Options), ('source_bytes', c_uint64), ('manifest_bytes', c_uint64), ('json_bytes', c_uint64),
-                ('code_from_strings', c_bool)]
+                ('code_from_strings', c_bool), ('checkpoint_bytes', c_uint64)]
 
 
 class Context(Structure):
     _fields_ = [('epoch_ms', c_int64), ('seed', c_uint64), ('attempt', c_uint64),
-                ('answer', c_void_p), ('write', WRITE), ('stop', STOP), ('host', c_void_p)]
+                ('answer', c_void_p), ('write', WRITE), ('stop', STOP), ('host', c_void_p), ('mark', MARK), ('store', STORE),
+                ('checkpoint', c_char_p), ('checkpoint_len', c_uint64), ('decisions', c_char_p), ('decisions_len', c_uint64)]
 
 
 class Event(Structure):
     _fields_ = [('kind', c_uint32), ('call', c_uint32), ('name_len', c_uint64), ('data_len', c_uint64), ('line', c_uint32), ('column', c_uint32)]
+
+
+@dataclasses.dataclass(frozen=True)
+class Tool:
+    """A tool that is more than a function. Without `read` a call is a write, which no later run repeats.
+
+    `read` and `approve` are True, False or a function of the arguments that returns one of them."""
+    run: Callable
+    read: bool | Callable[..., bool] = False
+    approve: bool | Callable[..., bool] = False
 
 
 class ToolError(Exception):
@@ -40,11 +58,16 @@ class ToolError(Exception):
 
 
 class ScriptError(Exception):
-    """`code` is script, steps, memory, call_limit, stalled or timeout. `line` counts from 1 in the script, or is 0."""
+    """`code` is script, steps, memory, call_limit, stalled, timeout, host, paused, different_write or unknown_write. `line`
+    counts from 1 in the script, or is 0. After `host`, `__cause__` is what a function of the host raised.
 
-    def __init__(self, code, message, line, column):
+    `checkpoint` lets a corrected script go on, and `pending` lists the calls that need a decision first. `warning` says why
+    there is no checkpoint. For different_write, `facts` has the writes that were made and the one that the script tried."""
+    checkpoint = pending = warning = None
+
+    def __init__(self, code, message='', line=0, column=0, facts=None):
         super().__init__(f'{message or code} (line {line}, column {column})' if line else message or code)
-        self.code, self.message, self.line, self.column = code, message, line, column
+        self.code, self.message, self.line, self.column, self.facts = code, message, line, column, facts or {}
 
 
 encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':'))
@@ -71,6 +94,8 @@ class Sandbox:
         c.hb_next.restype, c.hb_next.argtypes = Event, [c_uint64, c_char_p, c_size_t, c_char_p, c_size_t]
         c.hb_reply.restype, c.hb_reply.argtypes = c_bool, [c_uint64, c_uint32, c_bool, c_char_p, c_size_t]
         c.hb_fail.restype, c.hb_fail.argtypes = c_bool, [c_uint64, c_uint32, c_char_p, c_size_t]
+        c.hb_checkpoint.restype, c.hb_checkpoint.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
+        c.hb_pending.restype, c.hb_pending.argtypes = c_uint64, [c_char_p, c_size_t, c_char_p, c_size_t]
         c.hb_release.restype, c.hb_release.argtypes = c_bool, [c_uint64]
         c.blood_last_trap_code.restype = c_int32
         self._local = threading.local()
@@ -97,50 +122,91 @@ class Sandbox:
         data = json.loads(ctypes.string_at(here.data, event.data_len).decode()) if event.data_len else None
         return event, ctypes.string_at(here.name, event.name_len).decode(), data
 
-    async def run(self, script, tools, input=None, *, seconds=5.0, log=None, epoch_ms=None, seed=1):
+    def _text(self, function, *args):
+        size = function(*args, None, 0)
+        data = ctypes.create_string_buffer(size + 1)
+        function(*args, data, size)
+        return data.raw[:size].decode()
+
+    def pending(self, checkpoint):
+        """The calls in a checkpoint that need a decision."""
+        self._enter()
+        data = checkpoint.encode()
+        calls = self._text(self._c.hb_pending, data, len(data))
+        if not calls:
+            raise ValueError('this is not a checkpoint that a run can start from')
+        return json.loads(calls)
+
+    async def run(self, script, tools, input=None, *, seconds=5.0, log=None, epoch_ms=None, seed=None,
+                  checkpoint='', approve=(), answers=None, skip=(), store=None):
         """Run `script`, the body of an async function with the parameter `input`, and return what it returns.
 
-        `tools` maps names to functions, async or not. `log` gets each line of console output."""
+        `tools` maps names to functions, async or not, or to a Tool. `log` gets each line of console output.
+
+        With the `checkpoint` of an earlier error, the calls that it made return their recorded answers. `approve` and `skip`
+        are lists of ids, and `answers` maps an id to {'value': ...} or {'error': text}. `store` gets each line of the record
+        before the call that it is about goes out, and then the error has no checkpoint."""
         self._enter()
-        tools = dict(tools)
+        tools = {name: tool if isinstance(tool, Tool) else Tool(tool) for name, tool in dict(tools).items()}
         deadline = time.monotonic() + seconds
         source = as_module(script)
-        names, arg = encode(list(tools)), encode(input)
+        grants = encode([{'name': name, 'read': tool.read is True, 'approve': tool.approve is True,
+                          'ask': callable(tool.read) or callable(tool.approve)} for name, tool in tools.items()])
+        arg, old = encode(input), checkpoint.encode()
+        decisions = {k: v for k, v in (('approve', list(approve)), ('answers', answers), ('skip', list(skip))) if v}
+        if decisions and not checkpoint:
+            raise ValueError('approve, answers and skip need the checkpoint that they are about')
+        said = encode(decisions) if decisions else b''
+        failure = []
+
+        def guarded(function, default=None):
+            """No exception may enter the library. The first one ends the run."""
+            def call(_, *args):
+                try:
+                    return function(*args)
+                except Exception as e:
+                    failure.append(e)
+                    return default
+            return call
+
+        def text(at, size):
+            return ctypes.string_at(at, size).decode()
+
+        def mark(index, at, size):
+            tool, args, bits = list(tools.values())[index], json.loads(text(at, size)), 0
+            for says, bit in ((tool.read, READ), (tool.approve, APPROVE)):
+                said = says(*args) if callable(says) else says
+                if not isinstance(said, bool):
+                    raise TypeError('read and approve must return True or False')
+                bits |= bit if said else 0
+            return bits
+
         context = Context(
-            epoch_ms=time.time_ns() // 1_000_000 if epoch_ms is None else epoch_ms, seed=seed,
-            write=WRITE(lambda _, stream, text, size: log(ctypes.string_at(text, size).decode()) if log else None),
-            stop=STOP(lambda _: time.monotonic() > deadline))
-        run = self._c.hb_start_profile_with_context(source, len(source), arg, len(arg), names, len(names), byref(self._profile), byref(context))
+            epoch_ms=time.time_ns() // 1_000_000 if epoch_ms is None else epoch_ms,
+            seed=random.getrandbits(53) if seed is None else seed,
+            write=WRITE(guarded(lambda stream, at, size: log(text(at, size)) if log else None)),
+            stop=STOP(lambda _: bool(failure) or time.monotonic() > deadline),
+            mark=MARK(guarded(mark, APPROVE)), store=STORE(guarded(lambda at, size: store(text(at, size)))) if store else STORE(),
+            checkpoint=old, checkpoint_len=len(old), decisions=said, decisions_len=len(said))
+        run = self._c.hb_start_profile_with_context(source, len(source), arg, len(arg), grants, len(grants), byref(self._profile), byref(context))
         if not run:
             raise ValueError('the script, its input, the tool names or the limits were refused')
         pending = {}
         try:
-            while True:
-                event, name, data = self._next(run)
-                if event.kind == CALL:
-                    try:
-                        value = tools[name](*data)
-                    except ToolError as e:
-                        self._fail(run, event.call, e)
-                        continue
-                    if inspect.isawaitable(value):
-                        pending[asyncio.ensure_future(value)] = event.call
-                    else:
-                        self._reply(run, event.call, value)
-                elif event.kind == WAITING:
-                    finished, _ = await asyncio.wait(pending, timeout=deadline - time.monotonic(), return_when=asyncio.FIRST_COMPLETED)
-                    if not finished:
-                        raise ScriptError('timeout', '', 0, 0)
-                    for task in finished:
-                        call = pending.pop(task)
-                        try:
-                            self._reply(run, call, task.result())
-                        except ToolError as e:
-                            self._fail(run, call, e)
-                elif event.kind == DONE:
-                    return data
+            return await self._drive(run, tools, pending, failure, deadline)
+        except ScriptError as e:
+            # A write that is still on its way may tell what became of it.
+            while pending and (finished := (await asyncio.wait(pending, timeout=max(deadline - time.monotonic(), 0), return_when=asyncio.FIRST_COMPLETED))[0]):
+                for task in finished:
+                    with contextlib.suppress(Exception):
+                        self._settle(run, pending.pop(task), task)
+            if not store:
+                record = self._text(self._c.hb_checkpoint, run)
+                if json.loads(record.partition('\n')[0]).get('lost'):
+                    e.warning = 'No run can go on from this one: its calls and answers took more than checkpoint_bytes.'
                 else:
-                    raise self._error(event, name, data)
+                    e.checkpoint, e.pending = record, self.pending(record)
+            raise
         finally:
             for task in pending:
                 task.cancel()
@@ -165,16 +231,63 @@ class Sandbox:
             self._c.hb_release(run)
 
     def _error(self, event, name, data):
+        """What an event says that is neither a call nor a result."""
+        if event.kind == PAUSED:
+            return ScriptError('paused', 'a call waits for the approval of a person')
         if event.kind != FAILED:
             return RuntimeError(f'the library failed, trap {self._c.blood_last_trap_code()}')
-        line = max(event.line - 1, 0)
-        return ScriptError('timeout' if name == 'cancelled' else name, data, line, event.column if line else 0)
+        if name == 'checkpoint':
+            return ValueError(data)
+        line, facts = max(event.line - 1, 0), data if isinstance(data, dict) else {}
+        return ScriptError('timeout' if name == 'cancelled' else name, facts.get('message', data), line, event.column if line else 0, facts)
+
+    async def _drive(self, run, tools, pending, failure, deadline):
+        # After a failure hb_next must not hand out calls, because no tool would get them.
+        while not failure:
+            event, name, data = self._next(run)
+            if failure:
+                break
+            if event.kind == CALL:
+                try:
+                    value = tools[name].run(*data)
+                except ToolError as e:
+                    self._fail(run, event.call, e)
+                    continue
+                except Exception as e:
+                    raise ScriptError('host', 'a function of the host failed') from e
+                if inspect.isawaitable(value):
+                    pending[asyncio.ensure_future(value)] = event.call
+                else:
+                    self._answer(run, event.call, value)
+            elif event.kind == WAITING:
+                finished, _ = await asyncio.wait(pending, timeout=deadline - time.monotonic(), return_when=asyncio.FIRST_COMPLETED)
+                if not finished:
+                    raise ScriptError('timeout')
+                for task in finished:
+                    self._settle(run, pending.pop(task), task)
+            elif event.kind == DONE:
+                return data
+            else:
+                raise self._error(event, name, data)
+        raise ScriptError('host', 'a function of the host failed') from failure[0]
+
+    def _settle(self, run, call, task):
+        try:
+            value = task.result()
+        except ToolError as e:
+            return self._fail(run, call, e)
+        except Exception as e:
+            raise ScriptError('host', 'a function of the host failed') from e
+        self._answer(run, call, value)
 
     # A reply may come too late: another call can have ended the run. Then hb_next says how it ended.
-    def _reply(self, run, call, value):
-        data = encode(value)
-        if len(data) > self._profile.json_bytes:
-            raise ValueError('a tool returned more than json_bytes')
+    def _answer(self, run, call, value):
+        try:
+            data = encode(value)
+            if len(data) > self._profile.json_bytes:
+                raise ValueError('a tool returned more than json_bytes')
+        except (TypeError, ValueError) as e:
+            raise ScriptError('host', 'a function of the host failed') from e
         self._c.hb_reply(run, call, False, data, len(data))
 
     def _fail(self, run, call, error):
