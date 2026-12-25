@@ -32,7 +32,7 @@ One orb is the benchmark machine. It runs one measurement at a time and nothing 
 - Rebuild every control and reference on the benchmark machine, and build control and candidate with the same flags.
 - A difference inside the interval is no difference.
 - Use instruction counts as the second signal: Callgrind, and `blood profile --save TAG` with `--compare TAG`. The orbs have no hardware counters.
-- For interpreter changes, compare full-LTO builds in several layouts. `results/round09-permute.py.gz` shuffles the match arms. Layout alone has moved `int` and `float` by 15 ms.
+- For interpreter changes, compare full-LTO builds in several layouts. `results/round09-permute.py.gz` shuffles the match arms. Layout alone has moved `int` and `float` by 15 ms. After every edit to `window`, first compare the Callgrind counts of `int` and `loop` with the control's: a small edit to one arm can cost 10% to 20% more instructions in all of them.
 - Screen a candidate on the workloads it targets, then run the whole tuning set before it lands.
 
 ## An engine change lands only through the gate
