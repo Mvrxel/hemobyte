@@ -18,11 +18,13 @@ The interpreter runs a function first. The tier compiles it once one of these co
 | Steps (loop laps and calls) that the interpreter takes without stopping | more than 511 |
 | The same, if the interpreter then stands at a call: the function that it calls | more than 511 |
 | Calls from machine code to a function that has none | 16 |
-| Times the engine goes on at one instruction, after it has started or resumed the function 64 times | 64 |
+| Times the engine goes on at one instruction, after it has started or resumed the function 64 times | 64, or half the number of instructions in a function with more than 256 |
 
 `Patience` in [tier.blood](../jit/src/tier.blood) holds these numbers. What gets compiled is a **unit**: the code that can be reached from the instruction where the function is.
 
 A unit covers arithmetic on numbers, jumps, globals, captured variables, properties, elements of arrays and typed arrays, and calls between compiled functions. It runs for-of, for-in and patterns over arrays, Sets and generators, and enters and leaves generators. It also reads, compares and joins strings, puts strings and int32s into template strings, and runs `push`, `pop`, `charCodeAt` and some `Math` functions without a call. It makes objects, arrays and closures, runs constructors and `super()`, calls getters, passes `arguments` on with `apply`, and answers `instanceof`, `in`, `super.name` and private names. At any other instruction it leaves machine code and the engine finishes that instruction. The program then enters machine code again, unless the next instruction is one for the engine too. A round trip costs about 10 ns. The interpreter's own loop pays about as much when it stops, so code with many such instructions gains little.
+
+A long function can have many loops in a row, and each may start a unit of its own. Such a unit has code only for the loops that it starts in. For any other loop it jumps to the code that an earlier unit of the function has, if the types known there match. Otherwise the code would grow with the square of the number of loops.
 
 A unit also ends before a call of a method that the function has never read, since nothing tells yet whether that is a built-in like `push`. Another unit starts there once the call has run a few times.
 

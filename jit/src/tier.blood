@@ -9,8 +9,9 @@ pub struct Patience {
     warm: u32        // how often Blood starts or resumes a function before that is counted for each instruction
     called: u32      // how often machine code calls a function before that gets compiled
     hot: u32         // how often an instruction must be resumed before a unit starts there
+    long: u64        // in a function with more instructions than this it takes longer, see enough
 }
-const PATIENCE: Patience = Patience { sample: 1024, warm: 64, called: 16, hot: 64 }
+const PATIENCE: Patience = Patience { sample: 1024, warm: 64, called: 16, hot: 64, long: 256 }
 const NEVER: u64 = 1
 const BRIEF: u64 = 255         // where there is no machine code, the interpreter takes at most this many steps: what it calls may have some
 
@@ -82,7 +83,13 @@ fn Tables.compile(t: Tables, mut vm: hb.Vm, c: u32, base: u64, pc: u32) needs { 
         let made = compile(m.l, m.s, vm, c, base, pc, m.arena, move f)
         for k2 in made.stops { entries.push((k2, ALWAYS)) }
         if made.bytes.len() == 0u64 {} else if (try m.arena.install(made.bytes)) is .Ok(address) {
-            for (k, offset) in made.entries { entries.push((k, (address - m.arena.base).to_u32() + offset)) }
+            let from = (address - m.arena.base).to_u32()
+            for (k, offset) in made.entries { entries.push((k, from + offset)) }
+            // A copy of the Vm that was made before knows nothing of this unit, so it must not find it under the same mark.
+            m.marks += 1u64
+            vm.natives[k].mark = m.marks
+            made.f.mark = m.marks
+            for p in made.placed { made.f.placed.push(move Placed { pc: p.pc, at: from + p.at, wants: p.wants.clone() }) }
             if made.enters { entry = address }
             while vm.calls.len() < made.calls * SEEN_WORDS { vm.calls.push(std.u64.MAX) }
         } else { entries.push((pc, REFUSED)) }
@@ -175,7 +182,7 @@ fn carry_on(mut vm: hb.Vm, mask: u64, first: u32) -> u32 needs { Compiler, Enter
                 let before = vm.fuel
                 let to = if at < ALWAYS && kind == MISS { sampled(mut vm, mask) } else { hb.window(mut vm, mask & BRIEF) }
                 // The more steps the interpreter took from here, the fewer times it has to be asked.
-                if at < ALWAYS && vm.natives[code].resume.len() > 0u64 {
+                if at < ALWAYS && vm.natives[code].resume.len() > 0u64 && vm.codes[code].ins.len() <= Compiler.patience().long {
                     let asked = vm.natives[code].resume[from]
                     let more = asked + ((before - vm.fuel) / 8u64).to_u32()
                     if asked < ALWAYS { vm.natives[code].resume[from] = std.num.min(more, Compiler.patience().hot - 1u32) }
@@ -188,6 +195,13 @@ fn carry_on(mut vm: hb.Vm, mask: u64, first: u32) -> u32 needs { Compiler, Enter
         if vm.frames.cap() - vm.frames.len() <= CLIMB { vm.frames.reserve(CLIMB + 1u64) }
         result = go(mut vm, Compiler.enter(), mask)
     }
+}
+
+/// How often an instruction must be resumed before a unit starts there, in a function with n instructions. The unit also
+/// has the code that follows. In a long function that is a lot, and laps full of calls that leave machine code gain little.
+fn enough(n: u64) -> u32 needs { Compiler } {
+    let p = Compiler.patience()
+    if n <= p.long { p.hot } else { std.num.min(n / 2u64, (ALWAYS - 1u32).to_u64()).to_u32() }
 }
 
 /// What Native.resume holds for the instruction after the last frame's pc. Asking often enough compiles a unit.
@@ -204,7 +218,7 @@ fn seek(mut vm: hb.Vm) -> u32 needs { Compiler } {
     let at = vm.natives[code].resume[pc.to_u64()]
     if at >= ALWAYS { return at }
     vm.natives[code].resume[pc.to_u64()] = at + 1u32
-    if at + 1u32 < Compiler.patience().hot { return 0u32 }
+    if at + 1u32 < enough(vm.codes[code].ins.len()) { return 0u32 }
     Compiler.compile(mut vm, f.code, f.base.to_u64(), pc)
     vm.natives[code].resume[pc.to_u64()]
 }

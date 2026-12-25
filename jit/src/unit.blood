@@ -41,7 +41,11 @@ struct Whole {
     fixed: Regs = Regs {}         // registers that can only ever be one constant, once written
     values: Vec<(u8, u64)> = []   // and which
     sure: Vec<Regs> = []          // for each instruction, those of them that surely were, or empty
+    loops: Vec<(u32, u32)> = []   // the first and last instruction of each loop
+    placed: Vec<Placed> = []      // the blocks of its units so far that are in loops
 }
+/// A block that later units can go to with these facts. `at` counts from the start of the arena.
+struct Placed { pc: u32, at: u32, wants: Vec<(u8, Fact)> }
 fn whole(vm: hb.Vm, c: u32, mark: u64) -> Whole {
     let ins = vm.codes[c.to_u64()].ins.clone()
     // The Poll and JumpLt that go with an IncLoop follow it.
@@ -53,7 +57,9 @@ fn whole(vm: hb.Vm, c: u32, mark: u64) -> Whole {
     let sure = written(ins, vm.codes[c.to_u64()].handlers, fixed)
     let values: Vec<(u8, u64)> = []
     for i in ins { if fixed.has(i.a) { if constant_of(i, vm.codes[c.to_u64()].consts) is .Some(raw) { values.push((i.a, raw)) } } }
-    Whole { mark, ins: move ins, live: move live, joins: move joins, fixed, values: move values, sure: move sure }
+    let loops: Vec<(u32, u32)> = []
+    for k in 0u64..ins.len() { if target_of(ins[k]) is .Some(t) && t.to_u64() <= k { loops.push((t, k.to_u32())) } }
+    Whole { mark, ins: move ins, live: move live, joins: move joins, fixed, values: move values, sure: move sure, loops: move loops }
 }
 
 /// An operand: a VM register, or a value known here.
@@ -110,6 +116,7 @@ struct Unit {
     stops: Vec<u32> = []          // and those that it adds as ALWAYS
     versions: Vec<Version> = [], late: Vec<Late> = []
     heads: Vec<u32>               // for each instruction, its last version. The others follow by Version.next
+    apart: Vec<bool>              // whether an instruction is in a loop that this unit does not start in
     st: State
     calls: u64                    // how many call instructions of this Vm have a place in Vm.calls
     pins: u32 = 0                 // machine registers that the current instruction uses
@@ -183,8 +190,8 @@ fn liveness(ins: [hb.Ins]) -> Vec<Regs> {
 
 /// The code of a unit, the instructions that it can be entered at with their offsets, and whether calls can enter it at
 /// offset 0. `calls`: how many places Vm.calls needs now.
-/// `stops`: the instructions to leave to drive whenever Blood comes to them.
-struct Made { bytes: Vec<u8>, entries: Vec<(u32, u32)>, stops: Vec<u32>, enters: bool, calls: u64, f: Whole }
+/// `stops`: the instructions to leave to drive whenever Blood comes to them. `placed`: what to add to f.placed.
+struct Made { bytes: Vec<u8>, entries: Vec<(u32, u32)>, stops: Vec<u32>, enters: bool, calls: u64, f: Whole, placed: Vec<Placed> = [] }
 
 /// Compile function c from instruction `start` on, for the next place in the arena. Its registers are at `base` of the
 /// stack, or were or will be: they are only a guess at types.
@@ -205,9 +212,11 @@ fn compile(l: Layout, s: Stubs, vm: hb.Vm, c: u32, base: u64, start: u32, arena:
     for k in 0u64..f.ins.len() { if f.ins[k].op is .New | .SuperCall { fits[k] = can_do(vm, f.ins, k, slots, closure) } }
     let n = slots.len()
     let heads = Vec.filled(f.ins.len(), NO_VERSION)
+    let apart = Vec.filled(f.ins.len(), false)
+    for (from, to) in f.loops { if start < from || start > to { for k in from..to + 1u32 { apart[k.to_u64()] = true } } }
     let u = Unit {
         l, s, f: move f, consts: vm.codes[c.to_u64()].consts.clone(), id: c, flags, params: vm.codes[c.to_u64()].params, sites: move sites, first_site
-        seen: move seen, fits: move fits, closures: closures(vm, c.to_u64()), slots: move slots, heads: move heads, known: vm.natives[c.to_u64()].resume.clone(), base: arena.base, st: blank(n), calls: vm.calls.len() / SEEN_WORDS
+        seen: move seen, fits: move fits, closures: closures(vm, c.to_u64()), slots: move slots, heads: move heads, apart: move apart, known: vm.natives[c.to_u64()].resume.clone(), base: arena.base, st: blank(n), calls: vm.calls.len() / SEEN_WORDS
     }
     let enters = start == 0u32 && callable(vm, c.to_u64())
     if !enters && !u.pays(start) {
@@ -227,9 +236,16 @@ fn compile(l: Layout, s: Stubs, vm: hb.Vm, c: u32, base: u64, start: u32, arena:
     let entries: Vec<(u32, u32)> = []
     // Only a prologue can come before an instruction to stop at.
     for (pc, label) in u.entries { if u.seen[pc.to_u64()] != UNREAD && (pc != start || u.pays(pc)) { entries.push((pc, u.a.labels[label.to_u64()].to_u32())) } }
+    let placed: Vec<Placed> = []
+    for v in u.versions {
+        if v.pc == NOWHERE || !u.f.loops.any(|l| l.0 <= v.pc && v.pc <= l.1) { continue }
+        let wants: Vec<(u8, Fact)> = []
+        for r in 0u64..v.state.facts.len() { if v.state.facts[r].kind != .Any { wants.push((r.to_u8(), v.state.facts[r])) } }
+        placed.push(move Placed { pc: v.pc, at: u.a.labels[v.label.to_u64()].to_u32(), wants: move wants })
+    }
     let Unit { a, calls, f, stops, .. } = move u
     let Asm { bytes, .. } = move a
-    Made { bytes: move bytes, entries: move entries, stops: move stops, enters, calls, f: move f }
+    Made { bytes: move bytes, entries: move entries, stops: move stops, enters, calls, f: move f, placed: move placed }
 }
 
 /// Let Blood and other units enter this one at pc, with nothing known but the constants. Returns the label to go there
@@ -265,6 +281,21 @@ fn Unit.elsewhere(u: Unit, pc: u32) -> Option<u64> {
     if at > REFUSED { .Some(u.base + at.to_u64()) } else { .None }
 }
 
+/// The best block for pc that an earlier unit has and that is right after `have`. A function can have many loops in a row,
+/// and each may start a unit. If all of those had the loops that follow, that code would grow with the square of their
+/// number. A loop that this unit starts in is worth compiling again, since more of it has run by now.
+fn Unit.placed(u: Unit, pc: u32, have: State) -> Option<u64> {
+    if !u.apart[pc.to_u64()] { return .None }
+    let best = Option<u64>.None
+    let most = 0u64
+    for k in 0u64..u.f.placed.len() {
+        if u.f.placed[k].pc != pc || !u.f.placed[k].wants.all(|w| have.facts[w.0.to_u64()].kind == w.1.kind) { continue }
+        // Of equal ones, take the last.
+        if u.f.placed[k].wants.len() >= most { best = .Some(k); most = u.f.placed[k].wants.len() }
+    }
+    best
+}
+
 /// The facts that a block at pc could use: those about live registers. A constant becomes its type, or each lap of a
 /// loop that counts would be a version of its own.
 fn Unit.useful(u: Unit, pc: u32) -> State {
@@ -294,6 +325,11 @@ fn Unit.choose(mut u: Unit, pc: u32) -> (u32, u32, Vec<(u8, u8)>) {
     // Compile nothing twice for what could be known here: the other unit finds it out again.
     if u.elsewhere(pc) is .Some(to) { return (u.a.outside(to), NO_VERSION, []) }
     let have = u.useful(pc)
+    if u.placed(pc, have) is .Some(k) {
+        let loads: Vec<(u8, u8)> = []
+        for (r, want) in u.f.placed[k].wants { if want.at != NONE && u.st.facts[r.to_u64()].at != want.at { loads.push((r, want.at)) } }
+        return (u.a.outside(u.base + u.f.placed[k].at.to_u64()), NO_VERSION, move loads)
+    }
     let best = NO_VERSION
     let count = 0u32
     let v = u.heads[pc.to_u64()]
@@ -316,6 +352,7 @@ fn Unit.choose(mut u: Unit, pc: u32) -> (u32, u32, Vec<(u8, u8)>) {
 const ANY_CLOSURE: u16 = 0u16      // the native field of functions that are written in JS or bound
 const UNREAD: u16 = 0xffffu16      // see unread
 const NO_VERSION: u32 = 0xffff_ffffu32
+const NOWHERE: u32 = 0xffff_ffffu32
 
 fn Unit.fill(mut u: Unit, loads: [(u8, u8)]) {
     for (r, m) in loads { if m < XMM { u.a.load(false, m, slot(r)) } else { u.a.loadx(m - XMM, slot(r)) } }
@@ -347,6 +384,7 @@ fn Unit.blocks(mut u: Unit, first: u32) {
             // This unit has no code for pc after all, or `leave` would find that and come back here forever.
             let label = u.versions[v.to_u64()].label
             u.entries.retain { e => e.1 != label }
+            u.versions[v.to_u64()].pc = NOWHERE
             u.leave(pc)
             return
         }
