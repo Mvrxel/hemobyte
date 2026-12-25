@@ -17,14 +17,7 @@ Since 01:36 UTC eight workers go on, each on one of the largest measured gaps. P
 | 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Calls, constructors, spread, object literals, exceptions |
 | 10b | `T-01a2aa66-1ed0-7289-80d8-2608719ad54a` | Arrays, sort, Map and Set |
 
-These two finish the patches they have open and then stop:
-
-| # | Thread | Open patches |
-|---|---|---|
-| 06 | `T-01a2aa65-d922-769c-b6d8-ebd65277b75e` | Kept buffers and heap growth |
-| 11 | `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047` | BigInt and RegExp search |
-
-These have stopped: 04a `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1`, 07 `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6`, 02 `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7`, 03 `T-01a2aa65-9e7b-75d9-a398-30016b6a8c96`, 04b `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4`, 05b `T-01a2aa65-cea9-7029-bd55-5c3fe3847044` and 13b `T-01a2aa66-5079-7434-ab53-1ce94f1e45a2`.
+These have stopped: 06 `T-01a2aa65-d922-769c-b6d8-ebd65277b75e`, 11 `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047`, 04a `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1`, 07 `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6`, 02 `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7`, 03 `T-01a2aa65-9e7b-75d9-a398-30016b6a8c96`, 04b `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4`, 05b `T-01a2aa65-cea9-7029-bd55-5c3fe3847044` and 13b `T-01a2aa66-5079-7434-ab53-1ce94f1e45a2`.
 
 [Round 1](results/README.md) puts `ab0f925` at 0.749× the faster reference, up from 0.614×, and `main` has two more measured gains. Timed next, as one growing stack: BigInt operators, generator frames, promises, RegExp search, array block moves, object literals, native calls without the general call, and loops that stay in the interpreter loop. The compile-time realm follows them.
 

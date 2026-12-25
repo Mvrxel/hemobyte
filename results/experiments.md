@@ -31,6 +31,8 @@ One line per experiment: the idea, the measured result, and the commit or the re
 | 23 | Join `Inc`, `Poll` and `JumpLt` at the end of a counting loop | On `6cd2b72`: 1.020× (1.015–1.027). `loop` 1.46×, `float` 1.16×, `int` 1.15×. `call` 0.988× (0.964–1.025) and `navier-stokes` 0.992× (0.926–1.019) are level | Landed in `dec209a` |
 | 24 | Profile-guided build with a function order, on top of full LTO | On `c3e73d8`, the tuning set took 21.0% less time (20.5% to 21.5%) and no workload was reliably slower: `call` +4% (−2% to +10%), `recursion-numbers` +3% (−2% to +6%). Peak memory fell 23.1%, about 3 points of it from the function order (worker's orb) | The build script landed in `bc09b0e`. The benchmark machine has not timed it |
 | 25 | Call the helpers of `drive` from the end of the main loop, without leaving it | Instructions: `richards` 0.858 to 0.823 and `string` 1.009 to 0.919, but `int` and `closure` 2% more. Three small variations cost `int` 13% to 24% (worker's orb) | Dropped. Worth another try if constant hoisting can be turned off, see experiment 19 |
+| 26 | Dead arrays, closures and BigInts keep small buffers for the next object in their slot | Time over the tuning set 0.987 (0.979–0.995) at first. One program then peaked at 187 MiB against 145, because the kept buffers held back memory that later objects needed. With at most about 8,192 kept per list: 0.995 (0.989–1.003), `closure-events` 0.90, `generators` and `mixed-iters` 0.91, `mb-destruct` and `async` 0.92 (worker's orb) | Dropped. No proven overall gain, and the promise and generator patches in the queue remove most of those buffers |
+| 27 | First collection at 512 KiB in place of 1 MiB | About 3% less peak memory, but `bigint` took 4.8% longer with experiment 26 and this, 2.1% of it from this change (worker's orb) | Dropped. A first collection after 2 or 4 MiB took about 1.3% more time and 8% or 26% more memory |
 
 Experiments 11 to 14 were timed on the benchmark machine as speedups over `4a4e3c1`. [Raw samples](speed-baseline.json.gz) hold the 15-timing session under the names `07-1`, `10b-1`, `11-1` and `08-1`. Experiments 21 to 23 were timed there in [round 1](speed-round1.json.gz), as `s10` over `s4`, `cb` over `r1` and `inc` over `r1`.
 
@@ -62,6 +64,12 @@ These are estimates from a time profile of the 84 tuning workloads at `b03fde4`.
 - If only the main loop and its exits get faster, the headline rises 1.38× at 3 times their speed, 1.54× at 5 times and 2.21× if they cost nothing. A native tier that calls today's runtime for everything else does not reach 3×.
 - If native calls and property lookups also run 5 times as fast, the headline rises 1.86×.
 - If every cause on the ranked list fell to its assumed floor, the headline would be about 1.6×.
+
+## Ideas nobody has started
+
+- **BigInts without a buffer.** About two thirds of the extra instructions in `mb-bigint` allocate and free a buffer and a slot for each result. About 70% of its results fit in 64 bits, and keeping those in the slot should save about 20% of its instructions. That is a guess from the profile.
+- **Short strings without a buffer of their own.** `churn` makes 4.35 million strings and frees them thousands at a time, which overflows the allocator's cache. Allocating, freeing and collecting are 35% of its gap to QuickJS. Nobody has tested whether this is the cause.
+- **`Regexp.compile`** takes about a third of `dynamic`, and **`toFixed`** 15% of `number-text`, through big-integer division.
 
 ## Open questions from the last phase
 
