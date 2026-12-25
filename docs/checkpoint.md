@@ -12,6 +12,7 @@ There is nothing to switch on. The [npm package](../wasm/README.md#fix-a-script-
 |---|---|
 | A write that was made | returns its recorded answer. It is never sent again |
 | A write that failed | goes out again. The script may also change it or drop it |
+| A call that no tool got | goes out. The script may also change it or drop it |
 | A write without an answer | stops the run with `unknown_write` until the host has decided |
 | A call that waits for a person | waits again, or goes out once it is approved. The script may change it or drop it |
 | A read | returns its recorded answer, if the script made the same writes before it and had the same ones answered. Otherwise it goes out again |
@@ -43,6 +44,8 @@ Two rules differ in these runs, so that the script makes the writes of the plan 
 ## What tools and hosts have to do
 
 **Throw a `ToolError`, or answer with `hb_fail` or a rejection, only if nothing happened.** The record then says that the write was not made, and the next run sends it again. If a request timed out and the payment may have gone through, let another exception out, or do not answer in C. The write then counts as unknown, and the host is asked.
+
+**Throw a `Pause` in the npm package if a call has done nothing and has no answer yet.** The run then ends as `paused`, and the call counts as not made. The next run sends it, without a question to the host. In C, call `hb_unsend` for each such call and release the run.
 
 **Keep the checkpoint where only the host can write.** Whoever edits it can forge answers and approvals. It holds every argument and answer of the run, so protect it like that data, and do not show it to the model.
 

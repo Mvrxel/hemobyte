@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { Sandbox as Base } from './sandbox.js';
 
-export { ScriptError, ToolError } from './sandbox.js';
+export { Pause, SaveError, ScriptError, ToolError } from './sandbox.js';
 
 let standard, file, second;
 

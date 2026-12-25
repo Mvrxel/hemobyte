@@ -11,7 +11,7 @@ clang-19 --target=wasm32 -O2 -Wall -Wextra -Werror -c wasm/callbacks.c -o build/
 cat > build/wasm-ld <<LINK
 #!/bin/sh
 for arg; do shift; [ "\$arg" = --strip-all ] || set -- "\$@" "\$arg"; done
-exec wasm-ld-19 "\$@" "$root/build/callbacks.o" -z stack-size=4194304 --emit-relocs
+exec wasm-ld-19 "\$@" "$root/build/callbacks.o" -z stack-size=4194304 --emit-relocs --export=__stack_pointer
 LINK
 chmod +x build/wasm-ld
 BLOOD_WASM_LD=$root/build/wasm-ld blood build --release hemobyte-c \

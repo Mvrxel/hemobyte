@@ -36,7 +36,7 @@ Complete programs: [Node](examples/node.mjs), [fix, continue and plan](examples/
 | The script reaches a limit | rejects with a `ScriptError` with `code` `steps`, `memory`, `call_limit` or `timeout` |
 | The script waits for a promise that nothing will settle | rejects with a `ScriptError` with `code` `stalled` |
 | `signal` is aborted | rejects with a `ScriptError` with `code` `aborted` and the signal's reason as `cause` |
-| A call waits for a person | rejects with a `ScriptError` with `code` `paused` |
+| A call waits for a person, or a tool throws a `Pause` | rejects with a `ScriptError` with `code` `paused` |
 
 A run that ends early does not stop its tools. Pass them the same `signal` if they should stop. After a failure, `run` still waits for writes that are on their way, at most until `timeoutMs`, so that you learn what became of them.
 
@@ -92,6 +92,67 @@ Three rules for your side, with the reasons in [the full description](../docs/ch
 let checkpoint = '';
 const value = await sandbox.run(script, { input, tools, store: text => { checkpoint += text; } });
 ```
+
+## Pause a run and go on later
+
+A report can take hours and a delivery days. **A tool that has no answer yet throws a `Pause`, and the run ends until there is one:**
+
+```js
+import { Pause, Sandbox } from 'hemobyte';
+
+const tools = {
+    search,
+    report: async ({ month }) => {
+        const job = await jobs.findOrStart(month);
+        if (!job.done) throw new Pause();
+        return job.result;
+    },
+};
+try {
+    return await sandbox.run(script, { input, tools });
+} catch (error) {
+    if (error.code !== 'paused') throw error;
+    await db.put(runId, error.checkpoint);
+}
+
+// Later, also in another process or Worker:
+return await sandbox.run(script, { input, tools, checkpoint: await db.get(runId) });
+```
+
+**The next run makes the paused calls again, with the same arguments. All others return their recorded answers.** The first run waits for its other calls before it ends, so none is lost or made twice. A run can pause any number of times. A script that returns without awaiting the paused call does not pause.
+
+**Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. If you only wait until a person agrees, `approve: true` does that without code of yours. Such a run also ends with `paused`, but `error.pending` lists the call, and the next run needs your decision. After a `Pause`, `error.pending` is empty.
+
+### Go on without repeating the script
+
+A run from a checkpoint starts at the top, so it computes everything again. With `pausable: true` the error also has a `save`, which is the memory of the run. `resume` goes on where the script waits:
+
+```js
+const { save, checkpoint } = await sandbox.run(script, { input, tools, pausable: true }).catch(error => error);
+
+// Later:
+try {
+    return await sandbox.resume(save, { tools });
+} catch (error) {
+    if (error.code !== 'other_build') throw error;
+    return await sandbox.run(script, { input, tools, checkpoint });
+}
+```
+
+**Most scripts do not need a save.** Our test scripts reached their first new call after 1 to 5 ms from the checkpoint and after 2 to 10 ms from the save, because the memory has to be unpacked first. A save pays off if a script computes for longer than that before it pauses. After a million turns of a loop, the save took 2 ms and the checkpoint 15.
+
+| | `checkpoint` | `save` |
+|---|---|---|
+| Size for our test scripts | 0.1 to 230 KB of text | 20 to 210 KB, compressed |
+| After an update of this package | still works | `resume` rejects with a `SaveError` with the `code` `other_build` |
+| With a corrected script | works | not possible |
+| What it adds to a run | nothing | 1 ms and 1.2 MB for a WebAssembly instance of its own, and 9 to 40 ms when it pauses |
+
+**Keep both, and go on from one of them, once.** A second time makes all later calls again.
+
+**A save is a secret.** It can still hold a token that the script read and dropped long ago. Store it as you would store the token. Only resume saves that you stored yourself, because whoever writes one decides what the script does with your tools.
+
+`resume` needs every tool that the run had, with the same `read` and `approve`, and a `store` if the run had one. The limits, a fixed `now` and the random numbers stay as they were, but `timeoutMs` starts anew. It takes no `approve` or `answers`: if a call waits for a person, go on from the checkpoint. A save of more than `saveBytes` before compression, 16 MiB by default, is not made. `error.warning` then says so, and the checkpoint is there as always.
 
 ## See what a script uses before it runs
 

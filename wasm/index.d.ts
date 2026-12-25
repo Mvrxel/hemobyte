@@ -32,6 +32,8 @@ export interface SandboxOptions extends Limits {
      * throw an `EvalError` in the script. True by default.
      */
     codeFromStrings?: boolean;
+    /** The most that a save may take before compression. 16 MiB by default. */
+    saveBytes?: number;
     /** An idle WebAssembly instance whose memory is larger than this is replaced. 64 MiB by default. */
     keepBytes?: number;
     /** Another build of the engine, as a WebAssembly.Module. */
@@ -100,6 +102,11 @@ export interface RunOptions {
     before?: (call: ToolCall) => unknown;
     /** Runs after each call of a tool, with what it returned or threw. */
     after?: (call: ToolCall & { value?: any; error?: any }) => unknown;
+    /**
+     * When a tool pauses the run, the error also gets a `save`, from which `Sandbox.resume` goes on without repeating the
+     * script. The run then gets a WebAssembly instance of its own. False by default.
+     */
+    pausable?: boolean;
 }
 
 /** What a script would do. Plain data. */
@@ -116,6 +123,12 @@ export class Sandbox {
     constructor(options?: SandboxOptions);
     /** Runs the body of an async function in a fresh sandbox and resolves to what it returns, copied as JSON. */
     run(script: string, options?: RunOptions): Promise<any>;
+    /**
+     * Goes on with the `save` of a run and resolves to what the script returns. The calls that paused it are made again.
+     * `tools` needs every tool that the run had, with the same `read` and `approve`, and `store` has to be there if the run
+     * had one. Limits, a fixed time and random numbers stay as they were.
+     */
+    resume(save: Uint8Array, options?: Pick<RunOptions, 'tools' | 'log' | 'signal' | 'timeoutMs' | 'store' | 'before' | 'after'>): Promise<any>;
     /**
      * Reads the script without running it. `tools` are the names of those tools that it uses, and `globals` all other
      * names that it uses and does not declare. A hint for people and prompts, no security check: a script can make up
@@ -134,7 +147,18 @@ export class Sandbox {
 /** A tool throws it to let its call fail in the script. Any other exception ends the run. */
 export class ToolError extends Error {}
 
-/** The script failed, reached a limit, was stopped by your code or waits for a person. */
+/**
+ * A tool throws it when it has done nothing yet and has no answer. The run ends once its other calls have their answers,
+ * with the `code` `paused`. A run from its `checkpoint` or `save` makes the call again.
+ */
+export class Pause extends Error {}
+
+/** The save cannot be resumed. */
+export class SaveError extends Error {
+    readonly code: 'other_build' | 'damaged' | 'too_large';
+}
+
+/** The script failed, reached a limit, was stopped by your code, or waits for a tool or a person. */
 export class ScriptError extends Error {
     /** After `host` and `aborted`, `cause` is what your code threw or the reason of the signal. */
     readonly code: 'script' | 'steps' | 'memory' | 'call_limit' | 'stalled' | 'timeout' | 'host' | 'aborted' | 'paused'
@@ -154,9 +178,11 @@ export class ScriptError extends Error {
     readonly suggestions: string[];
     /** What `run` needs to go on from here. Holds all arguments and answers. Not enumerable, so logs leave it out. */
     readonly checkpoint?: string;
-    /** The calls of the checkpoint that need a decision. */
+    /** With `pausable`, after a tool threw a `Pause`: the run, for `resume`. Not enumerable either. */
+    readonly save?: Uint8Array;
+    /** The calls of the checkpoint that need a decision. Empty if the run only waits for tools. */
     readonly pending?: PendingCall[];
-    /** Why there is no checkpoint. */
+    /** Why there is no checkpoint, or no save. */
     readonly warning?: string;
     /** For `different_write`: the writes that were made and that this script has not repeated. */
     readonly made?: (Call & { id: string })[];

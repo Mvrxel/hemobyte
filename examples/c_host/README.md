@@ -192,7 +192,7 @@ A tool with `"ask":true` lets your `mark` function decide for each call. It retu
 
 **Set `store` to survive a crash of your process.** It gets the record in pieces, and it has each call before you do. Append them to a file, and the file is the checkpoint. Then `hb_checkpoint` has nothing.
 
-**For a dry run, say `"plan":true` beside the names of your tools.** Reads reach you as usual. A write reaches you too, but only for a made-up answer: do not send it. `hb_pending` then lists the writes, and a later run from this checkpoint sends only those that you approve. If a call cannot start after all, call `hb_unsend(run, call)` and end the run. The call then counts as not made.
+**For a dry run, say `"plan":true` beside the names of your tools.** Reads reach you as usual. A write reaches you too, but only for a made-up answer: do not send it. `hb_pending` then lists the writes, and a later run from this checkpoint sends only those that you approve. If a call cannot start after all, call `hb_unsend(run, call)` and end the run. The call then counts as not made. `hb_resend(run, call)` takes that back before a tool gets the call after all.
 
 `hb_reply` and `hb_fail` also accept one answer for each open call after the end of the script, so that the record knows about a write that was still on its way. `pending_calls` counts the calls that you have, not the ones that wait for a person. The seed and the clock come from the checkpoint. `checkpoint_bytes` in the profile bounds the record, 8 MiB by default.
 
