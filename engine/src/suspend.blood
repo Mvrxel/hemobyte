@@ -50,19 +50,21 @@ enum Phase { Start, Yield, Running, Done }
 /// A generator between two steps, or an async function that waits. regs has a place for each register, and the first `live`
 /// hold what the next step needs. While the function runs or once it is done, none do.
 /// callee is the public function. It keeps func alive, whose entry in Heap.funcs is data. code has `size` registers and
-/// belongs to realm. The next step gets what it is sent in register `to` and, for a generator, its kind in `kind`.
+/// belongs to realm. The next step gets what it is sent in register `to` and, for a generator, its kind in `kind`. It goes
+/// on after `pc` or, for a normal completion, after `next`.
 struct Suspended {
     regs: Vec<Value> = [], callee: Value = UNDEF
-    code: u32 = NO_ID, func: u32 = NO_ID, data: u32 = 0, pc: u32 = 0, live: u32 = 0, size: u32 = 0
+    code: u32 = NO_ID, func: u32 = NO_ID, data: u32 = 0, pc: u32 = 0, next: u32 = 0, live: u32 = 0, size: u32 = 0
     realm: u16 = 0, to: u8 = 0, kind: u8 = 0, state: Phase = .Done
 }
 fn Suspended.heap_bytes(s: Suspended) -> u64 { std.mem.size_of<Suspended>() + s.regs.cap() * 8 }
 @inline fn Suspended.sleeps(s: Suspended) -> bool { s.state is .Start | .Yield }
-@inline fn Suspended.save(mut s: Suspended, stack: [Value], base: u64, pc: u32, live: u8, to: u8, kind: u8) {
+@inline fn Suspended.save(mut s: Suspended, stack: [Value], base: u64, pc: u32, next: u32, live: u8, to: u8, kind: u8) {
     let n = live.to_u64()
     let _ = std.slice.copy_from(mut s.regs.slice_mut(0u64, n), stack[base..base + n])
     s.live = live.to_u32()
     s.pc = pc
+    s.next = next
     s.to = to
     s.kind = kind
     s.state = .Yield
@@ -113,7 +115,7 @@ fn Suspended.enter(mut s: Suspended, mut stack: Vec<Value>, mut frames: Vec<Fram
         stack[base + s.kind.to_u64()] = Value.int(kind)
         stack[base + s.to.to_u64()] = sent
     }
-    frames.push(Frame { code: s.code, func: s.func, data: s.data, base: base.to_u32(), pc: s.pc, flags, new_target: target })
+    frames.push(Frame { code: s.code, func: s.func, data: s.data, base: base.to_u32(), pc: if kind == C_NORMAL { s.next } else { s.pc }, flags, new_target: target })
     s.live = 0
     s.state = .Running
     s.size.to_u64()
@@ -132,6 +134,46 @@ fn Vm.wake(mut vm: Vm, d: u64, flags: u32, target: Value, sent: Value, kind: i32
 /// it or report why that fails. Where g yields, returns or throws, that instruction gets the outcome.
 @inline
 fn Vm.push_step(mut vm: Vm, g: Value, sent: Value) -> bool fails { Stop } {
+    if !vm.push_generator(g, sent)? { return false }
+    while vm.pass_step()? {}
+    true
+}
+
+/// Take the generator on top as far as it gets with moves and jumps alone. If that is where it steps another generator, in
+/// a loop or yield*, push that one's frame, which saves two entries of the window.
+@inline(never)
+priv fn Vm.pass_step(mut vm: Vm) -> bool fails { Stop } {
+    let last = vm.frames.len() - 1
+    let f = vm.frames[last]
+    let code = f.code.to_u64()
+    let base = f.base.to_u64()
+    let pc = f.pc + 1
+    loop {
+        let i = vm.codes[code].ins[pc.to_u64()]
+        let a = base + i.a.to_u64()
+        let b = base + i.b.to_u64()
+        match i.op {
+            .Move => { vm.stack[a] = vm.stack[b]; pc += 1 }
+            .Jump => { pc = i.imm.to_u32() }
+            .JumpFalse => { if vm.stack[a] != FALSE { break }; pc = i.imm.to_u32() }
+            // Each way back passes one of these, so this ends.
+            .Poll => { if vm.fuel & POLL_MASK == 0 { break }; vm.fuel -= 1; pc += 1 }
+            .IterNext | .Delegate => {
+                if vm.stack[b + 1] != vm.protos.generator_next { break }
+                vm.frames[last].pc = pc
+                // Delegate only follows a normal completion here.
+                if vm.push_generator(vm.stack[b], if i.op == .Delegate { vm.stack[a] } else { UNDEF })? { return true }
+                break
+            }
+            _ => { break }
+        }
+    }
+    vm.frames[last].pc = pc.wrapping_sub(1u32)
+    false
+}
+
+@inline
+priv fn Vm.push_generator(mut vm: Vm, g: Value, sent: Value) -> bool fails { Stop } {
     if vm.class_of(g) != .Generator || vm.depth >= vm.limits.native_depth || vm.top + 1 + 2 * WINDOW > vm.limits.stack_slots { return false }
     let d = vm.heap.objs[g.id().to_u64()].data.to_u64()
     if !vm.heap.generators[d].sleeps() || vm.heap.generators[d].realm != vm.realm { return false }
@@ -191,34 +233,45 @@ fn Vm.start_generator(mut vm: Vm) needs { hb.Host } fails { Stop } {
     vm.stack[to.base.to_u64() + into.a.to_u64()] = g
 }
 
-/// Yield i in a frame that an instruction pushed.
+/// Yield first in a frame that an instruction pushed.
 @inline(never)
-fn Vm.leave_generator(mut vm: Vm, i: Ins) needs { hb.Host } fails { Stop } {
-    let last = vm.frames.len() - 1
-    let f = vm.frames[last]
-    let base = f.base.to_u64()
-    let value = vm.stack[base + i.a.to_u64()]
-    // The iterator that this one delegates to made the result object.
-    let made = i.imm != 0 && vm.stack[base + i.c.to_u64()] == UNDEF
-    let d = vm.heap.objs[f.new_target.id().to_u64()].data.to_u64()
-    vm.heap.generators[d].save(vm.stack, base, f.pc, i.b, i.b, i.c)
-    vm.frames.truncate(last)
-    vm.depth -= 1u32
-    vm.top = base - 1
-    let to = vm.frames[last - 1]
-    let at = to.base.to_u64()
-    let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
-    if into.op == .IterNext {
-        if made { return vm.stepped(into, at, value)? }
-        vm.stack[at + into.a.to_u64()] = value
-        vm.stack[at + into.c.to_u64()] = FALSE
-        vm.run_ahead(at)
-    } else if into.op == .Delegate {
+fn Vm.leave_generator(mut vm: Vm, first: Ins) needs { hb.Host } fails { Stop } {
+    let i = first
+    loop {
+        let last = vm.frames.len() - 1
+        let f = vm.frames[last]
+        let base = f.base.to_u64()
+        let value = vm.stack[base + i.a.to_u64()]
+        // The iterator that this one delegates to made the result object.
+        let made = i.imm.to_u32() < f.pc && vm.stack[base + i.c.to_u64()] == UNDEF
+        let d = vm.heap.objs[f.new_target.id().to_u64()].data.to_u64()
+        vm.heap.generators[d].save(vm.stack, base, f.pc, i.imm.to_u32() - 1, i.b, i.b, i.c)
+        vm.frames.truncate(last)
+        vm.depth -= 1u32
+        vm.top = base - 1
+        let to = vm.frames[last - 1]
+        let at = to.base.to_u64()
+        let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
+        if into.op == .IterNext {
+            if made { return vm.stepped(into, at, value)? }
+            vm.stack[at + into.a.to_u64()] = value
+            vm.stack[at + into.c.to_u64()] = FALSE
+            return vm.run_ahead(at)
+        }
+        if into.op != .Delegate {
+            let r = if made { value } else { vm.iter_result(value, false)? }
+            vm.stack[at + into.a.to_u64()] = r
+            return
+        }
         vm.stack[at + into.a.to_u64()] = value
         vm.stack[at + into.c.to_u64()] = if made { UNDEF } else { NULL }
-    } else {
-        let r = if made { value } else { vm.iter_result(value, false)? }
-        vm.stack[at + into.a.to_u64()] = r
+        // The JumpNullish that follows leads to the Yield that passes the value on.
+        let next = vm.codes[to.code.to_u64()].ins[to.pc.to_u64() + 1].imm.to_u32()
+        i = vm.codes[to.code.to_u64()].ins[next.to_u64()]
+        assert i.op == .Yield
+        vm.frames[last - 1].pc = next
+        if to.flags & FF_STEP == 0u32 { vm.frames[last - 1].pc = next - 1; return }
+        vm.poll_tick()?
     }
 }
 
