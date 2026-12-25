@@ -33,6 +33,8 @@ FEATURES = {
                                 '(1234.5).toLocaleString("en-US", { style: "currency", currency: "USD" }) === "$1,234.50"'),
     'date format by locale': (r'\.toLocale(?:Date|Time)String\(|\.toLocaleString\([^)]*(?:weekday|month|day|year|hour|dateStyle|timeStyle|timeZone)',
                               'new Date(0).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "America/New_York" }) === "Wed, Dec 31"'),
+    'dates in the style of a language': (r'''["']en-GB["']|["'](?:de|fr|es|it|nl|sv|nb|da|pt|pl)-[A-Z]{2}["']''',
+                                         'new Date(0).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }) === "1 January 1970"'),
     'localeCompare in the order of a language': (r'\.localeCompare\(', '["b", "a", "C", "\\u00e4"].sort((x, y) => x.localeCompare(y)).join("") === "a\\u00e4bC"'),
     'localeCompare with options': (r'\.localeCompare\((?:[^()]|\([^()]*\))*,', '"a10".localeCompare("a9", undefined, { numeric: true }) > 0 && "a".localeCompare("A", undefined, { sensitivity: "base" }) === 0'),
     'structuredClone': (r'\bstructuredClone\(', 'typeof structuredClone === "function"'),
@@ -259,7 +261,7 @@ def cases(options):
         shown = {}
         for digest in sorted(different):
             outcome = record['outcomes'][name][different[digest]]
-            shown[digest] = {'answer': json.loads(outcome['answer']), 'changes': sorted([n, json.loads(a)] for n, a in outcome['calls'] if n in writes)}
+            shown[digest] = {'answer': json.loads(outcome['answer']), 'changes': [[n, json.loads(a)] for n, a in sorted(outcome['calls']) if n in writes]}
         found.append({'id': name, 'request': json.loads(text_of(task / 'task.json'))['request'], 'expect': json.loads(text_of(task / 'task.json'))['expect'],
                       'reference': node, 'results': shown})
     options.out.write_text(json.dumps(found, indent=1, ensure_ascii=False) + '\n', encoding='utf-8')
