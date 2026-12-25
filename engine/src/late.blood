@@ -1,0 +1,92 @@
+/// Temporal and Intl. They are a third of a realm's objects and few scripts use them, so a realm installs each when something
+/// first asks for it.
+namespace hb
+
+/// The bits of Protos.late. While one is set, the global object lacks the property and has OF_LAZY.
+const LATE_TEMPORAL: u8 = 1u8
+const LATE_INTL: u8 = 2u8
+
+@inline fn late_name(k: Key) -> u8 { if k == K_TEMPORAL { LATE_TEMPORAL } else if k == K_INTL { LATE_INTL } else { 0u8 } }
+
+/// The running realm needs these for a built-in outside them.
+@inline fn Vm.need(mut vm: Vm, which: u8) fails { Stop } { if INTL_GLOBALS && vm.protos.late & which != 0u8 { vm.install_late(which)? } }
+/// Precondition: they are installed, or the caller can be a built-in outside Intl.
+fn Vm.intl_proto(mut vm: Vm, i: u64) -> Value fails { Stop } { vm.need(LATE_INTL)?; vm.protos.intl[i] }
+
+/// Call this before anything but a lookup happens to own property k of object id, which can be a global object or a function
+/// with OF_LAZY.
+@inline fn Vm.settle_key(mut vm: Vm, id: u32, k: Key) fails { Stop } {
+    if vm.heap.objs[id.to_u64()].flags & OF_LAZY == 0u8 { return }
+    if vm.heap.objs[id.to_u64()].class != .Object { vm.settle(id)?; return }
+    if late_name(k) != 0u8 { vm.settle_global(id, late_name(k))? }
+}
+/// The same for every property.
+fn Vm.settle_all(mut vm: Vm, id: u32) fails { Stop } {
+    if vm.heap.objs[id.to_u64()].flags & OF_LAZY == 0u8 { return }
+    if vm.heap.objs[id.to_u64()].class == .Object { vm.settle_global(id, LATE_TEMPORAL | LATE_INTL)? } else { vm.settle(id)? }
+}
+/// Install these in the realm of the global object id, which another realm's code can hold.
+@inline(never)
+fn Vm.settle_global(mut vm: Vm, id: u32, which: u8) fails { Stop } {
+    if vm.global_object.id() == id { return vm.need(which)? }
+    for i in 0u64..vm.realms.len() {
+        if vm.realms[i].global_object.is_obj() && vm.realms[i].global_object.id() == id { return vm.need_in(i.to_u16(), which)? }
+    }
+    // The realm is gone, and nothing can call what it would install.
+    vm.heap.objs[id.to_u64()].flags = vm.heap.objs[id.to_u64()].flags & ~OF_LAZY
+}
+fn Vm.need_in(mut vm: Vm, realm: u16, which: u8) fails { Stop } {
+    let from = vm.switch_realm(realm)
+    let done = try vm.need(which)
+    let _ = vm.switch_realm(from)
+    done?
+}
+
+/// Nothing here collects. Running out of memory leaves only garbage, and the next request starts over.
+@inline(never)
+fn Vm.install_late(mut vm: Vm, which: u8) fails { Stop } {
+    let global = vm.global_object
+    for (bit, k) in [(LATE_TEMPORAL, K_TEMPORAL), (LATE_INTL, K_INTL)] {
+        if vm.protos.late & which & bit == 0u8 { continue }
+        let tables = vm.own_tables()
+        let space = if bit == LATE_TEMPORAL { temporal_install(mut vm)? } else { intl_install(mut vm)? }
+        vm.share_tables(tables)
+        // Scripts reach the name only through settle_key, so it is there if the host has defined one of its own.
+        if vm.heap.find_own(global.id(), k) is .None {
+            let gap = vm.protos.gap.to_u64() + (if bit == LATE_INTL { 1u64 } else { 0u64 })
+            if !vm.heap.fill_gap(global.id(), gap, k, space, PF_METHOD) { vm.put(global, k, space, PF_METHOD)? }
+        }
+        vm.protos.late = vm.protos.late & ~bit
+    }
+    let i = global.id().to_u64()
+    if vm.protos.late == 0u8 { vm.heap.objs[i].flags = vm.heap.objs[i].flags & ~OF_LAZY }
+}
+
+/// What a new realm still lacks. The global object keeps a deleted entry for each, so that they stay in front of what scripts
+/// add to it.
+fn Vm.set_late(mut vm: Vm) fails { Stop } {
+    let global = vm.global_object
+    let i = global.id().to_u64()
+    vm.protos.gap = vm.heap.objs[i].slots.len().to_u32()
+    for k in [K_TEMPORAL, K_INTL] {
+        vm.put(global, k, UNDEF, PF_CONFIG)?
+        let _ = vm.heap.delete_own(global.id(), k) catch { _ => fail vm.full() }
+        vm.slow_key(k)
+    }
+    vm.protos.late = LATE_TEMPORAL | LATE_INTL
+    vm.heap.objs[i].flags = vm.heap.objs[i].flags | OF_LAZY
+}
+
+/// Which shapes are dictionaries, so that share_tables leaves those alone.
+fn Vm.own_tables(vm: Vm) -> Vec<bool> {
+    let own: Vec<bool> = Vec.with_capacity(vm.heap.shapes.len())
+    for s in vm.heap.shapes { own.push(s.dictionary) }
+    move own
+}
+/// Built-ins are complete, so share their shapes: only then are inherited reads through them, as in Array.apply, cached.
+/// Nothing was collected since own_tables, so every other dictionary is new and belongs to a built-in.
+fn Vm.share_tables(mut vm: Vm, own: Vec<bool>) {
+    for i in 0..vm.heap.shapes.len() {
+        if vm.heap.shapes[i].keys.len() <= SHARED_KEYS && !(i < own.len() && own[i]) { vm.heap.shapes[i].dictionary = false }
+    }
+}

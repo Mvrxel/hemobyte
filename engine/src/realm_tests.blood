@@ -198,11 +198,19 @@ test "realm: a realm that does not fit is an ordinary error, and the others keep
         provide { Realms } {
             let vm = realm_vm(hb.Limits { memory_bytes: 4_000_000, gc_stress })?
             assert failures(mut vm, r#"
-                const made = [];
+                // What comes next needs room that the last realm left too little of.
+                let room = new ArrayBuffer(200_000);
+                const made = [], rest = [];
                 let error;
                 for (let i = 0; i < 100 && !error; i++) try { made.push(realm()) } catch (e) { error = e }
+                room = null;
                 check('limit', made.length > 1 && error instanceof InternalError && error.message === 'out of memory');
+            "#) == ""
+            vm.collect()    // a host function that runs out of memory fails without trying this
+            assert failures(mut vm, r#"
                 check('kept', made.every((g, i) => g.script('var id = ' + i + '; id') === i) && made.every((g, i) => g.id === i));
+                // Each failure frees the garbage, which is room again.
+                for (let i = 0; i < 3; i++) try { for (;;) rest.push(new ArrayBuffer(10_000)) } catch {}
             "#) == ""
             let realms = vm.realms.len()
             let known = vm.missing.len()
@@ -319,6 +327,75 @@ test "realm: a call into another realm costs one step, like any other" {
             vm.limits.steps = 1
             assert (try vm.eval(std.bytes.of_str("$src; $src"), "t.js", false)) is .Err(.Halted(.Steps))
             vm.limits.steps = 0
+        }
+    }
+}
+
+/// Do the same to the global objects of two realms, where the first installs Temporal and Intl before anything else. The
+/// answer is the first difference, or the empty string.
+priv const LATE: str = r#"(seed, steps) => {
+    let x = seed | 1;
+    const pick = n => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) % n; };
+    const text = v => Array.isArray(v) ? v.join() : Object(v) === v ? Object.prototype.toString.call(v) : String(v);
+    // Its realm supplies the prototype of what it constructs.
+    const target = g => Object.assign(new g.Function, { prototype: null });
+    const attempt = f => { try { return text(f()); } catch (e) { return e.name; } };
+    const describe = d => d && [text(d.value), typeof d.get, d.writable, d.enumerable, d.configurable].join(' ');
+    const outside = [
+        (g, n) => g[n], (g, n) => n in g, (g, n) => Object.hasOwn(g, n), (g, n) => g.hasOwnProperty(n), (g, n) => describe(Reflect.getOwnPropertyDescriptor(g, n)),
+        (g, n) => g.propertyIsEnumerable(n), (g, n) => delete g[n], (g, n) => Reflect.deleteProperty(g, n), (g, n, v) => { g[n] = v; return g[n]; },
+        (g, n, v) => Reflect.set({}, n, v, g), (g, n, v) => Reflect.defineProperty(g, n, { value: v }), (g, n) => Reflect.defineProperty(g, n, { enumerable: true }),
+        (g, n, v) => Reflect.defineProperty(g, n, { get: () => v, configurable: v > 1 }), (g, n) => Reflect.defineProperty(g, n, { writable: false }),
+        (g, n, v) => Object.assign(g, { [n]: v })[n], g => Object.isExtensible(Object.preventExtensions(g)), g => Reflect.ownKeys(g).map(String), g => Object.keys(g),
+        g => { const all = []; for (const k in g) all.push(k); return all; }, (g, n) => Object.create(g)[n], (g, n) => n in Object.create(g),
+        (g, n, v) => { const o = Object.create(g); o[n] = v; return Object.keys(o); }, (g, n) => new Proxy(g, {})[n], (g, n, v) => { g['x' + v] = v; }, (g, n, v) => delete g[['print', 'escape', 'x1'][v % 3]],
+        (g, n, v) => { new (class extends (function () { return g; }) { [n] = v; }); },
+        g => Reflect.construct(Temporal.PlainTime, [], target(g)), g => Reflect.construct(Intl.Collator, [], target(g)),
+        g => Object.getPrototypeOf(Reflect.construct(Intl.Collator, [], target(g))) === g.Intl?.Collator?.prototype,
+    ];
+    const inside = [
+        n => n, n => `typeof ${n}`, n => `delete ${n}`, (n, v) => `${n} = ${v}`, (n, v) => `'use strict'; ${n} = ${v}`, n => `var ${n}; ${n}`, (n, v) => `var ${n} = ${v}; ${n}`,
+        n => `function ${n}() {} typeof ${n}`, (n, v) => `let ${n} = ${v}; ${n}`, n => `with (globalThis) typeof ${n}`, n => `globalThis.hasOwnProperty('${n}')`, () => `new Date(0).toTemporalInstant()`, () => `new Date(0).toTemporalInstant() instanceof Temporal.Instant`,
+        () => `(1234.5).toLocaleString('de')`, () => `new Date(0).toLocaleString('en', { timeZone: 'UTC' })`, () => `'a'.localeCompare('b', 'sv')`, () => `new Intl.PluralRules('en').select(1)`,
+    ];
+    for (let step = 0; step < steps; step++) {
+        const all = [realm(), realm()], done = [];
+        Reflect.ownKeys(all[0]);
+        for (let turn = 1 + pick(8); turn > 0; turn--) {
+            const n = ['Temporal', 'Intl'][pick(2)], v = pick(4), some = pick(3) === 0 ? inside : outside, f = some[pick(some.length)];
+            const [want, got] = all.map(g => attempt(() => some === inside ? g.script(f(n, v)) : f(g, n, v)));
+            done.push([f, n, v].join(' '));
+            if (want !== got) return done.concat(want, got).join('\n');
+        }
+    }
+    return '';
+}"#
+
+test "realm: Temporal and Intl are the same whether or not something asked for them before" (seed: u64) {
+    provide { Realms } {
+        let gc_stress = seed % 16 == 0
+        let vm = realm_vm(hb.Limits { gc_stress })?
+        let steps: u32 = if gc_stress { 1 } else { 6 }
+        assert failures(mut vm, "bad.push(($LATE)(${(seed * 2654435761) % 4294967296}, $steps) || 'none')") == "none"
+    }
+}
+
+test "realm: Temporal and Intl can run out of memory and still arrive later" {
+    provide { Realms } {
+        for name in ["Temporal", "Intl"] {
+            let vm = realm_vm(hb.Limits { memory_bytes: 1_000_000 })?
+            assert failures(mut vm, r#"
+                let hold = [], failed = false;
+                try { for (;;) hold.push(new ArrayBuffer(2000)) } catch {}
+                hold.length -= 2;
+                try { globalThis.NAME } catch (e) { failed = e.message === 'out of memory' }
+                hold = null;
+                check('failed', failed);
+                // The next failure frees what hold had.
+                try { globalThis.NAME } catch {}
+                check('later', Object.keys(Object.getOwnPropertyDescriptors(NAME)).length > 5);
+                check('order', Reflect.ownKeys(globalThis).indexOf('NAME') < Reflect.ownKeys(globalThis).indexOf('bad'));
+            "#.replace("NAME", name)) == ""
         }
     }
 }

@@ -1,10 +1,12 @@
 /// Property access with getters, setters and primitives, and the caches in front of it.
 namespace hb
 
-/// Store a function's length and name, and a closure's prototype, which most functions never need.
+/// Store a function's length and name, and a closure's prototype, which most functions never need. See also
+/// Vm.settle_key.
 fn Vm.settle(mut vm: Vm, id: u32) fails { Stop } {
     let i = id.to_u64()
     if vm.heap.objs[i].flags & OF_LAZY == 0u8 { return }
+    if vm.heap.objs[i].class == .Object { return }     // a global object, see late.blood
     let f = Value { raw: (TAG_OBJ << 48u64) | id.to_u64() }
     let code = vm.closure_code(f)
     let d = vm.heap.objs[i].data.to_u64()
@@ -29,7 +31,10 @@ fn Vm.own(mut vm: Vm, id: u32, k: Key) -> Option<Prop> needs { hb.Host } fails {
     let o = vm.heap.objs[id.to_u64()]
     if (o.class == .Object && o.flags & OF_MODULE == 0) || ((o.class is .Function | .Native) && o.flags & OF_LAZY == 0) {
         let slot = vm.heap.shapes[o.shape.to_u64()].slot(k)
-        if slot == NO_ID { return .None }
+        if slot == NO_ID {
+            if o.flags & OF_LAZY == 0u8 || late_name(k) == 0u8 { return .None }
+            return vm.own_late(id, k)?
+        }
         let v = o.slots[slot.to_u64()]
         let flags = vm.heap.shapes[o.shape.to_u64()].flags[slot.to_u64()]
         if v.raw >> 48u64 != TAG_CELL || flags & PF_ACCESSOR != 0u8 { return .Some(Prop { holder: id, slot, flags, value: v }) }
@@ -39,6 +44,12 @@ fn Vm.own(mut vm: Vm, id: u32, k: Key) -> Option<Prop> needs { hb.Host } fails {
         return .Some(Prop { holder: id, slot: NO_ID, flags: PF_DATA, value: vm.heap.arrays[o.data.to_u64()][n] })
     }
     vm.own_slowly(id, k)?
+}
+/// The global object id lacks k, unless its realm has yet to install it.
+@inline(never)
+fn Vm.own_late(mut vm: Vm, id: u32, k: Key) -> Option<Prop> fails { Stop } {
+    vm.settle_global(id, late_name(k))?
+    vm.heap.find_own(id, k)
 }
 @inline(never)
 fn Vm.own_slowly(mut vm: Vm, id: u32, k: Key) -> Option<Prop> needs { hb.Host } fails { Stop } {
@@ -185,7 +196,7 @@ fn Vm.assign(mut vm: Vm, o: Value, k: Key, v: Value, receiver: Value) -> Refusal
         present = true
     } else {
         // Preserve creation order: a closure's lazy properties predate the new key.
-        vm.settle(id)?
+        vm.settle_key(id, k)?
     }
     let value = v
     if k == K_LENGTH && vm.heap.objs[id.to_u64()].class == .Array { value = vm.array_length(v)? }
@@ -291,7 +302,7 @@ pub fn Vm.define(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) -> bool need
     if vm.class_of(o) == .Proxy { return vm.proxy_define(o, k, Desc { has: DH_VALUE | PF_DATA, flags, value: v })? }
     if vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0 { vm.ensure_module(o.id(), k)? }
     if vm.heap.is_numeric(o.id(), k) { return vm.define_element(o, k, Desc { has: DH_VALUE | PF_DATA, flags, value: v })? }
-    vm.settle(o.id())?
+    vm.settle_key(o.id(), k)?
     vm.heap.put_own(o.id(), k, v, flags) catch { _ => fail vm.full() }
 }
 pub fn Vm.has(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
@@ -322,7 +333,7 @@ pub fn Vm.has(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { St
 pub fn Vm.delete(mut vm: Vm, o: Value, k: Key) -> bool needs { hb.Host } fails { Stop } {
     if vm.class_of(o) == .Proxy { return vm.proxy_delete(o, k)? }
     if vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0 { vm.ensure_module(o.id(), k)? }
-    vm.settle(o.id())?
+    vm.settle_key(o.id(), k)?
     vm.heap.delete_own(o.id(), k) catch { _ => fail vm.full() }
 }
 /// False for a typed array whose length can change: its elements would come and go.
@@ -333,7 +344,7 @@ pub fn Vm.prevent_extensions(mut vm: Vm, o: Value) -> bool needs { hb.Host } fai
         // Only a shared buffer guarantees that a fixed-length view will never go out of bounds.
         if vm.heap.buffers[d].max != NO_MAX && (!vm.heap.buffers[d].shared || vm.typed_view(o)?.length == TRACKS) { return false }
     }
-    vm.settle(o.id())?
+    vm.settle_all(o.id())?
     vm.heap.prevent_extensions(o.id()) catch { _ => fail vm.full() }
     true
 }
@@ -342,7 +353,7 @@ pub fn Vm.own_keys(mut vm: Vm, o: Value, which: u8) -> Vec<Key> needs { hb.Host 
     if vm.class_of(o) == .Proxy { return vm.proxy_keys(o, which)? }
     let module = vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0
     if module { vm.ensure_module(o.id(), K_EMPTY)? }
-    vm.settle(o.id())?
+    vm.settle_all(o.id())?
     let keys = vm.heap.own_keys(o.id(), which)
     // Filtering by enumerability needs descriptors. A raw key list can include
     // exports that have not been initialized yet.

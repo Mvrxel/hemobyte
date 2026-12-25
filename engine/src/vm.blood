@@ -81,6 +81,7 @@ pub struct Protos {
     shadow_realm: Value = UNDEF
     temporal: [Value; 8] = [UNDEF; 8], temporal_ctors: [Value; 8] = [UNDEF; 8]
     intl: [Value; 14] = [UNDEF; 14]
+    late: u8 = 0u8, gap: u32 = 0    // what the realm lacks so far, see LATE_TEMPORAL, and where the global object has the entries for it
 }
 
 @derive(Copy)
@@ -165,12 +166,12 @@ pub struct SourcePlace { name: str, line: u32, column: u32 }
 pub enum EvalError { Compile(Diag, SourcePlace), Thrown(Value), Halted(Halt) }
 
 /// Names the core itself uses, in the order of their K_ constants. Heap already holds keys 1 to 20, "value" among them.
-const CORE_NAMES: [str; 40] = [
+const CORE_NAMES: [str; 42] = [
     "prototype", "constructor", "name", "message", "stack", "toString", "valueOf", "undefined", "object", "function"
     "number", "string", "boolean", "symbol", "bigint", "get", "set", "writable", "enumerable", "configurable", "default", "", "raw"
     "exec", "lastIndex", "source", "flags", "index", "input", "groups", "indices"
     "hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"
-    "then"
+    "then", "Temporal", "Intl"
 ]
 pub const K_PROTOTYPE: Key = Key { raw: 21u32 }
 pub const K_CONSTRUCTOR: Key = Key { raw: 22u32 }
@@ -199,6 +200,8 @@ const K_INPUT: Key = Key { raw: 49u32 }
 const K_GROUPS: Key = Key { raw: 50u32 }
 const K_INDICES: Key = Key { raw: 51u32 }
 const K_THEN: Key = Key { raw: 60u32 }
+const K_TEMPORAL: Key = Key { raw: 61u32 }
+const K_INTL: Key = Key { raw: 62u32 }
 /// The first of the eight flag names, in the order the flags getter reads them.
 const K_HAS_INDICES: Key = Key { raw: 52u32 }
 
@@ -251,11 +254,9 @@ pub fn Vm.from_image(image: Vm, limits: Limits) -> Vm {
 }
 
 fn Vm.build(mut vm: Vm) fails { Stop } {
-    // For a later realm: which shapes are dictionaries of objects that exist already.
-    let private: Vec<bool> = Vec.with_capacity(vm.heap.shapes.len())
-    for s in vm.heap.shapes { private.push(s.dictionary) }
+    let tables = vm.own_tables()
     for name in CORE_NAMES { let _ = vm.key_of(name)? }
-    assert vm.key_of("raw")? == K_RAW && vm.key_of("sticky")?.raw == K_HAS_INDICES.raw + 7 && vm.key_of("then")? == K_THEN
+    assert vm.key_of("raw")? == K_RAW && vm.key_of("sticky")?.raw == K_HAS_INDICES.raw + 7 && vm.key_of("then")? == K_THEN && vm.key_of("Intl")? == K_INTL
     vm.protos.object = vm.plain(.Object, NULL)?
     vm.protos.function = vm.protos.object
     // In the first realm this is entry 0 of Heap.funcs, see Vm.func_data.
@@ -293,11 +294,8 @@ fn Vm.build(mut vm: Vm) fails { Stop } {
     vm.constant(vm.global_object, "NaN", Value.num(std.f64.NAN), 0u8)?
     vm.constant(vm.global_object, "Infinity", Value.num(std.f64.INFINITY), 0u8)?
     vm.install_all()?
-    // The built-ins are complete, so share their shapes: only then are inherited reads through them, as in Array.apply,
-    // cached. Nothing was collected meanwhile, so every other dictionary is new and belongs to a built-in.
-    for i in 0..vm.heap.shapes.len() {
-        if vm.heap.shapes[i].keys.len() <= SHARED_KEYS && !(i < private.len() && private[i]) { vm.heap.shapes[i].dictionary = false }
-    }
+    vm.share_tables(tables)
+    if INTL_GLOBALS { vm.set_late()? }
 }
 
 /// A verified script in one VM. Clones refer to the same reservation.
@@ -919,11 +917,16 @@ fn Vm.put(mut vm: Vm, o: Value, k: Key, v: Value, flags: u8) fails { Stop } { le
 pub fn Vm.missing(mut vm: Vm, o: Value, names: Vec<str>) fails { Stop } {
     for name in names {
         let k = vm.key_of(name)?
-        while vm.missing_keys.len() <= k.raw { vm.missing_keys.push(false) }
-        vm.missing_keys[k.raw.to_u64()] = true
+        vm.slow_key(k)
         vm.missing.insert((o.id().to_u64() << 32u64) | k.raw.to_u64(), true)
     }
 }
+/// No shortcut may take it from an object that it lacks k.
+fn Vm.slow_key(mut vm: Vm, k: Key) {
+    while vm.missing_keys.len() <= k.raw.to_u64() { vm.missing_keys.push(false) }
+    vm.missing_keys[k.raw.to_u64()] = true
+}
+/// Whether an object that has no property k may still have to answer for it.
 @inline fn Vm.maybe_missing(vm: Vm, k: Key) -> bool { k.raw.to_u64() < vm.missing_keys.len() && vm.missing_keys[k.raw.to_u64()] }
 
 // Collection
