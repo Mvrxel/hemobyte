@@ -17,7 +17,7 @@ priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs {
     fn monotonic_ms() -> u64 { 0 } // Wall time may run backwards. The adapter has no timer driver.
     fn seed() -> u64 { context.seed }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
-        let args = std.json.encode(vm.snapshot_args(c, config.data)?)
+        let args = vm.snapshot_args_json(c, config.data)?
         if Desk.answer(context, id, args, config.json_bytes) is .Some((kind, json)) { return answered(mut vm, kind, json, config.data)? }
         let (promise, ticket) = vm.host_pending()?
         queue.with { mut q => q.push(Pending { ticket, tool: id, args }) }
@@ -70,50 +70,58 @@ fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> needs { Desk } 
     }
 }
 
-fn Session.start(c: Config, input: std.json.Value, context: RunContext) -> Session needs { Desk } {
+fn Session.start(c: Config, input: [u8], context: RunContext) -> Session needs { Desk } {
     let s = Session { context, json_bytes: c.json_bytes }
     let .Some(limits) = c.limits(context.attempt != 0 || !context.stop.is_null()) else { s.finish(failure("requirements")); return move s }
     provide { Capture(c, context) } {
-        let task = hb.AgentRun.start_module(limits, c.policy.max_calls.to_u32(), c.tools, c.files.source(),
-                                            c.files.entry, c.files.export_name, input, c.data)
+        let task = hb.AgentRun.start_module_with(limits, c.policy.max_calls.to_u32(), c.tools, c.files.source(),
+                                                 c.files.entry, c.files.export_name, hb.JsonText { text: input }, c.data)
         s.advance(c, move task, finish_once)
     }
     move s
 }
 
-fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: std.json.Value, context: RunContext) -> Session needs { Desk } {
+fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: [u8], context: RunContext) -> Session needs { Desk } {
     let s = Session { context, json_bytes: c.json_bytes }
     provide { Capture(c, context) } {
-        let task = image.start_module(c.policy.max_calls.to_u32(), input, c.data)
+        let task = image.start_module_with(c.policy.max_calls.to_u32(), hb.JsonText { text: input }, c.data)
         s.advance(c, move task) { move run, limits => recycle(mut image, move run, limits) }
     }
     move s
 }
 
 fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, call: u32, kind: AnswerKind,
-                          value: std.json.Value, epoch_ms: Option<i64>) -> bool needs { Desk } {
-    s.reply(c, call, kind, value, epoch_ms) { move run, limits => recycle(mut image, move run, limits) }
+                          data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
+    s.reply(c, call, kind, data, epoch_ms) { move run, limits => recycle(mut image, move run, limits) }
 }
 
-fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, value: std.json.Value, epoch_ms: Option<i64>,
+/// data is JSON, or for .Fail the message.
+fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>,
                  complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) -> bool needs { Desk } {
     let .Some(ticket) = s.tickets.remove(call) else { return false }
     let .Some(task) = s.active.take() else { return false }
     // A stale ticket cannot change the snapshot. Settlement itself can reenter JS.
+    let before = s.context.epoch_ms
     if epoch_ms is .Some(ms) { s.context.epoch_ms = ms }
     let context = s.context
+    let valid = true
     provide { Capture(c, context) } {
         let delivered = try task.settle(ticket) { mut vm => try {
-            if kind is .Fail { return .Ok(hb.HostReply.Reject(tool_error(mut vm, value.as_str() ?? "")?)) }
-            let v = vm.import_data(value, c.data)?
+            if kind is .Fail { return .Ok(hb.HostReply.Reject(tool_error(mut vm, std.text.from_utf8_lossy(data))?)) }
+            let .Some(v) = vm.import_json(data, c.data)? else { valid = false; return .Ok(.Keep) }
             if kind is .Reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
         } }
-        if delivered.is_err() {
+        // Reading a text that turns out to be invalid can still end the run at its memory limit.
+        if !valid && task.state() is .Waiting(_) {
+            s.context.epoch_ms = before
+            s.tickets.insert(call, ticket)
+            s.active = .Some(move task)
+        } else if delivered.is_err() {
             task.abort()
             s.finish(failure("script", "invalid internal ticket"))
         } else { s.advance(c, move task, complete) }
     }
-    true
+    valid
 }
 
 fn Session.check_interrupt(mut s: Session) {
@@ -179,7 +187,7 @@ priv fn recycle(mut image: hb.AgentProgram, move task: hb.AgentRun, data: hb.Dat
 }
 
 priv fn snapshot(mut vm: hb.Vm, value: hb.Value, data: hb.DataLimits) -> Message {
-    try { Message { kind: .Done, data: vm.snapshot_data(value, data)?.encode() } } catch {
+    try { Message { kind: .Done, data: vm.snapshot_json(value, data)? } } catch {
         hb.Stop.Throw(e) => failure("script", vm.describe(.Thrown(e)))
         hb.Stop.Halt(h) => failure("script", vm.describe(.Halted(h)))
     }

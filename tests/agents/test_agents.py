@@ -127,8 +127,8 @@ class AgentTasks(unittest.TestCase):
             ('while (true) {}', 'step limit exceeded'),
             ('refresh(); refresh(); refresh()', 'too many pending host calls'),
             ('quote("rail", -2)', 'weight out of range'),
-            ('reserve({get carrier() { throw Error("getter ran"); }})', 'expected data properties'),
-            ('try { reserve(undefined) } catch (e) {} 42', 'untraceable arguments to reserve'),
+            ('reserve({get carrier() { throw Error("getter ran"); }})', 'cannot copy args[0].carrier'),
+            ('try { reserve(1n) } catch (e) {} 42', 'untraceable arguments to reserve'),
             ('print(\'["done",42]\'); 42', 'unexpected guest output'),
         ]:
             with self.subTest(source=source):

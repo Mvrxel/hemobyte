@@ -5,21 +5,16 @@ priv const LINE: u64 = 65536
 priv enum Failure { Error(str) }
 
 // A read may include the next reply, or end in the middle of a UTF-8 character.
-priv fn receive(mut buf: std.bytes.Bytes, exact_integers: bool = false) -> std.json.Value needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
+priv fn receive(mut buf: std.bytes.Bytes) -> std.json.Doc needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let at = 0u64
     loop {
         while at < buf.len() {
             if buf.view_of()[at] == '\n' {
                 // Count the envelope and the root container in addition to the data edges.
                 let opts = std.json.ParseOptions { max_depth: taskmap.CEILING.data_depth + 2, surrogates: .Reject }
-                let line = buf.view_of()[0..at]
-                let doc = std.json.Doc.parse_bytes_with(line, opts) catch { _ => fail Failure.Error("invalid JSON") }
-                // Doc validates depth and Unicode, but to_value rounds decimal and exponent tokens.
-                // The initial run frame carries its own policy; replies inherit it.
-                let strict = doc.root().at(4) is .Some(p) && p.get("exact_integers") is .Some(flag) && flag.as_bool() == .Some(true)
-                let frame = if exact_integers || strict {
-                    std.json.Value.parse_bytes(line) catch { _ => fail Failure.Error("invalid JSON") }
-                } else { doc.to_value() }
+                // The frame keeps its own copy of the line, and with it the spelling of every number.
+                let frame = std.json.Doc.new()
+                frame.parse_bytes_into_with(buf.view_of()[0..at], opts) catch { _ => fail Failure.Error("invalid JSON") }
                 buf.consume(at + 1)
                 return move frame
             }
@@ -29,6 +24,11 @@ priv fn receive(mut buf: std.bytes.Bytes, exact_integers: bool = false) -> std.j
         if std.sys.Stdio.read_in_max(mut buf, LINE - at)? == 0 { fail Failure.Error("unexpected EOF") }
     }
 }
+
+/// Item i of an array that has it.
+priv fn item(frame: std.json.DocNode, i: u64) -> std.json.DocNode from { frame } { frame.at(i) ?? frame }
+/// What a frame begins with. Empty unless it is an array that begins with a string.
+priv fn word(frame: std.json.DocNode) -> str { if frame.at(0) is .Some(first) { first.as_str() ?? "" } else { "" } }
 
 priv fn send(line: str) needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
     if line.len() >= LINE { fail Failure.Error("line too long") }
@@ -88,38 +88,37 @@ priv layer Remote(task: taskmap.Task, data: hb.DataLimits, run_seed: u64): hb.Ho
     fn write(_stream: u8, _bytes: [u8]) {}   // Guest print cannot forge a protocol line.
 
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
-        let args = vm.snapshot_args(c, data)?
+        let args = vm.snapshot_args_json(c, data)?
         let (promise, ticket) = vm.host_pending()?
-        queue.with { mut q => q.push(Request { tool: id, ticket, args: std.json.encode(args) }) }
+        queue.with { mut q => q.push(Request { tool: id, ticket, args }) }
         promise
     }
 }
 
 priv fn serve() needs { std.sys.Stdio } fails { Failure, std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
-    let .List { items } = receive(mut buf)? else { fail Failure.Error("expected run") }
-    let query = items.len() == 2 && items.get(0).as_str() == .Some("limits")
-    if !query && (items.len() < 4 || items.len() > 6 || items.get(0).as_str() != .Some("run")) {
-        fail Failure.Error("expected run")
-    }
+    let frame = receive(mut buf)?
+    let items = frame.root()
+    let query = items.len() == 2 && word(items) == "limits"
+    if !query && (items.len() < 4 || items.len() > 6 || word(items) != "run") { fail Failure.Error("expected run") }
     let host = taskmap.CEILING
     host.max_calls = 16
     host.pending_calls = 4
     let options = if items.len() == 4 { taskmap.RunOptions { limits: move host } } else {
-        host.options(items.get(if query { 1 } else { 4 })) ?? fail Failure.Error("invalid policy")
+        host.options(item(items, if query { 1 } else { 4 }).to_value()) ?? fail Failure.Error("invalid policy")
     }
     let policy = options.limits.effective() ?? fail Failure.Error("invalid policy")
     if query { send("[\"done\",${std.json.encode(policy)}]")?; return }
-    let runtime = if items.len() == 6 { Runtime.parse(items.get(5))? } else { Runtime {} }
-    let tools = grants(items.get(1))?
-    let task = match items.get(2).as_str() {
+    let runtime = if items.len() == 6 { Runtime.parse(item(items, 5).to_value())? } else { Runtime {} }
+    let tools = grants(item(items, 1).to_value())?
+    let task = match item(items, 2).as_str() {
         .Some(src) => taskmap.Task.single(std.bytes.of_str(src), "guest.mjs", "run")
-        .None => taskmap.Task.parse(items.get(2)) ?? fail Failure.Error("invalid module map")
+        .None => taskmap.Task.parse(item(items, 2).to_value()) ?? fail Failure.Error("invalid module map")
     }
     let data = policy.data(options.exact_integers)
     provide { Remote(task, data, runtime.seed) } {
         Session.refresh(runtime.epoch_ms)
-        let run = task.start(policy, tools, items.get(3), options.exact_integers) ?? fail Failure.Error("requirements")
+        let run = task.start(policy, tools, item(items, 3).raw_bytes(), options.exact_integers) ?? fail Failure.Error("requirements")
         drive(move run, tools, data, mut buf)?
     }
 }
@@ -153,21 +152,22 @@ priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits,
                 }
                 if replies == 32 { fail Failure.Error("reply limit") }
                 replies += 1
-                let .List { items: fields } = receive(mut buf, data.exact_integers)? else { fail Failure.Error("expected reply") }
-                if fields.len() == 1 && fields.get(0).as_str() == .Some("cancel") { run.abort(); continue }
+                let frame = receive(mut buf)?
+                let fields = frame.root()
+                if fields.len() == 1 && word(fields) == "cancel" { run.abort(); continue }
                 if fields.len() != 3 && fields.len() != 4 { fail Failure.Error("expected reply") }
-                let reject = match fields.get(0).as_str() {
-                    .Some("resolve") => false
-                    .Some("reject") => true
+                let reject = match word(fields) {
+                    "resolve" => false
+                    "reject" => true
                     _ => fail Failure.Error("expected reply")
                 }
-                let id = fields.get(1).as_u64() ?? fail Failure.Error("invalid id")
+                let id = item(fields, 1).as_u64() ?? fail Failure.Error("invalid id")
                 if id == 0 || id > issued { fail Failure.Error("unknown id") }
                 // Ignore an already answered ID even if the VM has since reused its ticket slot.
                 let .Some(ticket) = live.remove(id) else { continue }
-                let refresh: Option<i64> = if fields.len() == 4 { .Some(epoch_ms(fields.get(3))?) } else { .None }
+                let refresh: Option<i64> = if fields.len() == 4 { .Some(epoch_ms(item(fields, 3).to_value())?) } else { .None }
                 let result = try run.settle(ticket) { mut vm => try {
-                    let v = vm.import_data(fields.get(2), data)?
+                    let v = vm.import_json(item(fields, 2).raw_bytes(), data)? ?? return .Ok(.Keep)
                     // Resolving an array can invoke a guest `then` getter before the next pump.
                     if refresh is .Some(ms) { Session.refresh(ms) }
                     if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
@@ -176,9 +176,9 @@ priv fn drive(move run: hb.AgentRun, tools: [hb.AgentTool], data: hb.DataLimits,
             }
         }
     }
-    let result = run.finish { mut vm, answer => try vm.snapshot_data(answer, data) }
+    let result = run.finish { mut vm, answer => try vm.snapshot_json(answer, data) }
     let .Some(.Ok(value)) = result else { fail Failure.Error("invalid result") }
-    send("[\"done\",${value.encode()}]")?
+    send("[\"done\",$value]")?
 }
 
 pub fn main() -> u8 {

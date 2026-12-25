@@ -58,9 +58,19 @@ On `.Failed`, `run.failure()` returns an owned `AgentFailureRecord`. It returns 
 
 The untrusted `message` preview and `location.source` have independent `truncated` flags and UTF-8 limits of 512 and 256 bytes. Error previews read only an own string data property for `message`. Long strings, other objects, symbols and big integers can produce placeholders. Existing `AgentFailure` matches still work; `Script` carries the same bounded preview rather than a stack dump.
 
-Inside a tool, `vm.snapshot_args(c, hb.DataLimits {})?` copies the arguments into owned `std.json.Value` trees. Queue those trees instead of guest references. `vm.snapshot_data(value, limits)?` copies a single result. Neither operation runs getters, proxy traps or `toJSON`. Cycles, sparse arrays, accessors, non-finite numbers and values outside the plain data subset raise `TypeError`. Shared objects become independent copies.
+## Data crosses as JSON
 
-`vm.import_data(tree, limits)?` builds fresh arrays and null-prototype records in the destination VM. Return the value or root it before a call that might collect it. The default budget per transfer is 16,384 values, 16,384 UTF-8 bytes across keys, strings and number spellings, and 12 levels below the root. Exceeding any limit raises `RangeError`.
+**A host gets what `JSON.stringify` writes, and a script gets what `JSON.parse` returns.** Inside a tool, `vm.snapshot_args_json(c, hb.DataLimits {})?` returns the arguments as the text of an array. `vm.snapshot_json(value, limits)?` does the same for one value, such as a result. Queue the text instead of guest references. `vm.import_json(text, limits)?` builds the value of a text in the destination VM, or returns `None` if the text is not valid. Return the value or root it before a call that might collect it.
+
+An `undefined` field disappears, and an `undefined` argument, array item or result becomes `null`. `NaN` becomes `null`, a `Date` its ISO string, a class instance its own fields and a `Map` `{}`. Shared objects become independent copies. Imported records are ordinary objects, and a `__proto__` key is a plain property of theirs.
+
+No transfer calls guest code. Where `JSON.stringify` would have to, for a getter, a `toJSON` method, a proxy or a `Date` whose methods were replaced, the copy raises a `TypeError` that the script can catch: `cannot copy args[0].items[2].total: reading it would call a function`. A `BigInt`, a cycle and a `Temporal` value raise one too. Convert a `Temporal` value with `toString()` first.
+
+The default budget per transfer is 16,384 values, 16,384 UTF-8 bytes across keys, strings and number spellings, and 12 levels below the root. A field that disappears counts as a value. Exceeding any limit raises `RangeError`.
+
+`vm.snapshot_args`, `vm.snapshot_data` and `vm.import_data` do the same with `std.json.Value` trees, for a host that inspects the data itself. A tree holds UTF-8, so half a surrogate pair becomes U+FFFD in it. For a host that only passes the data on, the text is faster.
+
+## Limits and other engines
 
 `--max-calls N` sets the native budget per task (default 16, zero disables tools). Every call counts, including a rejected read. The host also allows two pending requests, 100,000 VM steps and a 16 MiB VM heap. For example, `python3 tools/agents.py run --mode native --task retry --max-calls 2 --json -` fails after the refresh write, before dispatching the retry. Set the limit to 3 and it passes. A failure preserves the partial trace in the sample and emits no `done`.
 

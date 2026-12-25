@@ -1,0 +1,310 @@
+/// Host transfers against the JSON object of the script: what comes in is what JSON.parse gives, and what goes out is what
+/// JSON.stringify gives, unless that would have to call a function.
+namespace vm_tests
+
+@derive(Copy)
+priv struct DataSize { nodes: u32 = 0, bytes: u64 = 0, depth: u32 = 0 }
+
+/// Half a surrogate pair counts as two bytes, and a tree has the three of U+FFFD in its place.
+priv fn units_of(s: str) -> u64 {
+    let n = s.len()
+    for i in 2..s.len() { if s.byte(i - 2) == 0xef && s.byte(i - 1) == 0xbf && s.byte(i) == 0xbd { n -= 1 } }
+    n
+}
+
+/// What a transfer of this tree takes from a budget.
+priv fn measure(v: std.json.Value, depth: u32, mut n: DataSize) {
+    n.nodes += 1
+    n.depth = std.num.max(n.depth, depth)
+    match v {
+        .Number { value } => n.bytes += value.text.len()
+        .Str { value } => n.bytes += units_of(value)
+        .List { items } => { for i in 0..items.len() { measure(items.get(i), depth + 1, mut n) } }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                n.bytes += units_of(keys.get(i))
+                measure(values.get(i), depth + 1, mut n)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a transfer works with a budget of exactly n, and with one less of anything fails for that reason.
+priv fn fits(mut vm: hb.Vm, n: DataSize, copy: (mut hb.Vm, hb.DataLimits) -> Result<(), hb.Stop>) -> bool {
+    let enough = hb.DataLimits { nodes: n.nodes, bytes: n.bytes, depth: n.depth }
+    if !(copy(mut vm, enough) is .Ok(_)) { return false }
+    let short = enough
+    short.nodes -= 1
+    if !fails_with(mut vm, copy(mut vm, short), "RangeError: too many data values") { return false }
+    if n.bytes > 0 {
+        short = enough
+        short.bytes -= 1
+        if !fails_with(mut vm, copy(mut vm, short), "RangeError: data too large") { return false }
+    }
+    if n.depth > 0 {
+        short = enough
+        short.depth -= 1
+        if !fails_with(mut vm, copy(mut vm, short), "RangeError: data too deep") { return false }
+    }
+    true
+}
+
+priv fn fails_with(mut vm: hb.Vm, r: Result<(), hb.Stop>, message: str) -> bool {
+    r is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with(message)
+}
+
+/// Compares import_json, and import_data of the tree, with the script's general JSON.parse. Gives what differs, or "".
+priv fn import_difference(mut vm: hb.Vm, text: [u8], exact_integers: bool) -> str needs { hb.Host } fails { hb.Stop, hb.EvalError } {
+    let ample = hb.DataLimits { nodes: 100000, bytes: 1000000, depth: 64 }
+    let parsed = try std.json.Value.parse_bytes(text)
+    let v = vm.import_json(text, ample)?
+    // JSON.parse sees the same text, if it is one.
+    let units = hb.Text.from_utf8(text) catch { _ => return if v.is_none() && parsed.is_err() { "" } else { "invalid UTF-8" } }
+    vm.global("v", v ?? hb.UNDEF)?
+    let source = vm.new_text(move units)?
+    vm.global("text", source)?
+    if vm.eval(b"matches(v, text)", "matches.js", false)? != hb.TRUE { return "text" }
+    let .Ok(tree) = parsed else { return if v.is_none() { "" } else { "std.json refuses it" } }
+    // A tree cannot hold half a surrogate pair.
+    let whole = !tree.encode().contains("\u{fffd}")
+    if whole {
+        let copy = vm.import_data(tree, ample)?
+        vm.global("v", copy)?
+        if vm.eval(b"matches(v, text)", "matches.js", false)? != hb.TRUE { return "tree" }
+    }
+    if exact_integers {
+        let strict = ample
+        strict.exact_integers = true
+        let a = try { let _ = vm.import_json(text, strict)? }
+        let b = try { let _ = vm.import_data(tree, strict)? }
+        let same = if a.is_ok() { b.is_ok() } else { fails_with(mut vm, a, "RangeError: unsafe integer") && fails_with(mut vm, b, "RangeError: unsafe integer") }
+        return if same { "" } else { "exact integers" }
+    }
+    let n = DataSize {}
+    measure(tree, 0, mut n)
+    if !fits(mut vm, n, { mut vm, room => try { let _ = vm.import_json(text, room)? } }) { return "limits of the text" }
+    if whole && !fits(mut vm, n, { mut vm, room => try { let _ = vm.import_data(tree, room)? } }) { return "limits of the tree" }
+    ""
+}
+
+priv const MATCHES: str = r#"
+    function matches(v, text) {
+        let expected;
+        try { expected = JSON.parse(text, (key, value) => value) } catch { return v === undefined }
+        if (!same(v, expected)) return false;
+        // The records must also work afterwards: a wrong shape shows once they change.
+        for (const x of [v, expected]) if (x && typeof x === "object") { x.added = 1; delete x.a; x.b = 2; if (x.id) x.id.b = 3 }
+        return same(v, expected);
+    }
+"#
+
+test "hosts read generated text as JSON.parse does, within exact limits" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: seed % 4 == 3 })
+        let _ = vm.eval(std.bytes.of_str("$SAME$MATCHES"), "same.js", false)?
+        for _ in 0..40 {
+            let out = std.bytes.Bytes.new()
+            value(mut t, 0, mut out)
+            let text = out.view_of().to_vec()
+            if t.pick(8) == 0 && !text.is_empty() { text[t.pick(text.len())] = t.pick(256).to_u8() }
+            let wrong = import_difference(mut vm, text, t.pick(2) == 0)?
+            assert wrong == "" || "$wrong: ${std.text.from_utf8_lossy(text)}" == ""
+        }
+    }
+}
+
+test "hosts read names of every kind, long numbers and deep text as JSON.parse does" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str("$SAME$MATCHES"), "same.js", false)?
+        // The bytes of the second name are the units of the first. Later records repeat, extend, cut and reorder the names.
+        let names = r#"[{"Ã©":1,"b":2},{"é":1,"b":2},{"é":1,"b":2},{"é":1},{"é":1,"b":2,"c":3},{"b":1,"é":2},{"é":1,"é":2}]"#
+        let long = "[1${"0".repeat(2000)},0.${"3".repeat(2000)},-1e400,{\"__proto__\":{\"a\":1},\"\\ud83d\":\"\\udc00\"}]"
+        for text in [names, long, "${"[".repeat(64)}1${"]".repeat(64)}", "\u{feff}1", " ", "1 2", "[1]]"] {
+            assert import_difference(mut vm, std.bytes.of_str(text), false)? == ""
+        }
+        let room = hb.DataLimits { depth: std.u32.MAX }
+        let deeper = "${"[".repeat(65)}1${"]".repeat(65)}"
+        assert fails_with(mut vm, try { let _ = vm.import_json(std.bytes.of_str(deeper), room)? }, "RangeError: data too deep")
+        // Wrong text is wrong even if it is too much as well.
+        assert vm.import_json(std.bytes.of_str("${deeper}]"), room)?.is_none() && vm.import_json(b"[1,2,3", hb.DataLimits { nodes: 2 })?.is_none()
+    }
+}
+
+/// `write(v)` and `write_all(...)` give the text a host gets. They throw if a limit is off, or if a tree differs.
+/// `omitted(n)` announces how many members the next text lacks. They count as values.
+priv layer Exporter: hb.Host {
+    let lacks: std.sync.Mutex<u32> = std.sync.Mutex.new(0)
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let ample = hb.DataLimits { nodes: 100000, bytes: 1000000, depth: 64 }
+        let list = id == 1
+        let v = vm.arg(c, 0)
+        if id == 2 { lacks.with { mut n => n = v.as_int().to_u32() }; return hb.UNDEF }
+        let text = if list { vm.snapshot_args_json(c, ample)? } else { vm.snapshot_json(v, ample)? }
+        let tree = std.json.Value.parse(text) catch { _ => fail vm.error(.Internal, "not JSON: $text") }
+        let n = DataSize {}
+        measure(tree, 0, mut n)
+        n.nodes += lacks.with { mut n => std.mem.replace(mut n, 0) }
+        if list { n.nodes -= 1; n.depth = if n.depth == 0 { 0 } else { n.depth - 1 } }
+        // JSON.rawJSON counts by its spelling, which measure cannot see.
+        let good = text.contains("\\u002") || (list && c.argc == 0) || fits(mut vm, n) { mut vm, room => try { let _ = if list { vm.snapshot_args_json(c, room)? } else { vm.snapshot_json(v, room)? } } }
+        if !good { fail vm.error(.Internal, "limits: $text") }
+        let copy = if list { std.json.encode(vm.snapshot_args(c, ample)?) } else { vm.snapshot_data(v, ample)?.encode() }
+        if copy != tree.encode() { fail vm.error(.Internal, "tree: $text") }
+        let units = hb.Text.from_utf8(text) catch { _ => fail vm.error(.Internal, "not UTF-8") }
+        vm.new_text(move units)?
+    }
+}
+
+priv const EXPORTS: str = r#"
+    let state = SEED * 7919 + 1, calls = 0;
+    function pick(n) { state = (Math.imul(state, 1103515245) + 12345) >>> 0; return (state >>> 8) % n }
+    function one(list) { return list[pick(list.length)] }
+    function trap() { calls++; throw 42 }
+    class Point { #secret = 1; constructor() { this.x = 1; this.y = undefined } get far() { return trap() } }
+    class List extends Array {}
+    class Day extends Date {}
+    const names = ["a", "b", "id", "name", "", "0", "7", "2147483648", "4294967295", "é", "🩸", "a\"b", "back\\slash", "__proto__",
+        "length", "n".repeat(70), "tab\t", "\ud800"];
+    const texts = ["", "x", "open", "é", "ÿ", "🩸 blood", "\u2028", "\u4e00".repeat(100), "\u0080\u07ff\u0800\uffff\u{20000}\u{10ffff}", "a\"b\\c\n\b\f\u0001\u007f", "plain text that is longer than sixteen", "q".repeat(200),
+        "😀", "0123456789abcde\"", "0123456789abcdef\"", "\ud800", "x\udc00y", "é\n", "\udc00\ud800"];
+    const numbers = [0, -0, 1, -1, 7.5, 0.1, 1e21, 1e16, 123456789012, 2 ** 31, -(2 ** 31), 2 ** 31 - 1, 2 ** 53 - 1, 2 ** 53, -(2 ** 53), 5e-324,
+        1.7976931348623157e308, 1e-7, 0.00001, 100, 4294967295, -2147483649, 1.5e300, NaN, Infinity, -Infinity];
+    const sparse = [1]; sparse[5000] = 2;
+    const slow = Object.defineProperty([1, 2, 3], "1", { value: 7, enumerable: false });
+    const odd = [undefined, Symbol(), trap, class {}, new Date(0), new Date(NaN), new Date(-1e15), new Day(5), new Map([[1, 2]]), new Set([1]), /x/, new Error("x"),
+        new Number(1.5), new Number(-0), new Number(NaN), new String("é\n"), new Boolean(false), Object(Symbol()), new Point, new List, List.of(1, undefined),
+        Object.defineProperty({ b: 1 }, "a", { value: 1 }), { [Symbol.iterator]: 1, a: 1 }, [1, , 2], [, ], sparse, slow, Object.assign([1], { extra: 1 }),
+        Object.setPrototypeOf([1, , 3], null), Object.setPrototypeOf([1, , 3], { 1: "inherited" }),
+        // A typed array ends the search for an index.
+        Object.setPrototypeOf([1, , 3], Object.setPrototypeOf(new Uint8Array(1), { 1: "beyond" })), Object.create({ a: 1 }), new Uint8Array([1, 2]), new Float64Array([NaN, 0.5]),
+        new BigInt64Array(0), new ArrayBuffer(3), (function() { return arguments })(1, "2"), { toJSON: 1, a: 2 }, { set a(x) { trap() }, b: 1 }, Promise.resolve(1),
+        { a: undefined, b: 1 }, { a: 1, b: undefined }, { a: undefined }, { a: trap, b: Symbol() }, Math, JSON, new WeakMap, Object.create(null), JSON.rawJSON('"\\u002f"')];
+    function text() {
+        const s = one(texts);
+        return pick(4) ? s : s + "-".repeat(pick(80)) + one(texts);
+    }
+    function record(depth, keys) {
+        const o = pick(5) ? {} : Object.create(null);
+        for (const key of keys) Object.defineProperty(o, key, { value: make(depth + 1), enumerable: !!pick(12), writable: true, configurable: true });
+        if (!pick(8)) delete o[one(keys)];
+        return pick(10) ? o : Object.freeze(o);
+    }
+    function some(n) { return Array.from({ length: pick(n) }, () => one(names)) }
+    let shared = null;
+    function make(depth) {
+        switch (pick(depth > 3 ? 6 : 11)) {
+            case 0: return one([null, true, false]);
+            case 1: return one(numbers);
+            case 2: return pick(1000);
+            case 3: case 4: return text();
+            case 5: return one(odd);
+            case 6: return Array.from({ length: pick(5) }, () => make(depth + 1));
+            case 7: { const keys = some(5); return Array.from({ length: pick(5) }, () => record(depth + 1, keys)) }
+            case 8: { const a = [make(depth + 1)]; delete a[pick(3)]; return a }
+            case 9: return shared = pick(2) && shared || record(depth, some(6));
+            default: return record(depth, some(6));
+        }
+    }
+    function announce(x) {
+        let n = -1;
+        JSON.stringify(x, function(key, v) {
+            if (n < 0) n = 0;
+            else if (!Array.isArray(this) && [ "undefined", "function", "symbol" ].includes(typeof v)) n++;
+            return v;
+        });
+        omitted(n);
+    }
+    function expect(got, wanted) { if (got !== wanted) throw new Error(`host has ${got} and JSON.stringify ${wanted}`) }
+
+    // Each would run `trap`. The path ends where JSON.stringify would call it.
+    const loop = { a: [{}] }; loop.a[0].b = loop;
+    const guests = [
+        [{ get a() { return trap() } }, ".a"], [{ b: 1, a: { get c() { return trap() } } }, ".a.c"], [Object.defineProperty([0], "0", { get: trap, enumerable: true }), "[0]"],
+        [Object.setPrototypeOf([1, , 3], { get 1() { return trap() } }), "[1]"],
+        [{ toJSON: trap }, ""], [{ get toJSON() { return trap() } }, ""], [Object.create({ toJSON: trap }), ""], [Object.assign([], { toJSON: trap }), ""],
+        [Object.assign(() => 1, { toJSON: trap }), ""], [new (class { toJSON() { return trap() } }), ""],
+        [new Proxy({}, {}), ""], [new Proxy([], { get: trap }), ""], [new Proxy(trap, {}), ""], [Object.create(new Proxy({}, { get: trap })), ""], [Object.setPrototypeOf([], new Proxy({}, { get: trap })), ""],
+        [Object.assign(new Number(1), { valueOf: trap }), ""], [Object.assign(new Number(1), { [Symbol.toPrimitive]: trap }), ""],
+        [Object.assign(new String("x"), { toString: trap }), ""], [Object.assign(new String("x"), { [Symbol.toPrimitive]: trap }), ""],
+        [Object.assign(new Date(0), { toJSON: trap }), ""], [Object.assign(new Date(0), { toISOString: trap }), ""], [Object.assign(new Date(0), { valueOf: trap }), ""],
+        [Object.defineProperty(new Date(0), Symbol.toPrimitive, { value: trap }), ""], [Object.assign({}, { toJSON: Date.prototype.toJSON, toISOString: trap }), ""],
+        // JSON.stringify throws for these itself.
+        [1n, ""], [Object(1n), ""], [new BigInt64Array(1), "[0]"], [loop, ".a[0].b"]
+    ];
+    function refused(run, path) {
+        try { run() } catch (e) {
+            if (e.constructor === TypeError && e.message.startsWith(`cannot copy ${path}: `)) return;
+            throw new Error(`${path}: ${e}`);
+        }
+        throw new Error(`${path}: copied`);
+    }
+    for (let i = 0; i < 60; i++) {
+        const x = make(0), args = Array.from({ length: pick(4) }, () => make(0));
+        const y = one(odd);
+        for (const v of [x, y]) { announce(v); expect(write(v), JSON.stringify(v) ?? "null") }
+        for (const list of [args, [{ y, z: [y] }, y]]) { announce(list); expect(write_all(...list), JSON.stringify(list)) }
+        const [guest, path] = one(guests);
+        refused(() => write(guest), "value" + path);
+        refused(() => write({ n: i, list: [1, { guest }] }), "value.list[1].guest" + path);
+        refused(() => write_all(i, [guest]), "args[1][0]" + path);
+    }
+    calls
+"#
+
+test "hosts get generated values as JSON.stringify writes them, and no transfer calls a function" (seed: u64) {
+    provide { Exporter } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: seed % 4 == 3 })
+        vm.host_fn("write", 1, 0)?
+        vm.host_fn("write_all", 0, 1)?
+        vm.host_fn("omitted", 1, 2)?
+        let r = try vm.eval(std.bytes.of_str(EXPORTS.replace("SEED", "$seed")), "exports.js", false)
+        if r is .Err(e) { assert vm.describe(e) == "" }
+        assert r is .Ok(v) && v == hb.Value.int(0)
+    }
+}
+
+test "hosts never call what a script put into the built-in prototypes" {
+    provide { Exporter } {
+        let vm = hb.Vm.new(hb.Limits {})
+        vm.host_fn("write", 1, 0)?
+        let src = r#"
+            let calls = 0;
+            const trap = () => { calls++; return 1 };
+            function refused(v, path) { try { write(v) } catch (e) { return e instanceof TypeError && e.message.startsWith("cannot copy " + path) } return false }
+            const record = [{ id: 1 }, { id: 2 }], when = { when: new Date(0) };
+            const before = write(record) === '[{"id":1},{"id":2}]' && write(when) === '{"when":"1970-01-01T00:00:00.000Z"}';
+            const raw = (text, wanted) => write(JSON.rawJSON(text)) === wanted;
+            const results = [before, raw('"\\u002f\u00e9\ud83e\ude78"', '"\\u002f\u00e9\ud83e\ude78"') && raw('"\\u002f\ud800"', '"\\u002f\\ud800"') && raw("1e1000", "1e1000")];
+            function changed(target, key, how, v, path) {
+                const old = Object.getOwnPropertyDescriptor(target, key);
+                Object.defineProperty(target, key, { configurable: true, ...how });
+                results.push(refused(v, path));
+                if (old) Object.defineProperty(target, key, old); else delete target[key];
+                results.push(write(record) === '[{"id":1},{"id":2}]' && write(when) === '{"when":"1970-01-01T00:00:00.000Z"}');
+            }
+            changed(Object.prototype, "toJSON", { value: trap }, record, "value: ");
+            changed(Object.prototype, "toJSON", { get: trap }, record, "value: ");
+            changed(Array.prototype, "toJSON", { value: trap }, record, "value: ");
+            changed(Array.prototype, "1", { get: trap }, { a: [0, , 1] }, "value.a[1]: ");
+            changed(Date.prototype, "toJSON", { value: trap }, when, "value.when: ");
+            changed(Date.prototype, "toISOString", { value: trap }, when, "value.when: ");
+            changed(Date.prototype, "valueOf", { get: trap }, when, "value.when: ");
+            changed(Date.prototype, Symbol.toPrimitive, { value: trap }, when, "value.when: ");
+            changed(BigInt.prototype, "toJSON", { value: trap }, { id: 1n }, "value.id: ");
+            changed(Number.prototype, "valueOf", { value: trap }, [new Number(1)], "value[0]: ");
+            changed(String.prototype, "toString", { value: trap }, [new String("")], "value[0]: ");
+            Object.prototype.toJSON = "not a function";
+            results.push(write(record) === '[{"id":1},{"id":2}]');
+            results.length + "," + calls + results.map((x, i) => x === true ? "" : " " + i).join("")
+        "#
+        let v = vm.eval(std.bytes.of_str(src), "prototypes.js", false)?
+        assert vm.snapshot_json(v, hb.DataLimits {})? == "\"25,0\""
+    }
+}

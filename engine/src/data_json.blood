@@ -1,0 +1,349 @@
+/// Tool data as JSON text. What a script receives is what JSON.parse makes of the text, and what it gives is the text that
+/// JSON.stringify makes, within DataLimits. Nothing here can call guest code: there is no Host to call it with. Where
+/// JSON.stringify would have to, the copy fails and says where.
+namespace hb
+
+/// The input of a run: a tree, or JSON text that the host has found valid.
+pub trait HostData { fn copy_in(data: Self, mut vm: Vm, limits: DataLimits) -> Value fails { Stop } }
+impl HostData for std.json.Value {
+    fn copy_in(data: std.json.Value, mut vm: Vm, limits: DataLimits) -> Value fails { Stop } { vm.import_data(data, limits)? }
+}
+@derive(Copy)
+pub struct JsonText { text: [u8] }
+impl HostData for JsonText {
+    fn copy_in(data: JsonText, mut vm: Vm, limits: DataLimits) -> Value fails { Stop } {
+        vm.import_json(data.text, limits)? ?? fail vm.error(.Type, "invalid JSON")
+    }
+}
+
+/// The value of a text, or None if the text is not valid. As with new_array, the result is a live VM value: return it,
+/// root it or retain it before a call that may collect.
+pub fn Vm.import_json(mut vm: Vm, text: [u8], limits: DataLimits) -> Option<Value> fails { Stop } {
+    let budget = JsonBudget { room: limits, ascii: std.bytes.is_ascii(text) }
+    let v = if budget.ascii { read_units(mut vm, text, mut budget)? } else {
+        match Text.from_utf8(text) catch { _ => return .None } {
+            .Latin1(b) => read_units(mut vm, b.view_of(), mut budget)?
+            .Utf16(u) => read_units(mut vm, u.view_of(), mut budget)?
+        }
+    }
+    // A text can be both too much and wrong further on. Then it is wrong.
+    if v is .Some(_) || budget.over is .Nothing || (try std.json.Doc.parse_bytes(text)).is_err() { return v }
+    fail vm.over_limit(budget.over)
+}
+priv fn read_units<T: JsonUnit>(mut vm: Vm, s: [T], mut budget: JsonBudget) -> Option<Value> fails { Stop } {
+    json_read(mut vm, s, mut budget, { _ => .Ok(()) }) { false } catch { JsonError.Syntax(_, _) | JsonError.Internal(_) | JsonError.Cancelled => .None, _ => ? }
+}
+
+/// Which limit a transfer went over.
+@derive(Copy, Eq)
+enum DataLimit { Nothing, Depth, Values, Bytes, Integer }
+
+@cold
+fn Vm.over_limit(mut vm: Vm, limit: DataLimit) -> Stop {
+    match limit {
+        .Depth => vm.limit_error(.Range, "data too deep")
+        .Values => vm.limit_error(.Range, "too many data values")
+        .Integer => vm.error(.Range, "unsafe integer: use a decimal string")
+        .Bytes | .Nothing => vm.limit_error(.Range, "data too large")
+    }
+}
+
+/// The budget of a text from a host.
+priv struct JsonBudget { room: DataLimits, ascii: bool, over: DataLimit = .Nothing }
+impl JsonRules for JsonBudget {
+    @inline(always) fn paid(_b: JsonBudget) -> bool { false }
+    @inline(always) fn exact(b: JsonBudget) -> bool { b.room.exact_integers }
+    @inline(always) fn ascii(b: JsonBudget) -> bool { b.ascii }
+    @inline(always) fn inside(mut b: JsonBudget, depth: u64) -> bool {
+        if depth > b.room.depth.to_u64() || depth > DATA_DEPTH { b.over = .Depth; return false }
+        true
+    }
+    @inline(always) fn value(mut b: JsonBudget) -> bool {
+        if b.room.nodes == 0 { b.over = .Values; return false }
+        b.room.nodes -= 1
+        true
+    }
+    @inline(always) fn text(mut b: JsonBudget, n: u64) -> bool {
+        if n > b.room.bytes { b.over = .Bytes; return false }
+        b.room.bytes -= n
+        true
+    }
+    fn unsafe_integer(mut b: JsonBudget) { b.over = .Integer }
+}
+
+/// A place in the data that is being written: the object `id`, which was found under `key`.
+@derive(Copy)
+priv struct DataStep { id: u32, key: Key }
+
+/// The text of a snapshot while it is written. `path` leads to the open container, `plan` belongs to the value that
+/// `json_form` saw last, and the output stays ASCII or UTF-8 in out.bytes.
+priv struct DataWriter {
+    out: JsonBuffer = JsonBuffer { limit: 0 }, room: DataLimits, path: Vec<DataStep> = []
+    plans: JsonPlans, plan: JsonPlan = JSON_LIST
+}
+
+/// The JSON text of a live value. `null` if JSON.stringify gives undefined. Shared references become independent copies.
+pub fn Vm.snapshot_json(mut vm: Vm, v: Value, limits: DataLimits) -> str fails { Stop } { vm.write_data([v], false, limits)? }
+
+/// The arguments as a JSON array. They share one budget, and the list itself is not a value.
+pub fn Vm.snapshot_args_json(mut vm: Vm, c: Call, limits: DataLimits) -> str fails { Stop } {
+    let args: Vec<Value> = Vec.with_capacity(c.argc.to_u64())
+    for i in 0u32..c.argc { args.push(vm.arg(c, i)) }
+    vm.write_data(args, true, limits)?
+}
+
+priv fn Vm.write_data(mut vm: Vm, values: [Value], list: bool, limits: DataLimits) -> str fails { Stop } {
+    let w = DataWriter { room: limits, plans: std.mem.replace(mut vm.json_plans, JsonPlans {}) }
+    w.room.depth = std.num.min(limits.depth, DATA_DEPTH.to_u32())
+    let done = try { w.all(mut vm, values, list) catch { JsonError.Syntax(_, _) | JsonError.Internal(_) | JsonError.Cancelled => fail vm.over_limit(.Bytes), _ => ? } }
+    if w.plans.bytes() <= JSON_PLANS_KEEP { vm.json_plans = move w.plans }
+    done?
+    w.out.bytes.truncate(w.out.used)
+    std.bytes.Bytes.from_vec(move w.out.bytes).into_str() catch { _ => fail Stop.Halt(.Internal) }
+}
+
+priv fn DataWriter.all(mut w: DataWriter, mut vm: Vm, values: [Value], list: bool) fails { Stop, JsonError } {
+    if w.plans.stale(vm) { json_forget(mut vm, mut w.plans, mut [])? }
+    if list { w.out.put('[')? }
+    for i in 0..values.len {
+        if i != 0 { w.out.put(',')? }
+        let v = values[i]
+        let key = if list { vm.array_index_key(i)? } else { K_EMPTY }
+        w.json_form(mut vm, mut v, key)?
+        w.value(mut vm, v, key)?
+    }
+    if list { w.out.put(']')? }
+}
+
+/// Precondition: json_form.
+priv fn DataWriter.value(mut w: DataWriter, mut vm: Vm, v: Value, key: Key) fails { Stop, JsonError } {
+    if w.path.len() > w.room.depth.to_u64() { fail vm.over_limit(.Depth) }
+    w.count(mut vm)?
+    if v.is_str() { w.string(mut vm, v)?; return }
+    if v.is_num() { w.number(mut vm, v)?; return }
+    if !v.is_obj() { w.out.append(if v == TRUE { "true" } else if v == FALSE { "false" } else { "null" })?; return }
+    let id = v.id()
+    let class = vm.heap.objs[id.to_u64()].class
+    if class == .RawJSON { w.raw(mut vm, v)?; return }
+    for step in w.path { if step.id == id { fail w.refusal(mut vm, key, "circular reference") } }
+    w.path.push(DataStep { id, key })
+    if class == .Array {
+        w.out.put('[')?
+        w.elements(mut vm, v)?
+        w.out.put(']')?
+    } else {
+        w.out.put('{')?
+        let plan = w.plan
+        if plan.first != NO_ID && plan.ascii { w.fields(mut vm, id, plan)? } else { w.members(mut vm, v)? }
+        w.out.put('}')?
+    }
+    w.path.truncate(w.path.len() - 1)
+}
+
+priv fn DataWriter.elements(mut w: DataWriter, mut vm: Vm, v: Value) fails { Stop, JsonError } {
+    let i = v.id().to_u64()
+    let n = vm.heap.length(v.id()).to_u64()
+    // A sparse array can be long without taking room.
+    if n > w.room.nodes.to_u64() { fail vm.over_limit(.Values) }
+    for k in 0..n {
+        if k != 0 { w.out.put(',')? }
+        let key = vm.array_index_key(k)?
+        let x = if vm.heap.objs[i].flags & OF_SLOW == 0 { vm.heap.element(vm.heap.arrays[vm.heap.objs[i].data.to_u64()][k]) } else { HOLE }
+        if x == HOLE { x = vm.stored(v, key)? ?? fail w.refusal(mut vm, key, "reading it would call a function") }
+        w.json_form(mut vm, mut x, key)?
+        w.value(mut vm, x, key)?
+    }
+}
+
+/// The members of an object whose shape has a plan, with names that need no escape.
+priv fn DataWriter.fields(mut w: DataWriter, mut vm: Vm, id: u32, plan: JsonPlan) fails { Stop, JsonError } {
+    let from = plan.names.to_u64()
+    let comma: u64 = 1     // how much of the next name to skip
+    for k in 0..plan.count.to_u64() {
+        let f = w.plans.fields[plan.first.to_u64() + k]
+        let x = vm.heap.element(vm.heap.objs[id.to_u64()].slots[f.slot.to_u64()])
+        let start = from
+        from = f.end.to_u64()
+        w.json_form(mut vm, mut x, f.key)?
+        if x == UNDEF { w.count(mut vm)?; continue }
+        // Without `,"":`
+        w.charge(mut vm, from - start - 4)?
+        w.out.append_part(w.plans.names, start + comma, from)?
+        comma = 0
+        w.value(mut vm, x, f.key)?
+    }
+}
+
+/// The members of any other object.
+priv fn DataWriter.members(mut w: DataWriter, mut vm: Vm, v: Value) fails { Stop, JsonError } {
+    if vm.class_of(v) == .TypedArray && vm.heap.view_range(v) is .Some(r) && r.len > w.room.nodes.to_u64() { fail vm.over_limit(.Values) }
+    let emitted = false
+    for k in vm.heap.own_keys(v.id(), 5) {
+        let x = vm.stored(v, k)? ?? fail w.refusal(mut vm, k, "reading it would call a function")
+        w.json_form(mut vm, mut x, k)?
+        if x == UNDEF { w.count(mut vm)?; continue }
+        if emitted { w.out.put(',')? }
+        emitted = true
+        let name = vm.key_value(k)?
+        w.string(mut vm, name)?
+        w.out.put(':')?
+        w.value(mut vm, x, k)?
+    }
+}
+
+/// Turns a value into what JSON.stringify writes for it: undefined if nothing, a string for a date, what a box holds.
+@inline(always)
+priv fn DataWriter.json_form(mut w: DataWriter, mut vm: Vm, mut v: Value, key: Key) fails { Stop, JsonError } {
+    if v.is_num() || v.is_str() || json_quick(mut vm, mut w.plans, mut v, mut w.plan)? { return }
+    v = w.other_form(mut vm, v, key)?
+}
+
+@inline(never)
+priv fn DataWriter.other_form(mut w: DataWriter, mut vm: Vm, v: Value, key: Key) -> Value fails { Stop, JsonError } {
+    w.plan = JSON_LIST
+    let class = vm.class_of(v)
+    if class == .Proxy { fail w.refusal(mut vm, key, "a Proxy cannot be read without calling it") }
+    if v == UNINIT { fail w.refusal(mut vm, key, "not initialized") }
+    let f = vm.stored(if v.is_obj() { v } else { vm.protos.bigint }, w.plans.to_json)? ?? fail w.refusal(mut vm, key, "looking for toJSON would call a function")
+    if vm.is_callable(f) {
+        if class == .Date && vm.date_text(v, f)? is .Some(text) { return text }
+        fail w.refusal(mut vm, key, "toJSON would have to run")
+    }
+    let x = match class {
+        .Boolean | .BigInt => vm.unbox(v)
+        .Number => if vm.is_native(vm.stored(v, K_VALUE_OF)? ?? UNDEF, NUMBER_VALUE_OF) && vm.stored(v, K_TO_PRIMITIVE)? == .Some(UNDEF) { vm.unbox(v) } else { fail w.refusal(mut vm, key, "valueOf would have to run") }
+        .String => if vm.is_native(vm.stored(v, K_TO_STRING)? ?? UNDEF, STRING_TO_STRING) && vm.stored(v, K_TO_PRIMITIVE)? == .Some(UNDEF) { vm.unbox(v) } else { fail w.refusal(mut vm, key, "toString would have to run") }
+        _ => if vm.is_callable(v) { UNDEF } else { v }
+    }
+    if x.is_big() { fail w.refusal(mut vm, key, "Do not know how to serialize a BigInt") }
+    x
+}
+
+/// What Date.prototype.toJSON gives, unless a script replaced it or something it uses.
+priv fn Vm.date_text(mut vm: Vm, v: Value, to_json: Value) -> Option<Value> fails { Stop } {
+    let iso = vm.key_of_text(.Latin1(std.bytes.of_str("toISOString")))?
+    if !vm.is_native(to_json, DATE_TO_JSON) { return .None }
+    for (k, id) in [(K_TO_PRIMITIVE, DATE_TO_PRIMITIVE), (K_VALUE_OF, DATE_VALUE_OF), (iso, DATE_TO_ISO)] {
+        if !vm.is_native(vm.stored(v, k)? ?? UNDEF, id) { return .None }
+    }
+    let .Some(t) = date_to_iso(vm.unbox(v).as_num()) else { return .Some(NULL) }
+    .Some(vm.new_text(move t)?)
+}
+
+/// What v[k] gives if that calls nothing. Precondition: v is an object.
+priv fn Vm.stored(mut vm: Vm, v: Value, k: Key) -> Option<Value> fails { Stop } {
+    let at = v
+    while at.is_obj() {
+        if vm.class_of(at) == .Proxy { return .None }
+        // Reading a deferred namespace runs its module.
+        if vm.heap.objs[at.id().to_u64()].flags & OF_MODULE != 0 && vm.heap.objs[at.id().to_u64()].data != NO_ID { return .None }
+        let own = vm.heap.get_own(at.id(), k) catch { _ => fail vm.full() }
+        if own is .Some(p) {
+            if p.flags & PF_ACCESSOR == 0 { return .Some(p.value) }
+            return if vm.heap.pairs[p.value.id().to_u64()].0 == UNDEF { .Some(UNDEF) } else { .None }
+        }
+        if vm.heap.is_numeric(at.id(), k) { break }
+        at = vm.proto_of(at.id())
+    }
+    .Some(UNDEF)
+}
+
+/// Precondition: id is not 0, which a closure has.
+priv fn Vm.is_native(vm: Vm, f: Value, id: u16) -> bool { vm.is_function(f) && vm.native_of(f) == id }
+
+@inline priv fn DataWriter.count(mut w: DataWriter, mut vm: Vm) fails { Stop } {
+    if w.room.nodes == 0 { fail vm.over_limit(.Values) }
+    w.room.nodes -= 1
+}
+
+@inline priv fn DataWriter.charge(mut w: DataWriter, mut vm: Vm, n: u64) fails { Stop } {
+    if n > w.room.bytes { fail vm.over_limit(.Bytes) }
+    w.room.bytes -= n
+}
+
+priv fn DataWriter.number(mut w: DataWriter, mut vm: Vm, v: Value) fails { Stop, JsonError } {
+    let x = v.as_num()
+    if !x.is_finite() { w.out.append("null")?; return }
+    if w.room.exact_integers && x.abs() > MAX_SAFE { fail vm.over_limit(.Integer) }
+    let from = w.out.used
+    w.out.append_num(x)?
+    w.charge(mut vm, w.out.used - from)?
+}
+
+priv fn DataWriter.string(mut w: DataWriter, mut vm: Vm, v: Value) fails { Stop, JsonError } {
+    // Every unit takes a byte or more. Refuse an oversized rope before flattening it.
+    if vm.heap.text_len(v) > w.room.bytes { fail vm.over_limit(.Bytes) }
+    let _ = vm.text(v).len()
+    if vm.heap.flat(v) is .Latin1(b) && std.bytes.is_ascii(b) {
+        w.room.bytes -= b.len()
+        if !json_quote_plain(mut w.out, b)? { json_quote(mut w.out, vm.heap.flat(v)) { false }? }
+        return
+    }
+    w.charge(mut vm, json_utf8(vm.heap.flat(v)))?
+    w.out.put('"')?
+    match vm.heap.flat(v) { .Latin1(b) => json_utf8_out(mut w.out, b.view_of(), true)?, .Utf16(u) => json_utf8_out(mut w.out, u.view_of(), true)? }
+    w.out.put('"')?
+}
+
+/// Adds s as UTF-8. With `escape` it goes inside a string: escaped as json_escaped does it. Half a surrogate pair always
+/// becomes an escape, and a buffer of UTF-8 stays valid.
+priv fn json_utf8_out<T: JsonUnit>(mut out: JsonBuffer, s: [T], escape: bool) fails { JsonError } {
+    let i: u64 = 0
+    while i < s.len {
+        let start = i
+        let high: u32 = 0
+        i = JsonUnit.run(s, i, true, mut high)
+        // A unit takes up to three bytes, and what may follow the run four.
+        out.room(3 * (i - start) + 4)?
+        let n = out.used
+        let to = out.bytes.slice_mut(0, out.bytes.len())
+        for k in start..i {
+            let c = s[k].wide()
+            if c < 0x80 { to[n] = c.to_u8(); n += 1 }
+            else if c < 0x800 { to[n] = (0xc0 | (c >> 6)).to_u8(); to[n + 1] = (0x80 | (c & 63)).to_u8(); n += 2 }
+            else { to[n] = (0xe0 | (c >> 12)).to_u8(); to[n + 1] = (0x80 | ((c >> 6) & 63)).to_u8(); to[n + 2] = (0x80 | (c & 63)).to_u8(); n += 3 }
+        }
+        if i < s.len && json_pair(s, i) {
+            let c = std.utf16.surrogate_scalar(s[i].wide().to_u16(), s[i + 1].wide().to_u16())
+            to[n] = (0xf0 | (c >> 18)).to_u8()
+            to[n + 1] = (0x80 | ((c >> 12) & 63)).to_u8()
+            to[n + 2] = (0x80 | ((c >> 6) & 63)).to_u8()
+            to[n + 3] = (0x80 | (c & 63)).to_u8()
+            out.used = n + 4
+            i += 2
+            continue
+        }
+        out.used = n
+        if i < s.len {
+            let c = s[i].wide()
+            if escape || c & 0xf800 == 0xd800 { json_escape_out(mut out, c)? } else { out.put(c.to_u16())? }
+            i += 1
+        }
+    }
+}
+
+/// The text of a JSON.rawJSON object. It is JSON already, but a string in it may hold half a surrogate pair.
+priv fn DataWriter.raw(mut w: DataWriter, mut vm: Vm, v: Value) fails { Stop, JsonError } {
+    let text = vm.heap.objs[v.id().to_u64()].slots[0]
+    if vm.heap.text_len(text) > w.room.bytes { fail vm.over_limit(.Bytes) }
+    let _ = vm.text(text).len()
+    w.charge(mut vm, json_utf8(vm.heap.flat(text)))?
+    match vm.heap.flat(text) { .Latin1(b) => json_utf8_out(mut w.out, b.view_of(), false)?, .Utf16(u) => json_utf8_out(mut w.out, u.view_of(), false)? }
+}
+
+/// "cannot copy args[0].list[2].when: toJSON would have to run". `key` is the name in the open container.
+@cold
+priv fn DataWriter.refusal(w: DataWriter, mut vm: Vm, key: Key, why: str) -> Stop {
+    let out = std.bytes.Bytes.new()
+    out.push_str("cannot copy ")
+    for i in 0..w.path.len() + 1 {
+        let k = if i < w.path.len() { w.path[i].key } else { key }
+        if i == 0 { out.push_str(if k == K_EMPTY { "value" } else { "args" }); if k == K_EMPTY { continue } }
+        if k.raw >= INDEX_BIT { out.push_str("[${k.raw - INDEX_BIT}]"); continue }
+        out.push_str(".")
+        let name = vm.key_value(k) catch { stop => return stop }
+        vm.text(name).push_utf8(mut out)
+    }
+    out.push_str(": $why")
+    vm.error(.Type, std.text.from_utf8_lossy(out.view_of()))
+}

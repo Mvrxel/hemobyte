@@ -11,7 +11,7 @@ test "owned data survives mutation, GC and transfer to a different realm without
         let v = first.eval(std.bytes.of_str(src), "make.js", false)?
         let tree = first.snapshot_data(v, hb.DataLimits {})?
         let _ = first.eval(b"item.count = 0; data = item = null; ({})", "forget.js", false)?
-        let expected = r#"{"0":false,"2":true,"4294967294":null,"b":{"s":"café\u0000🩸","count":7},"a":{"s":"café\u0000🩸","count":7},"list":[1.5,-0.0]}"#
+        let expected = r#"{"0":false,"2":true,"4294967294":null,"b":{"s":"café\u0000🩸","count":7},"a":{"s":"café\u0000🩸","count":7},"list":[1.5,0]}"#
         assert tree == std.json.Value.parse(expected)?
         let second = hb.Vm.new(hb.Limits { gc_stress: true })
         let copy = second.import_data(tree, hb.DataLimits {})?
@@ -19,14 +19,14 @@ test "owned data survives mutation, GC and transfer to a different realm without
         let check = r#"
             copy.a.count = 2;
             copy.b.count === 7 && copy.a !== copy.b && copy.b.s === 'café\u0000🩸' &&
-            Object.getPrototypeOf(copy.b) === null && Array.isArray(copy.list) && Object.is(copy.list[1], -0)
+            Object.getPrototypeOf(copy.b) === Object.prototype && `${copy.b}` === '[object Object]' && Array.isArray(copy.list) && Object.is(copy.list[1], 0)
         "#
         assert second.eval(std.bytes.of_str(check), "check.js", false)? == hb.TRUE
         assert tree == std.json.Value.parse(expected)?
     }
 }
 
-test "owned data never invokes getters, coercions, proxy traps or toJSON, including on rejection" {
+test "owned data never invokes getters, coercions, proxy traps or toJSON, on success or on rejection" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })
         let src = r#"
@@ -34,19 +34,24 @@ test "owned data never invokes getters, coercions, proxy traps or toJSON, includ
             function trap() { calls++; throw 42 }
             let proxy = new Proxy({}, { get:trap, ownKeys:trap, getPrototypeOf:trap, getOwnPropertyDescriptor:trap });
             let revoked = Proxy.revocable([], {}); revoked.revoke();
-            let bad = [undefined, NaN, Infinity, -Infinity, 1n, Symbol(), trap, new Number(1), new Date(),
+            let all = [undefined, NaN, Infinity, -Infinity, Symbol(), trap, new Number(1), new Date(5),
                 new Map(), new Uint8Array(2), /x/, new Error('x'), Promise.resolve(1), Object.create({}),
-                proxy, {nested:proxy}, revoked.proxy, Object.create(proxy), {get secret(){return trap()}},
-                {set x(v){trap()}}, {toJSON:trap}, {valueOf:trap}, {[Symbol.toPrimitive]:trap},
-                Object.defineProperty({}, 'hidden', {value:1}), Object.defineProperty([], '0', {get:trap, enumerable:true}),
+                {set x(v){trap()}}, {valueOf:trap}, {[Symbol.toPrimitive]:trap}, Object.defineProperty({}, 'hidden', {value:1}),
                 Object.assign([0], {extra:1}), [1,,3], '\ud800', {['\udfff']:1}];
-            bad.length
+            let good = all.length;
+            all.push(1n, proxy, {nested:proxy}, revoked.proxy, Object.create(proxy), {get secret(){return trap()}}, {toJSON:trap},
+                Object.defineProperty([], '0', {get:trap, enumerable:true}));
+            [good, all.length]
         "#
-        let n = vm.eval(std.bytes.of_str(src), "bad.js", false)?.as_int()
-        for i in 0i32..n {
-            let v = vm.eval(std.bytes.of_str("bad[$i]"), "input.js", false)?
+        let counts = vm.snapshot_data(vm.eval(std.bytes.of_str(src), "all.js", false)?, hb.DataLimits {})?
+        let good: Vec<str> = ["null", "null", "null", "null", "null", "null", "1", "\"1970-01-01T00:00:00.005Z\"", "{}", "{\"0\":0,\"1\":0}", "{}", "{}", "{}", "{}"
+            "{}", "{}", "{}", "{}", "[0]", "[1,null,3]", "\"\u{fffd}\"", "{\"\u{fffd}\":1}"]
+        assert counts.at(0)?.as_u64() == .Some(good.len())
+        for i in 0..counts.at(1)?.as_u64() ?? 0 {
+            let v = vm.eval(std.bytes.of_str("all[$i]"), "input.js", false)?
             let result = try vm.snapshot_data(v, hb.DataLimits {})
-            assert result is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError:")
+            if i < good.len() { assert result is .Ok(tree) && tree.encode() == good[i] }
+            else { assert result is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError: cannot copy value") }
         }
         assert vm.eval(b"calls", "check.js", false)? == hb.Value.int(0)
     }
@@ -57,7 +62,6 @@ test "owned data ignores inherited hooks and imports __proto__ as a data propert
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })
         let src = r#"
             let hits = 0;
-            Object.defineProperty(Object.prototype, 'toJSON', {get(){ ++hits }});
             Object.defineProperty(Object.prototype, 'x', {set(v){ ++hits }});
             Object.defineProperty(Array.prototype, '0', {get(){ ++hits }, set(v){ ++hits }});
             ({['__proto__']:{safe:true}, constructor:1, x:[2]})
@@ -66,7 +70,7 @@ test "owned data ignores inherited hooks and imports __proto__ as a data propert
         let data = vm.snapshot_data(v, hb.DataLimits {})?
         let copy = vm.import_data(data, hb.DataLimits {})?
         vm.global("copy", copy)?
-        let check = b"Object.getPrototypeOf(copy) === null && copy.__proto__.safe && copy.x[0] === 2 && copy.constructor === 1 && hits === 0"
+        let check = b"Object.getPrototypeOf(copy) === Object.prototype && Object.hasOwn(copy, '__proto__') && copy.__proto__.safe && copy.x[0] === 2 && copy.constructor === 1 && hits === 0"
         assert vm.eval(check.to_vec(), "check.js", false)? == hb.TRUE
     }
 }
@@ -101,18 +105,20 @@ test "exact integers compare the original magnitude before rounding, including e
                       "9.007199254740991e+15", "-90071992547409910E-1", "0.009007199254740991e18", "1e+000015"] {
             let x = std.json.Value.parse(token)?
             let n = vm.import_data(x, exact)?
-            assert vm.snapshot_data(n, exact)?.as_f64() == x.as_f64()
+            assert vm.snapshot_data(n, exact)?.as_f64() == x.as_f64() && vm.import_json(std.bytes.of_str(token), exact)? == .Some(n)
         }
         // Hosts that decode JSON integers separately must see integer cents beyond int32.
         let totals = vm.eval(b"[2**31, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, 0.125, -0]", "totals.js", false)?
-        assert vm.snapshot_data(totals, exact)?.encode() == "[2147483648,9007199254740991,-9007199254740991,0.125,-0.0]"
-        assert vm.snapshot_data(hb.Value.num(2147483648.0), hb.DataLimits {})?.encode() == "2147483648.0"
+        assert vm.snapshot_data(totals, exact)?.encode() == "[2147483648,9007199254740991,-9007199254740991,0.125,0]"
+        assert vm.snapshot_data(hb.Value.num(2147483648.0), hb.DataLimits {})?.encode() == "2147483648"
         // The fractional tail rounds back to MAX_SAFE_INTEGER in a double.
         for token in ["9007199254740992", "-9007199254740993", "9007199254740991.0001", "9.0071992547409911e15",
                       "90071992547409920e-1", "-0.009007199254740992E+18", "1e16", "1e9999999999999999999999"] {
-            let x = std.json.Value.parse("{\"ids\":[0,$token]}")?
-            let rejected = try vm.import_data(x, exact)
+            let text = "{\"ids\":[0,$token]}"
+            let rejected = try vm.import_data(std.json.Value.parse(text)?, exact)
             assert rejected is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("RangeError: unsafe integer")
+            let read = try vm.import_json(std.bytes.of_str(text), exact)
+            assert read is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("RangeError: unsafe integer")
         }
         let big = vm.import_data(std.json.Value.parse("9007199254740993")?, hb.DataLimits {})?
         assert vm.snapshot_data(big, hb.DataLimits {})?.as_f64() == .Some(9007199254740992.0)
@@ -125,7 +131,7 @@ test "owned data detects cycles, bounds alias expansion and caps recursion even 
         let vm = hb.Vm.new(hb.Limits {})
         let cycle = vm.eval(b"var a = {}; a.x = [a]; a", "cycle.js", false)?
         let bad = try vm.snapshot_data(cycle, hb.DataLimits {})
-        assert bad is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError: cyclic data")
+        assert bad is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError: cannot copy value.x[0]: circular reference")
         let dag = vm.eval(b"a = {}; for (let i = 0; i < 30; i++) a = [a,a]; a", "dag.js", false)?
         let wide = try vm.snapshot_data(dag, hb.DataLimits { nodes: 100, depth: 64 })
         assert wide is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("RangeError: too many data values")
@@ -165,15 +171,17 @@ test "owned data refuses malformed host trees and recovers after a partial alloc
         let empty: Vec<std.json.Value> = []
         let bad: Vec<std.json.Value> = [
             .Object { keys: move names.items, values: move empty.items }
-            std.json.Value.parse(r#"{"x":1,"x":2}"#)?
             .Number { value: std.json.Number { text: "nan" } }
-            .Number { value: std.json.Number { text: "1e9999" } }
             .Number { value: std.json.Number { text: "1x" } }
         ]
         for item in bad {
             let result = try vm.import_data(item, hb.DataLimits {})
             assert result is .Err(.Throw(e)) && vm.describe(.Thrown(e)).starts_with("TypeError:")
         }
+        // JSON.parse takes these.
+        let twice = vm.import_data(std.json.Value.parse(r#"{"x":1,"y":-1e9999,"x":2}"#)?, hb.DataLimits {})?
+        vm.global("twice", twice)?
+        assert vm.eval(b"Object.keys(twice).join() === 'x,y' && twice.x === 2 && twice.y === -Infinity", "twice.js", false)? == hb.TRUE
         let text = std.bytes.Bytes.new()
         for _ in 0..110000 { text.push_str("0123456789") }
         let values: Vec<std.json.Value> = [std.json.Value.parse(r#"{"ok":[1,true]}"#)?, .Str { value: text.to_str()? }]

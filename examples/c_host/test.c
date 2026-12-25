@@ -86,6 +86,31 @@ static void settle(void) {
     CHECK(hb_release(h));
 }
 
+/* Everyday scripts pass undefined, dates, NaN and class instances around. */
+static void json_rules(void) {
+    uint64_t h = start("export default () => { ask({q: 'a', cursor: undefined, since: new Date(0)}); return ask('b', undefined) }");
+    expect(h, hbc_Kind_Call, "ask", "[{\"q\":\"a\",\"since\":\"1970-01-01T00:00:00.000Z\"}]");
+    uint32_t call = expect(h, hbc_Kind_Call, "ask", "[\"b\",null]");
+    CHECK(hb_reply(h, call, false, BYTES("1.0")));
+    expect(h, hbc_Kind_Done, "", "1");
+    CHECK(hb_release(h));
+
+    h = start("export default async () => { const r = await ask(); class P { x = r.hasOwnProperty('n'); s = `${r}`; #y = 1 }"
+              "return { p: new P, own: Object.keys(r), bad: NaN, half: '\\ud800', none: undefined } }");
+    call = expect(h, hbc_Kind_Call, "ask", "[]");
+    CHECK(hb_reply(h, call, false, BYTES("{\"n\":1,\"__proto__\":2,\"n\":3}")));
+    expect(h, hbc_Kind_Done, "", "{\"p\":{\"x\":true,\"s\":\"[object Object]\"},\"own\":[\"n\",\"__proto__\"],\"bad\":null,\"half\":\"\\ud800\"}");
+    CHECK(hb_release(h));
+
+    h = start("export default () => {}");
+    expect(h, hbc_Kind_Done, "", "null");
+    CHECK(hb_release(h));
+
+    h = start("export default () => { try { ask({ list: [{ get total() { return 1 } }] }) } catch (e) { return `${e}` } }");
+    expect(h, hbc_Kind_Done, "", "\"TypeError: cannot copy args[0].list[0].total: reading it would call a function\"");
+    CHECK(hb_release(h));
+}
+
 static void cancelled_and_stale(void) {
     uint64_t old = start("export default () => ask()");
     uint32_t call = expect(old, hbc_Kind_Call, "ask", "[]");
@@ -793,7 +818,7 @@ static void exact_integers(void) {
     CHECK(hb_release_program(p.program));
 
     h = hb_start(BYTES("export default x=>x"), BYTES("9007199254740993"), BYTES("[]"));
-    expect(h, hbc_Kind_Done, "", "9007199254740992.0");
+    expect(h, hbc_Kind_Done, "", "9007199254740992");
     CHECK(hb_release(h));
 }
 
@@ -989,6 +1014,7 @@ int main(void) {
     expect(UINT64_MAX, hbc_Kind_Invalid, "", "");
     ownership();
     settle();
+    json_rules();
     cancelled_and_stale();
     guest_diagnostics();
     failures();
