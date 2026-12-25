@@ -69,6 +69,10 @@ One line per experiment: the idea, the measured result, and the commit or the re
 | 61 | Reuse the buffers of dead strings of up to 56 bytes | 1.003× (0.996–1.006), level over the set. `mb-string-join` 1.18×, `string-csv` and `number-text` 1.07×. An engine close to its memory limit can refuse up to 1/64 of the limit earlier | Landed in `665fa9f` |
 | 62 | Run the quick routes for property reads and writes, joins and appends at the exit of the main loop, without leaving it | 1.014× over 20 workloads on one version of the engine and 0.986× over 23 on the next. `interpreter` gained 12% to 16% both times, and `generators`, `crypto` and `mb-prop-rw` lost 11% to 13% on the second (worker's orb) | Dropped. A change next to the loop makes LLVM assign its registers anew, which moves plain loops by up to 10% either way, so a gain of 1% to 2% there may not survive the next change |
 | 63 | Look up string keys without converting them, and skip the second lookup for absent names | 0.999× over 24 workloads, and 1.8% fewer instructions on `object-shapes` (worker's orb) | Dropped |
+| 64 | Read and write typed array elements inside the main loop | 1.033× (1.029–1.038). `mb-typed` 2.73×, `typed-array` 2.32×, `typed-matrix` 2.02×. On one worker's orb `call` took 13% longer, on the benchmark machine 1.2% | Landed in `c259ae6` |
+| 65 | A baseline compiler to machine code for what runs often, as a separate build | 1.492× (1.483–1.501) over the interpreter, 1.965× the faster reference. `short-loop` 4.83×, `call` 3.42×, `richards` 3.26×. `startup` takes 5.3% longer, and peak memory is 1.12× the interpreter's | Landed in `766ea13` to `bbdf2e4` as `native.main` |
+| 66 | An own merge sort for comparators in place of `Vec.sort_by`, to call them without closures around them | `sort` 54.2 to 54.1 ms, `mb-sort` 37.6 to 37.3, sorting 20,000 numbers 23.3 to 22.0 (worker's orb) | Dropped. Too little for a sort of our own |
+| 67 | A cache of compiled source text | Not built. The `code` workloads compile similar sources again and again, so it would help them a lot | Dropped. It would reward the repetition in the benchmark, and hosts rarely compile the same text twice |
 
 Experiments 11 to 14 were timed on the benchmark machine as speedups over `4a4e3c1`. [Raw samples](speed-baseline.json.gz) hold the 15-timing session under the names `07-1`, `10b-1`, `11-1` and `08-1`. Experiments 21 to 23 were timed there in [round 1](speed-round1.json.gz), as `s10` over `s4`, `cb` over `r1` and `inc` over `r1`. Experiments 28 to 32 were timed in [round 2](speed-round2.json.gz), each as one step of a growing stack, and 34 and 35 in [round 3](speed-round3.json.gz).
 
@@ -108,6 +112,10 @@ These are estimates from a time profile of the 84 tuning workloads at `b03fde4`.
 - **BigInts without a buffer.** About two thirds of the extra instructions in `mb-bigint` allocate and free a buffer and a slot for each result. About 70% of its results fit in 64 bits, and keeping those in the slot should save about 20% of its instructions. That is a guess from the profile.
 - **Short strings without a buffer of their own.** `churn` makes 4.35 million strings and frees them thousands at a time, which overflows the allocator's cache. Allocating, freeing and collecting are 35% of its gap to QuickJS. Nobody has tested whether this is the cause.
 - **`Regexp.compile`** takes about a third of `dynamic`, and **`toFixed`** 15% of `number-text`, through big-integer division.
+
+## Open questions from this phase
+
+- **Step counts depend a little on when a collection runs.** One random program leaves 6,240 steps in the interpreter with a memory limit of 1.80 MB and 6,237 with 1.86 MB. One of its instructions costs 4 steps with empty property caches and at most 1 with filled ones, and a collection empties them. It is seed 955 of `random programs match the interpreter under random limits` in `jit/src/fuzz_tests.blood`, where the machine code takes 3 steps fewer. Nobody has found the instruction yet.
 
 ## Open questions from the last phase
 

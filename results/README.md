@@ -1,5 +1,36 @@
 # Performance history
 
+## Speed phase round 8: 1.965× with machine code, 1.361× without
+
+**The new [native tier](../docs/native-tier.md) runs the 84 tuning workloads at 1.965× the speed of the faster reference** (95% interval 1.953–1.972). It is a separate build, `native.main`, with a compiler to x86-64 machine code. The interpreter alone, `shell.main` at `c259ae6`, is at 1.361× (1.353–1.367). `665fa9f` from round 7 is at 1.317× in the same session, and the phase started at 0.614×.
+
+**`shell.main` stays the standard build for now.** The rule for the native tier is that no workload may take over 5% longer than in the interpreter, and `startup` takes 5.3% longer (4.8% to 5.7%, 1.105 against 1.050 ms). The tier also uses more memory: its peak is 1.44× the reference's, against 1.29× for the interpreter, or 0.7 MiB more in the median workload.
+
+`plain-add` and `throw-add` lift these means. Without them, the headlines are 1.884× (1.872–1.892) and 1.293× (1.286–1.300).
+
+| Group | Workloads | `665fa9f` | `c259ae6` | Native tier | Peak memory of `c259ae6` | Peak memory, native | Slower on, `c259ae6` | Slower on, native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `load` | 4 | 1.269× | 1.284× (1.256–1.331) | 1.239× (1.221–1.301) | 1.48× | 1.54× | 1 | 1 |
+| `roots` | 3 | 5.168× | 5.128× (5.001–5.221) | 5.219× (5.118–5.274) | 1.27× | 1.46× | 0 | 0 |
+| `control` | 1 | 1.920× | 1.871× (1.832–1.967) | 9.283× (9.140–9.788) | 0.88× | 0.99× | 0 | 0 |
+| `micro` | 10 | 1.424× | 1.554× (1.528–1.565) | 4.154× (4.082–4.201) | 1.11× | 1.24× | 0 | 0 |
+| `real` | 10 | 1.273× | 1.271× (1.253–1.287) | 1.545× (1.530–1.570) | 1.37× | 1.51× | 2 | 2 |
+| `memory` | 1 | 0.781× | 0.757× (0.709–0.809) | 0.963× (0.889–0.989) | 1.67× | 1.90× | 1 | 1 |
+| `octane` | 8 | 1.553× | 1.536× (1.519–1.561) | 2.737× (2.700–2.779) | 1.24× | 1.46× | 0 | 0 |
+| `app` | 3 | 1.169× | 1.171× (1.155–1.202) | 1.353× (1.329–1.384) | 1.28× | 1.60× | 0 | 0 |
+| `quickjs` | 15 | 1.156× | 1.244× (1.233–1.257) | 1.927× (1.896–1.937) | 1.28× | 1.37× | 4 | 2 |
+| `everyday` | 23 | 1.129× | 1.172× (1.163–1.181) | 1.489× (1.473–1.501) | 1.30× | 1.47× | 6 | 3 |
+| `code` | 6 | 1.381× | 1.387× (1.352–1.395) | 1.435× (1.396–1.450) | 1.47× | 1.66× | 0 | 0 |
+| All | 84 | 1.317× | 1.361× (1.353–1.367) | 1.965× (1.953–1.972) | 1.29× | 1.44× | 14 | 9 |
+
+- **Typed arrays:** reading and writing elements inside the main loop gives 1.033× (1.029–1.038) over `665fa9f`. `mb-typed` runs 2.73×, `typed-array` 2.32× and `typed-matrix` 2.02× as fast. `call` takes 1.2% longer. `recursion-numbers` read 7% slower with a wide interval (1% to 10%) and will be timed again.
+- **Native tier:** 1.492× (1.483–1.501) over the interpreter of `665fa9f`. `short-loop` runs 4.83×, `mb-loops` 4.59×, `float` 4.25×, `call` 3.42× and `richards` 3.26× as fast. With 61 timings, `regexp` takes 4.5% longer (1.0% to 8.3%) and `cleanup` 3.5% (1.0% to 5.5%). `closure-events` read 6% slower (1% to 11%) and will be timed again.
+- **The interpreter does not pay for the tier.** With the tier's hooks in the engine, `call`, `int`, `property`, `crypto` and `mb-prop-rw` are level.
+
+The native tier is still slower than the faster reference on `mb-bigint` (0.35×), `collections` (0.71×), `bigint` (0.86×), `string-case` (0.87×), `startup` (0.89×), `date-calendar` (0.92×), `mb-string-join` (0.94×), `churn` (0.96×) and `set-algebra` (0.96×).
+
+[Raw samples](speed-round8.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.62 at the start. `startup` was timed over 20 more loads of each build. In the file, `m-buffers-al` has the engine of `665fa9f` and `m-typed-al` that of `c259ae6`. `m-tier-jit` is `native.main` with the tier of `bbdf2e4` on the engine of `665fa9f`, so without the interpreter's typed array step. `qjs` and `qjs-ng` are the references. `ng-both` is the QuickJS-NG build of round 5, which runs at 0.994× (0.991–1.001) of today's. `m-paths-al` has the next string change, which has not landed.
+
 ## Speed phase round 7: 1.309× as a release build
 
 **Built with the [release command](../docs/release.md), `665fa9f` runs the 84 tuning workloads at 1.309× the speed of the faster reference** (95% interval 1.299–1.313), with peak memory at 1.27×. 17 of the 84 are still slower. `f62247b` from round 6 is at 1.276× in the same session, and the phase started at 0.614×.
