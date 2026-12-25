@@ -46,15 +46,16 @@ fn Vm.call_other(mut vm: Vm, at: u64, argc: u32, new_target: Value, paid: bool) 
     r?
 }
 
-/// Whether f is the built-in Function.prototype.call or apply.
+/// Whether f is a bound function, or the built-in Function.prototype.call or apply.
 @inline fn Vm.forwards(vm: Vm, f: Value) -> bool {
     if vm.class_of(f) != .Function { return false }
-    let native = vm.heap.funcs[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
-    native == FUNCTION_CALL || native == FUNCTION_APPLY
+    let data = vm.heap.objs[f.id().to_u64()].data.to_u64()
+    let native = vm.heap.funcs[data].native
+    native == FUNCTION_CALL || native == FUNCTION_APPLY || vm.heap.funcs[data].target.is_obj()
 }
 
 /// CallApply, or a call of a function that `forwards`. The step is paid. The result goes to r[a], where
-/// the frame of a JS function that `call` or `apply` leads to returns it too.
+/// the frame of a JS function that the call leads to returns it too.
 @inline(never)
 fn Vm.call_rest(mut vm: Vm, i: Ins, base: u64, argc: u32) needs { hb.Host } fails { Stop } {
     let at = base + i.b.to_u64()
@@ -71,13 +72,15 @@ fn Vm.call_rest(mut vm: Vm, i: Ins, base: u64, argc: u32) needs { hb.Host } fail
     vm.stack[base + i.a.to_u64()] = v
 }
 
-/// Function.prototype.call and apply as the call they stand for: the function, its `this` and its arguments move to
-/// stack[at + 1] and up. Returns how many arguments. None leaves the call to the native, when that would throw or when
-/// JS could see it read the list. base starts the caller's registers.
+/// The call that a bound function, Function.prototype.call or apply stands for: the function, its `this` and its
+/// arguments move to stack[at + 1] and up. Returns how many arguments. None leaves the call to the general path, when that
+/// would throw or when JS could see it read the list. base starts the caller's registers.
 fn Vm.unwrap_call(mut vm: Vm, at: u64, argc: u32, base: u64) -> Option<u32> fails { Stop } {
     let f = vm.stack[at]
-    if !vm.forwards(f) || !vm.is_callable(vm.stack[at + 1u64]) || vm.depth >= vm.limits.native_depth { return .None }
+    if !vm.forwards(f) || vm.depth >= vm.limits.native_depth { return .None }
     let own = vm.func_data(f.id())
+    if vm.heap.funcs[own].target.is_obj() { return vm.unwrap_bound(own, at, argc)? }
+    if !vm.is_callable(vm.stack[at + 1u64]) { return .None }
     if vm.heap.funcs[own].realm != vm.realm { return .None }
     if argc == 0u32 { vm.stack[at + 2u64] = UNDEF; return .Some(0u32) }
     if vm.heap.funcs[own].native == FUNCTION_CALL { return .Some(argc - 1u32) }
@@ -95,6 +98,20 @@ fn Vm.unwrap_call(mut vm: Vm, at: u64, argc: u32, base: u64) -> Option<u32> fail
         vm.stack[at + 3u64 + i] = v
     }
     .Some(n.to_u32())
+}
+/// The same for a bound function, whose arguments come before the given ones.
+fn Vm.unwrap_bound(mut vm: Vm, data: u64, at: u64, argc: u32) -> Option<u32> fails { Stop } {
+    let given = argc.to_u64()
+    // CallApply can have a placeholder for `arguments`, which this call hands on as an object.
+    if given > 0u64 && vm.stack[at + 1u64 + given].is_later() { return .None }
+    let n = vm.heap.funcs[data].bound.len()
+    let first = at + 3u64 + n
+    vm.reserve_arguments(first, given)?
+    for i in 0u64..given { let k = given - 1u64 - i; vm.stack[first + k] = vm.stack[at + 2u64 + k] }
+    for i in 0u64..n { vm.stack[at + 3u64 + i] = vm.heap.funcs[data].bound[i] }
+    vm.stack[at + 1u64] = vm.heap.funcs[data].target
+    vm.stack[at + 2u64] = vm.heap.funcs[data].this
+    .Some((n + given).to_u32())
 }
 /// The length of an array or arguments object that keeps that many elements, holes among them, in Heap.arrays, if a
 /// call can take them and reading the length runs no code.
