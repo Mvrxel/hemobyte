@@ -24,6 +24,7 @@ pub struct Parser {
     hoists: Vec<Ref>           // this function's block functions that may also become a var
     adds_vars: bool = false    // a direct eval or `with` can affect name lookup here
     fuel: u64                  // for the work of checking regular expressions, see RegexpBudget
+    unchecked: u64 = 0         // how many more tokens fit for sure, see check_room
 }
 
 const MAX_NESTING: u32 = 600u32
@@ -54,13 +55,21 @@ fn Parser.heap_bytes(p: Parser) -> u64 {
         + (t.binds.len() * (std.mem.size_of<Bind>() + 16u64)) + (p.refs.len() * std.mem.size_of<Ref>()) + (p.lex.texts.len() * TEXT_BYTES)
         + ((t.lists.len() + p.stack.len()) * 4u64) + (p.lex.nums.len() * 8u64))
 }
-/// A text, its characters and its entry in Lexer.dedup.
+/// A text, its characters and its entry in Lexer.names.
 const TEXT_BYTES: u64 = std.mem.size_of<Text>() + 64u64
 
 fn Parser.advance(mut p: Parser) fails { Diag } {
     p.prev_end = p.tok.end
     p.tok = p.scan()?
-    if p.heap_bytes() > p.tree.room { fail out_of_memory() }
+    if p.unchecked > 0u64 { p.unchecked -= 1u64 } else { p.check_room()? }
+}
+/// More than one token adds: a var declared in 600 nested blocks takes less than 100 KB.
+const TOKEN_ROOM: u64 = 1_048_576u64
+@inline(never)
+fn Parser.check_room(mut p: Parser) fails { Diag } {
+    let used = p.heap_bytes()
+    if used > p.tree.room { fail out_of_memory() }
+    p.unchecked = std.num.min((p.tree.room - used) / TOKEN_ROOM, 1000u64)
 }
 /// The token after the current one, without consuming anything.
 fn Parser.peek(mut p: Parser) -> Token fails { Diag } {
@@ -264,12 +273,14 @@ pub fn parse(move src: Vec<u8>, module: bool) -> Tree fails { Diag } {
 /// A Function constructor supplies the byte offset of its generated `)` instead of NO_ID.
 /// Fails before the tree, or later the code, takes much more than `room` bytes.
 fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64, env: Option<Env>, mut fuel: u64) -> Tree fails { Diag } {
+    // Typical code has a node for every 5 bytes or so. Growing to that from nothing copies them many times.
+    let size = std.num.min(src.len(), 8_388_608u64)
     let lex = Lexer.new(move src)?
     lex.module = module
     let p = Parser {
         lex: move lex, tok: Token { kind: .Eof, flags: 0u8, val: 0u32, start: 0u32, end: 0u32 }, prev_end: 0u32
-        tree: Tree { nodes: [], lists: [], funs: [], scopes: [], binds: [], texts: [], nums: [], src: [], room }
-        refs: [], stack: [], labels: [], index: Map.new<u64, u32>()
+        tree: Tree { nodes: Vec.with_capacity(size / 8u64), lists: Vec.with_capacity(size / 16u64), funs: [], scopes: [], binds: Vec.with_capacity(size / 64u64), texts: [], nums: [], src: [], room }
+        refs: Vec.with_capacity(size / 16u64), stack: Vec.with_capacity(16u64), labels: [], index: Map.new<u64, u32>()
         scope: NO_ID, fun: 0u32, assigns: 0u32, depth: 0u32, label_run: 0u64, cover: NO_ID
         strict: module, module, no_in: false, in_loop: false, in_switch: false, class_depth: 0u32, private_refs: []
         suspended: NO_ID, await_name: NO_ID, start: NO_ID, hoists: [], fuel

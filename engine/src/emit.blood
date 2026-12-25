@@ -36,7 +36,7 @@ struct Fn {
 @derive(Copy)
 struct HeldLiteral { op: Op, imm: i32, r: u8 }
 
-pub struct Emitter { tree: Tree, f: Fn, outer: Vec<Fn>, done: Vec<Proto>, at: u32, module: bool, depth: u32, hold: bool, has_dda: bool, bytes: u64 = 0, exposed: u64 = 0 }
+pub struct Emitter { tree: Tree, f: Fn, outer: Vec<Fn>, spare: Vec<Fn> = [], done: Vec<Proto>, at: u32, module: bool, depth: u32, hold: bool, has_dda: bool, bytes: u64 = 0, exposed: u64 = 0 }
 const TOO_MANY_REGISTERS: str = "function that needs more than 250 registers"
 
 /// Where a name lives. Script-level names are looked up by name while running.
@@ -51,14 +51,55 @@ const M_UNINIT: i32 = 4i32
 const M_HOLE: i32 = 5i32
 const M_LATER: i32 = 0x1_0000i32       // plus a register, see Value.is_later
 
+/// With room for the code of most functions. What is left of it goes when the function is finished.
 fn Fn.new(fun: u32, f: Fun) -> Fn {
     Fn {
         out: Proto {
-            ins: [], consts: [], sites: [], children: [], captures: [], handlers: [], lines: []
+            ins: Vec.with_capacity(64u64), consts: Vec.with_capacity(8u64), sites: Vec.with_capacity(16u64), children: [], captures: [], handlers: [], lines: Vec.with_capacity(32u64)
             name: f.name, regs: 0u32, params: 0u32, length: 0u32, flags: f.flags, at: f.at, source_at: f.source_at, source_end: f.end
         }
         fun, top: 0u32, ctl: [], labels: [], chain: [], captured: [], const_ids: Map.new(), at: NO_ID
     }
+}
+/// Take the finished function, in vectors without spare room. Its own ones stay in f, empty, for the next function.
+fn Fn.finish(mut f: Fn) -> Proto {
+    let p = Proto {
+        ins: f.out.ins.clone(), consts: f.out.consts.clone(), sites: f.out.sites.clone(), children: f.out.children.clone()
+        captures: f.out.captures.clone(), handlers: f.out.handlers.clone(), lines: f.out.lines.clone()
+        name: f.out.name, regs: f.out.regs, params: f.out.params, length: f.out.length, flags: f.out.flags
+        at: f.out.at, source_at: f.out.source_at, source_end: f.out.source_end, evals: std.mem.take(mut f.out.evals)
+    }
+    f.out.ins.clear()
+    f.out.consts.clear()
+    f.out.sites.clear()
+    f.out.children.clear()
+    f.out.captures.clear()
+    f.out.handlers.clear()
+    f.out.lines.clear()
+    f.ctl.clear()
+    f.labels.clear()
+    f.chain.clear()
+    f.captured.clear()
+    f.held.clear()
+    if p.consts.len() > SCAN_CONSTS { f.const_ids = Map.new() }
+    p
+}
+/// Start function `fun` in f, which is new or finished.
+fn Fn.start(mut f: Fn, fun: u32, from: Fun) {
+    f.fun = fun
+    f.top = 0u32
+    f.at = NO_ID
+    f.held_all = false
+    f.result = NO_ID
+    f.in_class = false
+    f.out.name = from.name
+    f.out.regs = 0u32
+    f.out.params = 0u32
+    f.out.length = 0u32
+    f.out.flags = from.flags
+    f.out.at = from.at
+    f.out.source_at = from.source_at
+    f.out.source_end = from.end
 }
 
 /// All functions of the program, children before parents. The last one is the program itself.
@@ -68,8 +109,7 @@ pub fn emit(move tree: Tree, module: bool, hold: bool = true, has_dda: bool = fa
     let e = Emitter { tree: move tree, f: move entry, outer: [], done: [], at: 0u32, module, depth: 0u32, hold, has_dda }
     e.program()?
     let Emitter { tree, f, done, .. } = move e
-    let Fn { out, .. } = move f
-    done.push(move out)
+    done.push(f.finish())
     (move tree, move done)
 }
 
@@ -116,12 +156,16 @@ fn Emitter.alloc_many(mut e: Emitter, n: u32) -> u8 fails { Diag } {
     r.to_u8()
 }
 
+/// A function with up to this many constants looks through all of them. const_ids has the rest's.
+const SCAN_CONSTS: u64 = 16u64
 fn Emitter.constant(mut e: Emitter, v: Value) -> i32 {
-    if e.f.const_ids.lookup(v.raw) is .Some(i) { return i.to_i32() }
-    let i = e.f.out.consts.len().to_u32()
+    let n = e.f.out.consts.len()
+    if n <= SCAN_CONSTS { for i in 0u64..n { if e.f.out.consts[i].raw == v.raw { return i.to_i32() } } }
+    else if e.f.const_ids.lookup(v.raw) is .Some(i) { return i.to_i32() }
     e.f.out.consts.push(v)
-    e.f.const_ids.insert(v.raw, i)
-    i.to_i32()
+    if n == SCAN_CONSTS { for i in 0u64..n { e.f.const_ids.insert(e.f.out.consts[i].raw, i.to_u32()) } }
+    if n >= SCAN_CONSTS { e.f.const_ids.insert(v.raw, n.to_u32()) }
+    n.to_i32()
 }
 /// A string constant by its index in Tree.texts.
 fn Emitter.text(mut e: Emitter, id: u32) -> i32 { e.constant(Value { raw: (TAG_STR << 48u64) | id.to_u64() }) }
@@ -479,7 +523,9 @@ fn Emitter.closure(mut e: Emitter, fun: u32, dst: u8) fails { Diag } {
 /// Emit one nested function and return its index in done.
 fn Emitter.function(mut e: Emitter, fun: u32) -> u32 fails { Diag } {
     let f = e.tree.funs[fun.to_u64()]
-    let outer = std.mem.replace(mut e.f, move Fn.new(fun, f))
+    let next = e.spare.pop() ?? Fn.new(fun, f)
+    next.start(fun, f)
+    let outer = std.mem.replace(mut e.f, move next)
     e.outer.push(move outer)
     e.at = f.at
     e.prologue(f)?
@@ -487,9 +533,10 @@ fn Emitter.function(mut e: Emitter, fun: u32) -> u32 fails { Diag } {
     e.statements(f.body, f.body_count)?
     if !e.ends_flow() { e.sync_receiver(); e.op1(.ReturnUndef, 0u8, 0i32) }
     let back = e.outer.pop() ?? Fn.new(0u32, e.tree.funs[0u64])
-    let Fn { out, .. } = std.mem.replace(mut e.f, move back)
+    let own = std.mem.replace(mut e.f, move back)
     e.bytes += std.mem.size_of<Code>()
-    e.done.push(move out)
+    e.done.push(own.finish())
+    e.spare.push(move own)
     (e.done.len() - 1u64).to_u32()
 }
 /// The last instruction never falls through and nothing jumps past it.

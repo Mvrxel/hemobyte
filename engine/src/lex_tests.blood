@@ -204,3 +204,110 @@ test "lexer pairs cooked and raw template chunks and resumes after the brace" {
     assert tail.flags == TF_TAIL && lex_text_is(l, tail.val, r"`${z}")
     assert l.next(false)?.kind == .Eof
 }
+
+// The value of the only number in src, or NaN when the scanner refuses it there.
+priv fn number_in(src: str) -> f64 {
+    let l = Lexer.new(std.bytes.of_str(src)) catch { _ => return std.f64.NAN }
+    let t = l.next(false) catch { d => { assert d.at == 0; return std.f64.NAN } }
+    assert t.kind == .Num && t.start == 0
+    l.nums[t.val.to_u64()]
+}
+
+test "a text or number is the same however the source spells it" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let words: Vec<str> = []
+    let hard: Vec<str> = ["let", "arguments", "if", "in", "instanceof", "inn", "instanceo", "i", "functions", "$", "_"
+        // These two have the same hash.
+        "blgtlin", "njvsasm"]
+    // Enough of them that the table of names grows several times.
+    for _ in 0u64..t.pick(400u64) + 1u64 {
+        if t.pick(8u64) == 0u64 { words.push(hard[t.pick(hard.len())].clone()); continue }
+        let word = ""
+        for _ in 0u64..t.pick(if t.bool() { 3u64 } else { 30u64 }) + 1u64 { word.push(["a", "b", "Z", "$", "_"][t.pick(5u64)]) }
+        words.push(move word)
+    }
+    let src = ""
+    let breaks: Vec<bool> = [false]      // whether a new line comes before each word
+    for w in words {
+        // Spelled plainly, and with an escape that takes the general route.
+        let code = w.byte(0).to_u64()
+        let escaped = "\\u{${std.text.from_utf8_lossy([std.enc.hex_digit_lower(code / 16u64), std.enc.hex_digit_lower(code % 16u64)])}}${w[1..w.len()]}"
+        src.push("$w /*\r\n*/ $escaped '$w' \"$escaped\" `$w` `$escaped`")
+        let gap = t.pick(4u64)
+        src.push([" ", "\n", "\t// $w\n", " <!-- '\n"][gap])
+        breaks.push(gap != 0u64)
+    }
+    let l = Lexer.new(std.bytes.of_str(src))?
+    let ids: Map<str, u32> = Map.new()
+    for i in 0u64..words.len() {
+        let w = words[i]
+        let name = l.next(false)?
+        assert lex_text_is(l, name.val, w) && name.end - name.start == w.len().to_u32() && name.flags == (if breaks[i] { TF_NL } else { 0u8 })
+        if ids.lookup(w) is .Some(id) { assert id == name.val } else { ids.insert(w.clone(), name.val) }
+        let same = l.next(false)?
+        assert same.kind == name.kind && same.val == name.val && same.flags == (TF_NL | TF_ESCAPED)
+        let string = l.next(false)?
+        assert string.kind == .Str && string.val == name.val && string.end - string.start == w.len().to_u32() + 2 && string.flags == 0
+        let other = l.next(false)?
+        assert other.kind == .Str && other.val == name.val && other.flags == TF_ESCAPED
+        let chunk = l.next(false)?
+        let cooked = l.next(false)?
+        assert chunk.kind == .Template && chunk.flags == TF_TAIL && cooked.kind == .Template && cooked.flags == TF_TAIL
+        assert lex_text_is(l, chunk.val, w) && lex_text_is(l, chunk.val + 1, w) && lex_text_is(l, cooked.val, w)
+    }
+    assert l.next(false)?.kind == .Eof
+
+    for _ in 0u64..50u64 {
+        let digits = ""
+        for i in 0u64..t.pick(20u64) + 1u64 { digits.push(["0", "1", "5", "9"][t.pick(if i == 0u64 && t.bool() { 1u64 } else { 4u64 })]) }
+        let legacy = digits.len() > 1u64 && digits.byte(0) == '0'
+        let n = number_in(digits)
+        for end in [" ", ";", "/", "\n", "\\"] { assert number_in("$digits$end") == n }
+        for end in ["a", "_", "$", "π", "q1"] { assert number_in("$digits$end").is_nan() }
+        if !legacy { assert number_in("$digits.") == n && number_in("$digits.0") == n && number_in("${digits}e0") == n }
+        if digits.byte(0) != '0' { assert number_in("${digits}_0") == number_in("${digits}0") }
+    }
+}
+
+test "a string has the same units however the source spells them" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for quote in ["'", "\"", "`"] {
+        let units: Vec<u16> = []
+        let plain = std.bytes.Bytes.new()    // every unit as \uXXXX
+        let mixed = std.bytes.Bytes.new()
+        for _ in 0u64..t.pick(12u64) {
+            // Leads and trails often meet, in either order.
+            let unit: u16 = [0xd83du16, 0xde00u16, 0xd800u16, 0xdfffu16, 0x61u16, 0xe9u16, 0x24u16, 0u16][t.pick(8u64)]
+            units.push(unit)
+            let u = unit.to_u64()
+            let hex = std.text.from_utf8_lossy([std.enc.hex_digit_lower(u >> 12), std.enc.hex_digit_upper((u >> 8) & 15), std.enc.hex_digit_lower((u >> 4) & 15), std.enc.hex_digit_lower(u & 15)])
+            plain.push_str("\\u$hex")
+            match t.pick(4u64) {
+                0u64 => mixed.push_str("\\u$hex")
+                1u64 => mixed.push_str("\\u{0$hex}")
+                2u64 => { mixed.push_str("\\\n"); mixed.push_str("\\u$hex") }
+                _ => {
+                    // The character itself. A surrogate is its three bytes.
+                    if u >= 0x800 { for b in [0xe0u64 | (u >> 12), 0x80u64 | ((u >> 6) & 63), 0x80u64 | (u & 63)] { mixed.push_byte(b.to_u8()) } }
+                    else if u >= 0x80 { mixed.push_byte((0xc0u64 | (u >> 6)).to_u8()); mixed.push_byte((0x80u64 | (u & 63)).to_u8()) }
+                    else { mixed.push_byte(u.to_u8()) }
+                }
+            }
+        }
+        let src = std.bytes.Bytes.new()
+        src.push_str(quote)
+        src.push_bytes(plain.view_of())
+        src.push_str("$quote $quote")
+        src.push_bytes(mixed.view_of())
+        src.push_str(quote)
+        let l = Lexer.new(std.bytes.Bytes.into_vec(move src))?
+        let a = l.next(false)?
+        let b = l.next(false)?
+        assert l.next(false)?.kind == .Eof
+        assert quote == "`" || a.val == b.val
+        for token in [a, b] {
+            assert l.texts[token.val.to_u64()].len() == units.len()
+            for i in 0u64..units.len() { assert l.texts[token.val.to_u64()].unit(i) == units[i] }
+        }
+    }
+}
