@@ -46,10 +46,23 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.fails('const = 1'))[2:], (1, 7))
         self.assertEqual(await self.fails('await new Promise(() => {})'), ('stalled', '', 0, 0))
 
+    async def test_errors_have_a_kind_and_suggestions(self):
+        for script, expected in [
+            ('const page = await find(1);\nreturn page.itms.map(x => x)', ('TypeError', 2, ['page.items'])),
+            ('return fined(1)', ('ReferenceError', 1, ['find'])),
+            ('const a = find(1),\n  b = refuse("no");\nawait Promise.all([a, b])', ('ToolError', 2, [])),
+            ('throw "no"', ('', 1, [])),
+            ('await new Promise(() => {})', ('', 0, [])),
+        ]:
+            with self.subTest(script), self.assertRaises(ScriptError) as caught:
+                await self.box.run(script, {'find': lambda id: later({'items': [id]}), 'refuse': refuse})
+            e = caught.exception
+            self.assertEqual((e.kind, e.line, e.suggestions), expected)
+
     async def test_a_tool_error_rejects_and_any_other_exception_ends_the_run(self):
         script = 'try { await refuse("HTTP 404") } catch (e) { return [e instanceof Error, e.message] }'
         self.assertEqual(await self.box.run(script, {'refuse': refuse}), [True, 'HTTP 404'])
-        self.assertEqual(await self.fails('\nawait refuse("no")', {'refuse': refuse}), ('script', 'Error: no', 2, 1))
+        self.assertEqual(await self.fails('\nawait refuse("no")', {'refuse': refuse}), ('script', 'Error: no', 2, 13))
 
         def broken(line):
             raise ZeroDivisionError

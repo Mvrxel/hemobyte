@@ -28,7 +28,16 @@ Arguments and results are what `JSON.stringify` writes, and the input and replie
 
 On `Failed`, branch on the event name. The adapter maps typed run failures to `steps`, `memory`, `call_limit`, `stalled`, `cancelled` or `script`. The first five carry `""`. `script` covers all other run failures, including unsupported features and data limits. Its JSON string is an untrusted diagnostic. A guest can throw `"step limit exceeded"` and still get `script`. A script can also catch the error of a full heap, and then the run goes on.
 
-`event.line` and `event.column` say where the script threw, counting from one, also after an `await`. For a module map they refer to the module that threw. Both are zero if no place is known, as when the result is not plain data. To let a model repair its script, send back the message, the line and the text of that line.
+`event.line` and `event.column` say where the script threw, counting from one, also after an `await`. For a module map they refer to the module that threw. Both are zero if no place is known, as when the result is not plain data. For a tool that failed they name its call, even if the script awaited it later.
+
+To let a model repair its script, send back the message, the line, the text of that line and what `hb_failure` adds:
+
+```c
+uint8_t text[4096];
+uint64_t len = hb_failure(run, text, sizeof text); /* {"kind":"TypeError","suggestions":["fs.read"]} */
+```
+
+Call it before or after you read the `Failed` event, until you release the run. It returns the length of the JSON and writes nothing if the buffer is shorter. Zero means that the run has not failed. `kind` is the built-in class of the error, `ToolError` for a call that you answered with `hb_fail`, or empty for a limit and for a thrown value that is no `Error`. `suggestions` lists what exists where the script used a name that does not. The [npm package](../../wasm/README.md#let-the-model-repair-its-script) shows all cases. The names come from the script and your replies, so they are as untrusted as the message. A program that `hb_prepare_task` refuses has neither.
 
 ## Run a script from Python
 
@@ -41,10 +50,10 @@ box = Sandbox('build/libhemobyte.so', steps=10_000_000, max_calls=100, pending_c
 try:
     rows = await box.run(script, {'search': search}, {'query': 'bolt'}, seconds=2, log=print)
 except ScriptError as e:
-    feedback = f'{e.message} on line {e.line}'
+    feedback = f'{e.message} on line {e.line}. Did you mean: {e.suggestions}'
 ```
 
-The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run with a `ScriptError` whose `code` is `host` and whose `__cause__` is that exception, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output. Scripts see the current time unless you pass `epoch_ms`, and other random numbers in each run unless you pass `seed`.
+`e.kind` and `e.suggestions` hold what `hb_failure` returns. The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run with a `ScriptError` whose `code` is `host` and whose `__cause__` is that exception, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output. Scripts see the current time unless you pass `epoch_ms`, and other random numbers in each run unless you pass `seed`.
 
 The error of a failed run has a `checkpoint`. Pass it to `run` with the corrected script, and [no write happens twice](#continue-a-run-from-its-record). Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person. `box.plan` does a dry run, and `before` and `after` see each call of a tool.
 

@@ -30,7 +30,7 @@ Complete programs: [Node](examples/node.mjs), [fix, continue and plan](examples/
 
 | What happens | What `run` does |
 |---|---|
-| The script throws, or its source has an error | rejects with a `ScriptError` with `code` `script`, `line` and `column` |
+| The script throws, or its source has an error | rejects with a `ScriptError` with `code` `script`. It has [what a model needs to repair the script](#let-the-model-repair-its-script) |
 | A tool throws a `ToolError` | goes on. The script's call rejects with an `Error` that has the same message |
 | A tool, a hook, `log` or `store` throws anything else | rejects with a `ScriptError` with `code` `host` and the exception as `cause`. The script cannot catch it |
 | The script reaches a limit | rejects with a `ScriptError` with `code` `steps`, `memory`, `call_limit` or `timeout` |
@@ -143,6 +143,33 @@ await sandbox.run(script, {
 Any other exception in a hook ends the run with the code `host`. The record stays right: after a failed `before` the call counts as not made, and after a failed `after` as made.
 
 If the run ends while `before` still waits, for example because time is up, the tool never runs. To wait longer than `timeoutMs` for a person, use `approve` or `plan`.
+
+## Let the model repair its script
+
+A `ScriptError` says what happened, where, and what the script may have meant:
+
+```js
+try {
+    return await sandbox.run(script, { tools });
+} catch (error) {
+    if (!(error instanceof ScriptError)) throw error;
+    const { message, line, kind, suggestions } = error;
+    // "TypeError: cannot read property 'map' of undefined", 2, 'TypeError', ['page.items']
+    return repair({ script, message, line, source: script.split('\n')[line - 1], suggestions });
+}
+```
+
+**`suggestions` lists what exists where the script used something that does not.** For the script `const page = await search('bolt')` and `return page.results.map(row => row.id)`, a tool that answers `{ items: [] }` gives `page.items`. There are five kinds:
+
+- similar names on the same object: `fs.raed` gives `fs.read`, and `row.userId` gives `row.user_id`
+- the way to data of another shape: `page.map` gives `page.items.map` if `page.items` is the list, and `user.name` gives `user[0].name` if `user` is a list
+- a missing `await`: `orders.map` gives `(await orders).map` if `orders` is a promise
+- all names, if there are at most ten and none is similar: `fs.write` gives `fs.read` and `fs.stat`
+- the tools, after a call of a function that does not exist, if there are at most ten
+
+The list is empty if no name is missing, as after `throw`, or if the engine cannot tell what the script read. It never runs a getter or other code of the script to find out. **The names come from the script and from the answers of your tools**, so treat them like `message`: as text that a stranger may have written.
+
+`kind` is the built-in class of the error, such as `TypeError`. If the script threw its own class, it is the one that this extends. It is `ToolError` if a tool failed and nobody caught that, `SyntaxError` if the script cannot be read, and empty if the script threw something else or reached a limit. For a tool that failed, `line` is the place of the call, also if the script awaited it later.
 
 ## Limits
 

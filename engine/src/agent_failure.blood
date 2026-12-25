@@ -9,9 +9,13 @@ pub enum AgentPhase { Setup, Compile, Link, Input, Module, Entry, Script, Job, S
 /// Source is at most 256 UTF-8 bytes. Line and column are one-based, like the shell.
 pub struct AgentLocation { source: str, line: u32, column: u32, truncated: bool }
 /// Message is an untrusted preview of at most 512 UTF-8 bytes. Branch on kind, never message.
+/// Error is the built-in class of an Error, such as "TypeError", or the one that its own class extends, "ToolError" for one that the host made with
+/// Vm.tool_error, "UnsupportedError", or empty. Suggestions are source text that a model may have meant where the script used
+/// a name that does not exist, the likeliest first.
 pub struct AgentFailureRecord {
     kind: AgentFailureKind, phase: AgentPhase, message: str
     truncated: bool = false, location: Option<AgentLocation> = .None
+    error: str = "", suggestions: Vec<str> = []
 }
 
 priv const MESSAGE_BYTES: u64 = 512
@@ -52,6 +56,30 @@ priv const OF_LIMIT: u8 = 128
     let s = vm.error(kind, message)
     if s is .Throw(v) { vm.heap.objs[v.id().to_u64()].flags |= OF_LIMIT }
     s
+}
+
+/// Not the RangeErrors and others that a script throws itself: only a tool failed for a reason of its own.
+priv const OF_TOOL: u8 = 16
+/// The Error for a call that failed in the host: Reject it with HostReply, or throw it in Host.call.
+pub fn Vm.tool_error(mut vm: Vm, message: str) -> Value fails { Stop } {
+    let s = vm.error(.Error, message)
+    let .Throw(e) = s else { fail s }
+    vm.heap.objs[e.id().to_u64()].flags |= OF_TOOL
+    e
+}
+
+/// The class of an Error, by its prototypes. Nothing that the script named itself.
+pub fn Vm.error_class(vm: Vm, v: Value) -> str {
+    if vm.class_of(v) != .Error { return "" }
+    if vm.heap.objs[v.id().to_u64()].flags & OF_TOOL != 0 { return "ToolError" }
+    let at = vm.proto_of(v.id())
+    for _ in 0..16 {
+        if !at.is_obj() { break }
+        for i in 0..ERROR_NAMES.len() { if at == vm.protos.errors[i] { return ERROR_NAMES[i].clone() } }
+        if at == vm.protos.aggregate_error { return "AggregateError" }
+        at = vm.proto_of(at.id())
+    }
+    "Error"
 }
 
 /// Inspect only data slots. Do not consult guest name, stack, toString, getters or proxy traps.
@@ -120,14 +148,12 @@ fn Vm.agent_failure(mut vm: Vm, from: AgentPhase, e: EvalError, rejected: Value)
     }
     // What passed an Error on says less than where it was made.
     if e is .Thrown(v) && vm.error_place(v) is .Some(place) { location = .Some(move place) }
+    let (error, suggestions): (str, Vec<str>) = ("", [])
     let (kind, message, omitted) = match e {
         .Compile(d, _) => {
-            let (kind, label) = match d.kind {
-                .Syntax => (AgentFailureKind.Syntax, "SyntaxError")
-                .Unsupported => (AgentFailureKind.Unsupported, "UnsupportedError")
-                .Limit | .Steps => (AgentFailureKind.Limit, "InternalError")
-            }
-            (kind, "$label: ${clipped(d.msg, MESSAGE_BYTES)}", d.msg.len() > MESSAGE_BYTES)
+            let kind = match d.kind { .Syntax => AgentFailureKind.Syntax, .Unsupported => AgentFailureKind.Unsupported, .Limit | .Steps => AgentFailureKind.Limit }
+            error = d.error_class()
+            (kind, "$error: ${clipped(d.msg, MESSAGE_BYTES)}", d.msg.len() > MESSAGE_BYTES)
         }
         .Halted(.Steps) if vm.call_budget is .Exceeded => (AgentFailureKind.Limit, "tool call limit exceeded", false)
         .Halted(.Steps) if vm.cancelled => (AgentFailureKind.Cancelled, "cancelled", false)
@@ -135,13 +161,19 @@ fn Vm.agent_failure(mut vm: Vm, from: AgentPhase, e: EvalError, rejected: Value)
         .Halted(.Internal) => (AgentFailureKind.Engine, "InternalError: engine error", false)
         .Halted(.Unsupported { id }) => {
             let feature = vm.features[id.to_u64()]
+            error = "UnsupportedError"
             (AgentFailureKind.Unsupported, "UnsupportedError: ${clipped(feature, MESSAGE_BYTES)}", feature.len() > MESSAGE_BYTES)
         }
         .Thrown(v) => {
             let limit = vm.class_of(v) == .Error && vm.heap.objs[v.id().to_u64()].flags & OF_LIMIT != 0
             let (preview, omitted) = vm.agent_preview(v)
+            error = vm.error_class(v)
+            if v != UNDEF && v == vm.hint.error {
+                suggestions = vm.hint.names.clone()
+                if vm.hint.place is .Some(place) { location = .Some(place.clone()) }
+            }
             (if limit { AgentFailureKind.Limit } else { AgentFailureKind.Guest }, move preview, omitted)
         }
     }
-    AgentFailureRecord { kind, phase, location: move location, message: clipped(message, MESSAGE_BYTES), truncated: omitted || message.len() > MESSAGE_BYTES }
+    AgentFailureRecord { kind, phase, error: move error, suggestions: move suggestions, location: move location, message: clipped(message, MESSAGE_BYTES), truncated: omitted || message.len() > MESSAGE_BYTES }
 }

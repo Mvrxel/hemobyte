@@ -139,9 +139,19 @@ export class ScriptError extends Error {
     /** After `host` and `aborted`, `cause` is what your code threw or the reason of the signal. */
     readonly code: 'script' | 'steps' | 'memory' | 'call_limit' | 'stalled' | 'timeout' | 'host' | 'aborted' | 'paused'
         | 'different_write' | 'unknown_write' | 'checkpoint_limit';
+    /**
+     * The built-in class of what the script threw, such as `'TypeError'`, or the one that its own class extends. `'ToolError'`
+     * if a tool failed, `'UnsupportedError'` for a feature that the engine lacks, or `''` if it was no `Error`.
+     */
+    readonly kind: string;
     /** Where, counted from 1, or 0 if that is unknown. */
     readonly line: number;
     readonly column: number;
+    /**
+     * What the script may have meant where it used a name that does not exist, such as `['fs.read']`. The likeliest is first.
+     * Often empty. The names can come from the script and from the answers of tools.
+     */
+    readonly suggestions: string[];
     /** What `run` needs to go on from here. Holds all arguments and answers. Not enumerable, so logs leave it out. */
     readonly checkpoint?: string;
     /** The calls of the checkpoint that need a decision. */

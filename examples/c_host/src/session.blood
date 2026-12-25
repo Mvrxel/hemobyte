@@ -32,7 +32,7 @@ priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs {
     }
 }
 
-struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0, entry: u32 = 0 }
+struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0, entry: u32 = 0, repair: Option<std.Box<Repair>> = .None }
 /// `rules` has what the host says about each tool. `asks` is set if a call can wait for a person, and `plan` if no write goes out.
 struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, rules: Vec<u8> = [], asks: bool = false, plan: bool = false, policy: taskmap.RunPolicy
                 data: hb.DataLimits, json_bytes: u64, log_bytes: u64, code_from_strings: bool }
@@ -46,6 +46,7 @@ struct Session {
     messages: std.VecDeque<Message> = std.VecDeque.new()
     tickets: Map<u32, Open> = Map.new(), delivered: u32 = 0
     record: Vec<Record> = []
+    repair: str = ""    // for hb_failure
 }
 
 fn Config.rule(c: Config, tool: u32) -> u8 { if c.rules.is_empty() { 0u8 } else { c.rules[tool.to_u64()] } }
@@ -286,6 +287,7 @@ priv fn run_failure(task: hb.AgentRun) -> Message {
         .Guest | .Syntax | .Unsupported | .Engine => failure("script", f.message)
     }
     if f.location is .Some(at) { message.line = at.line; message.column = at.column }
+    message.repair = .Some(std.Box.new(Repair { kind: f.error, suggestions: f.suggestions }))
     move message
 }
 
@@ -305,8 +307,9 @@ fn Session.idle(s: Session) -> Vec<u32> {
 fn Session.finish(mut s: Session, move message: Message) {
     if !s.record.is_empty() && !s.record[0].follows_calls() { for call in s.idle() { s.record[0].log.mark(.Queued, call) } }
     s.messages.clear()
-    if end_attempt(s.context.attempt) { s.messages.push_back(failure("cancelled")) }
-    else { s.messages.push_back(move message) }
+    let last = if end_attempt(s.context.attempt) { failure("cancelled") } else { move message }
+    if last.kind is .Failed { s.repair = if last.repair is .Some(r) { std.json.encode(r.view()) } else { std.json.encode(Repair {}) } }
+    s.messages.push_back(move last)
     s.context.attempt = 0
 }
 
@@ -350,7 +353,11 @@ priv fn recycle(mut image: hb.AgentProgram, move task: hb.AgentRun, data: hb.Dat
 
 priv fn snapshot(mut vm: hb.Vm, value: hb.Value, data: hb.DataLimits) -> Message {
     try { Message { kind: .Done, data: vm.snapshot_json(value, data)? } } catch {
-        hb.Stop.Throw(e) => limit_failure(vm.describe(.Thrown(e)))
+        hb.Stop.Throw(e) => {
+            let message = limit_failure(vm.describe(.Thrown(e)))
+            message.repair = .Some(std.Box.new(Repair { kind: vm.error_class(e) }))
+            message
+        }
         hb.Stop.Halt(h) => failure("script", vm.describe(.Halted(h)))
     }
 }

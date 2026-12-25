@@ -113,7 +113,7 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
             { tools: ['find', 'remove'], globals: ['Math', 'fetch'] });
         same(await box.names(''), { tools: [], globals: [] });
         same(await box.names("eval('find()'); globalThis['fi' + 'nd']()", { tools }), { tools: [], globals: ['eval', 'globalThis'] });
-        await fails(box.names('a;\nconst = 1'), { name: 'ScriptError', code: 'script', message: 'SyntaxError: variable name expected', line: 2, column: 7 });
+        await fails(box.names('a;\nconst = 1'), { name: 'ScriptError', code: 'script', message: 'SyntaxError: variable name expected', kind: 'SyntaxError', line: 2, column: 7 });
         await fails(new Sandbox({ steps: 1 }).names('a;'.repeat(100)), { name: 'ScriptError', code: 'steps' });
         await fails(new Sandbox({ memoryBytes: 10_000 }).names('a;'.repeat(400)), { name: 'ScriptError', code: 'memory' });
         await fails(box.names('a;'.repeat(600)), { name: 'RangeError', message: /script/ });
@@ -133,6 +133,28 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
             try { new Sandbox({ codeFromStrings: wrong }) } catch (e) { error = e }
             same(error?.name, 'TypeError');
         }
+    },
+
+    async 'an error names its kind and what the script may have meant'() {
+        const box = new Sandbox(), tools = { find: async () => (await sleep(1), { items: [{ id: 1 }], next: null }), later: () => sleep(1), refuse: async () => { throw new ToolError('no') } };
+        for (const [script, kind, line, suggestions] of [
+            ['const fs = { read() {}, stat() {} };\nfs.write()', 'TypeError', 2, ['fs.read', 'fs.stat']],
+            ['const page = await find();\nawait later();\nreturn page.itms.map(x => x)', 'TypeError', 3, ['page.items']],
+            ['const page = await find();\nfor (const item of page) await later()', 'TypeError', 2, ['page.items']],
+            ['return Find()', 'ReferenceError', 1, ['find']],
+            ['return fetch("x")', 'ReferenceError', 1, ['find', 'later', 'refuse']],
+            ['throw new (class extends RangeError {})("no")', 'RangeError', 1, []],
+            ['const a = later(), b = refuse(),\n    c = later();\nawait Promise.all([a, b, c])', 'ToolError', 1, []],
+            ['return refuse()', 'ToolError', 1, []],
+            ['const = 1', 'SyntaxError', 1, []],
+            ['return 1n', 'TypeError', 0, []],
+            ['throw "no"', '', 1, []],
+        ]) {
+            await fails(box.run(script, { tools }), { name: 'ScriptError', code: 'script', kind, line }, script);
+            same(await box.run(script, { tools }).catch(error => error.suggestions), suggestions, script);
+        }
+        await fails(new Sandbox({ steps: 1000 }).run('for (;;);'), { code: 'steps', kind: '' });
+        await fails(new Sandbox().run('await later()', { tools: { later: never }, timeoutMs: 5 }), { code: 'timeout', kind: '' });
     },
 
     async 'a tool can fail for the script or for the host'() {

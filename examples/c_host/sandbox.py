@@ -77,12 +77,14 @@ class ScriptError(Exception):
     counts from 1 in the script, or is 0. After `host`, `__cause__` is what a function of the host raised.
 
     `checkpoint` lets a corrected script go on, and `pending` lists the calls that need a decision first. `warning` says why
-    there is no checkpoint. For different_write, `facts` has the writes that were made and the one that the script tried."""
+    there is no checkpoint. `kind` is the class of the error, such as TypeError or ToolError, and `suggestions` lists what the
+    script may have meant. For different_write, `facts` has the writes that were made and the one that the script tried."""
     checkpoint = pending = warning = None
 
-    def __init__(self, code, message='', line=0, column=0, facts=None):
+    def __init__(self, code, message='', line=0, column=0, facts=None, kind='', suggestions=()):
         super().__init__(f'{message or code} (line {line}, column {column})' if line else message or code)
         self.code, self.message, self.line, self.column, self.facts = code, message, line, column, facts or {}
+        self.kind, self.suggestions = kind, list(suggestions)
 
 
 encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':'))
@@ -109,6 +111,7 @@ class Sandbox:
         c.hb_next.restype, c.hb_next.argtypes = Event, [c_uint64, c_char_p, c_size_t, c_char_p, c_size_t]
         c.hb_reply.restype, c.hb_reply.argtypes = c_bool, [c_uint64, c_uint32, c_bool, c_char_p, c_size_t]
         c.hb_fail.restype, c.hb_fail.argtypes = c_bool, [c_uint64, c_uint32, c_char_p, c_size_t]
+        c.hb_failure.restype, c.hb_failure.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
         c.hb_unsend.restype, c.hb_unsend.argtypes = c_bool, [c_uint64, c_uint32]
         c.hb_checkpoint.restype, c.hb_checkpoint.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
         c.hb_pending.restype, c.hb_pending.argtypes = c_uint64, [c_char_p, c_size_t, c_char_p, c_size_t]
@@ -137,6 +140,13 @@ class Sandbox:
             here.data = ctypes.create_string_buffer(event.data_len)
         data = json.loads(ctypes.string_at(here.data, event.data_len).decode()) if event.data_len else None
         return event, ctypes.string_at(here.name, event.name_len).decode(), data
+
+    def _details(self, run):
+        """The kind of the error and the suggestions of a run that failed."""
+        size = self._c.hb_failure(run, None, 0)
+        data = ctypes.create_string_buffer(size)
+        self._c.hb_failure(run, data, size)
+        return json.loads(data.raw)
 
     def _text(self, function, *args):
         size = function(*args, None, 0)
@@ -305,12 +315,12 @@ class Sandbox:
         try:
             event, name, data = self._next(run)
             if event.kind != DONE:
-                raise self._error(event, name, data)
+                raise self._error(run, event, name, data)
             return data
         finally:
             self._c.hb_release(run)
 
-    def _error(self, event, name, data):
+    def _error(self, run, event, name, data):
         """What an event says that is neither a call nor a result."""
         if event.kind == PAUSED:
             return ScriptError('paused', 'a call waits for the approval of a person')
@@ -319,7 +329,7 @@ class Sandbox:
         if name == 'checkpoint':
             return ValueError(data)
         line, facts = max(event.line - 1, 0), data if isinstance(data, dict) else {}
-        return ScriptError('timeout' if name == 'cancelled' else name, facts.get('message', data), line, event.column if line else 0, facts)
+        return ScriptError('timeout' if name == 'cancelled' else name, facts.get('message', data), line, event.column if line else 0, facts, **self._details(run))
 
     async def plan(self, script, tools, input=None, **options):
         """A dry run, with the options of `run` except `store`. Reads are real, and writes only go into the plan.
@@ -356,7 +366,7 @@ class Sandbox:
             elif event.kind == DONE:
                 return data
             else:
-                raise self._error(event, name, data)
+                raise self._error(run, event, name, data)
         raise ScriptError('host', 'a function of the host failed') from failure[0]
 
     def _settle(self, run, call, task):

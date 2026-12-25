@@ -47,11 +47,13 @@ export class ToolError extends Error {
 
 export class ScriptError extends Error {
     name = 'ScriptError';
-    constructor(code, message, line = 0, column = 0, options) {
+    constructor(code, message, line = 0, column = 0, { kind = '', suggestions = [], ...options } = {}) {
         super(message || FAILURES[code] || code, options);
         this.code = code;
+        this.kind = kind;
         this.line = line;
         this.column = column;
+        this.suggestions = suggestions;
     }
 }
 
@@ -426,7 +428,7 @@ export class Run {
                 const said = JSON.parse(data), { message, ...facts } = typeof said === 'string' ? { message: said } : said;
                 // A mistake of the host. No script ran.
                 if (name === 'checkpoint') throw new TypeError(message);
-                throw Object.assign(new ScriptError(name, message, Math.max(line - 1, 0), line > 1 ? column : 0), facts);
+                throw Object.assign(new ScriptError(name, message, Math.max(line - 1, 0), line > 1 ? column : 0, this.#details()), facts);
             }
             if (kind !== WAITING) throw new Error('the engine lost the run');
             if (!this.#arrived.length) await this.#arrival();
@@ -504,6 +506,16 @@ export class Run {
         const text = this.#explain(error);
         if (text !== undefined) this.#engine.call('hb_fail', this.#handle, call, ...this.#engine.lend(text));
         else if (!state.started) this.#engine.call('hb_unsend', this.#handle, call);
+    }
+
+    /** The kind of the error and the suggestions of a run that failed. */
+    #details() {
+        const engine = this.#engine;
+        for (;;) {
+            const [at, room] = engine.reserve(0), length = Number(engine.call('hb_failure', this.#handle, at, room));
+            if (length <= room) return length ? JSON.parse(engine.text(at, length)) : {};
+            engine.reserve(length);
+        }
     }
 
     #next(read = true) {

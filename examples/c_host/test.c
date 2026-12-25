@@ -180,6 +180,24 @@ static void out_of_memory(void) {
     CHECK(hb_release(prep.failure));
 }
 
+/* The kind of the error and what the script may have meant, before and after the event of the failure is read. */
+static void details(void) {
+    uint8_t text[64];
+    const char expected[] = "{\"kind\":\"TypeError\",\"suggestions\":[\"rows.items\"]}";
+    uint64_t h = start("export default async () => {\n  const rows = await ask();\n  return rows.itms.length\n}");
+    CHECK(!hb_failure(h, text, sizeof text));
+    CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[]"), false, BYTES("{\"items\":[1]}")));
+    text[0] = 'x';
+    CHECK(hb_failure(h, text, sizeof expected - 2) == sizeof expected - 1 && text[0] == 'x');
+    CHECK(hb_failure(h, NULL, 0) == sizeof expected - 1);
+    uint8_t name[16], data[256];
+    CHECK(hb_next(h, name, sizeof name, data, sizeof data).line == 3);
+    CHECK(hb_failure(h, text, sizeof text) == sizeof expected - 1 && !memcmp(text, expected, sizeof expected - 1));
+    CHECK(hb_release(h) && !hb_failure(h, text, sizeof text));
+    h = start("export default () => 1");
+    CHECK(!hb_failure(h, text, sizeof text) && hb_release(h));
+}
+
 /* Where a script failed, and how it sees the failure of a tool. */
 static void failures(void) {
     uint64_t h = start("export default async () => {\n  const rows = await ask();\n  return rows.missing.name\n}");
@@ -200,7 +218,7 @@ static void failures(void) {
     CHECK(hb_release(h));
     h = start("export default async () => {\n  await ask()\n}");
     CHECK(hb_fail(h, expect(h, hbc_Kind_Call, "ask", "[]"), BYTES("HTTP 404")));
-    failed_at(h, "\"Error: HTTP 404\"", 2, 3);
+    failed_at(h, "\"Error: HTTP 404\"", 2, 12);
 }
 
 /* What a script uses, without running it. */
@@ -1430,6 +1448,7 @@ int main(void) {
     failures();
     names();
     code_from_strings();
+    details();
     out_of_memory();
     modules();
     required_tools();

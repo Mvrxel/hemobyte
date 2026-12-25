@@ -25,5 +25,6 @@ for (const script of scripts) {
     } catch (error) {
         if (!(error instanceof ScriptError)) throw error;
         console.log(`line ${error.line}, column ${error.column}: ${error.message}`);
+        if (error.suggestions.length) console.log(`did you mean ${error.suggestions.join(' or ')}?`);
     }
 }

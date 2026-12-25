@@ -1,0 +1,203 @@
+namespace suggest_tests
+
+priv layer Tools: hb.Host {
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id == 2 && !vm.arg(c, 0).is_int() { fail vm.error(.Type, "expected integer") }
+        if id == 3 { return vm.host_settled(.Reject(vm.tool_error("no such file")?))? }
+        vm.host_settled(.Resolve(vm.arg(c, 0)))?
+    }
+}
+priv const TOOLS: [hb.AgentTool; 3] = [hb.AgentTool { name: "searchOrders", id: 1 }, hb.AgentTool { name: "save", id: 2 }, hb.AgentTool { name: "load", id: 3 }]
+
+/// "class line: suggestions" of a script that fails, as the body of an async function in a module, and as a plain script.
+priv fn failures(body: str, limits: hb.Limits) -> Vec<str> needs { hb.Host } {
+    let module = std.bytes.of_str("export default async input => {\n$body\n}")
+    let script = std.bytes.of_str("(async () => {\n$body\n})()")
+    let bare = std.bytes.of_str("\n$body")
+    let runs: Vec<hb.AgentRun> = [hb.AgentRun.start_module(limits, 9, TOOLS, module, "task.mjs", "default", .Null), hb.AgentRun.start(limits, 9, TOOLS, script, "task.js")]
+    if !body.contains("await") && !body.contains("return") { runs.push(hb.AgentRun.start(limits, 9, TOOLS, bare, "task.js")) }
+    let out: Vec<str> = []
+    for run in mut runs {
+        while run.state() is .Ready { run.pump(16) }
+        let .Some(f) = run.failure() else { out.push("no failure"); continue }
+        let line = match f.location { .Some(at) => at.line - 1, .None => 0u32 }
+        out.push("${f.error} $line: ${std.text.join(f.suggestions, " ")}")
+    }
+    out
+}
+/// The cases that end in another way, in each kind of script.
+priv fn wrong(cases: [(str, str)]) -> str needs { hb.Host } {
+    let out: Vec<str> = []
+    // A collection before each step must not change what is left of an Error.
+    for limits in [hb.Limits {}, hb.Limits { gc_stress: true }] {
+        for (body, expected) in cases { for got in failures(body, limits) { if got != expected { out.push("${body.strip_prefix(ANSWER) ?? body}  GOT $got") } } }
+    }
+    std.text.join(out, "\n")
+}
+
+priv const FS: str = "const fs = { read() {}, readAll() {}, list() {}, size: 1 };\n"
+priv const ANSWER: str = "const answer = { items: [{ id: 1, firstName: 'Ann', total_cents: 5 }], next: null };\n"
+
+test "a name that does not exist gets the similar ones, or all if there are few" {
+    provide { Tools } {
+        assert wrong([
+            ("$FS fs.raed('a')", "TypeError 2: fs.read"),
+            ("$FS fs.write('a')", "TypeError 2: fs.read fs.readAll fs.list"),
+            ("$FS const io = { fs }; io.fs.List()", "TypeError 2: io.fs.list"),
+            ("$FS fs\n  .raed('a')", "TypeError 3: fs.read"),
+            // Only a chain of names and indexes is repeated.
+            ("$FS [fs][0].raed()", "TypeError 2: read"),
+            ("$FS const get = () => ({ fs, all: [fs] }); get().fs.raed()", "TypeError 2: read"),
+            ("$FS const get = () => ({ fs, all: [fs] }); get().all[0].raed()", "TypeError 2: read"),
+            ("$FS new fs.Read()", "TypeError 2: fs.read"),
+            ("$ANSWER for (const item of answer.itms) print(item)", "TypeError 2: answer.items"),
+            ("$ANSWER const list = answer.itms;\nlist.map(x => x)", "TypeError 3: answer.items"),
+            ("$ANSWER const list = answer.itms; const f = () => list;\nlist.map(x => x)", "TypeError 3: answer.items"),
+            ("$ANSWER answer.items.map(row => row.name.trim())", "TypeError 2: row.firstName"),
+            ("$ANSWER answer.items[0].totalCents.toFixed()", "TypeError 2: answer.items[0].total_cents"),
+            ("$ANSWER answer.items[0]['first name'].trim()", "TypeError 2: answer.items[0].firstName"),
+            ("$ANSWER answer.items.filtre(x => x)", "TypeError 2: answer.items.filter"),
+            ("$ANSWER answer.results.length", "TypeError 2: answer.items answer.next"),
+            ("$ANSWER [...answer.itms]", "TypeError 2: answer.items"),
+            ("$ANSWER Object.keys(answer.itms)", "TypeError 2: answer.items"),
+            ("$ANSWER const { a } = answer.itms", "TypeError 2: answer.items"),
+            ("save({ user_id: 1 }.userId)", "TypeError 1: user_id"),
+            ("'abc'.touppercase()", "TypeError 1: toUpperCase"),
+            ("const s = 'abc'; s.lenght.toFixed()", "TypeError 1: s.length"),
+            ("new Map().put('a', 1)", "TypeError 1: "),
+            ("JSON.parseText('1')", "TypeError 1: JSON.parse"),
+            ("const row = { 'first name': 'Ann' }; row.firstName.trim()", "TypeError 1: row[\"first name\"]"),
+        ]) == ""
+    }
+}
+
+test "an answer of another shape gets the way to what the script meant" {
+    provide { Tools } {
+        assert wrong([
+            ("$ANSWER answer.map(x => x)", "TypeError 2: answer.items.map"),
+            ("$ANSWER for (const x of answer) print(x)", "TypeError 2: answer.items"),
+            ("$ANSWER const all = [...answer]", "TypeError 2: answer.items"),
+            ("$ANSWER answer.data.items.map(x => x)", "TypeError 2: answer.items"),
+            ("$ANSWER answer.itemz.items.map(x => x)", "TypeError 2: answer.items"),
+            ("$ANSWER const rows = answer.items; rows.items.map(x => x)", "TypeError 2: rows.map"),
+            ("$ANSWER const rows = answer.items; for (const x of rows.items) print(x)", "TypeError 2: rows"),
+            ("$ANSWER const user = answer.items; user.firstName.trim()", "TypeError 2: user[0].firstName"),
+            // The Error waits for three jobs, and another one is caught in the meantime.
+            ("$ANSWER const wait = async () => answer.itms.length;\nconst p = wait(); p.catch(() => {});\nawait 1; try { null.x } catch {}\nawait 2; await p", "TypeError 2: answer.items"),
+            ("const users = [{ id: 1 }]; users.id.toString()", "TypeError 1: users[0].id"),
+            ("const p = searchOrders([1]); p.map(x => x)", "TypeError 1: (await p).map"),
+            ("const p = searchOrders({ items: [1] }); p.items.length", "TypeError 1: (await p).items"),
+            ("const p = searchOrders([1]); for (const x of p) print(x)", "TypeError 1: await p"),
+            ("const answer = await searchOrders({ orders: [1] });\nreturn answer.filter(x => x)", "TypeError 2: answer.orders.filter"),
+        ]) == ""
+    }
+}
+
+test "a missing global gets a similar one, and a call the few tools" {
+    provide { Tools } {
+        assert wrong([
+            ("search_orders(1)", "ReferenceError 1: searchOrders"),
+            ("listOrders(1)", "ReferenceError 1: searchOrders"),
+            ("fetch('x')", "ReferenceError 1: searchOrders save load"),
+            ("tools.save(1)", "ReferenceError 1: save"),
+            ("print(answr)", "ReferenceError 1: "),
+            ("print(Jsn.parse)", "ReferenceError 1: JSON"),
+        ]) == ""
+    }
+}
+
+test "nothing is suggested where no name is missing, and no code of the script runs" {
+    provide { Tools } {
+        assert wrong([
+            ("throw new RangeError('a')", "RangeError 1: "),
+            ("throw new (class extends TypeError {})('a')", "TypeError 1: "),
+            ("throw 'a'", " 1: "),
+            ("throw { name: 'TypeError' }", " 1: "),
+            ("const a = { b: undefined }; a.b()", "TypeError 1: "),
+            ("const a = { b: undefined }; a.b.c", "TypeError 1: "),
+            ("const a = { b: null }; a.b.c", "TypeError 1: "),
+            ("let a; a.b", "TypeError 1: "),
+            ("[].reduce((a, b) => a)", "TypeError 1: "),
+            ("const p = new Proxy({ item: 1 }, { get() {}, ownKeys() { throw 1 } }); p.itme.x", "TypeError 1: "),
+            ("const a = { get item() { throw 1 }, get list() { throw 2 } }; a.itme.x", "TypeError 1: a.item"),
+            ("const e = Object.assign(Error('a'), { name: 'Mine' }); throw e", "Error 1: "),
+            ("const wait = async () => {\n  throw 'a' };\nawait wait()", " 2: "),
+            ("const wait = async () => {\n  throw { status: 404 } };\nawait wait()", " 2: "),
+            // Collections free the first Error, and the second can get its id.
+            ("const wait = async () => { const a = { item: 1 }; a.itme.b };\nawait wait().catch(() => {});\nawait 1; await 2; throw RangeError('a')", "RangeError 3: "),
+            ("await load('a')", "ToolError 1: "),
+            ("const all = Promise.all([load('a')]);\nawait all", "ToolError 1: "),
+            ("const wait = async () => { const a = {}; a.b.c };\nconst p = wait();\nawait 1; await 2;\nawait p", "TypeError 1: "),
+        ]) == ""
+    }
+}
+
+priv fn failure(src: str) -> Option<hb.AgentFailureRecord> needs { hb.Host } {
+    let run = hb.AgentRun.start(hb.Limits { steps: 5_000_000 }, 9, TOOLS, std.bytes.of_str(src), "task.js")
+    while run.state() is .Ready { run.pump(16) }
+    run.failure()
+}
+
+test "suggestions cost little time for objects with many names, and nothing for errors that a function catches" {
+    provide { Tools } {
+        let many = "const big = {}; for (let i = 0; i < 20000; i++) big['name' + i] = i;\n"
+        assert failure("$many big.nam7.x") is .Some(f) && f.error == "TypeError" && f.suggestions.len() == 1 && f.suggestions[0] == "big.name7"
+        assert failure("$many big.other.x") is .Some(f) && f.suggestions.is_empty()
+        // One name in this object is similar, but it is number 20,001.
+        assert failure("$many big.last_one = 1; big.lastOne.x") is .Some(f) && f.suggestions.is_empty()
+        // 2,000 Errors to look into use up what a run has, 2,000 that a script throws itself do not.
+        let then = "const o = { item: 1 };\n(async () => { for (let i = 0; i < 2000; i++) f().catch(() => {}); await (async () => o.itme.x)() })()"
+        assert failure("const f = async () => [1].map(5); $then") is .Some(f) && f.error == "TypeError" && f.suggestions.is_empty()
+        assert failure("const f = async () => { throw Error('a') }; $then") is .Some(f) && f.suggestions.len() == 1
+        // All 200,000 Errors together may look at 16,384 names, so the last one has no suggestion.
+        let loop_ = "const o = { item: 1 }; const f = async () => o.itme.x;\n(async () => { for (let i = 0; i < 200000; i++) f().catch(() => {}); await f() })()"
+        assert failure(loop_) is .Some(f) && f.error == "TypeError" && f.suggestions.is_empty()
+        // So does the first here, which looks at 20,000 names of the script itself.
+        let named = std.bytes.Bytes.new()
+        for i in 0..20_000 { named.push_str("let name$i;") }
+        let first = "const f = async () => other.x; $then".replace("i < 2000", "i < 1")
+        assert failure("${std.text.from_utf8_lossy(named.view_of())}\n$first") is .Some(f) && f.error == "TypeError" && f.suggestions.is_empty()
+        assert failure(first) is .Some(f) && f.suggestions.len() == 1
+        let caught = "const o = { item: 1 };\nfor (let i = 0; i < 100000; i++) try { o.itme.x } catch {}\no.itme.x"
+        assert failure(caught) is .Some(f) && f.suggestions.len() == 1 && f.suggestions[0] == "o.item"
+    }
+}
+
+test "an Error with the id of a freed one does not get its suggestions" {
+    provide { Tools } {
+        // One of the new Errors takes the place of the first. An explicit rejection shows what the engine still knows about it.
+        let src = r#"
+            export default async input => {
+                const wait = async () => { const a = { item: 1 }; a.itme.b };
+                const quiet = async () => { await wait().catch(() => {}) };
+                await quiet();
+                await 1;
+                for (let i = 0; i < 100; i++) new Array(10000).fill(i);
+                const all = Array.from({ length: 400 }, () => RangeError('a'));
+                return Promise.reject(all[input]);
+            }
+        "#
+        let program = hb.AgentProgram.prepare_module(hb.Limits { memory_bytes: 3_000_000 }, TOOLS, std.bytes.of_str(src), "task.mjs", "default")?
+        for k in 0i64..400 {
+            let run = program.start_module(9, std.json.Value.from_i64(k))
+            while run.state() is .Ready { run.pump(16) }
+            assert run.failure() is .Some(f) && f.error == "RangeError" && f.suggestions.is_empty()
+        }
+    }
+}
+
+test "each run of a prepared program gets its own suggestions" {
+    provide { Tools } {
+        let src = "export default async input => { const o = { item: 1, list: [1] }; if (input) return o.itme.x; return o.lits.map(x => x) }"
+        let program = hb.AgentProgram.prepare_module(hb.Limits {}, TOOLS, std.bytes.of_str(src), "task.mjs", "default")?
+        for (input, expected) in [(true, "o.item"), (false, "o.list"), (true, "o.item")] {
+            let run = program.start_module(9, .Bool { value: input })
+            while run.state() is .Ready { run.pump(16) }
+            assert run.failure() is .Some(f) && f.suggestions.len() == 1 && f.suggestions[0] == expected
+        }
+    }
+}

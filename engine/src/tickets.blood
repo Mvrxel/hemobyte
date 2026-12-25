@@ -12,9 +12,10 @@ pub enum TicketError { WrongVm, Stale }
 /// Keep leaves the call pending, for a host that finds only now that it has no reply.
 pub enum HostReply { Resolve(Value), Reject(Value), Keep }
 
+/// code and pc are the place of the call, until a collection frees that function.
 @derive(Copy)
 struct PendingCall {
-    promise: Value = UNDEF, gen: u32 = 0, next: u32 = NO_ID
+    promise: Value = UNDEF, gen: u32 = 0, next: u32 = NO_ID, code: u32 = NO_ID, pc: u32 = 0
 }
 
 pub fn Vm.pending_count(vm: Vm) -> u32 { vm.heap.pending_count }
@@ -34,7 +35,8 @@ pub fn Vm.host_pending(mut vm: Vm) -> (Value, HostTicket) fails { Stop } {
         vm.heap.free_pending = vm.heap.pending[slot.to_u64()].next
     }
     let gen = vm.heap.pending[slot.to_u64()].gen
-    vm.heap.pending[slot.to_u64()] = PendingCall { promise, gen }
+    let (code, pc) = if vm.frames.is_empty() { (NO_ID, 0u32) } else { let f = vm.frames[vm.frames.len() - 1]; (f.code, f.pc) }
+    vm.heap.pending[slot.to_u64()] = PendingCall { promise, gen, code, pc }
     vm.heap.pending_count += 1
     (promise, HostTicket { vm: vm.heap.serial, slot, gen })
 }
@@ -77,6 +79,25 @@ fn Vm.pending_call(vm: Vm, ticket: HostTicket) -> PendingCall fails { TicketErro
     s
 }
 
+/// An Error that the host makes for a reply has an empty trace. The call that it answers is the place to look at.
+priv fn Vm.place_failure(mut vm: Vm, e: Value, call: PendingCall) {
+    if call.code == NO_ID || call.pc == NO_ID || vm.class_of(e) != .Error { return }
+    let trace = vm.heap.error_stack(e.id().to_u64())
+    if trace == UNDEF || vm.heap.text_len(trace) != 0 { return }
+    let c = call.code.to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_str("    at ")
+    let name = vm.codes[c].name
+    if name.is_str() && vm.heap.text_len(name) != 0 { vm.heap.text(name).push_utf8(mut out) } else { out.push_str("<anonymous>") }
+    out.push_str(" (")
+    vm.scripts[vm.codes[c].script.to_u64()].push_place(mut out, vm.codes[c].place(call.pc))
+    out.push_str(")\n")
+    let text = source_text(out.view_of()) catch { _ => return }
+    // Without memory for it, the place is where the script waits.
+    let s = vm.heap.add_text(move text) catch { _ => return }
+    vm.heap.objs[e.id().to_u64()].data = s.id()
+}
+
 /// Supply a live value from this VM. Resolving may run a `then` getter synchronously;
 /// the host decides when to run queued reactions with pump_jobs.
 pub fn Vm.host_settle(mut vm: Vm, ticket: HostTicket, reply: HostReply) needs { hb.Host } fails { TicketError, Stop } {
@@ -86,7 +107,7 @@ pub fn Vm.host_settle(mut vm: Vm, ticket: HostTicket, reply: HostReply) needs { 
     if reply is .Keep { vm.safe_point()?; return }
     vm.heap.release_pending(ticket.slot)
     let .Resolve(x) = reply else {
-        if reply is .Reject(reason) { vm.promise_settle(s.promise, false, reason) }
+        if reply is .Reject(reason) { vm.place_failure(reason, s); vm.promise_settle(s.promise, false, reason) }
         return
     }
     let mark = vm.roots.len()
