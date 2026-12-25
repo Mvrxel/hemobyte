@@ -77,6 +77,34 @@ The optional `"required_tools":["exportInvoices","saveReport"]` lists up to 16 d
 
 The list neither adds nor removes grants. Authorize each `Call` separately. If the task omits a tool it later needs, it can still fail after earlier writes.
 
+## Answer a call at once
+
+A tool that only looks something up need not go through `hb_next`. Give the context a function and a pointer of your choice, and every tool call goes there first:
+
+```c
+static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t args_len) {
+    Prices *prices = (Prices *)host;
+    if (tool != 0) return (hbc_Answer){hbc_AnswerKind_Later};
+    find_price(prices, args, args_len); /* writes JSON to prices->data */
+    return (hbc_Answer){hbc_AnswerKind_Resolve, prices->data, prices->data_len};
+}
+
+hbc_RunContext context = {.seed = 42, .answer = answer, .host = (uint8_t *)&prices};
+uint64_t run = hb_start_profile_with_context(source, len, input, input_len, tools, tools_len, &profile, &context);
+```
+
+`tool` is the index of the tool in the JSON array of names, and `args` holds the JSON array of arguments. Both pointers are valid only during the call. The library reads your JSON before the script goes on, so one buffer can serve every answer.
+
+| Kind | The script gets |
+| --- | --- |
+| `Later` | a pending promise, and `hb_next` delivers the call as usual |
+| `Resolve`, `Reject` | a promise that is already settled |
+| `Return`, `Throw` | the value itself, for a tool you describe to the script's author as synchronous |
+
+Use one of the last two rows per tool. `await` accepts both, but `price(1).then(...)` needs a promise. An answer counts toward `max_calls`, not `pending_calls`. It can overtake an earlier call that still waits in the queue. Invalid JSON, or more than `json_bytes` of it, throws a `TypeError` in the script.
+
+The function runs on the VM's thread, inside `hb_start...` or `hb_reply`, and the script waits for it. Return `Later` for slow work. **Do not call `hb_*` with this run or its program from it, and do not leave it with `longjmp` or a C++ exception.**
+
 ## Choose your own budgets
 
 The defaults suit a small task from a stranger. Start with `hb_default_profile()` and raise what your scripts need. This host lets a script make 200 calls, wait for 50 of them at once and read a list of 1 MiB:

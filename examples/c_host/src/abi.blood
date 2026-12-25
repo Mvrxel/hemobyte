@@ -12,10 +12,15 @@ pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 =
 @derive(Copy)
 pub struct Preparation { program: u64 = 0, failure: u64 = 0 }
 
-/// Each start copies its own clock, initial random seed and optional interruption token.
+/// Each start copies its own clock, initial random seed and optional interruption token. Every tool call first goes to
+/// `answer`, if there is one, with `host`, the tool's index among the grants and the arguments as a JSON array.
 @repr(C)
 @derive(Copy)
-pub struct RunContext { epoch_ms: i64 = 0, seed: u64 = 1, attempt: u64 = 0 }
+pub struct RunContext {
+    epoch_ms: i64 = 0, seed: u64 = 1, attempt: u64 = 0
+    answer: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, u32, std.ffi.Ptr<u8>, std.ffi.CSize) -> Answer> = std.ffi.CFn.null()
+    host: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
+}
 
 priv fn valid_epoch(ms: i64) -> bool { ms >= -hb.T_LIMIT_MS && ms <= hb.T_LIMIT_MS }
 
@@ -60,7 +65,8 @@ priv fn program_limits(id: u64) -> taskmap.RunPolicy {
 }
 
 @export("hb_start_with_context") pub fn start_with_context(source: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, context: RunContext) -> u64 {
-    start_source(source, input, tools, Profile.legacy(options) ?? return 0, context)
+    let profile = Profile.legacy(options) ?? return 0
+    provide { std.Unsafe } { provide { AtOnce } { start_source(source, input, tools, profile, context) } }
 }
 
 @export("hb_start_with_profile") pub fn start_with_profile(source: [u8], input: [u8], tools: [u8], profile: Profile) -> u64 {
@@ -68,10 +74,11 @@ priv fn program_limits(id: u64) -> taskmap.RunPolicy {
 }
 
 @export("hb_start_profile_with_context") pub fn start_profile_with_context(source: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
-    start_source(source, input, tools, profile.checked() ?? return 0, context)
+    let profile = profile.checked() ?? return 0
+    provide { std.Unsafe } { provide { AtOnce } { start_source(source, input, tools, profile, context) } }
 }
 
-priv fn start_source(source: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+priv fn start_source(source: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 needs { Desk } {
     if source.len() > profile.source_bytes || !std.bytes.is_valid_utf8(source) { return 0 }
     begin(taskmap.Task.single(source, "task.mjs", "default"), input, tools, profile, context)
 }
@@ -94,7 +101,8 @@ priv fn start_source(source: [u8], input: [u8], tools: [u8], profile: Profile, c
 }
 
 @export("hb_start_task_with_context") pub fn start_task_with_context(manifest: [u8], input: [u8], tools: [u8], options: taskmap.RunOptions, context: RunContext) -> u64 {
-    start_manifest(manifest, input, tools, Profile.legacy(options) ?? return 0, context)
+    let profile = Profile.legacy(options) ?? return 0
+    provide { std.Unsafe } { provide { AtOnce } { start_manifest(manifest, input, tools, profile, context) } }
 }
 
 @export("hb_start_task_with_profile") pub fn start_task_with_profile(manifest: [u8], input: [u8], tools: [u8], profile: Profile) -> u64 {
@@ -102,10 +110,11 @@ priv fn start_source(source: [u8], input: [u8], tools: [u8], profile: Profile, c
 }
 
 @export("hb_start_task_profile_with_context") pub fn start_task_profile_with_context(manifest: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
-    start_manifest(manifest, input, tools, profile.checked() ?? return 0, context)
+    let profile = profile.checked() ?? return 0
+    provide { std.Unsafe } { provide { AtOnce } { start_manifest(manifest, input, tools, profile, context) } }
 }
 
-priv fn start_manifest(manifest: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+priv fn start_manifest(manifest: [u8], input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 needs { Desk } {
     let .Some(files) = parse_task(manifest, profile) else { return 0 }
     begin(move files, input, tools, profile, context)
 }
@@ -117,7 +126,7 @@ priv fn parse_task(manifest: [u8], profile: Profile) -> Option<taskmap.Task> {
     taskmap.Task.parse(doc.to_value(), profile.source_bytes)
 }
 
-priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 needs { Desk } {
     if input.len() > profile.json_bytes || !valid_epoch(context.epoch_ms) { return 0 }
     let arg = std.json.Value.parse_bytes(input) ?? return 0
     let .Some(config) = Config.new(move files, tools, profile) else { return 0 }
@@ -142,14 +151,16 @@ priv fn register(move owner: Owner, move session: Session) -> u64 {
 }
 
 @export("hb_prepare_task_with_options") pub fn prepare_task_with_options(manifest: [u8], tools: [u8], options: taskmap.RunOptions) -> Preparation {
-    prepare(manifest, tools, Profile.legacy(options) ?? return Preparation {})
+    let profile = Profile.legacy(options) ?? return Preparation {}
+    provide { std.Unsafe } { provide { AtOnce } { prepare(manifest, tools, profile) } }
 }
 
 @export("hb_prepare_task_with_profile") pub fn prepare_task_with_profile(manifest: [u8], tools: [u8], profile: Profile) -> Preparation {
-    prepare(manifest, tools, profile.checked() ?? return Preparation {})
+    let profile = profile.checked() ?? return Preparation {}
+    provide { std.Unsafe } { provide { AtOnce } { prepare(manifest, tools, profile) } }
 }
 
-priv fn prepare(manifest: [u8], tools: [u8], profile: Profile) -> Preparation {
+priv fn prepare(manifest: [u8], tools: [u8], profile: Profile) -> Preparation needs { Desk } {
     let .Some(files) = parse_task(manifest, profile) else { return Preparation {} }
     let .Some(config) = Config.new(move files, tools, profile) else { return Preparation {} }
     match config.prepare() {
@@ -175,6 +186,10 @@ priv fn prepare(manifest: [u8], tools: [u8], profile: Profile) -> Preparation {
 }
 
 @export("hb_start_prepared_with_context") pub fn start_prepared_with_context(program: u64, input: [u8], context: RunContext) -> u64 {
+    provide { std.Unsafe } { provide { AtOnce } { run_prepared(program, input, context) } }
+}
+
+priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 needs { Desk } {
     if !valid_epoch(context.epoch_ms) { return 0 }
     let handle = std.hot.try_with_box_mut<Program, u64>(program) { mut p =>
         if input.len() > p.config.json_bytes { return 0u64 }
@@ -216,15 +231,15 @@ priv fn prepare(manifest: [u8], tools: [u8], profile: Profile) -> Preparation {
 }
 
 @export("hb_reply") pub fn reply(handle: u64, call: u32, reject: bool, json: [u8]) -> bool {
-    deliver(handle, call, reject, json, .None)
+    provide { std.Unsafe } { provide { AtOnce } { deliver(handle, call, reject, json, .None) } }
 }
 
 @export("hb_reply_at") pub fn reply_at(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: i64) -> bool {
     if !valid_epoch(epoch_ms) { return false }
-    deliver(handle, call, reject, json, .Some(epoch_ms))
+    provide { std.Unsafe } { provide { AtOnce } { deliver(handle, call, reject, json, .Some(epoch_ms)) } }
 }
 
-priv fn deliver(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: Option<i64>) -> bool {
+priv fn deliver(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
     let accepted = std.hot.try_with_box_mut<Run, bool>(handle) { mut run =>
         if json.len() > run.session.json_bytes { return false }
         let value = std.json.Value.parse_bytes(json) ?? return false
@@ -234,7 +249,7 @@ priv fn deliver(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: Opti
     accepted ?? false
 }
 
-priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool, value: std.json.Value, epoch_ms: Option<i64>) -> bool {
+priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool, value: std.json.Value, epoch_ms: Option<i64>) -> bool needs { Desk } {
     match owner {
         .Single(c) => session.reply(c, call, reject, value, epoch_ms, finish_once)
         .Prepared(id) => {

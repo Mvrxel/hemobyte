@@ -445,6 +445,86 @@ static void raised_limits(void) {
     CHECK(hb_release(h));
 }
 
+typedef struct { char log[256]; size_t len; } Ledger;
+
+/* Tools by index: later, price, deny, find, refuse, broken, huge. Only `later` waits for hb_next. */
+static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+    static uint8_t json[40]; /* Overwritten by each answer, so the library must have read the last one. */
+    static uint8_t huge[65537];
+    Ledger *ledger = (Ledger *)host;
+    if (ledger) ledger->len += snprintf(ledger->log + ledger->len, sizeof ledger->log - ledger->len, "%u%.*s ", tool, (int)len, args);
+    int n = snprintf((char *)json, sizeof json, "{\"tool\":%u,\"args\":%.*s}", tool, len < 9 ? (int)len : 4, len < 9 ? (const char *)args : "null");
+    switch (tool) {
+    case 1: return (hbc_Answer){hbc_AnswerKind_Return, json, n};
+    case 2: return (hbc_Answer){hbc_AnswerKind_Throw, json, n};
+    case 3: return (hbc_Answer){hbc_AnswerKind_Resolve, json, n};
+    case 4: return (hbc_Answer){hbc_AnswerKind_Reject, json, n};
+    case 5: return (hbc_Answer){hbc_AnswerKind_Return, json, 1};
+    case 6: memset(huge, ' ', sizeof huge); huge[0] = '1'; return (hbc_Answer){hbc_AnswerKind_Return, huge, sizeof huge};
+    default: return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
+    }
+}
+
+static void at_once(void) {
+    const char tools[] = "[\"later\",\"price\",\"deny\",\"find\",\"refuse\",\"broken\",\"huge\"]";
+    Ledger ledger = {0};
+    hbc_Profile p = hb_default_profile();
+    hbc_RunContext ctx = {.seed = 1, .answer = answer, .host = (uint8_t *)&ledger};
+
+    /* A returned value needs no await and a thrown one no promise. Promises are real ones. */
+    uint64_t h = hb_start_profile_with_context(BYTES("export default async () => { const a = price(1); let b; try { deny(2) } catch (e) { b = e }"
+        "const c = find(3), d = refuse(4); return [a, b, c instanceof Promise, d instanceof Promise,"
+        "await c.then(x => x.args), await d.catch(x => x.tool)] }"), BYTES("0"), BYTES(tools), &p, &ctx);
+    expect(h, hbc_Kind_Done, "", "[{\"tool\":1,\"args\":[1]},{\"tool\":2,\"args\":[2]},true,true,[3],4]");
+    CHECK(hb_release(h));
+    CHECK(!strcmp(ledger.log, "1[1] 2[2] 3[3] 4[4] "));
+
+    /* An answer at once overtakes a call in the queue. The function stays in place after a reply, for a prepared run too. */
+    const char mixed[] = "export async function run(x) { const a = later(x), b = price(x + 1); const c = await a;"
+                         "return [b.args, c, (await find(c)).args, await later(9)] }";
+    uint8_t task[512];
+    int n = snprintf((char *)task, sizeof task, "{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"%s\"}}", mixed);
+    hbc_Preparation prep = hb_prepare_task(task, n, BYTES(tools));
+    CHECK(prep.program);
+    for (int prepared = 0; prepared < 2; prepared++) {
+        memset(&ledger, 0, sizeof ledger);
+        h = prepared ? hb_start_prepared_with_context(prep.program, BYTES("5"), &ctx)
+                     : hb_start_task_with_context(task, n, BYTES("5"), BYTES(tools), &p.options, &ctx);
+        CHECK(!strcmp(ledger.log, "0[5] 1[6] "));
+        uint32_t call = expect(h, hbc_Kind_Call, "later", "[5]");
+        expect(h, hbc_Kind_Waiting, "", "");
+        CHECK(hb_reply(h, call, false, BYTES("7")));
+        CHECK(!strcmp(ledger.log, "0[5] 1[6] 3[7] 0[9] "));
+        call = expect(h, hbc_Kind_Call, "later", "[9]");
+        CHECK(hb_reply(h, call, false, BYTES("8")));
+        expect(h, hbc_Kind_Done, "", "[[6],7,[7],8]");
+        CHECK(hb_release(h));
+    }
+    CHECK(hb_release_program(prep.program));
+
+    /* No host pointer, bad JSON, and an answer that json_bytes does not allow. */
+    ctx.host = NULL;
+    const char bad[] = "export default () => [broken, huge].map(f => { try { return f() } catch (e) { return String(e) } })";
+    h = hb_start_profile_with_context(BYTES(bad), BYTES("0"), BYTES(tools), &p, &ctx);
+    expect(h, hbc_Kind_Done, "", "[\"TypeError: invalid tool answer\",\"TypeError: invalid tool answer\"]");
+    CHECK(hb_release(h));
+    p.json_bytes = 65537;
+    h = hb_start_profile_with_context(BYTES("export default () => huge()"), BYTES("0"), BYTES(tools), &p, &ctx);
+    expect(h, hbc_Kind_Done, "", "1");
+    CHECK(hb_release(h));
+
+    /* Answers count as calls, but none is ever pending. */
+    p.options.limits.max_calls = 20;
+    p.options.limits.pending_calls = 0;
+    const char many[] = "export default n => Promise.all(Array.from({length: n}, (_, i) => find(i))).then(a => a.length)";
+    h = hb_start_profile_with_context(BYTES(many), BYTES("20"), BYTES(tools), &p, &ctx);
+    expect(h, hbc_Kind_Done, "", "20");
+    CHECK(hb_release(h));
+    h = hb_start_profile_with_context(BYTES(many), BYTES("21"), BYTES(tools), &p, &ctx);
+    expect(h, hbc_Kind_Failed, "call_limit", "\"\"");
+    CHECK(hb_release(h));
+}
+
 static void preparation(void) {
     const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"requires\":{\"max_calls\":1},\"modules\":{"
         "\"a\":\"let n=0; export function run(x) { return [++n,x] }\"}}";
@@ -815,6 +895,7 @@ int main(void) {
     profile_data();
     profile_authority();
     raised_limits();
+    at_once();
     preparation();
     prepared_runs();
     exact_integers();
