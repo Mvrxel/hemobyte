@@ -1,5 +1,32 @@
 # Performance history
 
+## Speed phase round 2: 0.904×, and 1.005× as a release build
+
+`963e330` runs the 84 tuning workloads at 0.904× the speed of the faster reference (95% interval 0.898–0.907×), up from 0.750× for `ab0f925` in the same session. Peak memory is level at 1.68× the reference's, and 50 of the 84 are still slower.
+
+**Built with the [release command](../docs/release.md), `1299367` reaches 1.005× (1.000–1.010×)** with peak memory at 1.25×, slower on 47. That command adds a profile and a function order. The references use a profile too, but not yet the function order. No release build of `963e330` has been timed. The held-out set has not run since the baseline.
+
+| Group | Workloads | `ab0f925` | `1299367` | `963e330` | `1299367`, release build | Peak memory of `963e330` | Slower on |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `load` | 4 | 0.88× | 0.90× | 1.187× (1.141–1.196) | 1.01× | 1.73× | 2 |
+| `roots` | 3 | 2.97× | 2.93× | 2.986× (2.925–3.026) | 3.86× | 1.81× | 1 |
+| `control` | 1 | 1.60× | 1.89× | 1.883× (1.802–1.976) | 1.62× | 1.31× | 0 |
+| `micro` | 10 | 1.07× | 1.22× | 1.236× (1.207–1.246) | 1.29× | 1.51× | 3 |
+| `real` | 10 | 0.72× | 0.85× | 0.882× (0.870–0.897) | 1.00× | 1.76× | 8 |
+| `memory` | 1 | 0.44× | 0.45× | 0.462× (0.440–0.477) | 0.57× | 2.10× | 1 |
+| `octane` | 8 | 1.15× | 1.20× | 1.217× (1.200–1.237) | 1.28× | 1.58× | 1 |
+| `app` | 3 | 0.71× | 0.77× | 0.841× (0.812–0.850) | 0.91× | 1.67× | 3 |
+| `quickjs` | 15 | 0.58× | 0.66× | 0.720× (0.711–0.728) | 0.81× | 1.68× | 10 |
+| `everyday` | 23 | 0.53× | 0.62× | 0.662× (0.656–0.666) | 0.78× | 1.72× | 19 |
+| `code` | 6 | 0.85× | 0.98× | 1.026× (1.008–1.040) | 1.15× | 1.77× | 2 |
+| All | 84 | 0.750× | 0.848× | 0.904× (0.898–0.907) | 1.005× | 1.68× | 50 |
+
+The release build is not faster everywhere. On `1299367` it took over 5% longer than the ordinary build on `short-loop` (+17.1%), `mb-loops` (+8.8%), `crypto` (+7.8%) and `mb-array-rw` (+6.6%, with an interval that includes no change). All four stay ahead of both references.
+
+`typed-matrix` lost 3.8% and `string` 1.1% between `1299367` and `963e330`, over 31 timings. The widest gaps in `963e330` are `mb-bigint` at 0.24×, `mb-string-join` at 0.25×, and `string-case` and `object-shapes` at 0.37×. The best results are `plain-add` at 8.05×, `throw-add` at 7.81× and `int` at 2.40×.
+
+[Raw samples](speed-round2.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.42 at the start. In the file, `m-s10-main` has the engine of `ab0f925`, `m-prom` that of `1299367`, `m-image` that of `963e330`, and names ending in `-pgo` are release builds. `m-next`, `m-lit` and `m-loops` are steps in between. The repeat with 31 timings is not in it.
+
 ## Speed phase round 1: 0.749× the faster reference
 
 `ab0f925` runs the 84 tuning workloads at 0.749× the speed of the faster reference (95% interval 0.745–0.753×), up from 0.614× for `4a4e3c1` in the same session. Its peak memory is 1.68× the reference's, down from 2.65×. It is still slower on 60 of the 84.
