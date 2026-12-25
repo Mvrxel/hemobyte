@@ -76,3 +76,43 @@ test "TypedArray: same-kind copies preserve noncanonical NaN and negative zero b
         assert vm.eval(std.bytes.of_str(src), "bits", false)? == TRUE
     }
 }
+
+/// Reads and writes elements in a loop, where the interpreter does most of them itself, and does the same with a DataView.
+priv const ELEMENT_LOOPS: str = r#"
+((seed, rounds) => {
+    const pick = n => (seed = seed * 48271 % 2147483647) % n;
+    const kinds = [["Int8", 1], ["Uint8", 1], ["Uint8Clamped", 1], ["Int16", 2], ["Uint16", 2], ["Int32", 4], ["Uint32", 4], ["Float16", 2],
+        ["Float32", 4], ["Float64", 8], ["BigInt64", 8], ["BigUint64", 8]];
+    const values = [() => pick(600) - 300, () => pick(600) - 300, () => (pick(2147483647) - 1e9) * 4, () => pick(4000) / 8 - 250, () => -0, () => pick(2) ? NaN : -Number("x"),
+        () => pick(2) ? Infinity : -Infinity, () => 2 ** 64 + pick(99) * 4096, () => 2 ** 53 + pick(9) * 2, () => -(2 ** 63),
+        () => pick(9) / 1e300, () => "7", () => ({ valueOf: () => 5 }), () => undefined, () => true];
+    const clamp = v => { const x = +v, low = Math.floor(x), rest = x - low; return !(x > 0) ? 0 : x >= 255 ? 255 : low + (rest > .5 || rest === .5 && low % 2 ? 1 : 0) };
+    while (rounds-- > 0) {
+        const [name, width] = kinds[pick(kinds.length)], big = name.startsWith("Big"), from = width * pick(4);
+        const options = pick(3) ? undefined : { maxByteLength: width * 16 };
+        const mine = new ArrayBuffer(width * 12, options), twin = new ArrayBuffer(width * 12, options), view = new DataView(twin);
+        const list = new globalThis[name + "Array"](mine, from, pick(3) ? pick(9) : undefined), method = name === "Uint8Clamped" ? "Uint8" : name;
+        for (let i = 0; i < 40; i++) {
+            const at = pick(13) - 1, v = big ? BigInt(pick(2147483647) - 1e9) ** 3n : values[pick(values.length)](), inside = at >= 0 && at < list.length;
+            list[at] = v;
+            if (inside) view["set" + method](from + at * width, method === name ? v : clamp(v), true);
+            const right = inside ? view["get" + method](from + at * width, true) : undefined;
+            if (!Object.is(list[at], right)) return `${name} ${at} ${String(v)}: ${list[at]}, not ${right}`;
+            if (options && !mine.detached && pick(12) === 0) { const size = pick(width * 16 + 1); mine.resize(size); twin.resize(size) }
+            if (!mine.detached && pick(200) === 0) { mine.transfer(); twin.transfer() }
+        }
+        if (!mine.detached && new Uint8Array(mine).join() !== new Uint8Array(twin).join()) return `bytes of ${name}`;
+    }
+    return "agree";
+})"#
+
+test "elements that a loop reads and writes agree with a DataView" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits {})
+        let v = vm.eval(std.bytes.of_str("$ELEMENT_LOOPS(${t.uint_span(1, 2147483646)}, 60)"), "elements.js", false)?
+        let bytes = std.bytes.Bytes.new()
+        vm.text(v).push_utf8(mut bytes)
+        std.test.assert_eq("result", bytes.to_str() ?? "?", "agree")
+    }
+}
