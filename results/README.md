@@ -1,5 +1,28 @@
 # Performance history
 
+## Code mode, second round: 1.29× through the C API, 1.39× through the Blood API
+
+**A waiting VM now takes less memory than in QuickJS, and `logs` beats both references through every API.** `74fb465` adds BigInts, Maps, the host limits and two memory steps to `3853d12`. All builds were timed again in one session, with the [method](../docs/benchmark.md#code-mode-agents-scripts-through-the-embedding-api) of the first round.
+
+| Host | `4767035` | `1d88bf7` | `74fb465` | Slower on | Peak memory |
+|---|---:|---:|---:|---|---:|
+| C API as documented | 1.07× | 1.16× (1.14–1.18) | 1.18× (1.14–1.20) | `triage`, `products`, `search`, `pivot` | 1.78× |
+| C API with LTO and a profile | 1.14× | 1.25× (1.22–1.27) | 1.29× (1.26–1.31) | `products`, `pivot` | 1.66× |
+| Blood API | 1.33× | 1.34× (1.31–1.36) | 1.39× (1.36–1.41) | `products`, `pivot` | 1.61× |
+
+The six held-out scripts give 1.59×, 1.79× and 1.93×. One of them is slower than the reference through the C API as documented.
+
+| Per VM, C API as documented | Better reference | `1d88bf7` | `74fb465` |
+|---|---:|---:|---:|
+| Waiting for a tool, kB | 167 | 261 | **164** |
+| Holding a tool's reply, kB | 267 | 394 | 290 |
+| A fresh VM that runs `1 + 1`, µs | 67 | 12.1 | 9.3 |
+| The same from a prepared program, µs | | 25.5 | 11.9 |
+
+**The goal is still open.** `products` and `pivot` lose in every host, and the process as a whole needs over 1.5 times the reference's memory. Through the C API the first VM of a process still runs at only 0.64× to 0.73× the reference's speed, and its time varies by 20% to 40% between processes. The checks under limits were not repeated.
+
+[Raw samples](codemode-round2.json.gz) name the engines by commit. They have 2 warmups and 15 interleaved timings per script and engine. The machine reported a load of 0.89 at the start. [A second session](codemode-prepared-round2.json.gz) has the prepared programs, marked `kept`.
+
 ## Code mode, first round: 1.26× through the C API, 1.36× through the Blood API
 
 **Over 12 short agent scripts, hemobyte runs at 1.26× (95% interval 1.24–1.28) the speed of the faster of QuickJS and QuickJS-NG** when a host embeds it through the C library, built with LTO and a profile. Through the Blood API it is 1.36× (1.34–1.38). Each script runs once in a new VM inside one host process, awaits recorded tools and reshapes their JSON. [Benchmarks](../docs/benchmark.md#code-mode-agents-scripts-through-the-embedding-api) has the method.
@@ -74,7 +97,18 @@ Three workloads got slower without running more instructions, which points to wh
 
 **The native tier needs about 1 MiB more than the interpreter in every process**, where QuickJS takes 3 to 5 MiB in all. With 0.2 MiB less it would meet the limit of 1.5×.
 
-[Raw samples](codemode-round1.json.gz) have 2 warmups and 15 interleaved timings per script and engine, with no wrong answer. `before` is `2586bb7`, `now` is `4767035` and `cand` is `3853d12`, whose LTO build reuses the profile of `4767035`. An [earlier session](codemode-start.json.gz) timed `2586bb7` alone. [The samples of the 84 workloads](speed-round10.json.gz) have 15 timings each. There, `m-shell-2002` and `m-native-2002` are `2002009`, `r38-shell` and `r38-native` have the engine of `4767035`, and `r38-13a` is the native tier with only the step for evaluated code. [The session with `1d88bf7`](speed-round11.json.gz) names the engines by commit. The held-out samples stay out of the repository.
+### Limits and less memory: 1.452× and 2.313×
+
+| Build | `1d88bf7` | `74fb465` | Change | Slower on | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| Interpreter, `shell.main` | 1.444× (1.434–1.449) | 1.452× (1.439–1.459) | 1.005 (0.999–1.013) | 10 | 1.27× |
+| Native tier, `native.main` | 2.309× (2.288–2.319) | 2.313× (2.299–2.324) | 1.002 (0.997–1.011) | 2 | 1.479× |
+
+**The native tier is back under the memory limit of 1.5×.** The plain loops above are still slow: against `4767035`, `short-loop` takes 12.2% longer, `crypto` 10.3%, `mb-iterate` 6.5%, `typed-array` 6.2% and `typed-sha256` 5.3%. Most of it comes from where the code lies in memory. A block that many instructions share now crosses a 64-byte line.
+
+In the native tier `generators` read 8.4% slower than `1d88bf7` (1.8% to 17.1%) and `compile` 5.5% (0.7% to 11.1%). Neither has been repeated yet.
+
+[Raw samples](codemode-round1.json.gz) have 2 warmups and 15 interleaved timings per script and engine, with no wrong answer. `before` is `2586bb7`, `now` is `4767035` and `cand` is `3853d12`, whose LTO build reuses the profile of `4767035`. An [earlier session](codemode-start.json.gz) timed `2586bb7` alone. [The samples of the 84 workloads](speed-round10.json.gz) have 15 timings each. There, `m-shell-2002` and `m-native-2002` are `2002009`, `r38-shell` and `r38-native` have the engine of `4767035`, and `r38-13a` is the native tier with only the step for evaluated code. The sessions with [`1d88bf7`](speed-round11.json.gz) and [`74fb465`](speed-round12.json.gz) name the engines by commit. The builds called `74fb465` were made from the same engine sources before its docs were committed. The held-out samples stay out of the repository.
 
 ## Speed phase checkpoint after ten hours: 2.234× with machine code, 1.415× without
 
