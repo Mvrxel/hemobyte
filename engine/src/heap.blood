@@ -93,6 +93,9 @@ pub struct Heap {
     // The strings of one Latin1 unit, and from SMALL_INTS on of 0 to 99, that were made since the last collection began, or
     // UNDEF. Not roots.
     units: Vec<Value> = Vec.filled(356u64, UNDEF)
+    spare: u64 = 0             // the part of bytes in buffers that the slots of dead strings keep
+    kept_from: u64 = 0         // the free slots of strings before this one have no buffer
+    old_strs: u64 = 0          // how many strings the last collection left
     turns: u64 = 0             // collections begun so far. What it freed can have its id reused.
     evicted: bool = false      // the last collection found no room for them
     lifted: u64 = std.u64.MAX  // the limit from before Vm.error lifted it, which text of ropes still has to respect
@@ -131,6 +134,11 @@ pub const MAX_TEXT: u64 = 1073741823u64
 const FLAT_JOIN: u64 = 64u64
 const INDEX_BIT: u32 = 0x8000_0000u32
 const SMALL_INTS: u64 = 256u64
+/// The buffer of a dead string of up to KEPT_TEXT bytes stays in its slot for the next string there, in as many slots as
+/// strings were made since the last collection, while at most SPARE_BYTES and a 64th of the limit are kept. Freeing and
+/// allocating such buffers took longer than filling them.
+const KEPT_TEXT: u64 = 56u64
+const SPARE_BYTES: u64 = 786432u64
 /// Bytes to allocate before the first collection and at least between later ones. With few survivors, 1 MiB beat
 /// 8 and 32 MiB in a synthetic loop on a CPU with 1.3 MiB of L2 cache. Provisional until measured in the whole VM.
 const MIN_GROWTH: u64 = 1048576u64
@@ -215,12 +223,21 @@ fn Slots.put<T: std.Storable>(mut s: Slots, mut items: Vec<T>, color: u8, move x
 /// Account for n bytes. Fails past the limit and changes nothing.
 @inline
 pub fn Heap.charge(mut h: Heap, n: u64) fails { Full } {
-    if !h.fits(n) { fail Full {} }
+    if !h.fits(n) && !h.fits_without_spare(n) { fail Full {} }
     h.bytes += n
 }
 
 /// Whether charging n bytes would succeed.
 @inline pub fn Heap.fits(h: Heap, n: u64) -> bool { h.bytes <= h.limit && n <= h.limit - h.bytes }
+/// Free the buffers of dead strings. Whether charging n bytes would succeed then.
+@cold
+fn Heap.fits_without_spare(mut h: Heap, n: u64) -> bool {
+    if h.spare == 0u64 { return false }
+    for id in h.marks.strs.free { h.texts[id.to_u64()] = Text.Latin1([]) }
+    h.bytes -= h.spare
+    h.spare = 0u64
+    h.fits(n)
+}
 /// Bytes of a loaded script. The caller has checked that they fit. Collections keep them until drop_code_bytes.
 fn Heap.add_code_bytes(mut h: Heap, n: u64) { h.bytes += n; h.code_bytes += n }
 fn Heap.drop_code_bytes(mut h: Heap, n: u64) { h.bytes -= n; h.code_bytes -= n; h.schedule() }
@@ -235,7 +252,41 @@ pub fn Heap.add_text(mut h: Heap, move t: Text) -> Value fails { Full } {
     h.put_str(move t, Str { len: len.to_u32(), left: NO_ID, right: NO_ID, key: 0u32 })
 }
 
+/// An empty buffer for the n bytes of the next string: the one that its slot kept, unless a new one would be larger or
+/// smaller. New ones have at least 24 bytes. Looking at more slots than that one cost more than it saved.
+fn Heap.buffer(mut h: Heap, n: u64) -> Vec<u8> {
+    let free = h.marks.strs.free.len()
+    if free > 0u64 && n <= KEPT_TEXT {
+        let slot = h.marks.strs.free[free - 1u64].to_u64()
+        if h.texts[slot] is .Latin1(old) && old.cap() >= n && (n > 24u64 || old.cap() <= 24u64) {
+            h.bytes -= old.cap()
+            h.spare -= old.cap()
+            if std.mem.replace(mut h.texts[slot], Text.Latin1([])) is .Latin1(kept) { kept.clear(); return move kept }
+        }
+    }
+    Vec.with_capacity(n)
+}
+/// The string of these Latin1 units.
+fn Heap.short_text(mut h: Heap, units: [u8]) -> Value fails { Full } {
+    let bytes = h.buffer(units.len())
+    bytes.push_bytes(units)
+    h.add_text(.Latin1(move bytes))?
+}
+/// The units from..to of string s. Precondition: s is flat and to is not past its end.
+fn Heap.part(mut h: Heap, s: Value, from: u64, to: u64) -> Value fails { Full } {
+    if from < to && h.flat(s) is .Latin1(_) {
+        let bytes = h.buffer(to - from)
+        if h.flat(s) is .Latin1(b) { bytes.push_bytes(b[from..to]) }
+        return h.add_text(.Latin1(move bytes))?
+    }
+    h.add_text(h.flat(s).slice(from, to))?
+}
 fn Heap.put_str(mut h: Heap, move t: Text, s: Str) -> Value {
+    if h.spare > 0u64 && h.marks.strs.free.len() > 0u64 {
+        let old = h.texts[h.marks.strs.free[h.marks.strs.free.len() - 1u64].to_u64()].heap_bytes()
+        h.bytes -= old
+        h.spare -= old
+    }
     let id = h.marks.strs.put(mut h.texts, h.marks.color, move t)
     if id.to_u64() == h.strs.len() { h.strs.push(s) } else { h.strs[id.to_u64()] = s }
     Value { raw: (TAG_STR << 48u64) | id.to_u64() }
@@ -261,8 +312,13 @@ pub fn Heap.join(mut h: Heap, a: Value, b: Value) -> Value fails { Full } {
     if n > MAX_TEXT { fail Full {} }
     if n <= FLAT_JOIN {
         // Strings this short are never ropes.
-        let t = h.texts[a.id().to_u64()].concat(h.texts[b.id().to_u64()])
-        return h.add_text(move t)?
+        let bytes = h.buffer(n)
+        if h.texts[a.id().to_u64()] is .Latin1(x) && h.texts[b.id().to_u64()] is .Latin1(y) {
+            bytes.push_bytes(x)
+            bytes.push_bytes(y)
+            return h.add_text(.Latin1(move bytes))?
+        }
+        return h.add_text(h.texts[a.id().to_u64()].concat(h.texts[b.id().to_u64()]))?
     }
     // Only the node is charged now, but a string that could never be flattened within the limit is refused.
     if h.bytes > h.limit || n > h.limit - h.bytes { fail Full {} }
@@ -283,43 +339,27 @@ pub fn Heap.unit_text(mut h: Heap, u: u16) -> Value fails { Full } {
 /// most FLAT_JOIN units, so none is a rope.
 fn Heap.join_short(mut h: Heap, vs: [Value]) -> Value fails { Full } {
     if vs.len() == 1u64 { return if vs[0u64].is_str() { vs[0u64] } else { h.int_text(vs[0u64].as_int())? } }
-    if joined_latin1(h.texts, vs) is .Some(bytes) {
-        return if bytes.len() == 1u64 { h.unit_text(bytes[0u64].to_u16())? } else { h.add_text(.Latin1(move bytes))? }
-    }
     let n: u64 = 0
-    for v in vs { n += if v.is_int() { int_width(v.as_int()) } else { h.text_len(v) } }
-    h.add_text(h.join_wide(vs, n))?
-}
-/// The bytes that join_short makes, or None when a string has wider units.
-fn joined_latin1(texts: [Text], vs: [Value]) -> Option<Vec<u8>> {
-    let n: u64 = 0
+    let wide = false
     for v in vs {
         if v.is_int() { n += int_width(v.as_int()) }
-        else if texts[v.id().to_u64()] is .Latin1(b) { n += b.len() } else { return .None }
+        else if h.texts[v.id().to_u64()] is .Latin1(b) { n += b.len() } else { n += h.text_len(v); wide = true }
     }
-    let bytes: Vec<u8> = Vec.filled(n, 0u8)
-    let at: u64 = 0
+    if wide { return h.add_text(h.join_wide(vs, n))? }
+    let bytes = h.buffer(n)
     for v in vs {
-        let end = at
-        if v.is_int() {
-            end += int_width(v.as_int())
-            write_int(mut bytes, end, v.as_int())
-        } else if texts[v.id().to_u64()] is .Latin1(b) {
-            end += b.len()
-            if b.len() == 1u64 { bytes[at] = b[0u64] } else { bytes.copy_from_slice(at, b, 0u64, b.len()) }
-        }
-        at = end
+        if v.is_int() { push_int(mut bytes, v.as_int()) }
+        else if h.texts[v.id().to_u64()] is .Latin1(b) { if b.len() == 1u64 { bytes.push(b[0u64]) } else { bytes.push_bytes(b) } }
     }
-    .Some(move bytes)
+    if n == 1u64 { h.unit_text(bytes[0u64].to_u16())? } else { h.add_text(.Latin1(move bytes))? }
 }
 /// The string of an integer. Those of one or two digits are shared like the strings of one unit.
 fn Heap.int_text(mut h: Heap, n: i32) -> Value fails { Full } {
     if n >= 0i32 && n < 10i32 { return h.unit_text(48u16 + n.to_u16())? }
     let i = if n >= 0i32 && n < 100i32 { SMALL_INTS + n.to_u64() } else { 0u64 }
     if i != 0u64 && h.units[i] != UNDEF { return h.units[i] }
-    let width = int_width(n)
-    let bytes: Vec<u8> = Vec.filled(width, 0u8)
-    write_int(mut bytes, width, n)
+    let bytes = h.buffer(int_width(n))
+    push_int(mut bytes, n)
     let v = h.add_text(.Latin1(move bytes))?
     if i != 0u64 { h.units[i] = v }
     v
@@ -328,9 +368,8 @@ fn Heap.join_wide(h: Heap, vs: [Value], n: u64) -> Text {
     let units: Vec<u16> = Vec.with_capacity(n)
     for v in vs {
         if v.is_int() {
-            let width = int_width(v.as_int())
-            let digits: Vec<u8> = Vec.filled(width, 0u8)
-            write_int(mut digits, width, v.as_int())
+            let digits: Vec<u8> = []
+            push_int(mut digits, v.as_int())
             append_latin1(mut units, digits)
         } else {
             match h.texts[v.id().to_u64()] { .Latin1(b) => append_latin1(mut units, b), .Utf16(u) => append_units(mut units, u) }
@@ -345,17 +384,19 @@ fn int_width(n: i32) -> u64 {
     while rest >= 10u32 { rest /= 10u32; w += 1u64 }
     w
 }
-/// Write n in decimal so that it ends before to[end].
-fn write_int(mut to: Vec<u8>, end: u64, n: i32) {
+/// Append n in decimal.
+fn push_int(mut to: Vec<u8>, n: i32) {
+    let digits: [u8; 11] = [0u8; 11]
     let rest = n.unsigned_abs()
-    let at = end
+    let at: u64 = 11
     loop {
         at -= 1u64
-        to[at] = '0' + (rest % 10u32).to_u8()
+        digits[at] = '0' + (rest % 10u32).to_u8()
         rest /= 10u32
         if rest == 0u32 { break }
     }
-    if n < 0i32 { to[at - 1u64] = '-' }
+    if n < 0i32 { at -= 1u64; digits[at] = '-' }
+    to.push_bytes(digits[at..11u64])
 }
 
 /// Precondition: is_str. Flattens a rope first. To read two strings at once, call this on each and then use Heap.flat.
@@ -924,6 +965,7 @@ pub fn Heap.finish(mut h: Heap, codes: [Code], realms: [Realm], modules: [Module
     bytes += (h.proto_shapes.len() + h.transitions.len() + h.symbols.text.len() + h.symbols.registry.len()) * MAP_BYTES
     h.bytes = bytes
     h.schedule()
+    h.bytes += h.spare
 }
 
 /// After tracing: keep the lent texts if `bytes`, which includes them, is within the limit. Otherwise the strings are ropes
@@ -1193,7 +1235,22 @@ fn Heap.sweep(mut h: Heap) {
             h.objs[i] = move Obj { shape: NO_ID, data: NO_ID, class: .Object, flags: 0u8, slots: [] }
         }
     }
-    for i in 0u64..h.strs.len() { if h.marks.strs.reap(i, color, stress) { h.texts[i] = Text.Latin1([]) } }
+    let old = std.num.min(h.kept_from, h.marks.strs.free.len())
+    let made = h.strs.len() - h.marks.strs.free.len() - h.old_strs
+    for i in 0u64..h.strs.len() { if h.marks.strs.reap(i, color, stress) && stress { h.texts[i] = Text.Latin1([]) } }
+    // New strings take the last free slots first, so those are the ones to keep buffers in.
+    let free = h.marks.strs.free.len()
+    let from = std.num.max(old, free - std.num.min(made, free))
+    for at in old..from { h.texts[h.marks.strs.free[at].to_u64()] = Text.Latin1([]) }
+    h.spare = 0u64
+    let most = std.num.min(SPARE_BYTES, h.limit / 64u64)
+    for back in 1u64..=free - from {
+        let slot = h.marks.strs.free[free - back].to_u64()
+        let size = h.texts[slot].heap_bytes()
+        if size <= KEPT_TEXT && h.spare + size <= most && h.texts[slot] is .Latin1(_) { h.spare += size } else { h.texts[slot] = Text.Latin1([]) }
+    }
+    h.kept_from = from
+    h.old_strs = h.strs.len() - free
     for i in 0u64..h.cells.len() { let _ = h.marks.cells.reap(i, color, stress) }
     for i in 0u64..h.pairs.len() { let _ = h.marks.pairs.reap(i, color, stress) }
     for i in 0u64..h.bigs.len() { if h.marks.bigs.reap(i, color, stress) { h.bigs[i] = std.bigint.BigInt.zero() } }

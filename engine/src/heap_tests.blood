@@ -11,6 +11,30 @@ priv fn units(mut h: Heap, v: Value) -> Vec<u16> {
 priv fn base() -> u64 { Heap.new(0u64).bytes }
 priv fn plain(cells: Vec<u32>) -> Func { Func { code: 3u32, native: 0u16, realm: 0u16, cells: cells.clone(), this: UNDEF, target: UNDEF, bound: [], home: UNDEF } }
 
+test "charge frees the buffers of dead strings before it refuses" {
+    let h = Heap.new(4_000_000u64)
+    let texts = [text(mut h, "a string")?, text(mut h, "and another one")?]
+    // How large a buffer is depends on the allocator.
+    let buffers = h.flat(texts[0u64]).heap_bytes() + h.flat(texts[1u64]).heap_bytes()
+    collect_keeping(mut h, [])
+    assert !h.is_live(texts[0u64]) && buffers >= 23u64 && h.spare == buffers
+    let room = h.limit - h.bytes
+    h.charge(room + buffers)?
+    assert h.spare == 0u64 && h.bytes == h.limit && (try h.charge(1u64)).is_err()
+}
+
+test "a collection keeps the buffers of as many dead strings as were made since the last one" {
+    let h = Heap.new(100_000_000u64)
+    for _ in 1u32..100u32 { let _ = text(mut h, "a string")? }
+    let last = text(mut h, "a string")?
+    let buffer = h.flat(last).heap_bytes()
+    collect_keeping(mut h, [])
+    assert buffer >= 8u64 && h.spare == buffer * 100u64
+    for _ in 0u32..3u32 { let _ = text(mut h, "a string")? }
+    collect_keeping(mut h, [])
+    assert h.spare == buffer * 3u64 && buffers_of_dead(h) == buffer * 3u64
+}
+
 test "charge accepts the last byte, refuses the next and changes nothing" {
     let h = Heap.new(base() + 100u64)
     h.charge(60u64)?
@@ -188,7 +212,14 @@ test "a refused allocation leaves every table paired up" {
 
 priv fn transition(from: u32, flags: u64) -> u64 { (from.to_u64() << 36u64) | (flags << 32u64) | K_LENGTH.raw.to_u64() }
 
-priv fn collect(mut h: Heap, roots: Vec<Value>) { h.begin(); h.mark_all(roots); h.finish([], [], []) }
+priv fn collect_keeping(mut h: Heap, roots: Vec<Value>) { h.begin(); h.mark_all(roots); h.finish([], [], []) }
+priv fn buffers_of_dead(h: Heap) -> u64 {
+    let n: u64 = 0
+    for id in h.marks.strs.free { n += h.texts[id.to_u64()].heap_bytes() }
+    n
+}
+/// And without the buffers that dead strings leave, so that bytes are what the survivors cost.
+priv fn collect(mut h: Heap, roots: Vec<Value>) { collect_keeping(mut h, roots); let _ = h.fits_without_spare(0u64) }
 priv fn link(mut h: Heap, from: Value, to: Value) { h.objs[from.id().to_u64()].slots.push(to) }
 
 /// One object that reaches a string, a rope, an array, a function, a cell and an accessor pair, and is reached back from each.
@@ -367,6 +398,54 @@ priv fn check_join_short(mut g: std.Tape) fails { Full } {
 test "joining short strings and integers at once agrees with joining them in pairs" (seed: u64) {
     let g = std.tape.fresh(seed)
     for _ in 0u32..60u32 { check_join_short(mut g)? }
+}
+
+test "collect: a string made in the buffer of a dead one has its own units, and so has every other" (seed: u64) {
+    let g = std.tape.fresh(seed)
+    let h = Heap.new(0u64)
+    let live: Vec<Value> = []
+    let right: Vec<Vec<u16>> = []
+    for _ in 0u32..400u32 {
+        let what = g.pick(12u64)
+        if what == 0u64 {
+            let i: u64 = 0
+            while i < live.len() {
+                if g.pick(2u64) == 0u64 { let _ = live.swap_remove(i)?; let _ = right.swap_remove(i)? } else { i += 1u64 }
+            }
+            collect_keeping(mut h, live)
+            assert h.spare == buffers_of_dead(h)
+            for i in 0u64..live.len() { assert units(mut h, live[i]) == right[i] }
+        } else if what < 5u64 || live.is_empty() {
+            let size = std.num.min(draw_size(mut g), FLAT_JOIN)
+            let u = draw_units(mut g, size)
+            live.push(h.add_text(Text.compact(u.clone()))?)
+            right.push(move u)
+        } else if what < 9u64 {
+            let i = g.pick(live.len())
+            let j = g.pick(live.len())
+            let n = g.pick(200000u64).to_i32() - 100000i32
+            if right[i].len() + right[j].len() > FLAT_JOIN { continue }
+            let u = right[i].clone()
+            for d in std.bytes.of_str("$n") { u.push(d.to_u16()) }
+            u.append_copy(right[j])
+            live.push(h.join_short([live[i], Value.int(n), live[j]])?)
+            right.push(move u)
+        } else {
+            let i = g.pick(live.len())
+            let from = g.pick(right[i].len() + 1u64)
+            let to = from + g.pick(right[i].len() - from + 1u64)
+            live.push(h.part(live[i], from, to)?)
+            right.push(right[i][from..to].to_vec())
+        }
+    }
+    assert h.spare == buffers_of_dead(h)
+    collect_keeping(mut h, live)
+    for i in 0u64..live.len() { assert units(mut h, live[i]) == right[i] }
+    // What is counted goes back to what the live ones cost, and the buffers count until then.
+    let kept = h.spare
+    let charged = h.bytes
+    collect(mut h, live)
+    assert h.bytes == charged - kept && h.spare == 0u64
 }
 
 test "collect: a rope read without room is a rope again, unless its text fits by then" {
