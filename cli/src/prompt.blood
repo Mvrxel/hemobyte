@@ -1,0 +1,252 @@
+/// The interactive prompt. QuickJS's line editor runs as a script, and the event loop evaluates what it reads. A task reads
+/// standard input, so that Ctrl-C can stop a script that is running.
+namespace shell
+
+const INSPECT: u32 = 150
+priv const EVALUATE: u32 = 151
+const CLOSE_PROMPT: u32 = 152
+
+/// What `--std` runs. The prompt has both names too, as in QuickJS.
+const STD_GLOBALS: str = "import * as std from 'std';\nimport * as os from 'os';\nglobalThis.std = std;\nglobalThis.os = os;\n"
+
+// The functions that the line editor returns.
+priv const ON_KEYS: u64 = 0
+priv const ON_END: u64 = 1
+priv const ON_PROMISE: u64 = 2
+priv const ON_ERROR: u64 = 3
+
+/// Quiet: there is no prompt, now or any more, but a rejected promise that nobody handles is still no error.
+@derive(Copy, Eq)
+enum Stage { Off, Quiet, Wanted, Open }
+priv struct PromptState { stage: Stage = .Off, editor: Vec<hb.Handle> = [], command: Option<Vec<u8>> = .None }
+
+struct Prompt { state: std.sync.Mutex<PromptState> }
+fn Prompt.stage(s: Prompt) -> Stage { s.state.with { mut p => p.stage } }
+fn Prompt.set_stage(s: Prompt, stage: Stage) { s.state.with { mut p => p.stage = stage } }
+fn Prompt.editor(s: Prompt, i: u64) -> hb.Handle { s.state.with { mut p => p.editor[i].clone() } }
+fn Prompt.open(s: Prompt, editor: [hb.Handle]) { s.state.with { mut p => p.stage = .Open; p.editor = editor.to_vec() } }
+fn Prompt.has_command(s: Prompt) -> bool { s.state.with { mut p => p.command.is_some() } }
+fn Prompt.command(s: Prompt, next: Option<Vec<u8>>) -> Option<Vec<u8>> { s.state.with { mut p => std.mem.replace(mut p.command, next.clone()) } }
+
+priv struct Typed { bytes: Vec<u8> = [], ended: bool = false, idle: bool = false }
+priv const TYPED_LIMIT: u64 = 65536
+
+/// What the reading task leaves for the event loop.
+struct Keyboard { typed: std.sync.Mutex<Typed>, interrupted: std.sync.Atomic<bool> }
+/// While a script runs, Ctrl-C at a terminal stops it, and what was typed before that is dropped, as a terminal does.
+/// At the prompt it is a key like any other. Returns false when there is enough for now.
+fn Keyboard.add(s: Keyboard, bytes: [u8], ended: bool, terminal: bool) -> bool {
+    s.typed.with { mut t =>
+        let from = 0u64
+        if terminal && !t.idle {
+            for i in 0..bytes.len() { if bytes[i] == 3 { from = i + 1 } }
+            if from != 0 { t.bytes.clear(); s.interrupted.store(true, .Release) }
+        }
+        for b in bytes[from..] { t.bytes.push(b) }
+        if ended { t.ended = true }
+        t.bytes.len() < TYPED_LIMIT
+    }
+}
+fn Keyboard.take(s: Keyboard) -> Vec<u8> { s.typed.with { mut t => std.mem.take(mut t.bytes) } }
+fn Keyboard.ended(s: Keyboard) -> bool { s.typed.with { mut t => t.ended && t.bytes.is_empty() } }
+fn Keyboard.has_room(s: Keyboard) -> bool { s.typed.with { mut t => t.bytes.len() < TYPED_LIMIT } }
+/// A Ctrl-C that found nothing to stop is a key after all.
+fn Keyboard.set_idle(s: Keyboard, idle: bool) {
+    s.typed.with { mut t =>
+        t.idle = idle
+        if idle && s.interrupted.load(.Acquire) { let _ = try t.bytes.insert(0, 3); s.interrupted.store(false, .Release) }
+    }
+}
+fn Keyboard.interrupted(s: Keyboard) -> bool { s.interrupted.load(.Acquire) }
+fn Keyboard.forget_interrupt(s: Keyboard) { s.interrupted.store(false, .Release) }
+
+priv fn read_keys(terminal: bool, done: std.tasks.CancelToken) needs { Process, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } {
+    let bytes = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let poller = std.sys.Poll.open() catch { _ => { Process.add_keys([], true, terminal); return } }
+    // There is no waiting for a regular file. Reading one never blocks.
+    let waits = (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))).is_ok()
+    while !done.is_cancelled() {
+        if waits && (std.sys.Poll.wait(mut poller, mut events, .None) catch { _ => 0u64 }) == 0 { continue }
+        bytes.clear()
+        let n = std.sys.Stdio.read_in_max(mut bytes, 4096) catch { _ => 0u64 }
+        let room = Process.add_keys(bytes.view_of(), n == 0, terminal)
+        if n == 0 { break }
+        while !room && !done.wait_timeout(5_000_000) { room = Process.keys_have_room() }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Every key arrives at once and unseen, Ctrl-C too. Returns the mode to put back.
+priv fn edit_mode() -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let before = std.sys.Tty.raw_mode(fd) catch { _ => return .None }
+    // Raw mode also stops the terminal from returning to the first column after a line feed, and scripts print those. So
+    // read the mode back and set OPOST, the lowest bit of the output flags.
+    if (try std.sys.Tty.raw_mode(fd)) is .Ok(now) {
+        let raw = now
+        match std.os.target() {
+            .Linux => { raw.words[0] = raw.words[0] | 0x1_0000_0000 }
+            .MacOs => { raw.words[1] = raw.words[1] | 1 }
+            _ => {}
+        }
+        let _ = try std.sys.Tty.restore(fd, raw)
+    }
+    .Some(before)
+}
+priv fn leave_edit_mode(before: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let _ = try std.sys.Tty.restore(fd, before)
+    let _ = std.os.into_raw(move fd)
+}
+priv fn columns() -> i32 needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let size = std.sys.Tty.winsize(fd) catch { _ => return 80 }
+    if size.cols == 0 { 80 } else { size.cols.to_i32() }
+}
+
+/// Open the prompt and go on with the event loop until it closes and nothing is left to do.
+fn run_prompt(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Tier, Shell, std.sys.Clock, std.sys.Stdio, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Tty, std.sys.Poll } fails { hb.EvalError } {
+    let terminal = std.sys.Stdio.is_tty(0)
+    let before = if terminal { edit_mode() } else { Option<std.sys.TtyMode>.None }
+    defer { if before is .Some(mode) { leave_edit_mode(mode) } }
+    let width = if terminal { columns() } else { 80 }
+    vm.limits.interruptible = true
+    // Ctrl-C stops one script. The timers, sleeps and reactions of others go on.
+    vm.limits.halt_ends_turn = false
+    vm.heap.limit = vm.heap.limit.saturating_add(EDITOR_ROOM)
+    scope {
+        let done = std.tasks.scope_token()
+        let keys = fork { read_keys(terminal, done) }
+        let outcome = try {
+            open_prompt(mut vm, width)?
+            run_parent(mut vm, name, module)?
+        }
+        done.cancel()
+        std.tasks.Task.join_ok(move keys)
+        outcome?
+    }
+}
+
+priv fn halted(s: hb.Stop) -> hb.EvalError { match s { .Throw(v) => .Thrown(v), .Halt(h) => .Halted(h) } }
+
+priv fn open_prompt(mut vm: hb.Vm, width: i32) needs { hb.Host, Shell } fails { hb.EvalError } {
+    let steps = std.mem.replace(mut vm.limits.steps, 0u64)
+    let mark = vm.roots.len()
+    defer { vm.limits.steps = steps; vm.roots.truncate(mark) }
+    let _ = vm.eval(std.bytes.of_str(STD_GLOBALS), "<prompt>", true)?
+    let start = vm.eval(std.bytes.of_str(PROMPT_SCRIPT), "<prompt>", false)?
+    try {
+        vm.root(start)
+        let host = vm.new_object(.Object, vm.protos.object)?
+        vm.root(host)
+        vm.constant(host, "width", hb.Value.int(width), hb.PF_DATA)?
+        for (name, length, id) in [("inspect", 1u32, INSPECT), ("evaluate", 1u32, EVALUATE), ("close", 0u32, CLOSE_PROMPT)] {
+            let f = vm.host_value(name, length, id)?
+            vm.constant(host, name, f, hb.PF_DATA)?
+        }
+        let global = vm.global_object
+        let args: Vec<hb.Value> = [global]
+        for name in ["std", "os"] {
+            let k = vm.key_of_text(.Latin1(std.bytes.of_str(name)))?
+            args.push(vm.get(global, k)?)
+        }
+        args.push(host)
+        let made = vm.enter(start, hb.UNDEF, args)?
+        vm.root(made)
+        let editor: Vec<hb.Handle> = []
+        for i in 0u64..4 {
+            let f = vm.heap.arrays[vm.heap.objs[made.id().to_u64()].data.to_u64()][i]
+            editor.push(vm.heap.retain(f) catch { _ => fail vm.error(.Internal, "out of memory") })
+        }
+        Shell.open_prompt(editor)
+    } catch { s => fail halted(s) }
+}
+
+fn prompt_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Shell } fails { hb.Stop } {
+    let arg = vm.arg(c, 0)
+    if id == INSPECT {
+        let text = vm.inspect(arg)
+        return vm.new_text(hb.Text.from_utf8(std.bytes.of_str(text)) catch { _ => fail hb.Stop.Halt(.Internal) })?
+    }
+    if id == EVALUATE {
+        let source = std.bytes.Bytes.new()
+        vm.text(arg).push_utf8(mut source)
+        let _ = Shell.prompt_command(.Some(std.bytes.Bytes.into_vec(move source)))
+    } else { Shell.set_prompt(.Quiet) }
+    hb.UNDEF
+}
+
+/// Call a function of the line editor. It takes nothing from the steps that scripts may run.
+priv fn call_editor(mut vm: hb.Vm, which: u64, args: [hb.Value]) needs { hb.Host, Shell, std.sys.Stdio } fails { hb.EvalError } {
+    let f = vm.heap.held(Shell.prompt_editor(which)) catch { _ => fail hb.EvalError.Halted(.Internal) }
+    let fuel = std.mem.replace(mut vm.fuel, std.u64.MAX)
+    let result = try vm.enter(f, hb.UNDEF, args)
+    vm.fuel = fuel
+    match result {
+        .Err(.Halt(h)) => fail hb.EvalError.Halted(h)
+        // Only a script that changed what the editor uses, or filled the memory, gets here.
+        .Err(.Throw(v)) => std.sys.Stdio.eprintln(vm.describe(.Thrown(v)))
+        .Ok(_) => {}
+    }
+}
+
+/// Beyond --memory-limit, so that the line editor and its reactions still work when commands have used all of that.
+priv const EDITOR_ROOM: u64 = 4194304
+/// What a command may always use, so that it can let go of what fills the memory.
+priv const COMMAND_ROOM: u64 = 65536
+
+priv fn run_command(mut vm: hb.Vm, move source: Vec<u8>) -> hb.Value needs { hb.Host } fails { hb.EvalError } {
+    let limit = vm.heap.limit
+    defer { vm.heap.limit = limit }
+    vm.heap.limit = std.num.max(limit - EDITOR_ROOM, std.num.min(vm.heap.bytes + COMMAND_ROOM, limit))
+    vm.eval_as(move source, "<evalScript>", hb.Goal { awaits: true })?
+}
+
+/// Evaluate a command or handle keys. Returns false when there is neither.
+fn prompt_event(mut vm: hb.Vm) -> bool needs { hb.Host, Shell, Process, std.sys.Stdio } fails { hb.EvalError } {
+    if Shell.prompt_command(.None) is .Some(source) {
+        match try run_command(mut vm, move source) {
+            .Ok(promise) => call_editor(mut vm, ON_PROMISE, [promise])?
+            .Err(e) => show_error(mut vm, e)?
+        }
+        refuel(mut vm)
+        return true
+    }
+    if Shell.prompt() != .Open { return false }
+    // From here on Ctrl-C is a key, until the event loop runs scripts again.
+    Process.await_keys(true)
+    let bytes = Process.take_keys()
+    if !bytes.is_empty() {
+        let text = vm.new_text(.Latin1(bytes)) catch { s => fail halted(s) }
+        call_editor(mut vm, ON_KEYS, [text])?
+        return true
+    }
+    if !Process.keys_ended() { return false }
+    // The editor closes the prompt now, unless a last command runs.
+    call_editor(mut vm, ON_END, [])?
+    Shell.prompt() != .Open || Shell.has_prompt_command()
+}
+
+/// Each command, and what it leaves for later, has the steps of --steps to itself.
+priv fn refuel(mut vm: hb.Vm) { vm.fuel = if vm.limits.steps == 0 { std.u64.MAX } else { vm.limits.steps } }
+
+priv fn show_error(mut vm: hb.Vm, e: hb.EvalError) needs { hb.Host, Shell, Process, std.sys.Stdio } fails { hb.EvalError } {
+    if Shell.status() is .Some(_) || e is .Halted(.Internal) { fail e.clone() }
+    if e is .Halted(_) { Process.forget_interrupt(); refuel(mut vm) }
+    let shown = vm.error_value(e) catch { s => fail halted(s) }
+    call_editor(mut vm, ON_ERROR, [shown])?
+}
+
+/// The event loop failed with e. Return if it should go on: a prompt shows what stopped a job or a timer.
+fn keep_going(mut vm: hb.Vm, e: hb.EvalError, name: str, module: bool) needs { hb.Host, Shell, Process, std.sys.Stdio } fails { hb.EvalError } {
+    if Shell.prompt() == .Open {
+        if !(e is .Thrown(_)) { show_error(mut vm, e)? }
+        return
+    }
+    // The failure of the program itself stays one.
+    let own = module && (try vm.module_result(name)) is .Err(_)
+    if own || !(e is .Thrown(_)) || Shell.prompt() != .Quiet { fail e.clone() }
+}

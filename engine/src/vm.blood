@@ -293,7 +293,7 @@ pub fn Vm.prepare(mut vm: Vm, move src: Vec<u8>, name: str) -> PreparedScript fa
     defer { vm.heap.key_holders -= held }
     if vm.heap.wants_collect() { vm.collect() }
     vm.compile_fuel = vm.limits.compile_fuel()
-    let (entry, _) = vm.compile_source(move src, name, false)?
+    let (entry, _) = vm.compile_source(move src, name, Goal {})?
     // A private closure keeps the entry, its children and source alive through the normal code tracer.
     // It never runs as a function: the script gets a fresh global frame on every invocation.
     let f = vm.new_closure(entry, NO_ID, 0u64) catch { s => fail eval_stop(s) }
@@ -334,7 +334,7 @@ fn Vm.begin_eval(mut vm: Vm) needs { hb.Host } fails { EvalError } {
     vm.compile_fuel = vm.limits.compile_fuel()
 }
 fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value fails { EvalError } {
-    if result is .Err(.Halted(_)) { vm.cancel_pending() }
+    if result is .Err(.Halted(_)) { vm.end_turn() }
     vm.clear_kept_if_idle()
     result?
 }
@@ -345,12 +345,17 @@ fn Vm.clear_kept_if_idle(mut vm: Vm) {
 
 /// Scripts run each time. A module name identifies one instance and outcome in this Vm.
 pub fn Vm.eval(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> Value needs { hb.Host } fails { EvalError } {
+    vm.eval_as(move src, name, Goal { module })?
+}
+/// Vm.eval for source text of any goal. A script that awaits gives a promise for an object with the completion value in
+/// `value`.
+pub fn Vm.eval_as(mut vm: Vm, move src: Vec<u8>, name: str, goal: Goal) -> Value needs { hb.Host } fails { EvalError } {
     let held = vm.hold_keys()
     defer { vm.heap.key_holders -= held }
     vm.begin_eval()?
-    let result = if module { try vm.eval_module(move src, name) } else {
-        let (entry, _) = vm.compile_source(move src, name, false)?
-        try vm.run_script(entry)
+    let result = if goal.module { try vm.eval_module(move src, name) } else {
+        let (entry, _) = vm.compile_source(move src, name, goal)?
+        if goal.awaits { try vm.run_awaiting(entry) } else { try vm.run_script(entry) }
     }
     vm.end_eval(move result)?
 }
@@ -358,6 +363,12 @@ fn eval_stop(s: Stop) -> EvalError {
     match s { .Throw(v) => .Thrown(v), .Halt(h) => .Halted(h) }
 }
 fn Vm.run_script(mut vm: Vm, entry: u32) -> Value needs { hb.Host } fails { EvalError } { vm.run_program(entry, UNDEF) catch { s => fail eval_stop(s) } }
+/// The entry has CF_ASYNC, so its closure is an async function.
+fn Vm.run_awaiting(mut vm: Vm, entry: u32) -> Value needs { hb.Host } fails { EvalError } {
+    let f = vm.new_closure(entry, NO_ID, 0u64) catch { s => fail eval_stop(s) }
+    let this = vm.global_object
+    vm.enter(f, this, []) catch { s => fail eval_stop(s) }
+}
 
 /// The complete stderr text for a failed eval, without a final newline.
 pub fn Vm.describe(mut vm: Vm, e: EvalError) -> str {
@@ -380,6 +391,26 @@ pub fn Vm.describe(mut vm: Vm, e: EvalError) -> str {
     }
     std.text.from_utf8_lossy(out.view_of())
 }
+/// What a script could catch for e. A failed compilation becomes a SyntaxError object.
+pub fn Vm.error_value(mut vm: Vm, e: EvalError) -> Value fails { Stop } {
+    match e {
+        .Compile(d, place) => if d.kind == .Syntax { vm.located_error(d.msg, place.name, place.line, place.column, [])? }
+            else { vm.error_object(if d.kind == .Unsupported { "unsupported: ${d.msg}" } else { d.msg })? }
+        .Thrown(v) => v
+        .Halted(.Steps) => vm.error_object("interrupted")?
+        .Halted(.Unsupported { id }) => vm.error_object("unsupported: ${vm.features[id.to_u64()]}")?
+        .Halted(.Internal) => vm.error_object("engine error")?
+    }
+}
+priv fn Vm.error_object(mut vm: Vm, msg: str) -> Value fails { Stop } {
+    match vm.error(.Internal, msg) { .Throw(v) => v, .Halt(h) => { fail Stop.Halt(h) } }
+}
+/// v as print shows it, but with quotes around a string.
+pub fn Vm.inspect(mut vm: Vm, v: Value) -> str needs { hb.Host } {
+    let out = std.bytes.Bytes.new()
+    show_with_codes(mut vm.heap, vm.codes, v, true, mut out) { block, from, to => shared_bytes(block, from, to) }
+    std.text.from_utf8_lossy(out.view_of())
+}
 pub fn EvalError.is_unsupported(e: EvalError) -> bool {
     match e { .Compile(d, _) => d.kind == .Unsupported, .Thrown(_) => false, .Halted(h) => h is .Unsupported { .. } }
 }
@@ -395,10 +426,10 @@ fn Script.push_place(s: Script, mut out: std.bytes.Bytes, at: u32) {
 
 // Compilation
 
-fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> (u32, ModulePlan) fails { EvalError } {
+fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, goal: Goal) -> (u32, ModulePlan) fails { EvalError } {
     // Keep the exact-length copy, not the caller's spare capacity, for the lifetime of any closure.
     let script = Script { name: name.clone(), src: src.clone() }
-    let (loaded, plan) = vm.compile(move src, script, module, NO_ID, .None) catch { d => {
+    let (loaded, plan) = vm.compile(move src, script, goal, NO_ID, .None) catch { d => {
         if !(vm.call_budget is .Unlimited) && vm.frames.is_empty() && !vm.jobs.running {
             vm.agent_site = .Compile(script.agent_location(d.at))
         }
@@ -412,7 +443,7 @@ fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, module: bool) -> 
 
 /// Parse, resolve, emit and verify. The last function is the program. Precondition: a safe point.
 /// A refusal leaves only unreachable strings and atoms, never partial code or sites.
-fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, module: bool, params_end: u32, env: Option<Env>) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, goal: Goal, params_end: u32, env: Option<Env>) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
     // The work grows with the source, so its length pays at once for all of it except what patterns expand to.
     if script.src.len() > vm.compile_fuel { fail Diag { kind: .Steps, msg: "interrupted", at: 0u32 } }
     vm.compile_fuel -= script.src.len()
@@ -421,11 +452,11 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, module: bool, param
     if vm.heap.stress || !vm.heap.fits(script_bytes + script.src.len() * 64u64) { vm.collect() }
     if !vm.heap.fits(script_bytes) { fail out_of_memory() }
     let room = vm.heap.limit - vm.heap.bytes - script_bytes
-    let tree = parse_program(move src, module, params_end, room, env, mut vm.compile_fuel)?
-    let (after, protos) = emit(move tree, module, true, vm.has_dda) catch { d => {
+    let tree = parse_program(move src, goal, params_end, room, env, mut vm.compile_fuel)?
+    let (after, protos) = emit(move tree, goal.module, true, vm.has_dda) catch { d => {
         if d.msg != TOO_MANY_REGISTERS { fail d }
-        let tree = parse_program(script.src.clone(), module, params_end, room, env, mut vm.compile_fuel)?
-        emit(move tree, module, false, vm.has_dda)?
+        let tree = parse_program(script.src.clone(), goal, params_end, room, env, mut vm.compile_fuel)?
+        emit(move tree, goal.module, false, vm.has_dda)?
     } }
     let need = script_bytes + load_bytes(protos, after)
     if !vm.heap.fits(need) {
@@ -445,7 +476,7 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, script: Script, module: bool, param
     }
     // A site operand is an i32.
     if sites > 2147483647u64 { fail out_of_memory() }
-    let plan = if module { vm.module_plan(move after, mut strings)? } else { ModulePlan {} }
+    let plan = if goal.module { vm.module_plan(move after, mut strings)? } else { ModulePlan {} }
     // Export names can add atoms beyond those used by the instructions.
     if !vm.heap.fits(retained) { fail out_of_memory() }
     (move loaded, move plan)
@@ -707,6 +738,7 @@ fn Vm.poll(mut vm: Vm) needs { hb.Host } fails { Stop } {
 
 @cold fn Vm.cancel_turn(mut vm: Vm) -> Stop {
     vm.cancelled = true
+    if !vm.limits.halt_ends_turn { return Stop.Halt(.Steps) }
     // No callbacks from the cancelled turn may run on the next eval. Unlink rejected
     // promises too: a subsequent script can still hold and handle one of them.
     vm.cancel_pending()

@@ -39,6 +39,12 @@ pub service Shell {
     fn active_ports() -> u64
     fn port_handler(peer: u64) -> Option<hb.Handle>
     fn replace_port_handler(peer: u64, next: Option<hb.Handle>) -> Option<hb.Handle>
+    fn prompt() -> Stage
+    fn set_prompt(stage: Stage)
+    fn open_prompt(editor: [hb.Handle])
+    fn prompt_editor(i: u64) -> hb.Handle
+    fn prompt_command(next: Option<Vec<u8>>) -> Option<Vec<u8>>
+    fn has_prompt_command() -> bool
 }
 /// What all agents of this process share.
 pub shareable service Process {
@@ -70,9 +76,16 @@ pub shareable service Process {
     fn leave(id: u64, code: u8)
     fn agent_active(id: u64) -> bool
     fn failure() -> u8
+    fn add_keys(bytes: [u8], ended: bool, terminal: bool) -> bool
+    fn keys_have_room() -> bool
+    fn take_keys() -> Vec<u8>
+    fn keys_ended() -> bool
+    fn await_keys(idle: bool)
+    fn interrupted() -> bool
+    fn forget_interrupt()
 }
-pub struct ShellState { pid: u32, timers: Timers, pipes: Pipes, status: ExitStatus, files: Files, ports: Ports }
-priv struct ProcessState { workers: Workers, arena: SharedArena, agents: Agents }
+pub struct ShellState { pid: u32, timers: Timers, pipes: Pipes, status: ExitStatus, files: Files, ports: Ports, prompt: Prompt }
+priv struct ProcessState { workers: Workers, arena: SharedArena, agents: Agents, keyboard: Keyboard }
 
 // Re-entering Output during JS coercion must see the same state, never a held lock.
 pub layer AgentShell(move state: ShellState): Shell {
@@ -106,6 +119,12 @@ pub layer AgentShell(move state: ShellState): Shell {
     fn active_ports() -> u64 { state.ports.active() }
     fn port_handler(peer: u64) -> Option<hb.Handle> { state.ports.handler(peer) }
     fn replace_port_handler(peer: u64, next: Option<hb.Handle>) -> Option<hb.Handle> { state.ports.replace(peer, next) }
+    fn prompt() -> Stage { state.prompt.stage() }
+    fn set_prompt(stage: Stage) { state.prompt.set_stage(stage) }
+    fn open_prompt(editor: [hb.Handle]) { state.prompt.open(editor) }
+    fn prompt_editor(i: u64) -> hb.Handle { state.prompt.editor(i) }
+    fn prompt_command(next: Option<Vec<u8>>) -> Option<Vec<u8>> { state.prompt.command(next) }
+    fn has_prompt_command() -> bool { state.prompt.has_command() }
 }
 pub layer CurrentProcess: Process {
     let state: ProcessState = process_state()
@@ -138,6 +157,17 @@ pub layer CurrentProcess: Process {
     fn leave(id: u64, code: u8) { state.agents.leave(state.workers, id, code) }
     fn agent_active(id: u64) -> bool { state.agents.active(id) }
     fn failure() -> u8 { state.agents.failure() }
+    fn add_keys(bytes: [u8], ended: bool, terminal: bool) -> bool {
+        let room = state.keyboard.add(bytes, ended, terminal)
+        state.workers.signal(0)
+        room
+    }
+    fn keys_have_room() -> bool { state.keyboard.has_room() }
+    fn take_keys() -> Vec<u8> { state.keyboard.take() }
+    fn keys_ended() -> bool { state.keyboard.ended() }
+    fn await_keys(idle: bool) { state.keyboard.set_idle(idle) }
+    fn interrupted() -> bool { state.keyboard.interrupted() }
+    fn forget_interrupt() { state.keyboard.forget_interrupt() }
 }
 pub fn shell_state(owner: u64, pid: u32, directory: str) -> ShellState {
     ShellState {
@@ -145,6 +175,7 @@ pub fn shell_state(owner: u64, pid: u32, directory: str) -> ShellState {
         status: ExitStatus { status: std.sync.Mutex.new<Option<u8>>(.None) }
         files: Files { directory: directory.clone(), table: std.sync.Mutex.new(Table { entries: Map.new<hb.NativeResource, File>() }) }
         ports: Ports { owner, ports: std.sync.Mutex.new<Vec<Port>>([]) }
+        prompt: Prompt { state: std.sync.Mutex.new(PromptState {}) }
     }
 }
 priv fn process_state() -> ProcessState {
@@ -152,19 +183,22 @@ priv fn process_state() -> ProcessState {
         workers: Workers { hub: std.sync.Mutex.new(Hub {}), wake: bells(), stopped: std.sync.Atomic.new(false) }
         arena: SharedArena { store: std.sync.Mutex.new(Blocks {}) }
         agents: Agents { group: std.sync.Mutex.new(Group {}), launch: std.sync.Semaphore.new(0), ready: std.sync.Semaphore.new(0), blocking: std.sync.Atomic.new(false) }
+        keyboard: Keyboard { typed: std.sync.Mutex.new(Typed {}), interrupted: std.sync.Atomic.new(false) }
     }
 }
 priv fn end_shell(move state: ShellState) {
-    let ShellState { timers, pipes, status, files, ports, .. } = move state
+    let ShellState { timers, pipes, status, files, ports, prompt, .. } = move state
     let _ = std.sync.Mutex.into_inner(move timers.state)
     let _ = std.sync.Mutex.into_inner(move pipes.state)
     let _ = std.sync.Mutex.into_inner(move status.status)
     let _ = std.sync.Mutex.into_inner(move files.table)
     let _ = std.sync.Mutex.into_inner(move ports.ports)
+    let _ = std.sync.Mutex.into_inner(move prompt.state)
 }
 priv fn end_process(move state: ProcessState) {
-    let ProcessState { workers, arena, agents } = move state
+    let ProcessState { workers, arena, agents, keyboard } = move state
     let _ = std.sync.Mutex.into_inner(move workers.hub)
+    let _ = std.sync.Mutex.into_inner(move keyboard.typed)
     let _ = std.sync.Mutex.into_inner(move agents.group)
     release_blocks(move arena.store)
 }
@@ -172,7 +206,7 @@ priv fn end_process(move state: ProcessState) {
 pub layer shell.Output: hb.Host needs { Tier, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Shell, Process } {
     fn window(mut vm: hb.Vm, mask: u64) -> u32 { Tier.window(mut vm, mask) }
     fn shared_block(id: u64) -> Option<std.sync.Shared<std.sync.Mutex<hb.SharedBlock>>> { Process.block(id) }
-    fn cancelled() -> bool { Process.stopping() }
+    fn cancelled() -> bool { Process.stopping() || Shell.id() == 0 && Process.interrupted() }
     fn now_ms() -> f64 { (std.sys.Clock.wall().ns / 1000000i64).to_f64() }
     fn monotonic_ms() -> u64 { clock_ms() }
     fn worker_id() -> u64 { Shell.id() }
@@ -202,6 +236,7 @@ pub layer shell.Output: hb.Host needs { Tier, std.sys.Stdio, std.sys.Clock, std.
         if id >= FILE_OPEN && id <= FILE_LAST { provide { shell.Output } { return file_call(mut vm, id, c)? } }
         if id >= CREATE_REALM && id <= DETACH { provide { shell.Output } { return test262_call(mut vm, id, c)? } }
         if id >= AGENT_START && id <= AGENT_LAST { provide { shell.Output } { return agent_call(mut vm, id, c)? } }
+        if id >= INSPECT && id <= CLOSE_PROMPT { provide { shell.Output } { return prompt_call(mut vm, id, c)? } }
         fail vm.unsupported("host function")
     }
     fn write(stream: u8, bytes: [u8]) {
@@ -285,14 +320,22 @@ priv fn abandon(move vm: hb.Vm) {
     std.sync.Shared.release_mutex_with(move last) { move x => assert false }
 }
 
-priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, test262: bool, args: [str]) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
+priv struct Program { source: Vec<u8>, name: str, module: bool }
+/// What the command line asks for.
+priv struct Task {
+    limits: hb.Limits = hb.Limits {}, test262: bool = false, std: bool = false, strict: bool = false
+    includes: Vec<str> = [], program: Option<Program> = .None
+}
+
+priv fn run(move task: Task, args: [str]) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Tty, std.sys.Poll } {
     // The shell uses tickets only for sleepAsync. Leave the embedding default intact.
-    let vm = hb.Vm.from_image(SHELL_VM, hb.Limits { memory_bytes: limits.memory_bytes, pending_calls: std.u32.MAX })
-    if !test262 {
+    let limits = task.limits
+    let vm = hb.Vm.from_image(SHELL_VM, hb.Limits { memory_bytes: limits.memory_bytes, stack_slots: limits.stack_slots, pending_calls: std.u32.MAX })
+    if !task.test262 {
         let status: u8 = 1
         if shell_init(mut vm, args, false) {
             vm.limits.steps = limits.steps
-            status = execute(mut vm, move source, name, module)
+            status = execute(mut vm, move task)
         }
         vm.heap.retire_resources()
         drain_files(mut vm)
@@ -305,7 +348,7 @@ priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, te
     vm.limits.interruptible = true
     scope {
         let pool = fork { serve_agents(limits) }
-        let result = execute(mut vm, move source, name, module)
+        let result = execute(mut vm, move task)
         Process.stop()
         Process.close_agents()
         std.tasks.Task.join_ok(move pool)
@@ -314,12 +357,21 @@ priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, te
     }
 }
 
-priv fn execute(mut vm: hb.Vm, move source: Vec<u8>, name: str, module: bool) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
-    if (try vm.eval(move source, name, module)) is .Err(e) {
-        if Process.failure() != 0 { return Process.failure() }
-        if Shell.status() is .Some(code) { return code }
-        std.sys.Stdio.eprintln(vm.describe(e))
-        return if e.is_unsupported() { 2 } else { 1 }
+priv fn execute(mut vm: hb.Vm, move task: Task) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Tty, std.sys.Poll } {
+    if task.std && (try vm.eval(std.bytes.of_str(STD_GLOBALS), "<input>", true)) is .Err(e) { return failed(mut vm, e) }
+    let goal = hb.Goal { strict: task.strict }
+    for path in task.includes {
+        let source = std.sys.Fs.read(path) catch { _ => return error("cannot read ${path}") }
+        if (try vm.eval_as(move source, std.sys.Fs.resolve(path) catch { _ => path.clone() }, goal)) is .Err(e) { return failed(mut vm, e) }
+    }
+    let name = ""
+    let module = false
+    if task.program.take() is .Some(program) {
+        let Program { source, name: file, module: is_module } = move program
+        name = move file
+        module = is_module
+        if module { goal = hb.Goal { module } }
+        if (try vm.eval_as(move source, name, goal)) is .Err(e) { return failed(mut vm, e) }
     }
     let jobs = try run_parent(mut vm, name, module)
     if Process.failure() != 0 { return Process.failure() }
@@ -339,10 +391,37 @@ priv fn execute(mut vm: hb.Vm, move source: Vec<u8>, name: str, module: bool) ->
     }
     0
 }
+/// The exit status for source text that did not run to its end.
+priv fn failed(mut vm: hb.Vm, e: hb.EvalError) -> u8 needs { std.sys.Stdio, Shell, Process } {
+    if Process.failure() != 0 { return Process.failure() }
+    if Shell.status() is .Some(code) { return code }
+    std.sys.Stdio.eprintln(vm.describe(e))
+    if e.is_unsupported() { 2 } else { 1 }
+}
 
-const USAGE: str = "usage: hemobyte [--steps N] [--memory-limit N[K|M|G]] [--allow-write] [--test262 [--can-block]] (FILE | - | -e CODE | -m FILE | --script FILE) [ARG ...]"
+const USAGE: str = r#"usage: hemobyte [options] [FILE | -] [ARG ...]
 
-priv fn memory_limit(arg: str) -> u64 {
+Without a file or -e, hemobyte starts a prompt. - reads the program from standard input.
+
+-h  --help                    list options
+-e  --eval CODE               evaluate CODE
+-i  --interactive             start a prompt after the program
+-m  --module                  load as a module (default: autodetect)
+    --script                  load as a script (default: autodetect)
+    --strict                  force strict mode
+-I  --include FILE            run FILE as a script first
+    --std                     make 'std' and 'os' available as globals
+    --memory-limit N          limit the memory to N bytes; K, M and G are allowed
+    --stack-size N            limit the stack to N bytes; K, M and G are allowed
+    --steps N                 limit the steps that the program may run
+    --allow-write             let the program write and remove files
+    --no-unhandled-rejection  ignore unhandled promise rejections
+-q  --quit                    just start the engine and quit
+    --test262 [--can-block]   provide what test262 needs
+"#
+
+/// 0 if arg is no size.
+priv fn byte_count(arg: str) -> u64 {
     let scale = if arg.ends_with("k") || arg.ends_with("K") { 1024u64 }
         else if arg.ends_with("M") { 1048576u64 }
         else if arg.ends_with("G") { 1073741824u64 }
@@ -360,65 +439,90 @@ pub fn main() -> u8 {
     let pid = std.os.current_pid()
     let directory = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
     let state = shell_state(0, pid, directory)
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Tty.Live, std.sys.Poll.Live, std.tasks.PoolTasks,
               Interpreter, AgentShell(move state), CurrentProcess, shell.Output } {
         start(std.os.args())
     }
 }
 
-/// The program behind main, for a main that chooses another Tier.
-pub fn start(args: [str]) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
-        let _ = try std.sys.Stdio.write_out("${USAGE}\n")
-        return 0
-    }
+/// The program behind main, for a main that chooses another Tier. The options are those of qjs, and some more.
+pub fn start(args: [str]) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Tty, std.sys.Poll } {
+    let task = Task {}
+    let code: Option<str> = .None
+    let kind: Option<bool> = .None      // whether -m or --script chose
+    let interactive = false
+    let forgive = false
+    let quit = false
     let first: u64 = 0
-    let limits = hb.Limits {}
-    let memory_set = false
-    let test262 = false
-    while first < args.len() {
-        if args[first] == "--allow-write" {
-            Shell.allow_write()
-            first += 1
-        } else if args[first] == "--test262" {
-            test262 = true
-            first += 1
-        } else if args[first] == "--can-block" && test262 {
-            Process.allow_blocking()
-            first += 1
-        } else if args[first] == "--steps" && first + 1 < args.len() && limits.steps == 0 {
-            limits.steps = std.num.parse_u64(args[first + 1]) ?? 0
-            if limits.steps == 0 { return error("--steps expects a positive integer") }
-            first += 2
-        } else if args[first] == "--memory-limit" && first + 1 < args.len() && !memory_set {
-            limits.memory_bytes = memory_limit(args[first + 1])
-            if limits.memory_bytes == 0 { return error("--memory-limit expects a positive byte count, optionally ending in K, M or G") }
-            memory_set = true
-            first += 2
-        } else { break }
-    }
-    if first == args.len() { return error(USAGE) }
-    if args[first] == "-e" {
-        if first + 1 == args.len() { return error(USAGE) }
-        return run(std.bytes.of_str(args[first + 1]), "<cmdline>", false, limits, test262, args[first + 2..])
-    }
-    let module = args[first] == "-m" || args[first] == "--module"
-    if module || args[first] == "--script" { first += 1 }
-    if first == args.len() { return error(USAGE) }
-    let path = args[first].clone()
-    if path == "-" {
-        match try std.sys.Stdio.read_all_bytes(2147483647) {
-            .Ok(data) => run(std.bytes.Bytes.into_vec(move data), "<stdin>", module, limits, test262, args[first..]),
-            .Err(_) => error("cannot read standard input")
+    while first < args.len() && args[first].len() > 1 && args[first].starts_with("-") {
+        let arg = args[first].clone()
+        first += 1
+        if arg == "--" { break }
+        let long = arg.starts_with("--")
+        let at: u64 = 1
+        while at < arg.len() {
+            // Short options can share a dash.
+            let name = if long { arg[2..].clone() } else { std.text.from_utf8_lossy(std.bytes.of_str(arg)[at..at + 1]) }
+            at = if long { arg.len() } else { at + 1 }
+            match name {
+                "h" | "?" | "help" => { let _ = try std.sys.Stdio.write_out(USAGE); return 0 }
+                "e" | "eval" => {
+                    if at < arg.len() { code = .Some(arg[at..].clone()); at = arg.len() }
+                    else if first < args.len() { code = .Some(args[first].clone()); first += 1 }
+                    else { let _ = error("missing code for -e"); return 2 }
+                }
+                "i" | "interactive" => { interactive = true }
+                "m" | "module" => { kind = .Some(true) }
+                "script" => { kind = .Some(false) }
+                "strict" => { task.strict = true }
+                "std" => { task.std = true }
+                "q" | "quit" => { quit = true }
+                "no-unhandled-rejection" => { forgive = true }
+                // qjs asks for this before it provides Temporal and Intl.
+                "experimental" => {}
+                "allow-write" => { Shell.allow_write() }
+                "test262" => { task.test262 = true }
+                "can-block" if task.test262 => { Process.allow_blocking() }
+                "I" | "include" | "steps" | "memory-limit" | "stack-size" => {
+                    if first == args.len() { return error("$arg expects a value") }
+                    let value = args[first].clone()
+                    first += 1
+                    match name {
+                        "steps" => {
+                            task.limits.steps = std.num.parse_u64(value) ?? 0
+                            if task.limits.steps == 0 { return error("--steps expects a positive integer") }
+                        }
+                        "memory-limit" | "stack-size" => {
+                            let n = byte_count(value)
+                            if n == 0 { return error("$arg expects a positive byte count, optionally ending in K, M or G") }
+                            if name == "memory-limit" { task.limits.memory_bytes = n } else { task.limits.stack_slots = std.num.max(n / 8, 1) }
+                        }
+                        _ => task.includes.push(move value)
+                    }
+                }
+                _ => {
+                    let _ = error("unknown option '${if long { arg } else { "-$name" }}'")
+                    std.sys.Stdio.eprintln(USAGE)
+                    return 1
+                }
+            }
         }
+    }
+    if code is .Some(text) {
+        task.program = .Some(Program { source: std.bytes.of_str(text), name: "<cmdline>", module: kind == .Some(true) })
+    } else if first == args.len() { interactive = !quit }
+    else if args[first] == "-" {
+        let data = std.sys.Stdio.read_all_bytes(2147483647) catch { _ => return error("cannot read standard input") }
+        let source = std.bytes.Bytes.into_vec(move data)
+        task.program = .Some(Program { module: kind ?? hb.is_module(source), source: move source, name: "<stdin>" })
     } else {
-        if !module && path.starts_with("-") { return error(USAGE) }
-        match try std.sys.Fs.read(path) {
-            .Ok(data) => {
-                let name = std.sys.Fs.resolve(path) catch { _ => path.clone() }
-                run(move data, name, module, limits, test262, args[first..])
-            },
-            .Err(_) => error("cannot read ${path}")
-        }
+        let path = args[first].clone()
+        let source = std.sys.Fs.read(path) catch { _ => return error("cannot read ${path}") }
+        let module = kind ?? (path.ends_with(".mjs") || hb.is_module(source))
+        task.program = .Some(Program { source: move source, name: std.sys.Fs.resolve(path) catch { _ => path.clone() }, module })
     }
+    if quit { task.program = .None; task.includes = []; task.std = false }
+    else if interactive { Shell.set_prompt(.Wanted) }
+    else if forgive { Shell.set_prompt(.Quiet) }
+    run(move task, args[first..])
 }

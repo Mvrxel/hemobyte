@@ -120,6 +120,9 @@ fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Shell, st
         // Drain before both the waiter and message checks. A racing notify or post
         // then either appears in this checkpoint or leaves a permit for sleep.
         Process.drain(Shell.id())
+        // The prompt opens when a module before it is done, but does not wait for the jobs of a script.
+        if Shell.prompt() == .Wanted && (!module || vm.module_result(name)?.is_some()) { return }
+        if Shell.prompt() == .Open { Process.await_keys(false) }
         if module { vm.run_module_jobs(name)? } else { vm.run_jobs()? }
         drain_files(mut vm)
         if Process.stopping() || (Shell.id() == 0 && Process.worker_pending()) { return }
@@ -127,6 +130,7 @@ fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Shell, st
         let next = Shell.poll_timers(now)
         if !(next is .Ready(_)) && Shell.ready_pipe() is .Some(h) { next = .Ready(.Handler(move h)) }
         if !(next is .Ready(_)) {
+            if prompt_event(mut vm)? { continue }
             // Local waits need another event source. A shared wait can wake on a peer's signal.
             let wait = match next { .Wait(ms) => ms, _ => 10_000u64 }
             if vm.next_wait_deadline() is .Some(due) {
@@ -134,7 +138,7 @@ fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Shell, st
                 wait = std.num.min(wait, due - now)
             }
             if (Shell.active_ports() != 0 || vm.has_shared_waits()) && worker_event(mut vm, .Wait(wait))? { continue }
-            if next is .Empty && !(vm.has_shared_waits() && vm.next_wait_deadline().is_some()) { return }
+            if next is .Empty && !(vm.has_shared_waits() && vm.next_wait_deadline().is_some()) && !(Shell.prompt() == .Open && !Process.keys_ended()) { return }
             Process.wait(Shell.id(), wait)
             continue
         }
@@ -159,6 +163,8 @@ fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Shell, st
             // Report a callback throw and still run the next checkpoint.
             hb.Stop.Throw(v) => std.sys.Stdio.eprintln(vm.describe(.Thrown(v)))
             hb.Stop.Halt(h) => fail hb.EvalError.Halted(h)
+            // Ctrl-C at the prompt cancelled it.
+            hb.TicketError.Stale => {}
             _ => fail hb.EvalError.Halted(.Internal)
         }
     }

@@ -417,3 +417,40 @@ test "cancel: direct VM reuse discards queued work and unlinks old rejected prom
         assert eval(mut vm, "40 + 2")? == hb.Value.int(42)
     }
 }
+
+test "cancel: one long RegExp search polls while it backtracks" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true })
+        let _ = eval(mut vm, "var text = 'a'.repeat(40), sticky = /(a*)*b/y")?
+        for expr in ["/(a*)*b/.test(text)", "sticky.exec(text)", "text.match(/(a*)*b/g)", "text.replace(/(a*)*b/, '')"] {
+            Switch.after(3)
+            assert (try eval(mut vm, "try { $expr } finally { text = '' }")) is .Err(.Halted(.Steps)) && vm.cancelled
+            assert vm.roots.is_empty() && vm.frames.is_empty() && vm.depth == 0
+            Switch.after(std.u32.MAX)
+            assert eval(mut vm, "text.length === 40 && /(a*)*b/.exec('aab')[0] === 'aab'")? == hb.TRUE
+        }
+    }
+}
+
+test "cancel: a host can let the jobs and calls of other scripts go on" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true, halt_ends_turn: false })
+        vm.host_fn("getData", 0, 1)?
+        let _ = eval(mut vm, "var seen = '', turns = 0; getData().then(v => { seen += v })")?
+        let .Some(ticket) = Switch.pending() else { assert false; return }
+        // What stops an endless chain of jobs takes the job that would go on with it out of the queue.
+        let _ = eval(mut vm, "(async () => { for (;;) { await 1; turns++ } })(); 0")?
+        Switch.after(50)
+        assert (try vm.run_jobs()) is .Err(.Halted(.Steps)) && vm.cancelled
+        Switch.after(std.u32.MAX)
+        vm.run_jobs()?
+        Switch.after(4)
+        assert (try eval(mut vm, "Promise.resolve().then(() => { seen += 'job ' }); while (true) {}")) is .Err(.Halted(.Steps))
+        Switch.after(std.u32.MAX)
+        vm.run_jobs()?
+        let value = vm.new_text(hb.Text.from_utf8("reply")?)?
+        vm.host_settle(ticket, .Resolve(value))?
+        vm.run_jobs()?
+        assert eval(mut vm, "seen === 'job reply' && turns > 0 && turns < 50")? == hb.TRUE
+    }
+}

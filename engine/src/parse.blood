@@ -265,32 +265,40 @@ fn Parser.implicit(mut p: Parser, kind: Nk, name: u32, at: u32) -> u32 {
 
 // Program
 
+/// What source text is. A strict script runs as if it began with "use strict". The top level of a script that awaits is
+/// that of an async function, but declares globals like any script.
+@derive(Copy)
+pub struct Goal { module: bool = false, strict: bool = false, awaits: bool = false }
+
 pub fn parse(move src: Vec<u8>, module: bool) -> Tree fails { Diag } {
     let fuel = std.u64.MAX
-    parse_program(move src, module, NO_ID, std.u64.MAX, .None, mut fuel)?
+    parse_program(move src, Goal { module }, NO_ID, std.u64.MAX, .None, mut fuel)?
 }
 
 /// A Function constructor supplies the byte offset of its generated `)` instead of NO_ID.
 /// Fails before the tree, or later the code, takes much more than `room` bytes.
-fn parse_program(move src: Vec<u8>, module: bool, params_end: u32, room: u64, env: Option<Env>, mut fuel: u64) -> Tree fails { Diag } {
+fn parse_program(move src: Vec<u8>, goal: Goal, params_end: u32, room: u64, env: Option<Env>, mut fuel: u64) -> Tree fails { Diag } {
     // Typical code has a node for every 5 bytes or so. Growing to that from nothing copies them many times.
     let size = std.num.min(src.len(), 8_388_608u64)
     let lex = Lexer.new(move src)?
+    let module = goal.module
     lex.module = module
     let p = Parser {
         lex: move lex, tok: Token { kind: .Eof, flags: 0u8, val: 0u32, start: 0u32, end: 0u32 }, prev_end: 0u32
         tree: Tree { nodes: Vec.with_capacity(size / 8u64), lists: Vec.with_capacity(size / 16u64), funs: [], scopes: [], binds: Vec.with_capacity(size / 64u64), texts: [], nums: [], src: [], room }
         refs: Vec.with_capacity(size / 16u64), stack: Vec.with_capacity(16u64), labels: [], index: Map.new<u64, u32>()
         scope: NO_ID, fun: 0u32, assigns: 0u32, depth: 0u32, label_run: 0u64, cover: NO_ID
-        strict: module, module, no_in: false, in_loop: false, in_switch: false, class_depth: 0u32, private_refs: []
+        strict: module || goal.strict, module, no_in: false, in_loop: false, in_switch: false, class_depth: 0u32, private_refs: []
         suspended: NO_ID, await_name: NO_ID, start: NO_ID, hoists: [], fuel
     }
     p.tree.funs.push(Fun {
-        flags: if module { CF_STRICT | CF_ASYNC } else { 0u32 }, name: NO_ID, parent: NO_ID, scope: 0u32, at: 0u32, end: 0u32
+        flags: if module { CF_STRICT | CF_ASYNC } else if goal.awaits { CF_ASYNC } else { 0u32 }, name: NO_ID, parent: NO_ID, scope: 0u32, at: 0u32, end: 0u32
         params: 0u32, param_count: 0u32, body: 0u32, body_count: 0u32, body_scope: NO_ID, length: 0u16, simple: true, declared: false, script: true, args: false, shares: false
     })
     let _ = p.open(.Function)
     if env is .Some(around) { p.surround(around)? }
+    // Its frame has a closure, unlike that of another script, and would show without a name in a trace.
+    if goal.awaits { p.tree.funs[0u64].name = p.lex.intern(std.bytes.of_str("<eval>"))? }
     let done = try p.program(params_end)
     fuel = p.fuel
     done?

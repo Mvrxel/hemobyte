@@ -23,12 +23,14 @@ build/hemobyte -e 'print([1, 2, 3].map(x => x * 2))'   # [ 2, 4, 6 ]
 ## Command line
 
 ```sh
-build/hemobyte script.js one two       # script, with arguments in scriptArgs
-build/hemobyte -m app.mjs              # module
+build/hemobyte                         # prompt, as in qjs; \h lists its commands
+build/hemobyte script.js one two       # script or module, with arguments in scriptArgs
 build/hemobyte -e 'print(6 * 7)'       # inline code
 echo 'print(6 * 7)' | build/hemobyte - # standard input
 build/hemobyte --steps 100000 --memory-limit 16M script.js
 ```
+
+It takes the options of `qjs` except the memory tracing and source stripping ones; `build/hemobyte --help` lists them. A file is a module if it starts with `import` or `export`, or if its name ends in `.mjs`. `-m` and `--script` override that. At the prompt, Ctrl-C stops the running script.
 
 Scripts can import a subset of QuickJS's `std` and `os` modules, including files, timers, pipes and workers. Writing or removing files needs `--allow-write`.
 

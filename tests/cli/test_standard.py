@@ -32,7 +32,8 @@ class StandardModule(unittest.TestCase):
             self.check('--steps', '10000', '--memory-limit', size, '-e', source,
                        out='InternalError out of memory\n')
         self.check('--memory-limit', '16M', '--steps', '10000', '-e', source, out='8388608\n')
-        self.check('-e', source, '--memory-limit', '4M', out='8388608\n')
+        self.check('-e', source, '--memory-limit', '4M', out='InternalError out of memory\n')
+        self.check('-e', source, '--', '--memory-limit', '4M', out='8388608\n')
         for arg in ('', '0', '-1', '1MB', '17179869184G', '18446744073709551616'):
             self.check('--memory-limit', arg, '-e', 'print(1)', code=1,
                        err='hemobyte: --memory-limit expects a positive byte count, optionally ending in K, M or G\n')
