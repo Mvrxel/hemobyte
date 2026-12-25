@@ -165,3 +165,84 @@ test "a call must fit its receiver and every argument in the register window" {
     code.regs = 4
     assert !code.verify(0)
 }
+
+test "a literal's names and values must be in range" {
+    let ret = Ins { op: .Return, a: 0, b: 0, c: 0, imm: 0 }
+    let code = Code {
+        ins: [Ins { op: .NewLiteral, a: 0, b: 1, c: 2, imm: 3 }, ret], consts: [], children: [], captures: [], handlers: [], lines: []
+        name: UNDEF, script: 0, regs: 3, params: 0, length: 0, flags: 0
+    }
+    assert code.verify(5) && !code.verify(4)
+    code.regs = 2
+    assert !code.verify(5)
+    code.regs = 3
+    code.ins[0].c = 0
+    assert !code.verify(5)
+}
+
+/// NewLiteral against NewObject and one definition per property, which is what computed keys compile to.
+test "literals made in one step equal those made one property at a time" (seed: u64) {
+    provide { IterTestHost } {
+        let t = std.tape.fresh(seed)
+        // Collecting at every instruction is slow, so such a case tries fewer.
+        let stress = seed % 4u64 == 3u64
+        let vm = Vm.new(Limits { gc_stress: stress })
+        let setup = r#"
+            const show = (o, deep = 0) => typeof o === 'function' ? `f ${o.name} ${o.length} ${/super/.test(o) && o()}` : Object(o) !== o ? typeof o + String(o) : deep > 3 ? '..' :
+                [Array.isArray(o), Object.getPrototypeOf(o) === Object.prototype, ...Reflect.ownKeys(o).map(k => {
+                    const d = Object.getOwnPropertyDescriptor(o, k);
+                    return `${String(k)}:${d.writable}${d.enumerable}${d.configurable}${d.get ? 'get ' + d.get.name : show(d.value, deep + 1)}`;
+                })].join() + '|';
+            let order = [];
+            const note = v => { order.push(v); return v; };
+            const run = f => {
+                order = [];
+                const all = [];
+                // The later ones come from the cache, and what happens to one must not show in another.
+                for (let n = 0; n < 4; n++) {
+                    try {
+                        const o = f(n);
+                        all.push(show(o));
+                        if (n === 1) { o.added = 1; delete o.a; Object.defineProperty(o, 'b', { get() { return 'late'; }, configurable: true }); all.push(show(o)); }
+                    } catch (e) { all.push('threw ' + e); }
+                }
+                return all.join('\n') + order;
+            };
+        "#
+        let _ = vm.eval(std.bytes.of_str(setup), "setup.js", false)?
+        let keys = ["a", "b", "c", "d", "a", "b", "length", "constructor", "toString", "'x y'", "'quoted'", "''", "get", "async", "1", "'2'", "1.5", "if"]
+        let values = [
+            "1", "n", "note(n)", "'s' + n", "null", "() => n", "function (x) {}", "class {}", "[n, note(2)]", "x => { throw x }", "undefined", "arguments.length"
+            "{}", "{ a: n }", "{ a: 1, b: note(3), c: { d: n } }", "n = n + 1", "n > 1 ? fail() : 2", "(n, { a: 1 }).a"
+        ]
+        for _i in 0u64..if stress { 10u64 } else { 60u64 } {
+            let plain = std.bytes.Bytes.new()
+            let single = std.bytes.Bytes.new()
+            // One in eight is longer than one instruction can make.
+            let count = if t.pick(8u64) == 0u64 { 30u64 + t.pick(40u64) } else { t.pick(9u64) }
+            let linked = false
+            for i in 0u64..count {
+                let k = if count > 20u64 && t.pick(4u64) != 0u64 { "k$i" } else { keys[t.pick(keys.len())].clone() }
+                let v = values[t.pick(values.len())].clone()
+                let same = match t.pick(20u64) {
+                    0 => "get $k() { return n; }"
+                    // Twice would be an error.
+                    1 if !linked => { linked = true; "__proto__: ${if t.bool() { "null" } else { "{ up: 1 }" }}" }
+                    2 => "...{ a: n, z: 5 }"
+                    3 => "['c' + 'd']: $v"
+                    4 => "$k() { return super.up; }"
+                    5 => "n"
+                    _ => ""
+                }
+                if same != "" { plain.push_str("$same, "); single.push_str("$same, "); continue }
+                let c = std.bytes.of_str(k)[0u64]
+                plain.push_str("$k: $v, ")
+                single.push_str(if c == '\'' || c >= '0' && c <= '9' { "[$k]: $v, " } else { "['$k']: $v, " })
+            }
+            let a = std.text.from_utf8_lossy(plain.view_of())
+            let b = std.text.from_utf8_lossy(single.view_of())
+            let src = "run(function (n) { return { $a }; }) === run(function (n) { return { $b }; })"
+            if vm.eval(std.bytes.of_str(src), "literal.js", false)? != TRUE { std.test.fail_msg(src) }
+        }
+    }
+}
