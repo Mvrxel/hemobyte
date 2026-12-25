@@ -31,6 +31,13 @@ The message is for the model that corrects the script. The host also gets `made`
 
 **The host can let a script leave out one write.** It names the write's id in `skip`. **Nothing is undone: the refund of 500 stays made, and it stays in the record.** A script that does make it again still gets the recorded answer. The error explains `skip` in `hint` and not in the message, because a model that reads it might ask for it.
 
+**An unchanged script can end in `different_write` too. Nothing was sent then either.** We know two causes:
+
+- A run in between made a new call, but stopped before it reached all earlier ones. The record then no longer has the calls that failed or never got to a tool. If no write went out since, go on from the checkpoint that this run started from. Otherwise use `skip`, because an older checkpoint does not know the later writes and would send them again.
+- A C host answered `Started` for a call above `pending_calls`. The script got an error, but the record has what the tool answered. Use `skip`.
+
+After `skip` the script may take another path and send a write that it did not need before. A script that paid in another way because the first payment failed can now make the first payment as well. So compare `made` with the script first.
+
 `Date.now()` and `Math.random()` give the same values as before until the script has repeated all made and waiting calls. Then the clock moves to the present.
 
 ## Plans
