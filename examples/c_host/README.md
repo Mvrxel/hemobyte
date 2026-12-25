@@ -18,11 +18,11 @@ By default the manifest can use up to 65,536 encoded bytes, 32 files and 32,768 
 
 Call `blood_thread_enter()` first. Check `blood_last_trap_code()` immediately after each `hb_*` call. Keep a session on the thread that created it. Release every handle before `blood_thread_leave()`.
 
-1. `hb_start` takes UTF-8 module source, a JSON input and a JSON array of tool names. It calls the default export with the input. Zero means the host request failed. A guest error yields a handle with a `Failed` message.
+1. `hb_start` takes UTF-8 module source, a JSON input and a JSON array of tool names. It calls the default export with the input. Zero means the host request failed, and no script ran. A guest error yields a handle with a `Failed` message.
 2. `hb_next` copies a UTF-8 name and a JSON payload into caller-owned buffers. Lengths count bytes, without terminators. If either buffer is too short, neither changes and the message stays queued. Pass `(NULL, 0)` for both buffers to query sizes.
 3. `Call` carries a tool name, an argument array and a session-local call ID. Authorize each request in the host. Use `hb_reply` once with that ID, a rejection flag and a JSON value. For a tool that failed, `hb_fail(run, id, text, len)` rejects with an `Error` that has your message, so `catch (e) { e.message }` works. Replies can arrive in any order. `Waiting` means a reply is needed before more work can run.
 4. `Done` carries the result, or `null` if there is none. `Failed` carries a failure code and a JSON string. The next read returns `Closed`. `hb_cancel` discards a waiting run and queues `Failed` with code `cancelled`. The host still owns any work it dispatched.
-5. `hb_release` drops the session, even while waiting. Stale or wrong-thread handles return `Invalid` from `hb_next`, zeroed limits from `hb_effective_limits` and false from reply, cancellation and release.
+5. `hb_release` drops the session, even while waiting. Stale or wrong-thread handles return `Invalid` from `hb_next`, zeroed limits from `hb_effective_limits` and false from reply, cancellation and release. A process can hold 65,535 handles of runs and prepared programs, over all threads, and a WebAssembly instance 1,023. Then every start returns zero until you release one.
 
 Arguments and results are what `JSON.stringify` writes, and the input and replies are what `JSON.parse` returns. An `undefined` argument becomes `null`, and a `Date` its ISO string. No transfer calls guest code, so [a getter or a `toJSON` method raises a `TypeError`](../../docs/agents.md#data-crosses-as-json) in the script.
 

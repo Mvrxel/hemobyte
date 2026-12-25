@@ -612,6 +612,39 @@ static void at_once(void) {
     CHECK(hb_release(h));
 }
 
+static hbc_Answer count_call(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+    (void)tool, (void)args, (void)len;
+    ++*host;
+    return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
+}
+
+/* Without a free handle no script starts, because nobody could take the answers of its tools. */
+static void no_handle_left(void) {
+    static uint64_t open[1 << 16];
+    const char refused[] = "{\"entry\":\"a\",\"export\":\"run\",\"requires\":{\"steps\":100001},\"modules\":{\"a\":\"\"}}";
+    const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"export const run = () => go()\"}}";
+    uint8_t count = 0;
+    hbc_Profile p = hb_default_profile();
+    hbc_RunContext ctx = {.seed = 1, .answer = count_call, .host = &count};
+    hbc_Preparation prep = hb_prepare_task(BYTES(task), BYTES("[\"go\"]"));
+    CHECK(prep.program);
+    size_t n = 0;
+    while ((open[n] = hb_start_task(BYTES(refused), BYTES("0"), BYTES("[]")))) CHECK(++n < 1 << 16);
+    for (int prepared = 0; prepared < 2; prepared++) {
+        uint64_t h = 0;
+        for (int free = 0; free < 2; free++) {
+            if (free) CHECK(hb_release(open[--n]));
+            h = prepared ? hb_start_prepared_with_context(prep.program, BYTES("0"), &ctx)
+                         : hb_start_profile_with_context(BYTES("export default () => go()"), BYTES("0"), BYTES("[\"go\"]"), &p, &ctx);
+            CHECK(!h == !free && count == prepared + free);
+        }
+        CHECK(hb_release(h));
+        CHECK((open[n++] = hb_start_task(BYTES(refused), BYTES("0"), BYTES("[]"))));
+    }
+    while (n) CHECK(hb_release(open[--n]));
+    CHECK(hb_release_program(prep.program));
+}
+
 typedef struct { char text[128]; size_t len; int asked, limit; } Console;
 
 static void write_line(uint8_t *host, uint32_t stream, const uint8_t *text, size_t len) {
@@ -1026,6 +1059,7 @@ int main(void) {
     profile_authority();
     raised_limits();
     at_once();
+    no_handle_left();
     output_and_stop();
     preparation();
     prepared_runs();
