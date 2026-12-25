@@ -20,6 +20,11 @@ export interface Limits {
 }
 
 export interface SandboxOptions extends Limits {
+    /**
+     * Refuses numbers above `Number.MAX_SAFE_INTEGER` in the input, arguments, answers and results, which JavaScript may
+     * have rounded to another ID. False by default.
+     */
+    exactIntegers?: boolean;
     /** An idle WebAssembly instance whose memory is larger than this is replaced. 64 MiB by default. */
     keepBytes?: number;
     /** Another build of the engine, as a WebAssembly.Module. */

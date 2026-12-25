@@ -60,6 +60,20 @@ A run that ends early does not stop its tools. Pass them the same `signal` if th
 
 **`timeoutMs` and `steps` end loops, but not a single long operation.** The sandbox checks the time at least every 1,024 steps, and some built-in functions do much work in one step. A hostile script that calls `normalize` on long strings ran for 19 seconds with a limit of one. If you run scripts from people you do not trust, use a low `memoryBytes`, which bounds each operation, and a process or Worker that you can end.
 
+## Keep large IDs exact
+
+JavaScript rounds integers above 9,007,199,254,740,991. A script that looks up the record 9007199254740993 and deletes it would delete 9007199254740992, and nobody would see an error. `exactIntegers` stops that:
+
+```js
+const sandbox = new Sandbox({ exactIntegers: true });
+await sandbox.run('const { id } = await find("Ann"); await remove(id)', { tools });
+// ScriptError: RangeError: unsafe integer: use a decimal string
+```
+
+It refuses every number beyond that limit, positive or negative, in the input, in what the script passes to a tool, in a tool's answer and in the result. It is off by default.
+
+**Let large IDs travel as strings.** `response.json()` in your tool has already rounded a number before the sandbox sees it. The sandbox still refuses the rounded number, because it is as large, but it cannot tell you the right one. Strings such as `"9007199254740993"` pass unchanged.
+
 ## In a Worker
 
 **Set `steps`.** The clock of a deployed Worker stands still while code runs, so `timeoutMs` cannot end a loop there. It still ends a script that waits. The local runtime takes about 7 ms per million steps on our machine. Keep the limit well below the [CPU time](https://developers.cloudflare.com/workers/platform/limits/) of your plan, because Cloudflare ends the whole request there.

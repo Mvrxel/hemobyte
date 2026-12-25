@@ -66,6 +66,33 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         await fails(box.run('await tool()', { tools: { tool: () => 1n } }), { name: 'TypeError', message: /BigInt/ });
     },
 
+    async 'large integers are refused on request, also after the host has rounded them'() {
+        const rounded = JSON.parse('9007199254740993'), most = Number.MAX_SAFE_INTEGER, removed = [];
+        const script = 'const { id } = await find(); await remove(id); return id', refused = { name: 'ScriptError', code: 'script', message: /^RangeError: unsafe integer/ };
+        const remove = id => { removed.push(id) }, tools = (id, find = () => ({ id })) => ({ tools: { find, remove } });
+        same(await new Sandbox().run(script, tools(rounded)), 9007199254740992);
+        same(removed.splice(0), [9007199254740992]);
+
+        const box = new Sandbox({ exactIntegers: true });
+        for (const id of [rounded, -rounded, 1e300]) {
+            await fails(box.run(script, tools(id)), refused);
+            await fails(box.run(script, tools(id, async () => (await sleep(1), { id }))), refused);
+            await fails(box.run('remove(1)', { ...tools(1), input: [id] }), refused);
+            await fails(box.run(`return { id: ${id} }`), refused);
+            await fails(box.run(`await remove(${id})`, tools(1)), refused);
+        }
+        same(removed, []);
+        for (const id of [most, -most, '9007199254740993', 0.1]) {
+            same(await box.run(script, { ...tools(id), input: id }), id);
+            same(removed.splice(0), [id]);
+        }
+        for (const wrong of [1, 'true', null]) {
+            let error;
+            try { new Sandbox({ exactIntegers: wrong }) } catch (e) { error = e }
+            same(error?.name, 'TypeError');
+        }
+    },
+
     async 'long values fit in both directions'() {
         const long = 'é'.repeat(300_000), tools = { grow: text => text + text, later: async text => text + '!' };
         same(await new Sandbox().run(`const twice = await grow(input), more = await later(twice);

@@ -21,6 +21,7 @@ const LIMITS = {
     sourceBytes: [10, 2 ** 20, 2 ** 24],
     jsonBytes: [12, 4 * 2 ** 20, 2 ** 28],
 };
+const EXACT_INTEGERS = 72;                                              // The place of this flag, in bytes.
 const FAILURES = {
     steps: 'step limit reached',
     call_limit: 'call limit reached',
@@ -120,6 +121,7 @@ class Engine {
 class Run {
     #engine;
     #limits;
+    #exactIntegers;
     #options;
     #tools;
     #id;
@@ -131,13 +133,14 @@ class Run {
     #wake = () => {};
     #deadline;
 
-    constructor(engine, limits, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, ...unknown }) {
+    constructor(engine, limits, exactIntegers, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, ...unknown }) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
         for (const name in tools) if (typeof tools[name] !== 'function') throw new TypeError(`the tool ${name} is not a function`);
         if (!(timeoutMs >= 0)) throw new RangeError('timeoutMs must be a positive number');
         if (now !== undefined && !(Math.abs(now) <= 8.64e15)) throw new RangeError('now is not a time');
         this.#engine = engine;
         this.#limits = limits;
+        this.#exactIntegers = exactIntegers;
         this.#options = { input, log, signal, now, seed };
         this.#tools = Object.entries(tools);
         this.#deadline = performance.now() + timeoutMs;
@@ -155,6 +158,7 @@ class Run {
         const callbacks = [0, 1, 2].map(which => engine.call('hb_callback', which));
         const view = engine.view();
         for (const name in this.#limits) view.setBigUint64(profile + 8 * LIMITS[name][0], BigInt(this.#limits[name]), true);
+        view.setUint8(profile + EXACT_INTEGERS, this.#exactIntegers ? 1 : 0);
         view.setBigInt64(context, BigInt(Math.trunc(now)), true);
         view.setBigUint64(context + 8, BigInt.asUintN(64, BigInt(seed)), true);
         view.setBigUint64(context + 16, 0n, true);
@@ -305,12 +309,15 @@ const json = value => JSON.stringify(value) ?? 'null';
 export class Sandbox {
     #module;
     #limits = {};
+    #exactIntegers;
     #keepBytes;
     #engine;
 
-    constructor({ module, keepBytes = 64 * 2 ** 20, ...limits } = {}) {
+    constructor({ module, keepBytes = 64 * 2 ** 20, exactIntegers = false, ...limits } = {}) {
+        if (typeof exactIntegers !== 'boolean') throw new TypeError('exactIntegers must be true or false');
         this.#module = module;
         this.#keepBytes = keepBytes;
+        this.#exactIntegers = exactIntegers;
         for (const name in LIMITS) {
             const [, standard, most] = LIMITS[name], value = limits[name] ?? standard;
             if (!Number.isSafeInteger(value) || value < 0 || value > most) throw new RangeError(`${name} must be an integer from 0 to ${most}`);
@@ -333,7 +340,7 @@ export class Sandbox {
     async run(script, options = {}) {
         // A tool can start another run. That one waits until the module has left the stack.
         if (this.#engine?.busy) await null;
-        const run = new Run(this.#ready(), this.#limits, options);
+        const run = new Run(this.#ready(), this.#limits, this.#exactIntegers, options);
         try {
             run.start(script);
             return await run.finish();
