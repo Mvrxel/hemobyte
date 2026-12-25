@@ -578,10 +578,10 @@ static void output_and_stop(void) {
     taskmap_RunOptions opts = {.limits = hb_default_policy()};
     hbc_RunContext ctx = {.seed = 1, .write = write_line, .host = (uint8_t *)&c};
     uint64_t h = hb_start_with_context(BYTES("console.log('load'); export default async x => { print('a', {b: [x]});"
-                                             "console.log('π', await ask()); return 1 }"), BYTES("2"), BYTES("[\"ask\"]"), &opts, &ctx);
+                                             "console.log('π', await ask()); console.warn('c'); console.info(4); return 1 }"), BYTES("2"), BYTES("[\"ask\"]"), &opts, &ctx);
     CHECK(!strcmp(c.text, "1:load\n1:a { b: [ 2 ] }\n"));
     CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[]"), false, BYTES("3")));
-    CHECK(!strcmp(c.text, "1:load\n1:a { b: [ 2 ] }\n1:π 3\n"));
+    CHECK(!strcmp(c.text, "1:load\n1:a { b: [ 2 ] }\n1:π 3\n2:c\n1:4\n"));
     expect(h, hbc_Kind_Done, "", "1");
     CHECK(hb_release(h));
 

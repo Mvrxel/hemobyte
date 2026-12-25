@@ -128,7 +128,7 @@ The function runs on the VM's thread, inside `hb_start...` or `hb_reply`, and th
 
 ## Read the console and stop a run
 
-Two more functions in the context are optional. `write` gets each line that the script prints with `console.log` or `print`. Without it the lines are lost. `stop` is asked at each entry and job and at least every 1,024 steps, so keep it cheap. `true` ends the run with `Failed` and the code `cancelled`. That gives a time limit without a second thread:
+Two more functions in the context are optional. `write` gets each line that the script prints with `print` or the `log`, `info`, `debug`, `warn` and `error` of `console`. The last two have `stream` 2, the others 1. Without it the lines are lost. `stop` is asked at each entry and job and at least every 1,024 steps, so keep it cheap. `true` ends the run with `Failed` and the code `cancelled`. That gives a time limit without a second thread:
 
 ```c
 static bool stop(uint8_t *host) { return now_ms() > ((Task *)host)->deadline_ms; }
