@@ -104,9 +104,11 @@ fn Heap.reindex(mut h: Heap, d: u64, n: u64) fails { Full } {
     for i in 0u64..h.shapes[d].keys.len() { if h.shapes[d].keys[i] != DELETED { h.shapes[d].link(i) } }
 }
 
-/// The shared shape reached from s by adding k. Precondition: s is shared, has an id below SHAPE_IDS and lacks k.
+/// Where Heap.transitions has the shared shape reached from s by adding k.
+@inline fn shape_edge(s: u32, k: Key, flags: u8) -> u64 { (s.to_u64() << 36u64) | (flags.to_u64() << 32u64) | k.raw.to_u64() }
+/// That shape. Precondition: s is shared, has an id below SHAPE_IDS and lacks k.
 fn Heap.next_shape(mut h: Heap, s: u32, k: Key, flags: u8) -> u32 fails { Full } {
-    let edge = (s.to_u64() << 36u64) | (flags.to_u64() << 32u64) | k.raw.to_u64()
+    let edge = shape_edge(s, k, flags)
     if h.transitions.lookup(edge) is .Some(t) { return t }
     let from = s.to_u64()
     let n = h.shapes[from].keys.len()
@@ -144,6 +146,18 @@ fn Heap.own_shape(mut h: Heap, id: u32) -> u64 fails { Full } {
     h.objs[id.to_u64()].shape = d
     h.reindex(d.to_u64(), h.shapes[d.to_u64()].keys.len())?
     d.to_u64()
+}
+
+/// Give the object the shape `to`, which has one more property than its own, and v as the value of that one.
+@inline fn Heap.append_slot(mut h: Heap, id: u32, to: u32, v: Value) fails { Full } {
+    if Obj.append(mut h.objs[id.to_u64()], mut h.bytes, h.limit, to, v)? { h.proto_epoch += 1u32 }
+}
+/// The part of append_slot that needs only the object, so that it is found once. Whether it is a prototype.
+@inline(always) fn Obj.append(mut o: Obj, mut bytes: u64, limit: u64, to: u32, v: Value) -> bool fails { Full } {
+    if o.slots.len() == o.slots.cap() { Heap.room(mut bytes, limit, mut o.slots, 1u64)? }
+    o.slots.push(v)
+    o.shape = to
+    o.flags & OF_PROTO != 0u8
 }
 
 /// Add a property the object lacks. A dictionary grows in place; existing slots never move.
@@ -469,6 +483,11 @@ fn Heap.put(mut h: Heap, id: u32, k: Key, v: Value, w: Value, flags: u8) -> bool
         h.slow_array(id)?
     }
     let s = h.objs[i].shape.to_u64()
+    // Only a key that the shape lacks has a transition, so where one exists there is no slot to look for.
+    if !fixed && !h.shapes[s].dictionary && s < SHAPE_IDS.to_u64() && h.transitions.lookup(shape_edge(s.to_u32(), k, flags)) is .Some(to) {
+        h.append_slot(id, to, if flags & PF_ACCESSOR != 0u8 { h.add_pair(v, w)? } else { v })?
+        return true
+    }
     let slot = h.shapes[s].slot(k)
     if slot != NO_ID { return h.replace(id, slot.to_u64(), v, w, flags)? }
     if fixed { return false }
