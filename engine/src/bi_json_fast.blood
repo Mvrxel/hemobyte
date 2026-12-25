@@ -94,9 +94,7 @@ impl JsonUnit for u16 {
         for i in 0..s.len { to[i] = s[i].to_u8() }
         .Latin1(move out)
     }
-    @inline fn add_to(s: [u16], high: u32, mut out: JsonBuffer) fails { JsonError } {
-        for c in s { out.put(c)? }
-    }
+    @inline fn add_to(s: [u16], high: u32, mut out: JsonBuffer) fails { JsonError } { out.append_units(s, high)? }
     fn number(s: [u16]) -> f64 fails { std.Malformed } {
         let digits: [u8; 32] = [0; 32]
         if s.len <= 32 {
@@ -118,11 +116,13 @@ priv struct JsonOpen {
     plain: bool     // every key is spelled without escapes
 }
 
-/// What this call knows about the objects it made. Nothing is collected before it ends, so ids stay valid.
-priv struct JsonSeen {
-    names: [u32; 64]    // Key.raw of plain names, by json_name_slot. Atom 0 is never used.
-    shapes: [u32; 64]   // shape + 1 of the last object that began with a key, by Key.raw
-    levels: [u32; 8]    // shape + 1 of the last object at each depth
+/// What the Vm remembers about the objects this file made. Ids stay valid until a collection, and a shape belongs to the
+/// realm of its prototype.
+struct JsonSeen {
+    names: [u32; 64] = [0; 64]    // Key.raw of plain names, by json_name_slot. Atom 0 is never used.
+    shapes: [u32; 64] = [0; 64]   // shape + 1 of the last object that began with a key, by Key.raw
+    levels: [u32; 8] = [0; 8]     // shape + 1 of the last object at each depth
+    turn: u64 = 0, realm: u16 = 0
 }
 
 @inline priv fn json_unit<T: JsonUnit>(s: [T], i: u64) -> u32 { if i < s.len { s[i].wide() } else { 0 } }
@@ -273,7 +273,7 @@ priv fn json_decimal<T: JsonUnit>(s: [T], mut i: u64) -> Option<Value> {
 
 /// The property name at i, and the colon and white space after it. `count` keys precede it in its object.
 @inline
-priv fn json_name<T: JsonUnit>(mut vm: Vm, s: [T], mut i: u64, count: u64, mut top: JsonOpen, mut seen: JsonSeen, cancelled: () -> bool) -> Option<Key> fails { Stop, JsonError } {
+priv fn json_name<T: JsonUnit>(mut vm: Vm, s: [T], mut i: u64, count: u64, mut top: JsonOpen, cancelled: () -> bool) -> Option<Key> fails { Stop, JsonError } {
     if json_unit(s, i) != '"' { return .None }
     i += 1
     let key = Key { raw: 0 }
@@ -297,13 +297,13 @@ priv fn json_name<T: JsonUnit>(mut vm: Vm, s: [T], mut i: u64, count: u64, mut t
             i += 1
             let name = s[start..i - 1]
             let slot = json_name_slot(name)
-            let known = seen.names[slot]
+            let known = vm.json_seen.names[slot]
             // The lent source is empty for now, so an empty name must not be compared with it.
             if name.len == 0 { key = K_EMPTY }
             else if known != 0 && json_spells(s, start, vm.heap.flat(vm.heap.atoms[known.to_u64()])) { key = Key { raw: known } }
             else {
                 key = vm.key_of_text(JsonUnit.text(name, high))?
-                if key.raw < INDEX_BIT { seen.names[slot] = key.raw }
+                if key.raw < INDEX_BIT { vm.json_seen.names[slot] = key.raw }
             }
         } else {
             top.plain = false
@@ -311,7 +311,7 @@ priv fn json_name<T: JsonUnit>(mut vm: Vm, s: [T], mut i: u64, count: u64, mut t
             key = if name.len() == 0 { K_EMPTY } else { vm.key_of_text(move name)? }
         }
         if count == 0 {
-            let guess = seen.shapes[(key.raw & 63).to_u64()]
+            let guess = vm.json_seen.shapes[(key.raw & 63).to_u64()]
             if guess != 0 && vm.heap.shapes[(guess - 1).to_u64()].keys[0] == key { top.shape = guess - 1 }
         }
     }
@@ -332,17 +332,17 @@ priv fn Heap.add_record(mut h: Heap, shape: u32, vals: [Value]) -> Value fails {
 
 /// The object that `top` was. `depth` counts the containers around it.
 @inline
-priv fn json_object(mut vm: Vm, top: JsonOpen, vals: [Value], keys: [Key], depth: u64, mut seen: JsonSeen) -> Value fails { Stop } {
+priv fn json_object(mut vm: Vm, top: JsonOpen, vals: [Value], keys: [Key], depth: u64) -> Value fails { Stop } {
     if top.shape != NO_ID && vm.heap.shapes[top.shape.to_u64()].keys.len() == vals.len {
-        if depth < 8 { seen.levels[depth] = top.shape + 1 }
+        if depth < 8 { vm.json_seen.levels[depth] = top.shape + 1 }
         return vm.heap.add_record(top.shape, vals) catch { _ => fail vm.full() }
     }
     let o = vm.new_object(.Object, vm.protos.object)?
     for j in 0..keys.len { let _ = vm.heap.put_own(o.id(), keys[j], vals[j], PF_DATA) catch { _ => fail vm.full() } }
     let shape = vm.heap.objs[o.id().to_u64()].shape
     if top.plain && !vm.heap.shapes[shape.to_u64()].dictionary {
-        seen.shapes[(keys[0].raw & 63).to_u64()] = shape + 1
-        if depth < 8 { seen.levels[depth] = shape + 1 }
+        vm.json_seen.shapes[(keys[0].raw & 63).to_u64()] = shape + 1
+        if depth < 8 { vm.json_seen.levels[depth] = shape + 1 }
     }
     o
 }
@@ -356,7 +356,7 @@ priv fn json_grown(mut vm: Vm, mut held: u64, vals: Vec<Value>, keys: Vec<Key>, 
 
 /// The value of s, or None if json_parse should decide. Each value costs one step, as it does there.
 priv fn json_read<T: JsonUnit>(mut vm: Vm, s: [T], cancelled: () -> bool) -> Option<Value> needs { hb.Host } fails { Stop, JsonError } {
-    let seen = JsonSeen { names: [0; 64], shapes: [0; 64], levels: [0; 8] }
+    if vm.json_seen.turn != vm.heap.turns || vm.json_seen.realm != vm.realm { vm.json_seen = JsonSeen { turn: vm.heap.turns, realm: vm.realm } }
     let vals: Vec<Value> = []
     let keys: Vec<Key> = []
     let open: Vec<JsonOpen> = []
@@ -382,10 +382,10 @@ priv fn json_read<T: JsonUnit>(mut vm: Vm, s: [T], cancelled: () -> bool) -> Opt
             } else {
                 let depth = open.len()
                 if depth >= JSON_MAX_DEPTH { return .None }
-                let guess = if array || depth >= 8 { 0 } else { seen.levels[depth] }
+                let guess = if array || depth >= 8 { 0 } else { vm.json_seen.levels[depth] }
                 let top = JsonOpen { vals: vals.len().to_u32(), keys: keys.len().to_u32(), shape: if guess == 0 { NO_ID } else { guess - 1 }, array, plain: true }
                 if !array {
-                    let .Some(k) = json_name(mut vm, s, mut i, 0, mut top, mut seen, cancelled)? else { return .None }
+                    let .Some(k) = json_name(mut vm, s, mut i, 0, mut top, cancelled)? else { return .None }
                     keys.push(k)
                 }
                 open.push(top)
@@ -416,14 +416,14 @@ priv fn json_read<T: JsonUnit>(mut vm: Vm, s: [T], cancelled: () -> bool) -> Opt
             if next == ',' {
                 json_blank(s, mut i, cancelled)?
                 if !top.array {
-                    let .Some(k) = json_name(mut vm, s, mut i, vals.len() - from, mut open[depth - 1], mut seen, cancelled)? else { return .None }
+                    let .Some(k) = json_name(mut vm, s, mut i, vals.len() - from, mut open[depth - 1], cancelled)? else { return .None }
                     keys.push(k)
                 }
                 break
             }
             if next != (if top.array { ']' } else { '}' }) { return .None }
             if top.array { v = vm.new_array(vals[from..].to_vec())? } else {
-                v = json_object(mut vm, top, vals[from..], keys[top.keys.to_u64()..], depth - 1, mut seen)?
+                v = json_object(mut vm, top, vals[from..], keys[top.keys.to_u64()..], depth - 1)?
                 keys.truncate(top.keys.to_u64())
             }
             vals.truncate(from)

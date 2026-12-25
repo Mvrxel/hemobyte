@@ -1,0 +1,204 @@
+/// JSON.stringify for members that cannot run script: the value is stored data and no toJSON can be found for it.
+/// json_stringify hands every other member to the general code and comes back here, on the same stack and buffer.
+namespace hb
+
+/// A property to write. `,"name":` ends at `end` in JsonPlans.names, where the next one starts. names ends in slack.
+@derive(Copy)
+struct JsonField { key: Key, slot: u32, end: u32 }
+
+/// How objects of one shape are written: fields[first..first + count], whose names start at `names`. first is NO_ID if
+/// the general code has to open them.
+@derive(Copy)
+struct JsonPlan { shape: u32, first: u32, count: u32, names: u32 }
+
+/// The Vm keeps them from call to call. Ids are good until a collection, and what a shape lacks also until a prototype
+/// changes.
+struct JsonPlans {
+    to_json: Key = Key { raw: 0 }
+    known: Vec<u32> = []         // index + 1 into plans, by shape. Empty before the first use.
+    plans: Vec<JsonPlan> = [], fields: Vec<JsonField> = [], names: Vec<u8> = [], spelled: u32 = 0
+    arrays: u32 = NO_ID          // the last shape of an array without toJSON
+    turn: u64 = 0, epoch: u32 = 0
+}
+
+/// Forget the plans when this many fields pile up, as they do for objects that are all different.
+priv const JSON_FIELDS: u64 = 4096
+
+fn JsonPlans.bytes(p: JsonPlans) -> u64 { vec_bytes(p.plans) + vec_bytes(p.fields) + vec_bytes(p.names) }
+
+fn JsonPlans.stale(p: JsonPlans, vm: Vm) -> bool {
+    p.turn != vm.heap.turns || p.epoch != vm.heap.proto_epoch || p.fields.len() > JSON_FIELDS || p.known.is_empty()
+}
+
+/// Gives open objects their keys back and starts over.
+fn json_forget(mut vm: Vm, mut p: JsonPlans, mut stack: Vec<JsonWrite>) fails { Stop } {
+    for i in 0..stack.len() {
+        if stack[i].shape == NO_ID { continue }
+        let first = stack[i].first.to_u64()
+        let keys: Vec<Key> = Vec.with_capacity(stack[i].members.len)
+        for f in p.fields[first..first + stack[i].members.len] { keys.push(f.key) }
+        json_hold(mut vm, vec_bytes(keys) + keys.len() * std.mem.size_of<Value>())?
+        stack[i].members.keys = move keys
+        stack[i].shape = NO_ID
+    }
+    p.to_json = vm.key_of_text(.Latin1(std.bytes.of_str("toJSON")))?
+    p.known = Vec.filled(64, 0)
+    p.plans.clear()
+    p.fields.clear()
+    p.spelled = 0
+    p.arrays = NO_ID
+    p.turn = vm.heap.turns
+    p.epoch = vm.heap.proto_epoch
+}
+
+/// The plan for objects that share v's shape. Precondition: Class.Object.
+fn JsonPlans.of(mut p: JsonPlans, vm: Vm, v: Value) -> JsonPlan fails { JsonError } {
+    let id = v.id().to_u64()
+    let shape = vm.heap.objs[id].shape
+    let at = (shape & 63).to_u64()
+    if p.known[at] != 0 && p.plans[(p.known[at] - 1).to_u64()].shape == shape { return p.plans[(p.known[at] - 1).to_u64()] }
+    let plan = JsonPlan { shape, first: p.fields.len().to_u32(), count: 0, names: p.spelled }
+    // Only a shared shape stays as it is.
+    let plain = vm.heap.objs[id].flags & OF_MODULE == 0 && vm.heap.lacks(v.id(), p.to_json)
+    if plain {
+        let names = JsonBuffer { bytes: std.mem.take(mut p.names), used: p.spelled.to_u64(), limit: 0 }
+        let s = shape.to_u64()
+        for slot in 0..vm.heap.shapes[s].keys.len() {
+            let k = vm.heap.shapes[s].keys[slot]
+            let flags = vm.heap.shapes[s].flags[slot]
+            if k == DELETED || flags & PF_ENUM == 0 { continue }
+            if k.raw >= INDEX_BIT || flags & PF_ACCESSOR != 0 { plain = false; break }
+            let name = vm.heap.atoms[k.raw.to_u64()]
+            if !name.is_str() { continue }
+            // Index keys come first in the output, long names take steps to write, and names is Latin-1.
+            if vm.heap.text_len(name) >= 64 || vm.heap.key_index(k) is .Some(_) || vm.heap.flat(name) is .Utf16(_) { plain = false; break }
+            names.put(44)?
+            json_quote(mut names, vm.heap.flat(name)) { false }?
+            names.put(58)?
+            p.fields.push(JsonField { key: k, slot: slot.to_u32(), end: names.used.to_u32() })
+            plan.count += 1
+        }
+        p.spelled = names.used.to_u32()
+        p.names = move names.bytes
+    }
+    if !plain {
+        p.fields.truncate(plan.first.to_u64())
+        p.spelled = plan.names
+        plan = JsonPlan { shape, first: NO_ID, count: 0, names: 0 }
+    }
+    p.plans.push(plan)
+    p.known[at] = p.plans.len().to_u32()
+    plan
+}
+
+/// Writes members from the innermost open container outwards, until one needs the general code or none is left.
+fn json_burst(mut vm: Vm, gap: Text, mut p: JsonPlans, mut stack: Vec<JsonWrite>, mut out: JsonBuffer, mut held: u64, cancelled: () -> bool) needs { hb.Host } fails { Stop, JsonError } {
+    let compact = gap.len() == 0
+    let size: u64 = 0       // of the output when it was last charged
+    while !stack.is_empty() {
+        if p.stale(vm) { json_forget(mut vm, mut p, mut stack)? }
+        let at = stack.len() - 1
+        let array = stack[at].members.array
+        let holder = stack[at].members.obj
+        let id = holder.id().to_u64()
+        let len = stack[at].members.len
+        let shape = stack[at].shape
+        let first = stack[at].first.to_u64()
+        // The rest of the frame, which goes back into it before anything else reads it.
+        let i = stack[at].members.pos
+        let from = stack[at].name.to_u64()
+        let emitted = stack[at].emitted
+        let inner = UNDEF
+        let plan = JSON_LIST
+        while i < len {
+            let key = K_EMPTY
+            let end: u64 = 0
+            let v = HOLE
+            if array {
+                if vm.heap.objs[id].class == .Array && vm.heap.objs[id].flags & OF_SLOW == 0 {
+                    let data = vm.heap.objs[id].data.to_u64()
+                    if i < vm.heap.arrays[data].len() { v = vm.heap.element(vm.heap.arrays[data][i]) }
+                }
+            } else if shape != NO_ID {
+                if vm.heap.objs[id].shape == shape {
+                    let f = p.fields[first + i]
+                    end = f.end.to_u64()
+                    v = vm.heap.element(vm.heap.objs[id].slots[f.slot.to_u64()])
+                }
+            } else if vm.heap.objs[id].class == .Object && vm.heap.objs[id].flags & OF_MODULE == 0 && !stack[at].members.keys.is_empty() {
+                key = stack[at].members.keys[i]
+                if vm.heap.find_own(holder.id(), key) is .Some(own) && own.flags & PF_ACCESSOR == 0 { v = own.value }
+            }
+            if !(v.is_num() || v.is_str()) && !json_quick(mut vm, mut p, mut v, mut plan)? {
+                stack[at].members.pos = i
+                stack[at].name = from.to_u32()
+                stack[at].emitted = emitted
+                return
+            }
+            vm.poll_tick()?
+            let now = out.bytes.len() + out.units.len()
+            if now != size { size = now; json_keep(mut vm, mut held, out, p)? }
+            i += 1
+            let name = from
+            if end != 0 { from = end }
+            if v == UNDEF && !array { continue }
+            if compact && end != 0 { out.append_part(p.names, if emitted { name } else { name + 1 }, end)? }
+            else {
+                if emitted { out.put(44)? }
+                if !compact { json_indent(mut vm, mut out, gap, at + 1)? }
+                if end != 0 { out.append_part(p.names, name + 1, end)? }
+                else if !array { json_name_out(mut vm, mut out, key, cancelled)? }
+                if !compact && !array { out.put(32)? }
+            }
+            emitted = true
+            if v.is_obj() { inner = v; break }
+            json_plain(mut vm, mut out, v, cancelled)?
+        }
+        stack[at].members.pos = i
+        stack[at].name = from.to_u32()
+        stack[at].emitted = emitted
+        if inner.is_obj() { json_put(mut vm, mut stack, mut out, inner, plan, cancelled)? }
+        else { json_close(mut vm, gap, mut stack, mut out)? }
+    }
+}
+
+/// Stands for an array in place of a plan.
+const JSON_LIST: JsonPlan = JsonPlan { shape: NO_ID, first: NO_ID, count: 0, names: 0 }
+
+/// Whether v can be written without the general code. What JSON leaves out becomes undefined, and an object gets its plan.
+fn json_quick(mut vm: Vm, mut p: JsonPlans, mut v: Value, mut plan: JsonPlan) -> bool fails { JsonError } {
+    if !v.is_obj() {
+        if v.is_sym() { v = UNDEF }
+        return v != HOLE && v != UNINIT && !v.is_big()
+    }
+    let o = v.id().to_u64()
+    let class = vm.heap.objs[o].class
+    if class == .Object {
+        plan = p.of(vm, v)?
+        return plan.first != NO_ID
+    }
+    if (class != .Array && class != .Function) || (p.arrays != vm.heap.objs[o].shape && !vm.heap.lacks(v.id(), p.to_json)) { return false }
+    if class == .Function { v = UNDEF } else { p.arrays = vm.heap.objs[o].shape }
+    true
+}
+
+/// Writes v, or opens it. Precondition: json_quick.
+fn json_put(mut vm: Vm, mut stack: Vec<JsonWrite>, mut out: JsonBuffer, v: Value, plan: JsonPlan, cancelled: () -> bool) needs { hb.Host } fails { Stop, JsonError } {
+    if !v.is_obj() { json_plain(mut vm, mut out, v, cancelled)?; return }
+    json_enter(mut vm, stack, v)?
+    let mark = vm.roots.len()
+    vm.root(v)
+    json_hold(mut vm, std.mem.size_of<JsonMembers>())?
+    let array = plan.first == NO_ID
+    out.put(if array { 91 } else { 123 })?
+    let len = if array { vm.heap.length(v.id()).to_u64() } else { plan.count.to_u64() }
+    stack.push(JsonWrite { members: JsonMembers { obj: v, mark, array, len }, shape: plan.shape, first: plan.first, name: plan.names })
+}
+
+/// `"name":`
+fn json_name_out(mut vm: Vm, mut out: JsonBuffer, key: Key, cancelled: () -> bool) needs { hb.Host } fails { Stop, JsonError } {
+    let name = vm.key_value(key)?
+    json_bulk(mut vm, vm.heap.text_len(name))?
+    json_quote(mut out, vm.text(name), cancelled)?
+    out.put(58)?
+}

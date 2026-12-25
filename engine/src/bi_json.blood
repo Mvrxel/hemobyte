@@ -8,7 +8,7 @@ priv const JSON_MAX_DEPTH: u64 = 4096
 enum JsonError { Syntax(str, u64), Internal(str), Cancelled }
 
 /// A single value can contain a long string or a large amount of whitespace.
-priv fn json_bulk(mut vm: Vm, units: u64) needs { hb.Host } fails { Stop } {
+fn json_bulk(mut vm: Vm, units: u64) needs { hb.Host } fails { Stop } {
     vm.poll_steps(units / 64)?
 }
 
@@ -60,13 +60,17 @@ priv fn json_syntax(mut vm: Vm, src: Value, file: str, callee: Value, msg: str, 
 
 /// Keep temporary storage in the budget even across callbacks and collections. The native
 /// restores the incoming limit on every exit, including exceptions and nested JSON calls.
-priv fn json_hold(mut vm: Vm, n: u64) fails { Stop } {
+fn json_hold(mut vm: Vm, n: u64) fails { Stop } {
     if vm.heap.bytes > vm.heap.limit || n > vm.heap.limit - vm.heap.bytes { fail vm.full() }
     vm.heap.limit -= n
 }
 
-/// Grow as Latin-1 until the first wide unit. The result moves directly into the heap.
-struct JsonBuffer { bytes: Vec<u8> = [], units: Vec<u16> = [], limit: u64 }
+/// Grow as Latin-1 in bytes until the first wide unit, then as UTF-16 in units. The result moves directly into the heap.
+/// The first `used` of them are the text and the rest is zero, so that writers can store whole vectors past the end.
+struct JsonBuffer { bytes: Vec<u8> = [], units: Vec<u16> = [], used: u64 = 0, wide: bool = false, limit: u64 }
+
+/// How far a writer may store past what it adds.
+const JSON_SLACK: u64 = 16
 
 priv fn json_room(limit: u64, len: u64, wide: bool) fails { JsonError } {
     if len > MAX_TEXT { fail JsonError.Internal("string too long") }
@@ -75,64 +79,195 @@ priv fn json_room(limit: u64, len: u64, wide: bool) fails { JsonError } {
     }
 }
 
+/// Room for n more units and the slack. The limit is checked here alone, since the buffer never grows far past it.
+@inline(always)
+fn JsonBuffer.room(mut out: JsonBuffer, n: u64) fails { JsonError } {
+    if n + JSON_SLACK > (if out.wide { out.units.len() } else { out.bytes.len() }) - out.used { out.grow(n)? }
+}
+
+@inline(never)
+priv fn JsonBuffer.grow(mut out: JsonBuffer, n: u64) fails { JsonError } {
+    let len = out.used + n
+    json_room(out.limit, len, out.wide)?
+    if out.wide {
+        let units: Vec<u16> = Vec.filled(out.next_size(out.units.len(), len), 0)
+        let to = units.slice_mut(0, out.used)
+        let _ = to.copy_from(out.units[..out.used])
+        out.units = move units
+    } else { out.bytes.resize_u8(out.next_size(out.bytes.len(), len), 0) }
+}
+
+priv fn JsonBuffer.next_size(out: JsonBuffer, now: u64, len: u64) -> u64 {
+    std.num.min(std.num.max(now * 2, std.num.max(len, 48)), out.most()) + JSON_SLACK
+}
+
+/// How long the text may get.
+@inline priv fn JsonBuffer.most(out: JsonBuffer) -> u64 {
+    if out.limit == 0 { MAX_TEXT } else { std.num.min(if out.wide { out.limit / 2 } else { out.limit }, MAX_TEXT) }
+}
+
+/// Turns what is there into UTF-16, with room for n more units and the slack.
+@inline(never)
+priv fn JsonBuffer.widen(mut out: JsonBuffer, n: u64) fails { JsonError } {
+    json_room(out.limit, out.used + n, true)?
+    out.wide = true
+    let bytes = std.mem.take(mut out.bytes)
+    out.units = Vec.filled(out.next_size(bytes.len() / 2, out.used + n), 0)
+    let to = out.units.slice_mut(0, out.used)
+    for i in 0..to.len { to[i] = bytes[i].to_u16() }
+}
+
+@inline(always)
 fn JsonBuffer.put(mut out: JsonBuffer, c: u16) fails { JsonError } {
-    if out.units.is_empty() && c <= 255 {
-        json_room(out.limit, out.bytes.len() + 1, false)?
-        out.bytes.push(c.to_u8())
-        return
-    }
-    json_room(out.limit, out.bytes.len() + out.units.len() + 1, true)?
-    if !out.bytes.is_empty() {
-        out.units.reserve(out.bytes.len() + 1)
-        for b in out.bytes { out.units.push(b.to_u16()) }
-        out.bytes = []
-    }
-    out.units.push(c)
+    out.room(1)?
+    if !out.wide && c > 255 { out.widen(1)? }
+    if out.wide { out.units[out.used] = c } else { out.bytes[out.used] = c.to_u8() }
+    out.used += 1
 }
 
 fn JsonBuffer.append(mut out: JsonBuffer, b: [u8]) fails { JsonError } {
-    json_room(out.limit, out.bytes.len() + out.units.len() + b.len(), !out.units.is_empty())?
-    if out.units.is_empty() { out.bytes.push_bytes(b) }
-    else { for c in b { out.units.push(c.to_u16()) } }
+    out.room(b.len)?
+    if out.wide {
+        let to = out.units.slice_mut(out.used, out.used + b.len)
+        for i in 0..b.len { to[i] = b[i].to_u16() }
+    } else {
+        let to = out.bytes.slice_mut(out.used, out.used + b.len)
+        let _ = to.copy_from(b)
+    }
+    out.used += b.len
+}
+
+/// b[from..to] when b goes on for the slack after that.
+@inline(always)
+fn JsonBuffer.append_part(mut out: JsonBuffer, b: [u8], from: u64, to: u64) fails { JsonError } {
+    let n = to - from
+    if out.wide { out.append(b[from..to])?; return }
+    out.room(n)?
+    let into = out.bytes.slice_mut(out.used, out.used + n + JSON_SLACK)
+    let i: u64 = 0
+    while i < n {
+        std.simd.u8x16.load_slice(b, from + i).store(mut into, i)
+        i += 16
+    }
+    out.used += n
+}
+
+fn JsonBuffer.append_num(mut out: JsonBuffer, x: f64) fails { JsonError } {
+    if !out.wide && out.most() - out.used >= NUM_TEXT {
+        out.room(NUM_TEXT)?
+        let to = out.bytes.slice_mut(out.used, out.used + NUM_TEXT)
+        out.used += num_write(x, mut to)
+        return
+    }
+    let d: [u8; 32] = [0; 32]
+    let n = num_write(x, mut d)
+    out.append(d[..n])?
+}
+
+/// `high` is not 0 if a unit is above 255.
+fn JsonBuffer.append_units(mut out: JsonBuffer, u: [u16], high: u32) fails { JsonError } {
+    if high != 0 && !out.wide { out.widen(u.len)? } else { out.room(u.len)? }
+    if out.wide {
+        let to = out.units.slice_mut(out.used, out.used + u.len)
+        let _ = to.copy_from(u)
+    } else {
+        let to = out.bytes.slice_mut(out.used, out.used + u.len)
+        for i in 0..u.len { to[i] = u[i].to_u8() }
+    }
+    out.used += u.len
 }
 
 fn JsonBuffer.append_text(mut out: JsonBuffer, text: Text) fails { JsonError } {
     match text {
         .Latin1(b) => out.append(b)?
-        .Utf16(u) => { for c in u { out.put(c)? } }
+        .Utf16(u) => out.append_units(u, 1)?
     }
 }
 
 priv fn json_finish(move out: JsonBuffer) -> Text {
-    if out.units.is_empty() { .Latin1(move out.bytes) } else { .Utf16(move out.units) }
+    // A short text must not keep the space the buffer started with.
+    if out.wide {
+        if out.used < out.units.cap() / 2 { return .Utf16(out.units[..out.used].to_vec()) }
+        out.units.truncate(out.used)
+        return .Utf16(move out.units)
+    }
+    if out.used < out.bytes.cap() / 2 { return .Latin1(out.bytes[..out.used].to_vec()) }
+    out.bytes.truncate(out.used)
+    .Latin1(move out.bytes)
 }
 
-priv fn json_quote(mut out: JsonBuffer, t: Text, cancelled: () -> bool) fails { JsonError } {
+fn json_quote(mut out: JsonBuffer, t: Text, cancelled: () -> bool) fails { JsonError } {
+    if t is .Latin1(b) && b.len() <= JSON_CHUNK && json_quote_plain(mut out, b)? { return }
     out.put(34)?
+    match t {
+        .Latin1(b) => json_escaped(mut out, b.view_of(), cancelled)?
+        .Utf16(u) => json_escaped(mut out, u.view_of(), cancelled)?
+    }
+    out.put(34)?
+}
+
+/// Copies b between quotes while it looks for something to escape. Adds nothing if there is any.
+priv fn json_quote_plain(mut out: JsonBuffer, b: [u8]) -> bool fails { JsonError } {
+    let n = b.len
+    out.room(n + 2)?
+    if out.wide {
+        if std.json.find_escape(b, 0) != n { return false }
+        let to = out.units.slice_mut(out.used, out.used + n + 2)
+        to[0] = 34
+        for i in 0..n { to[i + 1] = b[i].to_u16() }
+        to[n + 1] = 34
+        out.used += n + 2
+        return true
+    }
+    let to = out.bytes.slice_mut(out.used, out.used + n + 2 + JSON_SLACK)
+    to[0] = 34
+    if n < 16 {
+        if std.json.find_escape(b, 0) != n { return false }
+        for i in 0..n { to[i + 1] = b[i] }
+    } else {
+        let (quote, slash, space) = (std.simd.u8x16.splat(34), std.simd.u8x16.splat(92), std.simd.u8x16.splat(32))
+        let i: u64 = 0
+        loop {
+            let x = std.simd.u8x16.load_slice(b, i)
+            if ((x == quote) | (x == slash) | (x < space)).bitmask() != 0 { return false }
+            x.store(mut to, i + 1)
+            if i == n - 16 { break }
+            i = std.num.min(i + 16, n - 16)
+        }
+    }
+    to[n + 1] = 34
+    out.used += n + 2
+    true
+}
+
+priv fn json_escaped<T: JsonUnit>(mut out: JsonBuffer, s: [T], cancelled: () -> bool) fails { JsonError } {
     let i: u64 = 0
     let next = JSON_CHUNK
-    while i < t.len() {
+    while i < s.len {
         json_check(i, mut next, cancelled)?
-        let c = t.unit(i)
+        let end = std.num.min(s.len, next)
+        let start = i
+        let high: u32 = 0
+        i = JsonUnit.run(s[..end], i, true, mut high)
+        JsonUnit.add_to(s[start..i], high, mut out)?
+        if i == end { continue }
+        let c = s[i].wide()
         i += 1
         match c {
             8 => out.append("\\b")?, 9 => out.append("\\t")?, 10 => out.append("\\n")?
             12 => out.append("\\f")?, 13 => out.append("\\r")?, 34 => out.append("\\\"")?
             92 => out.append("\\\\")?
             _ => {
-                if c >= 0xd800 && c <= 0xdbff && i < t.len() && t.unit(i) >= 0xdc00 && t.unit(i) <= 0xdfff {
-                    out.put(c)?
-                    out.put(t.unit(i))?
+                if c >= 0xd800 && c <= 0xdbff && i < s.len && s[i].wide() & 0xfc00 == 0xdc00 {
+                    JsonUnit.add_to(s[i - 1..i + 1], 1, mut out)?
                     i += 1
-                } else if c < 32 || (c >= 0xd800 && c <= 0xdfff) {
-                    out.append("\\u")?
-                    let hex = "0123456789abcdef"
-                    for n in 0u16..4 { out.put(hex.byte(((c >> (12 - 4 * n)) & 15).to_u64()).to_u16())? }
-                } else { out.put(c)? }
+                    continue
+                }
+                out.append("\\u")?
+                for n in 0u32..4 { out.put("0123456789abcdef".byte(((c >> (12 - 4 * n)) & 15).to_u64()).to_u16())? }
             }
         }
     }
-    out.put(34)?
 }
 
 /// Only called for ASCII grammar tokens. Zero does not match any of them.
@@ -503,7 +638,7 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
 }
 
 /// Snapshot the key order or array length, never the values. Getters and callbacks may change them.
-priv struct JsonMembers {
+struct JsonMembers {
     obj: Value, mark: u64, array: bool, len: u64, keys: Vec<Key> = [], pos: u64 = 0
 }
 
@@ -704,14 +839,16 @@ priv fn json_prepare(mut vm: Vm, style: JsonStyle, holder: Value, key: Key, valu
     v
 }
 
-priv fn json_indent(mut vm: Vm, mut out: JsonBuffer, gap: Text, depth: u64) needs { hb.Host } fails { Stop, JsonError } {
+fn json_indent(mut vm: Vm, mut out: JsonBuffer, gap: Text, depth: u64) needs { hb.Host } fails { Stop, JsonError } {
     if gap.len() == 0 { return }
     json_bulk(mut vm, depth * gap.len())?
     out.put(10)?
     for _ in 0..depth { out.append_text(gap)? }
 }
 
-priv struct JsonWrite { members: JsonMembers, emitted: bool = false }
+/// With a shape, the members are the fields of a JsonPlan from `first` on instead of members.keys, and `name` is where the
+/// next one's name starts.
+struct JsonWrite { members: JsonMembers, emitted: bool = false, shape: u32 = NO_ID, first: u32 = NO_ID, name: u32 = 0 }
 
 /// Only objects on the current path are cycles. Siblings may serialize the same object again.
 priv fn json_write(mut vm: Vm, style: JsonStyle, mut stack: Vec<JsonWrite>, mut out: JsonBuffer, v: Value, cancelled: () -> bool) needs { hb.Host } fails { Stop, JsonError } {
@@ -721,30 +858,69 @@ priv fn json_write(mut vm: Vm, style: JsonStyle, mut stack: Vec<JsonWrite>, mut 
         json_bulk(mut vm, vm.heap.text_len(text))?
         out.append_text(vm.text(text))?
     } else if v.is_obj() {
-        json_bulk(mut vm, stack.len())?
-        for frame in stack {
-            if frame.members.obj == v { fail vm.error(.Type, "circular reference") }
-        }
-        if stack.len() >= JSON_MAX_DEPTH { fail vm.error(.Internal, "stack overflow") }
+        json_enter(mut vm, stack, v)?
         let mark = vm.roots.len()
         vm.root(v)
         let members = json_members(mut vm, v, mark, style.list_len)?
         out.append(if members.array { "[" } else { "{" })?
         stack.push(JsonWrite { members: move members })
-    } else if v.is_str() {
-        json_bulk(mut vm, vm.heap.text_len(v))?
+    } else { json_plain(mut vm, mut out, v, cancelled)? }
+}
+
+/// Whether v may be opened inside the containers on the stack.
+fn json_enter(mut vm: Vm, stack: Vec<JsonWrite>, v: Value) needs { hb.Host } fails { Stop } {
+    if stack.len() >= 64 { json_bulk(mut vm, stack.len())? }
+    for frame in stack {
+        if frame.members.obj == v { fail vm.error(.Type, "circular reference") }
+    }
+    if stack.len() >= JSON_MAX_DEPTH { fail vm.error(.Internal, "stack overflow") }
+}
+
+/// The end of the innermost container.
+fn json_close(mut vm: Vm, gap: Text, mut stack: Vec<JsonWrite>, mut out: JsonBuffer) needs { hb.Host } fails { Stop, JsonError } {
+    let at = stack.len() - 1
+    if stack[at].emitted { json_indent(mut vm, mut out, gap, at)? }
+    out.put(if stack[at].members.array { 93 } else { 125 })?
+    vm.roots.truncate(stack[at].members.mark)
+    stack[at].members.release(mut vm)
+    stack.truncate(at)
+}
+
+/// A string, number, boolean or null. What has no JSON form, such as undefined in an array, is null.
+fn json_plain(mut vm: Vm, mut out: JsonBuffer, v: Value, cancelled: () -> bool) needs { hb.Host } fails { Stop, JsonError } {
+    if v.is_str() {
+        if vm.heap.text_len(v) >= 64 { json_bulk(mut vm, vm.heap.text_len(v))? }
         json_quote(mut out, vm.text(v), cancelled)?
     }
+    else if v.is_num() && v.as_num().is_finite() { out.append_num(v.as_num())? }
     else if v == TRUE { out.append("true")? }
     else if v == FALSE { out.append("false")? }
-    else if v.is_num() && v.as_num().is_finite() {
-        let .Latin1(b) = num_to_text(v.as_num()) else { fail Stop.Halt(.Internal) }
-        out.append(b)?
-    } else { out.append("null")? }
+    else { out.append("null")? }
 }
 
 priv fn json_stringify(mut vm: Vm, value: Value, replacer: Value, space: Value, cancelled: () -> bool) -> Value needs { hb.Host } fails { Stop, JsonError } {
-    let to_json = json_key(mut vm, "toJSON")?
+    // A nested call starts with plans of its own.
+    let plans = std.mem.replace(mut vm.json_plans, JsonPlans {})
+    let text = json_stringify_with(mut vm, mut plans, value, replacer, space, cancelled)?
+    if plans.bytes() <= JSON_PLANS_KEEP { vm.json_plans = move plans }
+    text
+}
+
+/// What the plans may hold between calls.
+priv const JSON_PLANS_KEEP: u64 = 65536
+
+/// Charges what the output and the plans have grown by.
+fn json_keep(mut vm: Vm, mut held: u64, out: JsonBuffer, p: JsonPlans) fails { Stop } {
+    let capacity = vec_bytes(out.bytes) + vec_bytes(out.units) + p.bytes()
+    if capacity > held { json_hold(mut vm, capacity - held)?; held = capacity }
+}
+
+priv fn json_stringify_with(mut vm: Vm, mut plans: JsonPlans, value: Value, replacer: Value, space: Value, cancelled: () -> bool) -> Value needs { hb.Host } fails { Stop, JsonError } {
+    // A plan names its keys, and a callback may take them off every object.
+    vm.heap.key_holders += 1
+    defer { vm.heap.key_holders -= 1 }
+    if plans.stale(vm) { json_forget(mut vm, mut plans, mut [])? }
+    let to_json = plans.to_json
     let callback = if vm.is_callable(replacer) { replacer } else { UNDEF }
     let list: Vec<Key> = []
     let list_len: Option<u64> = .None
@@ -754,8 +930,9 @@ priv fn json_stringify(mut vm: Vm, value: Value, replacer: Value, space: Value, 
     }
     let gap = json_gap(mut vm, space)?
     let style = JsonStyle { to_json, replacer: callback, list: move list, list_len, gap: move gap }
-    let out = JsonBuffer { limit: vm.heap.limit }
+    let out = JsonBuffer { bytes: Vec.filled(256, 0), limit: vm.heap.limit }
     let held: u64 = 0
+    let quick = callback == UNDEF && list_len is .None && !vm.maybe_missing(to_json)
     let stack: Vec<JsonWrite> = []
     let base = vm.roots.len()
     let wrapper = UNDEF
@@ -764,32 +941,41 @@ priv fn json_stringify(mut vm: Vm, value: Value, replacer: Value, space: Value, 
         vm.root(wrapper)
         json_define(mut vm, wrapper, K_EMPTY, value)?
     }
-    let root = json_prepare(mut vm, style, wrapper, K_EMPTY, value)?
-    if root == UNDEF { return UNDEF }
-    vm.roots.truncate(base)
-    json_write(mut vm, style, mut stack, mut out, root, cancelled)?
+    let root = value
+    let plan = JSON_LIST
+    if quick { if plans.stale(vm) { json_forget(mut vm, mut plans, mut stack)? } }
+    if quick && json_quick(mut vm, mut plans, mut root, mut plan)? {
+        if root == UNDEF { return UNDEF }
+        json_put(mut vm, mut stack, mut out, root, plan, cancelled)?
+    } else {
+        root = json_prepare(mut vm, style, wrapper, K_EMPTY, value)?
+        if root == UNDEF { return UNDEF }
+        vm.roots.truncate(base)
+        json_write(mut vm, style, mut stack, mut out, root, cancelled)?
+    }
     while !stack.is_empty() {
+        if quick {
+            json_burst(mut vm, style.gap, mut plans, mut stack, mut out, mut held, cancelled)?
+            if stack.is_empty() { break }
+        }
         let at = stack.len() - 1
         let array = stack[at].members.array
-        if stack[at].members.pos == stack[at].members.len {
-            if stack[at].emitted { json_indent(mut vm, mut out, style.gap, at)? }
-            out.append(if array { "]" } else { "}" })?
-            vm.roots.truncate(stack[at].members.mark)
-            stack[at].members.release(mut vm)
-            stack.truncate(at)
-            continue
-        }
+        if stack[at].members.pos == stack[at].members.len { json_close(mut vm, style.gap, mut stack, mut out)?; continue }
         vm.poll_tick()?
         // Reserve the growing output before running a getter, toJSON or the replacer.
-        let capacity = vec_bytes(out.bytes) + vec_bytes(out.units)
-        if capacity > held { json_hold(mut vm, capacity - held)?; held = capacity }
+        json_keep(mut vm, mut held, out, plans)?
         let holder = stack[at].members.obj
         if array && callback == UNDEF {
             // Each hole emits null and a separator. Don't preempt a getter or replacer with a size error.
             let holes = json_holes(vm, holder, stack[at].members.pos, stack[at].members.len)
             if holes > 0 { json_room(out.limit, 5 * holes, false)? }
         }
-        let key = stack[at].members.next(mut vm, style.list)?
+        let key = if stack[at].shape != NO_ID {
+            let f = plans.fields[stack[at].first.to_u64() + stack[at].members.pos]
+            stack[at].members.pos += 1
+            stack[at].name = f.end
+            f.key
+        } else { stack[at].members.next(mut vm, style.list)? }
         let mark = vm.roots.len()
         let raw = vm.get(holder, key)?
         let v = json_prepare(mut vm, style, holder, key, raw)?
@@ -799,10 +985,8 @@ priv fn json_stringify(mut vm: Vm, value: Value, replacer: Value, space: Value, 
         stack[at].emitted = true
         json_indent(mut vm, mut out, style.gap, stack.len())?
         if !array {
-            let name = vm.key_value(key)?
-            json_bulk(mut vm, vm.heap.text_len(name))?
-            json_quote(mut out, vm.text(name), cancelled)?
-            out.append(if style.gap.len() != 0 { ": " } else { ":" })?
+            json_name_out(mut vm, mut out, key, cancelled)?
+            if style.gap.len() != 0 { out.put(32)? }
         }
         json_write(mut vm, style, mut stack, mut out, v, cancelled)?
     }

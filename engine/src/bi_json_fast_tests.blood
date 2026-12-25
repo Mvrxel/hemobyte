@@ -1,4 +1,5 @@
-/// A reviver sends JSON.parse to the generic reader, so one that changes nothing gives the answer to compare with.
+/// JSON.parse and JSON.stringify against the general code they stand in for. A reviver sends JSON.parse there, so one that
+/// changes nothing gives the answer to compare with.
 namespace vm_tests
 
 priv const SAME: str = r#"
@@ -148,6 +149,134 @@ test "JSON.parse reads generated text as the generic reader does" (seed: u64) {
             }
             let code = literal(.Utf16(move units))
             assert vm.eval(code, "text.js", false)? == hb.TRUE
+        }
+    }
+}
+
+// JSON.stringify. A replacer that changes nothing sends every member through the general code.
+priv const BUILD: str = r#"
+    let seed = 0;
+    const pick = n => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n };
+    const names = ["a", "b", "c", "id", "name", "", "0", "7", "07", "4294967294", "4294967295", "toJSON", "__proto__", "length", "q\"\\", "\n", "é", "☃", "\ud83d", "n".repeat(63), "n".repeat(64), "m".repeat(200)];
+    const words = ["", "a", "plain text", "exactly sixteen.", "seventeen letters", "tab\there", "quote\"", "back\\slash", "\0\x1f\x7f\x80\xff", "café", "\u2028", "😀", "\ud83d", "\ude00", "\ude00\ud83d", "x".repeat(70) + "\"", "Ā".repeat(20) + "\n"];
+    const numbers = [0, -0, 7, -7, 2147483647, 2147483648, -2147483648, 1.5, 0.1 + 0.2, 1e21, 1e-7, 5e-324, NaN, Infinity, -Infinity];
+    let log = [], shared = [];
+    function note(text) { if (log.length < 200) log.push(text) }
+    function make(depth) {
+        const kind = pick(depth > 4 ? 6 : 24);
+        if (kind < 2) return numbers[pick(numbers.length)];
+        if (kind < 4) return words[pick(words.length)] + (pick(3) ? "" : words[pick(words.length)]);
+        if (kind === 4) return [true, false, null, undefined, Symbol("s"), () => 1, function f() {}][pick(7)];
+        if (kind === 5) return pick(100000);
+        if (kind < 9) { const list = []; for (let n = pick(5); n > 0; n--) list.push(make(depth + 1)); return keep(list) }
+        if (kind < 13) { const o = {}; for (let n = pick(6); n > 0; n--) put(o, names[pick(names.length)], make(depth + 1)); return keep(o) }
+        if (kind < 16) return Array.from({ length: pick(4) }, (_, i) => ({ id: i, name: make(depth + 1), tags: make(depth + 1) }));
+        if (kind === 16 && shared.length) return shared[pick(shared.length)];
+        if (kind === 17) return special(depth);
+        if (kind === 18) { const o = { a: 1, b: make(depth + 1) }; Object.defineProperty(o, "hidden", { value: 1, enumerable: pick(2) === 0 }); return o }
+        if (kind === 19) { const o = { a: 1, b: 2, c: make(depth + 1) }; delete o[["a", "b", "c"][pick(3)]]; o.d = 4; return o }
+        if (kind === 20) { const list = [1, , make(depth + 1)]; if (pick(2)) list.extra = 1; if (pick(3) === 0) list[pick(2000)] = 2; return list }
+        if (kind === 21) return Object.setPrototypeOf({ a: 1, b: make(depth + 1) }, pick(2) ? null : { a: 5, inherited: 6 });
+        if (kind === 22) { const o = {}; for (let n = 0; n < 40; n++) o["k" + n] = n; o.last = make(depth + 1); if (pick(2)) delete o.k7; return o }
+        return class { static a = 1 };
+    }
+    function put(o, name, value) { Object.defineProperty(o, name, { value, enumerable: true, writable: true, configurable: true }) }
+    function keep(o) { if (shared.length < 8) shared.push(o); return o }
+    // Script that runs while the text is being written, and changes what is left to write.
+    function special(depth) {
+        // With the trap in them, they change while they are being written themselves.
+        const trap = { toJSON() { change(); return "trap" } };
+        const inner = make(depth + 1), target = keep({ x: pick(2) ? 1 : trap, y: { z: 2 }, w: 3 });
+        const list = keep([pick(2) ? 1 : trap, 2, { p: 1 }, 4]);
+        const changes = [
+            () => { delete target.y }, () => { target.y = "changed"; target.late = 1 }, () => { list.length = 1 }, () => { list.push(5) },
+            () => { list[3] = { q: 1 } }, () => { Object.defineProperty(target, "w", { get() { note("w"); return "from getter" }, enumerable: true }) },
+            () => { for (let i = 0; i < 300; i++) target["t" + i] = i; for (let i = 0; i < 300; i++) delete target["t" + i] },
+            () => { Object.prototype.toJSON = function () { note("late toJSON"); delete Object.prototype.toJSON; return this } }, () => {}
+        ];
+        const change = () => { note("change"); changes[pick(changes.length)]() };
+        switch (pick(9)) {
+            case 0: return new Date(pick(1e9));
+            case 1: return [{ toJSON(key) { note("toJSON " + key); change(); return inner } }, target, list];
+            case 2: return { get first() { change(); return inner }, target, list, end: 1 };
+            case 3: return [new Proxy({ a: inner }, {}), new Proxy([inner, 1], {})];
+            case 4: return [new String("s"), new Number(4), new Boolean(false), Object(Symbol("x"))];
+            case 5: return [new Map([[1, 2]]), new Error("e"), /x/g, new Uint8Array(3), JSON.rawJSON("1e3"), (function () { return arguments })(1, 2)];
+            case 6: return pick(4) ? inner : 10n;
+            case 7: { const o = { a: inner }; if (pick(3) === 0) o.self = o; return o }
+            default: return { a: 1, z: { toJSON() { change(); return this.q }, q: inner }, target, b: 2, list };
+        }
+    }
+    function text(replacer, space, n) {
+        seed = n; log = []; shared = [];
+        const value = make(0);
+        let out;
+        try { out = JSON.stringify(value, replacer, space) } catch (e) { out = e.name + ": " + e.message }
+        delete Object.prototype.toJSON;
+        return out + "\n" + log.join();
+    }
+    function written(n) {
+        const space = [undefined, undefined, 1, 10, "\t", "☃"][n % 6];
+        const fast = text(undefined, space, n), general = text((key, value) => value, space, n);
+        if (fast !== general) print(n, fast, general);
+        return fast === general;
+    }
+"#
+
+test "JSON.stringify writes generated values as it does with a replacer" (seed: u64) {
+    provide { Recorder } {
+        for stress in [false, true] {
+            let vm = hb.Vm.new(hb.Limits { gc_stress: stress })
+            let _ = vm.eval(std.bytes.of_str(BUILD), "build.js", false)?
+            let count: u64 = if stress { 10 } else { 300 }
+            let src = "let ok = true; for (let n = 0; n < $count; n++) ok = written(${seed * 1000} + n) && ok; ok"
+            let same = vm.eval(std.bytes.of_str(src), "run.js", false)? == hb.TRUE
+            std.test.assert_eq("texts", std.text.from_utf8_lossy(Captured.take()), "")
+            assert same
+        }
+    }
+}
+
+// What the Vm remembers between calls.
+
+test "JSON remembers shapes for the running realm only" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let src = r#"
+            const check = `(() => {
+                const v = JSON.parse('{"a":1,"b":{"a":2,"c":[{"a":3}]}}');
+                return [v, v.b, v.b.c[0]].every(o => Object.getPrototypeOf(o) === Object.prototype) + JSON.stringify(v);
+            })()`;
+            const other = new ShadowRealm(), text = 'true{"a":1,"b":{"a":2,"c":[{"a":3}]}}';
+            const both = () => eval(check) === text && other.evaluate(check) === text;
+            const before = both() && both();
+            other.evaluate("Object.prototype.toJSON = function () { return 'other' }; 0");
+            const apart = eval(check) === text && other.evaluate(check) === 'true"other"';
+            Object.prototype.toJSON = function () { return "mine" };
+            const mine = eval(check) === 'true"mine"';
+            delete Object.prototype.toJSON;
+            Array.prototype.toJSON = function () { return this.length };
+            const list = eval(check) === 'true{"a":1,"b":{"a":2,"c":1}}';
+            delete Array.prototype.toJSON;
+            before && apart && mine && list && eval(check) === text
+        "#
+        assert vm.eval(std.bytes.of_str(src), "realms.js", false)? == hb.TRUE
+    }
+}
+
+test "JSON does not keep names or shapes alive" {
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        for name in ["first name", "second name", "first name"] {
+            let src = "{ const v = JSON.parse('[{\"$name\":1,\"b\":2},{\"$name\":3,\"b\":4}]'); JSON.stringify(v) === '[{\"$name\":1,\"b\":2},{\"$name\":3,\"b\":4}]' ? v[1] : 0 }"
+            let v = vm.eval(std.bytes.of_str(src), "names.js", false)?
+            assert v.is_obj()
+            let shape = vm.heap.objs[v.id().to_u64()].shape.to_u64()
+            let key = vm.key_of(name)?
+            assert vm.heap.shapes[shape].keys[0] == key
+            assert vm.heap.marks.shapes.state[shape] != 0 && vm.heap.marks.atoms.state[key.raw.to_u64()] != 0
+            vm.collect()
+            assert vm.heap.marks.shapes.state[shape] == 0 && vm.heap.marks.atoms.state[key.raw.to_u64()] == 0
         }
     }
 }
