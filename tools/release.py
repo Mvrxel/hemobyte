@@ -15,6 +15,8 @@ import benchmark
 
 ROOT = benchmark.ROOT
 FLAGS = ['--release', '--lto', 'full']
+# What each program is built from. "native.main" is the shell with the native tier.
+ENTRIES = {'shell.main': ['engine', 'cli'], 'native.main': ['engine', 'cli', 'jit']}
 # LLVM options that keep the interpreter loop's own state in registers. docs/release.md says how.
 CODEGEN = ['-disable-constant-hoisting', '-regalloc-csr-first-time-cost=20', '-enable-misched=false', '-disable-tail-duplicate']
 # One path for every checkout: at start a program resolves its directory, and that work shows in the counts.
@@ -30,11 +32,12 @@ def output(*command):
     return subprocess.run(command, cwd=ROOT, check=True, capture_output=True, text=True).stdout
 
 
-def inputs():
+def inputs(entry):
     """Digest everything a profile depends on. Clang alone notices only changes to a function's control flow."""
-    files = output('git', 'ls-files', '-co', '--exclude-standard', 'engine', 'cli', 'workspace.blood').splitlines()
+    files = output('git', 'ls-files', '-co', '--exclude-standard', 'workspace.blood', *ENTRIES[entry]).splitlines()
     found = {f: benchmark.sha256((ROOT / f).read_bytes()) for f in files if (ROOT / f).is_file()}
     found |= {f'workload {w["name"]}': benchmark.sha256(benchmark.program(w)) for w in workloads()}
+    found['entry'] = entry
     return found | {tool: output(tool, '--version').splitlines()[0] for tool in ('blood', 'clang-19')}
 
 
@@ -71,25 +74,25 @@ def linker(directory, functions):
     return str(script)
 
 
-def build(out, pgo, **settings):
-    """Build the shell and return the compiler's report. Environment switches must not change the flags."""
+def build(entry, out, pgo, **settings):
+    """Build the program and return the compiler's report. Environment switches must not change the flags."""
     environment = {k: v for k, v in os.environ.items() if not k.startswith('BLOOD_')} | settings
-    done = subprocess.run(['blood', 'build', *FLAGS, '--pgo', pgo, 'shell.main', '-o', out], cwd=ROOT,
+    done = subprocess.run(['blood', 'build', *FLAGS, '--pgo', pgo, entry, '-o', out], cwd=ROOT,
                           env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if done.returncode:
         sys.exit(f'{done.stdout}\nblood build --pgo {pgo} failed')
     return done.stdout
 
 
-def train(profile):
+def train(entry, profile):
     """Run each workload once on an instrumented build and merge the counts. The same source gives the same bytes."""
     try:
         TRAINING.mkdir()
     except FileExistsError:
         sys.exit(f'{TRAINING} exists. Another training is running, or one was killed and you can delete it.')
     try:
-        before = inputs()
-        build(TRAINING / 'instrumented', 'generate')
+        before = inputs(entry)
+        build(entry, TRAINING / 'instrumented', 'generate')
         counts = []
         for workload in workloads():
             source, raw = TRAINING / f'{workload["name"]}.js', TRAINING / f'{workload["name"]}.profraw'
@@ -103,7 +106,7 @@ def train(profile):
             if not raw.exists():
                 sys.exit(f'{workload["name"]}: wrote no profile')
             counts.append(raw)
-        if inputs() != before:
+        if inputs(entry) != before:
             sys.exit('the source changed while training; run this again')
         subprocess.run(['llvm-profdata-19', 'merge', '-o', profile, *counts], check=True)
         beside(profile, '.order').write_text('\n'.join(order(counts)) + '\n')
@@ -117,11 +120,11 @@ def beside(profile, suffix):
     return profile.with_name(profile.name + suffix)
 
 
-def check(profile):
+def check(entry, profile):
     for path in profile, beside(profile, '.order'), beside(profile, '.json'):
         if not path.is_file():
             sys.exit(f'{path} is missing. A profile is three files that belong together.')
-    trained, now = json.loads(beside(profile, '.json').read_text()), inputs()
+    trained, now = json.loads(beside(profile, '.json').read_text()), inputs(entry)
     changed = sorted(k for k in trained.keys() | now.keys() if trained.get(k) != now.get(k))
     if changed:
         sys.exit(f'{profile} does not match the source. Changed since it was trained: {", ".join(changed[:10])}'
@@ -132,6 +135,7 @@ def check(profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-o', '--out', type=Path, default=ROOT / 'build' / 'hemobyte')
+    parser.add_argument('--entry', choices=ENTRIES, default='shell.main', help='program to build (default: shell.main)')
     parser.add_argument('--profile', type=Path, help='use this profile instead of training a new one')
     options = parser.parse_args()
     out = options.out.absolute()
@@ -142,12 +146,13 @@ def main():
         profile = options.profile.absolute()
     else:
         profile = out.with_name(out.name + '.profdata')
-        train(profile)
-    check(profile)
+        train(options.entry, profile)
+    check(options.entry, profile)
     # Publish only a checked build, so a failure never leaves a slower binary under the name.
     candidate = out.with_name(out.name + '.new')
     with tempfile.TemporaryDirectory(prefix='link-', dir=ROOT / 'build') as directory:
-        report = build(candidate, f'use={profile}', BLOOD_CC=linker(Path(directory), beside(profile, '.order')))
+        compiler = linker(Path(directory), beside(profile, '.order'))
+        report = build(options.entry, candidate, f'use={profile}', BLOOD_CC=compiler)
     stale = re.search(r'pgo: (\d+) stale fn', report)
     if not stale or int(stale[1]):
         candidate.unlink()

@@ -6,6 +6,8 @@ One command builds the fastest binary:
 python3 tools/release.py    # writes build/hemobyte
 ```
 
+`--entry native.main -o build/hemobyte-jit` builds the shell with the native tier instead. It gets a profile of its own, because the interpreter runs less of each program there.
+
 It builds an instrumented engine, runs the tuning set once on it, and builds the release from what it counted. That takes about four minutes, because it compiles the engine twice with full link-time optimization. Use it for every measurement. While you work on the engine, `blood build --release shell.main -o build/hemobyte` is faster to build and slower to run.
 
 | Setting | What it does |
