@@ -108,6 +108,19 @@ Use either promises or plain values for a tool, never both. `await` accepts both
 
 The function runs on the VM's thread, inside `hb_start...` or `hb_reply`, and the script waits for it. Return `Later` for slow work. **Do not call `hb_*` with this run or its program from it, and do not leave it with `longjmp` or a C++ exception.**
 
+## Read the console and stop a run
+
+Two more functions in the context are optional. `write` gets each line that the script prints with `console.log` or `print`. Without it the lines are lost. `stop` is asked at each entry and job and at least every 1,024 steps, so keep it cheap. `true` ends the run with `Failed` and the code `cancelled`. That gives a time limit without a second thread:
+
+```c
+static bool stop(uint8_t *host) { return now_ms() > ((Task *)host)->deadline_ms; }
+static void write(uint8_t *host, uint32_t stream, const uint8_t *text, size_t len) { append(&((Task *)host)->log, text, len); }
+
+hbc_RunContext context = {.seed = 42, .answer = answer, .write = write, .stop = stop, .host = (uint8_t *)&task};
+```
+
+Limit what you keep: a script can print until its steps run out. Nobody asks `stop` while a run waits for a reply, so check the deadline in your own loop too, and call `hb_cancel`. The rules for `answer` hold for both functions.
+
 ## Choose your own budgets
 
 The defaults suit a small task from a stranger. Start with `hb_default_profile()` and raise what your scripts need. This host lets a script make 200 calls, wait for 50 of them at once and read a list of 1 MiB:

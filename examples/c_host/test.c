@@ -558,6 +558,46 @@ static void at_once(void) {
     CHECK(hb_release(h));
 }
 
+typedef struct { char text[128]; size_t len; int asked, limit; } Console;
+
+static void write_line(uint8_t *host, uint32_t stream, const uint8_t *text, size_t len) {
+    Console *c = (Console *)host;
+    c->len += snprintf(c->text + c->len, sizeof c->text - c->len, "%u:%.*s", stream, (int)len, text);
+}
+
+static bool stop_at_limit(uint8_t *host) {
+    Console *c = (Console *)host;
+    return ++c->asked > c->limit;
+}
+
+static void output_and_stop(void) {
+    Console c = {.limit = 1000000};
+    taskmap_RunOptions opts = {.limits = hb_default_policy()};
+    hbc_RunContext ctx = {.seed = 1, .write = write_line, .host = (uint8_t *)&c};
+    uint64_t h = hb_start_with_context(BYTES("console.log('load'); export default async x => { print('a', {b: [x]});"
+                                             "console.log('π', await ask()); return 1 }"), BYTES("2"), BYTES("[\"ask\"]"), &opts, &ctx);
+    CHECK(!strcmp(c.text, "1:load\n1:a { b: [ 2 ] }\n"));
+    CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[]"), false, BYTES("3")));
+    CHECK(!strcmp(c.text, "1:load\n1:a { b: [ 2 ] }\n1:π 3\n"));
+    expect(h, hbc_Kind_Done, "", "1");
+    CHECK(hb_release(h));
+
+    /* No second thread: the VM asks at least every 1,024 steps while the script runs. A waiting run asks nothing. */
+    ctx.write = NULL;
+    ctx.stop = stop_at_limit;
+    const char spin[] = "export default async n => { console.log(1); await ask(); for (let i = 0; i < n; i++) {} return 1 }";
+    h = hb_start_with_context(BYTES(spin), BYTES("50000"), BYTES("[\"ask\"]"), &opts, &ctx);
+    CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[]"), false, BYTES("3")));
+    expect(h, hbc_Kind_Done, "", "1");
+    CHECK(hb_release(h) && c.asked > 40 && c.asked < 200);
+    h = hb_start_with_context(BYTES(spin), BYTES("50000"), BYTES("[\"ask\"]"), &opts, &ctx);
+    c.limit = c.asked + 20;
+    CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[]"), false, BYTES("3")));
+    expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
+    expect(h, hbc_Kind_Closed, "", "");
+    CHECK(hb_release(h) && c.asked == c.limit + 1);
+}
+
 static void preparation(void) {
     const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"requires\":{\"max_calls\":1},\"modules\":{"
         "\"a\":\"let n=0; export function run(x) { return [++n,x] }\"}}";
@@ -930,6 +970,7 @@ int main(void) {
     profile_authority();
     raised_limits();
     at_once();
+    output_and_stop();
     preparation();
     prepared_runs();
     exact_integers();
