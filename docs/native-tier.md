@@ -16,6 +16,7 @@ The interpreter runs a function first. The tier compiles it once one of these co
 | What it counts | Count |
 |---|---|
 | Steps (loop laps and calls) that the interpreter takes without stopping | more than 511 |
+| The same, if the interpreter then stands at a call: the function that it calls | more than 511 |
 | Calls from machine code to a function that has none | 16 |
 | Times the engine goes on at one instruction, after it has started or resumed the function 64 times | 64 |
 

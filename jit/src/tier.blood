@@ -124,10 +124,16 @@ fn sampled(mut vm: hb.Vm, mask: u64) -> u32 needs { Compiler } {
     if before - vm.fuel > most / 2u64 { hot(mut vm, pc) }
     pc
 }
-/// The interpreter stopped at pc. drive finishes this instruction, so a unit starts at the next.
+/// The interpreter stopped at pc. drive finishes this instruction, so a unit starts at the next. A call goes on in the
+/// function it calls, and with recursion that may be long before it returns.
 fn hot(mut vm: hb.Vm, pc: u32) needs { Compiler } {
     let f = vm.frames[vm.frames.len() - 1u64]
-    if vm.codes[f.code.to_u64()].ins[pc.to_u64()].op is .Poll | .Call { Compiler.compile(mut vm, f.code, f.base.to_u64(), pc + 1u32) }
+    let i = vm.codes[f.code.to_u64()].ins[pc.to_u64()]
+    if i.op is .Poll | .Call { Compiler.compile(mut vm, f.code, f.base.to_u64(), pc + 1u32) }
+    if i.op != .Call { return }
+    let at = f.base.to_u64() + i.b.to_u64()
+    let c = vm.closure_code(vm.stack[at]).to_u64()
+    if c < vm.natives.len() && vm.codes[c].flags & (hb.CF_ARGS | hb.CF_CTOR) == 0u32 && vm.natives[c].entry == 0u64 { Compiler.compile(mut vm, c.to_u32(), at + 1u64, 0u32) }
 }
 
 /// The rest of window: compile and enter machine code again until there is an instruction for drive.
@@ -159,8 +165,19 @@ fn carry_on(mut vm: hb.Vm, mask: u64, first: u32) -> u32 needs { Compiler, Enter
         } else {
             let at = seek(mut vm)
             if at == ALWAYS { return vm.frames[last].pc.wrapping_add(1u32) }
-            if at < ALWAYS && kind == MISS { return sampled(mut vm, mask) }
-            if at <= REFUSED { return hb.window(mut vm, mask & BRIEF) }
+            if at <= REFUSED {
+                let code = vm.frames[last].code.to_u64()
+                let from = vm.frames[last].pc.wrapping_add(1u32).to_u64()
+                let before = vm.fuel
+                let to = if at < ALWAYS && kind == MISS { sampled(mut vm, mask) } else { hb.window(mut vm, mask & BRIEF) }
+                // The more steps the interpreter took from here, the fewer times it has to be asked.
+                if at < ALWAYS && vm.natives[code].resume.len() > 0u64 {
+                    let asked = vm.natives[code].resume[from]
+                    let more = asked + ((before - vm.fuel) / 8u64).to_u32()
+                    if asked < ALWAYS { vm.natives[code].resume[from] = std.num.min(more, Compiler.patience().hot - 1u32) }
+                }
+                return to
+            }
         }
         // There is a unit, so set_up has run.
         if vm.native == 0u64 { own_tables(mut vm) }
