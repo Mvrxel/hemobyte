@@ -9,7 +9,7 @@
   <a href="#how-the-engine-works">Internals</a> &nbsp;·&nbsp;
   <a href="#conformance">Conformance</a> &nbsp;·&nbsp;
   <a href="#performance">Performance</a> &nbsp;·&nbsp;
-  <a href="#checkpoint-coming-soon">Checkpoint</a> &nbsp;·&nbsp;
+  <a href="#fix-and-resume-coming-soon">Fix and resume</a> &nbsp;·&nbsp;
   <a href="#build">Build</a>
 </p>
 
@@ -145,14 +145,31 @@ The engine asks the host whether to stop at least every 1,024 steps. One built-i
 > [!IMPORTANT]
 > Limits do not isolate a script from your process. Run hostile code in [a process of its own](examples/supervised/README.md).
 
-## Checkpoint (coming soon)
+## Fix and resume (coming soon)
 
-Nothing in this section is built yet. With `checkpoint` on, a run records each tool call with its arguments and reply, and the host stores that record.
+**Every run can be fixed and resumed. No setup, no double writes.** Nothing in this section is on `main` yet.
 
-- **Fix and continue.** A script fails halfway, and the model corrects it. The corrected script runs from the top and gets the recorded replies, so it does not repeat the writes in the record. If it tries a different write than one already made, it stops, unless your app allows it to go on.
-- **Plan, then apply.** In a dry run, reads are real and writes are only collected in a list. Once you approve the list, the same writes run for real.
+A script fails halfway, and the model corrects it. The corrected script runs from the top, but every tool call that already has a result gets that result from a journal instead of running again. The journal is always on:
 
-If a process dies after a tool acted but before its reply was recorded, the host has to find out whether the write happened. Later, a paused session could also be saved as its difference from a fresh instance.
+- **What it records.** Each tool call gets a stable key and is stored with its arguments and result. The values of `Math.random`, `Date.now` and `crypto.randomUUID` are stored too, so the corrected script replays the same way.
+- **Writes and reads.** A tool counts as a write unless you mark it as a read or as safe to repeat. hemobyte never repeats a write on its own.
+- **A changed write.** If the corrected script tries a different write than one already made, the run stops, unless your app allows it.
+
+The journal cannot tell what happened inside your tool. If the process dies after a tool acted but before its result was stored, your app has to find out whether the write went through.
+
+### Also coming
+
+| Feature | What it does |
+| --- | --- |
+| Errors for models | An error suggests a fix. For example, `fs.write is not a function` points to `fs.read` |
+| Tools before a run | Lists the tools that a script uses before it starts |
+| Hooks | Your code runs before and after each tool call, to ask for approval or to do a dry run: reads are real, and writes wait in a list until you approve them |
+| No `eval` | An option turns off `eval` and `Function` |
+| Saved runs | Saves the state of a paused run when you ask for it |
+| Sessions | Keeps state from one script to the next, in the C and WebAssembly APIs |
+| TypeScript in scripts | An option erases the types and runs the rest. It does not check them |
+
+The names in these APIs are not settled.
 
 ## How the engine works
 
