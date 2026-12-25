@@ -1,0 +1,60 @@
+namespace jit
+
+/// Chains of generators as deep as the limit allows, and deeper, stepped by loops that have machine code. Opening a loop fails at the
+/// same depth as its first step, so every other chain starts here and goes on one level further down.
+const DEEP_CHAINS: str = "function* steps(n) { for (var i = 0; i < n; i++) yield i } function* pass(s) { yield* s } function* again(s) { for (var x of s) yield x } var log = '', g, s; function walk() { try { for (var x of g) s += x } catch (e) { s += e.message } } for (var t = 0; t < 24; t++) { for (var deep = 0; deep < 14; deep++) { g = steps(9); s = 0; for (var k = 0; k < deep; k++) g = (k ^ t >> 1) & 1 ? pass(g) : again(g); if (t & 1) { try { s += g.next().value } catch (e) { s += e.message } [0].forEach(walk) } else walk(); log += s + ' ' } } throw Error(log)"
+
+test "a chain of generators in machine code ends at the depth limit" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        for depth in 1u32..18u32 {
+            let limits = hb.Limits { native_depth: depth }
+            let (want, _) = provide { Quiet } { outcome(DEEP_CHAINS, limits) }
+            let (got, units) = provide { Native } { outcome(DEEP_CHAINS, limits) }
+            same(DEEP_CHAINS, limits, want, got)
+            assert units > 0u64
+        }
+    } }
+}
+
+/// Each step of these loops lets the engine collect, even one that allocates nothing. If machine code went on instead, the script would
+/// run out of memory at another instruction, and the error says where.
+test "loops in machine code run out of memory where the interpreter does" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let sources = ["bag", "bag", "bag", "new Count(40)", "count(40)", "pass(count(30))", "list", "[1, 2, 3, 4, 5]", "pass(bag)", "book.keys()"]
+    let bodies = ["keep.push({ q: q })", "text += q", "keep.push([q, q])", "keep[keep.length] = q", "keep[keep.length] = q", "sum += keep.length", "keep.push(text + q)", "keep.push(function () { return q })", "sum += q in keep ? 1 : 2", "if (keep.length > ${t.pick(9000u64) + 500u64}) keep = []"]
+    let loops = ""
+    for _k in 0u64..3u64 {
+        let body = "${bodies[t.pick(bodies.len())]}; ${bodies[t.pick(bodies.len())]}"
+        loops.push(if t.pick(3u64) == 0u64 { "for (var q in ${["list", "names"][t.pick(2u64)]}) { $body }\n" } else { "for (var q of ${sources[t.pick(sources.len())]}) { $body }\n" })
+    }
+    let src = "var keep = [], text = '', sum = 0, log = '', list = [], names = {}, bag = new Set(), book = new Map();
+for (var i = 0; i < 40; i++) { list.push(i); names['k' + i] = i; bag.add(i * 0.5); book.set(i, 'v') }
+function Count(n) { this.i = 0; this.n = n } Count.prototype[Symbol.iterator] = function () { return this }; Count.prototype.next = function () { return { value: this.i, done: this.i++ >= this.n } };
+function* count(n) { for (var i = 0; i < n; i++) yield i } function* pass(s) { yield* s }
+function run() { $loops }
+for (var i = 0; i < 400; i++) { try { run() } catch (e) { var found = e.message + e.stack; keep = []; text = ''; log += found } }
+throw Error(log.slice(-3000) + log.length + ' ' + sum)"
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let limits = hb.Limits { memory_bytes: 1500000u64 + t.pick(900000u64), steps: 300000u64 }
+        let (want, _) = provide { Quiet } { outcome(src, limits) }
+        let (got, units) = provide { Native } { outcome(src, limits) }
+        same(src, limits, want, got)
+        assert units > 0u64
+    } }
+}
+
+test "a constant that a register held before a loop says nothing about the loop" {
+    let src = "var bag = new Set([1, 2, 3]), names = { x: 1, y: 2 }, log = '';
+function* count(n) { for (var i = 0; i < n; i++) yield i }
+function values(s) { var n = 0; { let a = true, b = true, c = true, d = true, e = true, f = true; if (!a || !b || !c || !d || !e || !f) return -1 } for (var x of s) n += x; return n }
+function keys(s) { var n = ''; { let a = true, b = true, c = true, d = true, e = true, f = true; if (!a || !b || !c || !d || !e || !f) return -1 } for (var x in s) n += x; return n }
+function parts(s) { { let a = false, b = false, c = false, d = false, e = false, f = false; if (a || b || c || d || e || f) return -1 } var [p, q, r, z = 9] = s; return p + q + r + z }
+for (var i = 0; i < 300; i++) log = [values(bag), values([4, 5]), values(count(4)), keys(names), keys([1, 2]), parts(bag), parts(count(3))].join();
+throw Error(log)"
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let (want, _) = provide { Quiet } { outcome(src, hb.Limits {}) }
+        let (got, units) = provide { Native } { outcome(src, hb.Limits {}) }
+        same(src, hb.Limits {}, want, got)
+        assert want.error.starts_with("Error: 6,9,6,xy,01,15,12") && units > 0u64
+    } }
+}

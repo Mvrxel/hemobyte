@@ -78,7 +78,8 @@ fn function_data(vm: hb.Vm, v: hb.Value) -> Option<u64> {
     .Some(vm.heap.objs[v.id().to_u64()].data.to_u64())
 }
 /// What to expect of the operands of instruction pc. For a Call it is the native function that it will probably find, or
-/// ANY_CLOSURE. For an element or a length it is TEXT if the thing read is probably a string, and NAMED if the index is.
+/// ANY_CLOSURE. For an element or a length it is TEXT if the thing read is probably a string, LISTED if it is an array, and
+/// NAMED if the index is a string. For a loop see loop_kind.
 fn expected(vm: hb.Vm, ins: [hb.Ins], pc: u64, slots: [hb.Value], f: Option<u64>) -> u16 {
     let i = ins[pc]
     let left = 64u64
@@ -87,18 +88,32 @@ fn expected(vm: hb.Vm, ins: [hb.Ins], pc: u64, slots: [hb.Value], f: Option<u64>
             let .Some(data) = function_data(vm, probable(vm, ins, pc, i.b, slots, f, mut left)) else { return ANY_CLOSURE }
             if vm.heap.funcs[data].code == hb.NO_ID { vm.heap.funcs[data].native } else { ANY_CLOSURE }
         }
-        .GetElem => (if probable(vm, ins, pc, i.b, slots, f, mut left).is_str() { TEXT } else { 0u16 }) | (if probable(vm, ins, pc, i.c, slots, f, mut left).is_str() { NAMED } else { 0u16 })
+        .GetElem => {
+            let v = probable(vm, ins, pc, i.b, slots, f, mut left)
+            (if v.is_str() { TEXT } else if class_at(vm, v) == .Some(.Array) { LISTED } else { 0u16 }) | (if probable(vm, ins, pc, i.c, slots, f, mut left).is_str() { NAMED } else { 0u16 })
+        }
         .GetLength => if probable(vm, ins, pc, i.b, slots, f, mut left).is_str() { TEXT } else { 0u16 }
         .SetElem => if probable(vm, ins, pc, i.b, slots, f, mut left).is_str() { NAMED } else { 0u16 }
+        .IterOpen | .IterNext | .IterClose => loop_kind(vm, ins, pc, slots, f)
         _ => 0u16
     }
 }
 const TEXT: u16 = 1
 const NAMED: u16 = 2
+const LISTED: u16 = 4
 /// Whether machine code has this native function for this many arguments.
 fn inlines(native: u16, argc: u8) -> bool {
     native == hb.ARRAY_PUSH && argc == 1u8 || native == hb.ARRAY_POP && argc == 0u8 || native == hb.FUNCTION_CALL
         || native == hb.CHAR_CODE_AT && argc == 1u8 || math_op(native, argc) is .Some(_)
+}
+/// Go to `due` if hb.Vm.safe_point would collect now. Overwrites r. drive asks before some instructions that allocate
+/// nothing. Code for those has to ask too, or a script can run out of memory at another instruction.
+fn Asm.no_collect(mut a: Asm, l: Layout, r: u8, due: u32) {
+    a.load(true, r, field(VM, l.vm_bytes))
+    a.alu(true, CMP, r, .M(field(VM, l.vm_collect)))
+    a.jcc(IF_AE, due)
+    a.cmp8(field(VM, l.vm_stress), 0u8)
+    a.jcc(IF_NE, due)
 }
 /// Check that r holds this native function of the running realm, and that drive would do nothing else before it runs:
 /// fail for calls nested too deeply or, if the call `allocates`, collect. It stays in r while the call runs, so the
@@ -115,13 +130,7 @@ fn Unit.native(mut u: Unit, r: u8, id: u16, allocates: bool, miss: u32) {
     u.a.jcc(IF_NE, miss)
     u.a.cmp16(field(RCX, l.func_realm), ((u.flags & hb.CF_REALM) >> 16u32).to_u16())
     u.a.jcc(IF_NE, miss)
-    if allocates {
-        u.a.load(true, RAX, field(VM, l.vm_bytes))
-        u.a.alu(true, CMP, RAX, .M(field(VM, l.vm_collect)))
-        u.a.jcc(IF_AE, miss)
-        u.a.cmp8(field(VM, l.vm_stress), 0u8)
-        u.a.jcc(IF_NE, miss)
-    }
+    if allocates { u.a.no_collect(l, RAX, miss) }
     u.a.load(false, RAX, field(VM, l.vm_depth))
     u.a.alu(false, CMP, RAX, .M(field(VM, l.vm_max_depth)))
     u.a.jcc(IF_AE, miss)
@@ -231,6 +240,7 @@ fn Unit.start(mut u: Unit, i: hb.Ins, r: u8, argc: u8, pc: u32, steps: i32) {
 
 /// Return and ReturnUndef: to the machine code that called, or through the bottom of the stay to a caller that did not.
 fn Unit.give_back(mut u: Unit, i: hb.Ins, pc: u32) {
+    if u.flags & hb.CF_GENERATOR != 0u32 { u.finishes(i, pc); return }
     let flagged = u.later(.Constructed(pc))
     u.a.alu_imm(false, CMP, .M(field(FRAME, u.l.frame_flags)), 0i32)
     u.a.jcc(IF_NE, flagged)
@@ -243,7 +253,7 @@ fn Unit.give_back(mut u: Unit, i: hb.Ins, pc: u32) {
 fn Unit.cold_constructed(mut u: Unit, pc: u32) {
     let i = u.f.ins[pc.to_u64()]
     if u.flags & hb.CF_DERIVED != 0u32 { u.exit(STOP | pc); return }
-    let other = u.later(.Exit(STOP | pc))
+    let other = u.a.label()
     let done = u.a.label()
     u.a.alu_imm(false, CMP, .M(field(FRAME, u.l.frame_flags)), hb.FF_NEW.to_i32())
     u.a.jcc(IF_NE, other)
@@ -257,6 +267,8 @@ fn Unit.cold_constructed(mut u: Unit, pc: u32) {
     u.a.bind(done)
     u.a.alu_imm(true, SUB, .R(FRAME), 32i32)
     u.a.ret()
+    u.a.bind(other)
+    u.answers(i, pc)
 }
 /// hb.note_made: remember at the constructor how many properties the object in r[0] got, for the size of the next one.
 priv fn Unit.note_made(mut u: Unit) {

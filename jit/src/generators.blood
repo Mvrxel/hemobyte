@@ -1,0 +1,466 @@
+/// Generators that a loop or yield* steps, as in suspend.blood of the engine: their frames are pushed and popped here.
+///
+/// Such a frame leaves no return address on the machine's stack. What is on top there still belongs to the frame below, so
+/// it does not matter whether this stay pushed the generator's frame or drive did: both ways, Yield finds the instruction
+/// that it answers through that frame's pc, as hb.Vm.leave_generator does. drive makes generators, passes throw and return
+/// to them, and steps them for a call of next.
+namespace jit
+
+/// An entry of heap.generators, and what its phases look like.
+@derive(Copy, Show)
+struct SleeperLayout {
+    table: u32 = 0, size: u32 = 0, next_method: u32 = 0, realm_now: u32 = 0
+    regs: u32 = 0, callee: u32 = 0, code: u32 = 0, func: u32 = 0, data: u32 = 0, pc: u32 = 0, next: u32 = 0, live: u32 = 0, frame: u32 = 0
+    realm: u32 = 0, to: u32 = 0, kind: u32 = 0, state: u32 = 0
+    class: u8 = 0, start: u8 = 0, yields: u8 = 0, running: u8 = 0, done: u8 = 0
+    ins_op: u32 = 0, ins_b: u32 = 0, ins_c: u32 = 0, iter_next: u8 = 0, delegate: u8 = 0
+    seen_shape: u32 = 0, seen_done: u32 = 0, seen_value: u32 = 0      // of the result object that the engine saw last, see hb.StepSlots
+}
+/// Jump to them with the instruction's pc in edx. They use every register that caches values.
+/// wake: step the generator in rax, for which r8 is what it is sent. rcx is the address of the first slot above the frame.
+/// pass: yield rax. The next step gets what it is sent in register r8 and its kind in r9, and goes on after ecx.
+/// over: return rax from a generator.
+/// answer: return the object rax from the next method of another iterator.
+/// hand: the same without the object. rax is its value, or a hole for none, and r8 its done.
+@derive(Copy)
+struct SleeperCode { wake: u64 = 0, pass: u64 = 0, over: u64 = 0, answer: u64 = 0, hand: u64 = 0 }
+
+fn short_at(mut x: u16, fp: u64) -> u64 needs { Probe } { Probe.first(fp, |_c: std.ffi.Ctx| -> u64 { x += 1u16; 0u64 }, std.ffi.Ctx.null()) }
+fn sleeper_layout(mut vm: hb.Vm, probe: u64, at: u64, l: Layout) -> SleeperLayout needs { Probe } fails { Unknown } {
+    let r = SleeperLayout {}
+    r.table = inside(table_at(mut vm.heap.generators, probe), at)?
+    r.next_method = inside(word_at(mut vm.protos.generator_next.raw, probe), at)?
+    r.realm_now = inside(short_at(mut vm.realm, probe), at)?
+    let some: Vec<hb.Suspended> = [move hb.Suspended {
+        regs: [hb.UNDEF, hb.NULL], callee: hb.Value { raw: 0x6c01_0001_6c02_0002u64 }, code: 0x6c03_0003u32, func: 0x6c04_0004u32, data: 0x6c05_0005u32
+        pc: 0x6c06_0006u32, next: 0x6c07_0007u32, live: 0x6c08_0008u32, size: 0x6c09_0009u32, realm: 1u16, to: 1u8, kind: 1u8, state: .Start
+    }]
+    let s = first(probe, table_at(mut some, probe), l)
+    let n = std.mem.size_of<hb.Suspended>()
+    r.size = n.to_u32()
+    r.regs = (table_at(mut some[0u64].regs, probe) - s).to_u32()
+    r.callee = find(probe, s, n, 8u64, 0x6c01_0001_6c02_0002u64)?
+    r.code = find(probe, s, n, 4u64, 0x6c03_0003u64)?
+    r.func = find(probe, s, n, 4u64, 0x6c04_0004u64)?
+    r.data = find(probe, s, n, 4u64, 0x6c05_0005u64)?
+    r.pc = find(probe, s, n, 4u64, 0x6c06_0006u64)?
+    r.next = find(probe, s, n, 4u64, 0x6c07_0007u64)?
+    r.live = find(probe, s, n, 4u64, 0x6c08_0008u64)?
+    r.frame = find(probe, s, n, 4u64, 0x6c09_0009u64)?
+    r.realm = changed(probe, mut some, s, n) { mut x => x.realm = 2u16 }?
+    r.to = changed(probe, mut some, s, n) { mut x => x.to = 2u8 }?
+    r.kind = changed(probe, mut some, s, n) { mut x => x.kind = 2u8 }?
+    r.start = 0u8
+    r.state = changed(probe, mut some, s, n) { mut x => x.state = .Yield }?
+    let state = s + r.state.to_u64()
+    r.yields = load8(probe, state)
+    some[0u64].state = .Running
+    r.running = load8(probe, state)
+    some[0u64].state = .Done
+    r.done = load8(probe, state)
+    some[0u64].state = .Start
+    r.start = load8(probe, state)
+    keep(some)
+
+    let objs: Vec<hb.Obj> = [hb.Obj { shape: 0u32, data: 0u32, class: .Generator, flags: 0u8, slots: [] }]
+    r.class = load8(probe, first(probe, table_at(mut objs, probe), l) + l.obj_class.to_u64())
+    keep(objs)
+    let ins: Vec<hb.Ins> = [hb.Ins { op: .IterNext, a: 0xd1u8, b: 0xd2u8, c: 0xd3u8, imm: 0x5e01_0001i32 }]
+    let i = first(probe, table_at(mut ins, probe), l)
+    let n = std.mem.size_of<hb.Ins>()
+    r.ins_b = find(probe, i, n, 1u64, 0xd2u64)?
+    r.ins_c = find(probe, i, n, 1u64, 0xd3u64)?
+    r.ins_op = changed(probe, mut ins, i, n) { mut x => x.op = .Delegate }?
+    r.delegate = load8(probe, i + r.ins_op.to_u64())
+    ins[0u64].op = .IterNext
+    r.iter_next = load8(probe, i + r.ins_op.to_u64())
+    keep(ins)
+    if n != 8u64 { fail Unknown {} }
+    r.seen_shape = inside(half_at(mut vm.step_slots.shape, probe), at)?
+    r.seen_done = inside(half_at(mut vm.step_slots.done, probe), at)?
+    r.seen_value = inside(half_at(mut vm.step_slots.value, probe), at)?
+    r
+}
+
+/// Store the lowest byte of a register, or a constant, in memory.
+priv fn Asm.store8(mut a: Asm, m: At, s: u8) { a.op(0u8, false, false, 0x88u8, s, .M(m), true) }
+priv fn Asm.store8_imm(mut a: Asm, m: At, x: u8) { a.op(0u8, false, false, 0xc6u8, 0u8, .M(m)); a.bytes.push(x) }
+priv fn Asm.load16(mut a: Asm, d: u8, m: At) { a.op(0u8, false, true, 0xb7u8, d, .M(m)) }
+
+/// `out` is the way out of machine code, and what starts at `at` goes on at an instruction.
+fn sleeper_code(mut a: Asm, l: Layout, at: u64, out: u32) -> SleeperCode {
+    let leave = a.outside(at)
+    let wake = a.bytes.len()
+    a.sleeper_wake(l, leave, out)
+    let pass = a.bytes.len()
+    a.sleeper_pass(l, leave, out)
+    let over = a.bytes.len()
+    a.sleeper_over(l, leave, out)
+    let answer = a.bytes.len()
+    let hand = a.method_answer(l, leave, out)
+    SleeperCode { wake: at + wake, pass: at + pass, over: at + over, answer: at + answer, hand: at + hand }
+}
+/// d = the address of what generator object d keeps between two steps.
+priv fn Asm.sleeper(mut a: Asm, l: Layout, d: u8) {
+    a.lea(d, At { base: d, index: d, scale: 2u8 })
+    a.load(false, d, At { base: OBJS, index: d, scale: 3u8, disp: l.obj_data.to_i32() })
+    a.imul_imm(true, d, d, l.sleepers.size.to_i32())
+    a.alu(true, ADD, d, .M(field(VM, l.sleepers.table + l.vec_ptr)))
+}
+priv fn Asm.sleeper_wake(mut a: Asm, l: Layout, leave: u32, out: u32) {
+    let g = l.sleepers
+    let (miss, asleep, copied, fresh, kept) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    a.mov(true, R9, RAX)
+    a.shift_imm(true, SHR, R9, 48u8)
+    a.alu_imm(false, CMP, .R(R9), hb.TAG_OBJ.to_i32())
+    a.jcc(IF_NE, miss)
+    a.mov(false, R9, RAX)
+    a.lea(R10, At { base: R9, index: R9, scale: 2u8 })
+    a.cmp8(At { base: OBJS, index: R10, scale: 3u8, disp: l.obj_class.to_i32() }, g.class)
+    a.jcc(IF_NE, miss)
+    a.sleeper(l, R9)
+    a.load_byte(RDI, field(R9, g.state))
+    a.alu_imm(false, CMP, .R(RDI), g.yields.to_i32())
+    a.jcc(IF_E, asleep)
+    a.alu_imm(false, CMP, .R(RDI), g.start.to_i32())
+    a.jcc(IF_NE, miss)
+    a.bind(asleep)
+    a.load16(R10, field(R9, g.realm))
+    a.load16(RSI, field(VM, g.realm_now))
+    a.alu(false, CMP, R10, .R(RSI))
+    a.jcc(IF_NE, miss)
+    a.load(false, R10, field(VM, l.vm_depth))
+    a.alu(false, CMP, R10, .M(field(VM, l.vm_max_depth)))
+    a.jcc(IF_AE, miss)
+    a.alu_imm(true, ADD, .R(RCX), 8i32)
+    a.alu(true, CMP, RCX, .R(LIMIT))
+    a.jcc(IF_A, miss)
+
+    // From here on nothing stops it. rcx is the address of the generator's r0.
+    a.alu_imm(false, ADD, .R(R10), 1i32)
+    a.store(false, field(VM, l.vm_depth), R10)
+    a.store(false, field(FRAME, l.frame_pc), RDX)
+    a.load(true, RSI, field(R9, g.callee))
+    a.store(true, At { base: RCX, disp: -8i32 }, RSI)
+    a.load(false, R10, field(R9, g.live))
+    a.load(true, RSI, field(R9, g.regs + l.vec_ptr))
+    let copy = a.label()
+    a.bind(copy)
+    a.alu_imm(true, SUB, .R(R10), 1i32)
+    a.jcc(IF_B, copied)
+    a.load(true, RDX, At { base: RSI, index: R10, scale: 3u8 })
+    a.store(true, At { base: RCX, index: R10, scale: 3u8 }, RDX)
+    a.jmp(copy)
+    a.bind(copied)
+    a.alu_imm(false, CMP, .R(RDI), g.yields.to_i32())
+    a.jcc(IF_NE, fresh)
+    a.load_byte(R10, field(R9, g.kind))
+    a.imm(RSI, hb.Value.int(hb.C_NORMAL).raw)
+    a.store(true, At { base: RCX, index: R10, scale: 3u8 }, RSI)
+    a.load_byte(R10, field(R9, g.to))
+    a.store(true, At { base: RCX, index: R10, scale: 3u8 }, R8)
+    a.bind(fresh)
+    a.alu_imm(true, ADD, .R(FRAME), 32i32)
+    for (from, to) in [(g.code, l.frame_code), (g.func, l.frame_func), (g.data, l.frame_data)] {
+        a.load(false, R10, field(R9, from))
+        a.store(false, field(FRAME, to), R10)
+    }
+    a.mov(true, RSI, RCX)
+    a.alu(true, SUB, RSI, .M(field(VM, l.vm_stack + l.vec_ptr)))
+    a.shift_imm(true, SHR, RSI, 3u8)
+    a.store(false, field(FRAME, l.frame_base), RSI)
+    a.store_imm(false, field(FRAME, l.frame_flags), hb.FF_STEP.to_i32())
+    a.store(true, field(FRAME, l.frame_target), RAX)
+    a.store_imm(false, field(R9, g.live), 0i32)
+    a.store8_imm(field(R9, g.state), g.running)
+    a.load(false, R10, field(R9, g.frame))
+    a.alu(true, ADD, RSI, .R(R10))
+    a.alu(true, CMP, RSI, .M(field(VM, l.vm_high)))
+    a.jcc(IF_BE, kept)
+    a.store(true, field(VM, l.vm_high), RSI)
+    a.bind(kept)
+    a.mov(true, W, RCX)
+    a.load(false, RAX, field(R9, g.next))
+    a.store(false, field(FRAME, l.frame_pc), RAX)
+    a.alu_imm(false, ADD, .R(RAX), 1i32)
+    a.jmp(leave)
+    a.bind(miss)
+    a.mov(false, RAX, RDX)
+    a.jmp(out)
+}
+/// rdi = the address of the instruction that the generator on top answers, and esi its pc. Only IterNext and Delegate take
+/// an answer that is no object.
+priv fn Asm.asked(mut a: Asm, l: Layout, miss: u32) {
+    let fine = a.label()
+    a.alu_imm(false, CMP, .M(field(FRAME, l.frame_flags)), hb.FF_STEP.to_i32())
+    a.jcc(IF_NE, miss)
+    a.load(false, RDI, At { base: FRAME, disp: l.frame_code.to_i32() - 32i32 })
+    a.imul_imm(true, RDI, RDI, l.code_size.to_i32())
+    a.alu(true, ADD, RDI, .M(field(VM, l.vm_codes + l.vec_ptr)))
+    a.load(true, RDI, field(RDI, l.code_ins + l.vec_ptr))
+    a.load(false, RSI, At { base: FRAME, disp: l.frame_pc.to_i32() - 32i32 })
+    a.lea(RDI, At { base: RDI, index: RSI, scale: 3u8 })
+    a.cmp8(field(RDI, l.sleepers.ins_op), l.sleepers.iter_next)
+    a.jcc(IF_E, fine)
+    a.cmp8(field(RDI, l.sleepers.ins_op), l.sleepers.delegate)
+    a.jcc(IF_NE, miss)
+    a.bind(fine)
+}
+/// Drop the last frame and go back to the one below, whose registers are at rbx then.
+priv fn Asm.step_down(mut a: Asm, l: Layout) {
+    a.alu_imm(true, SUB, .R(FRAME), 32i32)
+    a.load(false, W, field(FRAME, l.frame_base))
+    a.shift_imm(true, SHL, W, 3u8)
+    a.alu(true, ADD, W, .M(field(VM, l.vm_stack + l.vec_ptr)))
+}
+priv fn Asm.sleeper_pass(mut a: Asm, l: Layout, leave: u32, out: u32) {
+    let g = l.sleepers
+    let (miss, empty, saved, delegate, done) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    a.asked(l, miss)
+    a.alu_imm(true, SUB, .R(FUEL), 1i32)
+    a.jcc(IF_B, empty)
+    a.load(false, R10, field(FRAME, l.frame_target))
+    a.sleeper(l, R10)
+    a.store(false, field(R10, g.pc), RDX)
+    a.store(false, field(R10, g.next), RCX)
+    a.store(false, field(R10, g.live), R8)
+    a.store8(field(R10, g.to), R8)
+    a.store8(field(R10, g.kind), R9)
+    a.store8_imm(field(R10, g.state), g.yields)
+    a.load(true, RCX, field(R10, g.regs + l.vec_ptr))
+    let copy = a.label()
+    a.bind(copy)
+    a.alu_imm(true, SUB, .R(R8), 1i32)
+    a.jcc(IF_B, saved)
+    a.load(true, RDX, At { base: W, index: R8, scale: 3u8 })
+    a.store(true, At { base: RCX, index: R8, scale: 3u8 }, RDX)
+    a.jmp(copy)
+    a.bind(saved)
+    a.alu_imm(false, SUB, .M(field(VM, l.vm_depth)), 1i32)
+    a.step_down(l)
+    a.load_byte(RCX, field(RDI, l.ins_a))
+    a.store(true, At { base: W, index: RCX, scale: 3u8 }, RAX)
+    a.load_byte(RCX, field(RDI, g.ins_c))
+    a.cmp8(field(RDI, g.ins_op), g.iter_next)
+    a.jcc(IF_NE, delegate)
+    a.imm(RDX, hb.FALSE.raw)
+    a.jmp(done)
+    a.bind(delegate)
+    // The JumpNullish that follows leads to the Yield that passes the value on.
+    a.imm(RDX, hb.NULL.raw)
+    a.bind(done)
+    a.store(true, At { base: W, index: RCX, scale: 3u8 }, RDX)
+    limit(mut a)
+    a.lea(RAX, At { base: RSI, disp: 1i32 })
+    a.jmp(leave)
+    a.bind(empty)
+    a.alu_imm(true, ADD, .R(FUEL), 1i32)
+    a.bind(miss)
+    a.mov(false, RAX, RDX)
+    a.jmp(out)
+}
+priv fn Asm.sleeper_over(mut a: Asm, l: Layout, leave: u32, out: u32) {
+    let g = l.sleepers
+    let (miss, delegate, done) = (a.label(), a.label(), a.label())
+    a.asked(l, miss)
+    // Without a generator, it is the frame of another iterator's next method.
+    a.imm(RCX, hb.UNDEF.raw)
+    a.alu(true, CMP, RCX, .M(field(FRAME, l.frame_target)))
+    a.jcc(IF_E, miss)
+    a.load(false, R10, field(FRAME, l.frame_target))
+    a.sleeper(l, R10)
+    a.store8_imm(field(R10, g.state), g.done)
+    a.alu_imm(false, SUB, .M(field(VM, l.vm_depth)), 1i32)
+    a.step_down(l)
+    a.load_byte(RDX, field(RDI, l.ins_a))
+    a.cmp8(field(RDI, g.ins_op), g.iter_next)
+    a.jcc(IF_NE, delegate)
+    a.store(true, At { base: W, index: RDX, scale: 3u8 }, RCX)
+    a.load_byte(RDX, field(RDI, g.ins_b))
+    a.store(true, At { base: W, index: RDX, scale: 3u8 }, RCX)
+    a.load_byte(RDX, field(RDI, g.ins_c))
+    a.imm(RAX, hb.TRUE.raw)
+    a.bind(delegate)
+    a.store(true, At { base: W, index: RDX, scale: 3u8 }, RAX)
+    limit(mut a)
+    a.lea(RAX, At { base: RSI, disp: 1i32 })
+    a.jmp(leave)
+    a.bind(miss)
+    a.mov(false, RAX, RDX)
+    a.jmp(out)
+}
+
+/// Give the loop below what its iterator's next method made. Returns where `hand` starts.
+priv fn Asm.method_answer(mut a: Asm, l: Layout, leave: u32, out: u32) -> u64 {
+    let g = l.sleepers
+    let (miss, over, given, done) = (a.label(), a.label(), a.label(), a.label())
+    a.mov(true, RCX, RAX)
+    a.shift_imm(true, SHR, RCX, 48u8)
+    a.alu_imm(false, CMP, .R(RCX), hb.TAG_OBJ.to_i32())
+    a.jcc(IF_NE, miss)
+    a.mov(false, RAX, RAX)
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.load(false, RCX, part(l.obj_shape))
+    a.alu(false, CMP, RCX, .M(field(VM, g.seen_shape)))
+    a.jcc(IF_NE, miss)
+    a.load(true, RAX, part(l.obj_slots + l.vec_ptr))
+    a.load(false, RCX, field(VM, g.seen_done))
+    a.load(true, R8, At { base: RAX, index: RCX, scale: 3u8 })
+    a.load(false, RCX, field(VM, g.seen_value))
+    a.load(true, RAX, At { base: RAX, index: RCX, scale: 3u8 })
+    let hand = a.bytes.len()
+    a.asked(l, miss)
+    a.cmp8(field(RDI, g.ins_op), g.iter_next)
+    a.jcc(IF_NE, miss)
+    a.imm(RCX, hb.UNDEF.raw)
+    a.alu(true, CMP, RCX, .M(field(FRAME, l.frame_target)))
+    a.jcc(IF_NE, miss)
+    a.imm(R9, hb.TRUE.raw)
+    a.alu(true, CMP, R8, .R(R9))
+    a.jcc(IF_E, over)
+    a.imm(R9, hb.FALSE.raw)
+    a.alu(true, CMP, R8, .R(R9))
+    a.jcc(IF_NE, miss)
+    a.imm(R9, hb.HOLE.raw)
+    a.alu(true, CMP, RAX, .R(R9))
+    a.jcc(IF_E, miss)
+    a.step_down(l)
+    a.bind(given)
+    a.load_byte(RDX, field(RDI, l.ins_a))
+    a.store(true, At { base: W, index: RDX, scale: 3u8 }, RAX)
+    a.load_byte(RDX, field(RDI, g.ins_c))
+    a.store(true, At { base: W, index: RDX, scale: 3u8 }, R8)
+    limit(mut a)
+    a.lea(RAX, At { base: RSI, disp: 1i32 })
+    a.jmp(leave)
+    a.bind(over)
+    a.step_down(l)
+    a.load_byte(RDX, field(RDI, g.ins_b))
+    a.store(true, At { base: W, index: RDX, scale: 3u8 }, RCX)
+    a.mov(true, RAX, RCX)
+    a.jmp(given)
+    a.bind(miss)
+    a.mov(false, RAX, RDX)
+    a.jmp(out)
+    hand
+}
+
+/// Other frames lead to pc from machine code, so entering there costs nothing, however little follows.
+fn Unit.goes_on(mut u: Unit, pc: u32) { if starts(u.f.ins[pc.to_u64()]) { let _ = u.entry(pc) } else { u.stops.push(pc) } }
+/// Step the generator whose loop state is at r[b]. Any other iterator is left to drive.
+priv fn Unit.wake(mut u: Unit, b: u8, pc: u32, miss: u32) {
+    u.a.load(true, RAX, slot(b + 1u8))
+    u.a.alu(true, CMP, RAX, .M(field(VM, u.l.sleepers.next_method)))
+    u.a.jcc(IF_NE, miss)
+    u.a.load(true, RAX, slot(b))
+    u.a.lea(RCX, At { base: W, disp: u.st.facts.len().to_i32() * 8i32 })
+    u.a.imm(RDX, pc.to_u64())
+    u.a.jmp_far(u.s.sleepers.wake)
+}
+/// IterNext over a generator.
+fn Unit.wake_loop(mut u: Unit, i: hb.Ins, pc: u32) {
+    let other = u.later(.Step(pc))
+    u.a.imm(R8, hb.UNDEF.raw)
+    u.wake(i.b, pc, other)
+}
+fn Unit.cold_wake(mut u: Unit, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.a.imm(R8, hb.UNDEF.raw)
+    u.wake(u.f.ins[pc.to_u64()].b, pc, miss)
+}
+/// Delegate, which only follows a normal completion here.
+fn Unit.delegate(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.a.imm(RAX, hb.Value.int(hb.C_NORMAL).raw)
+    u.a.alu(true, CMP, RAX, .M(slot(i.c)))
+    u.a.jcc(IF_NE, miss)
+    u.a.load(true, R8, slot(i.a))
+    u.wake(i.b, pc, miss)
+    u.goes_on(pc + 1u32)
+}
+fn Unit.yields(mut u: Unit, i: hb.Ins, pc: u32) {
+    let next = i.imm.to_u32()
+    if next < pc {
+        // The iterator that this one delegates to made the result object.
+        let miss = u.later(.Exit(STOP | pc))
+        u.a.imm(RAX, hb.UNDEF.raw)
+        u.a.alu(true, CMP, RAX, .M(slot(i.c)))
+        u.a.jcc(IF_E, miss)
+    }
+    u.a.load(true, RAX, slot(i.a))
+    u.a.imm(RDX, pc.to_u64())
+    u.a.imm(RCX, (next - 1u32).to_u64())
+    u.a.imm(R8, i.b.to_u64())
+    u.a.imm(R9, i.c.to_u64())
+    u.a.jmp_far(u.s.sleepers.pass)
+    u.goes_on(next)
+}
+/// Return and ReturnUndef of a generator.
+fn Unit.finishes(mut u: Unit, i: hb.Ins, pc: u32) {
+    if i.op == .Return { u.a.load(true, RAX, slot(i.a)) } else { u.a.imm(RAX, hb.UNDEF.raw) }
+    u.a.imm(RDX, pc.to_u64())
+    u.a.jmp_far(u.s.sleepers.over)
+}
+
+// Iterators whose next method is written in JS. Their frames have no return address either.
+
+/// IterNext of such a loop, as in hb.Vm.call_method_here.
+fn Unit.call_next(mut u: Unit, i: hb.Ins, pc: u32) {
+    let other = u.later(.Exit(STOP | pc))
+    u.forget_caches()
+    // A loop that is over still has the method.
+    u.a.alu_imm(false, CMP, .M(slot_high(i.b)), OBJ_HIGH)
+    u.a.jcc(IF_NE, other)
+    u.a.no_collect(u.l, RAX, other)
+    u.closure(i.b + 1u8, pc)
+    u.a.lea(CALLEE_W, At { base: W, disp: (u.st.facts.len().to_i32() + 1i32) * 8i32 })
+    u.a.alu(true, CMP, CALLEE_W, .R(LIMIT))
+    u.a.jcc(IF_A, other)
+    u.spend(pc)
+    u.a.store_imm(false, field(FRAME, u.l.frame_pc), pc.to_i32())
+    u.a.store(true, At { base: CALLEE_W, disp: -8i32 }, CALLEE_ID)
+    u.a.load(true, R8, slot(i.b))
+    u.a.store(true, field(CALLEE_W, 0u32), R8)
+    u.a.imm(GIVEN, 0u64)
+    u.a.imm(CALLEE_FLAGS, hb.FF_STEP.to_u64())
+    u.a.jmp_to(.R(RDX))
+}
+/// Return and ReturnUndef from the frame of such a method. drive does it for any other frame.
+fn Unit.answers(mut u: Unit, i: hb.Ins, pc: u32) {
+    if i.op == .Return { u.a.load(true, RAX, slot(i.a)) } else { u.a.imm(RAX, hb.UNDEF.raw) }
+    u.a.imm(RDX, pc.to_u64())
+    u.a.jmp_far(u.s.sleepers.answer)
+}
+/// NewLiteral of an object that the function returns at once, as in hb.Vm.hand_over. A loop that called the function gets
+/// what it would hold, and drive makes it for any other caller. False if this is another literal.
+fn Unit.hands_over(mut u: Unit, i: hb.Ins, pc: u32) -> bool {
+    let at = pc.to_u64() + 1u64
+    let r = i.a
+    if u.f.ins[at].op == .Move && u.f.ins[at].b == r { r = u.f.ins[at].a; at += 1u64 }
+    if u.f.ins[at].op == .Jump { at = u.f.ins[at].imm.to_u32().to_u64() }
+    if u.f.ins[at].op != .Return || u.f.ins[at].a != r { return false }
+    let value = NONE
+    let done = NONE
+    for n in 0u8..i.c {
+        // The last of two properties with one name counts.
+        let k = u.sites[(i.imm.to_u32() - u.first_site).to_u64() + n.to_u64()].key
+        if k == hb.K_VALUE { value = i.b + n }
+        if k == hb.K_DONE { done = i.b + n }
+    }
+    if done == NONE { return false }
+    if value == NONE { u.a.imm(RAX, hb.HOLE.raw) }
+    else {
+        // The pair of an accessor is no value: reading it calls the getter. As done, it is neither true nor false.
+        let miss = u.later(.Exit(STOP | pc))
+        u.a.load(true, RAX, slot(value))
+        u.a.mov(true, RCX, RAX)
+        u.a.shift_imm(true, SHR, RCX, 48u8)
+        u.a.alu_imm(false, CMP, .R(RCX), hb.TAG_CELL.to_i32())
+        u.a.jcc(IF_E, miss)
+    }
+    u.a.load(true, R8, slot(done))
+    u.a.imm(RDX, pc.to_u64())
+    u.a.jmp_far(u.s.sleepers.hand)
+    u.goes_on(pc + 1u32)
+    true
+}

@@ -84,6 +84,7 @@ enum Cold {
     Raise(u32)                                            // r8 is the new vm.high. Go back there
     Fill(u32)                                             // clear parameters from GIVEN on
     ToDouble { x: u8, pc: u32, back: u32 }                // rax holds what is not a double. An int32 goes to x
+    Opened(u32), Step(u32), Wake(u32)                     // a loop over something else than what these expected
     Edge { loads: Vec<(u8, u8)>, to: u32 }                // fill machine registers for a version, then enter it
 }
 struct Late { label: u32, what: Cold }
@@ -135,13 +136,17 @@ fn effects(i: hb.Ins) -> Option<(Regs, u8)> {
         .BindThis => .Some((none.with(0u8), NONE))
         .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined | .CapSet | .GlobalSet | .CheckInit | .CheckCoercible => .Some((none.with(i.a), NONE))
         .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq | .CellSet | .SetField | .DefField => .Some((none.with(i.a).with(i.b), NONE))
+        // They write more than this, see liveness.
+        .IterOpen => .Some((if i.c == 4u8 { none } else { none.with(i.b) }, i.a))
+        .IterNext => .Some((none.with(i.b).with(i.b + 1u8), i.a))
+        .IterClose => .Some((none.with(i.a).with(i.a + 1u8), NONE))
         .SetElem => .Some((none.with(i.a).with(i.b).with(i.c), NONE))
         _ => .None
     }
 }
 
 /// Whether it is worth entering machine code at this instruction.
-fn starts(i: hb.Ins) -> bool { i.op is .Return | .ReturnUndef | .IncLoop || effects(i) is .Some(_) }
+fn starts(i: hb.Ins) -> bool { i.op is .Return | .ReturnUndef | .IncLoop | .Yield | .Delegate || effects(i) is .Some(_) }
 
 fn liveness(ins: [hb.Ins]) -> Vec<Regs> {
     let live: Vec<Regs> = Vec.filled(ins.len(), Regs {})
@@ -154,6 +159,7 @@ fn liveness(ins: [hb.Ins]) -> Vec<Regs> {
             let after = if ins[k].op == .Jump || k + 1u64 == ins.len() { Regs {} } else { live[k + 1u64] }
             if target_of(ins[k]) is .Some(t) { after = after.union(live[t.to_u64()]) }
             if write != NONE { after = after.without(write) }
+            if ins[k].op is .IterOpen | .IterNext { after = after.minus(writes(ins[k]) ?? Regs {}) }
             let now = after.union(reads)
             if now != live[k] { live[k] = now; changed = true }
         }
@@ -178,7 +184,7 @@ fn compile(l: Layout, s: Stubs, vm: hb.Vm, c: u32, base: u64, start: u32, arena:
     let closure = if base == 0u64 { Option<u64>.None } else { function_data(vm, vm.stack[base - 1u64]) }
     if closure is .Some(data) && vm.heap.funcs[data].code != c { closure = .None }
     let seen = Vec.filled(f.ins.len(), 0u16)
-    for k in 0u64..f.ins.len() { if f.ins[k].op is .Call | .GetElem | .SetElem | .GetLength { seen[k] = expected(vm, f.ins, k, slots, closure) } }
+    for k in 0u64..f.ins.len() { if f.ins[k].op is .Call | .GetElem | .SetElem | .GetLength | .IterOpen | .IterNext | .IterClose { seen[k] = expected(vm, f.ins, k, slots, closure) } }
     let n = slots.len()
     let heads = Vec.filled(f.ins.len(), NO_VERSION)
     let u = Unit {
@@ -362,7 +368,13 @@ fn Unit.stop(mut u: Unit, result: u32, pc: u32) {
 fn Unit.pays(u: Unit, pc: u32) -> bool {
     let i = u.f.ins[pc.to_u64()]
     let native = u.seen[pc.to_u64()]
-    starts(i) && (i.op != .Call || native == ANY_CLOSURE || inlines(native, i.c)) && !u.on_bigs(i)
+    match i.op {
+        .Call => native == ANY_CLOSURE || inlines(native, i.c)
+        // 1 and 2 start for-in and yield*.
+        .IterOpen => i.c != 1u8 && i.c != 2u8 && native is ARRAY_LOOP | SET_LOOP | LITERAL_LOOP | UNSEEN_LOOP && u.leaves_pattern(i, pc) is .None
+        .IterNext | .IterClose => native != OTHER_LOOP
+        _ => starts(i) && !u.on_bigs(i)
+    }
 }
 /// Whether this is arithmetic on what are probably BigInts, all of which is for drive.
 fn Unit.on_bigs(u: Unit, i: hb.Ins) -> bool { i.op is .Add | .Sub | .Mul | .Div | .Rem && (u.is_big(i.b) || u.is_big(i.c)) }
@@ -545,6 +557,12 @@ fn Unit.instruction(mut u: Unit, pc: u32) -> Option<u32> {
         .BindThis => { let other = u.later(.Exit(STOP | pc)); let _ = u.object(0u8, other) }
         .Call => { return u.call(i, pc) }
         .Poll => u.spend(pc)
+        .IterOpen => { return u.loop_open(i, pc) }
+        .IterNext => { return u.loop_next(i, pc) }
+        .IterClose => u.loop_close(i, pc)
+        .Yield => { u.yields(i, pc); return .None }
+        .Delegate => { u.delegate(i, pc); return .None }
+        .NewLiteral => { if !u.hands_over(i, pc) { u.stop(STOP | pc, pc) }; return .None }
         .Return | .ReturnUndef => {
             u.give_back(i, pc)
             return .None
@@ -766,6 +784,9 @@ fn Unit.cold(mut u: Unit, move x: Late) {
             u.a.int_to_x(false, x, RAX)
             u.a.jmp(back)
         }
+        .Opened(pc) => u.cold_opened(pc)
+        .Step(pc) => u.cold_step(pc)
+        .Wake(pc) => u.cold_wake(pc)
         .Edge { loads, to } => { u.fill(loads); u.a.jmp(to) }
     }
 }

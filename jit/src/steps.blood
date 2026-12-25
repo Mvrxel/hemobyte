@@ -1,0 +1,591 @@
+/// Loops and patterns over arrays, Sets and the values of array literals, as in loop_iter.blood of the engine. drive makes
+/// the entries of a Map and steps every other iterator but generators, see generators.blood.
+namespace jit
+
+/// Where in the Vm the values are that decide whether a loop can step a class itself, as in hb.Vm.steps_itself: the
+/// iterator method, what its iterators inherit from, and their next, which is at `slot` there.
+@derive(Copy, Show)
+struct Source { class: u8 = 0, method: u32 = 0, proto: u32 = 0, next: u32 = 0, slot: u32 = 0 }
+@derive(Copy, Show)
+struct LoopLayout {
+    array: Source = Source {}, map: Source = Source {}, set: Source = Source {}
+    proto: u32 = 0, slot: u32 = 0      // Array.prototype, and where it has the iterator method
+    silent: u32 = 0, shapes: u32 = 0, shape_keys: u32 = 0, shape_size: u32 = 0
+    collections: u32 = 0, entries: u32 = 0, first: u32 = 0, collection_size: u32 = 0
+    key: u32 = 0, serial: u32 = 0
+    iters: u32 = 0, iter_size: u32 = 0, target: u32 = 0, bound: u32 = 0, index: u32 = 0, kind: u32 = 0      // a for-in iterator
+    shape_flags: u32 = 0, atoms: u32 = 0, index_texts: u32 = 0
+}
+/// All keep every register but rax, rcx and rdx, and the carry flag says that drive has to do it.
+/// open: rax is an object's id. edx says whether it is an array, if a loop can step the object itself.
+/// plain: whether it can step an array that nothing was done to.
+/// step: rcx is the address of a loop's state, which it moves on. rax is the value then and rdx whether the loop is over.
+/// item: rax = the element of the array with id rax that the string with id rdx is the index of.
+@derive(Copy)
+struct LoopCode { open: u64 = 0, plain: u64 = 0, step: u64 = 0, item: u64 = 0 }
+
+fn loop_layout(mut vm: hb.Vm, probe: u64, at: u64, l: Layout) -> LoopLayout needs { Probe } fails { Unknown } {
+    let r = LoopLayout {}
+    r.array = Source {
+        method: inside(word_at(mut vm.protos.array_values.raw, probe), at)?, proto: inside(word_at(mut vm.protos.array_iterator.raw, probe), at)?
+        next: inside(word_at(mut vm.protos.array_next.raw, probe), at)?, slot: slot_in(vm, vm.protos.array_iterator, hb.K_NEXT), class: l.class_array
+    }
+    r.map = Source {
+        method: inside(word_at(mut vm.protos.map_entries.raw, probe), at)?, proto: inside(word_at(mut vm.protos.map_iterator.raw, probe), at)?
+        next: inside(word_at(mut vm.protos.map_next.raw, probe), at)?, slot: slot_in(vm, vm.protos.map_iterator, hb.K_NEXT)
+    }
+    r.set = Source {
+        method: inside(word_at(mut vm.protos.set_values.raw, probe), at)?, proto: inside(word_at(mut vm.protos.set_iterator.raw, probe), at)?
+        next: inside(word_at(mut vm.protos.set_next.raw, probe), at)?, slot: slot_in(vm, vm.protos.set_iterator, hb.K_NEXT)
+    }
+    r.proto = inside(word_at(mut vm.protos.array.raw, probe), at)?
+    r.slot = slot_in(vm, vm.protos.array, hb.K_ITERATOR)
+    r.silent = inside(half_at(mut vm.protos.silent, probe), at)?
+    r.shapes = inside(table_at(mut vm.heap.shapes, probe), at)?
+    r.collections = inside(table_at(mut vm.heap.collections, probe), at)?
+    r.iters = inside(table_at(mut vm.heap.iters, probe), at)?
+    r.atoms = inside(table_at(mut vm.heap.atoms, probe), at)?
+    r.index_texts = inside(table_at(mut vm.heap.index_texts, probe), at)?
+
+    let objs: Vec<hb.Obj> = [hb.Obj { shape: 0u32, data: 0u32, class: .Map, flags: 0u8, slots: [] }]
+    let o = first(probe, table_at(mut objs, probe), l)
+    r.map.class = load8(probe, o + l.obj_class.to_u64())
+    objs[0u64].class = .Set
+    r.set.class = load8(probe, o + l.obj_class.to_u64())
+    keep(objs)
+    let shapes: Vec<hb.Shape> = [move hb.Shape { proto: hb.UNDEF, keys: [hb.K_NEXT, hb.K_DONE], flags: [], dictionary: false }]
+    let s = first(probe, table_at(mut shapes, probe), l)
+    r.shape_size = std.mem.size_of<hb.Shape>().to_u32()
+    r.shape_keys = (table_at(mut shapes[0u64].keys, probe) - s).to_u32()
+    r.shape_flags = (table_at(mut shapes[0u64].flags, probe) - s).to_u32()
+    keep(shapes)
+    let sets: Vec<hb.Collection> = [move hb.Collection { entries: [], index: [], size: 0x6b01_0001u32, first: 0x6b02_0002u32, serial: 0u64 }]
+    let c = first(probe, table_at(mut sets, probe), l)
+    let n = std.mem.size_of<hb.Collection>()
+    r.collection_size = n.to_u32()
+    r.entries = (table_at(mut sets[0u64].entries, probe) - c).to_u32()
+    r.first = find(probe, c, n, 4u64, 0x6b02_0002u64)?
+    keep(sets)
+    let entries: Vec<hb.CollectionEntry> = [hb.CollectionEntry { key: hb.Value { raw: 0x6b03_0003_6b04_0004u64 }, value: hb.UNDEF, serial: 0x6b05_0005_6b06_0006u64, hash: 0u32, next: 0u32 }]
+    let e = first(probe, table_at(mut entries, probe), l)
+    let n = std.mem.size_of<hb.CollectionEntry>()
+    if n != 32u64 || std.mem.size_of<hb.Key>() != 4u64 { fail Unknown {} }
+    r.key = find(probe, e, n, 8u64, 0x6b03_0003_6b04_0004u64)?
+    r.serial = find(probe, e, n, 8u64, 0x6b05_0005_6b06_0006u64)?
+    keep(entries)
+    let iters: Vec<hb.Iter> = [hb.Iter { target: hb.Value { raw: 0x6b07_0007_6b08_0008u64 }, serial: 0x6b09_0009_6b0a_000au64, index: 0x6b0b_000b_6b0c_000cu64, kind: hb.ENUM_DENSE }]
+    let i = first(probe, table_at(mut iters, probe), l)
+    let n = std.mem.size_of<hb.Iter>()
+    r.iter_size = n.to_u32()
+    r.target = find(probe, i, n, 8u64, 0x6b07_0007_6b08_0008u64)?
+    r.bound = find(probe, i, n, 8u64, 0x6b09_0009_6b0a_000au64)?
+    r.index = find(probe, i, n, 8u64, 0x6b0b_000b_6b0c_000cu64)?
+    r.kind = changed(probe, mut iters, i, n) { mut x => x.kind = hb.ENUM_SHAPE }?
+    keep(iters)
+    r
+}
+/// The slot that o has for k now. The code compares the key each time, so a wrong answer costs no more than time.
+fn slot_in(vm: hb.Vm, o: hb.Value, k: hb.Key) -> u32 {
+    let slot = if o.is_obj() { vm.heap.shapes[vm.heap.objs[o.id().to_u64()].shape.to_u64()].slot(k) } else { hb.NO_ID }
+    if slot == hb.NO_ID { 0u32 } else { slot }
+}
+
+fn loop_code(mut a: Asm, l: Layout, at: u64) -> LoopCode {
+    let open = a.bytes.len()
+    a.loop_open(l)
+    let plain = a.bytes.len()
+    let none = a.label()
+    let r = l.loops
+    a.original(l, r.proto, r.slot, hb.K_ITERATOR, r.array.method, none)
+    a.original(l, r.array.proto, r.array.slot, hb.K_NEXT, r.array.next, none)
+    a.ret()                 // two equal values leave no carry
+    a.refuse(none, [])
+    let step = a.bytes.len()
+    a.loop_step(l)
+    let item = a.bytes.len()
+    a.named_item(l)
+    LoopCode { open: at + open, plain: at + plain, step: at + step, item: at + item }
+}
+/// Return with the carry flag set.
+fn Asm.refuse(mut a: Asm, label: u32, saved: [u8]) {
+    a.bind(label)
+    for i in 0u64..saved.len() { a.pop(saved[saved.len() - 1u64 - i]) }
+    a.bytes.push(0xf9u8)      // stc
+    a.ret()
+}
+/// Go on if the object that the Vm has at `object` still has the Vm's value at `value` for key, as in hb.Vm.holds.
+priv fn Asm.original(mut a: Asm, l: Layout, object: u32, slot: u32, key: hb.Key, value: u32, none: u32) {
+    a.load(false, RAX, field(VM, object))
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.load(false, RCX, part(l.obj_shape))
+    a.imul_imm(true, RCX, RCX, l.loops.shape_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.loops.shapes + l.vec_ptr)))
+    a.alu_imm(true, CMP, .M(field(RCX, l.loops.shape_keys + l.vec_len)), slot.to_i32())
+    a.jcc(IF_BE, none)
+    a.load(true, RCX, field(RCX, l.loops.shape_keys + l.vec_ptr))
+    a.alu_imm(false, CMP, .M(field(RCX, slot * 4u32)), key.raw.to_i32())
+    a.jcc(IF_NE, none)
+    a.load(true, RCX, part(l.obj_slots + l.vec_ptr))
+    a.load(true, RCX, field(RCX, slot * 8u32))
+    a.alu(true, CMP, RCX, .M(field(VM, value)))
+    a.jcc(IF_NE, none)
+}
+priv fn Asm.loop_open(mut a: Asm, l: Layout) {
+    let none = a.label()
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.load(false, RDX, part(l.obj_shape))
+    // The method that it inherits, as in hb.Vm.peek_known.
+    let site = (hb.OPEN_SITES * l.site_size.to_u64()).to_u32()
+    a.mov(false, RCX, RDX)
+    a.alu_imm(false, AND, .R(RCX), (hb.WAYS - 1u64).to_i32())
+    a.imul_imm(true, RCX, RCX, l.site_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_sites + l.vec_ptr)))
+    a.alu(false, CMP, RDX, .M(field(RCX, site + l.site_shape)))
+    a.jcc(IF_NE, none)
+    a.load(false, RDX, field(RCX, site + l.site_epoch))
+    a.alu(false, CMP, RDX, .M(field(VM, l.vm_epoch)))
+    a.jcc(IF_NE, none)
+    a.load(false, RDX, field(RCX, site + l.site_holder))
+    a.alu_imm(false, CMP, .R(RDX), NO_ID32)
+    a.jcc(IF_E, none)
+    a.lea(RDX, At { base: RDX, index: RDX, scale: 2u8 })
+    a.load(true, RDX, At { base: OBJS, index: RDX, scale: 3u8, disp: (l.obj_slots + l.vec_ptr).to_i32() })
+    a.load(false, RCX, field(RCX, site + l.site_slot))
+    a.load(true, RDX, At { base: RDX, index: RCX, scale: 3u8 })
+    for s in [l.loops.array, l.loops.map, l.loops.set] {
+        let other = a.label()
+        a.cmp8(part(l.obj_class), s.class)
+        a.jcc(IF_NE, other)
+        a.alu(true, CMP, RDX, .M(field(VM, s.method)))
+        a.jcc(IF_NE, none)
+        a.original(l, s.proto, s.slot, hb.K_NEXT, s.next, none)
+        a.imm(RDX, if s.class == l.class_array { 1u64 } else { 0u64 })
+        a.ret()
+        a.bind(other)
+    }
+    a.refuse(none, [])
+}
+priv fn Asm.loop_step(mut a: Asm, l: Layout) {
+    let saved = [RSI, RDI, R8]
+    let (none, over, object, set, more, names) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    for r in saved { a.push(r) }
+    a.load(true, RSI, field(RCX, 0u32))
+    a.imm(RAX, hb.UNDEF.raw)
+    a.alu(true, CMP, RSI, .R(RAX))
+    a.jcc(IF_E, over)
+    a.alu_imm(false, CMP, .M(field(RCX, 12u32)), INT_HIGH)
+    a.jcc(IF_NE, names)
+    a.load(false, RDI, field(RCX, 8u32))
+    a.alu_imm(false, CMP, .M(field(RCX, 4u32)), OBJ_HIGH)
+    a.jcc(IF_E, object)
+    a.alu_imm(false, CMP, .M(field(RCX, 4u32)), INT_HIGH)
+    a.jcc(IF_NE, none)
+    // The values of a literal are in registers.
+    a.mov(false, RDX, RDI)
+    a.alu_imm(false, AND, .R(RDX), 255i32)
+    a.mov(false, R8, RDI)
+    a.shift_imm(false, SHR, R8, 8u8)
+    a.alu(false, CMP, RDX, .R(R8))
+    a.jcc(IF_AE, over)
+    a.alu(false, ADD, RDX, .R(RSI))
+    a.load(true, RAX, At { base: W, index: RDX, scale: 3u8 })
+    a.lea(RDX, At { base: RDI, disp: 1i32 })
+    a.jmp(more)
+
+    a.bind(object)
+    a.mov(false, RAX, RSI)
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.cmp8(part(l.obj_class), l.class_array)
+    a.jcc(IF_NE, set)
+    a.element(l, RDI, over, none)
+    a.lea(RDX, At { base: RDI, disp: 1i32 })
+    a.bind(more)
+    a.store(false, field(RCX, 8u32), RDX)
+    a.imm(RDX, hb.FALSE.raw)
+    let done = a.label()
+    a.bind(done)
+    for i in 0u64..3u64 { a.pop(saved[2u64 - i]) }
+    a.test(true, RAX, RAX)      // clears the carry flag
+    a.ret()
+    a.bind(over)
+    a.imm(RAX, hb.UNDEF.raw)
+    a.store(true, field(RCX, 0u32), RAX)
+    a.imm(RDX, hb.TRUE.raw)
+    a.jmp(done)
+
+    // The first entry behind serial edi, as in hb.Collection.after.
+    a.bind(set)
+    a.cmp8(part(l.obj_class), l.loops.set.class)
+    a.jcc(IF_NE, none)
+    a.no_collect(l, RDX, none)
+    a.load(false, RAX, part(l.obj_data))
+    a.imul_imm(true, RAX, RAX, l.loops.collection_size.to_i32())
+    a.alu(true, ADD, RAX, .M(field(VM, l.loops.collections + l.vec_ptr)))
+    let (front, seek, deleted) = (a.label(), a.label(), a.label())
+    a.load(true, RDX, field(RAX, l.loops.entries + l.vec_len))
+    a.test(true, RDX, RDX)
+    a.jcc(IF_E, over)
+    a.load(true, RSI, field(RAX, l.loops.entries + l.vec_ptr))
+    a.imm(R8, 0u64)
+    a.alu(true, CMP, RDI, .M(field(RSI, l.loops.serial)))
+    a.jcc(IF_B, front)
+    a.mov(true, R8, RDI)
+    a.alu(true, SUB, R8, .M(field(RSI, l.loops.serial)))
+    a.alu(true, CMP, R8, .R(RDX))
+    a.jcc(IF_AE, none)
+    a.push(R8)
+    a.shift_imm(true, SHL, R8, 5u8)
+    a.alu(true, CMP, RDI, .M(At { base: RSI, index: R8, disp: l.loops.serial.to_i32() }))
+    a.pop(R8)
+    a.jcc(IF_NE, none)
+    a.alu_imm(true, ADD, .R(R8), 1i32)
+    a.bind(front)
+    a.load(false, RAX, field(RAX, l.loops.first))
+    a.alu(true, CMP, R8, .R(RAX))
+    a.jcc(IF_AE, seek)
+    a.mov(true, R8, RAX)
+    a.bind(seek)
+    a.alu(true, CMP, R8, .R(RDX))
+    a.jcc(IF_AE, over)
+    a.mov(true, RDI, R8)
+    a.shift_imm(true, SHL, RDI, 5u8)
+    a.load(true, RAX, At { base: RSI, index: RDI, disp: l.loops.key.to_i32() })
+    a.load(true, RDI, At { base: RSI, index: RDI, disp: l.loops.serial.to_i32() })
+    a.push(RDI)
+    a.imm(RDI, hb.HOLE.raw)
+    a.alu(true, CMP, RAX, .R(RDI))
+    a.pop(RDI)
+    a.jcc(IF_E, deleted)
+    a.mov(true, RDX, RDI)
+    a.alu_imm(true, CMP, .R(RDX), std.i32.MAX)
+    a.jcc(IF_BE, more)
+    a.jmp(none)
+    a.bind(deleted)
+    a.alu_imm(true, ADD, .R(R8), 1i32)
+    a.jmp(seek)
+    a.bind(names)
+    a.for_in(l, none, done)
+    a.refuse(none, saved)
+}
+
+/// rax = element d of the dense array that rax is the header of, as with `part`. Uses rdx after d.
+priv fn Asm.element(mut a: Asm, l: Layout, d: u8, end: u32, none: u32) {
+    a.test8(part(l.obj_flags), hb.OF_SLOW)
+    a.jcc(IF_NE, none)
+    a.load(false, RAX, part(l.obj_data))
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 1u8 })
+    a.shift_imm(true, SHL, RAX, 3u8)
+    a.alu(true, ADD, RAX, .M(field(VM, l.vm_arrays + l.vec_ptr)))
+    a.alu(true, CMP, d, .M(field(RAX, l.vec_len)))
+    a.jcc(IF_AE, end)
+    a.load(true, RAX, field(RAX, l.vec_ptr))
+    a.load(true, RAX, At { base: RAX, index: d, scale: 3u8 })
+    a.imm(RDX, hb.HOLE.raw)
+    a.alu(true, CMP, RAX, .R(RDX))
+    a.jcc(IF_E, none)
+}
+/// The next name of a for-in loop over the elements of an array or the names of an object, as in hb.Vm.step_index and
+/// hb.Vm.for_in_next. rsi is the iterator and rcx the address of the loop's state. drive ends the loop.
+priv fn Asm.for_in(mut a: Asm, l: Layout, none: u32, done: u32) {
+    let (shape, next, skip, named) = (a.label(), a.label(), a.label(), a.label())
+    let r = l.loops
+    a.imm(RAX, hb.TRUE.raw)
+    a.alu(true, CMP, RAX, .M(field(RCX, 8u32)))
+    a.jcc(IF_NE, none)
+    a.no_collect(l, RAX, none)
+    a.mov(false, RAX, RSI)
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.load(false, RSI, part(l.obj_data))
+    a.imul_imm(true, RSI, RSI, r.iter_size.to_i32())
+    a.alu(true, ADD, RSI, .M(field(VM, r.iters + l.vec_ptr)))
+    a.load(true, RDI, field(RSI, r.index))
+    // An iterator that is over has no target.
+    a.alu_imm(false, CMP, .M(field(RSI, r.target + 4u32)), OBJ_HIGH)
+    a.jcc(IF_NE, none)
+    a.load(false, RAX, field(RSI, r.target))
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.cmp8(field(RSI, r.kind), hb.ENUM_DENSE)
+    a.jcc(IF_NE, shape)
+    a.alu(true, CMP, RDI, .M(field(RSI, r.bound)))
+    a.jcc(IF_AE, none)
+    a.cmp8(part(l.obj_class), l.class_array)
+    a.jcc(IF_NE, none)
+    a.element(l, RDI, none, none)
+    a.alu(true, CMP, RDI, .M(field(VM, r.index_texts + l.vec_len)))
+    a.jcc(IF_AE, none)
+    a.load(true, RAX, field(VM, r.index_texts + l.vec_ptr))
+    a.load(true, RAX, At { base: RAX, index: RDI, scale: 3u8 })
+    a.imm(RDX, hb.UNDEF.raw)
+    a.alu(true, CMP, RAX, .R(RDX))
+    a.jcc(IF_E, none)
+    a.bind(named)
+    a.alu_imm(true, ADD, .R(RDI), 1i32)
+    a.store(true, field(RSI, r.index), RDI)
+    a.imm(RDX, hb.FALSE.raw)
+    a.jmp(done)
+
+    // The object must still have the shape that it had, whose keys are looked at one after another.
+    a.bind(shape)
+    a.cmp8(field(RSI, r.kind), hb.ENUM_SHAPE)
+    a.jcc(IF_NE, none)
+    a.load(false, R8, part(l.obj_shape))
+    a.alu(true, CMP, R8, .M(field(RSI, r.bound)))
+    a.jcc(IF_NE, none)
+    a.imul_imm(true, R8, R8, r.shape_size.to_i32())
+    a.alu(true, ADD, R8, .M(field(VM, r.shapes + l.vec_ptr)))
+    a.bind(next)
+    a.alu(true, CMP, RDI, .M(field(R8, r.shape_keys + l.vec_len)))
+    a.jcc(IF_AE, none)
+    a.load(true, RAX, field(R8, r.shape_flags + l.vec_ptr))
+    a.test8(At { base: RAX, index: RDI }, hb.PF_ENUM)
+    a.jcc(IF_E, skip)
+    a.load(true, RAX, field(R8, r.shape_keys + l.vec_ptr))
+    a.load(false, RAX, At { base: RAX, index: RDI, scale: 2u8 })
+    a.load(true, RDX, field(VM, r.atoms + l.vec_ptr))
+    a.load(true, RAX, At { base: RDX, index: RAX, scale: 3u8 })
+    a.mov(true, RDX, RAX)
+    a.shift_imm(true, SHR, RDX, 48u8)
+    a.alu_imm(false, CMP, .R(RDX), hb.TAG_STR.to_i32())
+    a.jcc(IF_E, named)
+    a.bind(skip)
+    a.alu_imm(true, ADD, .R(RDI), 1i32)
+    a.jmp(next)
+}
+/// See LoopCode.
+priv fn Asm.named_item(mut a: Asm, l: Layout) {
+    let none = a.label()
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.cmp8(part(l.obj_class), l.class_array)
+    a.jcc(IF_NE, none)
+    // With the highest bit, the key is an index.
+    a.mov(false, RCX, RDX)
+    a.str_at(l, RCX)
+    a.load(false, RCX, field(RCX, l.str_key))
+    a.test(false, RCX, RCX)
+    a.jcc(IF_NS, none)
+    a.alu_imm(false, AND, .R(RCX), std.i32.MAX)
+    a.element(l, RCX, none, none)
+    a.test(true, RAX, RAX)
+    a.ret()
+    a.refuse(none, [])
+}
+
+// What a loop instruction probably steps over, in Unit.seen. A Call has the id of a native function there.
+const OTHER_LOOP: u16 = 0u16
+const ARRAY_LOOP: u16 = 1u16
+const SET_LOOP: u16 = 2u16
+const LITERAL_LOOP: u16 = 3u16
+const GENERATOR_LOOP: u16 = 4u16
+const NAME_LOOP: u16 = 5u16
+const METHOD_LOOP: u16 = 7u16     // an iterator whose next method is written in JS
+const UNSEEN_LOOP: u16 = 8u16     // nothing is known about it yet
+
+/// Which it is at instruction pc, from what the registers hold now or else what the loop started with.
+fn loop_kind(vm: hb.Vm, ins: [hb.Ins], pc: u64, slots: [hb.Value], f: Option<u64>) -> u16 {
+    let i = ins[pc]
+    let state = if i.op == .IterNext { i.b } else { i.a }
+    if i.op != .IterOpen {
+        let (it, next) = (slots[state.to_u64()], slots[state.to_u64() + 1u64])
+        if it.is_int() { return LITERAL_LOOP }
+        if next == hb.TRUE { return NAME_LOOP }
+        if it.is_obj() && next.is_int() { return source_kind(vm, it) }
+        if class_at(vm, it) == .Some(.Generator) { return GENERATOR_LOOP }
+        if class_at(vm, next) == .Some(.Function) {
+            return if vm.heap.funcs[vm.heap.objs[next.id().to_u64()].data.to_u64()].code == hb.NO_ID { OTHER_LOOP } else { METHOD_LOOP }
+        }
+    }
+    let k = pc + 1u64
+    while k > 0u64 {
+        k -= 1u64
+        if ins[k].op != .IterOpen || ins[k].a != state { continue }
+        let left = 64u64
+        return match ins[k].c { 4u8 => LITERAL_LOOP, 1u8 => NAME_LOOP, 2u8 => GENERATOR_LOOP, _ => source_kind(vm, probable(vm, ins, k, ins[k].b, slots, f, mut left)) }
+    }
+    UNSEEN_LOOP
+}
+priv fn source_kind(vm: hb.Vm, source: hb.Value) -> u16 {
+    match class_at(vm, source) {
+        .Some(.Array) => ARRAY_LOOP
+        .Some(.Set) => SET_LOOP
+        .Some(.Generator) => GENERATOR_LOOP
+        .None => if source.is_str() { OTHER_LOOP } else { UNSEEN_LOOP }
+        _ => OTHER_LOOP
+    }
+}
+/// The class of an object that a register held at some time. Its id may be free by now.
+fn class_at(vm: hb.Vm, v: hb.Value) -> Option<hb.Class> {
+    if v.is_obj() && v.id().to_u64() < vm.heap.objs.len() { .Some(vm.heap.objs[v.id().to_u64()].class) } else { .None }
+}
+
+/// rax = r[b][r[c]] for an array and a string that is an index, as for-in gives.
+fn Unit.named_item(mut u: Unit, i: hb.Ins, miss: u32) {
+    u.text(i.c, miss)
+    u.a.mov(false, RDX, RAX)
+    u.a.alu_imm(false, CMP, .M(slot_high(i.b)), OBJ_HIGH)
+    u.a.jcc(IF_NE, miss)
+    u.a.load(false, RAX, slot(i.b))
+    let item = u.a.outside(u.s.loops.item)
+    u.a.call(item)
+    u.a.jcc(IF_B, miss)
+}
+
+/// IterOpen. Returns the next instruction, or None if this ends the unit's path.
+fn Unit.loop_open(mut u: Unit, i: hb.Ins, pc: u32) -> Option<u32> {
+    if i.c == 1u8 || i.c == 2u8 { u.stop(STOP | pc, pc); return .None }
+    if u.leaves_pattern(i, pc) is .Some(end) {
+        u.exit(STOP | pc)
+        if u.pays(end) { let _ = u.entry(end) } else { u.stops.push(end) }
+        return .None
+    }
+    let miss = u.later(.Exit(STOP | pc))
+    if i.c == 4u8 {
+        let plain = u.a.outside(u.s.loops.plain)
+        u.a.call(plain)
+        u.a.jcc(IF_B, miss)
+        u.constant(i.a, hb.Value.int(i.b.to_i32()).raw)
+        u.constant(i.a + 1u8, hb.Value.int(i.imm << 8i32).raw)
+        return .Some(pc + 1u32)
+    }
+    let m = u.object(i.b, miss)
+    u.a.mov(false, RAX, m)
+    let open = u.a.outside(u.s.loops.open)
+    u.a.call(open)
+    u.a.jcc(IF_B, miss)
+    if i.c == 3u8 {
+        if u.seen[pc.to_u64()] == ARRAY_LOOP {
+            let other = u.later(.Opened(pc))
+            u.a.test(false, RDX, RDX)
+            u.a.jcc(IF_E, other)
+            u.constant(i.a + 2u8, hb.TRUE.raw)
+        } else {
+            u.a.imm(RAX, hb.FALSE.raw)
+            u.a.alu(true, ADD, RAX, .R(RDX))      // TRUE is the next one
+            u.any_result(i.a + 2u8)
+        }
+    }
+    u.duplicate(i.a, i.b)
+    u.constant(i.a + 1u8, hb.Value.int(0i32).raw)
+    .Some(pc + 1u32)
+}
+/// Where a spread of an array ends, or a pattern over one whose rest needs a new array. drive has to make room for the
+/// elements and takes all of it in one go, see hb.Vm.open_here.
+fn Unit.leaves_pattern(u: Unit, i: hb.Ins, pc: u32) -> Option<u32> {
+    if i.c != 0u8 { return .None }
+    let next = u.f.ins[pc.to_u64() + 1u64]
+    if next.op == .ArrayPush && next.imm == 1i32 && next.b == i.a {
+        // Poll, IterNext and a jump follow.
+        let over = u.f.ins[pc.to_u64() + 4u64]
+        return if over.op == .JumpTrue { .Some(over.imm.to_u32()) } else { .None }
+    }
+    let rest = false
+    for k in pc.to_u64() + 1u64..u.f.ins.len() {
+        let x = u.f.ins[k]
+        if x.op == .IterClose && x.a == i.a { return if rest { .Some(k.to_u32() + 1u32) } else { .None } }
+        if x.op == .ArrayPush && x.imm == 1i32 && x.b == i.a { rest = true }
+        if x.op is .IterOpen | .Call | .New | .Yield | .Await { return .None }
+    }
+    .None
+}
+/// The same for a Map or Set where the source was an array before.
+fn Unit.cold_opened(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    for (r, raw) in [(i.a + 2u8, hb.FALSE.raw), (i.a + 1u8, hb.Value.int(0i32).raw)] {
+        u.a.imm(RAX, raw)
+        u.a.store(true, slot(r), RAX)
+    }
+    u.a.load(true, RAX, slot(i.b))
+    u.a.store(true, slot(i.a), RAX)
+    u.leave(pc + 1u32)
+}
+
+/// IterNext. Returns the next instruction, or None if this ends the unit's path.
+fn Unit.loop_next(mut u: Unit, i: hb.Ins, pc: u32) -> Option<u32> {
+    let it = u.fact(i.b)
+    let at = u.fact(i.b + 1u8)
+    if it.kind == .Known && it.raw == hb.UNDEF.raw || it.kind == .Known && is_int(it.raw) && at.kind == .Known {
+        // All of it is known here.
+        let next = at.raw.to_u32()
+        let over = it.raw == hb.UNDEF.raw || (next & 255u32) >= (next >> 8u32)
+        if over {
+            u.constant(i.b, hb.UNDEF.raw)
+            u.constant(i.a, hb.UNDEF.raw)
+        } else {
+            u.duplicate(i.a, (it.raw.to_u32() + (next & 255u32)).to_u8())
+            u.constant(i.b + 1u8, hb.Value.int((next + 1u32).to_i32()).raw)
+        }
+        u.constant(i.c, hb.Value.bool(over).raw)
+        return .Some(pc + 1u32)
+    }
+    let kind = u.seen[pc.to_u64()]
+    if kind == GENERATOR_LOOP {
+        u.wake_loop(i, pc)
+        u.goes_on(pc + 1u32)
+        return .None
+    }
+    if kind == METHOD_LOOP {
+        u.call_next(i, pc)
+        u.goes_on(pc + 1u32)
+        return .None
+    }
+    if kind == ARRAY_LOOP {
+        let other = u.later(.Step(pc))
+        let n = u.element(i.b, i.b + 1u8, other, other, other, other)
+        u.a.load(true, RAX, At { base: RCX, index: n, scale: 3u8 })
+        u.not_hole(other)
+        if u.arg(i.b + 1u8) is .K(raw) { u.constant_int(i.b + 1u8, raw.to_u32().to_i32() + 1i32) }
+        else {
+            u.a.alu_imm(false, ADD, .R(n), 1i32)
+            u.a.store(false, slot(i.b + 1u8), n)
+        }
+        u.any_result(i.a)
+        u.constant(i.c, hb.FALSE.raw)
+        return .Some(pc + 1u32)
+    }
+    let other = u.later(.Wake(pc))
+    u.step(i, other)
+    u.learn(i.b, Fact {})
+    u.learn(i.b + 1u8, Fact {})
+    u.any_result(i.a)
+    u.learn(i.c, Fact {})
+    .Some(pc + 1u32)
+}
+/// Make x the value of r, without rax.
+priv fn Unit.constant_int(mut u: Unit, r: u8, x: i32) {
+    u.a.store_imm(false, slot(r), x)
+    u.learn(r, Fact { kind: .Known, raw: hb.Value.int(x).raw })
+}
+/// Step any loop but one over a generator: its state and r[c], and the value in rax.
+priv fn Unit.step(mut u: Unit, i: hb.Ins, other: u32) {
+    u.a.lea(RCX, slot(i.b))
+    let step = u.a.outside(u.s.loops.step)
+    u.a.call(step)
+    u.a.jcc(IF_B, other)
+    u.a.store(true, slot(i.c), RDX)
+}
+fn Unit.cold_step(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let other = u.later(.Wake(pc))
+    u.step(i, other)
+    u.a.store(true, slot(i.a), RAX)
+    u.leave(pc + 1u32)
+}
+
+/// IterClose of a loop that is over, or whose iterator nobody can see, as in hb.Vm.close_here.
+fn Unit.loop_close(mut u: Unit, i: hb.Ins, pc: u32) {
+    let it = u.fact(i.a)
+    if it.kind == .Known && it.raw == hb.UNDEF.raw { return }
+    let miss = u.later(.Exit(STOP | pc))
+    let over = u.a.label()
+    if it.kind != .Known {
+        u.a.imm(RAX, hb.UNDEF.raw)
+        u.a.alu(true, CMP, RAX, .M(slot(i.a)))
+        u.a.jcc(IF_E, over)
+        u.a.alu_imm(false, CMP, .M(slot_high(i.a + 1u8)), INT_HIGH)
+        u.a.jcc(IF_NE, miss)
+    }
+    u.a.load(false, RCX, field(VM, u.l.loops.silent))
+    u.a.alu(false, CMP, RCX, .M(field(VM, u.l.vm_epoch)))
+    u.a.jcc(IF_NE, miss)
+    u.a.bind(over)
+    u.constant(i.a, hb.UNDEF.raw)
+}

@@ -130,10 +130,23 @@ fn Vm.open_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails {
     let .Some(method) = vm.peek_known(source, OPEN_SITES) else { return false }
     if vm.steps_itself(source, method) {
         vm.set_loop(i, base, Loop { it: source, next: Value.int(0) })
-        if i.c == 0 { vm.run_ahead(base) }
+        if i.c == 0 && !vm.spread_here(i, base)? { vm.run_ahead(base) }
         return true
     }
     vm.call_method_here(method, source)?
+}
+/// The ArrayPush that follows if IterOpen starts a spread, and the steps that find the loop over then.
+@inline
+priv fn Vm.spread_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
+    let last = vm.frames.len() - 1
+    let pc = vm.frames[last].pc.to_u64() + 1
+    let push = vm.codes[vm.frames[last].code.to_u64()].ins[pc]
+    if push.op != .ArrayPush || push.imm != 1 || push.b != i.a { return false }
+    vm.frames[last].pc = pc.to_u32()
+    vm.safe_point()?
+    vm.push_rest(vm.stack[base + push.a.to_u64()], base + i.a.to_u64())?
+    vm.run_pattern(base)
+    true
 }
 /// IterOpen of an array literal. Nobody can see the array itself, unless what makes or steps its iterator was replaced.
 priv fn Vm.open_literal(mut vm: Vm, i: Ins, base: u64) needs { hb.Host } fails { Stop } {
@@ -181,10 +194,12 @@ priv fn Vm.call_method_here(mut vm: Vm, method: Value, this: Value) -> bool need
 fn Vm.step_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
     let b = base + i.b.to_u64()
     let l = Loop { it: vm.stack[b], next: vm.stack[b + 1] }
-    if !l.it.is_obj() {
-        if l.it.is_int() { let _ = vm.step_array(i, base); vm.run_ahead(base) }
-        return l.it.is_int()
+    if l.it.is_int() || l.it == UNDEF {
+        let _ = vm.step_array(i, base)
+        vm.run_ahead(base)
+        return true
     }
+    if !l.it.is_obj() { return false }
     // A loop whose step fails is over.
     errdefer { vm.stack[b] = UNDEF }
     if l.next == vm.protos.generator_next { return vm.push_step(l.it, UNDEF)? }
@@ -529,10 +544,10 @@ priv fn Vm.find_return(mut vm: Vm) -> bool {
 // For-in snapshots each level only as it is reached. QuickJS rechecks existence at yield,
 // not enumerability. Every captured name, even a non-enumerable one, shadows prototypes.
 priv const ENUM_KEYS: u8 = 4
-priv const ENUM_DENSE: u8 = 5
+pub const ENUM_DENSE: u8 = 5
 /// The target still has all the names it had when it had the shape in Iter.serial, which never changes. Iter.index is the
 /// next slot to look at.
-const ENUM_SHAPE: u8 = 6
+pub const ENUM_SHAPE: u8 = 6
 
 priv fn Vm.enum_snapshot(mut vm: Vm, owner: Value, seen: Value) -> Value needs { hb.Host } fails { Stop } {
     let mark = vm.roots.len()
