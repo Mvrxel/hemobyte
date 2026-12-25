@@ -1,0 +1,153 @@
+/// A reviver sends JSON.parse to the generic reader, so one that changes nothing gives the answer to compare with.
+namespace vm_tests
+
+priv const SAME: str = r#"
+    function same(a, b) {
+        if (Object.is(a, b)) return true;
+        if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
+        const keys = Reflect.ownKeys(a), others = Reflect.ownKeys(b);
+        if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b) || Array.isArray(a) !== Array.isArray(b)) return false;
+        return keys.length === others.length && keys.every((key, i) => {
+            const x = Object.getOwnPropertyDescriptor(a, key), y = Object.getOwnPropertyDescriptor(b, key);
+            return key === others[i] && x.enumerable === y.enumerable && x.writable === y.writable &&
+                x.configurable === y.configurable && same(x.value, y.value);
+        });
+    }
+    function read(text, reviver) {
+        try { return { value: JSON.parse(text, reviver) } }
+        catch (e) { return { error: e.name + e.message + ":" + e.lineNumber + ":" + e.columnNumber } }
+    }
+    function agree(text) {
+        const fast = read(text), generic = read(text, (key, value) => value);
+        if (!same(fast, generic)) return false;
+        // The objects must also work afterwards: a wrong shape shows once they change.
+        if (fast.value && typeof fast.value === "object") {
+            for (const target of [fast.value, generic.value]) { target.added = 1; delete target.a; target.b = 2 }
+            return same(fast, generic);
+        }
+        return true;
+    }
+"#
+
+priv const PIECES: [str; 25] = ["a", "b", "x y", "\u{00e9}", "\u{00ff}", "\u{1f4a9}", "\u{2028}", "abcdefghijklmnopqrstuvwxyz", "/", "\\\"", "\\\\", "\\/", "\\b", "\\f", "\\n", "\\r", "\\t"
+    "\\u0061", "\\u0000", "\\u00fF", "\\ud83d\\ude00", "\\ud83d", "\\udc00x", "\\u2603", "\u{0100}"]
+priv const NAMES: [str; 20] = ["a", "b", "c", "a", "b", "id", "name", "", "0", "1", "07", "2147483647", "4294967295", "-1", "__proto__", "length", "\\u0061", "\u{1f4a9}", "\u{00e9}", "a name longer than sixteen units"]
+priv const NUMBERS: [str; 27] = ["0", "-0", "7", "-7", "2147483647", "2147483648", "-2147483648", "-2147483649", "999999999999999", "1000000000000000", "9007199254740993"
+    "18446744073709551616", "123456789012345678901234567890", "0.1", "-0.0", "1.5", "123456.789", "0.000001", "12345678901234.5", "0.3333333333333333", "1e5", "1E-7", "-2.5e+3", "1e400", "5e-324", "9007199254740992.5", "0e0"]
+priv const WRONG: [str; 18] = ["", "nul", "nulll", "True", "undefined", "01", "-", "1.", ".5", "1e", "+1", "\"", "\"\\x\"", "\"\\u12g4\"", "\"a\tb\"", "'a'", "[1,]", "{\"a\":1,}"]
+
+priv fn blank(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    if t.pick(4) != 0 { return }
+    for _ in 0..t.pick(if t.pick(4) == 0 { 40 } else { 3 }) { out.push_str([" ", "\n", "\t", "\r"][t.pick(4)]) }
+}
+
+priv fn word(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    out.push_str("\"")
+    for _ in 0..t.pick(5) { out.push_str(PIECES[t.pick(PIECES.len)]) }
+    out.push_str("\"")
+}
+
+priv fn name(mut t: std.Tape, i: u64, mut out: std.bytes.Bytes) {
+    // The last one is only a name with its escape: without it, the quote ends the name early.
+    out.push_str(if t.pick(30) == 0 { ["q\\\"r", "q\\\"r", "q\"r"][t.pick(3)] } else { NAMES[i] })
+}
+
+priv fn digits(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    out.push_byte('1' + t.pick(9).to_u8())
+    for _ in 0..t.pick(18) { out.push_byte('0' + t.pick(10).to_u8()) }
+}
+
+/// Around the lengths where a double stops holding every digit.
+priv fn number(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    if t.pick(3) == 0 { out.push_str("-") }
+    if t.pick(4) == 0 { out.push_str("0") } else { digits(mut t, mut out) }
+    if t.pick(2) == 0 { out.push_str("."); digits(mut t, mut out) }
+    if t.pick(4) == 0 {
+        out.push_str(["e", "E", "e+", "e-"][t.pick(4)])
+        out.push_str("${t.pick(30)}")
+    }
+}
+
+priv fn value(mut t: std.Tape, depth: u64, mut out: std.bytes.Bytes) {
+    blank(mut t, mut out)
+    match t.pick(if depth > 3 { 6 } else { 11 }) {
+        0 | 1 => out.push_str(NUMBERS[t.pick(NUMBERS.len)])
+        2 => number(mut t, mut out)
+        3 => out.push_str(["true", "false", "null"][t.pick(3)])
+        4 => word(mut t, mut out)
+        5 => out.push_str(if t.pick(20) == 0 { WRONG[t.pick(WRONG.len)] } else { "1" })
+        6 => {
+            out.push_str("[")
+            for i in 0..t.pick(5) { if i != 0 { out.push_str(",") }; value(mut t, depth + 1, mut out) }
+            out.push_str("]")
+        }
+        7 | 8 => {
+            out.push_str("{")
+            for i in 0..t.pick(6) {
+                if i != 0 { out.push_str(",") }
+                blank(mut t, mut out)
+                out.push_str("\"")
+                name(mut t, t.pick(NAMES.len), mut out)
+                out.push_str("\"")
+                blank(mut t, mut out)
+                out.push_str(":")
+                value(mut t, depth + 1, mut out)
+            }
+            blank(mut t, mut out)
+            out.push_str("}")
+        }
+        _ => {
+            // Records that mostly share their names, in order: the case the reader has a shortcut for.
+            let names = [t.pick(NAMES.len), t.pick(NAMES.len), t.pick(NAMES.len)]
+            out.push_str("[")
+            for i in 0..t.pick(5) {
+                out.push_str(if i == 0 { "{" } else { ",{" })
+                let count = if t.pick(4) == 0 { t.pick(5) } else { 3 }
+                for j in 0..count {
+                    out.push_str(if j == 0 { "\"" } else { ",\"" })
+                    name(mut t, if j > 2 || t.pick(12) == 0 { t.pick(NAMES.len) } else { names[j] }, mut out)
+                    out.push_str("\":")
+                    value(mut t, depth + 2, mut out)
+                }
+                out.push_str("}")
+            }
+            out.push_str("]")
+        }
+    }
+    blank(mut t, mut out)
+}
+
+/// The same units as an expression, so that the script sees them exactly.
+priv fn literal(text: hb.Text) -> Vec<u8> {
+    let out = std.bytes.of_str("agree(\"")
+    for i in 0..text.len() {
+        out.push_str("\\u")
+        for n in 0u16..4 { out.push("0123456789abcdef".byte(((text.unit(i) >> (12 - 4 * n)) & 15).to_u64())) }
+    }
+    out.push_str("\")")
+    out
+}
+
+test "JSON.parse reads generated text as the generic reader does" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str(SAME), "same.js", false)?
+        for _ in 0..100 {
+            let out = std.bytes.Bytes.new()
+            value(mut t, 0, mut out)
+            let units = std.utf16.utf8_to_utf16(out.view_of().to_str()?)
+            // One unit wrong, missing or doubled anywhere must be noticed at the same place.
+            if units.len() > 0 && t.pick(4) == 0 {
+                let at = t.pick(units.len())
+                match t.pick(3) {
+                    0 => { units[at] = [34u16, 44, 93, 125, 92, 48, 31, 256, 0xd800][t.pick(9)] }
+                    1 => { let _ = units.remove(at)? }
+                    _ => units.insert(at, units[at])?
+                }
+            }
+            let code = literal(.Utf16(move units))
+            assert vm.eval(code, "text.js", false)? == hb.TRUE
+        }
+    }
+}
