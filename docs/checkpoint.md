@@ -6,7 +6,7 @@ There is nothing to switch on. The [npm package](../wasm/README.md#fix-a-script-
 
 ## Reads, writes and approvals
 
-**Every call is a write unless the host says `read`.** A write changes something outside of the sandbox, so it must not happen twice. A call with `approve` goes out only after a person has agreed to exactly this call. The host says it for a whole tool, or for each call: a tool for HTTP can treat `GET` as a read and ask a person about `DELETE`.
+**Every call is a write unless the host says `read`.** A write changes something outside of the sandbox, so it must not happen twice. A call with `approve` goes out only after a person has agreed to exactly this call. The approval lasts until a tool gets the call. The host says it for a whole tool, or for each call: a tool for HTTP can treat `GET` as a read and ask a person about `DELETE`.
 
 | A call in the record | In the next run |
 |---|---|

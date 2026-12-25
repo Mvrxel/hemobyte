@@ -439,6 +439,15 @@ export function checkpointCases(hemobyte) {
             same([late.code, late.cause.message, late.pending], ['host', 'bug', []]);
             const count = sent.length;
             same([await box.run('return await pay(2)', { tools, checkpoint: late.checkpoint }), sent.length], ['paid', count]);
+            // An approval counts until a tool gets the call.
+            const asks = { pay: { approve: true, run: tools.pay } }, script = 'await pay(4); null.x';
+            const waits = await box.run(script, { tools: asks }).catch(error => error);
+            const failed = await box.run(script, { tools: asks, checkpoint: waits.checkpoint, approve: [waits.pending[0].id], before: hook }).catch(error => error);
+            same([failed.code, failed.pending, sent.length], ['host', [], count]);
+            const made = await box.run(script, { tools: asks, checkpoint: failed.checkpoint }).catch(error => error);
+            same([made.code, sent.slice(count)], ['script', [4]]);
+            const more = await box.run('await pay(4); await pay(4)', { tools: asks, checkpoint: made.checkpoint }).catch(error => error);
+            same([more.code, more.pending.length, sent.length], ['paused', 1, count + 1]);
         }
         // Nobody has agreed when the time is over, so the tool never runs.
         const box = new Sandbox(), sent = [], gate = Promise.withResolvers(), tools = { pay: id => { sent.push(id) } };

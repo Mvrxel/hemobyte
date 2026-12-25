@@ -862,6 +862,21 @@ static void checkpoints(void) {
     expect(h, hbc_Kind_Done, "", "{\"n\":1}");
     CHECK(!strcmp(s.log, "2[9] ") && hb_release(h));
 
+    /* The approval lasts until the host takes the call, also if its function leaves the call to hb_next. */
+    first[0] = 0;
+    for (int turn = 0; turn < 4; turn++) {
+        hbc_RunContext agreed = from(&s, first, turn == 1 ? decisions : "");
+        h = shopping("export default () => later(9)", "[\"find\",\"buy\",\"pay\",{\"name\":\"later\",\"approve\":true}]", &agreed, 0);
+        if (turn == 2) expect(h, hbc_Kind_Call, "later", "[9]");
+        CHECK(hb_cancel(h) == (turn == 1 || turn == 2));
+        if (turn) expect(h, hbc_Kind_Failed, turn < 3 ? "cancelled" : "unknown_write", turn < 3 ? "\"\"" : NULL);
+        else expect(h, hbc_Kind_Paused, "", "");
+        keep(h, first, sizeof first);
+        if (!turn) snprintf(decisions, sizeof decisions, "{\"approve\":[%.*s]}", 12, asked(first) + 7);
+        if (turn == 1) CHECK(!strcmp(asked(first), "[]"));
+        if (turn > 1) CHECK(strstr(asked(first), "\"reason\":\"unknown\"") != NULL);
+    }
+
     /* A call for hb_next counts from the moment that the host takes it, and its answer after the end of the script. */
     h = recorded(&s, "export default async () => { const it = later(1); await later(3); await buy(\"x\").catch(() => later(2)); throw 1 }", "", "");
     CHECK(!strcmp(asked(copy(h, first, sizeof first)), "[]"));
