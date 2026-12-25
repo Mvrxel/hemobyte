@@ -57,3 +57,50 @@ test "elements: either byte order works at any offset and touches no other byte"
         }
     }
 }
+
+test "elements: the direct paths of typed arrays agree with the general ones" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let kinds: [ViewKind; 12] = [.Int8, .Uint8, .Uint8C, .Int16, .Uint16, .Int32, .Uint32, .BigInt64, .BigUint64, .Float16, .Float32, .Float64]
+    for _round in 0..96 {
+        let h = Heap.new(0)
+        let kind = kinds[t.pick(12)]
+        let size = t.pick(41)
+        let b = h.add_buffer(NULL, size, if t.bool() { 64 } else { NO_MAX })?
+        let d = h.buffer_id(b)
+        for i in 0..size { h.buffers[d].bytes[i] = t.pick(256).to_u8() }
+        let offset = t.pick(size / kind.width() + 1) * kind.width()
+        let length = if t.pick(4) == 0 { TRACKS } else { t.pick((size - offset) / kind.width() + 1) }
+        let a = h.add_view(.TypedArray, NULL, View { buffer: b, offset, length, kind })?
+        match t.pick(6) {
+            0 => { let _ = h.detach_buffer(b) }
+            1 | 2 => if h.buffers[d].max != NO_MAX { h.resize_buffer(b, t.pick(65))? }
+            3 => { h.buffers[d].immutable = true }
+            _ => {}
+        }
+        let view = h.objs[a.id().to_u64()].data.to_u64()
+        let big = kind is .BigInt64 | .BigUint64
+        for _ in 0..8 {
+            let n = if t.pick(16) == 0 { 0xffff_ffff - t.pick(3) } else { t.pick(std.num.min(length, 8) + 2) }
+            let place: Option<ElementPlace> = if n < INDEX_BIT.to_u64() { h.element_place(a.id(), Key { raw: INDEX_BIT | n.to_u32() }) } else { .None }
+            let v = h.quick_element(view, n)
+            if v == HOLE { assert big || length == TRACKS || h.view_range(a) is .None }
+            else if place is .Some(e) { assert v == h.load_element(e.kind, e.buffer, e.at, true)? }
+            else { assert v == UNDEF }
+            let x = match t.pick(6) {
+                0 => Value.int(t.int_span(-300, 300).to_i32())
+                1 => Value.int(t.uint_span(0, 0xffff_ffff).to_i32())
+                2 => Value.num(t.int_span(-1200, 1200).to_f64() / 4.0)
+                3 => Value.num(std.f64.from_bits(t.uint_span(0, std.u64.MAX)))
+                4 => Value.num(t.int_span(-9007199254740991, 9007199254740991).to_f64())
+                _ => [UNDEF, TRUE, Value.f64(-0.0), Value.num(std.f64.INFINITY), NULL, Value.num(4294967296.5)][t.pick(6)]
+            }
+            let expected = h.buffers[d].bytes.clone()
+            if h.quick_store(view, n, x) {
+                let .Some(e) = place else { assert false; return }
+                assert x.is_num() && e.flags == PF_DATA && !big
+                store_bits(mut expected, e.at, kind, true, number_bits(kind, x.as_num()))
+            } else { assert big || !x.is_num() || length == TRACKS || place is .None || h.buffers[d].immutable }
+            assert h.buffers[d].bytes == expected
+        }
+    }
+}

@@ -443,7 +443,8 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 vm.poll_tick()?
                 return if i.op == .Yield { vm.stack[base + i.a.to_u64()] } else { UNDEF }
             }
-            .SetElem => { if vm.append(i, base) { continue } }
+            .SetElem => { if vm.append(i, base) || vm.store_item(i, base) { continue } }
+            .GetElem => { if vm.load_item(i, base) { continue } }
             .GetField | .GetLength => { if vm.read_again(i, base) || vm.getter_here(i, base)? { continue } }
             .SetField | .DefField => { if vm.write_again(i, base) { continue } }
             .GlobalSet => { if vm.store_script(i, base) { continue } }
@@ -491,6 +492,25 @@ fn Vm.append(mut vm: Vm, i: Ins, base: u64) -> bool {
     true
 }
 
+/// GetElem and SetElem of a number in a typed array. Like append, not arms of window.
+@inline(never)
+fn Vm.load_item(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.b.to_u64()]
+    let k = vm.stack[base + i.c.to_u64()]
+    if vm.class_of(o) != .TypedArray || !k.is_int() { return false }
+    let v = vm.heap.quick_element(vm.heap.objs[o.id().to_u64()].data.to_u64(), k.as_int().to_u32().to_u64())
+    if v == HOLE { return false }
+    vm.stack[base + i.a.to_u64()] = v
+    true
+}
+@inline(never)
+fn Vm.store_item(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.a.to_u64()]
+    let k = vm.stack[base + i.b.to_u64()]
+    if vm.class_of(o) != .TypedArray || !k.is_int() { return false }
+    vm.heap.quick_store(vm.heap.objs[o.id().to_u64()].data.to_u64(), k.as_int().to_u32().to_u64(), vm.stack[base + i.c.to_u64()])
+}
+
 /// GetField or GetLength where r[b] is a string or has a shape that this instruction did not see last, unless that needs
 /// a lookup. Like append, not arms of window.
 @inline(never)
@@ -514,7 +534,8 @@ fn Vm.read_again(mut vm: Vm, i: Ins, base: u64) -> bool {
     true
 }
 
-/// If the read finds a remembered getter written in JS, push its frame, which returns to r[a].
+/// If the read finds a remembered getter, push its frame, which returns to r[a], or for a built-in one that only reads
+/// a size, store that.
 @inline(never)
 fn Vm.getter_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
     let o = vm.stack[base + i.b.to_u64()]
@@ -526,6 +547,12 @@ fn Vm.getter_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails
     let pair = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
     let f = vm.heap.pairs[pair.id().to_u64()].0
     let code = vm.closure_code(f)
+    if code == NO_ID {
+        let n = vm.read_size(f, o)
+        if n == HOLE { return false }
+        vm.stack[base + i.a.to_u64()] = n
+        return true
+    }
     if !vm.runs_here(code) { return false }
     vm.poll_tick()?
     let at = vm.top
