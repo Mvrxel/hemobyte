@@ -77,36 +77,47 @@ The optional `"required_tools":["exportInvoices","saveReport"]` lists up to 16 d
 
 The list neither adds nor removes grants. Authorize each `Call` separately. If the task omits a tool it later needs, it can still fail after earlier writes.
 
-## Opt into larger C budgets
+## Choose your own budgets
 
-Start with `hb_default_profile()` and raise only the fields your application needs. For example, a host can admit a 40 KiB rules bundle and a 9 KiB string without changing its grants:
+The defaults suit a small task from a stranger. Start with `hb_default_profile()` and raise what your scripts need. This host lets a script make 200 calls, wait for 50 of them at once and read a list of 1 MiB:
 
 ```c
 hbc_Profile p = hb_default_profile();
-p.source_bytes = 40 * 1024;
-p.manifest_bytes = 96 * 1024;
-p.options.limits.data_bytes = 9 * 1024;
-p.options.limits.steps = 100001;
-hbc_Preparation prep = hb_prepare_task_with_profile(manifest, manifest_len, tools, tools_len, &p);
+p.json_bytes = p.options.limits.data_bytes = 1024 * 1024;
+p.options.limits.data_nodes = 100000;
+p.options.limits.max_calls = 200;
+p.options.limits.pending_calls = 50;
+p.options.limits.steps = 10000000;
+p.options.limits.memory_bytes = 64 * 1024 * 1024;
+uint64_t run = hb_start_with_profile(source, len, input, input_len, tools, tools_len, &p);
 ```
 
-For a single run, use `hb_start_with_profile` or `hb_start_task_with_profile` with `&p` in place of the options pointer. To supply a clock, seed or interruption token as well, use `hb_start_profile_with_context` or `hb_start_task_profile_with_context` and pass the context pointer after `&p`.
+For a module map, use `hb_start_task_with_profile` or `hb_prepare_task_with_profile` with `&p` in place of the options pointer. To supply a clock, seed or interruption token as well, use `hb_start_profile_with_context` or `hb_start_task_profile_with_context` and pass the context pointer after `&p`.
 
-A prepared program copies the limits for every run. `hb_effective_limits` still reports the nine execution and transfer limits. `hb_native_profile()` returns the highest accepted settings:
+A prepared program copies the limits for every run. `hb_effective_limits` still reports the nine execution and transfer limits. `hb_native_profile()` returns the highest accepted settings. They only keep a value inside what the engine can count, so do not use them as your limits:
 
-| Field | Default | Native maximum |
+| Field | Default | Highest |
 | --- | ---: | ---: |
-| `source_bytes` (single source or sum of all decoded modules) | 32 KiB | 256 KiB |
-| `manifest_bytes` (encoded JSON) | 64 KiB | 2 MiB |
-| `json_bytes` (encoded input or reply) | 64 KiB | 1 MiB |
-| `options.limits.data_bytes` | 8 KiB | 128 KiB |
-| `options.limits.data_nodes` | 1,024 | 16,384 |
-| `options.limits.data_depth` | 12 | 32 |
-| `options.limits.steps` | 100,000 | 1,000,000 |
+| `source_bytes` (single source or sum of all decoded modules) | 32 KiB | 16 MiB |
+| `manifest_bytes` (encoded JSON) | 64 KiB | 64 MiB |
+| `json_bytes` (encoded input or reply) | 64 KiB | 256 MiB |
+| `options.limits.data_bytes` | 8 KiB | 256 MiB |
+| `options.limits.data_nodes` | 1,024 | 16,777,216 |
+| `options.limits.data_depth` | 12 | 64 |
+| `options.limits.max_calls` | 32 | 1,000,000 |
+| `options.limits.pending_calls` | 8 | 65,536 |
+| `options.limits.steps` | 100,000 | 1,000,000,000,000 |
+| `options.limits.memory_bytes` | 16 MiB | 4 GiB |
+| `options.limits.stack_slots` | 8,192 | 1,048,576 |
+| `options.limits.native_depth` | 64 | 200 |
 
 The input, each argument list, each reply and the result each have a fresh data budget. Bytes count decoded UTF-8 keys, strings and number spellings. An oversized encoded reply returns false without spending its call ID. A valid reply exceeding the decoded budget consumes the ID and fails the run.
 
-Values above the maxima reject the host request. A task's `requires` only checks minima before linking. A manifest cannot supply a profile. Existing entry points, Python framing, grants, module count, call limits, heap and stack ceilings stay unchanged.
+`memory_bytes` covers the script's heap. The arguments of calls that wait in the queue come on top, up to `pending_calls` times `data_bytes`.
+
+Run scripts on a thread with a stack of at least 2 MiB. The deepest recursion we found needs 1.7 MiB, at any `native_depth`. Threads get 8 MiB on most Linux systems, but 512 KiB on macOS and 128 KiB with musl.
+
+Values above the highest settings reject the host request. A task's `requires` only checks minima before linking. A manifest cannot supply a profile. The policy and options entry points keep the defaults as their ceilings. Every entry point takes up to 1,024 tools with names of up to 64 bytes.
 
 ## Keep identifiers exact
 

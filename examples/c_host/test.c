@@ -383,13 +383,66 @@ static void profile_authority(void) {
     h = hb_start_task_profile_with_context(BYTES(task), BYTES("0"), BYTES("[\"save\"]"), &p, &ctx);
     expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
     CHECK(hb_release(h));
-    uint64_t *fields[] = {&p.source_bytes, &p.manifest_bytes, &p.json_bytes, &p.options.limits.steps,
-                          &p.options.limits.data_bytes, &p.options.limits.data_depth, &p.options.limits.data_nodes};
+    uint64_t *fields[] = {&p.source_bytes, &p.manifest_bytes, &p.json_bytes, &p.options.limits.max_calls,
+                          &p.options.limits.pending_calls, &p.options.limits.steps, &p.options.limits.memory_bytes,
+                          &p.options.limits.stack_slots, &p.options.limits.native_depth, &p.options.limits.data_bytes,
+                          &p.options.limits.data_depth, &p.options.limits.data_nodes};
     for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
         ++*fields[i];
         CHECK(!hb_start_with_profile(BYTES("export default x=>x"), BYTES("0"), BYTES("[]"), &p));
         --*fields[i];
     }
+}
+
+/* What a host needs to run one script over many calls and one long list. */
+static void raised_limits(void) {
+    enum { CALLS = 1000, ROWS = 30000, TOOLS = 400 };
+    static uint8_t json[2 << 20];
+    static uint32_t calls[CALLS];
+    char want[32];
+    const char all[] = "export default async n => (await Promise.all(Array.from({length: n}, (_, i) => ask(i))))"
+                       ".reduce((a, b) => a + b, 0)";
+    hbc_Profile p = hb_default_profile();
+    uint64_t h = hb_start_with_profile(BYTES(all), BYTES("9"), BYTES("[\"ask\"]"), &p);
+    expect(h, hbc_Kind_Failed, "script", "\"RangeError: too many pending host calls\"");
+    CHECK(hb_release(h));
+    p.options.limits.max_calls = p.options.limits.pending_calls = CALLS;
+    h = hb_start_with_profile(BYTES(all), BYTES("1000"), BYTES("[\"ask\"]"), &p);
+    for (int i = 0; i < CALLS; i++) {
+        snprintf(want, sizeof want, "[%d]", i);
+        calls[i] = expect(h, hbc_Kind_Call, "ask", want);
+    }
+    for (int i = CALLS; i--;) {
+        int n = snprintf(want, sizeof want, "%d", 2 * i);
+        CHECK(hb_reply(h, calls[i], false, (const uint8_t *)want, n));
+    }
+    expect(h, hbc_Kind_Done, "", "999000");
+    CHECK(hb_release(h));
+
+    size_t n = 0;
+    for (int i = 0; i < ROWS; i++)
+        n += snprintf((char *)json + n, sizeof json - n, "%c{\"id\":%d,\"city\":\"Graz\",\"total\":%d.5}", i ? ',' : '[', i, i % 7);
+    json[n++] = ']';
+    CHECK(n > 1 << 20 && n < sizeof json);
+    p.json_bytes = p.options.limits.data_bytes = sizeof json;
+    p.options.limits.data_nodes = 4 * ROWS + 1;
+    p.options.limits.steps = 10000000;
+    p.options.limits.memory_bytes = 64 << 20;
+    h = hb_start_with_profile(BYTES("export default async () => { const rows = await ask();"
+                                    "return [rows.length, rows.filter(r => r.total > 6).length, rows.at(-1).id] }"),
+                              BYTES("null"), BYTES("[\"ask\"]"), &p);
+    CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[]"), false, json, n));
+    expect(h, hbc_Kind_Done, "", "[30000,4285,29999]");
+    CHECK(hb_release(h));
+
+    n = 0;
+    for (int i = 0; i < TOOLS; i++) n += snprintf((char *)json + n, sizeof json - n, "%c\"customer_records_find_%d\"", i ? ',' : '[', i);
+    json[n++] = ']';
+    h = hb_start(BYTES("export default () => customer_records_find_399(1)"), BYTES("null"), json, n);
+    uint32_t id = expect(h, hbc_Kind_Call, "customer_records_find_399", "[1]");
+    CHECK(hb_reply(h, id, false, BYTES("2")));
+    expect(h, hbc_Kind_Done, "", "2");
+    CHECK(hb_release(h));
 }
 
 static void preparation(void) {
@@ -761,6 +814,7 @@ int main(void) {
     profile_sources();
     profile_data();
     profile_authority();
+    raised_limits();
     preparation();
     prepared_runs();
     exact_integers();
