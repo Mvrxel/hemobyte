@@ -45,7 +45,8 @@ pub struct Iter { target: Value, serial: u64, index: u64, kind: u8 }
 @derive(Copy)
 pub struct RegexpData { pattern: Value, matcher: Value, realm: u16 = 0 }
 
-/// What is known about string id i without its units. left NO_ID: texts[i] holds the units.
+/// What is known about string id i without its units. left NO_ID: texts[i] holds the units, and right is the first of them,
+/// 0 if there is none, which settles most comparisons.
 /// Otherwise the string is left followed by right, two string ids, and texts[i] is empty.
 /// key is the cached Key.raw, 0 until Heap.key first computes it. Once set it stays for the string's life, and the string
 /// keeps that atom alive; symbol.blood reads it.
@@ -242,48 +243,65 @@ fn Heap.fits_without_spare(mut h: Heap, n: u64) -> bool {
 fn Heap.add_code_bytes(mut h: Heap, n: u64) { h.bytes += n; h.code_bytes += n }
 fn Heap.drop_code_bytes(mut h: Heap, n: u64) { h.bytes -= n; h.code_bytes -= n; h.schedule() }
 
-fn Text.heap_bytes(t: Text) -> u64 { match t { .Latin1(b) => b.cap(), .Utf16(u) => u.cap() * 2u64 } }
+fn Text.first_unit(t: Text) -> u32 { match t { .Latin1(b) => if b.len() == 0u64 { 0u32 } else { b[0u64].to_u32() }, .Utf16(u) => if u.len() == 0u64 { 0u32 } else { u[0u64].to_u32() } } }
+@inline fn Text.heap_bytes(t: Text) -> u64 { match t { .Latin1(b) => b.cap(), .Utf16(u) => u.cap() * 2u64 } }
 
 /// t must be canonical, as every function in prim returns it.
 pub fn Heap.add_text(mut h: Heap, move t: Text) -> Value fails { Full } {
     let len = t.len()
     if len > MAX_TEXT { fail Full {} }
     h.charge(STR_BYTES + t.heap_bytes())?
-    h.put_str(move t, Str { len: len.to_u32(), left: NO_ID, right: NO_ID, key: 0u32 })
+    let first = t.first_unit()
+    h.put_str(move t, Str { len: len.to_u32(), left: NO_ID, right: first, key: 0u32 })
 }
 
-/// An empty buffer for the n bytes of the next string: the one that its slot kept, unless a new one would be larger or
-/// smaller. New ones have at least 24 bytes. Looking at more slots than that one cost more than it saved.
-fn Heap.buffer(mut h: Heap, n: u64) -> Vec<u8> {
+/// A string of Latin1 units that is being written: the slot it took, NO_ID if it has none yet, and its buffer.
+struct NewText { slot: u32, bytes: Vec<u8> }
+/// Begin a string of n Latin1 units, which the caller appends before end_text and before making another. It takes a free
+/// slot with the buffer kept there, unless a new buffer would be larger or smaller. New ones have at least 24 bytes.
+/// Looking at more slots than one cost more than it saved.
+fn Heap.begin_text(mut h: Heap, n: u64) -> NewText {
     let free = h.marks.strs.free.len()
-    if free > 0u64 && n <= KEPT_TEXT {
-        let slot = h.marks.strs.free[free - 1u64].to_u64()
-        if h.texts[slot] is .Latin1(old) && old.cap() >= n && (n > 24u64 || old.cap() <= 24u64) {
-            h.bytes -= old.cap()
+    if free > 0u64 && n > 0u64 && n <= KEPT_TEXT && h.fits(STR_BYTES) {
+        let slot = h.marks.strs.free[free - 1u64]
+        let at = slot.to_u64()
+        if h.texts[at] is .Latin1(old) && old.cap() >= n && (n > 24u64 || old.cap() <= 24u64) {
+            // The buffer counts already.
+            h.bytes += STR_BYTES
             h.spare -= old.cap()
-            if std.mem.replace(mut h.texts[slot], Text.Latin1([])) is .Latin1(kept) { kept.clear(); return move kept }
+            h.marks.strs.free.truncate(free - 1u64)
+            h.marks.strs.state[at] = h.marks.color
+            if std.mem.replace(mut h.texts[at], Text.Latin1([])) is .Latin1(kept) { kept.clear(); return move NewText { slot, bytes: move kept } }
         }
     }
-    Vec.with_capacity(n)
+    NewText { slot: NO_ID, bytes: Vec.with_capacity(n) }
+}
+fn Heap.end_text(mut h: Heap, move t: NewText) -> Value fails { Full } {
+    if t.slot == NO_ID { return h.add_text(.Latin1(move t.bytes))? }
+    let at = t.slot.to_u64()
+    h.strs[at] = Str { len: t.bytes.len().to_u32(), left: NO_ID, right: t.bytes[0u64].to_u32(), key: 0u32 }
+    h.texts[at] = Text.Latin1(move t.bytes)
+    Value { raw: (TAG_STR << 48u64) | at }
 }
 /// The string of these Latin1 units.
 fn Heap.short_text(mut h: Heap, units: [u8]) -> Value fails { Full } {
-    let bytes = h.buffer(units.len())
-    bytes.push_bytes(units)
-    h.add_text(.Latin1(move bytes))?
+    let t = h.begin_text(units.len())
+    t.bytes.push_bytes(units)
+    h.end_text(move t)?
 }
 /// The units from..to of string s. Precondition: s is flat and to is not past its end.
 fn Heap.part(mut h: Heap, s: Value, from: u64, to: u64) -> Value fails { Full } {
     if from < to && h.flat(s) is .Latin1(_) {
-        let bytes = h.buffer(to - from)
-        if h.flat(s) is .Latin1(b) { bytes.push_bytes(b[from..to]) }
-        return h.add_text(.Latin1(move bytes))?
+        let t = h.begin_text(to - from)
+        if h.flat(s) is .Latin1(b) { t.bytes.push_bytes(b[from..to]) }
+        return h.end_text(move t)?
     }
     h.add_text(h.flat(s).slice(from, to))?
 }
 fn Heap.put_str(mut h: Heap, move t: Text, s: Str) -> Value {
-    if h.spare > 0u64 && h.marks.strs.free.len() > 0u64 {
-        let old = h.texts[h.marks.strs.free[h.marks.strs.free.len() - 1u64].to_u64()].heap_bytes()
+    let free = h.marks.strs.free.len()
+    if h.spare > 0u64 && free > 0u64 {
+        let old = h.texts[h.marks.strs.free[free - 1u64].to_u64()].heap_bytes()
         h.bytes -= old
         h.spare -= old
     }
@@ -312,11 +330,11 @@ pub fn Heap.join(mut h: Heap, a: Value, b: Value) -> Value fails { Full } {
     if n > MAX_TEXT { fail Full {} }
     if n <= FLAT_JOIN {
         // Strings this short are never ropes.
-        let bytes = h.buffer(n)
-        if h.texts[a.id().to_u64()] is .Latin1(x) && h.texts[b.id().to_u64()] is .Latin1(y) {
-            bytes.push_bytes(x)
-            bytes.push_bytes(y)
-            return h.add_text(.Latin1(move bytes))?
+        if h.texts[a.id().to_u64()] is .Latin1(_) && h.texts[b.id().to_u64()] is .Latin1(_) {
+            let t = h.begin_text(n)
+            if h.texts[a.id().to_u64()] is .Latin1(x) { t.bytes.push_bytes(x) }
+            if h.texts[b.id().to_u64()] is .Latin1(y) { t.bytes.push_bytes(y) }
+            return h.end_text(move t)?
         }
         return h.add_text(h.texts[a.id().to_u64()].concat(h.texts[b.id().to_u64()]))?
     }
@@ -346,21 +364,25 @@ fn Heap.join_short(mut h: Heap, vs: [Value]) -> Value fails { Full } {
         else if h.texts[v.id().to_u64()] is .Latin1(b) { n += b.len() } else { n += h.text_len(v); wide = true }
     }
     if wide { return h.add_text(h.join_wide(vs, n))? }
-    let bytes = h.buffer(n)
-    for v in vs {
-        if v.is_int() { push_int(mut bytes, v.as_int()) }
-        else if h.texts[v.id().to_u64()] is .Latin1(b) { if b.len() == 1u64 { bytes.push(b[0u64]) } else { bytes.push_bytes(b) } }
+    if n == 1u64 {
+        // The other pieces are empty.
+        for v in vs { if v.is_int() { return h.int_text(v.as_int())? } else if h.text_len(v) == 1u64 { return v } }
     }
-    if n == 1u64 { h.unit_text(bytes[0u64].to_u16())? } else { h.add_text(.Latin1(move bytes))? }
+    let t = h.begin_text(n)
+    for v in vs {
+        if v.is_int() { push_int(mut t.bytes, v.as_int()) }
+        else if h.texts[v.id().to_u64()] is .Latin1(b) { if b.len() == 1u64 { t.bytes.push(b[0u64]) } else { t.bytes.push_bytes(b) } }
+    }
+    h.end_text(move t)?
 }
 /// The string of an integer. Those of one or two digits are shared like the strings of one unit.
 fn Heap.int_text(mut h: Heap, n: i32) -> Value fails { Full } {
     if n >= 0i32 && n < 10i32 { return h.unit_text(48u16 + n.to_u16())? }
     let i = if n >= 0i32 && n < 100i32 { SMALL_INTS + n.to_u64() } else { 0u64 }
     if i != 0u64 && h.units[i] != UNDEF { return h.units[i] }
-    let bytes = h.buffer(int_width(n))
-    push_int(mut bytes, n)
-    let v = h.add_text(.Latin1(move bytes))?
+    let t = h.begin_text(int_width(n))
+    push_int(mut t.bytes, n)
+    let v = h.end_text(move t)?
     if i != 0u64 { h.units[i] = v }
     v
 }
@@ -451,9 +473,9 @@ fn Heap.flatten(mut h: Heap, id: u32) {
         h.next_collect = 0u64
     }
     h.bytes += t.heap_bytes()
-    h.texts[id.to_u64()] = move t
     h.strs[id.to_u64()].left = NO_ID
-    h.strs[id.to_u64()].right = NO_ID
+    h.strs[id.to_u64()].right = t.first_unit()
+    h.texts[id.to_u64()] = move t
 }
 
 /// Turn a string back into a rope. No collection has run since the loan, so both parts still exist.

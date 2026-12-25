@@ -83,7 +83,9 @@ pub fn iterator_install(mut vm: Vm) fails { Stop } {
     vm.protos.string_iterator = string
     vm.native(string, "next", 0, STRING_NEXT)?
     vm.tag(string, "String Iterator")?
-    let _ = vm.symbol_method(vm.protos.string, K_ITERATOR, 0, ITER_BASE + ITER_STRING.to_u16())?
+    if vm.heap.find_own(string.id(), K_NEXT) is .Some(p) { vm.protos.string_next = p.value }
+    let characters = vm.symbol_method(vm.protos.string, K_ITERATOR, 0, ITER_BASE + ITER_STRING.to_u16())?
+    vm.protos.string_values = characters
 }
 
 pub fn iterator_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
@@ -138,6 +140,18 @@ priv fn Vm.set_iterator_property(mut vm: Vm, o: Value, k: Key, value: Value) nee
     else if !vm.define(o, k, value, PF_DATA)? { fail vm.error(.Type, "object is not extensible") }
 }
 
+/// The character of string s that starts at unit at, which then moves past it.
+fn Vm.text_step(mut vm: Vm, s: Value, mut at: u64) -> Option<Value> fails { Stop } {
+    let text = vm.text(s)
+    if at >= text.len() { return .None }
+    let from = at
+    let unit = text.unit(from)
+    at += 1
+    if !std.utf16.is_high_surrogate(unit) || at == text.len() || !std.utf16.is_low_surrogate(text.unit(at)) { return .Some(vm.new_unit(unit)?) }
+    at += 1
+    let pair = text.slice(from, at)
+    .Some(vm.new_text(move pair)?)
+}
 fn Vm.builtin_step(mut vm: Vm, receiver: Value, string: bool) -> Option<Value> needs { hb.Host } fails { Stop } {
     let data = if receiver.is_obj() && vm.class_of(receiver) == .Iterator {
         vm.heap.objs[receiver.id().to_u64()].data
@@ -151,23 +165,9 @@ fn Vm.builtin_step(mut vm: Vm, receiver: Value, string: bool) -> Option<Value> n
     let it = vm.heap.iters[d]
     if it.target == UNDEF { return .None }
     if string {
-        let text = vm.text(it.target)
-        if it.index >= text.len() {
-            vm.heap.iters[d].target = UNDEF
-            return .None
-        }
-        let end = it.index + 1
-        if std.utf16.is_high_surrogate(text.unit(it.index)) && end < text.len() && std.utf16.is_low_surrogate(text.unit(end)) {
-            end += 1
-        }
-        if end == it.index + 1 {
-            let unit = text.unit(it.index)
-            vm.heap.iters[d].index = end
-            return .Some(vm.new_unit(unit)?)
-        }
-        let part = text.slice(it.index, end)
-        vm.heap.iters[d].index = end
-        return .Some(vm.new_text(move part)?)
+        let step = vm.text_step(it.target, mut it.index)?
+        if step is .None { vm.heap.iters[d].target = UNDEF } else { vm.heap.iters[d].index = it.index }
+        return step
     }
     let o = vm.heap.objs[it.target.id().to_u64()]
     if it.kind == ITER_VALUES && o.class == .Array && o.flags & OF_SLOW == 0 {
@@ -218,8 +218,9 @@ fn Vm.element_at(mut vm: Vm, array: Value, at: u64) -> Option<Value> needs { hb.
 
 /// The iterator that a loop over an array, Map or Set stands for, see Loop.
 fn Vm.default_iterator(mut vm: Vm, source: Value, at: u64) -> Value fails { Stop } {
-    if vm.class_of(source) != .Array { return vm.collection_iterator_at(source, at)? }
-    vm.heap.add_iter(vm.protos.array_iterator, Iter { target: source, index: at, serial: 0, kind: ITER_VALUES }) catch { _ => fail vm.full() }
+    if source.is_obj() && vm.class_of(source) != .Array { return vm.collection_iterator_at(source, at)? }
+    let (proto, kind) = if source.is_str() { (vm.protos.string_iterator, ITER_STRING) } else { (vm.protos.array_iterator, ITER_VALUES) }
+    vm.heap.add_iter(proto, Iter { target: source, index: at, serial: 0, kind }) catch { _ => fail vm.full() }
 }
 
 /// GetIteratorFlattenable. Only Iterator.from admits primitive strings. Without

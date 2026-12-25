@@ -96,7 +96,7 @@ test "for-in handles dense arrays, holes, UTF-16 indices and nullish inputs" {
     }
 }
 
-/// Random loops over arrays, Maps and Sets whose bodies change the source and the iterator prototypes.
+/// Random loops over arrays, Maps, Sets and strings whose bodies change the source and the iterator prototypes.
 priv const LOOP_PATHS: str = r#"(function () {
     function random(seed) {
         let a = seed >>> 0;
@@ -107,31 +107,32 @@ priv const LOOP_PATHS: str = r#"(function () {
             return ((t ^ t >>> 14) >>> 0) % n;
         };
     }
-    const protos = [[], new Map(), new Set()].map(x => Object.getPrototypeOf(x[Symbol.iterator]()));
+    const protos = [[], new Map(), new Set(), ''].map(x => Object.getPrototypeOf(x[Symbol.iterator]()));
 
-    // The same loop three ways: 0 lets the loop step the source itself, 1 hides the source, so that the loop steps an
-    // iterator, and 2 follows the protocol by hand.
+    // The same loop four ways: 0 lets the loop step the source itself, 1 hides the source, so that the loop steps an
+    // iterator, 2 follows the protocol by hand, and 3 is 0 in a generator that is suspended while the body runs.
     function each(way, source, body) {
         if (way == 0) { for (const v of source) if (body(v)) break; return; }
         if (way == 1) { for (const v of { [Symbol.iterator]: () => source[Symbol.iterator]() }) if (body(v)) break; return; }
-        const it = source[Symbol.iterator](), next = it.next;
+        const it = way == 3 ? function* () { for (const v of source) yield v; }() : source[Symbol.iterator](), next = it.next;
         for (;;) {
             const r = Reflect.apply(next, it, []);
             if (r.done) return;
             let stop;
-            try { stop = body(r.value); } catch (e) { try { it.return?.(); } catch { } throw e; }
+            try { stop = body(r.value); } catch (e) { if (way == 3) it.throw(e); try { it.return?.(); } catch { } throw e; }
             if (stop) {
                 const close = it.return;
-                if (close != null && Object(close.call(it)) !== it) throw new TypeError('close');
+                if (close != null && Object(close.call(it)) !== it && way != 3) throw new TypeError('close');
                 return;
             }
         }
     }
     function loops(seed, way) {
-        const r = random(seed), log = [], kind = r(3), n = r(6);
-        const items = Array.from({ length: n }, (_, i) => i);
-        const source = kind == 0 ? items : kind == 1 ? new Map(items.map(i => [i, i * 2])) : new Set(items);
-        const proto = protos[kind], next = proto.next;
+        const r = random(seed), log = [], kind = r(4), n = r(6);
+        const items = Array.from({ length: n }, (_, i) => i), units = ['a', '\xff', '\u0100', '\ud83d\ude00', '\ud83d', '\ude00', 'z'.repeat(70)];
+        const source = kind == 0 ? items : kind == 1 ? new Map(items.map(i => [i, i * 2])) : kind == 2 ? new Set(items) : items.reduce(s => s + units[r(7)], '');
+        const proto = protos[kind], next = proto.next, home = Object.getPrototypeOf(Object(source)), open = home[Symbol.iterator];
+        if (r(8) == 0) home[Symbol.iterator] = function () { log.push('open'); return open.call(this); };
         if (kind == 0 && n && r(4) == 0) delete source[r(n)];
         let turns = 0;
         const body = v => {
@@ -141,6 +142,7 @@ priv const LOOP_PATHS: str = r#"(function () {
                 if (what == 9) proto.return = function () { log.push('close', [...this].join()); return this; };
                 else if (what == 10) proto.next = () => ({ done: true });
                 else if (what == 11) delete proto.return;
+                else if (kind == 3) log.push(what);
                 else if (kind == 0) {
                     if (what < 3) source.push(k);
                     else if (what < 5) source.pop();
@@ -158,11 +160,11 @@ priv const LOOP_PATHS: str = r#"(function () {
             if (r(12) == 0) throw 'body';
         };
         try { each(way, source, body); log.push('end'); } catch (e) { log.push('caught ' + (e.name ?? e)); }
-        finally { proto.next = next; delete proto.return; }
+        finally { proto.next = next; home[Symbol.iterator] = open; delete proto.return; }
         return log.join(' ');
     }
 
-    return seed => { const a = loops(seed, 0); return a === loops(seed, 1) && a === loops(seed, 2); };
+    return seed => { const a = loops(seed, 0); return [1, 2, 3].every(way => a === loops(seed, way)); };
 })()"#
 
 test "a loop that steps its source itself matches one over an iterator and the protocol by hand" (seed: u64) {

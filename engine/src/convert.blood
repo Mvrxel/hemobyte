@@ -83,12 +83,10 @@ fn Vm.same_text(mut vm: Vm, a: Value, b: Value) -> bool {
 }
 /// Precondition: both are flat.
 fn Heap.same_flat(h: Heap, a: Value, b: Value) -> bool {
-    let n = h.text_len(a)
-    if n != h.text_len(b) { return false }
-    if n == 0u64 { return true }
+    let p = h.strs[a.id().to_u64()]
+    let q = h.strs[b.id().to_u64()]
     // Different strings of one length mostly differ in the first unit.
-    if h.flat(a) is .Latin1(x) && h.flat(b) is .Latin1(y) { return x[0u64] == y[0u64] && (n == 1u64 || std.bytes.eq(x, y)) }
-    h.flat(a).eq(h.flat(b))
+    p.len == q.len && p.right == q.right && (p.len <= 1u32 || h.flat(a).eq(h.flat(b)))
 }
 pub fn Vm.strict_eq(mut vm: Vm, a: Value, b: Value) -> bool {
     match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => if a.is_str() { vm.same_text(a, b) } else { vm.heap.big(a) == vm.heap.big(b) } }
@@ -138,12 +136,10 @@ fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> 
 }
 /// Below, at or above zero as string x sorts before, with or after y. Precondition: both are flat.
 fn Heap.text_order(h: Heap, x: Value, y: Value) -> i32 {
-    if h.text_len(x) > 0u64 && h.text_len(y) > 0u64 {
-        // Most strings compared differ in the first unit.
-        let p = h.flat(x).unit(0)
-        let q = h.flat(y).unit(0)
-        if p != q { return if p < q { -1i32 } else { 1i32 } }
-    }
+    // Most strings compared differ in the first unit. That of an empty one is 0, and no other is less.
+    let p = h.strs[x.id().to_u64()].right
+    let q = h.strs[y.id().to_u64()].right
+    if p != q { return if p < q { -1i32 } else { 1i32 } }
     h.flat(x).cmp(h.flat(y))
 }
 /// Give the comparison i its result, or take its jump if it is one.
@@ -162,10 +158,12 @@ fn Vm.same_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     let x = vm.stack[base + (if jumps { i.a } else { i.b }).to_u64()]
     let y = vm.stack[base + (if jumps { i.b } else { i.c }).to_u64()]
     if !x.is_str() || !y.is_str() { return false }
-    let same = vm.heap.text_len(x) == vm.heap.text_len(y)
+    let p = vm.heap.strs[x.id().to_u64()]
+    let q = vm.heap.strs[y.id().to_u64()]
+    let same = p.len == q.len
     if same {
-        if vm.heap.is_rope(x) || vm.heap.is_rope(y) { return false }
-        same = vm.heap.same_flat(x, y)
+        if p.left != NO_ID || q.left != NO_ID { return false }
+        same = p.right == q.right && (p.len <= 1u32 || vm.heap.texts[x.id().to_u64()].eq(vm.heap.texts[y.id().to_u64()]))
     }
     vm.decide(i, base, jumps, same != (i.op == .SNe))
     true
@@ -186,28 +184,61 @@ fn Vm.order_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     })
     true
 }
+/// Not, JumpTrue or JumpFalse of a string. Like append, not arms of window.
+@inline(never)
+fn Vm.truth_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let v = vm.stack[base + (if i.op == .Not { i.b } else { i.a }).to_u64()]
+    if !v.is_str() { return false }
+    let empty = vm.heap.text_len(v) == 0u64
+    if i.op == .Not { vm.stack[base + i.a.to_u64()] = Value.bool(empty) }
+    else if empty == (i.op == .JumpFalse) {
+        let last = vm.frames.len() - 1u64
+        vm.frames[last].pc = i.imm.to_u32().wrapping_sub(1u32)
+    }
+    true
+}
+/// The number that v is or, as a flat string, spells.
+@inline fn Heap.quick_num(h: Heap, v: Value) -> Option<f64> {
+    if v.is_num() { return .Some(v.as_num()) }
+    if v.is_str() && !h.is_rope(v) { .Some(text_to_num(h.flat(v))) } else { .None }
+}
+/// ToNumber, ToNumeric or arithmetic apart from Add, on numbers and flat strings. Like append, not arms of window.
+@inline(never)
+fn Vm.number_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let .Some(x) = vm.heap.quick_num(vm.stack[base + i.b.to_u64()]) else { return false }
+    if i.op == .ToNumber || i.op == .ToNumeric { vm.stack[base + i.a.to_u64()] = Value.num(x); return true }
+    let .Some(y) = vm.heap.quick_num(vm.stack[base + i.c.to_u64()]) else { return false }
+    vm.stack[base + i.a.to_u64()] = number_op(i.op, x, y)
+    true
+}
 /// The string of unit u, or HOLE when making it has to wait for a collection or does not fit.
 @inline fn Heap.quick_text_of(mut h: Heap, u: u16) -> Value {
     if u < 256u16 && h.units[u.to_u64()] != UNDEF { return h.units[u.to_u64()] }
     if h.wants_collect() { return HOLE }
     h.unit_text(u) catch { _ => HOLE }
 }
-/// IterNext of a loop over a string that is not over yet. Like append, not an arm of window.
+/// IterNext of a loop that steps a flat string itself, except for characters of two units. Like append, not an arm of window.
 @inline(never)
 fn Vm.step_text(mut vm: Vm, i: Ins, base: u64) -> bool {
     let b = base + i.b.to_u64()
-    let it = IterRecord { iterator: vm.stack[b], next: vm.stack[b + 1u64] }
-    if vm.class_of(it.iterator) != .Iterator || vm.depth >= vm.limits.native_depth || vm.direct_next(it) != STRING_NEXT { return false }
-    let d = vm.heap.objs[it.iterator.id().to_u64()].data.to_u64()
-    let at = vm.heap.iters[d]
-    if at.kind != ITER_STRING || !at.target.is_str() || vm.heap.is_rope(at.target) || at.index >= vm.heap.text_len(at.target) { return false }
-    let u = vm.heap.flat(at.target).unit(at.index)
-    if std.utf16.is_high_surrogate(u) { return false }
-    let v = vm.heap.quick_text_of(u)
-    if v == HOLE { return false }
-    vm.heap.iters[d].index = at.index + 1u64
+    let s = vm.stack[b]
+    if !s.is_str() { return false }
+    let p = vm.heap.strs[s.id().to_u64()]
+    if p.left != NO_ID { return false }
+    // An index of 2^31 or more would be a double, but no string is that long.
+    let at = vm.stack[b + 1u64].as_int().to_u32().to_u64()
+    let over = at >= p.len.to_u64()
+    let v = UNDEF
+    if over { vm.stack[b] = UNDEF }
+    else {
+        let u = vm.heap.texts[s.id().to_u64()].unit(at)
+        if std.utf16.is_high_surrogate(u) { return false }
+        v = vm.heap.quick_text_of(u)
+        if v == HOLE { return false }
+        vm.stack[b + 1u64] = Value.int(at.to_i32() + 1i32)
+    }
     vm.stack[base + i.a.to_u64()] = v
-    vm.stack[base + i.c.to_u64()] = FALSE
+    vm.stack[base + i.c.to_u64()] = Value.bool(over)
     true
 }
 fn Vm.ordered(vm: Vm, x: Value, y: Option<Value>, or_equal: bool) -> bool {
@@ -259,11 +290,14 @@ fn Vm.to_piece(mut vm: Vm, v: Value, for_add: bool) -> Value needs { hb.Host } f
 /// The string of the n strings and numbers from stack[at] on.
 fn Vm.join_pieces(mut vm: Vm, at: u64, n: u64) -> Value fails { Stop } {
     let values: [Value; 16] = [UNDEF; 16]
+    let long = false
     for i in 0u64..n {
         let v = vm.stack[at + i]
         values[i] = if v.is_double() { vm.primitive_text(v)? } else { v }
+        if v.is_str() && vm.heap.text_len(v) > FLAT_JOIN { long = true }
     }
-    vm.join_values(values[0u64..n])?
+    if long { return vm.join_values(values[0u64..n])? }
+    vm.heap.join_short(values[0u64..n]) catch { _ => fail vm.full() }
 }
 /// The string of several strings and integers. Copies each run of short ones once. Only a long one makes ropes.
 fn Vm.join_values(mut vm: Vm, vs: [Value]) -> Value fails { Stop } {

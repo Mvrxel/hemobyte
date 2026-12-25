@@ -3,7 +3,8 @@ namespace hb
 
 /// Two registers hold a loop's whole state, also through suspension:
 ///   an iterator and its next method. A method that is not an object cannot be called whatever it is, so UNDEF stands for it.
-///   an array and the index of its next element, or a Map or Set and the serial of its last entry
+///   an array and the index of its next element, a string and that of its next unit, or a Map or Set and the serial of
+///   its last entry
 ///   a for-in iterator, which has no prototype, and TRUE
 ///   the number of the register that has the first value of an array literal, and the index of the next value plus 256
 ///   times how many there are
@@ -41,6 +42,7 @@ fn Vm.loop_open_delegate(mut vm: Vm, source: Value) -> Loop needs { hb.Host } fa
 
 /// Whether this iterator method would make a built-in iterator over source that has the original next.
 fn Vm.steps_itself(vm: Vm, source: Value, method: Value) -> bool {
+    if source.is_str() { return method == vm.protos.string_values && vm.holds(vm.protos.string_iterator, K_NEXT, vm.protos.string_next) }
     let (original, proto, next) = match vm.class_of(source) {
         .Array => (vm.protos.array_values, vm.protos.array_iterator, vm.protos.array_next)
         .Map => (vm.protos.map_entries, vm.protos.map_iterator, vm.protos.map_next)
@@ -66,6 +68,11 @@ pub fn Vm.loop_next(mut vm: Vm, mut l: Loop) -> Option<Value> needs { hb.Host } 
             let at = l.next.as_num().to_u64()
             l.next = Value.num((at + 1u64).to_f64())
             vm.element_at(l.it, at)?
+        } else if l.it.is_str() {
+            let at = l.next.as_num().to_u64()
+            let step = vm.text_step(l.it, mut at)?
+            l.next = Value.num(at.to_f64())
+            step
         } else { vm.entry_after(mut l)? }
     } else if l.next == TRUE { vm.for_in_next(vm.heap.objs[l.it.id().to_u64()].data.to_u64())? }
     else { vm.iter_next(IterRecord { iterator: l.it, next: l.next })? }
@@ -104,12 +111,17 @@ fn Vm.set_loop(mut vm: Vm, i: Ins, base: u64, l: Loop) {
     if i.c == 3 { vm.stack[a + 2] = Value.bool(l.next.is_int() && vm.class_of(l.it) == .Array) }
 }
 
-/// IterOpen of an array, Map or Set, or with an iterator method written in JS, which gets a frame.
+/// IterOpen of an array, string, Map or Set, or with an iterator method written in JS, which gets a frame.
 @inline(never)
 fn Vm.open_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
     if i.c == 4 { vm.open_literal(i, base)?; return true }
     let source = vm.stack[base + i.b.to_u64()]
-    if i.c == 1 || i.c == 2 || !source.is_obj() { return false }
+    if i.c == 1 || i.c == 2 { return false }
+    if !source.is_obj() {
+        if !source.is_str() || !vm.holds(vm.protos.string, K_ITERATOR, vm.protos.string_values) || !vm.steps_itself(source, vm.protos.string_values) { return false }
+        vm.set_loop(i, base, Loop { it: source, next: Value.int(0) })
+        return true
+    }
     let .Some(method) = vm.peek_known(source, OPEN_SITES) else { return false }
     if vm.steps_itself(source, method) {
         vm.set_loop(i, base, Loop { it: source, next: Value.int(0) })
@@ -416,11 +428,11 @@ fn Vm.loop_close_throw(mut vm: Vm, mut l: Loop, e: Stop) -> Stop needs { hb.Host
     if (try vm.loop_close(mut l, true)) is .Err(err) { err } else { e }
 }
 
-/// Whether the default iterators of arrays, Maps and Sets have no return method, as is usual.
+/// Whether the default iterators of arrays, strings, Maps and Sets have no return method, as is usual.
 @inline priv fn Vm.closes_silently(mut vm: Vm) -> bool { vm.protos.silent == vm.heap.proto_epoch || vm.find_return() }
 @inline(never)
 priv fn Vm.find_return(mut vm: Vm) -> bool {
-    for p in [vm.protos.array_iterator, vm.protos.map_iterator, vm.protos.set_iterator] {
+    for p in [vm.protos.array_iterator, vm.protos.string_iterator, vm.protos.map_iterator, vm.protos.set_iterator] {
         // Without this mark, a new property would not change the epoch.
         let o = p.id().to_u64()
         vm.heap.objs[o].flags = vm.heap.objs[o].flags | OF_PROTO
