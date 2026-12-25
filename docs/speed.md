@@ -16,6 +16,15 @@ The speedup of a workload is the reference time divided by hemobyte's time. The 
 
 The phase stops when all of that holds, when three measured rounds in a row gain nothing, or when its budget is used up. Work is chosen by expected gain per hour.
 
+## Code mode comes first
+
+On December 25 at 09:56 UTC Marcel asked for hemobyte to be the better choice for code mode. There, a host embeds an engine and runs a short script that an LLM agent wrote. The script runs once in a fresh sandbox, awaits the host's tools and reshapes JSON. Workers go to the code mode workloads before the ones above.
+
+- The workloads run through the embedding APIs, inside one host process: QuickJS and QuickJS-NG through their C API, hemobyte through the [C host](../examples/c_host/README.md). Every run gets a new VM and a new script text.
+- hemobyte has to beat the faster reference on every one of them, with peak memory per VM at most the reference's.
+- Part of the scripts is held out, under the same rules as below.
+- The native tier does not count here. A script that runs once is over before machine code pays off.
+
 ## The suite is frozen before any optimization lands
 
 `bench/workloads.json` marks each workload `tuning` or `held-out`. Nobody profiles, trains or tunes against the held-out set. It runs once at each checkpoint, and the results by workload go only to the coordinator. Where it loses, write new programs of the same kind, find the cause on those and fix that. If it trails the headline by more than 15%, find out why before going on.

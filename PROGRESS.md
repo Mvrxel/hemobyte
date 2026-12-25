@@ -6,20 +6,19 @@ Started 2026-12-24 23:16 UTC from `4a4e3c1`. **It has no end time.** [Speed phas
 
 The [checkpoint after ten hours](results/README.md) puts the interpreter, `shell.main` at `602855e`, at 1.415× the faster reference and the native tier, `native.main`, at 2.234×. The held-out set gives 1.204× and 1.742×. The phase started at 0.614× and 0.612×. `shell.main` stays the standard build, because one held-out workload takes 74% longer in the native tier and `cleanup` is at the limit of 5%.
 
-Since 09:15 UTC these workers go on, most of them on workloads that still lose:
+**Since 10:00 UTC code mode comes first**, short scripts that an LLM agent wrote, run once in a fresh sandbox through the embedding APIs. [Speed phase](docs/speed.md#code-mode-comes-first) has the goal. These workers go on:
 
 | # | Thread | Assignment |
 |---|---|---|
-| 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Benchmark machine and its queue, and a second held-out set |
-| 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | Compatibility of the native tier: every suite and host, random programs, the open test gaps |
-| 13a | `T-01a2aa66-429e-7467-bbb1-23ae123234b8` | Native tier: programs that evaluate a lot of source, `cleanup`, `array-pipeline` |
-| 11 | `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047` | BigInt |
-| 10b | `T-01a2aa66-1ed0-7289-80d8-2608719ad54a` | Map, Set and WeakMap |
-| 08 | `T-01a2aa65-effd-7689-8fd3-daefe0e76ab0` | Strings: case, joins, codecs, short strings that die young |
-| 07 | `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6` | Dates, and doubles to and from text |
-| 12 | `T-01a2aa66-369a-7657-9c91-53aadc1612ee` | RegExp matching, then startup |
-| 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Arrays whose length changes, records in typed arrays, `arguments` |
-| 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Object shapes and objects used as dictionaries, in the interpreter |
+| 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Benchmark machine, the code mode suite, and a second held-out set |
+| 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | The C, Python and Blood hosts as code mode needs them, then what WebAssembly would take |
+| 11 | `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047` | JSON between host and script without a tree in between |
+| 13a | `T-01a2aa66-429e-7467-bbb1-23ae123234b8` | Host calls and resuming after `await` |
+| 07 | `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6` | Creating and dropping a VM, its memory, and the first run of a process |
+| 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Object shapes and dictionaries, then compiling small scripts |
+| 12 | `T-01a2aa66-369a-7657-9c91-53aadc1612ee` | RegExp matching, then a release build of the C library with its own profile |
+
+Three finish the patch they have in hand and stop: 08 `T-01a2aa65-effd-7689-8fd3-daefe0e76ab0` strings, 10a `T-01a2aa66-1451-7326-ba84-752089ea45b7` array lengths, typed arrays and `arguments`, and 10b `T-01a2aa66-1ed0-7289-80d8-2608719ad54a` Map, Set and WeakMap.
 
 These have stopped: 02 `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7`, 03 `T-01a2aa65-9e7b-75d9-a398-30016b6a8c96`, 04a `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1`, 04b `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4`, 05b `T-01a2aa65-cea9-7029-bd55-5c3fe3847044`, 06 `T-01a2aa65-d922-769c-b6d8-ebd65277b75e` and 13b `T-01a2aa66-5079-7434-ab53-1ce94f1e45a2`.
 
