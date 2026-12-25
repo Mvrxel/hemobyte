@@ -130,7 +130,15 @@ pub fn Vm.array_index_key(mut vm: Vm, i: u64) -> Key fails { Stop } {
 
 priv fn Vm.array_name(mut vm: Vm, s: str) -> Key fails { Stop } { vm.key_of_text(.Latin1(std.bytes.of_str(s)))? }
 
+/// Element i of an object if reading it runs no JS and takes no lookup, or HOLE.
+@inline fn Vm.quick_item(vm: Vm, o: Value, i: u64) -> Value {
+    if vm.class_of(o) == .TypedArray { return vm.heap.quick_element(vm.heap.objs[o.id().to_u64()].data.to_u64(), i) }
+    vm.heap.dense_item(o.id(), i)
+}
+
 priv fn Vm.array_get(mut vm: Vm, o: Value, i: u64, skip_holes: bool) -> Value needs { hb.Host } fails { Stop } {
+    let quick = vm.quick_item(o, i)
+    if quick != HOLE && !(quick == UNDEF && skip_holes) { vm.array_hold(quick); return quick }
     let key = vm.array_index_key(i)?
     if skip_holes && !vm.has(o, key)? { return HOLE }
     let v = vm.get(o, key)?
@@ -139,11 +147,14 @@ priv fn Vm.array_get(mut vm: Vm, o: Value, i: u64, skip_holes: bool) -> Value ne
 }
 
 fn Vm.array_define(mut vm: Vm, o: Value, i: u64, v: Value) needs { hb.Host } fails { Stop } {
+    if vm.heap.dense_define(o.id(), i, v) { return }
     let key = vm.array_index_key(i)?
     if !vm.define(o, key, v, PF_DATA)? { fail vm.error(.Type, "cannot define array element") }
 }
 
 priv fn Vm.array_write(mut vm: Vm, o: Value, i: u64, v: Value) needs { hb.Host } fails { Stop } {
+    // An element that exists needs no search for setters.
+    if v != HOLE && vm.heap.dense_item(o.id(), i) != HOLE { let _ = vm.heap.dense_define(o.id(), i, v); return }
     let key = vm.array_index_key(i)?
     if v != HOLE { vm.set(o, key, v, true)? }
     else if !vm.delete(o, key)? { fail vm.error(.Type, "cannot delete array element") }
@@ -156,6 +167,7 @@ priv fn array_clamp(x: f64, high: u64) -> u64 {
 
 /// LengthOfArrayLike. The caller roots o before entering.
 pub fn Vm.array_len(mut vm: Vm, o: Value) -> u64 needs { hb.Host } fails { Stop } {
+    if vm.class_of(o) == .Array { return vm.heap.length(o.id()).to_u64() }
     let v = vm.get(o, K_LENGTH)?
     if v.is_num() { return array_clamp(v.as_num(), ARRAY_MAX_SAFE) }
     let mark = vm.roots.len()
@@ -236,6 +248,7 @@ priv fn Vm.array_from(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
     let map = vm.arg(c, 1)
     let this_arg = vm.arg(c, 2)
     if map != UNDEF && !vm.is_callable(map) { fail vm.error(.Type, "not a function") }
+    let f: Option<Callback> = if map == UNDEF { .None } else { .Some(vm.callback(map)) }
     // GetMethod precedes construction, but the call that opens the iterator follows it.
     let method = vm.iter_method(items)?
     if method != UNDEF {
@@ -249,7 +262,7 @@ priv fn Vm.array_from(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
         while vm.iter_next(it)? is .Some(v) {
             vm.poll_chunk(k)?
             vm.array_hold(v)
-            vm.array_from_item(result, k, v, map, this_arg) catch { e => fail vm.iter_close_throw(it, e) }
+            vm.array_from_item(result, k, v, f, this_arg) catch { e => fail vm.iter_close_throw(it, e) }
             vm.roots.truncate(mark)
             k += 1
         }
@@ -264,18 +277,18 @@ priv fn Vm.array_from(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
     for k in 0..len {
         vm.poll_chunk(k)?
         let v = vm.array_get(o, k, false)?
-        vm.array_from_item(result, k, v, map, this_arg)?
+        vm.array_from_item(result, k, v, f, this_arg)?
         vm.roots.truncate(mark)
     }
     vm.array_set_len(result, len)?
     result
 }
 
-priv fn Vm.array_from_item(mut vm: Vm, result: Value, k: u64, v: Value, map: Value, this_arg: Value) needs { hb.Host } fails { Stop } {
+priv fn Vm.array_from_item(mut vm: Vm, result: Value, k: u64, v: Value, map: Option<Callback>, this_arg: Value) needs { hb.Host } fails { Stop } {
     if k >= ARRAY_MAX_SAFE { fail vm.error(.Type, "Array too long") }
     let item = v
-    if map != UNDEF {
-        item = vm.enter(map, this_arg, [v, Value.num(k.to_f64())])?
+    if map is .Some(f) {
+        item = vm.recall(f, this_arg, [v, Value.num(k.to_f64())])?
         vm.array_hold(item)
     }
     vm.array_define(result, k, item)?
@@ -472,6 +485,7 @@ priv fn Vm.array_visit(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> 
     let callback = vm.arg(c, 0)
     let second = vm.arg(c, 1)
     if !vm.is_callable(callback) { fail vm.error(.Type, "not a function") }
+    let f = vm.callback(callback)
     let reverse = op is .ReduceRight | .FindLast | .FindLastIndex
     let find_index = op is .FindIndex | .FindLastIndex
     let find = find_index || op is .Find | .FindLast
@@ -494,13 +508,13 @@ priv fn Vm.array_visit(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> 
         if value == HOLE { continue }
         let index = Value.num(i.to_f64())
         if reduce {
-            result = if result == HOLE { value } else { vm.enter(callback, UNDEF, [result, value, index, o])? }
+            result = if result == HOLE { value } else { vm.recall(f, UNDEF, [result, value, index, o])? }
             vm.roots.truncate(mark)
             vm.array_hold(result)
             continue
         }
         // QuickJS passes the original receiver to find*, the boxed object elsewhere.
-        let r = vm.enter(callback, second, [value, index, if find { c.this } else { o }])?
+        let r = vm.recall(f, second, [value, index, if find { c.this } else { o }])?
         match op {
             .Map => { vm.array_hold(r); vm.array_define(result, i, r)? }
             .Filter => if vm.truthy(r) { vm.array_define(result, next, value)?; next += 1 }
@@ -584,6 +598,7 @@ priv fn Vm.array_flat(mut vm: Vm, o: Value, len: u64, c: Call, map: bool) -> Val
     let this_arg = vm.arg(c, 1)
     if map && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
     let depth = if map || arg == UNDEF { 1u64 } else { array_clamp(vm.to_integer(arg)?, ARRAY_MAX_SAFE) }
+    let f = vm.callback(arg)
     let result = vm.array_species(o, 0)?
     // Keep a stack rather than recursing on the Blood stack for flat(Infinity).
     let levels: Vec<ArrayLevel> = [ArrayLevel { source: o, len, mark: vm.roots.len() }]
@@ -602,7 +617,7 @@ priv fn Vm.array_flat(mut vm: Vm, o: Value, len: u64, c: Call, map: bool) -> Val
         let v = vm.array_get(level.source, level.next, true)?
         if v == HOLE { continue }
         if map && top == 0 {
-            v = vm.enter(arg, this_arg, [v, Value.num(level.next.to_f64()), o])?
+            v = vm.recall(f, this_arg, [v, Value.num(level.next.to_f64()), o])?
             vm.array_hold(v)
         }
         if top < depth && vm.array_is_array(v)? {
@@ -642,6 +657,7 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
         order.push(values.len())
         values.push(v)
     }
+    let f = vm.callback(cmp)
     let mark = vm.roots.len()
     // Vec.sort_by is stable. Like QuickJS, convert each slot lazily at most once.
     let comparisons = 0u64
@@ -659,7 +675,7 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
             }
             d = keys[a].text.cmp(keys[b].text).to_f64()
         } else {
-            let r = vm.enter(cmp, UNDEF, [values[a], values[b]])?
+            let r = vm.recall(f, UNDEF, [values[a], values[b]])?
             vm.array_hold(r)
             d = vm.to_number(r)?
             vm.roots.truncate(mark)

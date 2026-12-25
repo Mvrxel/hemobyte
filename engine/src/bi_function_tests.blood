@@ -269,3 +269,51 @@ test "instanceof agrees with its definition as prototypes and hasInstance change
         }
     }
 }
+
+/// The result of a call as text, or how it failed.
+priv fn outcome(mut vm: Vm, move r: Result<Value, Stop>) -> str needs { hb.Host } fails { Stop } {
+    let (word, v) = match r { .Ok(v) => ("gives", v), .Err(.Throw(v)) => ("throws", v), .Err(.Halt(_)) => { return "halts" } }
+    vm.fuel = std.u64.MAX
+    vm.root(v)
+    let s = vm.to_string(v)?
+    let bytes = std.bytes.Bytes.new()
+    vm.text(s).push_utf8(mut bytes)
+    "$word ${bytes.to_str() ?? "?"}"
+}
+
+test "a repeated callback does what one call does, for the same steps" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let sources = [
+        "(a, b) => a - b", "a => {}", "function (a, b, c, d) { return [typeof this, a, b, c, d].join() }",
+        "function (a) { 'use strict'; return [this, a, arguments.length, arguments[2]].join() }", "(a, ...rest) => a + ':' + rest",
+        "(a, b = 7, {c} = {c: a}) => a + b + c", "function f(a) { return a > 0 ? f(a - 1) + 1 : 0 }", "function f() { return f() + 1 }",
+        "a => { let s = 0; for (let i = 0; i < 1500; i++) s += i ^ a; return s }", "a => { throw a }",
+        "a => { try { null.x } catch (e) { return e.message + a } finally { a = 0 } }",
+        "a => [3, 1, 2].map(x => x * a).sort((x, y) => x - y).join()", "a => { for (;;) a++ }", "a => ({valueOf() { return a }}) + 1",
+        "function* (a) { yield a }", "async a => a", "Math.max", "((a, b) => a * b).bind(null, 3)", "new Proxy(a => a + 1, {})",
+        "class { constructor(a) { this.a = a } }", "(k => a => k += a)(5)", "(g => a => g(a))(a => String([a, 'x' + a, {a}.a, typeof [a]]))", "a => { with_ = a; return new Error(a).message }"]
+    provide { FunctionTestHost } {
+        let vm = Vm.new(Limits { interruptible: t.bool() })
+        for _round in 0..64 {
+            let source = sources[t.pick(sources.len())]
+            // Two closures of the same source, since a call can change what the closure has captured.
+            let pair = vm.eval(std.bytes.of_str("[0, 1].map(() => ($source))"), "f.js", false)?
+            vm.root(pair)
+            let args: Vec<Value> = [[Value.int(t.int_span(-5, 40).to_i32()), Value.f64(2.5), UNDEF, TRUE][t.pick(4)] for _ in 0..t.pick(6)]
+            let this = [UNDEF, Value.int(3)][t.pick(2)]
+            let fuel = if t.bool() { 200_000 } else { t.pick(40) }
+            let results: Vec<(str, u64)> = []
+            for i in 0..2 {
+                let f = vm.heap.dense_item(pair.id(), i)
+                let before = (vm.top, vm.depth, vm.frames.len(), vm.roots.len())
+                vm.fuel = fuel
+                let c = vm.callback(f)
+                let r = if i == 0 { try vm.enter(f, this, args) } else { try vm.recall(c, this, args) }
+                let left = vm.fuel
+                assert (vm.top, vm.depth, vm.frames.len(), vm.roots.len()) == before
+                results.push((outcome(mut vm, move r)?, left))
+            }
+            assert results[0].0 == results[1].0 && results[0].1 == results[1].1
+        }
+    }
+}
