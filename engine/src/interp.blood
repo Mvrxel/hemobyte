@@ -23,6 +23,22 @@ fn both_int(x: Value, y: Value) -> bool { ((x.raw - (TAG_INT << 48u64)) | (y.raw
     let t = x.raw >> 48u64
     if t == y.raw >> 48u64 && (t == TAG_STR || t == TAG_BIG) { 2u8 } else { 0u8 }
 }
+/// Whether two values are loosely equal when that converts nothing and needs no string or BigInt content: 0 no, 1 yes,
+/// 2 ask Vm.loose_eq. A function next to undefined or null gives 2, because a host's IsHTMLDDA equals both.
+@inline fn quick_loose(x: Value, y: Value, objs: [Obj]) -> u8 {
+    let t = x.raw >> 48u64
+    let same = t == y.raw >> 48u64
+    if same && t != TAG_MISC || x.is_num() && y.is_num() { return quick_equal(x, y) }
+    let p = (x.raw | 1u64) == NULL.raw
+    let q = (y.raw | 1u64) == NULL.raw
+    if p && q { return 1u8 }
+    if p || q {
+        let v = if p { y } else { x }
+        return if v.is_obj() && objs[v.id().to_u64()].class == .Function { 2u8 } else { 0u8 }
+    }
+    if same { return if x == y { 1u8 } else { 0u8 } }
+    2u8
+}
 /// 0 false, 1 true, 2 inspect string length, BigInt magnitude or function identity.
 @inline fn quick_truth(v: Value, objs: [Obj]) -> u8 {
     let t = v.raw >> 48u64
@@ -443,6 +459,7 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 vm.poll_tick()?
                 return if i.op == .Yield { vm.stack[base + i.a.to_u64()] } else { UNDEF }
             }
+            .Eq | .Ne | .JumpEq => { if vm.loose_here(i, base) { continue } }
             .SetElem => { if vm.append(i, base) || vm.store_item(i, base) { continue } }
             .GetElem => { if vm.load_item(i, base) { continue } }
             .GetField | .GetLength => { if vm.read_again(i, base) || vm.getter_here(i, base)? { continue } }
@@ -509,6 +526,24 @@ fn Vm.store_item(mut vm: Vm, i: Ins, base: u64) -> bool {
     let k = vm.stack[base + i.b.to_u64()]
     if vm.class_of(o) != .TypedArray || !k.is_int() { return false }
     vm.heap.quick_store(vm.heap.objs[o.id().to_u64()].data.to_u64(), k.as_int().to_u32().to_u64(), vm.stack[base + i.c.to_u64()])
+}
+
+/// Eq, Ne or JumpEq, unless that converts an operand or compares strings or BigInts. Like append, not arms of window.
+@inline(never)
+fn Vm.loose_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let a = base + i.a.to_u64()
+    let b = vm.stack[base + i.b.to_u64()]
+    if i.op == .JumpEq {
+        let t = quick_loose(vm.stack[a], b, vm.heap.objs)
+        if t == 2u8 { return false }
+        let last = vm.frames.len() - 1u64
+        if (t == 1u8) == (i.c != 0u8) { vm.frames[last].pc = i.imm.to_u32().wrapping_sub(1u32) }
+        return true
+    }
+    let t = quick_loose(b, vm.stack[base + i.c.to_u64()], vm.heap.objs)
+    if t == 2u8 { return false }
+    vm.stack[a] = Value.bool((t == 1u8) == (i.op == .Eq))
+    true
 }
 
 /// GetField or GetLength where r[b] is a string or has a shape that this instruction did not see last, unless that needs

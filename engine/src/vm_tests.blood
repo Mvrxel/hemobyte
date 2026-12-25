@@ -69,6 +69,67 @@ test "IsHTMLDDA neither propagates to wrappers nor bypasses ordinary primitive c
     }
 }
 
+/// A value from the pool, or a number. Value.f64 of a small integer is a double that equals an int.
+fn loose_operand(mut t: std.Tape, pool: [hb.Value]) -> hb.Value {
+    let k = t.uint_span(0u64, pool.len() + 5u64)
+    if k < pool.len() { return pool[k] }
+    let small = t.int_span(-2i64, 2i64)
+    if k < pool.len() + 2u64 { return hb.Value.int(small.to_i32()) }
+    if k < pool.len() + 4u64 { return hb.Value.f64(small.to_f64()) }
+    hb.Value.num(std.f64.from_bits(t.draw<u64>()))
+}
+
+test "== and != agree with Vm.loose_eq and call the same user code" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        vm.global("d", vm.new_html_dda()?)?
+        let src = r#"
+            const calls = [0], shared = {}, long = 'x'.repeat(50);
+            const converts = v => ({ valueOf() { calls[0]++; return v } });
+            const pool = [undefined, null, true, false, NaN, -0, '', '1', 'ab', ['a', 'b'].join(''), long + 'y', long + 'y',
+                1n, BigInt('1'), 2n, Symbol('s'), Symbol.iterator, shared, shared, {}, [], [1], d, d, function () {}, () => 1, class {},
+                Math.max, d.bind(null), new Proxy(d, {}), new Proxy({}, {}), async () => 1, new Date(0), /x/,
+                converts(1), converts('1'), converts(null), converts(true), converts(1n),
+                { valueOf() { calls[0]++; throw 1 } }];
+            function forms(x, y) {
+                try {
+                    const equal = x == y, unequal = x != y;
+                    let r = x == y ? 1 : 0;
+                    if (equal) r |= 2;
+                    if (unequal) r |= 4;
+                    if (x != y) r |= 8;
+                    return r;
+                } catch { return -1 }
+            }
+            globalThis.all = [pool, forms, calls]
+        "#
+        let all = vm.eval(std.bytes.of_str(src), "pool.js", false)?
+        let parts = vm.heap.arrays[vm.heap.objs[all.id().to_u64()].data.to_u64()].clone()
+        let pool = vm.heap.objs[parts[0].id().to_u64()].data.to_u64()
+        let calls = vm.heap.objs[parts[2].id().to_u64()].data.to_u64()
+        for _ in 0u64..24u64 {
+            let x = loose_operand(mut t, vm.heap.arrays[pool])
+            let y = loose_operand(mut t, vm.heap.arrays[pool])
+            let quick = hb.quick_loose(x, y, vm.heap.objs)
+            let start = vm.heap.arrays[calls][0].as_int()
+            let slow = try vm.loose_eq(x, y)
+            let once = vm.heap.arrays[calls][0].as_int() - start
+            let got = vm.call(parts[1], hb.UNDEF, [x, y])?.as_int()
+            let all_forms = vm.heap.arrays[calls][0].as_int() - start - once
+            match slow {
+                .Ok(equal) => {
+                    assert got == (if equal { 3i32 } else { 12i32 })
+                    assert all_forms == once * 4i32
+                    assert quick == 2u8 || once == 0i32 && (quick == 1u8) == equal
+                }
+                // The first of the four throws.
+                .Err(_) => { assert got == -1i32 && all_forms == once && quick == 2u8 }
+            }
+        }
+    }
+}
+
 test "script completion distinguishes empty statements from undefined and honours finally exits" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })
