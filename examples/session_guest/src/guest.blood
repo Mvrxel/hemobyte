@@ -1,0 +1,355 @@
+/// One VM that stays between evaluations, for a host that runs this module as a WebAssembly instance per session. The host
+/// can copy the memory of the instance while no call is running, and go on from the copy in a new instance.
+/// Every result goes to host_reply, so no pointer leaves the guest.
+namespace hbs
+
+extern service Python {
+    /// Runs function `id` with a W_LIST of arguments. Its result has the length returned and waits for host_take.
+    fn call(id: u32, args: [u8]) -> u32 = "host_call"
+    fn take(mut out: [u8]) = "host_take"
+    fn reply(value: [u8]) = "host_reply"
+    fn interrupt() -> u32 = "host_interrupt"
+    fn now() -> f64 = "host_now"
+    fn seed() -> u64 = "host_seed"
+}
+
+priv struct Session {
+    vm: hb.Vm
+    held: Vec<Option<hb.Handle>> = [], free: Vec<u32> = []
+    tickets: Map<u32, hb.HostTicket> = Map.new()
+    stringify: hb.Handle
+}
+priv const SESSIONS: std.hot.BoxKey<Vec<Session>> = std.hot.box_key<Vec<Session>>()
+
+// What an export returns.
+priv const OK: u32 = 0
+priv const THREW: u32 = 1    // host_reply got name, message and stack
+priv const BUSY: u32 = 2     // a host function called back into its own session
+
+/// To ask Python takes 15 us, so only one in 64 checkpoints does it: after 65,536 steps, or sooner if built-ins call back.
+priv const POLLS: u32 = 64
+
+priv service Outbox { fn take() -> Vec<(u32, hb.HostTicket)> }
+priv layer Bridge(stringify: hb.Handle): hb.Host, Outbox needs { Python } {
+    let polls: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    let asked: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    let queue: std.sync.Mutex<Vec<(u32, hb.HostTicket)>> = std.sync.Mutex.new(Vec.new<(u32, hb.HostTicket)>())
+    fn take() -> Vec<(u32, hb.HostTicket)> { queue.with { mut q => std.mem.take(mut q) } }
+    // The VM yields before each of its own checkpoints. A regular expression only asks, after a million steps.
+    fn yield_agent() { let _ = polls.fetch_add(1, .Relaxed) }
+    fn cancelled() -> bool {
+        let n = polls.load(.Relaxed)
+        if n < POLLS && n != asked.swap(n, .Relaxed) { return false }
+        polls.store(0, .Relaxed)
+        asked.store(0, .Relaxed)
+        Python.interrupt() != 0
+    }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    // What the host does takes time but no steps, so after it the next checkpoint asks.
+    fn now_ms() -> f64 { let _ = polls.fetch_add(POLLS, .Relaxed); Python.now() }
+    fn seed() -> u64 { Python.seed() }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let _ = polls.fetch_add(POLLS, .Relaxed)
+        let args = std.bytes.Bytes.new()
+        provide { Bridge(stringify) } { write_args(mut vm, stringify, c, mut args)? }
+        let reply = Vec.zeroed_u8(Python.call(id, args.view_of()).to_u64())
+        Python.take(mut reply)
+        let r = Reader {}
+        if reply[0] == W_FAILED {
+            let e = vm.error(.Error, "Host function failed")
+            if e is .Throw(object) { let name = text_of(mut vm, std.bytes.of_str("HostError"))?; vm.constant(object, "name", name, hb.PF_METHOD)? }
+            fail e
+        }
+        if reply[0] != W_PENDING { return read_value(mut vm, [], reply, mut r)? }
+        let _ = r.byte(reply)
+        let (promise, ticket) = vm.host_pending()?
+        queue.with { mut q => q.push((r.u32(reply), ticket)) }
+        promise
+    }
+}
+
+priv fn write_args(mut vm: hb.Vm, stringify: hb.Handle, c: hb.Call, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
+    let f = vm.heap.held(stringify) catch { _ => fail hb.Stop.Halt(.Internal) }
+    out.push_byte(W_LIST)
+    out.push_u32_le(c.argc)
+    for i in 0u32..c.argc { let v = vm.arg(c, i); write_value(mut vm, f, v, 1, mut out)? }
+}
+
+priv fn stopped(e: hb.EvalError, mut vm: hb.Vm) -> hb.Stop {
+    match try vm.error_value(e) { .Ok(v) => hb.Stop.Throw(v), .Err(s) => s }
+}
+
+priv fn hold(mut s: Session, v: hb.Value) -> u32 fails { hb.Stop } {
+    let h = s.vm.heap.retain(v) catch { _ => fail s.vm.error(.Internal, "out of memory") }
+    if s.free.is_empty() { s.held.push(.Some(move h)); return s.held.len().to_u32() }
+    let id = s.free[s.free.len() - 1]
+    s.free.truncate(s.free.len() - 1)
+    s.held[id.to_u64() - 1] = .Some(move h)
+    id
+}
+
+priv fn string_or_empty(mut vm: hb.Vm, v: hb.Value) -> Vec<u8> { if v.is_str() { string_bytes(mut vm, v) } else { [] } }
+
+/// Name, message and stack as W_STRINGs. What was thrown without a name is only a message.
+priv fn write_error(mut vm: hb.Vm, thrown: hb.Value, mut out: std.bytes.Bytes) needs { hb.Host } {
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    vm.root(thrown)
+    let parts: Vec<Vec<u8>> = []
+    if thrown.is_obj() {
+        for k in [hb.K_NAME, hb.K_MESSAGE, hb.K_STACK] {
+            let v = vm.get(thrown, k) catch { _ => hb.UNDEF }
+            parts.push(string_or_empty(mut vm, v))
+        }
+        if !parts[0].is_empty() {
+            for part in parts { put_text(mut out, W_STRING, part) }
+            return
+        }
+    }
+    let text = vm.to_string(thrown) catch { _ => hb.UNDEF }
+    put_text(mut out, W_STRING, std.bytes.of_str("Error"))
+    put_text(mut out, W_STRING, string_or_empty(mut vm, text))
+    put_text(mut out, W_STRING, [])
+}
+
+priv enum Op {
+    Limits { memory_bytes: u64, native_depth: u32 }
+    Eval { source: [u8], name: [u8], awaits: bool, handle: bool }
+    Copy { id: u32 }
+    Describe { id: u32 }
+    Outcome { id: u32 }
+    Share { id: u32 }
+    Drop { id: u32 }
+    Get { id: u32, name: [u8] }
+    Set { id: u32, name: [u8], value: [u8] }
+    Call { id: u32, this: u32, construct: bool, args: [u8] }
+    Function { name: [u8], id: u32 }
+    Settle { id: u32, reject: bool, value: [u8] }
+    Jobs
+    Collect
+}
+
+priv fn Session.run(mut s: Session, op: Op, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
+    match op {
+        .Limits { memory_bytes, native_depth } => {
+            s.vm.limits.memory_bytes = memory_bytes
+            s.vm.limits.native_depth = native_depth
+            s.vm.heap.limit = if memory_bytes == 0 { std.u64.MAX } else { memory_bytes }
+            s.vm.heap.next_collect = std.num.min(s.vm.heap.next_collect, s.vm.heap.limit / 2)
+        }
+        .Eval { source, name, awaits, handle } => {
+            let v = s.vm.eval_as(source.to_vec(), std.text.from_utf8_lossy(name), hb.Goal { strict: true, awaits, cell: true, returns: true }) catch { e => fail stopped(e, mut s.vm) }
+            s.vm.root(v)
+            if handle { reply_handle(mut s, v, mut out)? } else { copy_out(mut s, v, mut out)? }
+        }
+        .Copy { id } => { let v = s.value(id)?; copy_out(mut s, v, mut out)? }
+        .Describe { id } => {
+            let v = s.value(id)?
+            out.push_byte(match s.vm.promise_outcome(v) { .None => 0u8, .Some((status, _)) => status })
+            out.push_str(type_name(s.vm, v))
+        }
+        .Outcome { id } => {
+            let v = s.value(id)?
+            if s.vm.promise_outcome(v) is .Some((_, result)) { reply_handle(mut s, result, mut out)? }
+            else { fail s.vm.error(.Type, "not a promise") }
+        }
+        .Share { id } => { let v = if id == 0 { s.vm.global_object } else { s.value(id)? }; reply_handle(mut s, v, mut out)? }
+        .Drop { id } => {
+            if id != 0 && id.to_u64() <= s.held.len() {
+                if std.mem.replace(mut s.held[id.to_u64() - 1], .None) is .Some(h) {
+                    let _ = try s.vm.heap.release_handle(h)
+                    s.free.push(id)
+                }
+            }
+        }
+        .Get { id, name } => {
+            let object = s.vm.to_object(s.value(id)?)?
+            s.vm.root(object)
+            let k = s.key(name)?
+            let v = s.vm.get(object, k)?
+            reply_handle(mut s, v, mut out)?
+        }
+        .Set { id, name, value } => {
+            let object = s.value(id)?
+            let r = Reader {}
+            let v = read_value(mut s.vm, s.held, value, mut r)?
+            s.vm.root(v)
+            let k = s.key(name)?
+            s.vm.set(object, k, v, true)?
+        }
+        .Call { id, this, construct, args } => {
+            let f = s.value(id)?
+            let receiver = if this == 0 { hb.UNDEF } else { s.value(this)? }
+            let r = Reader { at: 1 }
+            let list: Vec<hb.Value> = []
+            for _ in 0u32..r.u32(args) { let v = read_value(mut s.vm, s.held, args, mut r)?; s.vm.root(v); list.push(v) }
+            let v = if construct { s.vm.construct(f, f, list)? } else { s.vm.enter(f, receiver, list)? }
+            reply_handle(mut s, v, mut out)?
+        }
+        .Function { name, id } => { s.vm.host_fn(std.text.from_utf8_lossy(name), 0, id)? }
+        .Settle { id, reject, value } => {
+            let .Some(ticket) = s.tickets.lookup(id) else { return }
+            let r = Reader {}
+            let v = read_value(mut s.vm, s.held, value, mut r)?
+            s.vm.root(v)
+            let reply = hb.HostReply.Resolve(v)
+            if reject {
+                let message = read_value(mut s.vm, s.held, value, mut r)?
+                let text = std.text.from_utf8_lossy(string_bytes(mut s.vm, message))
+                let e = match s.vm.error(.Error, text) { .Throw(e) => e, stop => fail stop }
+                s.vm.constant(e, "name", v, hb.PF_METHOD)?
+                reply = .Reject(e)
+            }
+            let _ = s.tickets.remove(id)
+            s.vm.host_settle(ticket, reply) catch { hb.TicketError.Stale | hb.TicketError.WrongVm => {}, _ => ? }
+        }
+        .Jobs => {
+            loop {
+                match try s.vm.pump_jobs(std.u32.MAX) {
+                    .Ok(slice) => if !slice.more { return }
+                    .Err(.Thrown(_)) => {}
+                    .Err(e) => fail stopped(e, mut s.vm)
+                }
+            }
+        }
+        .Collect => { s.vm.collect(); out.push_u64_le(s.vm.heap.bytes) }
+    }
+}
+
+/// Runs one operation in a session, replies with what it writes or with the error, and keeps the tickets of its host calls.
+priv fn enter(session: u64, op: Op) -> u32 needs { Python } {
+    match std.hot.try_box_lease<Vec<Session>>(session, SESSIONS) {
+        .Claimed(pair) => {
+            let (lease, one) = move pair
+            let out = std.bytes.Bytes.new()
+            let status = OK
+            provide { Bridge(one[0].stringify.clone()) } {
+                let mark = one[0].vm.roots.len()
+                let done = try one[0].run(op, mut out)
+                one[0].vm.roots.truncate(mark)
+                if done is .Err(stop) {
+                    status = THREW
+                    out.clear()
+                    let thrown = match stop { .Throw(v) => v, .Halt(h) => match stopped(.Halted(h), mut one[0].vm) { .Throw(v) => v, .Halt(_) => hb.UNDEF } }
+                    write_error(mut one[0].vm, thrown, mut out)
+                }
+                for (id, ticket) in move Outbox.take() { one[0].tickets.insert(id, ticket) }
+            }
+            std.hot.box_restore(move lease, move one)
+            Python.reply(out.view_of())
+            status
+        }
+        .Invalid | .Busy => BUSY
+    }
+}
+
+priv fn Session.value(mut s: Session, id: u32) -> hb.Value fails { hb.Stop } { held_value(mut s.vm, s.held, id)? }
+priv fn Session.key(mut s: Session, name: [u8]) -> hb.Key fails { hb.Stop } {
+    let v = text_of(mut s.vm, name)?
+    provide { Quiet } { s.vm.to_key(v)? }
+}
+/// To make a key of a string runs nothing.
+priv layer Quiet: hb.Host {
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 0 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+}
+priv fn reply_handle(mut s: Session, v: hb.Value, mut out: std.bytes.Bytes) fails { hb.Stop } { out.push_u32_le(hold(mut s, v)?) }
+
+/// What web pages and the usual sandboxes have beyond the language. The host decides if there is a console.
+priv const PRELUDE: str = """
+(() => {
+  const { fromBase64, prototype: { toBase64 } } = Uint8Array, { fromCharCode } = String, { now } = Date
+  const encode = Function.prototype.call.bind(toBase64), decode = fromBase64.bind(Uint8Array)
+  const bad = (text) => Object.defineProperty(new Error(text), "name", { value: "InvalidCharacterError" })
+  let origin
+  const add = {
+    queueMicrotask(f) {
+      if (typeof f !== "function") throw new TypeError("not a function")
+      Promise.resolve().then(() => f())
+    },
+    btoa(text) {
+      text = String(text)
+      const bytes = new Uint8Array(text.length)
+      for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i)
+        if (c > 255) throw bad("btoa takes characters up to U+00FF only")
+        bytes[i] = c
+      }
+      return encode(bytes)
+    },
+    atob(text) {
+      let bytes, out = ""
+      try { bytes = decode(String(text)) } catch { throw bad("the string is not correctly encoded") }
+      for (let i = 0; i < bytes.length; i += 4096) out += fromCharCode(...bytes.subarray(i, i + 4096))
+      return out
+    },
+    performance: { now() { const t = now(); return t - (origin ??= t) } },
+  }
+  for (const name in add) Object.defineProperty(globalThis, name, { value: add[name], writable: true, configurable: true })
+  delete globalThis.console
+  delete globalThis.print
+})()
+"""
+
+/// Zero if the VM could not start.
+@export("hs_new") pub fn new_session() -> u64 {
+    let vm = hb.Vm.new(hb.Limits { memory_bytes: 0, native_depth: 100, pending_calls: 1_048_576, interruptible: true })
+    let stringify = provide { Quiet } {
+        let _ = vm.eval(std.bytes.of_str(PRELUDE), "<session>", false) catch { _ => return 0 }
+        let f = vm.eval(std.bytes.of_str("JSON.stringify"), "<session>", false) catch { _ => return 0 }
+        vm.heap.retain(f) catch { _ => return 0 }
+    }
+    let list: Vec<Session> = Vec.with_capacity(1)
+    list.push(move Session { vm: move vm, stringify: move stringify })
+    match std.hot.try_box_new<Vec<Session>>(move list) { .Ok(id) => id, .Err(_) => 0 }
+}
+
+/// A memory limit of zero is none.
+@export("hs_limits") pub fn limits(session: u64, memory_bytes: u64, native_depth: u32) -> u32 needs { Python } { enter(session, .Limits { memory_bytes, native_depth }) }
+
+/// Runs a cell: strict code that may declare names of earlier cells again, and may return its value. `awaits` allows await at
+/// the top level and gives a promise for the value.
+/// Replies with a handle, or with the value itself.
+@export("hs_eval") pub fn eval(session: u64, source: [u8], name: [u8], awaits: bool, handle: bool) -> u32 needs { Python } { enter(session, .Eval { source, name, awaits, handle }) }
+
+priv fn copy_out(mut s: Session, v: hb.Value, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
+    let f = s.vm.heap.held(s.stringify) catch { _ => fail hb.Stop.Halt(.Internal) }
+    write_value(mut s.vm, f, v, 0, mut out)?
+}
+
+@export("hs_copy") pub fn copy(session: u64, id: u32) -> u32 needs { Python } { enter(session, .Copy { id }) }
+
+/// Replies with one byte, 0 for no promise, 1 pending, 2 fulfilled, 3 rejected, and the name of the type.
+@export("hs_describe") pub fn describe(session: u64, id: u32) -> u32 needs { Python } { enter(session, .Describe { id }) }
+
+/// A handle to what a settled promise has.
+@export("hs_outcome") pub fn outcome(session: u64, id: u32) -> u32 needs { Python } { enter(session, .Outcome { id }) }
+
+/// Another handle to the same value, or to the global object for 0.
+@export("hs_share") pub fn share(session: u64, id: u32) -> u32 needs { Python } { enter(session, .Share { id }) }
+
+@export("hs_drop") pub fn drop_handle(session: u64, id: u32) -> u32 needs { Python } { enter(session, .Drop { id }) }
+
+@export("hs_get") pub fn get(session: u64, id: u32, name: [u8]) -> u32 needs { Python } { enter(session, .Get { id, name }) }
+
+@export("hs_set") pub fn set(session: u64, id: u32, name: [u8], value: [u8]) -> u32 needs { Python } { enter(session, .Set { id, name, value }) }
+
+/// Calls a function, or constructs with it. `this` is a handle or 0. Replies with a handle.
+@export("hs_call") pub fn call(session: u64, id: u32, this: u32, construct: bool, args: [u8]) -> u32 needs { Python } { enter(session, .Call { id, this, construct, args }) }
+
+/// Defines a global function that calls the host with `id`.
+@export("hs_function") pub fn function(session: u64, name: [u8], id: u32) -> u32 needs { Python } { enter(session, .Function { name, id }) }
+
+/// Settles the promise of a host call. An id that has no promise any more is ignored: a stopped script drops its calls.
+/// A rejection has the name and the message of an Error, as two W_STRINGs.
+@export("hs_settle") pub fn settle(session: u64, id: u32, reject: bool, value: [u8]) -> u32 needs { Python } { enter(session, .Settle { id, reject, value }) }
+
+/// Runs the queue to its end. What a job throws has no one to catch it, and the next job runs.
+@export("hs_jobs") pub fn jobs(session: u64) -> u32 needs { Python } { enter(session, .Jobs) }
+
+/// Collects garbage and replies with the bytes in use.
+@export("hs_collect") pub fn collect(session: u64) -> u32 needs { Python } { enter(session, .Collect) }

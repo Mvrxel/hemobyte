@@ -1,0 +1,170 @@
+/// How a value crosses between Python and a script: one byte that says what follows, then its content, little-endian.
+/// A container crosses as JSON text when it has one, which is the common case, and as a list or map of values otherwise.
+namespace hbs
+
+const W_UNDEFINED: u8 = 0
+const W_NULL: u8 = 1
+const W_FALSE: u8 = 2
+const W_TRUE: u8 = 3
+const W_NUMBER: u8 = 4
+const W_STRING: u8 = 5
+const W_BIGINT: u8 = 6
+const W_BYTES: u8 = 7
+const W_JSON: u8 = 8
+const W_LIST: u8 = 9
+const W_MAP: u8 = 10
+const W_HANDLE: u8 = 11    // to the guest only
+const W_FAILED: u8 = 12    // a host function raised. To the guest only
+const W_PENDING: u8 = 13   // a host function goes on, under the id that follows. To the guest only
+const W_REFUSED: u8 = 14   // a value that has no copy, with the reason. To the host only
+
+priv const MAX_DEPTH: u64 = 128
+const DATA: hb.DataLimits = hb.DataLimits { nodes: 0xffff_ffff, bytes: 0xffff_ffff, depth: 64 }
+
+@derive(Copy)
+struct Reader { at: u64 = 0 }
+
+fn Reader.byte(mut r: Reader, b: [u8]) -> u8 { r.at += 1; b[r.at - 1] }
+fn Reader.u32(mut r: Reader, b: [u8]) -> u32 {
+    r.at += 4
+    b[r.at - 4].to_u32() | b[r.at - 3].to_u32() << 8 | b[r.at - 2].to_u32() << 16 | b[r.at - 1].to_u32() << 24
+}
+priv fn Reader.span(mut r: Reader, b: [u8]) -> (u64, u64) {
+    let n = r.u32(b).to_u64()
+    r.at += n
+    (r.at - n, r.at)
+}
+
+fn text_of(mut vm: hb.Vm, b: [u8]) -> hb.Value fails { hb.Stop } {
+    vm.new_text(hb.Text.from_utf8(b) catch { _ => fail vm.error(.Type, "invalid Unicode") })?
+}
+
+/// Nothing here runs a script, so nothing is collected before the caller roots the result.
+fn read_value(mut vm: hb.Vm, held: [Option<hb.Handle>], b: [u8], mut r: Reader) -> hb.Value fails { hb.Stop } {
+    let tag = r.byte(b)
+    match tag {
+        W_UNDEFINED => hb.UNDEF
+        W_NULL => hb.NULL
+        W_FALSE => hb.FALSE
+        W_TRUE => hb.TRUE
+        W_NUMBER => {
+            let low = r.u32(b).to_u64()
+            hb.Value.num(std.f64.from_bits(low | r.u32(b).to_u64() << 32))
+        }
+        W_STRING => { let (from, to) = r.span(b); text_of(mut vm, b[from..to])? }
+        W_BIGINT => {
+            let (from, to) = r.span(b)
+            let x = std.bigint.BigInt.parse(std.text.from_utf8_lossy(b[from..to])) catch { _ => fail vm.error(.Syntax, "invalid bigint") }
+            vm.new_big(move x)?
+        }
+        W_BYTES => { let (from, to) = r.span(b); vm.import_bytes(b[from..to].to_vec())? }
+        W_JSON => { let (from, to) = r.span(b); vm.import_json(b[from..to], DATA)? ?? fail vm.error(.Type, "invalid JSON") }
+        W_LIST => {
+            let items: Vec<hb.Value> = []
+            for _ in 0u32..r.u32(b) { items.push(read_value(mut vm, held, b, mut r)?) }
+            vm.new_array(move items)?
+        }
+        W_MAP => {
+            let object = vm.new_object(.Object, vm.protos.object)?
+            for _ in 0u32..r.u32(b) {
+                let (from, to) = r.span(b)
+                let name = std.text.from_utf8_lossy(b[from..to])
+                let value = read_value(mut vm, held, b, mut r)?
+                vm.constant(object, name, value, hb.PF_DATA)?
+            }
+            object
+        }
+        W_HANDLE => held_value(mut vm, held, r.u32(b))?
+        _ => fail vm.error(.Type, "invalid host value")
+    }
+}
+
+fn held_value(mut vm: hb.Vm, held: [Option<hb.Handle>], id: u32) -> hb.Value fails { hb.Stop } {
+    if id != 0 && id.to_u64() <= held.len() {
+        if held[id.to_u64() - 1] is .Some(h) { return vm.heap.held(h) catch { _ => fail vm.error(.Type, "stale handle") } }
+    }
+    fail vm.error(.Type, "stale handle")
+}
+
+fn put_text(mut out: std.bytes.Bytes, tag: u8, s: [u8]) {
+    out.push_byte(tag)
+    out.push_u32_le(s.len.to_u32())
+    out.push_bytes(s)
+}
+priv fn put_refusal(mut out: std.bytes.Bytes, why: str) { put_text(mut out, W_REFUSED, std.bytes.of_str(why)) }
+
+fn string_bytes(mut vm: hb.Vm, v: hb.Value) -> Vec<u8> {
+    let s = std.bytes.Bytes.new()
+    vm.text(v).push_utf8(mut s)
+    std.bytes.Bytes.into_vec(move s)
+}
+
+/// What typeof says, but with arrays and null apart from objects.
+fn type_name(vm: hb.Vm, v: hb.Value) -> str {
+    if v == hb.UNDEF { "undefined" } else if v == hb.NULL { "null" } else if v == hb.TRUE || v == hb.FALSE { "boolean" }
+    else if v.is_num() { "number" } else if v.is_str() { "string" }
+    else if v.is_obj() { if vm.is_callable(v) { "function" } else if vm.class_of(v) == .Array { "array" } else { "object" } }
+    else if v.raw >> 48 == hb.TAG_SYM { "symbol" } else { "bigint" }
+}
+
+/// The bytes of an ArrayBuffer or a Uint8Array.
+priv fn binary(mut vm: hb.Vm, v: hb.Value) -> Option<Vec<u8>> {
+    let slot = vm.heap.objs[v.id().to_u64()].data.to_u64()
+    match vm.class_of(v) {
+        .ArrayBuffer => .Some(vm.heap.buffers[slot].bytes.clone())
+        .TypedArray if vm.heap.views[slot].kind is .Uint8 => (try vm.snapshot_bytes(v, std.u64.MAX)).ok()
+        _ => .None
+    }
+}
+
+/// `v` must be rooted. JSON.stringify and getters can run code of the script.
+fn write_value(mut vm: hb.Vm, stringify: hb.Value, v: hb.Value, depth: u64, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
+    if depth > MAX_DEPTH {
+        put_refusal(mut out, "recursion limit of 128 exceeded while marshaling (cycle or deeply nested structure)")
+        return
+    }
+    if v == hb.UNDEF { out.push_byte(W_UNDEFINED); return }
+    if v == hb.NULL { out.push_byte(W_NULL); return }
+    if v == hb.FALSE { out.push_byte(W_FALSE); return }
+    if v == hb.TRUE { out.push_byte(W_TRUE); return }
+    if v.is_num() { out.push_byte(W_NUMBER); out.push_u64_le(v.as_num().to_bits()); return }
+    if v.is_str() { put_text(mut out, W_STRING, string_bytes(mut vm, v)); return }
+    let kind = type_name(vm, v)
+    if kind == "bigint" { let s = vm.to_string(v)?; put_text(mut out, W_BIGINT, string_bytes(mut vm, s)); return }
+    if kind == "function" || kind == "symbol" { put_refusal(mut out, "cannot marshal a JS ${kind} to Python"); return }
+    if vm.class_of(v) == .Promise { put_refusal(mut out, "cannot marshal a JS promise to Python"); return }
+    if binary(mut vm, v) is .Some(bytes) { put_text(mut out, W_BYTES, bytes); return }
+    // A BigInt or a cycle throws, and what toJSON makes undefined has no text.
+    match try vm.call(stringify, hb.UNDEF, [v]) {
+        .Ok(s) if s.is_str() => { put_text(mut out, W_JSON, string_bytes(mut vm, s)); return }
+        .Err(.Halt(h)) => fail hb.Stop.Halt(h)
+        _ => {}
+    }
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    if kind == "array" {
+        let n = vm.array_len(v)?
+        out.push_byte(W_LIST)
+        out.push_u32_le(n.to_u32())
+        for i in 0..n {
+            let k = vm.array_index_key(i)?
+            let item = vm.get(v, k)?
+            vm.root(item)
+            write_value(mut vm, stringify, item, depth + 1, mut out)?
+        }
+        return
+    }
+    let names: Vec<hb.Value> = []
+    for k in vm.own_keys(v, 1 | 4)? { let name = vm.key_value(k)?; vm.root(name); names.push(name) }
+    out.push_byte(W_MAP)
+    out.push_u32_le(names.len().to_u32())
+    for name in names {
+        let s = string_bytes(mut vm, name)
+        out.push_u32_le(s.len().to_u32())
+        out.push_bytes(s)
+        let k = vm.to_key(name)?
+        let item = vm.get(v, k)?
+        vm.root(item)
+        write_value(mut vm, stringify, item, depth + 1, mut out)?
+    }
+}
