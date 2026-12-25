@@ -17,11 +17,6 @@ GOOD = 'echo startup'
 SCRIPT_MODE = 'case $1 in */mode.js) echo object; exit;; esac\n'
 
 
-def envelope(**changes):
-    outcome = {'ok': True, 'value': None, 'logs': ['startup'], 'warnings': [], 'truncated': False, 'metadata': None}
-    return f"cat <<'END'\n{json.dumps(outcome | changes)}\nEND"
-
-
 class Harness(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -55,9 +50,8 @@ class Harness(unittest.TestCase):
         self.assertEqual(set(result), {'ok', 'failure'})
         self.assertIn(reason, result['failure'])
         self.assertEqual(summary['geometric_means']['bad']['all']['paired'], {'workloads': 0})
-        # A rejection shrinks the set every engine shares, unless the engine needed an adapter.
-        shared = 1 if '--adapter' in options else 0
-        self.assertEqual(summary['geometric_means']['good']['all']['common']['workloads'], shared)
+        # A rejection shrinks the set every engine shares.
+        self.assertEqual(summary['geometric_means']['good']['all']['common']['workloads'], 0)
         return record
 
     def test_correct_engines_are_measured(self):
@@ -114,20 +108,6 @@ class Harness(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn('throw-spread: wrong output', done.stderr)  # The first workload after startup.
 
-    def test_psychoscript_outcomes(self):
-        adapter = ['--adapter', 'bad=psychoscript']
-        status, record = self.run_engines(self.engine('good', GOOD), self.engine('bad', envelope()), options=adapter)
-        self.assertEqual(status, 0)
-        means = record['summary']['geometric_means']
-        self.assertEqual(means['bad']['all']['paired']['workloads'], 1)
-        self.assertIsNone(means['bad']['all']['common'])
-        self.assertTrue(any('different host' in warning for warning in record['warnings']))
-        self.assert_rejected(envelope(ok=False, message='Error: x'), 'not ok: Error: x', adapter)
-        self.assert_rejected(envelope(truncated=True), 'truncated', adapter)
-        self.assert_rejected(envelope(value=1), 'unexpected value', adapter)
-        self.assert_rejected(envelope(logs=['startup', 'x']), 'wrong output', adapter)
-        self.assert_rejected('echo startup', 'unreadable output', adapter)
-
 
 class Statistics(unittest.TestCase):
     def test_speedups_use_only_workloads_both_engines_answered(self):
@@ -139,7 +119,7 @@ class Statistics(unittest.TestCase):
                    for (engine, work), values in times.items() for ms in values]
         rejected = {('new', 'd'): 'wrong output', ('other', 'b'): 'x', ('other', 'c'): 'x', ('other', 'd'): 'x'}
         workloads = [{'name': name, 'group': 'g', 'ops': 20, 'unit': 'u'} for name in 'abcd']
-        engines = {name: {'adapter': None} for name in ('base', 'new', 'other')}
+        engines = ('base', 'new', 'other')
         summary = benchmark.summarize(samples, rejected, engines, workloads, 'base', 1)
         speedup = {work: summary['results']['new'][work].get('speedup') for work in 'abcd'}
         self.assertEqual(speedup, {'a': 8, 'b': 0.5, 'c': 0.5, 'd': None})
@@ -160,7 +140,7 @@ class Statistics(unittest.TestCase):
         workloads = [{'name': name, 'group': 'g', 'set': 'held-out' if name == 'h' else 'tuning', 'ops': 1, 'unit': 'u'}
                      for name in 'abcdh']
         rejected = {('qjs', 'c'): 'wrong output', ('new', 'd'): 'timed out'}
-        engines = {name: {'adapter': None} for name in ('qjs', 'ng', 'new')}
+        engines = ('qjs', 'ng', 'new')
         summary = benchmark.summarize(samples, rejected, engines, workloads, 'qjs', 1, ('qjs', 'ng'))
         self.assertEqual(list(summary['headline']), ['new'])
         tuning, held = summary['headline']['new']['tuning'], summary['headline']['new']['held-out']

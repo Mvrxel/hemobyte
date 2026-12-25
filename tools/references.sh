@@ -3,11 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-[[ $# -gt 0 ]] || set -- quickjs quickjs-ng test262 psychoscript
+[[ $# -gt 0 ]] || set -- quickjs quickjs-ng test262
 for target; do
     case $target in
-        quickjs|quickjs-ng|test262|psychoscript|quickjs-fast|quickjs-ng-fast) ;;
-        *) echo "usage: $0 [quickjs] [quickjs-ng] [test262] [psychoscript] [quickjs-fast] [quickjs-ng-fast]" >&2; exit 2 ;;
+        quickjs|quickjs-ng|test262|quickjs-fast|quickjs-ng-fast) ;;
+        *) echo "usage: $0 [quickjs] [quickjs-ng] [test262] [quickjs-fast] [quickjs-ng-fast]" >&2; exit 2 ;;
     esac
 done
 
@@ -169,23 +169,6 @@ for target; do
             checkout tc39/test262 3bdf15a6e251c469fea90cc613486b84272785a7
             tests=$(git -C .deps/test262 ls-files 'test/*.js' | grep -cv _FIXTURE)
             record "tests=$tests"
-            ;;
-        psychoscript)
-            checkout anomalyco/psychoscript 430022e57b26604c9ea329e3c05abd0f8b3e83ba
-            # The CLI steps of upstream's blood/build.sh, without its C shared library.
-            build=(blood build --release ps_cli.main -o bin/psychoscript-blood)
-            (
-                cd .deps/psychoscript/blood
-                mkdir -p bin
-                ./psychoscript/deps.sh
-                blood load --stage-only .
-                "${build[@]}"
-            )
-            publish .deps/psychoscript/blood/bin/psychoscript-blood build/psychoscript-blood
-            smoke "$(build/psychoscript-blood --eval "$program" |
-                python3 -c 'import json, sys; print(*json.load(sys.stdin)["logs"], sep="\n")')"
-            record binary=build/psychoscript-blood "compiler=$(blood --version)" "build=${build[*]}" \
-                "regex_revision=$(sed -n 's/^pin=//p' .deps/psychoscript/blood/psychoscript/deps.sh)"
             ;;
     esac
     echo "$target ready in $((SECONDS - start))s"

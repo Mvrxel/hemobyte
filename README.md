@@ -9,7 +9,7 @@
   <a href="#how-the-engine-works">Internals</a> &nbsp;·&nbsp;
   <a href="#conformance">Conformance</a> &nbsp;·&nbsp;
   <a href="#performance">Performance</a> &nbsp;·&nbsp;
-  <a href="#fix-and-resume-coming-soon">Fix and resume</a> &nbsp;·&nbsp;
+  <a href="#fix-and-resume">Fix and resume</a> &nbsp;·&nbsp;
   <a href="#build">Build</a>
 </p>
 
@@ -127,8 +127,23 @@ A failed run raises a `ScriptError` with a `line`, a `column` and one of these c
 | `call_limit` | Too many tool calls |
 | `timeout` | The time limit passed |
 | `stalled` | The script waits for a promise that nothing can settle |
+| `host` | One of your functions threw. The exception is the `cause` |
+| `aborted` | Your `signal` ended the run (TypeScript) |
+| `paused` | A call waits for the approval of a person, or a tool has no answer yet |
+| `different_write`, `unknown_write`, `checkpoint_limit` | See [Fix and resume](#fix-and-resume) |
 
 A script cannot catch `steps`, `call_limit` or `timeout`.
+
+**An error also says what the script may have meant.** `error.kind` is the class, such as `TypeError`, and `error.suggestions` lists what exists where the script used something that does not:
+
+| The script wrote | `suggestions` |
+| --- | --- |
+| `fs.raed(path)` | `["fs.read"]` |
+| `page.map(f)`, where `page` is `{ items: [...] }` | `["page.items.map"]` |
+| `orders.map(f)`, where `orders` is a promise | `["(await orders).map"]` |
+| `fetch(url)`, with the tools `search` and `save` | `["search", "save"]` |
+
+Send them to the model with the message and the line. The names come from the script and from your tools' answers, so they are as untrusted as the message. [Details](wasm/README.md#let-the-model-repair-its-script)
 
 ## Limits
 
@@ -148,26 +163,69 @@ The engine asks the host whether to stop at least every 1,024 steps. Long built-
 > [!IMPORTANT]
 > Limits do not isolate a script from your process. Run hostile code in [a process of its own](examples/supervised/README.md).
 
-## Fix and resume (coming soon)
+## Fix and resume
 
-**Every run can be fixed and resumed. No setup, no double writes.** Nothing in this section is on `main` yet.
+**Every run can be fixed and resumed. No setup, no double writes.**
 
-A script fails halfway, and the model corrects it. The corrected script runs from the top, but every tool call that already has a result gets that result from a journal instead of running again. The journal is always on:
+A script fails halfway, and the model corrects it. The corrected script runs from the top, but every tool call that was made returns its recorded answer instead of running again:
 
-- **What it records.** Each tool call gets a stable key and is stored with its arguments and result. The values of `Math.random`, `Date.now` and `crypto.randomUUID` are stored too, so the corrected script replays the same way.
-- **Writes and reads.** A tool counts as a write unless you mark it as a read or as safe to repeat. hemobyte never repeats a write on its own.
-- **A changed write.** If the corrected script tries a different write than one already made, the run stops, unless your app allows it.
+```ts
+const tools = {
+  listOrders: { read: true, run: (query: { team: string }) => db.orders(query) },
+  refund: (order: { id: number; cents: number }) => bank.refund(order),
+}
 
-The journal cannot tell what happened inside your tool. If the process dies after a tool acted but before its result was stored, your app has to find out whether the write went through.
+try {
+  return await sandbox.run(script, { tools })
+} catch (error) {
+  const corrected = await askModel(error.message)
+  return await sandbox.run(corrected, { tools, checkpoint: error.checkpoint })
+}
+```
 
-### Also coming
+- **What it records.** Each tool call with its arguments and answer, outside the script's memory limit. `Math.random` and `Date.now` repeat too, so the corrected script comes to the same arguments.
+- **Writes and reads.** A tool counts as a write unless you mark it with `read: true`. A write that was made is never sent again. A read goes out again when a write before it has changed.
+- **A changed write.** If the corrected script leaves out or changes a write that was made, it stops with `different_write` before it sends any other write, unless your app allows it.
+- **Approval.** A tool with `approve: true` pauses the run until a person has agreed to exactly that call.
+
+The record cannot tell what happened inside your tool. If the time runs out after a tool acted but before it answered, the next run stops with `unknown_write` until your app says whether the write went through. The record is in memory, so pass a `store` if it has to survive a crash of your process.
+
+### See what a script would do first
+
+`plan` runs a script with real reads, and its writes only go into a list. A person looks at the list, and then exactly the approved writes are sent:
+
+```ts
+const plan = await sandbox.plan(script, { tools })
+// plan.writes: [{ id: "2-5d1c07ab", tool: "refund", args: [{ id: 17, cents: 500 }], reason: "approval" }]
+if (await askPerson(plan.writes)) {
+  await sandbox.run(script, { tools, checkpoint: plan.checkpoint, approve: plan.writes.map(write => write.id) })
+}
+```
+
+If the script then wants a write that is not in the plan, the run pauses instead of sending it. To check calls one by one, pass `before` and `after`: they run around every call that a tool gets, and `before` can refuse it.
+
+### Wait for hours without a process
+
+In TypeScript, a tool that has no answer yet throws a `Pause`. The run ends with the code `paused` and a checkpoint. When the answer is there, a run from that checkpoint makes the paused call again and no other one, also in another process. [Details](wasm/README.md#pause-a-run-and-go-on-later)
+
+Python and C follow the same rules and read the same checkpoints. [All rules](docs/checkpoint.md) · [TypeScript](wasm/README.md#fix-a-script-and-continue) · [C](examples/c_host/README.md#continue-a-run-from-its-record)
+
+## Run one cell after another
+
+A session keeps its VM, so that each piece of code sees what the earlier ones declared, as in a notebook:
+
+```ts
+const session = sandbox.session({ tools })
+await session.run("const users = await search({ team: 'east' })")
+await session.run("users.length") // 12
+```
+
+A cell awaits at its top level, and its value is its last expression. It may declare a name again. **An error does not end the session**, and the corrected cell can go on from `error.checkpoint` like a corrected script. Steps and calls count for each cell, memory for the session. [TypeScript](wasm/README.md#run-one-cell-after-another) · [Python and C](examples/c_host/README.md#run-one-cell-after-another)
+
+## Coming soon
 
 | Feature | What it does |
 | --- | --- |
-| Errors for models | An error suggests a fix. For example, `fs.write is not a function` points to `fs.read` |
-| Hooks | Your code runs before and after each tool call, to ask for approval or to do a dry run: reads are real, and writes wait in a list until you approve them |
-| Paused runs | A tool that has no answer yet pauses the run. A later run goes on from the journal |
-| Sessions | Keeps state from one script to the next, in the C and WebAssembly APIs |
 | TypeScript in scripts | An option erases the types and runs the rest. It does not check them |
 
 The names in these APIs are not settled.

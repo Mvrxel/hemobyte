@@ -32,7 +32,7 @@ Start 2026-12-24 15:15 UTC. Stop by **23:15 UTC on December 24**, or after 30 im
 
 Opus 5.6 xhigh leads implementation and owns performance work. Astra coordinates, codes independent features, runs correctness checks and handles the separate private comparison. At milestones Astra gives the two highest-impact problems, practical costs and proposed changes. No detailed Astra code reviews or approval gates.
 
-Send a thread update immediately after every measured benchmark round, including rejections. Compare the first verified hemobyte, previous update, candidate, QuickJS, NG and comparable Blood PsychoScript. Include measured wall time, relative speed, peak RSS and latency change, reason, gap and next bottleneck. Mark unavailable results. Never run extra measurements for reporting or post time-based updates.
+Send a thread update immediately after every measured benchmark round, including rejections. Compare the first verified hemobyte, previous update, candidate, QuickJS and NG. Include measured wall time, relative speed, peak RSS and latency change, reason, gap and next bottleneck. Mark unavailable results. Never run extra measurements for reporting or post time-based updates.
 
 ## Phase 0
 

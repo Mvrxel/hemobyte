@@ -109,8 +109,6 @@ process.on("exit", () => {
 
 **These programs avoid what hemobyte didn't support at `d03bd46`**: `async` functions, generators, `super`, private names, tagged templates, typed arrays and `Function`. `agent` chains promises instead of using `await`. A good result here says nothing about those features. `async`, `generators`, `classes`, `sort` and `typed-array` cover most of them.
 
-**PsychoScript isn't comparable on this group.** Besides its different host, it answers only `agent`. It refuses the cyclic objects in `compiler`, and its `normalize("NFC")` leaves some letters in `cleanup` decomposed.
-
 ## The `code` programs are agent scripts
 
 Five of the nine workloads are the scripts in [`tasks/`](../tasks) with awaited tools. The others are longer: calls with a concurrency limit and retries, an async generator over pages, a search and rewrite of files, and promise chains without `await`. Every run compiles the text of its script, which differs from run to run, and gives it fresh tools. A tool call returns a promise that the [host](../bench/code/host.js) settles on a later turn, newest request first. All calls and answers go into a hash.
@@ -135,21 +133,6 @@ The interval covers noise within one session. It doesn't cover a different orb o
 
 **Judge `startup` over several runs of the harness, with about 100 rounds each.** Its time depends on where the engine's file sits in memory, which changes each time the file is read from disk. One build lost 5% to its control in a single session and 0.6% over 20. The harness therefore reads every engine from disk again when it starts, so that a freshly linked file has no advantage. Take the median of each run, and get the interval from the ratios of the runs. Name each file once: a file that ran twice in every round measured about 5% faster than identical copies that ran once.
 
-## Engines with another interface use an adapter
-
-PsychoScript has no `print` and writes a JSON outcome, so it needs an adapter:
-
-```sh
-python3 tools/benchmark.py run --engine 'qjs=build/qjs --script' \
-    --engine 'psychoscript=build/psychoscript-blood --file' --adapter psychoscript=psychoscript
-```
-
-The adapter puts `const print = console.log;` before each program and reads the answer from the outcome's `logs`. It rejects an outcome that isn't `ok`, is truncated, or has a value or warnings. The adapted source is written and hashed before timing starts.
-
-**These times aren't equivalent to the others.** They include PsychoScript's benchmark tools setup, its confined host, strict code and the JSON outcome. The report says so, and leaves adapted engines out of "Shared". PsychoScript answered 18 of 31 workloads: it has no constructor-function prototypes, private class fields or cyclic objects, and it limits source to 256 KiB.
-
-To add another adapter, add an entry to `ADAPTERS` with the source to prepend and a function that turns standard output into the printed text.
-
 ## Reuse one context across evaluations
 
 `tools/reuse.py` uses the same interleaved timing, memory sampling and analysis as `tools/benchmark.py`. Each process initializes one VM, then evaluates a fresh copy of the same script 20,000 times (small) or 128 times with a 1 MiB comment (large). The large input isolates source retention and scanning, not complex parsing. A global counter advances on each call and every third result is thrown. The harness checks the sum of the returned and thrown integers, the number of throws and a final call to a function that predates the loop.
@@ -164,7 +147,7 @@ python3 tools/reuse.py qjs=build/reuse/qjs qjs-ng=build/reuse/qjs-ng \
     first=build/reuse/first previous=build/reuse/previous current=build/reuse/current
 ```
 
-The C host links only against the two references. The Blood host calls `Vm.eval` directly, with the CLI's host functions from each revision. PsychoScript has no equivalent host in this test. For ordinary CLI programs that catch exceptions within one script, pass `--workload roots` to `tools/benchmark.py run`.
+The C host links only against the two references. The Blood host calls `Vm.eval` directly, with the CLI's host functions from each revision. For ordinary CLI programs that catch exceptions within one script, pass `--workload roots` to `tools/benchmark.py run`.
 
 To compare prepared scripts, compile once per process on **all three engines**. This includes the initial compile and all executions. The two QuickJS hosts use `JS_EVAL_FLAG_COMPILE_ONLY` and run a retained copy with `JS_EvalFunction`. The Blood host prepares a script, runs it with the same inputs and releases it before checking the original function. Keep these timings separate from ordinary evaluations, which copy and parse new input every time.
 

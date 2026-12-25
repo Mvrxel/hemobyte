@@ -23,9 +23,9 @@ EXPECTED = json.loads((TASKS / 'expected.json').read_text())
 OUTCOMES = ('pass', 'fail', 'unsupported', 'unavailable', 'crash', 'timeout')
 
 
-def variant(argv, adapter=None):
+def variant(argv):
     available = Path(argv[0]).is_file() and os.access(argv[0], os.X_OK)
-    return {'argv': argv, 'adapter': adapter, 'available': available,
+    return {'argv': argv, 'available': available,
             'files': benchmark.files(argv) if available else {}}
 
 
@@ -34,7 +34,6 @@ def discover():
         'hemobyte': variant([str(BUILD / 'hemobyte')]),
         'qjs': variant([str(BUILD / 'qjs'), '--script']),
         'qjs-ng': variant([str(BUILD / 'qjs-ng'), '--script']),
-        'psychoscript': variant([str(BUILD / 'psychoscript-blood'), '--file'], 'psychoscript'),
     }
     for path in sorted(BUILD.glob('hemobyte-*')):
         if path.is_file() and os.access(path, os.X_OK):
@@ -70,7 +69,7 @@ def select(names, variants, parser):
     return chosen
 
 
-def verdict(sample, output, errors, adapter, expected):
+def verdict(sample, output, errors, expected):
     detail = errors.decode(errors='replace').strip().partition('\n')[0][:200]
     if sample['timed_out']:
         return 'timeout', 'time limit exceeded'
@@ -80,10 +79,9 @@ def verdict(sample, output, errors, adapter, expected):
         return 'crash', detail or 'Blood trap (exit 101)'
     if sample.get('exit', 0) < 0:
         return 'crash', detail or f'signal {-sample["exit"]}'
-    decode = benchmark.ADAPTERS[adapter][1]
-    reason = benchmark.failure(sample, output, decode, expected)
+    reason = benchmark.failure(sample, output, expected)
     if reason == 'wrong output':
-        actual = decode(output)
+        actual = output.decode()
         pairs = zip_longest(expected.splitlines(True), actual.splitlines(True))
         for index, (want, got) in enumerate(pairs, 1):
             if want != got:
@@ -104,7 +102,7 @@ def attempt(engine, source, expected, timeout, phase):
         if phase == 'memory':
             argv = [benchmark.GNU_TIME, '-f', '%M', '-o', str(peak), *argv]
         sample, output, errors = benchmark.execute(argv, scratch, timeout)
-        outcome, reason = verdict(sample, output, errors, engine['adapter'], expected)
+        outcome, reason = verdict(sample, output, errors, expected)
         if outcome == 'pass':
             extras = sorted(p.name for p in scratch.iterdir() if p.name not in ('stdout', 'stderr'))
             if extras:
@@ -112,7 +110,7 @@ def attempt(engine, source, expected, timeout, phase):
             elif phase == 'memory':
                 sample['peak_kib'] = int(peak.read_text())
             elif phase == 'check':
-                lines = benchmark.ADAPTERS[engine['adapter']][1](output).splitlines()
+                lines = output.decode().splitlines()
                 sample['answer'] = json.loads(lines[-1])[1]
         if reason:
             sample |= {'reason': reason, 'stdout': output[-1000:].decode(errors='replace'),
@@ -137,7 +135,7 @@ def summarize(record):
             row |= {'wall_ms': wall, 'tasks_per_second': 1000 / wall['median'],
                     'peak_kib': next(s['peak_kib'] for s in samples if s['phase'] == 'memory')}
 
-    # PsychoScript runs an async function body and serializes its own host envelope.
+    # Module or strict code runs by other rules, so only scripts are compared.
     scripts = [name for name, engine in engines.items() if engine.get('mode') == 'script']
     if len(scripts) >= 2:
         shared = [t for t in record['tasks'] if all(results[n][t]['outcome'] == 'pass' for n in scripts)]
@@ -183,11 +181,8 @@ def run(engines, options):
         elif options.mode == 'native':
             engine['mode'] = 'Blood host'
         elif options.rounds:
-            if engine['adapter']:
-                engine['mode'] = 'async function body'
-            else:
-                with tempfile.TemporaryDirectory(prefix='agents-mode-') as directory:
-                    engine['mode'] = benchmark.script_mode(engine, Path(directory), options.timeout)
+            with tempfile.TemporaryDirectory(prefix='agents-mode-') as directory:
+                engine['mode'] = benchmark.script_mode(engine, Path(directory), options.timeout)
     rng = random.Random(options.seed)
     for index, phase in enumerate(phases):
         for task in tasks:
@@ -218,8 +213,7 @@ def report(record):
     print(f'Tools: {record["mode"]}')
     for name, rows in record['results'].items():
         counts = record['summary'][name]
-        label = ' (async body, separate host)' if record['variants'][name]['adapter'] else ''
-        print(f'{name}{label}: {counts["pass"]}/{counts["total"]} passed')
+        print(f'{name}: {counts["pass"]}/{counts["total"]} passed')
         for task, row in rows.items():
             detail = row.get('reason', '')
             if 'wall_ms' in row:
@@ -262,7 +256,7 @@ def main():
             if args.max_calls is not None:
                 argv += ['--max-calls', str(args.max_calls)]
             variants['hemobyte'] = variant(argv)
-            defaults = ['hemobyte', 'qjs', 'qjs-ng', 'psychoscript']
+            defaults = ['hemobyte', 'qjs', 'qjs-ng']
         else:
             defaults = ['qjs', 'qjs-ng']
         names = args.variants or (defaults[:1] if args.action == 'run' else defaults)

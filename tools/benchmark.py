@@ -36,32 +36,6 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-# Answers
-
-
-def printed(output):
-    return output.decode()
-
-
-def psychoscript(output):
-    """Return what a PsychoScript program logged, if its outcome envelope reports a complete run."""
-    envelope = json.loads(output)
-    if envelope.get('ok') is not True:
-        raise ValueError(f'outcome is not ok: {envelope.get("message")}')
-    if envelope.get('truncated') is not False:
-        raise ValueError('outcome is truncated')
-    if envelope.get('value') is not None or envelope.get('warnings'):
-        raise ValueError('outcome has an unexpected value or warnings')
-    return ''.join(line + '\n' for line in envelope['logs'])
-
-
-# An adapter prepends source, then turns standard output into the text the program printed.
-ADAPTERS = {
-    None: (b'', printed),
-    'psychoscript': (b'const print = console.log;\n', psychoscript),
-}
-
-
 # Inputs
 
 
@@ -104,13 +78,6 @@ def named_command(text):
         raise argparse.ArgumentTypeError(f'{argv[0]}: no such executable')
     # Engines run in a scratch directory, so make every file argument absolute.
     return name, [os.path.abspath(found)] + [os.path.abspath(a) if os.path.isfile(a) else a for a in argv[1:]]
-
-
-def named_adapter(text):
-    name, _, adapter = text.partition('=')
-    if adapter not in ADAPTERS or not adapter:
-        raise argparse.ArgumentTypeError(f'{text!r}: expected NAME=ADAPTER, adapters: {", ".join(filter(None, ADAPTERS))}')
-    return name, adapter
 
 
 def files(argv):
@@ -177,7 +144,7 @@ def execute(argv, scratch, timeout):
         return sample, out.read(), err.read()
 
 
-def failure(sample, output, decode, expected):
+def failure(sample, output, expected):
     """Explain why a run doesn't count, or return None when it exited cleanly with the right answer."""
     if 'failure' in sample:
         return sample['failure']
@@ -188,8 +155,8 @@ def failure(sample, output, decode, expected):
     if sample['exit']:
         return f'exit status {sample["exit"]}'
     try:
-        answer = decode(output)
-    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        answer = output.decode()
+    except ValueError as error:
         return f'unreadable output: {error}'
     return None if answer == expected else 'wrong output'
 
@@ -206,14 +173,14 @@ def measure(engines, workloads, options, scratch):
             for name in rng.sample(list(engines), len(engines)):
                 if (name, workload['name']) in rejected:
                     continue
-                argv = engines[name]['argv'] + [str(scratch / str(engines[name]['adapter']) / f'{workload["name"]}.js')]
+                argv = engines[name]['argv'] + [str(scratch / f'{workload["name"]}.js')]
                 peak = scratch / 'peak'
                 if phase == 'memory':
                     # wait4 in this process would report Python's own peak, which exec carries over.
                     argv = [GNU_TIME, '-f', '%M', '-o', str(peak)] + argv
                 sample, output, errors = execute(argv, scratch, options.timeout)
                 sample = {'engine': name, 'workload': workload['name'], 'phase': phase, 'round': numbers[phase]} | sample
-                reason = failure(sample, output, ADAPTERS[engines[name]['adapter']][1], workload['expect'])
+                reason = failure(sample, output, workload['expect'])
                 sample['ok'] = reason is None
                 if phase == 'memory' and sample['ok']:
                     sample['peak_kib'] = int(peak.read_text())
@@ -230,12 +197,11 @@ def measure(engines, workloads, options, scratch):
 
 def script_mode(engine, scratch, timeout):
     """Report whether top-level code sees a global `this`. Only a script does; a module doesn't."""
-    prefix, decode = ADAPTERS[engine['adapter']]
     path = scratch / 'mode.js'
-    path.write_bytes(prefix + b'print(typeof this);\n')
+    path.write_bytes(b'print(typeof this);\n')
     sample, output, _ = execute(engine['argv'] + [str(path)], scratch, timeout)
     for mode, seen in ('script', 'object\n'), ('module or strict', 'undefined\n'):
-        if failure(sample, output, decode, seen) is None:
+        if failure(sample, output, seen) is None:
             return mode
     return 'unknown'
 
@@ -258,7 +224,7 @@ def summarize(samples, rejected, engines, workloads, baseline, seed, references=
     """Reduce samples to results per pair and geometric mean speedups over the baseline.
 
     A rejected pair contributes to no result, even when some of its runs were correct. With references,
-    add the headline of docs/speed.md for every other engine that needs no adapter.
+    add the headline of docs/speed.md for every other engine.
     """
     results, walls = {}, {}
     for name in engines:
@@ -300,16 +266,15 @@ def summarize(samples, rejected, engines, workloads, baseline, seed, references=
 
     for (name, work), series in speedups.items():
         results[name][work] |= interval(series)
-    native = [name for name in engines if engines[name]['adapter'] is None]
     means = {}
     for name in engines:
         means[name] = {}
         for group in [*dict.fromkeys(w['group'] for w in workloads), 'all']:
             names = [w['name'] for w in workloads if group in ('all', w['group'])]
             paired = [w for w in names if (name, w) in speedups]
-            common = [w for w in names if all((n, w) in speedups for n in native)]
+            common = [w for w in names if all((n, w) in speedups for n in engines)]
             means[name][group] = {'selected': len(names), 'paired': mean(name, paired),
-                                  'common': mean(name, common) if name in native else None}
+                                  'common': mean(name, common)}
     summary = {'baseline': baseline, 'results': results, 'geometric_means': means}
     if not references:
         return summary
@@ -321,7 +286,7 @@ def summarize(samples, rejected, engines, workloads, baseline, seed, references=
         if answered:
             fastest[workload['name']] = min(answered, key=lambda r: medians[r, workload['name']][0]), answered
     summary |= {'references': list(references), 'headline': {}}
-    for name in [n for n in native if n not in references]:
+    for name in [n for n in engines if n not in references]:
         summary['headline'][name] = {}
         for chosen in dict.fromkeys(w['set'] for w in workloads):
             ratios, peaks, slower = [], [], []
@@ -391,7 +356,7 @@ def report(record):
                   f'{"baseline" if name == baseline else ratio(entry):33}' +
                   (f'{ratio(entry["reference"])} {entry["reference"]["engine"]}' if 'reference' in entry else ''))
     print(f'\nGeometric mean speedup over {baseline}. "Own" uses each workload that this engine and the baseline '
-          'both answered.\n"Shared" uses those that every engine without an adapter answered; compare engines only there.')
+          'both answered.\n"Shared" uses those that every engine answered; compare engines only there.')
     print(f'{"engine":{width}} {"group":8} {"own":>30} {"n":>7}   {"shared":>30} {"n":>7}')
     for name, groups in summary['geometric_means'].items():
         if name == baseline:
@@ -399,7 +364,7 @@ def report(record):
         for group, entry in groups.items():
             own, shared = entry['paired'], entry['common']
             print(f'{name:{width}} {group:8} {ratio(own):>30} {own["workloads"]:3}/{entry["selected"]:<3}   '
-                  f'{ratio(shared):>30} ' + (f'{shared["workloads"]:3}/{entry["selected"]:<3}' if shared else '      -'))
+                  f'{ratio(shared):>30} {shared["workloads"]:3}/{entry["selected"]:<3}')
     if 'headline' in summary:
         headline(record)
     for warning in record['warnings']:
@@ -420,19 +385,16 @@ def git(*arguments):
 
 def run(options):
     engines = {}
-    adapters = dict(options.adapter)
     for name, argv in options.engine:
         if name in engines:
             sys.exit(f'{name}: engine named twice')
-        engines[name] = {'argv': argv, 'adapter': adapters.pop(name, None), 'files': files(argv)}
-    if adapters:
-        sys.exit(f'{", ".join(adapters)}: adapter for an engine that is not listed')
+        engines[name] = {'argv': argv, 'files': files(argv)}
     baseline = options.baseline or next(iter(engines))
     if baseline not in engines:
         sys.exit(f'{baseline}: baseline is not one of the engines')
     references = options.reference or [name for name in ('qjs', 'qjs-ng') if name in engines]
-    if unknown := [name for name in references if name not in engines or engines[name]['adapter']]:
-        sys.exit(f'{", ".join(unknown)}: a reference must be one of the engines and need no adapter')
+    if unknown := [name for name in references if name not in engines]:
+        sys.exit(f'{", ".join(unknown)}: a reference must be one of the engines')
     if options.memory_rounds and not os.access(GNU_TIME, os.X_OK):
         sys.exit(f'{GNU_TIME} is missing; run .agents/setup or pass --memory-rounds 0')
     workloads = select_workloads(options.workload, ('tuning', 'held-out') if options.set == 'all' else (options.set,))
@@ -461,24 +423,16 @@ def run(options):
         scratch = Path(directory)
         for workload in workloads:
             source = program(workload)
-            hashes = {}
-            for adapter in {engine['adapter'] for engine in engines.values()}:
-                (scratch / str(adapter)).mkdir(exist_ok=True)
-                adapted = ADAPTERS[adapter][0] + source
-                (scratch / str(adapter) / f'{workload["name"]}.js').write_bytes(adapted)
-                hashes[adapter or 'unmodified'] = sha256(adapted)
+            (scratch / f'{workload["name"]}.js').write_bytes(source)
             record['workloads'][workload['name']] = {
-                'group': workload['group'], 'set': workload['set'], 'source_sha256': hashes, 'expect': workload['expect'],
-                'ops': workload['ops'], 'unit': workload['unit']}
+                'group': workload['group'], 'set': workload['set'], 'source_sha256': {'unmodified': sha256(source)},
+                'expect': workload['expect'], 'ops': workload['ops'], 'unit': workload['unit']}
         for name, engine in engines.items():
             engine['mode'] = script_mode(engine, scratch, options.timeout)
             if engine['mode'] == 'unknown':
                 record['warnings'].append(f'{name} did not say whether it runs these files as scripts')
             elif engine['mode'] != 'script':
                 record['warnings'].append(f'{name} runs these files as {engine["mode"]} code, not as scripts')
-            if engine['adapter']:
-                record['warnings'].append(f'{name} uses the {engine["adapter"]} adapter: its times include a different '
-                                          'host, its own setup and its output envelope')
         record['load_before'], stolen = os.getloadavg(), stolen_ticks(cpu)
         started = time.perf_counter()
         samples, rejected = measure(engines, workloads, options, scratch)
@@ -509,7 +463,7 @@ def train(options):
             path = scratch / f'{workload["name"]}.js'
             path.write_bytes(program(workload))
             sample, output, errors = execute([*argv, str(path)], scratch, options.timeout)
-            if reason := failure(sample, output, printed, workload['expect']):
+            if reason := failure(sample, output, workload['expect']):
                 sys.exit(f'{workload["name"]}: {reason} {errors[-500:].decode(errors="replace")}')
     return 0
 
@@ -532,8 +486,6 @@ def main():
     runner = commands.add_parser('run', help='measure engines; exits with 1 when any pair is rejected')
     runner.add_argument('--engine', action='append', type=named_command, required=True, metavar='NAME=COMMAND',
                         help='command that takes a JavaScript file as its last argument; repeat for each engine')
-    runner.add_argument('--adapter', action='append', type=named_adapter, default=[], metavar='NAME=ADAPTER',
-                        help='adapter for an engine with another host interface')
     runner.add_argument('--baseline', help='engine that speedups are relative to (default: the first)')
     runner.add_argument('--reference', action='append', metavar='NAME',
                         help='engine that the headline compares with; repeat for each (default: qjs and qjs-ng)')

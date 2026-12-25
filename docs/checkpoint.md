@@ -44,7 +44,7 @@ After `skip` the script may take another path and send a write that it did not n
 
 `plan` in the npm package and in `sandbox.py` runs a script without its writes. Each write goes into the record as a call that waits for a person, but the script goes on with a made-up answer: `null`, or what the tool's `preview` returns. A C host says `"plan":true` beside the name of a tool and answers its writes itself.
 
-**The next runs from this record send only writes that a person has approved**, whatever the tool says. A new plan takes back earlier approvals, so its list is always complete. Another write waits, also one whose arguments changed because an earlier write now gave a real id. The run then ends as `paused`.
+**The next runs from this record send only writes that a person has approved**, whatever the tool says. A new plan takes back earlier approvals, so its list has every write that is still to come. One kind can be missing: a write that failed before, while another call waited for a person. The plan repeats its recorded failure, and the next run asks before it sends the write. Another write waits, also one whose arguments changed because an earlier write now gave a real id. The run then ends as `paused`.
 
 Two rules differ in these runs, so that the script makes the writes of the plan again. Every read returns its recorded answer, also after a write. The clock stands still until the script has made all writes of the plan.
 

@@ -10,7 +10,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / 'tools/agents.py'
 QJS = ROOT / 'build/qjs'
-PS = ROOT / 'build/psychoscript-blood'
 sys.path.insert(0, str(ROOT / 'tools'))
 import agents
 
@@ -58,14 +57,8 @@ class AgentTasks(unittest.TestCase):
         self.assertEqual(set(report['tasks']), {'invoices', 'retry'})
         self.assertEqual(report['results']['saved']['invoices']['answer'], {'saved': 2, 'net': 6025})
 
-    @unittest.skipUnless(PS.is_file(), 'optional: tools/references.sh psychoscript')
-    def test_psychoscript_runs_the_portable_programs(self):
-        report = self.command('run', 'psychoscript')
-        self.assertEqual(report['variants']['psychoscript']['argv'][-1], '--file')
-        self.assertEqual(report['summary']['psychoscript']['pass'], 5)
-
     def test_unavailable_bindings_never_fall_back_to_mocks(self):
-        report = self.command('compare', 'qjs', 'qjs-ng', 'psychoscript', '--mode', 'native', status=1)
+        report = self.command('compare', 'qjs', 'qjs-ng', '--mode', 'native', status=1)
         self.assertEqual(report['samples'], [])
         for counts in report['summary'].values():
             self.assertEqual((counts['unsupported'], counts['success_rate']), (5, 0))
@@ -75,7 +68,7 @@ class AgentTasks(unittest.TestCase):
         report = self.command('compare', '--mode', 'native', status=1)
         self.assertEqual(report['variants']['hemobyte']['argv'], [str(agents.NATIVE)])
         self.assertEqual(report['summary']['hemobyte']['pass'], 5, report['results']['hemobyte'])
-        for name in ('qjs', 'qjs-ng', 'psychoscript'):
+        for name in ('qjs', 'qjs-ng'):
             self.assertEqual(report['summary'][name]['unsupported'], 5)
         self.assertEqual([s['variant'] for s in report['samples']], ['hemobyte'] * 5)
         for task, data in agents.EXPECTED.items():
@@ -216,20 +209,20 @@ EOF
                          ['check', 'timed', 'timed', 'memory'])
 
     def test_only_compatible_scripts_share_speedups(self):
-        modes = {'base': 'script', 'other': 'script', 'psychoscript': 'async function body'}
+        modes = {'base': 'script', 'other': 'script', 'strict': 'module or strict'}
         record = {
             'variants': {n: {'mode': mode} for n, mode in modes.items()}, 'tasks': ['lookup'], 'rounds': 3,
             'results': {n: {'lookup': {'outcome': 'pass'}} for n in modes}, 'samples': [],
         }
-        for name, times in [('base', [20, 40, 30]), ('other', [10, 10, 60]), ('psychoscript', [2, 1, 2])]:
+        for name, times in [('base', [20, 40, 30]), ('other', [10, 10, 60]), ('strict', [2, 1, 2])]:
             sample = {'variant': name, 'task': 'lookup'}
             record['samples'] += [sample | {'phase': 'timed', 'wall_ns': t * 10**6} for t in times]
             record['samples'].append(sample | {'phase': 'memory', 'peak_kib': 1234})
         agents.summarize(record)
         self.assertEqual(record['comparison']['variants'], ['base', 'other'])
         self.assertEqual(record['results']['other']['lookup']['speedup'], 3)
-        self.assertNotIn('speedup', record['results']['psychoscript']['lookup'])
-        self.assertNotIn('geometric_mean_speedup', record['summary']['psychoscript'])
+        self.assertNotIn('speedup', record['results']['strict']['lookup'])
+        self.assertNotIn('geometric_mean_speedup', record['summary']['strict'])
 
 
 if __name__ == '__main__':

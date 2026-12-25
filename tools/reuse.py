@@ -31,7 +31,7 @@ def main():
     parser.add_argument('--tasks', action='store_true', help='repeat the native agent tasks, 500 runs per process')
     parser.add_argument('--out', type=Path, default=Path('build/reuse.json'))
     args = parser.parse_args()
-    engines = {name: {'argv': argv, 'adapter': None, 'files': benchmark.files(argv)} for name, argv in args.hosts}
+    engines = {name: {'argv': argv, 'files': benchmark.files(argv)} for name, argv in args.hosts}
     if len(engines) != len(args.hosts):
         parser.error('duplicate host name')
     options = argparse.Namespace(seed=1, rounds=15, warmups=2, memory_rounds=3, timeout=60)

@@ -23,7 +23,7 @@ Callgrind runs the program about 70 times slower, so use a workload of about 0.2
 
 | Build | Machine code compared with `blood build --release` | Inlined functions |
 |---|---|---|
-| `--symbols` | the same in 6,643 of PsychoScript's 6,647 functions | shown |
+| `--symbols` | the same in 6,643 of 6,647 functions of a large Blood program | shown |
 | `--symbols --lto thin`, compared with `--lto thin` | the same | shown |
 | `BLOOD_KEEP_SYMS=1 blood build --release` | the same bytes | counted as their callers |
 
@@ -33,13 +33,13 @@ Never use a `--symbols` build for benchmark results.
 
 ## How far to trust the numbers
 
-We checked a program designed to spend 75% of its time in one forced-inline function and 25% in another. The script reported 74.9% and 23.9%, and callgrind counted 75.6% and 24.2% of instructions. On PsychoScript, the interpreter loop took 45.7% of time and 46.6% of instructions.
+We checked a program designed to spend 75% of its time in one forced-inline function and 25% in another. The script reported 74.9% and 23.9%, and callgrind counted 75.6% and 24.2% of instructions.
 
 - **The blamed instruction is often one late.** Without a cycle counter, the sampler interrupts on a timer, and the cost of a slow instruction lands on the one waiting for it. A `movq` after an `imulq`, or the `addq` after a jump table load, usually means the earlier instruction.
 - With 3,000 samples, a 5% share is accurate to about 0.8 points. Don't rank rows that are closer than that.
 - Sampling added 7% to a one-second run at the default 999 samples per second, and 35% at 9,999. Shares stay valid, but don't use the times.
 - Line 0 marks code the compiler didn't tie to a line. Look at the instructions instead.
-- **Sampled callers can be wrong, and so can `total`.** A function that ends by jumping to another leaves the stack, and Blood omits frame pointers in functions that call nothing. `blood profile --callers` blamed `vm_exec_cold` for PsychoScript's `str_eq`, but callgrind showed 965,872 calls from `ops_strict_eq`, which jumps there. Use callgrind for callers. `self` isn't affected.
+- **Sampled callers can be wrong, and so can `total`.** A function that ends by jumping to another leaves the stack, and Blood omits frame pointers in functions that call nothing. `blood profile --callers` once blamed the wrong function for 965,872 calls that callgrind found. Use callgrind for callers. `self` isn't affected.
 - System time isn't sampled. The first line of the report shows how much there was.
 
-`blood profile` labels its samples `cycles:u`, but on this orb perf falls back to the same timer. `perf annotate` with a symbol name crashes on PsychoScript, and without one it can't show inlined functions, which is why the script disassembles instructions itself.
+`blood profile` labels its samples `cycles:u`, but on this orb perf falls back to the same timer. `perf annotate` with a symbol name crashed on a large Blood program, and without one it can't show inlined functions, which is why the script disassembles instructions itself.

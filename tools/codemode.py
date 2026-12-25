@@ -90,7 +90,7 @@ def measure(engines, workloads, options, scratch):
 def run(options):
     engines = {}
     for name, argv in options.engine:
-        engines[name] = {'argv': argv, 'adapter': None, 'files': files(argv)}
+        engines[name] = {'argv': argv, 'files': files(argv)}
     if missing := [r for r in REFERENCES if r not in engines]:
         sys.exit(f'{", ".join(missing)}: name both references with --engine')
     workloads = chosen(options)

@@ -24,7 +24,7 @@ Median µs, C API with LTO and a profile:
 | Waiting for a tool | 167.2 | 161.3 | **135.6** | 128.2 |
 | Holding a tool's reply | 266.9 | 272.8 | **227.6** | 219.8 |
 
-**No agent script is over 5% slower than before.** Eight more rounds put `search` at 0.0% to +0.7%, but parsing a large JSON text inside a script takes 4.8% longer through the C API as documented (3.3% to 6.3%) and 4.4% longer through Blood. It stays 1.8× to 2.2× ahead of the faster reference, and nobody has found the cause yet. The first VM of a process still runs at 0.63× to 0.69× the reference's speed through the C API.
+**No agent script is over 5% slower than before.** Eight more rounds put `search` at 0.0% to +0.7%, but parsing a large JSON text inside a script takes 4.8% longer through the C API as documented (3.3% to 6.3%) and 4.4% longer through Blood. It stays 1.8× to 2.2× ahead of the faster reference. `999c289` caused that: it sized the heap's lists for the text being read, so a script that reads text after text copied them each time. `8ffeb35` lets them double again. The first VM of a process still runs at 0.63× to 0.69× the reference's speed through the C API.
 
 [Raw samples](codemode-round4.json.gz) have 2 warmups and 15 interleaved timings per script and engine, and there is [a record of the repeats](codemode-round4-repeat.json.gz). The hosts of `057be4b` were built from `9b03a21`, which has the same engine source. The held-out scripts did not run.
 
@@ -628,7 +628,6 @@ Build `4a4e3c1` with `blood build --release --lto full shell.main` and the refer
 | Plus realm collection (`d5ccf74`) | 2.98 | 121.73 | 175.18 | 163.78 | 151.94 | 142.87 | 105.06 | 31.25 | 0.875× |
 | QuickJS | 1.53 | 82.06 | 157.01 | 137.12 | 104.04 | 96.21 | 68.18 | 11.50 | 1.000× |
 | QuickJS-NG | 1.30 | 86.76 | 180.36 | 204.44 | 98.85 | 101.67 | 75.52 | 18.26 | 0.918× |
-| PsychoScript (adapted) | 2.01 | 254.52 | — | — | 225.01 | 406.01 | 189.16 | 191.75 | — |
 
 | Median ms | Calls | Integers | Arrays |
 |---|---:|---:|---:|
@@ -655,7 +654,6 @@ Current `main` takes 7.9% less time than `eb4e282` across ten workloads (1.086×
 | Plus native names (`1523f9a`) | 2.96 | 123.28 | 184.35 | 167.20 | 164.17 | 145.49 | 31.23 | 0.875× |
 | QuickJS | 1.57 | 81.86 | 154.83 | 142.36 | 104.53 | 100.36 | 11.41 | 1.000× |
 | QuickJS-NG | 1.32 | 90.30 | 182.33 | 216.82 | 98.81 | 104.82 | 18.10 | 0.913× |
-| PsychoScript (adapted) | 1.98 | 261.97 | — | — | 239.13 | 411.06 | 191.78 | — |
 
 | Median ms | Calls | Integers | Arrays | Interpreter | Run-time RegExp |
 |---|---:|---:|---:|---:|---:|
@@ -683,9 +681,8 @@ Caching property stores per site, writing top-level `let` bindings without a loo
 | Plus frames | 172.05 | 135.43 | 158.65 | 32.68 | 144.60 | 31.85 | 0.988× |
 | QuickJS | 153.68 | 83.98 | 144.73 | 34.98 | 98.83 | 11.35 | 1.000× |
 | QuickJS-NG | 183.50 | 90.11 | 218.07 | 41.09 | 100.21 | 18.28 | 0.887× |
-| PsychoScript (adapted) | — | 255.21 | — | 80.26 | 406.77 | 191.74 | — |
 
-The round 24 build omits round 23's changes, so most of its gap is not the cost of its own patch. Apply [stores](round25-stores.patch.gz), [`let`](round25-lets.patch.gz) and [frames](round25-frames.patch.gz) in order after the round 23 direct version and build with `blood build --release --lto full shell.main`. All builds gave the same smoke and mock task outcomes, and the changed fixtures matched QuickJS. [Raw samples](round25.json.gz) cover ten workloads with 15 interleaved timings and three memory readings per verified pair. The first executable completed five of them and PsychoScript seven.
+The round 24 build omits round 23's changes, so most of its gap is not the cost of its own patch. Apply [stores](round25-stores.patch.gz), [`let`](round25-lets.patch.gz) and [frames](round25-frames.patch.gz) in order after the round 23 direct version and build with `blood build --release --lto full shell.main`. All builds gave the same smoke and mock task outcomes, and the changed fixtures matched QuickJS. [Raw samples](round25.json.gz) cover ten workloads with 15 interleaved timings and three memory readings per verified pair. The first executable completed five of them.
 
 ### Timer callbacks no longer retain names
 
@@ -703,9 +700,8 @@ Deferring native function metadata saved 9.7%, 21.3% and 8.4% on startup across 
 | Lazy metadata | 2.87 | 308.67 | 135.67 | 13.28 | 0.777× |
 | QuickJS | 1.56 | 100.03 | 83.71 | 5.17 | 1.000× |
 | QuickJS-NG | 1.33 | 97.02 | 87.18 | 4.45 | 0.941× |
-| PsychoScript (adapted) | 1.97 | 222.85 | 247.94 | 37.50 | — |
 
-Build the round 23 expanded control with and without the [startup patch](round24-boot.patch.gz). For layouts 1 and 2, run [permute.py](round09-permute.py.gz) on `engine/src/interp.blood` with the corresponding seed before full LTO. All six builds agreed on the smoke, differential and five mock task outcomes. [Raw samples](round24.json.gz) include 15 interleaved timings and three memory readings per verified pair. The first executable and PsychoScript completed four and six tasks respectively.
+Build the round 23 expanded control with and without the [startup patch](round24-boot.patch.gz). For layouts 1 and 2, run [permute.py](round09-permute.py.gz) on `engine/src/interp.blood` with the corresponding seed before full LTO. All six builds agreed on the smoke, differential and five mock task outcomes. [Raw samples](round24.json.gz) include 15 interleaved timings and three memory readings per verified pair. The first executable completed four tasks.
 
 ## Round 23: direct generator steps hold up on the larger runtime
 
@@ -721,9 +717,8 @@ Shapes, dense array ends and direct generator steps cut elapsed time by 14.9% ag
 | Forced inline instead | 159.11 | 163.25 | 208.35 | 33.53 | 32.11 | 0.832× |
 | QuickJS | 135.44 | 104.24 | 152.92 | 35.75 | 11.49 | 1.000× |
 | QuickJS-NG | 206.67 | 99.23 | 183.15 | 39.98 | 18.09 | 0.895× |
-| PsychoScript (adapted) | — | 229.92 | — | 79.25 | 191.84 | — |
 
-Use `f9a40c0` with the [expanded runtime](test262-joined27.patch.gz). Apply [shapes](round23-shapes.patch.gz), [array ends](round23-ends.patch.gz) and **one** of [direct](round23-generators.patch.gz) or [inline](round23-inline.patch.gz). Build each with `blood build --release --lto full shell.main`. All four matched on smoke outcomes, differential outputs and five mock workflows. The replacement coordinator rebuilt the controls and references with identical hashes. [Raw results](round23.json.gz) include the startup load warning, 15 interleaved timings and three memory measurements per verified pair. The first executable and PsychoScript completed only three and nine of the eleven workloads, respectively.
+Use `f9a40c0` with the [expanded runtime](test262-joined27.patch.gz). Apply [shapes](round23-shapes.patch.gz), [array ends](round23-ends.patch.gz) and **one** of [direct](round23-generators.patch.gz) or [inline](round23-inline.patch.gz). Build each with `blood build --release --lto full shell.main`. All four matched on smoke outcomes, differential outputs and five mock workflows. The replacement coordinator rebuilt the controls and references with identical hashes. [Raw results](round23.json.gz) include the startup load warning, 15 interleaved timings and three memory measurements per verified pair. The first executable completed only three of the eleven workloads.
 
 ## Round 22: keep the shape cache and array changes, recheck generators
 
@@ -739,9 +734,8 @@ On the round 19 build of `50ea8c2`, caching multiple object shapes and handling 
 | Plus generators | 159.27 | 157.17 | 205.91 | 32.47 | 26.33 | 0.894× |
 | QuickJS | 147.13 | 105.48 | 160.73 | 36.79 | 11.58 | 1.000× |
 | QuickJS-NG | 222.07 | 99.40 | 193.26 | 41.97 | 18.29 | 0.890× |
-| PsychoScript (adapted) | — | 231.90 | — | 81.65 | 191.82 | — |
 
-Apply the [shapes](round22-shapes.patch.gz), [ends](round22-ends.patch.gz) and [generators](round22-generators.patch.gz) patches in order after all three round 19 patches. Use `blood build --release --lto full shell.main` at each step. Each passed 2,053 smoke modes, matched 400 differential cases with 20 differences and one unsupported, and ran all five mock tasks. All four changed fixtures matched QuickJS. [Raw samples](round22.json.gz) include 15 timings and three memory readings per verified pair. No concurrent tests or builds. The first executable completed three programs and PsychoScript nine, so neither has an 11-workload mean.
+Apply the [shapes](round22-shapes.patch.gz), [ends](round22-ends.patch.gz) and [generators](round22-generators.patch.gz) patches in order after all three round 19 patches. Use `blood build --release --lto full shell.main` at each step. Each passed 2,053 smoke modes, matched 400 differential cases with 20 differences and one unsupported, and ran all five mock tasks. All four changed fixtures matched QuickJS. [Raw samples](round22.json.gz) include 15 timings and three memory readings per verified pair. No concurrent tests or builds. The first executable completed three programs, so it has no 11-workload mean.
 
 ## Round 21: faster calls survive the larger runtime, initialization needs another pass
 
@@ -756,9 +750,8 @@ In the expanded build, a single interpreter loop plus string shortcuts reduced l
 | Plus startup | 2.46 | 30.50 | 134.10 | 307.58 | 29.10 | 0.906× |
 | QuickJS | 1.49 | 34.98 | 85.28 | 102.97 | 11.49 | 1.000× |
 | QuickJS-NG | 1.22 | 41.50 | 87.79 | 96.52 | 18.17 | 0.939× |
-| PsychoScript (adapted) | 1.94 | 80.48 | 250.20 | 225.26 | 191.77 | — |
 
-For the [samples](round21.json.gz), build `blood build --release --lto full shell.main` on `a0433a9` with the [control delta](round21-control.patch.gz) to reproduce the parser before the stack fix. Apply either [loop and strings](round21-loop.patch.gz) or the [combined patch](round21-combined.patch.gz) to that same control. All three passed the same 2,054 smoke modes, matched 401 differential cases with 20 differences and completed all five mock tasks. The harness verified output and took 15 interleaved measurements and three RSS readings per pair. No tests or builds ran alongside it. First and PsychoScript lacked a complete set of verified outputs.
+For the [samples](round21.json.gz), build `blood build --release --lto full shell.main` on `a0433a9` with the [control delta](round21-control.patch.gz) to reproduce the parser before the stack fix. Apply either [loop and strings](round21-loop.patch.gz) or the [combined patch](round21-combined.patch.gz) to that same control. All three passed the same 2,054 smoke modes, matched 401 differential cases with 20 differences and completed all five mock tasks. The harness verified output and took 15 interleaved measurements and three RSS readings per pair. No tests or builds ran alongside it. The first executable lacked a complete set of verified outputs.
 
 ## Round 20: reduce initialization work in fresh and reused VMs
 
@@ -787,9 +780,8 @@ Select the three layers for a port to the expanded engine. On `50ea8c2` the sing
 | + code units | 30.08 | 127.19 | 121.36 | 258.95 | 26.02 | 0.947× |
 | QuickJS | 34.44 | 94.98 | 79.76 | 101.46 | 11.54 | 1.000× |
 | QuickJS-NG | 40.37 | 98.72 | 85.95 | 94.63 | 18.26 | 0.931× |
-| PsychoScript (adapted) | 77.30 | 394.20 | 238.63 | 222.27 | 191.96 | — |
 
-Use `blood build --release --lto full shell.main` on the control, then after applying each decompressed patch in order: [loop](round19-entry.patch.gz), [lookup](round19-strings.patch.gz), [code units](round19-units.patch.gz). All four builds matched on smoke (2,053/4/21), differential (400/20/1), inherited lookups and five mock tasks. [Raw measurements](round19.json.gz) include 15 interleaved samples after two warmups and three memory readings. The orb started at load 0.82 with no concurrent builds or tests. Peak memory is the maximum across verified tasks. Only complete sets have a 14-workload geometric mean. The first build verified seven and PsychoScript eleven. The 27.8% saving against round 18 includes a different engine revision and build flags. The 19.8% saving against control isolates these three changes.
+Use `blood build --release --lto full shell.main` on the control, then after applying each decompressed patch in order: [loop](round19-entry.patch.gz), [lookup](round19-strings.patch.gz), [code units](round19-units.patch.gz). All four builds matched on smoke (2,053/4/21), differential (400/20/1), inherited lookups and five mock tasks. [Raw measurements](round19.json.gz) include 15 interleaved samples after two warmups and three memory readings. The orb started at load 0.82 with no concurrent builds or tests. Peak memory is the maximum across verified tasks. Only complete sets have a 14-workload geometric mean. The first build verified seven. The 27.8% saving against round 18 includes a different engine revision and build flags. The 19.8% saving against control isolates these three changes.
 
 ## Round 18: skip unused RegExp results, hold for string regressions
 
@@ -803,9 +795,8 @@ Ignoring an unobserved `exec` result and remembering the property keys of named 
 | Candidate | 105.71 | 163.94 | 136.86 | 538.60 | 243.40 | 30.58 | 0.600× |
 | QuickJS | 93.00 | 80.09 | 102.45 | 411.14 | 96.47 | 5.90 | 1.000× |
 | QuickJS-NG | 115.47 | 87.06 | 130.41 | 477.86 | 99.90 | 5.45 | 0.902× |
-| PsychoScript (adapted) | — | 241.09 | 207.78 | — | 394.60 | 46.62 | — |
 
-Use `blood build --release shell.main` on `8f5c925` with and without the [patch](round18-captures.patch.gz). The collector must trace cached keys even after the match result dies. The focused guard checks passed. Smoke outcomes and differential results matched, and both ran all five mock tasks. [Raw measurements](round18.json.gz) include startup and cleanup. The first executable verified two programs and PsychoScript four. The starting load average was 2.63 after the builds finished. No build or test ran during timing.
+Use `blood build --release shell.main` on `8f5c925` with and without the [patch](round18-captures.patch.gz). The collector must trace cached keys even after the match result dies. The focused guard checks passed. Smoke outcomes and differential results matched, and both ran all five mock tasks. [Raw measurements](round18.json.gz) include startup and cleanup. The first executable verified two programs. The starting load average was 2.63 after the builds finished. No build or test ran during timing.
 
 ## Round 17: reuse a prepared program across isolated requests
 
@@ -820,7 +811,7 @@ Keep `AgentProgram` and recycle the storage of completed runs. Across five nativ
 | Pre-Intl fresh | 303.38 | 320.31 | 313.37 | 305.03 | 320.88 | 5.54 | 1.085× |
 | Pre-Intl reuse | 32.09 | 39.15 | 42.42 | 35.50 | 38.59 | 5.59 | 9.070× |
 
-Run `bench/repeat/build.sh fresh . fresh`, `bench/repeat/build.sh prepared . prepared` and `bench/repeat/build.sh current . reuse` on `0c5e916`. For the last two rows use `50ea8c2` with the [program port](round17-pre-intl.patch.gz) and the same `bench/repeat` directory, naming the executables `pre-fresh` and `pre-reuse`. `previous` uses the final build from round 16. The [raw report](round17.json.gz) includes the command, two warmups, 15 interleaved samples and three memory readings. Each batch checks all 500 independent event traces. The first engine, QuickJS, QuickJS-NG and PsychoScript lack this native adapter.
+Run `bench/repeat/build.sh fresh . fresh`, `bench/repeat/build.sh prepared . prepared` and `bench/repeat/build.sh current . reuse` on `0c5e916`. For the last two rows use `50ea8c2` with the [program port](round17-pre-intl.patch.gz) and the same `bench/repeat` directory, naming the executables `pre-fresh` and `pre-reuse`. `previous` uses the final build from round 16. The [raw report](round17.json.gz) includes the command, two warmups, 15 interleaved samples and three memory readings. Each batch checks all 500 independent event traces. The first engine, QuickJS and QuickJS-NG lack this native adapter.
 
 ## Round 16: halve fresh agent latency
 
@@ -848,9 +839,8 @@ Port this version to the current runtime. On `27a2580` it reduces call time 47.0
 | Cheaper entry | 29.98 | 61.99 | 171.98 | 280.89 | 7.18 | 1.064× |
 | QuickJS | 35.29 | 67.23 | 81.91 | 101.69 | 4.77 | 1.000× |
 | QuickJS-NG | 40.33 | 69.05 | 87.35 | 96.53 | 4.18 | 0.956× |
-| PsychoScript (adapted) | 79.26 | 235.34 | 254.19 | 226.45 | 37.53 | — |
 
-Rebuilt on the four-CPU coordinator. Compare only within these [samples](round15.json.gz). Build `27a2580` with `blood build --release --lto full shell.main`, with and without the [complete entry patch](round15-entry.patch.gz). Use the [same permutation script](round09-permute.py.gz) as round 9, seeds 0, 1 and 2. `original` uses the round 9 patch instead. `previous` is the release build with all three round 14 patches. All 2,078 smoke and 418 differential outcomes agreed on the matched pair. Both passed five mock tasks. The first executable verified six programs and PsychoScript eight. Starting load average was 2.40. No concurrent builds.
+Rebuilt on the four-CPU coordinator. Compare only within these [samples](round15.json.gz). Build `27a2580` with `blood build --release --lto full shell.main`, with and without the [complete entry patch](round15-entry.patch.gz). Use the [same permutation script](round09-permute.py.gz) as round 9, seeds 0, 1 and 2. `original` uses the round 9 patch instead. `previous` is the release build with all three round 14 patches. All 2,078 smoke and 418 differential outcomes agreed on the matched pair. Both passed five mock tasks. The first executable verified six programs. Starting load average was 2.40. No concurrent builds.
 
 ## Round 14: hold all three interpreter changes
 
@@ -866,9 +856,8 @@ Keeping global lexical stores, string length and inherited string method lookups
 | Plus methods | 103.05 | 116.91 | 43.76 | 44.39 | 47.64 | 25.53 | 1.127× |
 | QuickJS | 66.86 | 83.80 | 88.35 | 104.94 | 29.66 | 11.53 | 1.000× |
 | QuickJS-NG | 70.80 | 86.20 | 83.45 | 87.33 | 32.72 | 18.16 | 0.960× |
-| PsychoScript (adapted) | 180.51 | 249.74 | 503.61 | 169.20 | 59.07 | 191.85 | — |
 
-Build `b325f8c` in release mode before changes and after applying each patch cumulatively: [stores](round14-1-global-let.patch.gz), [length](round14-2-string-length.patch.gz), [methods](round14-3-string-methods.patch.gz). `previous` in the [raw report](round14.json.gz) uses the combined round 12 patch on `27a2580`. Round 13 used a different host. The initial build verified seven tasks and PsychoScript nine. The starting load average was 1.01 after the guard run. No concurrent builds. All candidate shells retained every common differential outcome and passed the five mock tasks.
+Build `b325f8c` in release mode before changes and after applying each patch cumulatively: [stores](round14-1-global-let.patch.gz), [length](round14-2-string-length.patch.gz), [methods](round14-3-string-methods.patch.gz). `previous` in the [raw report](round14.json.gz) uses the combined round 12 patch on `27a2580`. Round 13 used a different host. The initial build verified seven tasks. The starting load average was 1.01 after the guard run. No concurrent builds. All candidate shells retained every common differential outcome and passed the five mock tasks.
 
 ## Round 13: reuse storage across independent native tasks
 
@@ -897,7 +886,6 @@ Keep the direct path and the compilation limits. The seven-workload geometric me
 | Keys, direct and limits | 64.42 | 101.71 | 143.91 | 90.30 | 411.97 | 136.19 | 25.15 | 0.718× |
 | QuickJS | 68.66 | 54.34 | 79.38 | 78.67 | 321.02 | 71.35 | 5.99 | 1.000× |
 | QuickJS-NG | 85.19 | 55.41 | 94.15 | 98.60 | 383.05 | 85.95 | 5.48 | 0.899× |
-| PsychoScript (adapted) | — | 166.68 | — | 144.86 | — | 241.75 | 46.73 | — |
 
 The [raw samples](round12.json.gz) include startup and the exact command. Release patches against `27a2580`: [limits](round12-budget.patch.gz), [keys and direct](round12-direct.patch.gz), [all three](round12-combined.patch.gz). These isolate RegExp work and do not include round 11's iterator and name changes. Against [fixed keys alone](round10-keys.patch.gz) the direct path without limits saved 41.7% on logs and 30.9% on dynamic patterns. Limits alone were level with the unmodified control overall. The first build verified only startup and property. No concurrent builds; starting load average 0.47.
 
@@ -913,9 +901,8 @@ Keep the eight-slot caches for `Symbol.iterator`, `next` and `return`, and call 
 | Combined | 21.02 | 126.49 | 195.45 | 147.78 | 176.72 | 25.19 | 0.597× |
 | QuickJS | 10.87 | 69.21 | 69.66 | 141.99 | 97.24 | 10.44 | 1.000× |
 | QuickJS-NG | 11.47 | 70.31 | 72.44 | 168.55 | 107.12 | 12.01 | 0.918× |
-| PsychoScript (adapted) | 26.81 | 180.44 | 152.94 | 146.06 | — | 37.51 | — |
 
-Use the [recorded command](round11.json.gz) with release builds of `27a2580`, the [round 10 engine](round10-both.patch.gz), the [iterator delta](round11-open.patch.gz) alone and the [combined engine](round11-both.patch.gz), each patch relative to `27a2580`. The first executable passed only property (76.17 ms). PsychoScript failed property and cleanup. No builds ran during measurement. Initial load average was 1.50.
+Use the [recorded command](round11.json.gz) with release builds of `27a2580`, the [round 10 engine](round10-both.patch.gz), the [iterator delta](round11-open.patch.gz) alone and the [combined engine](round11-both.patch.gz), each patch relative to `27a2580`. The first executable passed only property (76.17 ms). No builds ran during measurement. Initial load average was 1.50.
 
 ## Round 10: reclaim transient names and cache fixed RegExp keys
 
@@ -931,7 +918,6 @@ Keep both. On an eight-stage program that creates and discards property names an
 | Combined | 1069.80 | 174.60 | 180.45 | 137.60 | 169.10 | 25.04 | 0.579× |
 | QuickJS | 465.32 | 78.62 | 77.39 | 66.23 | 127.21 | 10.44 | 1.000× |
 | QuickJS-NG | 521.93 | 104.89 | 93.92 | 65.15 | 149.40 | 11.91 | 0.894× |
-| PsychoScript (adapted) | — | — | 142.83 | 176.25 | 131.65 | 46.76 | — |
 
 The [recorded command](round10.json.gz) uses nine timed runs, two warmups and three memory samples. Apply the [keys](round10-keys.patch.gz), [names](round10-names.patch.gz) or [combined](round10-both.patch.gz) patch to `27a2580` and build with `blood build --release shell.main`. Initial load was 0.81. No builds ran concurrently. The first executable passed only startup and property. The adapted host also passed startup and collections but failed churn, property and cleanup.
 
@@ -946,9 +932,8 @@ Hold this candidate. On `27a2580` it cut recursive call time 42.9% and closure t
 | Single loop | 25.12 | 49.46 | 50.18 | 135.59 | 7.20 | 1.047× |
 | QuickJS | 29.44 | 56.19 | 84.37 | 61.84 | 4.68 | 1.000× |
 | QuickJS-NG | 31.97 | 56.67 | 85.28 | 65.71 | 4.14 | 0.981× |
-| PsychoScript (adapted) | 58.07 | 166.82 | — | 178.52 | 37.45 | — |
 
-Use `blood build --release --lto full shell.main` with and without the [candidate](round09-27a2580.patch.gz) and the [recorded command](round09.json.gz). For `base0`–`base3` and `loop0`–`loop3`, use `bb0d108` and its [patch](round09-bb0d108.patch.gz). Run the [permutation script](round09-permute.py.gz) on `engine/src/interp.blood` before building each pair, passing the same file for input and output and the suffix as seed. Zero retains source order. Integer time varied from a 25% reduction to a 13% increase. The first executable passed only six workloads. PsychoScript failed property and classes. No builds ran during measurement.
+Use `blood build --release --lto full shell.main` with and without the [candidate](round09-27a2580.patch.gz) and the [recorded command](round09.json.gz). For `base0`–`base3` and `loop0`–`loop3`, use `bb0d108` and its [patch](round09-bb0d108.patch.gz). Run the [permutation script](round09-permute.py.gz) on `engine/src/interp.blood` before building each pair, passing the same file for input and output and the suffix as seed. Zero retains source order. Integer time varied from a 25% reduction to a 13% increase. The first executable passed only six workloads. No builds ran during measurement.
 
 ## Round 8: step built-in iterators without a temporary object
 
@@ -960,7 +945,6 @@ Keep `2b15287`. The VM checks the cached `next` function, so replacements and us
 | Direct steps | 79.36 | 145.75 | 109.78 | 214.80 | 96.18 | 231.21 | 25.05 | 0.568× |
 | QuickJS | 84.55 | 65.54 | 50.24 | 70.28 | 111.36 | 93.70 | 10.43 | 1.000× |
 | QuickJS-NG | 85.56 | 69.56 | 61.27 | 72.09 | 96.42 | 108.97 | 12.05 | 0.951× |
-| PsychoScript (adapted) | — | 173.79 | 184.99 | 156.73 | 64.46 | — | 46.80 | — |
 
 Use the [recorded command](round08.json.gz) with ordinary release builds. `previous` and `current` use `6b0d6c6` before and after the [direct step patch](round08-step.patch.gz). Repeating that comparison on `bb0d108` (`control` and `candidate`) gave 1.180× (1.129–1.218×). No builds ran during the measurements. Initial load average was 1.95. The first engine passed only property (72.74 ms), and the adapted host failed two workloads. The final integration on `92f7b50` also includes intervening language changes. All smoke outcomes were unchanged and the new observable `next` case matches QuickJS.
 
@@ -975,7 +959,6 @@ Keep both changes. Matching a literal now shares an immutable program, while `la
 | Both `6b0d6c6` | 270.25 | 270.79 | 613.19 | 205.53 | 25.09 | 0.604× |
 | QuickJS | 97.01 | 79.70 | 344.32 | 68.23 | 5.96 | 1.000× |
 | QuickJS-NG | 115.99 | 103.06 | 353.65 | 70.18 | 5.36 | 0.924× |
-| PsychoScript (adapted) | — | 156.06 | — | 179.07 | 46.73 | — |
 
 The combined port ran 1.336× as fast as `cc17170` (95% interval 1.273–1.383×), with cleanup p95 falling from 800.90 to 342.76 ms. Against the previous round build, startup rose 10.6% and the compiler workload 15.3%. The corresponding changes against the matched control were +1.8% and −1.5%, neither conclusive. All five mock tasks and all smoke and differential classifications were unchanged. The guard suite passed 427 tests.
 
@@ -993,7 +976,6 @@ Test integer pairs once in bit operations, then keep loop literals in registers 
 | Both | 38.23 | 46.64 | 85.29 | 190.84 | 12.03 | 0.852× |
 | QuickJS | 87.95 | 104.28 | 118.51 | 56.55 | 11.48 | 1.000× |
 | QuickJS-NG | 83.01 | 87.64 | 117.53 | 66.28 | 18.25 | 0.948× |
-| PsychoScript (adapted) | 480.08 | 182.81 | 155.52 | 156.08 | 191.79 | — |
 
 Reproduce the [interleaved run](round06.json.gz) with the harness at `41b2603`. On `9bb9556`, build `previous`, apply [integer checks](round06-bits.patch.gz) for `mainbits`, then [loop literals](round06-main-literals.patch.gz) for `current`. The three `--lto full` builds instead use `a837705` with the [outside shortcut](round05-outside.patch.gz) for `control`, the same integer checks for `bits` and the [original loop change](round06-literals.patch.gz) for `both`. That comparison also favored the combination, 1.070× (1.035–1.106×). Starting load 1.49, no concurrent builds. The extra short-loop control changes the workload mix from round 5. The first engine and the adapted host each lack three verified results.
 
@@ -1008,7 +990,6 @@ Accepted `9bb9556` against `8684923`. Plain dense arrays can use space they alre
 | Accepted `9bb9556` | 76.31 | 79.33 | 216.02 | 744.77 | 12.14 | 0.782× |
 | QuickJS | 93.84 | 86.70 | 68.31 | 104.94 | 11.48 | 1.000× |
 | QuickJS-NG | 102.68 | 92.78 | 72.49 | 114.08 | 18.24 | 0.952× |
-| PsychoScript (adapted) | 554.31 | — | 184.55 | — | 191.78 | — |
 
 The [raw report](round05.json.gz) also compares three full-LTO builds based on `a837705`: `control`, `inside` with the round 3 patch and `outside` with the [new patch](round05-outside.patch.gz). The array medians were 125.60, 61.01 and 77.03 ms. The earlier 5.9% property loss with `inside` shrank to an inconclusive 1.7%. The larger loop frame and sensitivity to code placement make that version a less predictable choice. `outside` cut array time on both source revisions. Only count verified outputs: the first build lacks three application workloads and the adapted host failed three checks. Starting load average 1.42 after builds, no concurrent builds.
 
@@ -1025,7 +1006,7 @@ Preparing the same input once removes repeated copies, parsing and compilation. 
 | QuickJS | 76.98 / 183.38 | 4.57 | 4.54 / 3.43 | 3.02 |
 | QuickJS-NG | 69.73 / 101.39 | 4.71 | 4.49 / 2.66 | 3.27 |
 
-The [raw report](round04.json.gz) interleaves both modes. Its automatic speedup column uses unprepared QuickJS, so use the prepared QuickJS row instead for cross-engine prepared comparisons. Follow [the host build instructions](../docs/benchmark.md) for each revision. The small input runs 20,000 times. The 128 large runs use the same code with a 1 MiB comment. Both check return values, throws, global state and a previously defined closure. No equivalent PsychoScript host. Load average was 1.48 after builds; no build ran during measurement.
+The [raw report](round04.json.gz) interleaves both modes. Its automatic speedup column uses unprepared QuickJS, so use the prepared QuickJS row instead for cross-engine prepared comparisons. Follow [the host build instructions](../docs/benchmark.md) for each revision. The small input runs 20,000 times. The 128 large runs use the same code with a 1 MiB comment. Both check return values, throws, global state and a previously defined closure. Load average was 1.48 after builds; no build ran during measurement.
 
 ## Round 3: fast appends, slower property access
 
@@ -1039,9 +1020,8 @@ Hold the [append candidate](round03-append.patch.gz). On `a837705`, with full LT
 | Append + full LTO | 57.54 | 78.00 | 178.10 | 175.01 | 593.50 | 12.85 | 0.846× |
 | QuickJS | 92.21 | 84.98 | 103.16 | 65.31 | 97.35 | 11.53 | 1.000× |
 | QuickJS-NG | 96.20 | 90.12 | 155.32 | 70.54 | 112.32 | 18.27 | 0.944× |
-| PsychoScript (adapted) | 523.64 | — | — | 172.47 | — | 191.74 | — |
 
-Use the [recorded command](round03.json.gz) with the harness at `aeb27ac`. Build `shell.main` in each extracted tree with `blood build --release`, adding `--lto full` to the two labelled variants. The first revision lacks required language features. PsychoScript has a different host and failed output checks on three programs. Only the eight original tasks are comparable to the first engine (first 1.191×, candidate 1.207× QuickJS). The three added application programs change the overall picture: the candidate runs them at just 0.329× QuickJS. A worker's Callgrind profile attributes 65% of cleanup instructions to RegExp compilation. Compare shared literal matchers with a cheaper compiler next. The coordinator load average was 0.70 at start after building, with no concurrent build.
+Use the [recorded command](round03.json.gz) with the harness at `aeb27ac`. Build `shell.main` in each extracted tree with `blood build --release`, adding `--lto full` to the two labelled variants. The first revision lacks required language features. Only the eight original tasks are comparable to the first engine (first 1.191×, candidate 1.207× QuickJS). The three added application programs change the overall picture: the candidate runs them at just 0.329× QuickJS. A worker's Callgrind profile attributes 65% of cleanup instructions to RegExp compilation. Compare shared literal matchers with a cheaper compiler next. The coordinator load average was 0.70 at start after building, with no concurrent build.
 
 ## Round 2: reclaiming scripts and temporary roots
 
@@ -1054,7 +1034,6 @@ Accepted `a837705` over `4e9ee40`. The VM now retains a script only while a live
 | `a837705` | 98.77 | 119.40 | 10.0 | 151.46 | 5.5 | 401.12 |
 | QuickJS | 78.28 | 185.00 | 4.5 | 122.33 | 4.1 | 188.67 |
 | QuickJS-NG | 70.97 | 100.35 | 4.8 | 260.19 | 3.2 | 171.85 |
-| PsychoScript (adapted) | unavailable | unavailable | unavailable | 261.68 | 116.4 | 351.22 |
 
 The [reuse run](round02-reuse.json.gz) uses 15 interleaved trials and fresh copies of a short script, with a 1 MiB comment in the large version. See [build commands](../docs/benchmark.md#reuse-one-context-across-evaluations). The [exception and interpreter run](round02-roots.json.gz) uses 12 trials, plus three memory runs and two warmups in both sets. The five interpreter controls together were unchanged (0.930× to 0.931× QuickJS). Calls took 1.7% longer and arrays 3.0% longer, both within noise. Next: bypass ordinary array prototype searches only when a guard proves they are unnecessary.
 
@@ -1074,7 +1053,6 @@ Two Opus interpreter loops competed on `7f7bb72`. Both stayed inside the interpr
 | Expanded engine (`d03bd46`) | 44.55 | 73.18 | 77.46 | 54.95 | 119.69 | 12.46 | 1.091× |
 | QuickJS | 29.56 | 56.16 | 82.55 | 104.73 | 91.84 | 11.52 | 1.000× |
 | QuickJS-NG | 31.21 | 55.38 | 87.62 | 89.27 | 99.98 | 18.25 | 1.017× |
-| PsychoScript (adapted) | 58.53 | 152.71 | TypeError | 172.51 | 538.09 | 191.74 | unavailable |
 
 [Raw measurements](round01.json.gz) include startup, integer and loop, all 15 interleaved timings, p95, throughput, three RSS samples per pair, uncertainty and exact commands. The sliding loop had a 1.082–1.170× interval across all eight workloads against the full-LTO control. Its float interval crossed parity, but the separate worker profile found more instructions on that path. The load average was 0.86 at start; no concurrent build. The expanded engine paid a separate startup cost, 1.49 vs 0.96 ms for the first revision.
 
@@ -1084,19 +1062,19 @@ Use `git archive` to unpack each revision separately. Build `shell.main` with `b
 
 Across these eight verified workloads, hemobyte ran at 1.172× QuickJS's speed (interval 1.109–1.214×), or 1.126× excluding startup. QuickJS-NG ran at 1.001× including startup. These programs exercise the core interpreter, not the full JavaScript language. No previous hemobyte baseline exists.
 
-| Median ms | hemobyte | QuickJS | QuickJS-NG | PsychoScript (adapted) |
-|---|---:|---:|---:|---:|
-| Startup | 1.06 | 1.64 | 1.38 | 2.15 |
-| Loop | 60.43 | 102.26 | 111.00 | 501.26 |
-| Integer | 57.83 | 88.89 | 83.97 | 507.95 |
-| Float | 55.88 | 108.34 | 91.51 | 182.32 |
-| Call | 45.16 | 30.22 | 33.42 | 59.49 |
-| Closure | 71.75 | 58.89 | 59.62 | 174.40 |
-| Property | 78.72 | 85.31 | 91.68 | TypeError |
-| Array | 123.11 | 94.18 | 106.45 | 572.10 |
-| Peak RSS range, MiB | 2.8–10.4 | 3.9–11.6 | 3.1–18.3 | 7.2–191.9 |
+| Median ms | hemobyte | QuickJS | QuickJS-NG |
+|---|---:|---:|---:|
+| Startup | 1.06 | 1.64 | 1.38 |
+| Loop | 60.43 | 102.26 | 111.00 |
+| Integer | 57.83 | 88.89 | 83.97 |
+| Float | 55.88 | 108.34 | 91.51 |
+| Call | 45.16 | 30.22 | 33.42 |
+| Closure | 71.75 | 58.89 | 59.62 |
+| Property | 78.72 | 85.31 | 91.68 |
+| Array | 123.11 | 94.18 | 106.45 |
+| Peak RSS range, MiB | 2.8–10.4 | 3.9–11.6 | 3.1–18.3 |
 
-The [raw samples and exact command](87adcad.json.gz) use the same method as below, adding `--engine hemobyte=build/hemobyte-87adcad` and replacing `json` and `interpreter` with `closure` and `property` before `array`. Build with `blood build --release shell.main -o build/hemobyte-87adcad`. The harness exits 1 because PsychoScript cannot read `step` on the property workload. Its host differs and its times do not enter the shared comparison. Starting load average was 0.64 and variability was high. The property interval crosses parity. Prioritize call overhead, then array writes.
+The [raw samples and exact command](87adcad.json.gz) use the same method as below, adding `--engine hemobyte=build/hemobyte-87adcad` and replacing `json` and `interpreter` with `closure` and `property` before `array`. Build with `blood build --release shell.main -o build/hemobyte-87adcad`. Starting load average was 0.64 and variability was high. The property interval crosses parity. Prioritize call overhead, then array writes.
 
 ## 0782971: reference baseline, 2026-12-24
 
@@ -1104,24 +1082,23 @@ No hemobyte executable existed yet. The [raw report](0782971.json.gz) includes t
 
 Median elapsed milliseconds per process / peak RSS in KiB. The harness checked every result, warmed up twice, then collected 15 interleaved timings and three independent memory readings per pair on the coordinator orb.
 
-| Workload | QuickJS | QuickJS-NG | PsychoScript (Blood, adapted) |
-|---|---:|---:|---:|
-| Startup | 1.47 / 4052 | 1.25 / 3252 | 1.95 / 7384 |
-| Loop | 95.98 / 4000 | 103.97 / 3264 | 481.77 / 7620 |
-| Integer | 86.57 / 4136 | 81.22 / 3324 | 499.85 / 7712 |
-| Float | 103.96 / 4028 | 90.49 / 3276 | 176.19 / 7604 |
-| Call | 29.74 / 4068 | 32.81 / 3304 | 59.55 / 7488 |
-| Array | 93.34 / 11864 | 102.19 / 18584 | 534.99 / 196444 |
-| JSON | 137.41 / 10616 | 172.92 / 10256 | 141.93 / 37572 |
-| Interpreter | 56.07 / 4348 | 62.63 / 3552 | 126.35 / 16328 |
+| Workload | QuickJS | QuickJS-NG |
+|---|---:|---:|
+| Startup | 1.47 / 4052 | 1.25 / 3252 |
+| Loop | 95.98 / 4000 | 103.97 / 3264 |
+| Integer | 86.57 / 4136 | 81.22 / 3324 |
+| Float | 103.96 / 4028 | 90.49 / 3276 |
+| Call | 29.74 / 4068 | 32.81 / 3304 |
+| Array | 93.34 / 11864 | 102.19 / 18584 |
+| JSON | 137.41 / 10616 | 172.92 / 10256 |
+| Interpreter | 56.07 / 4348 | 62.63 / 3552 |
 
-QuickJS-NG ran at 0.970× QuickJS's speed across these eight tasks (geometric mean, interval 0.921–0.988×). PsychoScript runs strict code with its own host and output envelope. Its results give context only and do not enter that mean.
+QuickJS-NG ran at 0.970× QuickJS's speed across these eight tasks (geometric mean, interval 0.921–0.988×).
 
 ```sh
 tools/references.sh
 python3 tools/benchmark.py run --engine 'qjs=build/qjs --script' \
   --engine 'qjs-ng=build/qjs-ng --script' \
-  --engine 'psychoscript=build/psychoscript-blood --file' --adapter psychoscript=psychoscript \
   --workload startup --workload loop --workload int --workload float --workload call \
   --workload array --workload json --workload interpreter --out build/phase1.json
 ```

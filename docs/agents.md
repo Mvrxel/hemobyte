@@ -76,9 +76,7 @@ The default budget per transfer is 16,384 values, 16,384 UTF-8 bytes across keys
 
 `--max-calls N` sets the native budget per task (default 16, zero disables tools). Every call counts, including a rejected read. The host also allows two pending requests, 100,000 VM steps and a 16 MiB VM heap. For example, `python3 tools/agents.py run --mode native --task retry --max-calls 2 --json -` fails after the refresh write, before dispatching the retry. Set the limit to 3 and it passes. A failure preserves the partial trace in the sample and emits no `done`.
 
-`compare --mode native` selects hemobyte and the three references. It exits 1 because the references have no bindings for these tasks. They and any other unbound variants report `unsupported` without running, even if they pass mock mode. A missing `build/agent-host` reports `unavailable`. No mock fallback or cross-mode speedup applies.
-
-To check PsychoScript, run `tools/references.sh psychoscript` then `python3 tools/agents.py compare qjs qjs-ng psychoscript`. On the pinned Blood CLI, `--file` installs the [fixed benchmark tools](https://github.com/anomalyco/psychoscript/blob/430022e57b26604c9ea329e3c05abd0f8b3e83ba/blood/psychoscript/src/host.blood#L516-L537): async `echo`, `git.status` and `fail`, plus synchronous `upload`. `tools.findMember` rejects as missing. `--eval` has no `tools`. The `--file` adapter reads the same events from a successful, untruncated outcome's `logs` and rejects warnings or an unexpected return value. Its strict async function body, host setup and JSON envelope differ from script execution, so **it never contributes to script speedups**.
+`compare --mode native` selects hemobyte and the two references. It exits 1 because the references have no bindings for these tasks. They and any other unbound variants report `unsupported` without running, even if they pass mock mode. A missing `build/agent-host` reports `unavailable`. No mock fallback or cross-mode speedup applies.
 
 ## Read a bounded binary chunk
 
@@ -125,4 +123,4 @@ The initial check doubles as warmup. The runner pins one CPU, interleaves varian
 
 Only variants that the script-mode probe confirms run as scripts share ratios. The first such variant is the baseline. Speedup divides its median by the candidate's on each task all those variants passed. The JSON names that shared set and gives its geometric mean. No shared tasks means no ratio.
 
-Run `python3 -m unittest discover -s tests/agents -v` after building both QuickJS pins and `build/agent-host`. The native and PsychoScript checks run when their binaries exist. Controls corrupt events, hang, crash, leave files, change a binary and fail after a correct answer. Timing-path tests use stand-ins, not performance baselines.
+Run `python3 -m unittest discover -s tests/agents -v` after building both QuickJS pins and `build/agent-host`. The native checks run when their binary exists. Controls corrupt events, hang, crash, leave files, change a binary and fail after a correct answer. Timing-path tests use stand-ins, not performance baselines.
