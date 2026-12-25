@@ -5,6 +5,8 @@ namespace hb
 ///   an iterator and its next method. A method that is not an object cannot be called whatever it is, so UNDEF stands for it.
 ///   an array and the index of its next element, or a Map or Set and the serial of its last entry
 ///   a for-in iterator, which has no prototype, and TRUE
+///   the number of the register that has the first value of an array literal, and the index of the next value plus 256
+///   times how many there are
 /// Once the loop is over, UNDEF comes first. The second form replaces a built-in iterator that values made for this loop
 /// alone. JS can only see that iterator through a next getter or a return method on its prototypes: loop_open rules out
 /// the getter, and loop_close makes the iterator if there is a return method by then.
@@ -41,11 +43,15 @@ fn Vm.steps_itself(vm: Vm, source: Value, method: Value) -> bool {
         .Set => (vm.protos.set_values, vm.protos.set_iterator, vm.protos.set_next)
         _ => { return false }
     }
-    if method != original { return false }
-    let o = proto.id().to_u64()
-    let slot = vm.heap.shapes[vm.heap.objs[o].shape.to_u64()].slot(K_NEXT)
+    method == original && vm.holds(proto, K_NEXT, next)
+}
+/// Whether property k of o itself is still v.
+@inline
+priv fn Vm.holds(vm: Vm, o: Value, k: Key, v: Value) -> bool {
+    let at = o.id().to_u64()
+    let slot = vm.heap.shapes[vm.heap.objs[at].shape.to_u64()].slot(k)
     // The slot of an accessor holds a pair, which equals no function.
-    slot != NO_ID && vm.heap.objs[o].slots[slot.to_u64()] == next
+    slot != NO_ID && vm.heap.objs[at].slots[slot.to_u64()] == v
 }
 
 pub fn Vm.loop_next(mut vm: Vm, mut l: Loop) -> Option<Value> needs { hb.Host } fails { Stop } {
@@ -89,6 +95,7 @@ fn Vm.set_loop(mut vm: Vm, i: Ins, base: u64, l: Loop) {
 /// IterOpen of an array, Map or Set, or with an iterator method written in JS, which gets a frame.
 @inline(never)
 fn Vm.open_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
+    if i.c == 4 { vm.open_literal(i, base)?; return true }
     let source = vm.stack[base + i.b.to_u64()]
     if i.c == 1 || i.c == 2 || !source.is_obj() { return false }
     let .Some(method) = vm.peek_known(source, OPEN_SITES) else { return false }
@@ -98,6 +105,23 @@ fn Vm.open_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails {
         return true
     }
     vm.call_method_here(method, source)?
+}
+/// IterOpen of an array literal. Nobody can see the array itself, unless what makes or steps its iterator was replaced.
+priv fn Vm.open_literal(mut vm: Vm, i: Ins, base: u64) needs { hb.Host } fails { Stop } {
+    let plain = vm.holds(vm.protos.array, K_ITERATOR, vm.protos.array_values) && vm.holds(vm.protos.array_iterator, K_NEXT, vm.protos.array_next)
+    vm.set_loop(i, base, Loop { it: Value.int(i.b.to_i32()), next: Value.int(i.imm << 8) })
+    if plain { return vm.run_ahead(base) }
+    vm.show_literal(base + i.a.to_u64(), base)?
+    let state = vm.loop_open(vm.stack[base + i.a.to_u64()], false)?
+    vm.set_loop(i, base, state)
+}
+/// Make the array of the literal whose loop state is at stack[at], and let the loop go on over that.
+fn Vm.show_literal(mut vm: Vm, at: u64, base: u64) fails { Stop } {
+    let from = base + vm.stack[at].as_int().to_u32().to_u64()
+    let next = vm.stack[at + 1].as_int()
+    let v = vm.new_array(vm.stack[from..from + (next >> 8).to_u32().to_u64()].to_vec())?
+    vm.stack[at] = v
+    vm.stack[at + 1] = Value.int(next & 255)
 }
 /// Such a method returned an iterator.
 fn Vm.opened(mut vm: Vm, i: Ins, base: u64, iterator: Value) needs { hb.Host } fails { Stop } {
@@ -124,7 +148,10 @@ priv fn Vm.call_method_here(mut vm: Vm, method: Value, this: Value) -> bool need
 fn Vm.step_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
     let b = base + i.b.to_u64()
     let l = Loop { it: vm.stack[b], next: vm.stack[b + 1] }
-    if !l.it.is_obj() { return false }
+    if !l.it.is_obj() {
+        if l.it.is_int() { let _ = vm.step_array(i, base); vm.run_ahead(base) }
+        return l.it.is_int()
+    }
     // A loop whose step fails is over.
     errdefer { vm.stack[b] = UNDEF }
     if l.next == vm.protos.generator_next { return vm.push_step(l.it, UNDEF)? }
@@ -165,7 +192,15 @@ priv fn Vm.step_array(mut vm: Vm, i: Ins, base: u64) -> bool {
     let it = vm.stack[b]
     let v = UNDEF
     let over = it == UNDEF
-    if !over {
+    if it.is_int() {
+        let next = vm.stack[b + 1].as_int()
+        over = (next & 255) >= (next >> 8)
+        if over { vm.stack[b] = UNDEF }
+        else {
+            v = vm.stack[base + (it.as_int() + (next & 255)).to_u32().to_u64()]
+            vm.stack[b + 1] = Value.int(next + 1)
+        }
+    } else if !over {
         if !vm.stack[b + 1].is_int() || vm.class_of(it) != .Array { return false }
         let o = it.id().to_u64()
         if vm.heap.objs[o].flags & OF_SLOW != 0 { return false }
@@ -206,14 +241,59 @@ priv fn Vm.run_pattern(mut vm: Vm, base: u64) {
             .JumpFalse => vm.stack[base + i.a.to_u64()] == FALSE
             .JumpDefined => vm.stack[base + i.a.to_u64()] != UNDEF
             .IterClose => vm.close_here(i, base)
+            .JumpTrue => vm.stack[base + i.a.to_u64()] == TRUE
+            .Poll => { if vm.fuel & POLL_MASK == 0 { break }; vm.fuel -= 1; true }
+            .NewArray => vm.new_rest(i, vm.codes[code].ins[pc + 2], base)
             .IterOpen => vm.open_array(i, base)
             .Move => { vm.stack[base + i.a.to_u64()] = vm.stack[base + i.b.to_u64()]; true }
+            .CellSet => { vm.heap.cells[vm.stack[base + i.a.to_u64()].id().to_u64()] = vm.stack[base + i.b.to_u64()]; true }
+            .SetElem => vm.store_dense(i, base)
+            .GlobalSet => vm.store_known(i, base)
             _ => false
         }
         if !went { break }
-        pc = if i.op is .JumpFalse | .JumpDefined { i.imm.to_u32().to_u64() - 1 } else { pc + 1 }
+        pc = if i.op == .NewArray { pc + 2 } else if i.op is .JumpFalse | .JumpTrue | .JumpDefined { i.imm.to_u32().to_u64() - 1 } else { pc + 1 }
     }
     vm.frames[last].pc = pc.to_u32()
+}
+/// NewArray for `...rest` and the ArrayPush after it, if what is left of a dense array goes in as it is.
+@inline
+priv fn Vm.new_rest(mut vm: Vm, i: Ins, push: Ins, base: u64) -> bool {
+    if i.c != 0 || push.op != .ArrayPush || push.imm != 1 || push.a != i.a || vm.heap.wants_collect() { return false }
+    let b = base + push.b.to_u64()
+    let it = vm.stack[b]
+    if !vm.stack[b + 1].is_int() || vm.class_of(it) != .Array || vm.heap.objs[it.id().to_u64()].flags & OF_SLOW != 0 { return false }
+    let from = vm.heap.objs[it.id().to_u64()].data.to_u64()
+    let at = vm.stack[b + 1].as_int().to_u32().to_u64()
+    let end = vm.heap.arrays[from].len()
+    // A long one has to count its steps.
+    if at > end || end - at > 64 { return false }
+    for v in vm.heap.arrays[from][at..end] { if v == HOLE { return false } }
+    let r = try vm.heap.add_array(vm.protos.array, vm.heap.arrays[from][at..end].to_vec())
+    let .Ok(rest) = r else { return false }
+    vm.stack[base + i.a.to_u64()] = rest
+    vm.stack[b + 1] = Value.int(end.to_i32())
+    true
+}
+// SetElem and GlobalSet, where window would not stop for them.
+@inline
+priv fn Vm.store_dense(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let o = vm.stack[base + i.a.to_u64()]
+    let k = vm.stack[base + i.b.to_u64()]
+    if vm.class_of(o) != .Array || !k.is_int() || vm.heap.objs[o.id().to_u64()].flags & OF_SLOW != 0 { return false }
+    let items = vm.heap.objs[o.id().to_u64()].data.to_u64()
+    let n = k.as_int().to_u32().to_u64()
+    if n >= vm.heap.arrays[items].len() || vm.heap.arrays[items][n] == HOLE { return false }
+    vm.heap.arrays[items][n] = vm.stack[base + i.c.to_u64()]
+    true
+}
+@inline
+priv fn Vm.store_known(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let site = vm.sites[i.imm.to_u32().to_u64()]
+    let o = vm.global_object.id().to_u64()
+    if site.shape != vm.heap.objs[o].shape { return vm.store_script(i, base) }
+    vm.heap.objs[o].slots[site.slot.to_u64()] = vm.stack[base + i.a.to_u64()]
+    true
 }
 priv fn Vm.open_array(mut vm: Vm, i: Ins, base: u64) -> bool {
     let source = vm.stack[base + i.b.to_u64()]

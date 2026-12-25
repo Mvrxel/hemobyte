@@ -105,3 +105,79 @@ test "iterator helpers complete on VM halt without running guest cleanup" {
         assert vm.eval(b"!closed && h.next().done && h.return().done", "after", false)? == TRUE
     }
 }
+
+/// Random patterns over literals, some while the iterator methods of arrays are replaced or gain a return method.
+priv const SWAP_PATHS: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    // Patterns over array literals. way 0 lets the engine see the literal, 1 hides it in a function call.
+    const plain_iterator = Array.prototype[Symbol.iterator], steps = Object.getPrototypeOf([][Symbol.iterator]()), plain_next = steps.next;
+    function swaps(seed, way) {
+        const r = random(seed), log = [], list = [1, 'two', , 4, { n: 5 }], other = { get a() { log.push('get a'); return 6; }, set a(v) { log.push('set a ' + String(v)); }, b: 7 };
+        const hide = list => list;
+        let x = 'x', y = 'y', z = 'z', shared = 's';
+        const see = () => shared, frozen = Object.freeze([1, 2]);
+        const say = v => { log.push(typeof v == 'object' ? JSON.stringify(v) : String(v)); return v; };
+        const breaks = [
+            () => { Array.prototype[Symbol.iterator] = function () { log.push('iterator' + this.length); return Reflect.apply(plain_iterator, this, []); }; },
+            () => { Object.defineProperty(Array.prototype, Symbol.iterator, { get() { log.push('get iterator'); return plain_iterator; }, configurable: true }); },
+            () => { steps.next = function () { log.push('next'); return Reflect.apply(plain_next, this, []); }; },
+            () => { steps.return = function () { log.push('return ' + [...{ [Symbol.iterator]: () => ({ next: () => Reflect.apply(plain_next, this, []) }) }].map(String)); return {}; }; },
+            () => { Object.prototype.return = () => { log.push('inherited'); return r(2) ? {} : 1; }; },
+            () => { delete steps.return; }, () => { steps.next = plain_next; },
+        ];
+        const act = () => { if (r(9) == 0) breaks[r(breaks.length)](); return r(40); };
+        const target = { set later(v) { log.push('later ' + String(v)); act(); if (r(5) == 0) throw 'store'; } };
+        // Each pair does the same, the second with the literal hidden.
+        const forms = [
+            [() => { [x, y] = [y, x]; }, () => { [x, y] = hide([y, x]); }],
+            [(i, j) => { [list[i], list[j]] = [list[j], list[i]]; }, (i, j) => { [list[i], list[j]] = hide([list[j], list[i]]); }],
+            [() => { [x, , y = say('default')] = [say(1), say(2), undefined, say(4)]; }, () => { [x, , y = say('default')] = hide([say(1), say(2), undefined, say(4)]); }],
+            [() => { [x, ...y] = [z, y, x]; }, () => { [x, ...y] = hide([z, y, x]); }],
+            [() => { [x, y, z = act()] = [act(), y]; }, () => { [x, y, z = act()] = hide([act(), y]); }],
+            [() => { [target.later, x] = [y, act()]; }, () => { [target.later, x] = hide([y, act()]); }],
+            [() => { [other.a, other.b] = [other.b, other.a]; }, () => { [other.a, other.b] = hide([other.b, other.a]); }],
+            [() => { [shared, x] = [x, see()]; }, () => { [shared, x] = hide([x, see()]); }],
+            [() => { [frozen[0], x] = [9, frozen[1]]; }, () => { [frozen[0], x] = hide([9, frozen[1]]); }],
+            [() => { const [a, [b, c] = [3, 4], { length }] = [x, undefined, 'long']; say(a); say(b); say(c); say(length); }, () => { const [a, [b, c] = hide([3, 4]), { length }] = hide([x, undefined, 'long']); say(a); say(b); say(c); say(length); }],
+            [() => { let [a, b] = [say(x), () => a]; say(b()); }, () => { let [a, b] = hide([say(x), () => a]); say(b()); }],
+            [() => { var [] = [say(1)]; [] = [say(2)]; }, () => { var [] = hide([say(1)]); [] = hide([say(2)]); }],
+            [() => { say([x, y] = [1, 2]); }, () => { say([x, y] = hide([1, 2])); }],
+            [() => { [swaps.global, globalThis.swapped] = [x, y]; swapped = 1; [swapped, x] = [x, swapped]; say(swapped); }, () => { [swaps.global, globalThis.swapped] = hide([x, y]); swapped = 1; [swapped, x] = hide([x, swapped]); say(swapped); }],
+            [() => { const g = function* () { [x, y] = [yield 'a', yield 'b']; [z = yield 'c', target.later] = [undefined, 5]; }(); for (const s of g) { say(s); if (r(4) == 0) break; } }, () => { const g = function* () { [x, y] = hide([yield 'a', yield 'b']); [z = yield 'c', target.later] = hide([undefined, 5]); }(); for (const s of g) { say(s); if (r(4) == 0) break; } }],
+        ];
+        try {
+            if (r(3) == 0) breaks[r(breaks.length)]();
+            for (let turn = 0; turn < 8; turn++) {
+                const f = forms[r(forms.length)][way], i = r(6), j = r(6);
+                try { f(i, j); f(j, i); } catch (e) { log.push('threw ' + (e.name || e)); }
+                for (const v of [x, y, z, shared]) if (typeof v != 'object') say(v);
+            }
+        } finally {
+            Object.defineProperty(Array.prototype, Symbol.iterator, { value: plain_iterator, writable: true, configurable: true, enumerable: false });
+            steps.next = plain_next; delete steps.return; delete Object.prototype.return;
+        }
+        return log.concat(Array.from({ length: list.length }, (_, i) => i in list ? JSON.stringify(list[i]) : 'hole')).join(' ');
+    }
+    return seed => swaps(seed, 0) === swaps(seed, 1);
+})()"#
+
+test "a pattern over an array literal does what it does over the array" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let check = vm.eval(std.bytes.of_str(SWAP_PATHS), "paths", false)?
+        vm.root(check)
+        for i in 0..4u64 {
+            let n = Value.num(((seed * 4 + i) % 0x1_0000_0000).to_f64())
+            assert vm.call(check, UNDEF, [n])? == TRUE
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+    }
+}
