@@ -242,6 +242,20 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.box.run(script, {}), [2, 3])
         self.assertEqual(await Sandbox(LIBRARY, code_from_strings=False).run(script, {}), 'EvalError: code from strings is not allowed')
 
+    async def test_typescript_is_an_option(self):
+        script = 'type Row = { id: number };\nconst rows: Row[] = input as Row[];\nreturn rows.map((r): number => r.id!)'
+        box = Sandbox(LIBRARY, typescript=True)
+        self.assertEqual(await box.run(script, {}, [{'id': 1}, {'id': 2}]), [1, 2])
+        self.assertEqual(box.names('ask<Row>(input as Row)', ['ask']), {'tools': ['ask'], 'globals': []})
+        for of, source, message, line, column in (
+                (box, 'let a: any;\n enum B {}', "SyntaxError: TypeScript enum is not supported, use an object: const Color = { Red: 'red' }", 2, 2),
+                (box, 'let a: any =\n  null as any; a.b', "TypeError: cannot read property 'b' of null", 2, 17),
+                (self.box, script, "SyntaxError: expecting ';'", 1, 6)):
+            with self.assertRaises(ScriptError) as caught:
+                await of.run(source, {})
+            e = caught.exception
+            self.assertEqual((e.message, e.line, e.column), (message, line, column))
+
     async def test_runs_interleave_and_threads_have_their_own(self):
         script = 'globalThis.n = (globalThis.n ?? 0) + 1; await later(1); return [n, input]'
         out = await asyncio.gather(*(self.box.run(script, {'later': later}, i) for i in range(20)))

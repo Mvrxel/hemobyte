@@ -257,6 +257,28 @@ static void code_from_strings(void) {
     }
 }
 
+static void typescript(void) {
+    const char source[] = "interface User { id: number }\nexport default (u: User): number => u.id! + 1";
+    const char task[] = "{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"import { type B, one } from './b'; export const run = (x: B): number => x + one\","
+        "\"b\":\"export type B = number; export const one = 1 as const\"}}";
+    hbc_Profile p = hb_default_profile();
+    CHECK(!p.typescript && !hb_native_profile().typescript);
+    failed_at(hb_start_with_profile(BYTES(source), BYTES("null"), BYTES("[]"), &p), "\"SyntaxError: 'interface' is a reserved identifier\"", 1, 1);
+    p.typescript = true;
+    uint64_t h = hb_start_with_profile(BYTES(source), BYTES("{\"id\":1}"), BYTES("[]"), &p);
+    expect(h, hbc_Kind_Done, "", "2");
+    CHECK(hb_release(h));
+    hbc_Preparation prep = hb_prepare_task_with_profile(BYTES(task), BYTES("[]"), &p);
+    h = hb_start_prepared(prep.program, BYTES("2"));
+    expect(h, hbc_Kind_Done, "", "3");
+    CHECK(hb_release(h) && hb_release_program(prep.program));
+    failed_at(hb_start_with_profile(BYTES("let a: 1 | 2 = 1;\n  enum B {}"), BYTES("null"), BYTES("[]"), &p),
+              "\"SyntaxError: TypeScript enum is not supported, use an object: const Color = { Red: 'red' }\"", 2, 3);
+    h = hb_names(BYTES("const x: Foo = ask<Bar>(1); fetch(x as Baz)"), BYTES("[\"ask\"]"), &p);
+    expect(h, hbc_Kind_Done, "", "{\"tools\":[\"ask\"],\"globals\":[\"fetch\"]}");
+    CHECK(hb_release(h));
+}
+
 static void modules(void) {
     /* The static dependency runs before dispatch; the dynamic one loads after a reply. */
     uint8_t task[] = "{\"entry\":\"app/main\",\"export\":\"quote\",\"modules\":{"
@@ -1763,6 +1785,7 @@ int main(void) {
     names();
     code_from_strings();
     details();
+    typescript();
     out_of_memory();
     modules();
     required_tools();

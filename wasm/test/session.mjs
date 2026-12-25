@@ -164,6 +164,15 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         same([await other.run(source, { checkpoint: waits.checkpoint }), sent], [[1, 7], [7]]);
     },
 
+    async 'cells may have types'() {
+        const sandbox = new Sandbox({ typescript: true }), session = sandbox.session();
+        await session.run('interface User { name: string }\nconst first = <T,>(list: T[]): T => list[0]; let user: User = first<User>([{ name: "Ann" }])');
+        same(await session.run('type Name = User["name"]; (user as User).name satisfies Name'), 'Ann');
+        await session.run('let user: string = "Bo"');
+        same(await sandbox.session({ saved: session.save() }).run('user!'), 'Bo');
+        await fails(new Sandbox().session().run('let user: string'), { code: 'script', kind: 'SyntaxError' });
+    },
+
     async 'a saved session goes on in another sandbox'() {
         const sent = [], tools = { find: async id => (sent.push(id), await sleep(1), { id }) };
         const session = new Sandbox().session({ tools, seed: 3 });

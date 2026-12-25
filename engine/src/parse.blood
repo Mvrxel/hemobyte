@@ -14,8 +14,9 @@ pub struct Parser {
     assigns: u32               // assignments parsed so far; a change means the text between had one
     last_await: u32 = NO_ID     // in this function, including parameters before an arrow is recognized
     depth: u32, label_run: u64
-    cover: u32                 // where a pending object literal needs to become a pattern: at `=` in `{a = 1}`, or after the value of a second __proto__
-    strict: bool, module: bool, no_in: bool, in_loop: bool, in_switch: bool
+    cover: u32                 // where something pending needs to become a pattern or parameter: at `=` in `{a = 1}`, after the value of a second __proto__, or at a type
+    strict: bool, module: bool, typescript: bool, in_loop: bool, in_switch: bool
+    within: Within = OPEN, links: u64
     class_depth: u32, private_refs: Vec<u32>
     // Where this function's latest yield or await expression is, and its latest use of `await` as a name.
     // Arrow parameters belong to the function around them, and only `=>` shows that they are parameters.
@@ -271,13 +272,14 @@ fn Parser.implicit(mut p: Parser, kind: Nk, name: u32, at: u32) -> u32 {
 // Program
 
 /// What source text is. A strict script runs as if it began with "use strict". The top level of a script that awaits is
-/// that of an async function, but declares globals like any script. For cells and what they return see agent_cells.blood.
+/// that of an async function, but declares globals like any script. For cells and what they return see agent_cells.blood. In TypeScript, Tree.src has
+/// spaces in the place of types.
 @derive(Copy)
-pub struct Goal { module: bool = false, strict: bool = false, awaits: bool = false, cell: bool = false, returns: bool = false }
+pub struct Goal { module: bool = false, strict: bool = false, awaits: bool = false, cell: bool = false, returns: bool = false, typescript: bool = false }
 
-pub fn parse(move src: Vec<u8>, module: bool) -> Tree fails { Diag } {
+pub fn parse(move src: Vec<u8>, module: bool, typescript: bool = false) -> Tree fails { Diag } {
     let fuel = std.u64.MAX
-    parse_program(move src, Goal { module }, NO_ID, std.u64.MAX, 200u32, .None, mut fuel)?
+    parse_program(move src, Goal { module, typescript }, NO_ID, std.u64.MAX, 200u32, .None, mut fuel)?
 }
 
 /// A Function constructor supplies the byte offset of its generated `)` instead of NO_ID.
@@ -293,7 +295,7 @@ fn parse_program(move src: Vec<u8>, goal: Goal, params_end: u32, room: u64, call
         tree: Tree { nodes: Vec.with_capacity(size / 8u64), lists: Vec.with_capacity(size / 16u64), funs: [], scopes: [], binds: Vec.with_capacity(size / 64u64), texts: [], nums: [], src: [], room, cell: goal.cell }
         refs: Vec.with_capacity(size / 16u64), stack: Vec.with_capacity(16u64), labels: [], index: Map.new<u64, u32>()
         scope: NO_ID, fun: 0u32, assigns: 0u32, depth: nesting_taken(calls, MAX_NESTING), label_run: 0u64, cover: NO_ID
-        strict: module || goal.strict, module, no_in: false, in_loop: false, in_switch: false, class_depth: 0u32, private_refs: []
+        strict: module || goal.strict, module, typescript: goal.typescript, links: if goal.typescript { TYPED_LINKS } else { LINKS }, in_loop: false, in_switch: false, class_depth: 0u32, private_refs: []
         suspended: NO_ID, await_name: NO_ID, start: NO_ID, hoists: [], fuel, returns: goal.returns
     }
     p.tree.funs.push(Fun {
@@ -346,7 +348,7 @@ fn Parser.directives(mut p: Parser) -> bool fails { Diag } {
         let t = p.tok
         p.advance()?
         // On the next line, `(` or `+` still continues the expression.
-        if !p.ends_statement() || precedence(p.tok.kind) != 0u8 || (p.tok.kind is .LParen | .LBracket | .Dot | .QDot | .Template | .Question | .Comma) { break }
+        if !p.ends_statement() || p.tok.kind != .Ident && precedence(p.tok.kind) != 0u8 || (p.tok.kind is .LParen | .LBracket | .Dot | .QDot | .Template | .Question | .Comma) { break }
         if (t.flags & TF_OCTAL) != 0u8 && octal == NO_ID { octal = t.start }
         if (t.flags & TF_ESCAPED) == 0u8 && t.end - t.start == 12u32 && p.lex.src[t.start.to_u64() + 1u64..t.end.to_u64() - 1u64] == b"use strict" { p.strict = true; found = true }
         if p.at(.Semi) { p.advance()? }
@@ -373,8 +375,11 @@ fn Parser.item(mut p: Parser) -> u32 fails { Diag } {
         }
         .KExport => p.module_declaration()?
         .Ident => {
-            if p.at_word(T_LET) && p.starts_binding()? { return p.declaration(.Ident)? }
-            if p.at_word(T_ASYNC) && p.async_function()? { return p.function_declaration(true)? }
+            if p.tok.val <= T_ASYNC {
+                if p.at_word(T_LET) && p.starts_binding()? { return p.declaration(.Ident)? }
+                if p.at_word(T_ASYNC) && p.async_function()? { return p.function_declaration(true)? }
+            }
+            if p.typescript && p.type_statement()? is .Some(id) { return id }
             if p.at_using()? {
                 let scope = p.tree.scopes[p.scope.to_u64()].kind
                 if scope == .Switch { fail p.fail_at(p.tok.start, "using declaration is not allowed in this context") }
@@ -418,11 +423,12 @@ fn Parser.variables(mut p: Parser, op: Tok) -> u32 fails { Diag } {
         // A lexical name is uninitialized inside its own initializer.
         p.initialize(first, NO_ID)
         let init = NO_ID
+        if !p.at(.Assign) && (p.tok.kind is .Colon | .Bang) { p.skip_annotation()? }
         if p.accept(.Assign)? {
             init = p.assignment()?
             p.settle()?
             p.name_function(init, target)
-        } else if !(p.no_in && (p.at(.KIn) || p.at_word(T_OF))) {
+        } else if !(p.within.no_in && (p.at(.KIn) || p.at_word(T_OF))) {
             if p.get(target).kind != .Ident { fail p.fail_at(p.tok.start, "expecting '='") }
             if op == .KConst { fail p.fail_at(p.tok.start, "missing initializer for const variable") }
         }
@@ -683,6 +689,7 @@ fn Parser.try_statement(mut p: Parser) -> u32 fails { Diag } {
             let kind: Bk = if p.at(.Ident) { .CatchParam } else { .Let }
             param = p.binding(kind)?
             p.initialize(first, p.prev_end)
+            if !p.at(.RParen) { p.skip_annotation()? }
             p.expect(.RParen, ")")?
         }
         let b = p.block()?
@@ -707,7 +714,11 @@ fn Parser.switch_statement(mut p: Parser) -> u32 fails { Diag } {
     while !p.at(.RBrace) {
         let start = p.tok.start
         let check = NO_ID
-        if p.accept(.KCase)? { check = p.expression()? }
+        if p.accept(.KCase)? {
+            if p.typescript { p.within = Within { colons: 1u8 } }
+            check = p.expression()?
+            p.within = OPEN
+        }
         else if p.accept(.KDefault)? {
             if has_default { fail p.fail_at(start, "duplicate default") }
             has_default = true
@@ -756,13 +767,13 @@ fn Parser.for_statement(mut p: Parser) -> u32 fails { Diag } {
     }
     let declared = using || p.at(.KVar) || p.at(.KConst) || p.at_word(T_LET) && p.starts_binding()?
     let first = p.tree.binds.len()
-    p.no_in = true
+    p.within = Within { no_in: true }
     let word = p.tok.kind
     if using { init = p.using()? }
     else if declared { init = p.variables(word)? }
     else if is_await && p.at_word(T_ASYNC) && p.next_is(T_OF)? { init = p.name_node(T_ASYNC, p.tok.start); p.advance()? }
     else if !p.at(.Semi) { init = p.sequence()? }
-    p.no_in = false
+    p.within = OPEN
     let is_of = p.at_word(T_OF)
     if init != NO_ID && (is_of || p.at(.KIn)) {
         if is_await && !is_of { fail p.fail_at(p.tok.start, "'for await' loop should be used with 'of'") }

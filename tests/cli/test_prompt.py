@@ -147,6 +147,25 @@ class CommandLine(unittest.TestCase):
         self.check('plain.mjs', out='undefined\n')
         self.check('--script', 'plain.mjs', out='object\n')
 
+    def test_typescript(self):
+        (self.cwd / 'lib.ts').write_text('export type N = number; export const n: N = 3;')
+        main = 'import { n, type N } from "./lib.ts"; const f = (a?: N): N => a! + 1; print(f(n as N));'
+        for name in ('main.ts', 'main.mts'):
+            (self.cwd / name).write_text(main)
+            self.check(name, out='4\n')
+        (self.cwd / 'main.js').write_text(main)
+        self.check('--typescript', 'main.js', out='4\n')
+        self.check('main.js', code=1, err=f"SyntaxError: expecting '}}'\n    at {self.cwd.resolve()}/main.js:1:18\n")
+        self.check('--typescript', '-e', 'let a: number = 1; print(a)', out='1\n')
+        (self.cwd / 'plain.mts').write_text('print(typeof this);')
+        self.check('plain.mts', out='undefined\n')
+        self.check(Path(__file__).with_name('types.mts'), out=(
+            '[1,50,2,2,1,2,2,1,4,2,"small 2","big 3",true,7,3,"case",true,true,false,true,"true,false",4,5,1,"f","g",3,1,0,'
+            '3,6,true,true,"gt",true,true,3,-2,false,"number",false,false,true,true,false,true,"s",false,0,1,"l0","l1",1,2,'
+            '3,"q","z",26,1,13,"i2",13,2,12,6,7,8,9,10,11,12,1,2,3,4,1,2,"called",true,2,"t12",1,4,5,2,12,"w","x",8,1,1,1,'
+            '2,3,2,3,0.5,0.5,"g",3,4,3,1,0]'
+            '\n'))
+
     def test_options(self):
         (self.cwd / 'first.js').write_text('var early = 1;')
         self.check('-I', 'first.js', '-e', 'print(early)', out='1\n')

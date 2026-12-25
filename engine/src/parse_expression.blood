@@ -22,7 +22,11 @@ fn Parser.sequence(mut p: Parser) -> u32 fails { Diag } {
 /// Report a pending `{a = 1}` or `{__proto__: a, __proto__: b}` once the expression around it can no longer become a pattern.
 fn Parser.settle(p: Parser) fails { Diag } {
     if p.cover == NO_ID { return }
-    fail p.fail_at(p.cover, if p.lex.src[p.cover.to_u64()] == '=' { "invalid assignment syntax" } else { "duplicate __proto__ property name" })
+    fail p.fail_at(p.cover, match p.lex.src[p.cover.to_u64()] {
+        '=' => "invalid assignment syntax"
+        ' ' => "unexpected type outside of parameters"
+        _ => "duplicate __proto__ property name"
+    })
 }
 
 fn assign_op(k: Tok) -> bool {
@@ -123,35 +127,36 @@ fn Parser.conditional(mut p: Parser) -> u32 fails { Diag } {
     if !p.at(.Question) || p.is_arrow(p.get(c)) { return c }
     p.settle()?
     p.advance()?
-    let was = p.no_in
-    p.no_in = false
+    let was = p.within
+    p.within = OPEN
+    if p.typescript {
+        if p.ends_optional() { p.within = was; return c }
+        p.within.colons = std.num.min(was.colons, 254u8) + 1u8
+    }
     let before = p.assigns
     let a = p.assignment()?
-    p.no_in = was
+    p.within = was
     p.expect(.Colon, ":")?
     let b = p.assignment()?
     p.settle()?
     p.full(.Cond, .Eof, if p.assigns != before { NF_LATER } else { 0u16 }, at, c, a, b, NO_ID)
 }
 
-/// Binding strength of a binary operator, 0 for anything else.
-fn precedence(k: Tok) -> u8 {
-    match k {
-        .QQ => 1u8
-        .PipePipe => 2u8
-        .AmpAmp => 3u8
-        .Pipe => 4u8
-        .Caret => 5u8
-        .Amp => 6u8
-        .EqEq | .Ne | .EqEqEq | .NeEq => 7u8
-        .Lt | .Gt | .Le | .Ge | .KInstanceof | .KIn => 8u8
-        .Shl | .Sar | .Shr => 9u8
-        .Plus | .Minus => 10u8
-        .Star | .Slash | .Percent => 11u8
-        .StarStar => 12u8
-        _ => 0u8
-    }
+/// Binding strengths of the binary operators, 0 for anything else.
+fn precedences() -> [u8; 128] {
+    let t: [u8; 128] = [0; 128]
+    for (k, p) in [
+        (Tok.QQ, 1u8), (Tok.PipePipe, 2), (Tok.AmpAmp, 3), (Tok.Pipe, 4), (Tok.Caret, 5), (Tok.Amp, 6)
+        (Tok.EqEq, 7), (Tok.Ne, 7), (Tok.EqEqEq, 7), (Tok.NeEq, 7)
+        (Tok.Lt, 8), (Tok.Gt, 8), (Tok.Le, 8), (Tok.Ge, 8), (Tok.KInstanceof, 8), (Tok.KIn, 8)
+        (Tok.Ident, 8)     // `as` and `satisfies`, see Parser.binary
+        (Tok.Shl, 9), (Tok.Sar, 9), (Tok.Shr, 9), (Tok.Plus, 10), (Tok.Minus, 10), (Tok.Star, 11), (Tok.Slash, 11), (Tok.Percent, 11), (Tok.StarStar, 12)
+    ] { t[k.tag()] = p }
+    t
 }
+const PRECEDENCES: [u8; 128] = precedences()
+@inline(always)
+fn precedence(k: Tok) -> u8 { PRECEDENCES[k.tag() & 127u64] }
 
 fn Parser.binary(mut p: Parser, min: u8) -> u32 fails { Diag } {
     let left = NO_ID
@@ -159,7 +164,7 @@ fn Parser.binary(mut p: Parser, min: u8) -> u32 fails { Diag } {
         let at = p.tok.start
         let name = p.private_name(p.tok)
         p.advance()?
-        if !p.at(.KIn) || min >= 8u8 || p.no_in || p.class_depth == 0u32 { fail p.unexpected() }
+        if !p.at(.KIn) || min >= 8u8 || p.within.no_in || p.class_depth == 0u32 { fail p.unexpected() }
         p.advance()?
         let right = p.binary(8u8)?
         left = p.node(.PrivateIn, at, name, right)
@@ -167,7 +172,11 @@ fn Parser.binary(mut p: Parser, min: u8) -> u32 fails { Diag } {
     loop {
         let op = p.tok.kind
         let prec = precedence(op)
-        if prec <= min || op == .KIn && p.no_in { return left }
+        if prec <= min { return left }
+        if prec == 8u8 {
+            if op == .KIn && p.within.no_in { return left }
+            if op == .Ident { if p.typescript && p.skip_as(left)? { continue }; return left }
+        }
         p.settle()?
         let l = p.get(left)
         if p.is_arrow(l) { return left }
@@ -265,14 +274,14 @@ fn Parser.update_target(mut p: Parser, e: u32) fails { Diag } {
 /// Calls, member access and optional chains.
 fn Parser.postfix(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
-    let is_async = at == p.start && p.at_word(T_ASYNC)
-    let m = p.mark()
+    let async_at: Option<Mark> = if at == p.start && p.at_word(T_ASYNC) { .Some(p.mark()) } else { .None }
     let e = if p.at(.KNew) { p.new_expression()? } else { p.primary()? }
-    if !(p.tok.kind is .Dot | .QDot | .LBracket | .LParen | .Template) || p.is_arrow(p.get(e)) { return e }
-    p.links(at, m, is_async, e)?
+    if !p.at_link() || p.is_arrow(p.get(e)) { return e }
+    p.links(at, async_at, e)?
 }
+/// `async_at`: the first operand is the word `async` where an arrow function can start.
 @inline(never)
-fn Parser.links(mut p: Parser, at: u32, m: Mark, is_async: bool, first: u32) -> u32 fails { Diag } {
+fn Parser.links(mut p: Parser, at: u32, async_at: Option<Mark>, first: u32) -> u32 fails { Diag } {
     let e = first
     let chain = false
     loop {
@@ -282,6 +291,7 @@ fn Parser.links(mut p: Parser, at: u32, m: Mark, is_async: bool, first: u32) -> 
             chain = true
             p.settle()?
             p.advance()?
+            if p.typescript && (p.tok.kind is .Lt | .Shl) { let _ = p.skip_call_types(false)? }
             if !(p.at(.LBracket) || p.at(.LParen) || p.at(.Template)) { e = p.member_name(e, link, dot)?; continue }
         }
         match p.tok.kind {
@@ -293,7 +303,8 @@ fn Parser.links(mut p: Parser, at: u32, m: Mark, is_async: bool, first: u32) -> 
                 let paren = p.tok
                 let mark = p.stack.len()
                 let flags = p.arguments()?
-                if is_async && p.at(.Arrow) && p.get(e).kind == .Ident && (paren.flags & TF_NL) == 0u8 {
+                if p.typescript && p.at(.Colon) && async_at.is_some() { p.skip_return_type(false)? }
+                if async_at is .Some(m) && p.at(.Arrow) && p.get(e).kind == .Ident && (paren.flags & TF_NL) == 0u8 {
                     if (flags & NF_SHORTHAND) != 0u16 { fail p.fail_at(paren.start, "rest element must be the last one") }
                     for i in mark..p.stack.len() { p.to_param(p.stack[i])? }
                     p.cover = NO_ID
@@ -315,7 +326,7 @@ fn Parser.links(mut p: Parser, at: u32, m: Mark, is_async: bool, first: u32) -> 
                 let t = p.template(true)?
                 e = p.node(.Tagged, at, e, t)
             }
-            _ => break
+            _ => { if !p.typescript || !p.skip_link(async_at.is_some())? { break } }
         }
     }
     if chain { p.node(.Chain, at, e, NO_ID) } else { e }
@@ -332,10 +343,10 @@ fn Parser.index(mut p: Parser, object: u32, link: u16) -> u32 fails { Diag } {
     let at = p.tok.start
     p.advance()?
     let before = p.assigns
-    let was = p.no_in
-    p.no_in = false
+    let was = p.within
+    p.within = OPEN
     let i = p.expression()?
-    p.no_in = was
+    p.within = was
     p.expect(.RBracket, "]")?
     p.reads_one(object, true)
     p.full(.Index, .Eof, link | (if p.assigns != before { NF_LATER } else { 0u16 }), at, object, i, NO_ID, NO_ID)
@@ -364,8 +375,8 @@ fn is_keyword(k: Tok) -> bool {
 /// Parenthesized arguments, left on the stack. Returns NF_SPREAD, NF_LATER, and NF_SHORTHAND for a comma after a spread.
 fn Parser.arguments(mut p: Parser) -> u16 fails { Diag } {
     let flags = 0u16
-    let was = p.no_in
-    p.no_in = false
+    let was = p.within
+    p.within = OPEN
     p.advance()?
     let before = p.assigns
     while !p.at(.RParen) {
@@ -375,11 +386,11 @@ fn Parser.arguments(mut p: Parser) -> u16 fails { Diag } {
         if spread { flags = flags | NF_SPREAD; v = p.node(.Spread, start, v, NO_ID) }
         p.stack.push(v)
         if p.at(.RParen) { break }
-        p.expect(.Comma, ",")?
+        if !p.accept(.Comma)? { p.typed_item(start)?; if p.at(.RParen) { break }; p.expect(.Comma, ",")? }
         if spread { flags = flags | NF_SHORTHAND }
     }
     p.advance()?
-    p.no_in = was
+    p.within = was
     if p.assigns != before { flags = flags | NF_LATER }
     flags
 }
@@ -406,7 +417,7 @@ fn Parser.new_expression(mut p: Parser) -> u32 fails { Diag } {
             .LBracket => { callee = p.index(callee, 0u16)? }
             .Template => { p.call_receiver(callee); let t = p.template(true)?; callee = p.node(.Tagged, at, callee, t) }
             .QDot => { fail p.fail_at(p.tok.start, "new keyword cannot be used with an optional chain") }
-            _ => break
+            _ => { if !p.typescript || !p.skip_link(false)? { break } }
         }
     }
     let mark = p.stack.len()

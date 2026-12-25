@@ -329,6 +329,15 @@ p.code_from_strings = false;
 
 `eval`, `Function`, the constructors of async and generator functions and `ShadowRealm.prototype.evaluate` then throw an `EvalError`, however the script gets hold of them. The source that you pass is all that runs. The flag is true by default, and a prepared program keeps it for every run. `Sandbox('build/libhemobyte.so', code_from_strings=False)` sets it in Python. Hosts that embed the engine in Blood set `code_from_strings` in `hb.Limits`.
 
+## Run TypeScript
+
+```c
+hbc_Profile p = hb_default_profile();
+p.typescript = true;
+```
+
+The parser then skips types in every source that you pass, also in those for `hb_names`, and runs the rest. It does not check them. Errors keep the line and column of the source as you passed it. The flag is false by default, and a prepared program keeps it for every run. `Sandbox('build/libhemobyte.so', typescript=True)` sets it in Python. Hosts that embed the engine in Blood set `typescript` in `hb.Limits`. The [npm package](../../wasm/README.md#run-typescript) lists what is refused, such as `enum`.
+
 ## Build for WebAssembly
 
 The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. The package cuts it in two, and a host of your own can take the whole one, `build/linked.wasm`. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 40 and an `hbc_Event` 32.

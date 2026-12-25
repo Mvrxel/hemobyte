@@ -24,7 +24,7 @@ const LIMITS = {
     checkpointBytes: [14, 8 * 2 ** 20, 2 ** 30],
 };
 // The place of each flag, in bytes, with its default.
-const FLAGS = { exactIntegers: [72, false], codeFromStrings: [104, true] };
+const FLAGS = { exactIntegers: [72, false], codeFromStrings: [104, true], typescript: [105, false] };
 const FAILURES = {
     steps: 'step limit reached',
     memory: 'out of memory',

@@ -8,12 +8,13 @@ fn Parser.class_expression(mut p: Parser) -> u32 fails { Diag } { p.class_defini
 /// Class(name, heritage, elements, count). An inferred name does not introduce a binding.
 fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) -> u32 fails { Diag } {
     p.enter()?
+    if p.typescript && p.at_text("abstract") { p.erase(p.tok.start, p.tok.end); p.advance()? }
     let at = if decorators == NO_ID { p.tok.start } else { p.get(decorators).at }
     let strict = p.strict
     p.strict = true
     p.expect(.KClass, "class")?
     let name_at = p.tok.start
-    let name = if p.at(.Ident) { p.identifier()? } else { NO_ID }
+    let name = if p.at(.Ident) && !(p.typescript && p.at_text("implements")) { p.identifier()? } else { NO_ID }
     let outer = NO_ID
     let target = NO_ID
     if declaration {
@@ -25,6 +26,7 @@ fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) ->
     let inner = if name == NO_ID { NO_ID } else { p.add_bind(scope, name, .Const, name_at) }
     let base = NO_ID
     let ctor_flags = CF_CTOR
+    if !p.at(.LBrace) { p.skip_generics()? }
     if p.accept(.KExtends)? {
         base = p.postfix()?
         p.settle()?
@@ -34,6 +36,7 @@ fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) ->
         }
         ctor_flags = ctor_flags | CF_DERIVED
     }
+    if !p.at(.LBrace) { p.skip_heritage()? }
     p.expect(.LBrace, "{")?
     p.class_depth += 1u32
     let refs = p.private_refs.len()
@@ -48,12 +51,15 @@ fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) ->
     let static_home = NO_ID
     while !p.at(.RBrace) {
         if p.accept(.Semi)? { continue }
+        if p.typescript { if p.skip_class_member()? { continue }; p.skip_modifiers(true)? }
         let start = p.tok.start
         let attrs = if p.at(.At) { p.decorators()? } else { NO_ID }
+        if p.typescript { p.skip_modifiers(false)? }
         let flags = 0u16
         if p.at_word(T_STATIC) && p.is_modifier()? {
             p.advance()?
             flags = NF_STATIC
+            if p.typescript { p.skip_modifiers(false)? }
             if p.at(.LBrace) {
                 if attrs != NO_ID { fail p.fail_at(start, "cannot decorate a static block") }
                 statics = p.class_field(statics, start, flags, NO_ID, NO_ID)?
@@ -81,7 +87,7 @@ fn Parser.class_definition(mut p: Parser, declaration: bool, decorators: u32) ->
         let prototype = text != NO_ID && text_is(p.lex.texts[text.to_u64()], "prototype")
         let is_static = (flags & NF_STATIC) != 0u16
         if is_static && prototype || !is_static && constructor && f != 0u32 { fail p.fail_at(p.tok.start, "invalid method name") }
-        let field = f == 0u32 && !p.at(.LParen)
+        let field = f == 0u32 && !p.at(.LParen) && !(p.typescript && p.at_typed_method()?)
         if auto && !field { fail p.fail_at(start, "accessor requires a field") }
         let brand = NO_ID
         if p.get(key).op == .Private && (!field || auto) {
@@ -209,12 +215,13 @@ fn Parser.class_field(mut p: Parser, init: u32, at: u32, flags: u16, key: u32, n
         p.function_body(value, NO_ID, false)?
         p.close()
     } else {
+        if !p.at(.Assign) { p.skip_field_type(name)? }
         if p.accept(.Assign)? {
-            let was = p.no_in
-            p.no_in = false
+            let was = p.within
+            p.within = OPEN
             value = p.assignment()?
             p.settle()?
-            p.no_in = was
+            p.within = was
             if name != NO_ID { p.name_value(value, name) }
         }
         p.semicolon()?

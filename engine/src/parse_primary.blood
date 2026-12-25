@@ -65,7 +65,7 @@ fn Parser.primary_other(mut p: Parser) -> u32 fails { Diag } {
             p.advance()?
             p.name_node(t.val, at)
         }
-        _ => { fail p.unexpected() }
+        _ => p.type_operand()?
     }
 }
 
@@ -101,9 +101,9 @@ fn Parser.super_expression(mut p: Parser) -> u32 fails { Diag } {
 fn Parser.parenthesized(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
     let m = p.mark()
-    let was = p.no_in
+    let was = p.within
     let starts = at == p.start
-    p.no_in = false
+    p.within = OPEN
     p.advance()?
     // Set by what only a parameter list may contain: nothing at all, a rest element or a trailing comma.
     let only_params = p.at(.RParen)
@@ -114,16 +114,18 @@ fn Parser.parenthesized(mut p: Parser) -> u32 fails { Diag } {
             let s = p.node(.Spread, start, v, NO_ID)
             p.stack.push(s)
             only_params = true
+            if !p.at(.RParen) { p.typed_item(start)? }
             break
         }
         let v = p.assignment()?
         p.stack.push(v)
         if p.at(.RParen) { break }
-        p.expect(.Comma, ",")?
+        if !p.accept(.Comma)? { p.typed_item(start)?; if p.at(.RParen) { break }; p.expect(.Comma, ",")? }
         only_params = p.at(.RParen)
     }
     p.expect(.RParen, ")")?
-    p.no_in = was
+    p.within = was
+    if starts && p.at(.Colon) && p.typescript { p.skip_return_type(only_params)? }
     if starts && p.at(.Arrow) {
         for i in m.stack..p.stack.len() { p.to_param(p.stack[i])? }
         p.cover = NO_ID
@@ -141,8 +143,8 @@ fn Parser.parenthesized(mut p: Parser) -> u32 fails { Diag } {
 
 fn Parser.array_literal(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
-    let was = p.no_in
-    p.no_in = false
+    let was = p.within
+    p.within = OPEN
     p.advance()?
     let mark = p.stack.len()
     let flags = 0u16
@@ -163,7 +165,7 @@ fn Parser.array_literal(mut p: Parser) -> u32 fails { Diag } {
         if spread { flags = flags | NF_SHORTHAND }
     }
     p.advance()?
-    p.no_in = was
+    p.within = was
     let count = p.since(mark)
     let list = p.seal(mark)
     p.full(.Array, .Eof, flags, at, list, count, NO_ID, NO_ID)
@@ -171,8 +173,8 @@ fn Parser.array_literal(mut p: Parser) -> u32 fails { Diag } {
 
 fn Parser.object_literal(mut p: Parser) -> u32 fails { Diag } {
     let at = p.tok.start
-    let was = p.no_in
-    p.no_in = false
+    let was = p.within
+    p.within = OPEN
     p.advance()?
     let mark = p.stack.len()
     let flags = 0u16
@@ -197,7 +199,7 @@ fn Parser.object_literal(mut p: Parser) -> u32 fails { Diag } {
         if spread { flags = flags | NF_SHORTHAND }
     }
     p.advance()?
-    p.no_in = was
+    p.within = was
     let count = p.since(mark)
     let list = p.seal(mark)
     p.full(.Object, .Eof, flags, at, list, count, NO_ID, NO_ID)
@@ -206,7 +208,7 @@ fn Parser.object_literal(mut p: Parser) -> u32 fails { Diag } {
 /// Whether the current get, set, async or static is a modifier: a property name or `*` follows it.
 fn Parser.is_modifier(mut p: Parser) -> bool fails { Diag } {
     let next = p.peek()?
-    !(next.kind is .Comma | .Colon | .LParen | .RBrace | .Assign | .Semi | .Eof)
+    !(next.kind is .Comma | .Colon | .LParen | .RBrace | .Assign | .Semi | .Eof) && !(p.typescript && (next.kind is .Lt | .Question | .Bang))
 }
 
 /// Read a method's modifiers. Returns its function flags, 0 for a plain name.
@@ -234,19 +236,19 @@ fn Parser.object_property(mut p: Parser) -> u32 fails { Diag } {
     let t = p.tok
     let flags = if p.at(.LBracket) { NF_COMPUTED } else { 0u16 }
     let key = p.property_key()?
-    if f != 0u32 || p.at(.LParen) {
-        let name = p.method_text(f, p.key_text(key, flags))
-        let id = p.function(f | (if (f & (CF_GETTER | CF_SETTER)) == 0u32 { CF_METHOD } else { 0u32 }), name, start)?
-        let value = p.node(.Func, start, id, NO_ID)
-        flags = flags | (if (f & CF_GETTER) != 0u32 { NF_GET } else if (f & CF_SETTER) != 0u32 { NF_SET } else { NF_METHOD })
-        return p.full(.Prop, .Eof, flags, start, key, value, NO_ID, NO_ID)
-    }
-    if p.accept(.Colon)? {
+    if f == 0u32 && p.accept(.Colon)? {
         let value = p.assignment()?
         if flags == 0u16 {
             if p.get(key).kind == .Str && text_is(p.lex.texts[p.get(key).a.to_u64()], "__proto__") { flags = NF_PROTO }
             else { let name = p.key_text(key, flags); p.name_value(value, name) }
         }
+        return p.full(.Prop, .Eof, flags, start, key, value, NO_ID, NO_ID)
+    }
+    if f != 0u32 || p.at(.LParen) || p.at(.Lt) && p.typescript {
+        let name = p.method_text(f, p.key_text(key, flags))
+        let id = p.function(f | (if (f & (CF_GETTER | CF_SETTER)) == 0u32 { CF_METHOD } else { 0u32 }), name, start)?
+        let value = p.node(.Func, start, id, NO_ID)
+        flags = flags | (if (f & CF_GETTER) != 0u32 { NF_GET } else if (f & CF_SETTER) != 0u32 { NF_SET } else { NF_METHOD })
         return p.full(.Prop, .Eof, flags, start, key, value, NO_ID, NO_ID)
     }
     if t.kind != .Ident { fail p.fail_at(p.tok.start, "expecting ':'") }
@@ -269,14 +271,14 @@ fn Parser.property_key(mut p: Parser) -> u32 fails { Diag } {
     let t = p.tok
     if t.kind == .LBracket {
         p.advance()?
-        let was = p.no_in
-        p.no_in = false
+        let was = p.within
+        p.within = OPEN
         let outer = p.cover
         p.cover = NO_ID
         let e = p.assignment()?
         p.settle()?
         p.cover = outer
-        p.no_in = was
+        p.within = was
         p.expect(.RBracket, "]")?
         return e
     }
@@ -309,8 +311,8 @@ fn Parser.method_text(mut p: Parser, f: u32, name: u32) -> u32 {
 fn Parser.template(mut p: Parser, tagged: bool) -> u32 fails { Diag } {
     let at = p.tok.start
     let mark = p.stack.len()
-    let was = p.no_in
-    p.no_in = false
+    let was = p.within
+    p.within = OPEN
     loop {
         let t = p.tok
         let bad = (t.flags & TF_BAD_COOKED) != 0u8
@@ -324,7 +326,7 @@ fn Parser.template(mut p: Parser, tagged: bool) -> u32 fails { Diag } {
         if !p.at(.RBrace) { fail p.fail_at(p.tok.start, "expected '}' after template expression") }
         p.tok = p.lex.template_next()?
     }
-    p.no_in = was
+    p.within = was
     let count = p.since(mark)
     let list = p.seal(mark)
     p.node(.Template, at, list, count)

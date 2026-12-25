@@ -292,6 +292,27 @@ await sandbox.run('return eval(input)', { input: '1 + 1' });
 
 Without the option a script can build more code while it runs. With it, `eval`, `Function`, the constructors of async and generator functions and `ShadowRealm.prototype.evaluate` throw an `EvalError`, however the script gets hold of them. Then the source that you logged or that somebody approved is all that runs. It protects nothing by itself: a script can still call every tool that you give it.
 
+## Run TypeScript
+
+```js
+const sandbox = new Sandbox({ typescript: true });
+await sandbox.run('const users: User[] = await find<User>(input as string); return users.length', { input: 'Ann', tools });
+```
+
+**The sandbox skips the types and runs the rest. It does not check them.** A script with a wrong type runs like the JavaScript that is left without it. Error messages keep the line and column of the source that you passed, and `names` accepts types too. The option is off by default.
+
+Some of TypeScript is code and not a type. The sandbox refuses it with a `SyntaxError` that says what to write instead:
+
+| Refused | Instead |
+|---|---|
+| `enum Color { Red }` | `const Color = { Red: 'red' }` |
+| `namespace A { export const b = 1 }` | An object or a module. A namespace with only types is skipped |
+| `constructor(private a: A) {}` | A field, and `this.a = a` in the constructor |
+| `<T>value` | `value as T` |
+| `import a = require('b')` | `import a from 'b'` |
+
+Decorators on parameters and JSX do not work either. Text that a script passes to `eval` or `Function` has to be JavaScript.
+
 ## Languages, time zones and currencies
 
 **`Intl`, `Temporal` and the locale methods work in every language and time zone, and a script does nothing special for them.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`.

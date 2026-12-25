@@ -1,0 +1,873 @@
+/// Parser: TypeScript. With Goal.typescript the parser moves past types and writes spaces over them. What is left is
+/// JavaScript in which every token has kept its place. Syntax with a meaning at run time, such as enum, is refused.
+///
+/// The hooks in the other files are where JavaScript has no way on, so they cost ordinary source nothing.
+namespace hb
+
+const ENUM: str = "TypeScript enum is not supported, use an object: const Color = { Red: 'red' }"
+const NAMESPACE: str = "TypeScript namespace with values is not supported, use an object or a module"
+const PROPERTY: str = "TypeScript parameter property is not supported, declare a field and assign it in the constructor"
+const ASSERTION: str = "TypeScript <T>value is not supported, use: value as T"
+const IMPORT_EQUALS: str = "TypeScript import = is not supported, use: import name from 'module'"
+const EXPORT_EQUALS: str = "TypeScript export = is not supported, use: export default value"
+
+/// What brackets around an expression put aside. In the head of a `for`, `in` is no operator. `colons` counts the `:` that
+/// open conditionals and `case` still wait for, because there `(a): b => c` need not be an arrow function.
+@derive(Copy)
+struct Within { no_in: bool = false, colons: u8 = 0u8 }
+const OPEN: Within = Within {}
+
+/// The tokens that continue an operand, a bit for each: calls, members and templates, and in TypeScript also `!`, `<` and `<<`.
+const LINKS: u64 = links(false)
+const TYPED_LINKS: u64 = links(true)
+fn links(typescript: bool) -> u64 {
+    let set = 0u64
+    for k in [Tok.Dot, Tok.QDot, Tok.LBracket, Tok.LParen, Tok.Template] { set |= 1u64 << k.tag() }
+    if typescript { for k in [Tok.Bang, Tok.Lt, Tok.Shl] { set |= 1u64 << k.tag() } }
+    set
+}
+@inline(always) fn Parser.at_link(p: Parser) -> bool {
+    let k = p.tok.kind.tag()
+    k < 64u64 && ((p.links >> k) & 1u64) != 0u64
+}
+
+// Reading ahead
+
+/// Where the parser was before tokens that it may have to read again.
+@derive(Copy)
+struct Place { tok: Token, prev_end: u32, depth: u32 }
+fn Parser.place(p: Parser) -> Place { Place { tok: p.tok, prev_end: p.prev_end, depth: p.depth } }
+fn Parser.back(mut p: Parser, to: Place) {
+    p.tok = to.tok
+    p.prev_end = to.prev_end
+    p.depth = to.depth
+    p.lex.seek(to.tok.end)
+}
+/// Go back after reading ahead for types. That costs compile fuel, because nested attempts read the same text again.
+fn Parser.give_up(mut p: Parser, to: Place) fails { Diag } {
+    let read = (std.num.max(p.tok.end, to.tok.start) - to.tok.start).to_u64()
+    p.back(to)
+    if read > p.fuel { fail Diag { kind: .Steps, msg: "interrupted", at: p.tok.start } }
+    p.fuel -= read
+    // An attempt may have ended because memory did.
+    p.check_room()?
+}
+
+/// The current token is this word, spelled without escapes.
+fn Parser.at_text(p: Parser, word: str) -> bool { p.is_text(p.tok, word) }
+fn Parser.is_text(p: Parser, t: Token, word: str) -> bool { t.kind == .Ident && (t.flags & TF_ESCAPED) == 0u8 && text_is(p.lex.texts[t.val.to_u64()], word) }
+fn is_name(k: Tok) -> bool { k == .Ident || is_keyword(k) }
+
+fn Parser.expect_name(mut p: Parser, what: str) fails { Diag } { if !p.accept(.Ident)? { fail p.fail_at(p.tok.start, "$what expected") } }
+
+/// Overwrite a piece of the source with white space of the same length. Line ends and tabs stay.
+fn Parser.erase(mut p: Parser, from: u32, to: u32) { p.erase_with(from, to, ' ') }
+/// Its first byte becomes `first`: a semicolon where the next line would otherwise continue the one before.
+fn Parser.erase_with(mut p: Parser, from: u32, to: u32, first: u8) {
+    // No white space takes four bytes, and columns count characters. Such a type stays, which only toString shows.
+    for i in from..to { if p.lex.src[i.to_u64()] >= 0xf0 { return } }
+    let i = from.to_u64()
+    let end = to.to_u64()
+    while i < end {
+        let b = p.lex.src[i]
+        if b < 0x80 { if b > ' ' { p.lex.src[i] = ' ' }; i += 1u64; continue }
+        if b < 0xe0 { p.lex.src[i] = 0xc2; p.lex.src[i + 1u64] = 0xa0; i += 2u64; continue }
+        if !(b == 0xe2 && p.lex.src[i + 1u64] == 0x80 && (p.lex.src[i + 2u64] & 0xfe) == 0xa8) {
+            p.lex.src[i] = 0xe2; p.lex.src[i + 1u64] = 0x80; p.lex.src[i + 2u64] = 0x82
+        }
+        i += 3u64
+    }
+    if from < to { p.lex.src[from.to_u64()] = first }
+}
+
+/// Move past the current token, or if it opens brackets or a template, past everything up to the end of that.
+/// Returns whether it ended an operand, after which `/` divides.
+fn Parser.skip_group(mut p: Parser) -> bool fails { Diag } {
+    let open: Vec<bool> = []       // true for `${`
+    loop {
+        let t = p.tok
+        let operand = t.kind is .Ident | .Num | .BigInt | .Str | .Regex | .Private | .KThis | .KSuper | .KNull | .KTrue | .KFalse
+        match t.kind {
+            .Eof => { fail p.fail_at(t.start, "unexpected end of a type") }
+            .LBrace | .LParen | .LBracket => open.push(false)
+            .Template => if (t.flags & TF_TAIL) == 0u8 { open.push(true) } else { operand = true }
+            .RBrace if open.len() > 0u64 && open[open.len() - 1u64] => {
+                p.tok = p.lex.template_next()?
+                if (p.tok.flags & TF_TAIL) != 0u8 { open.truncate(open.len() - 1u64); operand = true }
+            }
+            .RBrace | .RParen | .RBracket => {
+                if open.is_empty() { fail p.unexpected() }
+                open.truncate(open.len() - 1u64)
+                operand = true
+            }
+            _ => {}
+        }
+        p.advance()?
+        if !operand && (p.tok.kind is .Slash | .SlashAssign) {
+            p.lex.seek(p.tok.start)
+            let flags = p.tok.flags
+            p.tok = p.lex.next(true)?
+            p.tok.flags = p.tok.flags | flags
+        }
+        if open.is_empty() { return operand }
+    }
+}
+
+// Types
+
+fn Parser.skip_type(mut p: Parser) fails { Diag } { p.skip_type_in(false)? }
+/// `narrow`: in the part of a conditional type after `extends`, where another `extends` belongs to an `infer`.
+fn Parser.skip_type_in(mut p: Parser, narrow: bool) fails { Diag } {
+    p.enter()?
+    if p.tok.kind is .Pipe | .Amp { p.advance()? }
+    let conditional = false
+    loop {
+        conditional = p.skip_operand(narrow)?
+        if conditional || !(p.tok.kind is .Pipe | .Amp) { break }
+        p.advance()?
+    }
+    if !conditional && !narrow && p.at(.KExtends) && !p.newline() {
+        p.advance()?
+        p.skip_type_in(true)?
+        conditional = true
+    }
+    if conditional {
+        p.expect(.Question, "?")?
+        p.skip_type()?
+        p.expect(.Colon, ":")?
+        p.skip_type()?
+    }
+    p.depth -= 1u32
+}
+
+/// Returns whether it was `infer U extends A` in front of a `?`, where the `extends` belongs to a conditional type.
+fn Parser.skip_operand(mut p: Parser, narrow: bool) -> bool fails { Diag } {
+    while p.at_text("keyof") || p.at_text("unique") || p.at_text("readonly") { p.advance()? }
+    if p.at_text("infer") {
+        p.advance()?
+        p.expect_name("type name")?
+        if !p.accept(.KExtends)? { return false }
+        p.skip_type_in(true)?
+        return !narrow && p.at(.Question)
+    }
+    p.skip_primary()?
+    while p.at(.LBracket) && !p.newline() {
+        p.advance()?
+        if !p.at(.RBracket) { p.skip_type()? }
+        p.expect(.RBracket, "]")?
+    }
+    false
+}
+
+fn Parser.skip_primary(mut p: Parser) fails { Diag } {
+    match p.tok.kind {
+        .LParen => {
+            if p.at_function_type()? { return p.skip_function_type()? }
+            p.advance()?
+            p.skip_type()?
+            p.expect(.RParen, ")")?
+        }
+        .Lt | .Shl => p.skip_function_type()?
+        .KNew => { p.advance()?; p.skip_function_type()? }
+        .LBracket => p.skip_tuple()?
+        .LBrace => p.skip_object_type()?
+        .Num | .BigInt | .Str | .KTrue | .KFalse | .KNull | .KVoid => p.advance()?
+        .Minus => {
+            p.advance()?
+            if !(p.tok.kind is .Num | .BigInt) { fail p.fail_at(p.tok.start, "type expected") }
+            p.advance()?
+        }
+        .Template => loop {
+            let last = (p.tok.flags & TF_TAIL) != 0u8
+            p.advance()?
+            if last { break }
+            p.skip_type()?
+            if !p.at(.RBrace) { fail p.fail_at(p.tok.start, "expected '}' after template expression") }
+            p.tok = p.lex.template_next()?
+        }
+        .KImport => p.skip_import_type()?
+        .KTypeof => {
+            p.advance()?
+            if p.at(.KImport) { return p.skip_import_type()? }
+            p.skip_type_name()?
+        }
+        .Ident | .KThis => {
+            let next = p.peek()?
+            if p.at_text("abstract") && next.kind == .KNew { p.advance()?; p.advance()?; return p.skip_function_type()? }
+            // `asserts x` and `asserts x is T`
+            if p.at_text("asserts") && (next.flags & TF_NL) == 0u8 && (next.kind == .KThis || next.kind == .Ident && !p.is_text(next, "is")) { p.advance()? }
+            // A type with a name of its own takes no arguments, so `x as number < y` compares. `this` has no members either.
+            if p.at(.KThis) || p.at_type_word() && p.peek()?.kind != .Dot { p.advance()? } else { p.skip_type_name()? }
+            if p.at_text("is") && !p.newline() { p.advance()?; p.skip_type()? }
+        }
+        _ => { fail p.fail_at(p.tok.start, "type expected") }
+    }
+}
+
+fn Parser.at_type_word(p: Parser) -> bool {
+    p.at(.Ident) && (p.spelling(p.tok) is "any" | "unknown" | "never" | "number" | "string" | "boolean" | "object" | "bigint" | "symbol" | "undefined")
+}
+/// `a.b.C<T>`
+fn Parser.skip_type_name(mut p: Parser) fails { Diag } {
+    if !is_name(p.tok.kind) { fail p.fail_at(p.tok.start, "type expected") }
+    p.advance()?
+    p.skip_type_members()?
+}
+/// `import('module').C<T>`
+fn Parser.skip_import_type(mut p: Parser) fails { Diag } {
+    p.advance()?
+    if !p.at(.LParen) { fail p.fail_at(p.tok.start, "expecting '('") }
+    let _ = p.skip_group()?
+    p.skip_type_members()?
+}
+fn Parser.skip_type_members(mut p: Parser) fails { Diag } {
+    while p.accept(.Dot)? {
+        if !is_name(p.tok.kind) && !p.at(.Private) { fail p.fail_at(p.tok.start, "type expected") }
+        p.advance()?
+    }
+    if (p.tok.kind is .Lt | .Shl) && !p.newline() { p.skip_type_args()? }
+}
+
+fn Parser.skip_type_args(mut p: Parser) fails { Diag } {
+    p.open_angle()?
+    loop { p.skip_type()?; if !p.accept(.Comma)? { break } }
+    p.close_angle()?
+}
+/// `<T, const U extends V = W>`
+fn Parser.skip_type_params(mut p: Parser) fails { Diag } {
+    p.open_angle()?
+    loop {
+        while (p.tok.kind is .KConst | .KIn) || p.at_text("out") && p.peek()?.kind == .Ident { p.advance()? }
+        p.expect_name("type name")?
+        if p.accept(.KExtends)? { p.skip_type()? }
+        if p.accept(.Assign)? { p.skip_type()? }
+        if !p.accept(.Comma)? || p.at(.Gt) { break }
+    }
+    p.close_angle()?
+}
+fn Parser.open_angle(mut p: Parser) fails { Diag } {
+    if p.at(.Shl) { return p.split()? }
+    p.expect(.Lt, "<")?
+}
+/// The scanner reads the end of `A<B<C>>` as one operator, and `>=` where a default value follows.
+fn Parser.close_angle(mut p: Parser) fails { Diag } {
+    if p.tok.kind is .Ge | .Sar | .SarAssign | .Shr | .ShrAssign { return p.split()? }
+    p.expect(.Gt, ">")?
+}
+/// Move past the first character of an operator.
+fn Parser.split(mut p: Parser) fails { Diag } {
+    p.tok.end = p.tok.start + 1u32
+    p.lex.seek(p.tok.end)
+    p.advance()?
+}
+
+/// Parameters of a type, or of a function without a body. They have no default values.
+fn Parser.skip_params(mut p: Parser) fails { Diag } {
+    p.expect(.LParen, "(")?
+    while !p.at(.RParen) {
+        let _ = p.accept(.Ellipsis)?
+        if p.tok.kind is .LBrace | .LBracket { let _ = p.skip_group()? }
+        else if p.tok.kind is .Ident | .KThis { p.advance()? }
+        else { fail p.fail_at(p.tok.start, "parameter name expected") }
+        let _ = p.accept(.Question)?
+        if p.accept(.Colon)? { p.skip_type()? }
+        if !p.accept(.Comma)? { break }
+    }
+    p.expect(.RParen, ")")?
+}
+/// `<T>(a: A) => B`
+fn Parser.skip_function_type(mut p: Parser) fails { Diag } {
+    if p.tok.kind is .Lt | .Shl { p.skip_type_params()? }
+    p.skip_params()?
+    p.expect(.Arrow, "=>")?
+    p.skip_type()?
+}
+/// Whether `(` starts parameters here, or only groups a type.
+fn Parser.at_function_type(mut p: Parser) -> bool fails { Diag } {
+    let from = p.place()
+    let found = p.starts_params() catch { _ => false }
+    p.give_up(from)?
+    found
+}
+fn Parser.starts_params(mut p: Parser) -> bool fails { Diag } {
+    p.advance()?
+    if p.tok.kind is .RParen | .Ellipsis { return true }
+    if !(p.tok.kind is .LBrace | .LBracket | .Ident | .KThis) { return false }
+    let _ = p.skip_group()?
+    if p.tok.kind is .Colon | .Comma | .Question | .Assign { return true }
+    p.accept(.RParen)? && p.at(.Arrow)
+}
+
+/// `[A, B?, ...C[]]` or with labels `[a: A, b?: B]`
+fn Parser.skip_tuple(mut p: Parser) fails { Diag } {
+    p.advance()?
+    while !p.at(.RBracket) {
+        let _ = p.accept(.Ellipsis)?
+        if is_name(p.tok.kind) {
+            let from = p.place()
+            p.advance()?
+            let _ = p.accept(.Question)?
+            if !p.accept(.Colon)? { p.back(from) }
+        }
+        p.skip_type()?
+        let _ = p.accept(.Question)?
+        if !p.accept(.Comma)? { break }
+    }
+    p.expect(.RBracket, "]")?
+}
+
+fn Parser.skip_object_type(mut p: Parser) fails { Diag } {
+    p.expect(.LBrace, "{")?
+    if p.skip_mapped_type()? { return }
+    while !p.at(.RBrace) {
+        let _ = p.skip_member()?
+        if !p.accept(.Semi)? && !p.accept(.Comma)? && !p.ends_statement() { fail p.fail_at(p.tok.start, "expecting ';'") }
+    }
+    p.advance()?
+}
+/// `{ -readonly [K in T as U]?: V }`, from after the brace.
+fn Parser.skip_mapped_type(mut p: Parser) -> bool fails { Diag } {
+    let from = p.place()
+    if p.tok.kind is .Plus | .Minus { p.advance()? }
+    if p.at_text("readonly") { p.advance()? }
+    if !p.accept(.LBracket)? || !p.accept(.Ident)? || !p.accept(.KIn)? { p.back(from); return false }
+    p.skip_type()?
+    if p.at_text("as") { p.advance()?; p.skip_type()? }
+    p.expect(.RBracket, "]")?
+    if p.tok.kind is .Plus | .Minus { p.advance()? }
+    let _ = p.accept(.Question)?
+    if p.accept(.Colon)? { p.skip_type()? }
+    let _ = p.accept(.Semi)? || p.accept(.Comma)?
+    p.expect(.RBrace, "}")?
+    true
+}
+
+/// A member of an object type, an interface or a class, where it has no body. Returns whether it takes parameters.
+fn Parser.skip_member(mut p: Parser) -> bool fails { Diag } {
+    let _ = p.skip_words()?
+    let _ = p.accept(.Star)?
+    // An index signature or a computed name.
+    if p.at(.LBracket) { let _ = p.skip_group()? }
+    else if is_name(p.tok.kind) || (p.tok.kind is .Num | .BigInt | .Str | .Private) { p.advance()? }
+    else if !(p.tok.kind is .LParen | .Lt | .Shl) { fail p.fail_at(p.tok.start, "invalid property name") }
+    if p.tok.kind is .Question | .Bang { p.advance()? }
+    if p.tok.kind is .Lt | .Shl { p.skip_type_params()? }
+    let call = p.at(.LParen)
+    if call { p.skip_params()? }
+    if p.accept(.Colon)? { p.skip_type()? }
+    call
+}
+/// Move past the words in front of a member's name. Returns whether `declare` or `abstract` is one of them.
+fn Parser.skip_words(mut p: Parser) -> bool fails { Diag } {
+    let erased = false
+    while p.at_modifier()? {
+        if p.at_text("declare") || p.at_text("abstract") { erased = true }
+        let accessor = p.at_text("get") || p.at_text("set")
+        p.advance()?
+        if accessor { break }
+    }
+    erased
+}
+/// Whether a word in front of a member's name is here. At the end of a line most of them are names.
+fn Parser.at_modifier(mut p: Parser) -> bool fails { Diag } {
+    if !p.at(.Ident) || (p.tok.flags & TF_ESCAPED) != 0u8 { return false }
+    let word = p.spelling(p.tok)
+    if word is "get" | "set" | "static" { return names_member(p.peek()?.kind) }
+    (word is "readonly" | "async" | "public" | "private" | "protected" | "abstract" | "override" | "declare" | "accessor") && p.before_member()?
+}
+fn names_member(k: Tok) -> bool { is_name(k) || (k is .Num | .BigInt | .Str | .Private | .LBracket | .Star) }
+/// Whether the name of a member follows the current token on its line.
+fn Parser.before_member(mut p: Parser) -> bool fails { Diag } {
+    let next = p.peek()?
+    (next.flags & TF_NL) == 0u8 && names_member(next.kind)
+}
+
+// Where types follow names and parameters
+
+/// `: T` after a name or after parameters, with the `?` or `!` in front of it.
+@inline(never)
+fn Parser.skip_annotation(mut p: Parser) fails { Diag } {
+    if !p.typescript { return }
+    let from = p.tok.start
+    if (p.tok.kind is .Question | .Bang) && !p.newline() { p.advance()? }
+    if p.accept(.Colon)? { p.skip_type()? }
+    if p.tok.start != from { p.erase(from, p.prev_end) }
+}
+
+/// The type of a field that may have no value. Then `get`, `set`, `static` and `accessor` would take the next line for their member.
+@inline(never)
+fn Parser.skip_field_type(mut p: Parser, name: u32) fails { Diag } {
+    if !p.typescript { return }
+    let from = p.tok.start
+    p.skip_annotation()?
+    if p.tok.start == from || p.at(.Assign) || !p.newline() || name == NO_ID { return }
+    for w in ["get", "set", "static", "accessor"] { if text_is(p.lex.texts[name.to_u64()], w) { p.lex.src[from.to_u64()] = ';' } }
+}
+
+/// Type parameters where a function or class is declared.
+@inline(never)
+fn Parser.skip_generics(mut p: Parser) fails { Diag } {
+    if !p.typescript || !p.at(.Lt) { return }
+    let from = p.tok.start
+    p.skip_type_params()?
+    p.erase(from, p.prev_end)
+}
+
+/// A binding for a parameter failed: `this: T` before the others is no parameter.
+@cold
+fn Parser.skip_this(mut p: Parser, first: bool) -> bool fails { Diag } {
+    if !p.typescript { return false }
+    if p.at(.Ident) && (p.peek()?.kind is .Ident | .LBrace | .LBracket) { p.check_property(p.tok.val, p.tok.start)? }
+    if p.at(.At) { fail p.fail_at(p.tok.start, "TypeScript parameter decorator is not supported") }
+    if !first || !p.at(.KThis) { return false }
+    let from = p.tok.start
+    p.advance()?
+    if p.accept(.Colon)? { p.skip_type()? }
+    if !p.at(.RParen) { p.expect(.Comma, ",")? }
+    p.erase(from, p.prev_end)
+    true
+}
+fn Parser.check_property(p: Parser, name: u32, at: u32) fails { Diag } {
+    for w in ["public", "private", "protected", "readonly", "override"] { if text_is(p.lex.texts[name.to_u64()], w) { fail p.fail_at(at, PROPERTY) } }
+}
+/// The parameter on top of the stack is not the end of its element: a type follows.
+@inline(never)
+fn Parser.typed_param(mut p: Parser, start: u32) fails { Diag } {
+    if !p.typescript { return }
+    let e = p.stack[p.stack.len() - 1u64]
+    if (p.tok.kind is .Ident | .LBrace | .LBracket) && p.get(e).kind == .Ident { p.check_property(p.get(e).a, start)? }
+    p.skip_annotation()?
+    if !p.accept(.Assign)? { return }
+    let with_default = p.default_of(e, start)?
+    p.stack[p.stack.len() - 1u64] = with_default
+    p.initialize_param(with_default, p.prev_end, false)
+}
+
+/// The same for an expression in parentheses, which an arrow after them will turn into a parameter. Until then it is
+/// pending like the default value in `{a = 1}`.
+@inline(never)
+fn Parser.typed_item(mut p: Parser, start: u32) fails { Diag } {
+    if !p.typescript || !p.at(.Colon) { return }
+    let at = p.tok.start
+    p.skip_annotation()?
+    if p.at(.Assign) {
+        let last = p.stack.len() - 1u64
+        let m = p.mark()
+        // An object literal waits for this very `=` to become a pattern.
+        p.cover = NO_ID
+        let v = p.assign(start, m, p.stack[last])?
+        p.stack[last] = v
+    }
+    if p.cover == NO_ID { p.cover = at }
+}
+/// Whether the `?` that was just read marks an optional parameter: no expression can start after it.
+fn Parser.ends_optional(mut p: Parser) -> bool {
+    if !(p.tok.kind is .Colon | .Comma | .RParen) { return false }
+    let at = p.prev_end - 1u32
+    p.erase(at, p.prev_end)
+    p.cover = at
+    true
+}
+
+/// Move from the `:` after `(...)` to the `=>`, if an arrow function's return type is between them. `sure`: the
+/// parentheses can only hold parameters. Elsewhere `a ? (b) : c => d` needs the colon for itself.
+@inline(never)
+fn Parser.skip_return_type(mut p: Parser, sure: bool) fails { Diag } {
+    let from = p.place()
+    if sure || p.cover != NO_ID || p.within.colons == 0u8 {
+        p.advance()?
+        p.skip_type()?
+        if !p.at(.Arrow) { return p.give_up(from)? }
+    } else {
+        let arrow = try { p.advance()?; p.skip_type()?; p.at(.Arrow) } catch { _ => false }
+        if !arrow { return p.give_up(from)? }
+        let to = p.place()
+        let colons = p.colons_ahead() catch { _ => 0u32 }
+        if colons < p.within.colons.to_u32() { return p.give_up(from)? }
+        p.give_up(to)?
+    }
+    // No line may end between the parentheses and the arrow, so there the closing one moves to the end of the type.
+    let split = p.line_ends(from.prev_end, p.tok.start)
+    p.erase(from.tok.start, p.prev_end)
+    if split && p.lex.src[p.prev_end.to_u64() - 1u64] == ' ' {
+        p.lex.src[from.prev_end.to_u64() - 1u64] = ' '
+        p.lex.src[p.prev_end.to_u64() - 1u64] = ')'
+    }
+}
+/// Erase an arrow function's type parameters, up to its `(`. No line may end after `return` or `async`, so there the `(` moves
+/// to the start of what is erased.
+fn Parser.erase_arrow_generics(mut p: Parser, from: u32) {
+    let split = p.line_ends(from, p.tok.start)
+    p.erase(from, p.prev_end)
+    if split && p.lex.src[from.to_u64()] == ' ' {
+        p.lex.src[from.to_u64()] = '('
+        p.lex.src[p.tok.start.to_u64()] = ' '
+    }
+}
+fn Parser.line_ends(p: Parser, from: u32, to: u32) -> bool {
+    for b in p.lex.src[from.to_u64()..to.to_u64()] { if b == '\n' || b == '\r' { return true } }
+    false
+}
+/// How many more `:` there are in the expression from here than `?` before them.
+fn Parser.colons_ahead(mut p: Parser) -> u32 fails { Diag } {
+    let colons = 0u32
+    let questions = 0u32
+    loop {
+        let operand = p.skip_group()?
+        let k = p.tok.kind
+        if k is .RParen | .RBracket | .RBrace | .Comma | .Semi | .Eof { return colons }
+        let goes_on = k != .Ident && precedence(k) != 0u8 || assign_op(k) || (k is .Question | .Colon | .Arrow | .Dot | .QDot | .LParen | .LBracket | .Template)
+        if operand && p.newline() && !goes_on { return colons }
+        if k == .Question { questions += 1u32 }
+        if k == .Colon { if questions > 0u32 { questions -= 1u32 } else { colons += 1u32 } }
+    }
+}
+
+// Expressions
+
+/// Move past `as T` or `satisfies T` after an operand.
+@inline(never)
+fn Parser.skip_as(mut p: Parser, left: u32) -> bool fails { Diag } {
+    if p.newline() || !(p.at_text("as") || p.at_text("satisfies")) || p.is_arrow(p.get(left)) { return false }
+    p.settle()?
+    let from = p.tok.start
+    p.advance()?
+    if p.at(.KConst) { p.advance()? } else { p.skip_type()? }
+    // A type ends its line. Without it, these would continue the expression.
+    p.erase_with(from, p.prev_end, if p.newline() && (p.tok.kind is .LParen | .LBracket | .Template) { ';' } else { ' ' })
+    true
+}
+
+/// Move past `!` or type arguments after an operand.
+fn Parser.skip_link(mut p: Parser, is_async: bool) -> bool fails { Diag } {
+    if p.at(.Bang) && !p.newline() { p.erase(p.tok.start, p.tok.end); p.advance()?; return true }
+    (p.tok.kind is .Lt | .Shl) && p.skip_call_types(is_async)?
+}
+/// Whether `<` or `<<` starts type arguments after an operand, and then move past them. As in TypeScript, what follows the `>`
+/// decides between `f<T>(x)` and two comparisons. `is_async`: they may be the type parameters of an arrow function.
+@inline(never)
+fn Parser.skip_call_types(mut p: Parser, is_async: bool) -> bool fails { Diag } {
+    let from = p.place()
+    if is_async {
+        if (try p.skip_type_params()).is_ok() && p.at(.LParen) { p.erase_arrow_generics(from.tok.start); return true }
+        p.give_up(from)?
+    }
+    if (try p.skip_compared_types()).is_err() || !p.ends_type_args() { p.give_up(from)?; return false }
+    p.erase(from.tok.start, p.prev_end)
+    true
+}
+/// Type arguments that end with a `>` of their own, and not with a part of `>=` or `>>`.
+fn Parser.skip_compared_types(mut p: Parser) fails { Diag } {
+    p.open_angle()?
+    loop { p.skip_type()?; if !p.accept(.Comma)? { break } }
+    p.expect(.Gt, ">")?
+}
+fn Parser.ends_type_args(p: Parser) -> bool {
+    match p.tok.kind {
+        .LParen | .Template => true
+        .Lt | .Gt | .Plus | .Minus => false
+        .Ident => p.newline() || p.at_text("as") || p.at_text("satisfies")
+        .Num | .BigInt | .Str | .Private | .LBracket | .LBrace | .KFunction | .KClass | .KNew | .KThis | .KSuper | .KNull | .KTrue | .KFalse => p.newline()
+        .KImport | .KDelete | .KTypeof | .KVoid | .Bang | .Tilde | .PlusPlus | .MinusMinus | .At | .SlashAssign => p.newline()
+        _ => true
+    }
+}
+
+/// No operand starts here in JavaScript.
+@cold
+fn Parser.type_operand(mut p: Parser) -> u32 fails { Diag } {
+    if !p.typescript { fail p.unexpected() }
+    if p.at(.KEnum) { fail p.fail_at(p.tok.start, ENUM) }
+    if !p.at(.Lt) { fail p.unexpected() }
+    // `<T>(x: T) => x`
+    let at = p.tok.start
+    let starts = at == p.start
+    let from = p.place()
+    if starts && (try p.skip_type_params()).is_ok() && p.at(.LParen) {
+        p.erase_arrow_generics(at)
+        p.start = p.tok.start
+        let e = p.parenthesized()?
+        if p.is_arrow(p.get(e)) { return e }
+        fail p.fail_at(at, ASSERTION)
+    }
+    p.give_up(from)?
+    p.advance()?
+    if p.at(.KConst) || (try p.skip_type()).is_ok() { fail p.fail_at(at, ASSERTION) }
+    p.give_up(from)?
+    fail p.unexpected()
+}
+@cold
+fn Parser.no_name(p: Parser) -> Diag { p.fail_at(p.tok.start, if p.typescript && p.at(.KEnum) { ENUM } else { "variable name expected" }) }
+
+// Classes
+
+/// What stands between a class's name or heritage and its body.
+@inline(never)
+fn Parser.skip_heritage(mut p: Parser) fails { Diag } {
+    if !p.typescript { return }
+    let from = p.tok.start
+    if p.at(.Lt) { p.skip_type_args()? }
+    if p.at_text("implements") {
+        p.advance()?
+        loop { p.skip_type()?; if !p.accept(.Comma)? { break } }
+    }
+    if p.tok.start != from { p.erase(from, p.prev_end) }
+}
+
+/// Move past a member that only describes types: an index signature, one marked `declare` or `abstract`, or a method
+/// without a body, which is an overload.
+fn Parser.skip_class_member(mut p: Parser) -> bool fails { Diag } {
+    let from = p.place()
+    let erased = p.skip_words()?
+    if !erased && p.at(.LBracket) {
+        let bracket = p.place()
+        p.advance()?
+        erased = p.accept(.Ident)? && p.at(.Colon)
+        p.back(bracket)
+    }
+    if !erased && (p.tok.kind is .LParen | .Lt | .Shl) { p.give_up(from)?; return false }
+    let call = try p.skip_member()
+    if erased { let _ = call?; p.semicolon()? }
+    else {
+        if !(call is .Ok(true)) || p.at(.LBrace) || !p.ends_statement() { p.give_up(from)?; return false }
+        let _ = p.accept(.Semi)?
+    }
+    p.erase_with(from.tok.start, p.prev_end, if p.continues_member() { ';' } else { ' ' })
+    true
+}
+/// `public`, `readonly` and the like in front of a member. `first`: nothing else stands in front of it.
+fn Parser.skip_modifiers(mut p: Parser, first: bool) fails { Diag } {
+    while p.at(.Ident) && (p.spelling(p.tok) is "public" | "private" | "protected" | "override" | "readonly") && p.before_member()? {
+        let t = p.tok
+        p.advance()?
+        p.erase_with(t.start, t.end, if first && p.continues_member() { ';' } else { ' ' })
+    }
+}
+/// Without the word that stood before it, this token would continue the value of the field on the line above.
+fn Parser.continues_member(p: Parser) -> bool { p.tok.kind is .LBracket | .Star }
+/// `name?(` and `name<T>(` are methods like `name(`. The type parameters stay for `function`.
+fn Parser.at_typed_method(mut p: Parser) -> bool fails { Diag } {
+    if p.at(.Question) && (p.peek()?.kind is .LParen | .Lt) { p.erase(p.tok.start, p.tok.end); p.advance()?; return true }
+    p.at(.Lt)
+}
+
+// Declarations
+
+/// Past a declaration without a value, whose first token was at `from`.
+fn Parser.erased_statement(mut p: Parser, from: u32) -> u32 {
+    // The statement before it may have no semicolon, and what follows could continue that one.
+    let continues = p.tok.kind is .LParen | .LBracket | .Template | .Plus | .Minus | .Slash | .SlashAssign | .Lt
+    p.erase_with(from, p.prev_end, if continues { ';' } else { ' ' })
+    p.node(.Empty, from, NO_ID, NO_ID)
+}
+
+/// A statement that starts with a name, unless it is JavaScript.
+fn Parser.type_statement(mut p: Parser) -> Option<u32> fails { Diag } {
+    let from = p.tok
+    if p.at_text("abstract") && p.before_class()? {
+        p.erase(from.start, from.end)
+        p.advance()?
+        return .Some(p.class_declaration()?)
+    }
+    if !p.skip_declaration()? { return .None }
+    .Some(p.erased_statement(from.start))
+}
+fn Parser.before_class(mut p: Parser) -> bool fails { Diag } {
+    let next = p.peek()?
+    next.kind == .KClass && (next.flags & TF_NL) == 0u8
+}
+
+/// Move past `type`, `interface`, `declare` or `namespace` and what it declares. JavaScript never has two names on a line.
+fn Parser.skip_declaration(mut p: Parser) -> bool fails { Diag } {
+    let t = p.tok
+    if t.kind != .Ident || t.val <= T_ARGUMENTS || (t.flags & TF_ESCAPED) != 0u8 { return false }
+    let next = p.peek()?
+    if (next.flags & TF_NL) != 0u8 { return false }
+    match p.spelling(t) {
+        "type" if next.kind == .Ident => {
+            p.advance()?
+            p.advance()?
+            if p.at(.Lt) { p.skip_type_params()? }
+            p.expect(.Assign, "=")?
+            p.skip_type()?
+            p.semicolon()?
+        }
+        "interface" if next.kind == .Ident => {
+            p.advance()?
+            p.skip_class_head()?
+            p.skip_object_type()?
+        }
+        "declare" if next.kind is .Ident | .KConst | .KVar | .KFunction | .KClass | .KEnum => { p.advance()?; p.skip_declared()? }
+        "namespace" if next.kind == .Ident => p.skip_namespace()?
+        "module" if next.kind is .Ident | .Str => p.skip_namespace()?
+        _ => return false
+    }
+    true
+}
+/// The name, type parameters and heritage of an interface or a declared class.
+fn Parser.skip_class_head(mut p: Parser) fails { Diag } {
+    p.expect_name("type name")?
+    if p.at(.Lt) { p.skip_type_params()? }
+    while p.at(.KExtends) || p.at_text("implements") {
+        p.advance()?
+        loop {
+            p.skip_type()?
+            // A declared class can extend the result of a call.
+            while p.at(.LParen) { let _ = p.skip_group()?; p.skip_type_members()? }
+            if !p.accept(.Comma)? { break }
+        }
+    }
+}
+
+/// A namespace has no value if all that it declares are types.
+fn Parser.skip_namespace(mut p: Parser) fails { Diag } {
+    p.enter()?
+    let at = p.tok.start
+    p.advance()?
+    p.skip_namespace_name()?
+    p.expect(.LBrace, "{")?
+    while !p.at(.RBrace) {
+        if p.accept(.Semi)? { continue }
+        let _ = p.accept(.KExport)?
+        // `declare` promises a value that would have to be a property of the namespace.
+        if p.at_text("declare") || !p.skip_declaration()? { fail p.fail_at(at, NAMESPACE) }
+    }
+    p.advance()?
+    p.depth -= 1u32
+}
+fn Parser.skip_namespace_name(mut p: Parser) fails { Diag } {
+    if p.accept(.Str)? { return }
+    p.expect_name("name")?
+    while p.accept(.Dot)? { p.expect_name("name")? }
+}
+
+/// What follows `declare` has its values elsewhere.
+fn Parser.skip_declared(mut p: Parser) fails { Diag } {
+    if p.at_text("abstract") || p.at_text("async") { p.advance()? }
+    if p.accept(.KConst)? && !p.at(.KEnum) || p.accept(.KVar)? || p.at_word(T_LET) {
+        if p.at_word(T_LET) { p.advance()? }
+        loop {
+            if p.tok.kind is .LBrace | .LBracket { let _ = p.skip_group()? } else { p.expect_name("variable name")? }
+            let _ = p.accept(.Bang)?
+            if p.accept(.Colon)? { p.skip_type()? }
+            if p.at(.Assign) { while !p.ends_statement() && !p.at(.Comma) { let _ = p.skip_group()? } }
+            if !p.accept(.Comma)? { break }
+        }
+        return p.semicolon()?
+    }
+    if p.accept(.KFunction)? {
+        let _ = p.accept(.Star)?
+        p.expect_name("function name")?
+        p.skip_signature()?
+        return p.semicolon()?
+    }
+    if p.accept(.KClass)? { p.skip_class_head()? }
+    else if p.accept(.KEnum)? { p.expect_name("name")? }
+    else if p.at_text("namespace") || p.at_text("module") {
+        p.advance()?
+        p.skip_namespace_name()?
+        if !p.at(.LBrace) { return p.semicolon()? }
+    }
+    else if p.at_text("global") { p.advance()? }
+    else if (p.at_text("type") || p.at_text("interface")) && p.skip_declaration()? { return }
+    if !p.at(.LBrace) { fail p.fail_at(p.tok.start, "expecting '{'") }
+    let _ = p.skip_group()?
+}
+/// `<T>(a: A): B`
+fn Parser.skip_signature(mut p: Parser) fails { Diag } {
+    if p.at(.Lt) { p.skip_type_params()? }
+    p.skip_params()?
+    if p.accept(.Colon)? { p.skip_type()? }
+}
+/// Move past a function declaration without a body, which is an overload.
+fn Parser.skip_overload(mut p: Parser) -> bool fails { Diag } {
+    let from = p.place()
+    let read = try {
+        if p.at_word(T_ASYNC) { p.advance()? }
+        p.advance()?
+        let _ = p.accept(.Star)?
+        let _ = p.accept(.Ident)?
+        p.skip_signature()?
+    }
+    if read.is_err() || p.at(.LBrace) || !p.ends_statement() { p.give_up(from)?; return false }
+    let _ = p.accept(.Semi)?
+    true
+}
+
+// Modules
+
+/// After `import` or `export`, which was `t`: move past a declaration that only names types.
+fn Parser.type_module_item(mut p: Parser, t: Token) -> Option<u32> fails { Diag } {
+    let next = p.peek()?
+    let on_line = (next.flags & TF_NL) == 0u8
+    if t.kind == .KImport {
+        if p.at(.Ident) && next.kind == .Assign { fail p.fail_at(t.start, IMPORT_EQUALS) }
+        if !p.at_text("type") { return .None }
+        let only = next.kind is .Ident | .LBrace | .Star
+        if p.is_text(next, "from") {
+            // `import type from 'x'` gives a default export the name `type`.
+            let from = p.place()
+            p.advance()?
+            only = p.peek()?.kind is .Ident | .Assign
+            p.back(from)
+        }
+        if !only { return .None }
+        p.advance()?
+        while !(p.tok.kind is .Str | .Assign | .Eof) { let _ = p.skip_group()? }
+        if p.accept(.Assign)? { p.skip_type_name()?; if p.at(.LParen) { let _ = p.skip_group()? } }
+        else { p.skip_specifier()? }
+        p.semicolon()?
+        return .Some(p.erased_statement(t.start))
+    }
+    if p.at(.Assign) { fail p.fail_at(t.start, EXPORT_EQUALS) }
+    if p.at(.KImport) { fail p.fail_at(t.start, IMPORT_EQUALS) }
+    if p.at(.KEnum) { fail p.fail_at(p.tok.start, ENUM) }
+    if p.at(.KDefault) {
+        let from = p.place()
+        p.advance()?
+        if p.at_text("interface") && p.skip_declaration()? || p.at_overload()? { return .Some(p.erased_statement(t.start)) }
+        if p.at_text("abstract") && p.before_class()? { p.erase(p.tok.start, p.tok.end) }
+        p.back(from)
+        return .None
+    }
+    if p.at_overload()? { return .Some(p.erased_statement(t.start)) }
+    if p.at_text("abstract") && p.before_class()? {
+        p.erase(p.tok.start, p.tok.end)
+        p.advance()?
+        return .None
+    }
+    if p.at_text("type") && on_line && (next.kind is .LBrace | .Star) {
+        p.advance()?
+        let _ = p.skip_group()?
+        if p.at_text("as") { p.advance()?; p.advance()? }
+        if p.at_text("from") { p.advance()?; p.skip_specifier()? }
+        p.semicolon()?
+    } else if !p.skip_declaration()? { return .None }
+    .Some(p.erased_statement(t.start))
+}
+fn Parser.at_overload(mut p: Parser) -> bool fails { Diag } { (p.at(.KFunction) || p.at_word(T_ASYNC) && p.async_function()?) && p.skip_overload()? }
+fn Parser.skip_specifier(mut p: Parser) fails { Diag } {
+    p.expect(.Str, "string")?
+    if p.accept(.KWith)? { let _ = p.skip_group()? }
+}
+
+/// In a list of names to import or export, past the name `t`: if that was `type` in front of another name, move past that too.
+fn Parser.skip_type_entry(mut p: Parser, t: Token) -> bool fails { Diag } {
+    if !p.is_text(t, "type") { return false }
+    let only = p.at_module_name()
+    if p.at_text("as") {
+        // `type as` is a type called `as`, `type as x` renames a value, and `type as as x` renames a type.
+        let from = p.place()
+        p.advance()?
+        only = !p.at_module_name()
+        if p.at_text("as") { p.advance()?; only = p.at_module_name() }
+        p.back(from)
+    }
+    if !only { return false }
+    p.advance()?
+    if p.module_word("as")? { let _ = p.module_name()? }
+    if !p.accept(.Comma)? && !p.at(.RBrace) { fail p.fail_at(p.tok.start, "expecting '}'") }
+    p.erase(t.start, p.prev_end)
+    true
+}
+fn Parser.at_module_name(p: Parser) -> bool { p.at(.Str) || is_name(p.tok.kind) }

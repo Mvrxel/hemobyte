@@ -32,6 +32,11 @@ export interface SandboxOptions extends Limits {
      * throw an `EvalError` in the script. True by default.
      */
     codeFromStrings?: boolean;
+    /**
+     * Runs scripts with TypeScript's types, without checking them. What TypeScript turns into other code is a SyntaxError
+     * that says what to write instead: `enum`, `namespace` with values, parameter properties and `<T>value`. False by default.
+     */
+    typescript?: boolean;
     /** An idle WebAssembly instance whose memory is larger than this is replaced. 64 MiB by default. */
     keepBytes?: number;
     /** Another build of the engine, as a WebAssembly.Module. */

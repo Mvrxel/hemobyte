@@ -159,6 +159,19 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         await fails(new Sandbox().run('await later()', { tools: { later: never }, timeoutMs: 5 }), { code: 'timeout', kind: '' });
     },
 
+    async 'types are skipped on request'() {
+        const box = new Sandbox({ typescript: true }), script = 'type Row = { id: number };\nconst rows: Row[] = await find<Row>(input as string);\nreturn rows.map((r): number => r.id!)';
+        const tools = { find: async name => [{ id: name.length }, { id: 2 }] };
+        same(await box.run(script, { input: 'Ann', tools }), [3, 2]);
+        same(await box.names(script, { tools }), { tools: ['find'], globals: [] });
+        await fails(new Sandbox().run(script, { tools }), { name: 'ScriptError', message: /^SyntaxError/, line: 1, column: 6 });
+        await fails(box.run('let a: any;\n enum B {}'), { name: 'ScriptError', message: /^SyntaxError: TypeScript enum is not supported, use an object/, line: 2, column: 2 });
+        await fails(box.run('let a: any =\n  null as any; a.b'), { name: 'ScriptError', message: /^TypeError/, line: 2, column: 17 });
+        // It keeps no other setting of the run from its place.
+        await fails(new Sandbox({ typescript: true, codeFromStrings: false }).run("return eval('1')"), { name: 'ScriptError', message: /EvalError/ });
+        same(await new Sandbox({ typescript: true }).run("return eval('1')"), 1);
+    },
+
     async 'a tool can fail for the script or for the host'() {
         const box = new Sandbox();
         for (const later of [false, true]) {
