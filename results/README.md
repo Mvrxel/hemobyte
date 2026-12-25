@@ -1,5 +1,46 @@
 # Performance history
 
+## Code mode, third round: 1.69× through the C API, 1.81× through the Blood API
+
+**With a release build, no agent script is slower than the reference any more**, through the C API or through Blood. `9b03a21` takes 22% to 24% less time than `74fb465` in every host. Most of that comes from JSON, which now goes straight between a script's objects and the host's text.
+
+| Host | `74fb465` | `9b03a21` | Slower on | Peak memory |
+|---|---:|---:|---|---:|
+| C API as documented | 1.19× (1.16–1.20) | 1.53× (1.50–1.54) | `search`, `pivot` | 1.77× |
+| C API with LTO and a profile | 1.28× (1.26–1.30) | 1.69× (1.65–1.70) | none | 1.66× |
+| Blood API | 1.40× (1.37–1.42) | 1.81× (1.78–1.83) | none | 1.57× |
+
+The Blood host now passes text, as the C hosts do, so its row starts a new series. On the same engine a host that still passes trees reaches 1.42× (1.39–1.43), and each of its calls costs 9% to 11% more than before.
+
+Median µs, C API with LTO and a profile:
+
+| Step or script | Faster reference | `74fb465` | `9b03a21` |
+|---|---:|---:|---:|
+| A tool's reply, per kB | 7.63 | 10.31 | 3.14 |
+| A tool's arguments, per kB | 9.86 | 10.24 | 2.30 |
+| `JSON.parse`, per kB | 7.56 | 5.37 | 3.56 |
+| A synchronous call | 0.496 | 0.395 | 0.256 |
+| An awaited call | 1.150 | 0.880 | 0.745 |
+| `products` | 1,447 | 1,725 | 674 |
+| `orders` | 515 | 326 | 206 |
+| `pivot` | 2,436 | 2,896 | 2,436 |
+
+| Memory per VM, kB | Better reference | C API, `74fb465` | C API, `9b03a21` | Blood API, `9b03a21` |
+|---|---:|---:|---:|---:|
+| Waiting for a tool | 167.2 | 164.3 | 161.3 | 155.3 |
+| Holding a tool's reply | 266.9 | 290 | **272.8** | 265.2 |
+
+**All hosts now pass the 30 checks under limits**, where `74fb465` passed 23 and both references pass 29. The new ones are values that are not plain JSON, such as `undefined` and dates.
+
+What is left:
+
+- **The process needs more private memory than the reference's.** Leaving out the pages that a file backs, such as program code, the peak over the 12 scripts is 1.84× the smaller reference's through the C API and 1.74× through Blood. It was 2.20× and 2.11×. With LTO and a profile `products` takes 1.4 MiB, against 1.1 in QuickJS, and `pivot` 2.2 against 0.9.
+- **The first VM of a process** runs at 0.58× to 0.61× the reference's speed through the C API and at 0.93× through Blood.
+- **A regular expression that backtracks a lot** stops 11 to 17 ms after the host asks. QuickJS needs less than 0.2 ms.
+- **256 open runs** peak at 61 MiB in the C hosts, up from 56.
+
+[Raw samples](codemode-round3.json.gz) have 2 warmups and 15 interleaved timings per script and engine. `hb.9b03a21-trees` is the Blood host that passes trees. The held-out scripts have not run on this revision yet.
+
 ## Code mode, second round: 1.29× through the C API, 1.39× through the Blood API
 
 **A waiting VM now takes less memory than in QuickJS, and `logs` beats both references through every API.** `74fb465` adds BigInts, Maps, the host limits and two memory steps to `3853d12`. All builds were timed again in one session, with the [method](../docs/benchmark.md#code-mode-agents-scripts-through-the-embedding-api) of the first round.
@@ -104,7 +145,7 @@ Three workloads got slower without running more instructions, which points to wh
 | Interpreter, `shell.main` | 1.444× (1.434–1.449) | 1.452× (1.439–1.459) | 1.005 (0.999–1.013) | 10 | 1.27× |
 | Native tier, `native.main` | 2.309× (2.288–2.319) | 2.313× (2.299–2.324) | 1.002 (0.997–1.011) | 2 | 1.479× |
 
-**The native tier is back under the memory limit of 1.5×.** The plain loops above are still slow: against `4767035`, `short-loop` takes 12.2% longer, `crypto` 10.3%, `mb-iterate` 6.5%, `typed-array` 6.2% and `typed-sha256` 5.3%. Most of it comes from where the code lies in memory. A block that many instructions share now crosses a 64-byte line.
+**The native tier is back under the memory limit of 1.5×.** The plain loops above are still slow: against `4767035`, `short-loop` takes 12.2% longer, `crypto` 10.3%, `mb-iterate` 6.5%, `typed-array` 6.2% and `typed-sha256` 5.3%. Most of it comes from where the code lies in memory. A block that many instructions share crosses a 64-byte line there. The [release step](../docs/release.md#the-interpreter-loop-is-laid-out-in-cache-lines) in `b9a6c05` keeps every piece of the loop at its place in a line. On a worker's orb all of them are then within 3.3% of `4767035`.
 
 In the native tier `generators` read 8.4% slower than `1d88bf7` (1.8% to 17.1%) and `compile` 5.5% (0.7% to 11.1%). Neither has been repeated yet.
 
