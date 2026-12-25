@@ -1,5 +1,45 @@
 # Performance history
 
+## Speed phase round 5: 1.257× as a release build
+
+**Built with the [release command](../docs/release.md), `bfbebec` and the four LLVM options of `d7e7d94` run the 84 tuning workloads at 1.257× the speed of the faster reference** (95% interval 1.249–1.265×), with peak memory at 1.27×. 22 of the 84 are still slower. `899826f` from round 4 is at 1.164× in the same session, and the phase started at 0.614×.
+
+**One reference got faster.** Both references were also built with our four options and a function order of their own. That makes QuickJS-NG 1.035× (1.030–1.039×) as fast, so its new build is now the reference. QuickJS gets 1.9% slower and keeps its old build. Against the pair of the earlier rounds, the same engine is at 1.262× (1.252–1.270×), which is the number to compare with round 4's 1.175×.
+
+`plain-add` and `throw-add` lift these means. Without them, the headline is 1.191× (1.183–1.200×).
+
+| Group | Workloads | `899826f` | `beb90ba`, without the options | `bfbebec` with the options | Peak memory, with the options | Slower on, with the options |
+|---|---:|---:|---:|---:|---:|---:|
+| `load` | 4 | 1.309× | 1.300× (1.257–1.348) | 1.291× (1.269–1.339) | 1.45× | 0 |
+| `roots` | 3 | 4.709× | 4.838× (4.583–4.940) | 4.993× (4.693–5.091) | 1.24× | 1 |
+| `control` | 1 | 1.632× | 1.641× (1.596–1.684) | 1.880× (1.859–1.955) | 0.83× | 0 |
+| `micro` | 10 | 1.295× | 1.343× (1.329–1.355) | 1.407× (1.394–1.424) | 1.07× | 2 |
+| `real` | 10 | 1.159× | 1.197× (1.179–1.213) | 1.232× (1.217–1.254) | 1.34× | 2 |
+| `memory` | 1 | 0.641× | 0.705× (0.670–0.745) | 0.695× (0.675–0.725) | 1.76× | 1 |
+| `octane` | 8 | 1.368× | 1.396× (1.363–1.423) | 1.470× (1.427–1.499) | 1.24× | 0 |
+| `app` | 3 | 1.016× | 1.086× (1.063–1.115) | 1.106× (1.091–1.135) | 1.24× | 0 |
+| `quickjs` | 15 | 1.004× | 1.040× (1.030–1.051) | 1.078× (1.061–1.088) | 1.24× | 7 |
+| `everyday` | 23 | 0.957× | 1.037× (1.025–1.047) | 1.058× (1.045–1.070) | 1.31× | 9 |
+| `code` | 6 | 1.254× | 1.339× (1.270–1.353) | 1.344× (1.309–1.368) | 1.36× | 0 |
+| All | 84 | 1.164× | 1.221× (1.213–1.225) | 1.257× (1.249–1.265) | 1.27× | 22 |
+
+All three are release builds. Each step against the one before it:
+
+| Step | Speed | Largest gains |
+|---|---:|---|
+| Named elements, empty shapes, for-in, instanceof and string reads, `899826f` to `f1a48dc` | 1.012× (1.007–1.016) | `string-case` 1.24×, `regexp-validate` 1.14×, `string-codec` 1.10× |
+| Loops over literals, script names, `s[i]` in the loop and array patterns, to `bfbebec` | 1.031× (1.025–1.037) | `mb-destruct` 1.43×, `recursion-search` 1.35×, `string` 1.25× |
+| Map and Set, to `beb90ba` | 1.005× (0.999–1.011) | `mb-weakmap` 1.16×, `map-cache` 1.11×, `set-algebra` 1.08× |
+| The four LLVM options, on `bfbebec` | 1.035× (1.029–1.044) | `navier-stokes` 1.20×, `mb-iterate` 1.17×, `mb-loops` 1.15× |
+
+**The options may owe part of their gain to a lucky address.** Every instruction of a script goes through one short block of machine code. In the build with the options it fits in one cache line, and in the build without them it crosses into a second. `02f9b0b` now always places it inside one line. No build with Map and Set, the options and that placement has been timed yet.
+
+Without the options, `mb-prop-rw` takes 6.4% longer since `bfbebec`, 39.9 against 37.5 ms. With them it takes 38.1 ms. No other workload reliably loses over 5% in any step. `startup`, timed over 20 more loads of each build, is level.
+
+The widest gaps are `mb-bigint` at 0.35×, `mb-typed` at 0.57×, `collections` at 0.63× and `churn` at 0.69×, against the older pair of references.
+
+[Raw samples](speed-round5.json.gz) have 15 interleaved timings and three memory readings per verified pair. In the file, `m-hosts-pgo` has the engine of `899826f`, `m-reads-pgo` that of `f1a48dc`, `m-literals-pgo` that of `bfbebec` and `m-collections-pgo` that of `beb90ba`. `m-literals-cg` adds the options. `qjs` and `qjs-ng` are the references of the earlier rounds, and `qjs-ng-both` is the new build of QuickJS-NG.
+
 ## Speed phase round 4: 1.013×, then 1.175× as a release build
 
 `7af873e` runs the 84 tuning workloads at 1.013× the speed of the faster reference (95% interval 1.008–1.016×), up from 0.939× for `15f0a8b` in the same session. It is the first ordinary build of the phase that is reliably faster than the reference. Peak memory is at 1.71× the reference's and 46 of the 84 are still slower.
