@@ -758,9 +758,9 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
     if !copy && len <= 1 { return o }
     let result = if copy { vm.array_new(len)? } else { o }
     let values: Vec<Value> = []
-    let order: Vec<u64> = []
-    let keys: Vec<ArraySortKey> = []
     let undef = 0u64
+    let ints = true
+    let strings = true
     // No writes until all gets and comparisons succeed. array_get roots the
     // entire snapshot, even if the comparator removes the original elements.
     for i in 0..len {
@@ -769,42 +769,127 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
         if v == HOLE { continue }
         if v == UNDEF { undef += 1; continue }
         vm.charge(16)?
-        if cmp == UNDEF {
-            vm.charge(std.mem.size_of<ArraySortKey>())?
-            keys.push(ArraySortKey {})
-        }
-        order.push(values.len())
+        ints = ints && v.is_int()
+        strings = strings && v.is_str()
         values.push(v)
     }
-    let f = vm.callback(cmp)
-    let mark = vm.roots.len()
-    // Vec.sort_by is stable. Like QuickJS, convert each slot lazily at most once.
+    if cmp != UNDEF {
+        let f = vm.callback(cmp)
+        let mark = vm.roots.len()
+        // Vec.sort_by is stable.
+        let comparisons = 0u64
+        values.sort_by { a, b =>
+            comparisons += 1
+            vm.poll_chunk(comparisons)?
+            let r = vm.recall(f, UNDEF, [a, b])?
+            vm.array_hold(r)
+            let d = vm.to_number(r)?
+            vm.roots.truncate(mark)
+            if d < 0.0 { std.Ordering.Less } else if d > 0.0 { .Greater } else { .Equal }
+        }?
+    } else {
+        let direct = (ints || strings) && vm.sorts_at_once(values.len())
+        if direct { vm.charge(values.len() * 32)? }
+        if direct && ints { sort_ints(mut values) }
+        else if !direct || !vm.sort_strings(mut values)? { vm.sort_as_text(mut values)? }
+        if direct { vm.poll()? }
+    }
+    for i in 0..len {
+        vm.poll_chunk(i)?
+        let v = if i < values.len() { values[i] } else if i < values.len() + undef { UNDEF } else { HOLE }
+        if copy { vm.array_define(result, i, v)? } else { vm.array_write(result, i, v)? }
+    }
+    result
+}
+
+/// Whether n elements are few enough to sort without a poll. A host that can cancel must not wait for millions. Poll
+/// after the sort, so that a cancelled one writes nothing.
+fn Vm.sorts_at_once(vm: Vm, n: u64) -> bool { n <= 100_000 || !vm.limits.interruptible }
+
+/// The default order for values of any type. Like QuickJS, convert each at most once, when it is first compared.
+priv fn Vm.sort_as_text(mut vm: Vm, mut values: Vec<Value>) needs { hb.Host } fails { Stop } {
+    let n = values.len()
+    vm.charge(n * std.mem.size_of<ArraySortKey>())?
+    let keys: Vec<ArraySortKey> = [ArraySortKey {} for _i in 0..n]
+    let order: Vec<u64> = [i for i in 0..n]
     let comparisons = 0u64
     order.sort_by { a, b =>
         comparisons += 1
         vm.poll_chunk(comparisons)?
-        let d = 0.0
-        if cmp == UNDEF {
-            for i in [a, b] {
-                if !keys[i].ready {
-                    let s = vm.to_string(values[i])?
-                    keys[i].text = vm.text(s).to_owned()
-                    keys[i].ready = true
-                }
+        for i in [a, b] {
+            if !keys[i].ready {
+                let s = vm.to_string(values[i])?
+                keys[i].text = vm.text(s).to_owned()
+                keys[i].ready = true
             }
-            d = keys[a].text.cmp(keys[b].text).to_f64()
-        } else {
-            let r = vm.recall(f, UNDEF, [values[a], values[b]])?
-            vm.array_hold(r)
-            d = vm.to_number(r)?
-            vm.roots.truncate(mark)
         }
-        if d < 0.0 { std.Ordering.Less } else if d > 0.0 { .Greater } else { .Equal }
+        let d = keys[a].text.cmp(keys[b].text)
+        if d < 0 { std.Ordering.Less } else if d > 0 { .Greater } else { .Equal }
     }?
-    for i in 0..len {
-        vm.poll_chunk(i)?
-        let v = if i < order.len() { values[order[i]] } else if i < order.len() + undef { UNDEF } else { HOLE }
-        if copy { vm.array_define(result, i, v)? } else { vm.array_write(result, i, v)? }
+    let sorted: Vec<Value> = [values[i] for i in order]
+    values = move sorted
+}
+
+/// The default order for int32s. The key has four bits for each character of the decimal form, the first on top, so
+/// comparing keys compares the texts: nothing is 0, a minus sign 1 and a digit 2 to 11.
+fn sort_ints(mut values: Vec<Value>) {
+    let items: Vec<(u64, u32)> = Vec.with_capacity(values.len())
+    for v in values {
+        let n = v.as_int().to_i64().abs().to_u64()
+        let key = (n % 10 + 2) << 60
+        while n >= 10 {
+            n = n / 10
+            key = (key >> 4) | ((n % 10 + 2) << 60)
+        }
+        if v.as_int() < 0 { key = (key >> 4) | (1u64 << 60) }
+        items.push((key, v.id()))
     }
-    result
+    items.sort()
+    for i in 0..items.len() { values[i] = Value.int(items[i].1.to_i32()) }
+}
+
+/// The default order for strings: sort by the first few units, then each run of equal ones by the next few. Equal strings
+/// can change places, which no script can see. False when there is no memory for the texts of ropes.
+fn Vm.sort_strings(mut vm: Vm, mut values: Vec<Value>) -> bool needs { hb.Host } fails { Stop } {
+    let wide = false
+    for i in 0..values.len() {
+        vm.poll_chunk(i)?
+        if vm.text(values[i]) is .Utf16(_) { wide = true }
+    }
+    if vm.heap.loans.len() > 0 { return false }
+    let step: u64 = if wide { 4 } else { 8 }
+    let items: Vec<(u64, u32)> = [(0u64, v.id()) for v in values]
+    let runs: Vec<(u64, u64, u64)> = [(0, items.len(), 0)]     // first, end and how many units are known to be equal
+    // Long strings with the same start take a round for every step of it.
+    let handled = 0u64
+    while runs.len() > 0 {
+        let (first, end, same) = runs[runs.len() - 1]
+        runs.truncate(runs.len() - 1)
+        handled += end - first
+        if handled > POLL_MASK { vm.poll()?; handled = 0 }
+        for i in first..end { items[i].0 = vm.heap.texts[items[i].1.to_u64()].key_at(same, wide) }
+        let run = items.slice_mut(first, end)
+        run.sort()
+        let i = first
+        while i < end {
+            let next = i + 1
+            let longest = vm.heap.strs[items[i].1.to_u64()].len
+            let shortest = longest
+            while next < end && items[next].0 == items[i].0 {
+                longest = std.num.max(longest, vm.heap.strs[items[next].1.to_u64()].len)
+                shortest = std.num.min(shortest, vm.heap.strs[items[next].1.to_u64()].len)
+                next += 1
+            }
+            if longest.to_u64() > same + step { if next - i > 1 { runs.push((i, next, same + step)) } }
+            else if longest != shortest {
+                // They differ only in how many units of 0 they end with.
+                for k in i..next { items[k].0 = vm.heap.strs[items[k].1.to_u64()].len.to_u64() }
+                let ties = items.slice_mut(i, next)
+                ties.sort()
+            }
+            i = next
+        }
+    }
+    for i in 0..items.len() { values[i] = Value { raw: (TAG_STR << 48u64) | items[i].1.to_u64() } }
+    true
 }

@@ -453,16 +453,23 @@ priv fn Vm.typed_visit(mut vm: Vm, c: Call, kind: ViewKind, len: u64, op: TypedO
     result
 }
 
-/// Numeric, with -0 before +0 and NaNs last. Equal elements retain their original order.
-priv fn Vm.typed_order(vm: Vm, a: Value, b: Value) -> std.Ordering {
-    if a.is_big() { return vm.heap.big(a).cmp(vm.heap.big(b)) }
-    let x = a.as_num()
-    let y = b.as_num()
-    if x.is_nan() { return if y.is_nan() { .Equal } else { .Greater } }
-    if y.is_nan() || x < y { return .Less }
-    if x > y { return .Greater }
-    if x == 0.0 { return y.to_bits().cmp(x.to_bits()) }
-    .Equal
+/// A number that orders like the element with these bits: numerically, with -0 before +0. back gives the bits of a key.
+fn ViewKind.sort_key(kind: ViewKind, bits: u64, back: bool) -> u64 {
+    let top = 1u64 << (kind.width() * 8 - 1)
+    match kind {
+        .Bytes | .Uint8 | .Uint8C | .Uint16 | .Uint32 | .BigUint64 => bits
+        .Int8 | .Int16 | .Int32 | .BigInt64 => bits ^ top
+        // The larger the bits of a negative float, the smaller it is.
+        .Float16 | .Float32 | .Float64 => if (bits & top != 0) != back { bits ^ (top | (top - 1)) } else { bits ^ top }
+    }
+}
+fn ViewKind.is_nan(kind: ViewKind, bits: u64) -> bool {
+    match kind {
+        .Float16 => bits & 0x7fff > 0x7c00
+        .Float32 => bits & 0x7fff_ffff > 0x7f80_0000
+        .Float64 => bits & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000
+        _ => false
+    }
 }
 
 priv fn Vm.typed_sort(mut vm: Vm, c: Call, kind: ViewKind, len: u64, copy: bool) -> Value needs { hb.Host } fails { Stop } {
@@ -470,35 +477,60 @@ priv fn Vm.typed_sort(mut vm: Vm, c: Call, kind: ViewKind, len: u64, copy: bool)
     let proto = vm.protos.typed[kind.typed_index()]
     let out = if copy { vm.typed_new(proto, kind, len)? } else { c.this }
     vm.root(out)
-    // Keep raw encodings alongside JS values: a sort need not canonicalize NaN payloads.
     let src = vm.typed_range(c.this)?
     vm.charge(len * 16)?
-    let elements: Vec<(Value, u64)> = []
-    for i in 0..len {
-        vm.poll_chunk(i)?
-        let bits = vm.heap.buffers[src.buffer].read_bits(src.from + i * kind.width(), kind, true)?
-        let value = vm.heap.element_value(kind, bits) catch { _ => fail vm.full() }
-        if value.is_big() { vm.root(value) }
-        elements.push((value, bits))
-    }
-    let f = vm.callback(cmp)
-    let mark = vm.roots.len()
-    let comparisons = 0u64
-    elements.sort_by { a, b =>
-        comparisons += 1
-        vm.poll_chunk(comparisons)?
-        if cmp == UNDEF { vm.typed_order(a.0, b.0) } else {
+    let sorted: Vec<u64> = Vec.with_capacity(len)
+    if cmp == UNDEF {
+        // NaNs go last, as they are: a sort need not canonicalize their payloads.
+        let nans: Vec<u64> = []
+        for i in 0..len {
+            vm.poll_chunk(i)?
+            let bits = vm.heap.buffers[src.buffer].read_bits(src.from + i * kind.width(), kind, true)?
+            if kind.is_nan(bits) { nans.push(bits) } else { sorted.push(kind.sort_key(bits, false)) }
+        }
+        let n = sorted.len()
+        if vm.sorts_at_once(n) {
+            let all = sorted.slice_mut(0, n)
+            std.slice.sort_u64(mut all)
+            vm.poll()?
+        } else {
+            let comparisons = 0u64
+            sorted.sort_by { a, b =>
+                comparisons += 1
+                vm.poll_chunk(comparisons)?
+                a.cmp(b)
+            }?
+        }
+        for i in 0..n { sorted[i] = kind.sort_key(sorted[i], true) }
+        sorted.append_copy(nans)
+    } else {
+        // Keep raw encodings alongside JS values, for the same reason.
+        let elements: Vec<(Value, u64)> = Vec.with_capacity(len)
+        for i in 0..len {
+            vm.poll_chunk(i)?
+            let bits = vm.heap.buffers[src.buffer].read_bits(src.from + i * kind.width(), kind, true)?
+            let value = vm.heap.element_value(kind, bits) catch { _ => fail vm.full() }
+            if value.is_big() { vm.root(value) }
+            elements.push((value, bits))
+        }
+        let f = vm.callback(cmp)
+        let mark = vm.roots.len()
+        let comparisons = 0u64
+        elements.sort_by { a, b =>
+            comparisons += 1
+            vm.poll_chunk(comparisons)?
             let v = vm.recall(f, UNDEF, [a.0, b.0])?
             vm.root(v)
             let d = vm.to_number(v)?
             vm.roots.truncate(mark)
             if d < 0.0 { std.Ordering.Less } else if d > 0.0 { .Greater } else { .Equal }
-        }
-    }?
+        }?
+        for e in elements { sorted.push(e.1) }
+    }
     if vm.heap.view_range(out) is .Some(r) {
         for i in 0..std.num.min(len, r.len) {
             vm.poll_chunk(i)?
-            vm.heap.write_bits(kind, r.buffer, r.from + i * kind.width(), true, elements[i].1)?
+            vm.heap.write_bits(kind, r.buffer, r.from + i * kind.width(), true, sorted[i])?
         }
     }
     out
