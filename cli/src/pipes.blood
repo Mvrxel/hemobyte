@@ -54,16 +54,6 @@ priv fn pipe_read(mut p: Pipe, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
     n.to_i32()
 }
 
-service Pipes {
-    fn open() -> Option<i32>
-    fn claim(fd: i32, mode: str) -> i32
-    fn close(fd: i32) -> (i32, Option<hb.Handle>)
-    fn watch(fd: i32, write: bool, handler: Option<hb.Handle>) -> Option<hb.Handle>
-    fn write(fd: i32, bytes: [u8]) -> i32
-    fn read(fd: i32, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32
-    fn read_chunk(fd: i32, mut into: std.bytes.Bytes, limit: u64, line: bool) -> i32
-    fn ready() -> Option<hb.Handle>
-}
 
 // Replacement preserves the handler's place; unregistering and registering moves it to the end.
 priv fn replace_handler(mut side: End, handler: Option<hb.Handle>, order: u64) -> Option<hb.Handle> {
@@ -71,123 +61,121 @@ priv fn replace_handler(mut side: End, handler: Option<hb.Handle>, order: u64) -
     std.mem.replace(mut side.handler, handler.clone())
 }
 
-layer PipeTable: Pipes {
-    let state: std.sync.Mutex<PipeState> = std.sync.Mutex.new(PipeState {})
-    fn open() -> Option<i32> {
-        state.with { mut t =>
-            if t.pairs.len() >= MAX_PAIRS || t.next > std.i32.MAX - 2 { return .None }
-            let fd = t.next
-            t.next += 2
-            t.pairs.push(Pipe { reader: End { fd }, writer: End { fd: fd + 1 } })
-            .Some(fd)
-        }
+struct Pipes { state: std.sync.Mutex<PipeState> }
+fn Pipes.open(s: Pipes) -> Option<i32> {
+    s.state.with { mut t =>
+        if t.pairs.len() >= MAX_PAIRS || t.next > std.i32.MAX - 2 { return .None }
+        let fd = t.next
+        t.next += 2
+        t.pairs.push(Pipe { reader: End { fd }, writer: End { fd: fd + 1 } })
+        .Some(fd)
     }
-    fn claim(fd: i32, mode: str) -> i32 {
-        if fd < 3 { return std.os.EBADF }
-        state.with { mut t =>
-            for i in 0..t.pairs.len() {
-                if t.pairs[i].reader.fd == fd {
-                    if mode != "r" { return std.os.EINVAL }
-                    if t.pairs[i].reader.wrapped { return std.os.EBUSY }
-                    t.pairs[i].reader.wrapped = true
-                    return 0
-                }
-                if t.pairs[i].writer.fd == fd {
-                    if mode != "w" && mode != "a" { return std.os.EINVAL }
-                    if t.pairs[i].writer.wrapped { return std.os.EBUSY }
-                    t.pairs[i].writer.wrapped = true
-                    return 0
-                }
+}
+fn Pipes.claim(s: Pipes, fd: i32, mode: str) -> i32 {
+    if fd < 3 { return std.os.EBADF }
+    s.state.with { mut t =>
+        for i in 0..t.pairs.len() {
+            if t.pairs[i].reader.fd == fd {
+                if mode != "r" { return std.os.EINVAL }
+                if t.pairs[i].reader.wrapped { return std.os.EBUSY }
+                t.pairs[i].reader.wrapped = true
+                return 0
             }
-            std.os.EBADF
+            if t.pairs[i].writer.fd == fd {
+                if mode != "w" && mode != "a" { return std.os.EINVAL }
+                if t.pairs[i].writer.wrapped { return std.os.EBUSY }
+                t.pairs[i].writer.wrapped = true
+                return 0
+            }
         }
+        std.os.EBADF
     }
-    fn close(fd: i32) -> (i32, Option<hb.Handle>) {
-        if fd < 3 { return (-std.os.EBADF, .None) }
-        state.with { mut t =>
-            for i in 0..t.pairs.len() {
-                let old = if t.pairs[i].reader.fd == fd {
-                    std.mem.replace(mut t.pairs[i].reader, End { fd: 0 })
-                } else if t.pairs[i].writer.fd == fd {
-                    std.mem.replace(mut t.pairs[i].writer, End { fd: 0 })
-                } else { continue }
-                if t.pairs[i].reader.fd == 0 && t.pairs[i].writer.fd == 0 { let _ = try t.pairs.swap_remove(i) }
-                return (0, move old.handler)
-            }
-            (-std.os.EBADF, .None)
+}
+fn Pipes.close(s: Pipes, fd: i32) -> (i32, Option<hb.Handle>) {
+    if fd < 3 { return (-std.os.EBADF, .None) }
+    s.state.with { mut t =>
+        for i in 0..t.pairs.len() {
+            let old = if t.pairs[i].reader.fd == fd {
+                std.mem.replace(mut t.pairs[i].reader, End { fd: 0 })
+            } else if t.pairs[i].writer.fd == fd {
+                std.mem.replace(mut t.pairs[i].writer, End { fd: 0 })
+            } else { continue }
+            if t.pairs[i].reader.fd == 0 && t.pairs[i].writer.fd == 0 { let _ = try t.pairs.swap_remove(i) }
+            return (0, move old.handler)
         }
+        (-std.os.EBADF, .None)
     }
-    fn watch(fd: i32, write: bool, handler: Option<hb.Handle>) -> Option<hb.Handle> {
-        // Return the unused handle even if fd is stale or belongs to the wrong end.
-        if fd < 3 { return handler.clone() }
-        state.with { mut t =>
-            t.order += 1
-            for i in 0..t.pairs.len() {
-                if write && t.pairs[i].writer.fd == fd { return replace_handler(mut t.pairs[i].writer, handler, t.order) }
-                if !write && t.pairs[i].reader.fd == fd { return replace_handler(mut t.pairs[i].reader, handler, t.order) }
-            }
-            handler.clone()
+}
+fn Pipes.watch(s: Pipes, fd: i32, write: bool, handler: Option<hb.Handle>) -> Option<hb.Handle> {
+    // Return the unused handle even if fd is stale or belongs to the wrong end.
+    if fd < 3 { return handler.clone() }
+    s.state.with { mut t =>
+        t.order += 1
+        for i in 0..t.pairs.len() {
+            if write && t.pairs[i].writer.fd == fd { return replace_handler(mut t.pairs[i].writer, handler, t.order) }
+            if !write && t.pairs[i].reader.fd == fd { return replace_handler(mut t.pairs[i].reader, handler, t.order) }
         }
+        handler.clone()
     }
-    fn write(fd: i32, bytes: [u8]) -> i32 {
-        if fd < 3 { return -std.os.EBADF }
-        state.with { mut t =>
-            for i in 0..t.pairs.len() {
-                if t.pairs[i].writer.fd == fd { return pipe_write(mut t.pairs[i], bytes) }
-            }
-            -std.os.EBADF
+}
+fn Pipes.write(s: Pipes, fd: i32, bytes: [u8]) -> i32 {
+    if fd < 3 { return -std.os.EBADF }
+    s.state.with { mut t =>
+        for i in 0..t.pairs.len() {
+            if t.pairs[i].writer.fd == fd { return pipe_write(mut t.pairs[i], bytes) }
         }
+        -std.os.EBADF
     }
-    fn read(fd: i32, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
-        if fd < 3 { return -std.os.EBADF }
-        state.with { mut t =>
-            for i in 0..t.pairs.len() {
-                if t.pairs[i].reader.fd == fd { return pipe_read(mut t.pairs[i], mut bytes, pos, len) }
-            }
-            -std.os.EBADF
+}
+fn Pipes.read(s: Pipes, fd: i32, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 {
+    if fd < 3 { return -std.os.EBADF }
+    s.state.with { mut t =>
+        for i in 0..t.pairs.len() {
+            if t.pairs[i].reader.fd == fd { return pipe_read(mut t.pairs[i], mut bytes, pos, len) }
         }
+        -std.os.EBADF
     }
-    // Consume one contiguous span, stopping at LF so even a raw os.read sees the next line.
-    fn read_chunk(fd: i32, mut into: std.bytes.Bytes, limit: u64, line: bool) -> i32 {
-        state.with { mut t =>
-            for i in 0..t.pairs.len() {
-                if t.pairs[i].reader.fd != fd { continue }
-                let start = t.pairs[i].head
-                let end = std.num.min(PIPE_CAPACITY, start + std.num.min(t.pairs[i].used, limit))
-                if end == start { return if t.pairs[i].writer.fd == 0 { 0 } else { -std.os.EAGAIN } }
-                if line { end = std.num.min(end, std.bytes.find_byte(t.pairs[i].bytes, start, end, '\n') + 1) }
-                into.push_bytes(t.pairs[i].bytes[start..end])
-                t.pairs[i].head = end % PIPE_CAPACITY
-                t.pairs[i].used -= end - start
-                return (end - start).to_i32()
-            }
-            -std.os.EBADF
+}
+// Consume one contiguous span, stopping at LF so even a raw os.read sees the next line.
+fn Pipes.read_chunk(s: Pipes, fd: i32, mut into: std.bytes.Bytes, limit: u64, line: bool) -> i32 {
+    s.state.with { mut t =>
+        for i in 0..t.pairs.len() {
+            if t.pairs[i].reader.fd != fd { continue }
+            let start = t.pairs[i].head
+            let end = std.num.min(PIPE_CAPACITY, start + std.num.min(t.pairs[i].used, limit))
+            if end == start { return if t.pairs[i].writer.fd == 0 { 0 } else { -std.os.EAGAIN } }
+            if line { end = std.num.min(end, std.bytes.find_byte(t.pairs[i].bytes, start, end, '\n') + 1) }
+            into.push_bytes(t.pairs[i].bytes[start..end])
+            t.pairs[i].head = end % PIPE_CAPACITY
+            t.pairs[i].used -= end - start
+            return (end - start).to_i32()
         }
+        -std.os.EBADF
     }
-    fn ready() -> Option<hb.Handle> {
-        state.with { mut t =>
-            let best = std.u64.MAX
-            let found: Option<hb.Handle> = .None
-            for p in t.pairs {
-                if p.reader.order < best && (p.used > 0 || p.writer.fd == 0) && p.reader.handler is .Some(h) {
-                    best = p.reader.order
-                    found = .Some(h.clone())
-                }
-                if p.writer.order < best && (p.used < PIPE_CAPACITY || p.reader.fd == 0) && p.writer.handler is .Some(h) {
-                    best = p.writer.order
-                    found = .Some(h.clone())
-                }
+}
+fn Pipes.ready(s: Pipes) -> Option<hb.Handle> {
+    s.state.with { mut t =>
+        let best = std.u64.MAX
+        let found: Option<hb.Handle> = .None
+        for p in t.pairs {
+            if p.reader.order < best && (p.used > 0 || p.writer.fd == 0) && p.reader.handler is .Some(h) {
+                best = p.reader.order
+                found = .Some(h.clone())
             }
-            move found
+            if p.writer.order < best && (p.used < PIPE_CAPACITY || p.reader.fd == 0) && p.writer.handler is .Some(h) {
+                best = p.writer.order
+                found = .Some(h.clone())
+            }
         }
+        move found
     }
 }
 
-fn pipe_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Pipes } fails { hb.Stop } {
+fn pipe_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Shell } fails { hb.Stop } {
     if id == PIPE {
-        let .Some(fd) = Pipes.open() else { return hb.NULL }
+        let .Some(fd) = Shell.open_pipe() else { return hb.NULL }
         return vm.new_array([hb.Value.int(fd), hb.Value.int(fd + 1)]) catch {
-            e => { let _ = Pipes.close(fd); let _ = Pipes.close(fd + 1); fail e }
+            e => { let _ = Shell.close_pipe(fd); let _ = Shell.close_pipe(fd + 1); fail e }
         }
     }
     let fd = hb.to_int32(vm.to_number(vm.arg(c, 0))?)
@@ -204,17 +192,17 @@ fn pipe_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Pi
         if vm.heap.buffers[d].backing.is_some() {
             // Stage at most one pipe's worth of bytes. Never nest the two locks.
             let n = std.num.min(PIPE_CAPACITY, len)
-            if id == PIPE_WRITE { return hb.Value.int(Pipes.write(fd, vm.heap.buffers[d].read_bytes(pos, pos + n)?)) }
+            if id == PIPE_WRITE { return hb.Value.int(Shell.write_pipe(fd, vm.heap.buffers[d].read_bytes(pos, pos + n)?)) }
             let bytes = Vec.filled(n, 0u8)
-            let done = Pipes.read(fd, mut bytes, 0, n)
+            let done = Shell.read_pipe(fd, mut bytes, 0, n)
             if done > 0 { vm.heap.buffers[d].write_bytes(pos, bytes[0..done.to_u64()])? }
             return hb.Value.int(done)
         }
-        if id == PIPE_WRITE { return hb.Value.int(Pipes.write(fd, vm.heap.buffers[d].bytes[pos..pos + len])) }
-        return hb.Value.int(Pipes.read(fd, mut vm.heap.buffers[d].bytes, pos, len))
+        if id == PIPE_WRITE { return hb.Value.int(Shell.write_pipe(fd, vm.heap.buffers[d].bytes[pos..pos + len])) }
+        return hb.Value.int(Shell.read_pipe(fd, mut vm.heap.buffers[d].bytes, pos, len))
     }
     let (result, old) = if id == PIPE_CLOSE {
-        let (status, removed) = Pipes.close(fd)
+        let (status, removed) = Shell.close_pipe(fd)
         (hb.Value.int(status), move removed)
     } else {
         let next: Option<hb.Handle> = .None
@@ -223,7 +211,7 @@ fn pipe_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Pi
             let h = vm.heap.retain(arg) catch { _ => fail vm.error(.Internal, "out of memory") }
             next = .Some(move h)
         }
-        (hb.UNDEF, Pipes.watch(fd, id == SET_WRITE, next))
+        (hb.UNDEF, Shell.watch_pipe(fd, id == SET_WRITE, next))
     }
     if old is .Some(h) { vm.heap.release_handle(move h) catch { _ => fail hb.Stop.Halt(.Internal) } }
     result

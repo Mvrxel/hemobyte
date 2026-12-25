@@ -5,10 +5,6 @@ const CLEAR_TIMEOUT: u32 = 3
 const SLEEP_ASYNC: u32 = 4
 const GETPID: u32 = 5
 
-// Pass just the shell's ID through re-entry, without granting the Process service.
-service ProcessId { fn get() -> u32 }
-layer CurrentProcess(move pid: u32): ProcessId { fn get() -> u32 { pid } }
-
 // Capture the CLI bindings before user code can replace globals ahead of import('os').
 fn os_module() -> str {
     let platform = match std.os.target() {
@@ -47,51 +43,44 @@ struct Timer { due: u64, id: i32, alarm: Alarm }
 enum Poll { Empty, Wait(u64), Ready(Alarm) }
 priv struct Queue { items: Vec<Timer> = [], next_id: i32 = 1 }
 
-service Timers {
-    fn add(due: u64, alarm: Alarm) -> i32
-    fn cancel(id: i32) -> Option<hb.Handle>
-    fn poll(now: u64) -> Poll
-}
 
 // Re-entering Output during JS coercion must see the same queue, never a held lock.
-layer TimerQueue: Timers {
-    let state: std.sync.Mutex<Queue> = std.sync.Mutex.new(Queue {})
-    fn add(due: u64, alarm: Alarm) -> i32 {
-        state.with { mut q =>
-            let id = 0i32
-            if alarm is .Call(_) {
-                id = q.next_id
-                q.next_id = if id == std.i32.MAX { 1 } else { id + 1 }
-            }
-            q.items.push(Timer { due, id, alarm: alarm.clone() })
-            id
+struct Timers { state: std.sync.Mutex<Queue> }
+fn Timers.add(s: Timers, due: u64, alarm: Alarm) -> i32 {
+    s.state.with { mut q =>
+        let id = 0i32
+        if alarm is .Call(_) {
+            id = q.next_id
+            q.next_id = if id == std.i32.MAX { 1 } else { id + 1 }
         }
+        q.items.push(Timer { due, id, alarm: alarm.clone() })
+        id
     }
-    fn cancel(id: i32) -> Option<hb.Handle> {
-        if id <= 0 { return .None }
-        state.with { mut q =>
-            for i in 0..q.items.len() {
-                if q.items[i].id != id { continue }
-                let item = q.items.remove(i) ?? return .None
-                if item.alarm is .Call(h) { return .Some(h) }
-            }
-            .None
+}
+fn Timers.cancel(s: Timers, id: i32) -> Option<hb.Handle> {
+    if id <= 0 { return .None }
+    s.state.with { mut q =>
+        for i in 0..q.items.len() {
+            if q.items[i].id != id { continue }
+            let item = q.items.remove(i) ?? return .None
+            if item.alarm is .Call(h) { return .Some(h) }
         }
+        .None
     }
-    fn poll(now: u64) -> Poll {
-        state.with { mut q =>
-            if q.items.is_empty() { return .Empty }
-            // QuickJS takes the first ready timer in registration order, even after oversleeping.
-            let first = q.items[0].due
-            for i in 0..q.items.len() {
-                if q.items[i].due <= now {
-                    let item = q.items.remove(i) ?? return .Empty
-                    return .Ready(move item.alarm)
-                }
-                first = std.num.min(first, q.items[i].due)
+}
+fn Timers.poll(s: Timers, now: u64) -> Poll {
+    s.state.with { mut q =>
+        if q.items.is_empty() { return .Empty }
+        // QuickJS takes the first ready timer in registration order, even after oversleeping.
+        let first = q.items[0].due
+        for i in 0..q.items.len() {
+            if q.items[i].due <= now {
+                let item = q.items.remove(i) ?? return .Empty
+                return .Ready(move item.alarm)
             }
-            .Wait(first - now)
+            first = std.num.min(first, q.items[i].due)
         }
+        .Wait(first - now)
     }
 }
 
@@ -105,11 +94,11 @@ priv fn delay_ms(x: f64) -> u64 {
     if bits.to_i64() > 0 { bits } else { 0 }
 }
 
-fn timer_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Timers, std.sys.Clock } fails { hb.Stop } {
+fn timer_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Shell, std.sys.Clock } fails { hb.Stop } {
     let arg = vm.arg(c, 0)
     if id == CLEAR_TIMEOUT {
         let key = hb.to_int32(vm.to_number(arg)?)
-        if Timers.cancel(key) is .Some(h) {
+        if Shell.cancel_timer(key) is .Some(h) {
             vm.heap.release_handle(move h) catch { _ => fail hb.Stop.Halt(.Internal) }
         }
         return hb.UNDEF
@@ -119,24 +108,24 @@ fn timer_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, T
     let due = clock_ms() + delay
     if id == SLEEP_ASYNC {
         let (promise, ticket) = vm.host_pending()?
-        let _ = Timers.add(due, .Wake(ticket))
+        let _ = Shell.add_timer(due, .Wake(ticket))
         return promise
     }
     let h = vm.heap.retain(arg) catch { _ => fail vm.error(.Internal, "out of memory") }
-    hb.Value.int(Timers.add(due, .Call(move h)))
+    hb.Value.int(Shell.add_timer(due, .Call(move h)))
 }
 
-fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, Pipes, Files, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Ports, Workers, ExitStatus } fails { hb.EvalError } {
+fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Shell, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Process } fails { hb.EvalError } {
     loop {
         // Drain before both the waiter and message checks. A racing notify or post
         // then either appears in this checkpoint or leaves a permit for sleep.
-        Workers.drain(Ports.id())
+        Process.drain(Shell.id())
         if module { vm.run_module_jobs(name)? } else { vm.run_jobs()? }
         drain_files(mut vm)
-        if Workers.stopping() || (Ports.id() == 0 && Workers.pending()) { return }
+        if Process.stopping() || (Shell.id() == 0 && Process.worker_pending()) { return }
         let now = clock_ms()
-        let next = Timers.poll(now)
-        if !(next is .Ready(_)) && Pipes.ready() is .Some(h) { next = .Ready(.Handler(move h)) }
+        let next = Shell.poll_timers(now)
+        if !(next is .Ready(_)) && Shell.ready_pipe() is .Some(h) { next = .Ready(.Handler(move h)) }
         if !(next is .Ready(_)) {
             // Local waits need another event source. A shared wait can wake on a peer's signal.
             let wait = match next { .Wait(ms) => ms, _ => 10_000u64 }
@@ -144,9 +133,9 @@ fn run_events(mut vm: hb.Vm, name: str, module: bool) needs { hb.Host, Timers, P
                 if due <= now { continue }
                 wait = std.num.min(wait, due - now)
             }
-            if (Ports.active() != 0 || vm.has_shared_waits()) && worker_event(mut vm, .Wait(wait))? { continue }
+            if (Shell.active_ports() != 0 || vm.has_shared_waits()) && worker_event(mut vm, .Wait(wait))? { continue }
             if next is .Empty && !(vm.has_shared_waits() && vm.next_wait_deadline().is_some()) { return }
-            Workers.wait(Ports.id(), wait)
+            Process.wait(Shell.id(), wait)
             continue
         }
         let .Ready(alarm) = next else { return }

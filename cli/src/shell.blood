@@ -2,15 +2,178 @@ namespace shell
 
 const NOW: u32 = 1
 
-pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Timers, Pipes, ExitStatus, ProcessId, Files, Ports, Workers, SharedArena, Agents } {
-    fn shared_block(id: u64) -> Option<std.sync.Shared<std.sync.Mutex<hb.SharedBlock>>> { SharedArena.block(id) }
-    fn cancelled() -> bool { Workers.stopping() }
+/// What one agent of the CLI has to itself. Every function that can run JS passes the host on, one word for each value that
+/// its layers hold, and copies those words even when it calls no host. So there are only two layers with state, and each
+/// holds one struct: parameters that only build the state would be passed on too.
+service Shell {
+    fn pid() -> u32
+    fn add_timer(due: u64, alarm: Alarm) -> i32
+    fn cancel_timer(id: i32) -> Option<hb.Handle>
+    fn poll_timers(now: u64) -> Poll
+    fn open_pipe() -> Option<i32>
+    fn claim_pipe(fd: i32, mode: str) -> i32
+    fn close_pipe(fd: i32) -> (i32, Option<hb.Handle>)
+    fn watch_pipe(fd: i32, write: bool, handler: Option<hb.Handle>) -> Option<hb.Handle>
+    fn write_pipe(fd: i32, bytes: [u8]) -> i32
+    fn read_pipe(fd: i32, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32
+    fn read_pipe_chunk(fd: i32, mut into: std.bytes.Bytes, limit: u64, line: bool) -> i32
+    fn ready_pipe() -> Option<hb.Handle>
+    fn set_status(code: u8)
+    fn status() -> Option<u8>
+    fn allow_write()
+    fn writable() -> bool
+    fn temp_dir() -> str
+    fn file_proto() -> Option<hb.Handle>
+    fn set_file_proto(h: hb.Handle)
+    fn files_full() -> bool
+    fn file(key: hb.NativeResource) -> Option<File>
+    fn put_file(f: File)
+    fn remove_file(key: hb.NativeResource) -> Option<File>
+    fn id() -> u64
+    fn add_port(peer: u64, object: hb.Handle)
+    fn peer(vm: hb.Vm, object: hb.Value) -> Option<u64>
+    fn active_ports() -> u64
+    fn port_handler(peer: u64) -> Option<hb.Handle>
+    fn replace_port_handler(peer: u64, next: Option<hb.Handle>) -> Option<hb.Handle>
+}
+/// What all agents of this process share.
+shareable service Process {
+    fn open_worker(name: Option<str>) -> Option<u64>
+    fn worker_pending() -> bool
+    fn start_worker() -> Option<Launch>
+    fn post(move letter: Envelope) -> bool
+    fn poll_mail(id: u64, active: u64, shared_wait: bool) -> Receive
+    fn drain(id: u64)
+    fn signal(id: u64)
+    fn wait(id: u64, ms: u64)
+    fn done(id: u64, code: u8)
+    fn stopping() -> bool
+    fn stop()
+    fn promote(mut bytes: Vec<u8>) -> Option<u64>
+    fn block(id: u64) -> Option<std.sync.Shared<std.sync.Mutex<hb.SharedBlock>>>
+    fn cancel_waits(owner: u64)
+    fn allow_blocking()
+    fn can_block() -> bool
+    fn start_agent(move script: AgentScript)
+    fn agent_pending() -> bool
+    fn take_agent() -> Option<AgentScript>
+    fn agent_started()
+    fn close_agents()
+    fn broadcast(move packet: Broadcast)
+    fn receive(id: u64) -> Option<Broadcast>
+    fn report(move text: hb.Text) -> bool
+    fn get_report() -> Option<hb.Text>
+    fn leave(id: u64, code: u8)
+    fn agent_active(id: u64) -> bool
+    fn failure() -> u8
+}
+struct ShellState { pid: u32, timers: Timers, pipes: Pipes, status: ExitStatus, files: Files, ports: Ports }
+priv struct ProcessState { workers: Workers, arena: SharedArena, agents: Agents }
+
+// Re-entering Output during JS coercion must see the same state, never a held lock.
+layer AgentShell(move state: ShellState): Shell {
+    defer end_shell(move state)
+    fn pid() -> u32 { state.pid }
+    fn add_timer(due: u64, alarm: Alarm) -> i32 { state.timers.add(due, alarm) }
+    fn cancel_timer(id: i32) -> Option<hb.Handle> { state.timers.cancel(id) }
+    fn poll_timers(now: u64) -> Poll { state.timers.poll(now) }
+    fn open_pipe() -> Option<i32> { state.pipes.open() }
+    fn claim_pipe(fd: i32, mode: str) -> i32 { state.pipes.claim(fd, mode) }
+    fn close_pipe(fd: i32) -> (i32, Option<hb.Handle>) { state.pipes.close(fd) }
+    fn watch_pipe(fd: i32, write: bool, handler: Option<hb.Handle>) -> Option<hb.Handle> { state.pipes.watch(fd, write, handler) }
+    fn write_pipe(fd: i32, bytes: [u8]) -> i32 { state.pipes.write(fd, bytes) }
+    fn read_pipe(fd: i32, mut bytes: Vec<u8>, pos: u64, len: u64) -> i32 { state.pipes.read(fd, mut bytes, pos, len) }
+    fn read_pipe_chunk(fd: i32, mut into: std.bytes.Bytes, limit: u64, line: bool) -> i32 { state.pipes.read_chunk(fd, mut into, limit, line) }
+    fn ready_pipe() -> Option<hb.Handle> { state.pipes.ready() }
+    fn set_status(code: u8) { state.status.set(code) }
+    fn status() -> Option<u8> { state.status.get() }
+    fn allow_write() { state.files.allow_write() }
+    fn writable() -> bool { state.files.writable() }
+    fn temp_dir() -> str { state.files.temp_dir() }
+    fn file_proto() -> Option<hb.Handle> { state.files.proto() }
+    fn set_file_proto(h: hb.Handle) { state.files.set_proto(h) }
+    fn files_full() -> bool { state.files.full() }
+    fn file(key: hb.NativeResource) -> Option<File> { state.files.get(key) }
+    fn put_file(f: File) { state.files.put(f) }
+    fn remove_file(key: hb.NativeResource) -> Option<File> { state.files.remove(key) }
+    fn id() -> u64 { state.ports.id() }
+    fn add_port(peer: u64, object: hb.Handle) { state.ports.add(peer, object) }
+    fn peer(vm: hb.Vm, object: hb.Value) -> Option<u64> { state.ports.peer(vm, object) }
+    fn active_ports() -> u64 { state.ports.active() }
+    fn port_handler(peer: u64) -> Option<hb.Handle> { state.ports.handler(peer) }
+    fn replace_port_handler(peer: u64, next: Option<hb.Handle>) -> Option<hb.Handle> { state.ports.replace(peer, next) }
+}
+layer CurrentProcess: Process {
+    let state: ProcessState = process_state()
+    defer end_process(move state)
+    fn open_worker(name: Option<str>) -> Option<u64> { state.workers.open(name) }
+    fn worker_pending() -> bool { state.workers.pending() }
+    fn start_worker() -> Option<Launch> { state.workers.start() }
+    fn post(move letter: Envelope) -> bool { state.workers.post(move letter) }
+    fn poll_mail(id: u64, active: u64, shared_wait: bool) -> Receive { state.workers.poll(id, active, shared_wait) }
+    fn drain(id: u64) { state.workers.drain(id) }
+    fn signal(id: u64) { state.workers.signal(id) }
+    fn wait(id: u64, ms: u64) { state.workers.wait(id, ms) }
+    fn done(id: u64, code: u8) { state.workers.done(id, code) }
+    fn stopping() -> bool { state.workers.stopping() }
+    fn stop() { state.workers.stop() }
+    fn promote(mut bytes: Vec<u8>) -> Option<u64> { state.arena.promote(mut bytes) }
+    fn block(id: u64) -> Option<std.sync.Shared<std.sync.Mutex<hb.SharedBlock>>> { state.arena.block(id) }
+    fn cancel_waits(owner: u64) { state.arena.cancel_waits(owner) }
+    fn allow_blocking() { state.agents.allow_blocking() }
+    fn can_block() -> bool { state.agents.can_block() }
+    fn start_agent(move script: AgentScript) { state.agents.start(move script) }
+    fn agent_pending() -> bool { state.agents.pending() }
+    fn take_agent() -> Option<AgentScript> { state.agents.take() }
+    fn agent_started() { state.agents.started() }
+    fn close_agents() { state.agents.close() }
+    fn broadcast(move packet: Broadcast) { state.agents.broadcast(state.workers, move packet) }
+    fn receive(id: u64) -> Option<Broadcast> { state.agents.receive(state.workers, id) }
+    fn report(move text: hb.Text) -> bool { state.agents.report(move text) }
+    fn get_report() -> Option<hb.Text> { state.agents.get_report() }
+    fn leave(id: u64, code: u8) { state.agents.leave(state.workers, id, code) }
+    fn agent_active(id: u64) -> bool { state.agents.active(id) }
+    fn failure() -> u8 { state.agents.failure() }
+}
+fn shell_state(owner: u64, pid: u32, directory: str) -> ShellState {
+    ShellState {
+        pid, timers: Timers { state: std.sync.Mutex.new(Queue {}) }, pipes: Pipes { state: std.sync.Mutex.new(PipeState {}) }
+        status: ExitStatus { status: std.sync.Mutex.new<Option<u8>>(.None) }
+        files: Files { directory: directory.clone(), table: std.sync.Mutex.new(Table { entries: Map.new<hb.NativeResource, File>() }) }
+        ports: Ports { owner, ports: std.sync.Mutex.new<Vec<Port>>([]) }
+    }
+}
+priv fn process_state() -> ProcessState {
+    ProcessState {
+        workers: Workers { hub: std.sync.Mutex.new(Hub {}), wake: bells(), stopped: std.sync.Atomic.new(false) }
+        arena: SharedArena { store: std.sync.Mutex.new(Blocks {}) }
+        agents: Agents { group: std.sync.Mutex.new(Group {}), launch: std.sync.Semaphore.new(0), ready: std.sync.Semaphore.new(0), blocking: std.sync.Atomic.new(false) }
+    }
+}
+priv fn end_shell(move state: ShellState) {
+    let ShellState { timers, pipes, status, files, ports, .. } = move state
+    let _ = std.sync.Mutex.into_inner(move timers.state)
+    let _ = std.sync.Mutex.into_inner(move pipes.state)
+    let _ = std.sync.Mutex.into_inner(move status.status)
+    let _ = std.sync.Mutex.into_inner(move files.table)
+    let _ = std.sync.Mutex.into_inner(move ports.ports)
+}
+priv fn end_process(move state: ProcessState) {
+    let ProcessState { workers, arena, agents } = move state
+    let _ = std.sync.Mutex.into_inner(move workers.hub)
+    let _ = std.sync.Mutex.into_inner(move agents.group)
+    release_blocks(move arena.store)
+}
+
+pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Shell, Process } {
+    fn shared_block(id: u64) -> Option<std.sync.Shared<std.sync.Mutex<hb.SharedBlock>>> { Process.block(id) }
+    fn cancelled() -> bool { Process.stopping() }
     fn now_ms() -> f64 { (std.sys.Clock.wall().ns / 1000000i64).to_f64() }
     fn monotonic_ms() -> u64 { clock_ms() }
-    fn worker_id() -> u64 { Ports.id() }
-    fn main_can_block() -> bool { Agents.can_block() }
-    fn park_worker(ms: u64) { Workers.wait(Ports.id(), ms) }
-    fn signal_worker(id: u64) { Workers.signal(id) }
+    fn worker_id() -> u64 { Shell.id() }
+    fn main_can_block() -> bool { Process.can_block() }
+    fn park_worker(ms: u64) { Process.wait(Shell.id(), ms) }
+    fn signal_worker(id: u64) { Process.signal(id) }
     fn seed() -> u64 {
         let bytes = std.sys.Random.bytes(8) catch { _ => return std.sys.Clock.now() }
         let seed = 0u64
@@ -24,7 +187,7 @@ pub layer shell.Output: hb.Host needs { std.sys.Stdio, std.sys.Clock, std.sys.Ra
     }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         if id == NOW { return hb.Value.num(std.sys.Clock.now().to_f64() / 1_000_000.0) }
-        if id == GETPID { return hb.Value.int(ProcessId.get().to_i32()) }
+        if id == GETPID { return hb.Value.int(Shell.pid().to_i32()) }
         if id >= SET_TIMEOUT && id <= SLEEP_ASYNC {
             provide { shell.Output } { return timer_call(mut vm, id, c)? }
         }
@@ -80,7 +243,7 @@ priv fn shell_vm() -> hb.Vm {
     vm
 }
 
-priv fn set_arguments(mut vm: hb.Vm, args: [str], test262: bool) needs { Ports } fails { hb.Stop } {
+priv fn set_arguments(mut vm: hb.Vm, args: [str], test262: bool) needs { Shell } fails { hb.Stop } {
     let values: Vec<hb.Value> = Vec.with_capacity(args.len())
     for arg in args {
         let text = hb.Text.from_utf8(std.bytes.of_str(arg)) catch { _ => fail vm.error(.Type, "invalid argument encoding") }
@@ -88,11 +251,11 @@ priv fn set_arguments(mut vm: hb.Vm, args: [str], test262: bool) needs { Ports }
     }
     let argv = vm.new_array(move values)?
     vm.constant(vm.global_object, "scriptArgs", argv, hb.PF_DATA)?
-    if Ports.id() != 0 { install_parent(mut vm)? }
+    if Shell.id() != 0 { install_parent(mut vm)? }
     if test262 { let _ = install_test262(mut vm)? }
 }
 
-fn shell_init(mut vm: hb.Vm, args: [str], test262: bool = false) -> bool needs { hb.Host, std.sys.Stdio, Ports } {
+fn shell_init(mut vm: hb.Vm, args: [str], test262: bool = false) -> bool needs { hb.Host, std.sys.Stdio, Shell } {
     if (try set_arguments(mut vm, args, test262)) is .Err(s) {
         let e = match s { .Throw(v) => hb.EvalError.Thrown(v), .Halt(h) => hb.EvalError.Halted(h) }
         std.sys.Stdio.eprintln(vm.describe(e))
@@ -101,7 +264,7 @@ fn shell_init(mut vm: hb.Vm, args: [str], test262: bool = false) -> bool needs {
     true
 }
 
-priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, test262: bool, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio, Timers, Pipes, std.sys.Clock, ExitStatus, Ports, Workers, SharedArena, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files, Agents } {
+priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, test262: bool, args: [str]) -> u8 needs { hb.Host, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
     // The shell uses tickets only for sleepAsync. Leave the embedding default intact.
     let vm = hb.Vm.from_image(SHELL_VM, hb.Limits { memory_bytes: limits.memory_bytes, pending_calls: std.u32.MAX })
     defer { vm.heap.retire_resources(); drain_files(mut vm) }
@@ -112,24 +275,24 @@ priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, te
     scope {
         let pool = fork { serve_agents(limits) }
         let result = execute(mut vm, move source, name, module)
-        Workers.stop()
-        Agents.close()
+        Process.stop()
+        Process.close_agents()
         std.tasks.Task.join_ok(move pool)
-        let failure = Agents.failure()
+        let failure = Process.failure()
         if failure != 0 { failure } else { result }
     }
 }
 
-priv fn execute(mut vm: hb.Vm, move source: Vec<u8>, name: str, module: bool) -> u8 needs { hb.Host, std.sys.Stdio, Timers, Pipes, std.sys.Clock, ExitStatus, Ports, Workers, SharedArena, std.tasks.Tasks, std.sys.Random, std.sys.Fs, ProcessId, Files, Agents } {
+priv fn execute(mut vm: hb.Vm, move source: Vec<u8>, name: str, module: bool) -> u8 needs { hb.Host, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
     if (try vm.eval(move source, name, module)) is .Err(e) {
-        if Agents.failure() != 0 { return Agents.failure() }
-        if ExitStatus.get() is .Some(code) { return code }
+        if Process.failure() != 0 { return Process.failure() }
+        if Shell.status() is .Some(code) { return code }
         std.sys.Stdio.eprintln(vm.describe(e))
         return if e.is_unsupported() { 2 } else { 1 }
     }
     let jobs = try run_parent(mut vm, name, module)
-    if Agents.failure() != 0 { return Agents.failure() }
-    if ExitStatus.get() is .Some(code) { return code }
+    if Process.failure() != 0 { return Process.failure() }
+    if Shell.status() is .Some(code) { return code }
     if module && !(jobs is .Err(.Halted(_))) {
         match try vm.module_result(name) {
             .Err(e) => { std.sys.Stdio.eprintln(vm.describe(e)); return 1 }
@@ -165,8 +328,9 @@ priv fn error(message: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     let pid = std.os.current_pid()
     let directory = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+    let state = shell_state(0, pid, directory)
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
-              TimerQueue, PipeTable, ShellExit, CurrentProcess(pid), ShellFiles(move directory), SharedStore, WorkerBus, AgentGroup, AgentPorts(0), shell.Output } {
+              AgentShell(move state), CurrentProcess, shell.Output } {
         let args = std.os.args()
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
             let _ = try std.sys.Stdio.write_out("${USAGE}\n")
@@ -178,13 +342,13 @@ pub fn main() -> u8 {
         let test262 = false
         while first < args.len() {
             if args[first] == "--allow-write" {
-                Files.allow_write()
+                Shell.allow_write()
                 first += 1
             } else if args[first] == "--test262" {
                 test262 = true
                 first += 1
             } else if args[first] == "--can-block" && test262 {
-                Agents.allow_blocking()
+                Process.allow_blocking()
                 first += 1
             } else if args[first] == "--steps" && first + 1 < args.len() && limits.steps == 0 {
                 limits.steps = std.num.parse_u64(args[first + 1]) ?? 0

@@ -30,36 +30,23 @@ enum Descriptor { Regular(i32), Pipe(i32) }
 struct File { key: hb.NativeResource, fd: Descriptor, mode: std.sys.OpenHow, at: u64 = 0, eof: bool = false, error: bool = false }
 priv struct Table { entries: Map<hb.NativeResource, File>, proto: Option<hb.Handle> = .None, writable: bool = false }
 
-service Files {
-    fn allow_write()
-    fn writable() -> bool
-    fn temp_dir() -> str
-    fn proto() -> Option<hb.Handle>
-    fn set_proto(h: hb.Handle)
-    fn full() -> bool
-    fn get(key: hb.NativeResource) -> Option<File>
-    fn put(f: File)
-    fn remove(key: hb.NativeResource) -> Option<File>
-}
 
-layer ShellFiles(move directory: str): Files {
-    let table: std.sync.Mutex<Table> = std.sync.Mutex.new(Table { entries: Map.new<hb.NativeResource, File>() })
-    fn allow_write() { table.with { mut t => t.writable = true } }
-    fn writable() -> bool { table.with { mut t => t.writable } }
-    fn temp_dir() -> str { directory.clone() }
-    fn proto() -> Option<hb.Handle> { table.with { mut t => t.proto.clone() } }
-    fn set_proto(h: hb.Handle) { table.with { mut t => t.proto = .Some(h.clone()) } }
-    fn full() -> bool { table.with { mut t => t.entries.len() >= 256 } }
-    fn get(key: hb.NativeResource) -> Option<File> { table.with { mut t => t.entries.lookup(key) } }
-    fn put(f: File) { table.with { mut t => t.entries.insert(f.key, f.clone()) } }
-    fn remove(key: hb.NativeResource) -> Option<File> { table.with { mut t => t.entries.remove(key) } }
-}
+struct Files { directory: str, table: std.sync.Mutex<Table> }
+fn Files.allow_write(s: Files) { s.table.with { mut t => t.writable = true } }
+fn Files.writable(s: Files) -> bool { s.table.with { mut t => t.writable } }
+fn Files.temp_dir(s: Files) -> str { s.directory.clone() }
+fn Files.proto(s: Files) -> Option<hb.Handle> { s.table.with { mut t => t.proto.clone() } }
+fn Files.set_proto(s: Files, h: hb.Handle) { s.table.with { mut t => t.proto = .Some(h.clone()) } }
+fn Files.full(s: Files) -> bool { s.table.with { mut t => t.entries.len() >= 256 } }
+fn Files.get(s: Files, key: hb.NativeResource) -> Option<File> { s.table.with { mut t => t.entries.lookup(key) } }
+fn Files.put(s: Files, f: File) { s.table.with { mut t => t.entries.insert(f.key, f.clone()) } }
+fn Files.remove(s: Files, key: hb.NativeResource) -> Option<File> { s.table.with { mut t => t.entries.remove(key) } }
 
-priv fn close_file(mut vm: hb.Vm, fd: Descriptor) -> i32 needs { Pipes, std.sys.Fs } {
+priv fn close_file(mut vm: hb.Vm, fd: Descriptor) -> i32 needs { Shell, std.sys.Fs } {
     match fd {
         .Regular(raw) => match try std.sys.Fs.close(std.os.from_raw(raw)) { .Ok(_) => 0i32, .Err(e) => -errno(e) }
         .Pipe(end) => {
-            let (rc, old) = Pipes.close(end)
+            let (rc, old) = Shell.close_pipe(end)
             if old is .Some(h) { vm.heap.release_handle(move h) catch { _ => assert false } }
             rc
         }
@@ -67,9 +54,9 @@ priv fn close_file(mut vm: hb.Vm, fd: Descriptor) -> i32 needs { Pipes, std.sys.
 }
 
 // Neither the collector nor the file table lock performs I/O.
-fn drain_files(mut vm: hb.Vm) needs { Files, Pipes, std.sys.Fs } {
+fn drain_files(mut vm: hb.Vm) needs { Shell, std.sys.Fs } {
     while vm.heap.take_resource() is .Some(key) {
-        let .Some(f) = Files.remove(key) else { assert false; return }
+        let .Some(f) = Shell.remove_file(key) else { assert false; return }
         let _ = close_file(mut vm, f.fd)
     }
 }
@@ -84,8 +71,8 @@ fn install_files(mut vm: hb.Vm, exports: hb.Value) fails { hb.Stop } {
     }
 }
 
-priv fn file_proto(mut vm: hb.Vm) -> hb.Value needs { Files } fails { hb.Stop } {
-    if Files.proto() is .Some(h) { return vm.heap.held(h) catch { _ => fail hb.Stop.Halt(.Internal) } }
+priv fn file_proto(mut vm: hb.Vm) -> hb.Value needs { Shell } fails { hb.Stop } {
+    if Shell.file_proto() is .Some(h) { return vm.heap.held(h) catch { _ => fail hb.Stop.Halt(.Internal) } }
     let proto = vm.new_object(.Object, vm.protos.object)?
     for (name, length, id) in [
         ("close", 0u32, CLOSE), ("puts", 1, FILE_PUTS), ("printf", 1, FILE_PRINTF), ("flush", 0, FLUSH),
@@ -97,7 +84,7 @@ priv fn file_proto(mut vm: hb.Vm) -> hb.Value needs { Files } fails { hb.Stop } 
         let method = vm.host_value(name, length, id)?
         vm.constant(proto, name, method, hb.PF_METHOD)?
     }
-    Files.set_proto(vm.heap.retain(proto) catch { _ => fail vm.error(.Internal, "out of memory") })
+    Shell.set_file_proto(vm.heap.retain(proto) catch { _ => fail vm.error(.Internal, "out of memory") })
     proto
 }
 
@@ -116,9 +103,9 @@ priv fn set_errno(mut vm: hb.Vm, obj: hb.Value, code: i32) needs { hb.Host } fai
 }
 
 // Create exclusively with mode 0600 and unlink before returning the descriptor to the shell.
-priv fn anonymous_file() -> i32 needs { Files, std.sys.Fs } fails { std.sys.IoError } {
+priv fn anonymous_file() -> i32 needs { Shell, std.sys.Fs } fails { std.sys.IoError } {
     let (pid, seed) = std.sys.Fs.temp_seed("hemobyte")
-    let dir = Files.temp_dir()
+    let dir = Shell.temp_dir()
     for i in 0u64..64 {
         let path = std.os.temp_name(dir, "hemobyte", pid, seed.wrapping_add(i))
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) catch {
@@ -130,8 +117,8 @@ priv fn anonymous_file() -> i32 needs { Files, std.sys.Fs } fails { std.sys.IoEr
     fail std.sys.io_of(std.os.EEXIST, dir)
 }
 
-priv fn named_file(vm: hb.Vm, name: str, how: std.sys.OpenHow) -> i32 needs { Files, std.sys.Fs } fails { std.sys.IoError } {
-    if !(how is .ReadNonBlock) && !Files.writable() { fail std.sys.io_of(std.os.EACCES, name) }
+priv fn named_file(vm: hb.Vm, name: str, how: std.sys.OpenHow) -> i32 needs { Shell, std.sys.Fs } fails { std.sys.IoError } {
+    if !(how is .ReadNonBlock) && !Shell.writable() { fail std.sys.io_of(std.os.EACCES, name) }
     let .Some((spec, base)) = standard_path(vm, name) else { fail std.sys.io_of(std.os.EACCES, name) }
     if name.is_empty() { fail std.sys.io_of(std.os.ENOENT, name) }
     let path = hb.module_id(spec, base)
@@ -148,8 +135,8 @@ priv fn named_file(vm: hb.Vm, name: str, how: std.sys.OpenHow) -> i32 needs { Fi
     std.os.into_raw(move fd)
 }
 
-priv fn remove_file(mut vm: hb.Vm, arg: hb.Value) -> i32 needs { Files, std.sys.Fs, hb.Host } fails { hb.Stop } {
-    if !Files.writable() { return -std.os.EACCES }
+priv fn remove_file(mut vm: hb.Vm, arg: hb.Value) -> i32 needs { Shell, std.sys.Fs, hb.Host } fails { hb.Stop } {
+    if !Shell.writable() { return -std.os.EACCES }
     let bytes = print_bytes(mut vm, arg)?
     let name = std.text.from_utf8(bytes) catch { _ => return -std.os.EINVAL }
     let .Some((spec, base)) = standard_path(vm, name) else { return -std.os.EACCES }
@@ -160,7 +147,7 @@ priv fn remove_file(mut vm: hb.Vm, arg: hb.Value) -> i32 needs { Files, std.sys.
     0
 }
 
-priv fn open_file(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { Files, Pipes, std.sys.Fs, hb.Host } fails { hb.Stop } {
+priv fn open_file(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { Shell, std.sys.Fs, hb.Host } fails { hb.Stop } {
     let err = vm.arg(c, if id == TMPFILE { 0 } else { 2 })
     let name = ""
     let end = 0i32
@@ -181,13 +168,13 @@ priv fn open_file(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { Files,
         }
     }
     drain_files(mut vm)
-    if Files.full() {
+    if Shell.files_full() {
         vm.collect()
         drain_files(mut vm)
-        if Files.full() { set_errno(mut vm, err, std.os.EMFILE)?; return hb.NULL }
+        if Shell.files_full() { set_errno(mut vm, err, std.os.EMFILE)?; return hb.NULL }
     }
     let descriptor: Descriptor = if id == FDOPEN {
-        let code = Pipes.claim(end, mode)
+        let code = Shell.claim_pipe(end, mode)
         if code != 0 { set_errno(mut vm, err, code)?; return hb.NULL }
         .Pipe(end)
     } else {
@@ -206,26 +193,26 @@ priv fn open_file(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { Files,
         at = std.sys.Fs.size(fd) catch { _ => 0u64 }
         let _ = std.os.into_raw(move fd)
     }
-    Files.put(File { key, fd: descriptor, at, mode: how })
-    errdefer { let _ = try vm.heap.release_resource(key); let _ = Files.remove(key) }
+    Shell.put_file(File { key, fd: descriptor, at, mode: how })
+    errdefer { let _ = try vm.heap.release_resource(key); let _ = Shell.remove_file(key) }
     // An errno setter can collect and even open more files before we return.
     vm.root(receiver)
     set_errno(mut vm, err, 0)?
     receiver
 }
 
-priv fn active(mut vm: hb.Vm, receiver: hb.Value) -> File needs { Files } fails { hb.Stop } {
+priv fn active(mut vm: hb.Vm, receiver: hb.Value) -> File needs { Shell } fails { hb.Stop } {
     let key = vm.heap.resource(receiver) ?? fail vm.error(.Type, "invalid file handle")
-    Files.get(key) ?? fail vm.error(.Type, "invalid file handle")
+    Shell.file(key) ?? fail vm.error(.Type, "invalid file handle")
 }
 
 // Neither a descriptor nor a buffer slice may be borrowed across JS argument coercion.
-priv fn write_bytes(mut f: File, bytes: [u8]) -> u64 needs { std.sys.Fs, Pipes } {
+priv fn write_bytes(mut f: File, bytes: [u8]) -> u64 needs { std.sys.Fs, Shell } {
     if bytes.is_empty() { return 0 }
     let raw = match f.fd {
         .Regular(n) => n
         .Pipe(end) => {
-            let n = Pipes.write(end, bytes)
+            let n = Shell.write_pipe(end, bytes)
             if n < 0 || n.to_u64() < bytes.len() { f.error = true }
             return std.num.max(0i32, n).to_u64()
         }
@@ -245,7 +232,7 @@ priv fn write_bytes(mut f: File, bytes: [u8]) -> u64 needs { std.sys.Fs, Pipes }
     n
 }
 
-priv fn read_bytes(mut vm: hb.Vm, mut f: File, limit: u64, line: bool) -> Vec<u8> needs { std.sys.Fs, Pipes } fails { hb.Stop } {
+priv fn read_bytes(mut vm: hb.Vm, mut f: File, limit: u64, line: bool) -> Vec<u8> needs { std.sys.Fs, Shell } fails { hb.Stop } {
     let data = std.bytes.Bytes.new()
     while !f.eof && data.len() < limit {
         let start = data.len()
@@ -257,7 +244,7 @@ priv fn read_bytes(mut vm: hb.Vm, mut f: File, limit: u64, line: bool) -> Vec<u8
                 std.sys.Fs.read_at(fd, f.at, want, mut data) catch { _ => { f.error = true; break } }
             }
             .Pipe(end) => {
-                let count = Pipes.read_chunk(end, mut data, want, line)
+                let count = Shell.read_pipe_chunk(end, mut data, want, line)
                 if count < 0 { f.error = true; break }
                 count.to_u64()
             }
@@ -319,7 +306,7 @@ priv fn seek_file(mut f: File, offset: i64, whence: i32) -> i32 needs { std.sys.
     0
 }
 
-priv fn transfer(mut vm: hb.Vm, c: hb.Call, read: bool) -> hb.Value needs { Files, Pipes, std.sys.Fs, hb.Host } fails { hb.Stop } {
+priv fn transfer(mut vm: hb.Vm, c: hb.Call, read: bool) -> hb.Value needs { Shell, std.sys.Fs, hb.Host } fails { hb.Stop } {
     let buf = vm.arg(c, 0)
     let pos = vm.to_index(vm.arg(c, 1))?
     let len = vm.to_index(vm.arg(c, 2))?
@@ -345,22 +332,22 @@ priv fn transfer(mut vm: hb.Vm, c: hb.Call, read: bool) -> hb.Value needs { File
         } else { write_bytes(mut f, vm.heap.buffers[d].bytes[pos..pos + len]) }
     }
     if !read && n < len { f.error = true }
-    Files.put(f)
+    Shell.put_file(f)
     hb.Value.int(n.to_i32())
 }
 
-fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Files, Pipes, std.sys.Fs } fails { hb.Stop } {
+fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Shell, std.sys.Fs } fails { hb.Stop } {
     if id == FILE_REMOVE { return hb.Value.int(remove_file(mut vm, vm.arg(c, 0))?) }
     if id == FILE_OPEN || id == TMPFILE || id == FDOPEN { return open_file(mut vm, id, c)? }
     let f = active(mut vm, c.this)?
     if id == CLOSE {
         vm.heap.release_resource(f.key) catch { _ => fail hb.Stop.Halt(.Internal) }
-        let _ = Files.remove(f.key)
+        let _ = Shell.remove_file(f.key)
         return hb.Value.int(close_file(mut vm, f.fd))
     }
     if id == EOF { return hb.Value.bool(f.eof) }
     if id == ERROR { return hb.Value.bool(f.error) }
-    if id == CLEARERR { f.eof = false; f.error = false; Files.put(f); return hb.UNDEF }
+    if id == CLEARERR { f.eof = false; f.error = false; Shell.put_file(f); return hb.UNDEF }
     if id == FLUSH { return hb.UNDEF } // Writes are unbuffered.
     if id == TELL || id == TELLO {
         let at = if f.fd is .Pipe(_) { -1i64 } else { f.at.to_i64() }
@@ -375,7 +362,7 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
         let whence = hb.to_int32(vm.to_number(vm.arg(c, 1))?)
         f = active(mut vm, c.this)?
         let rc = seek_file(mut f, offset, whence)
-        Files.put(f)
+        Shell.put_file(f)
         return hb.Value.int(rc)
     }
     if id == FILE_PUTS {
@@ -383,7 +370,7 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
             let bytes = print_bytes(mut vm, vm.arg(c, i))?
             f = active(mut vm, c.this)?
             let _ = write_bytes(mut f, bytes)
-            Files.put(f)
+            Shell.put_file(f)
         }
         return hb.UNDEF
     }
@@ -393,7 +380,7 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
         else if c.argc != 0 { print_format(mut vm, c, print_bytes(mut vm, arg)?, false, mut bytes)? }
         f = active(mut vm, c.this)?
         let n = write_bytes(mut f, bytes)
-        Files.put(f)
+        Shell.put_file(f)
         if id == PUT_BYTE { return hb.Value.int(if n == 0 { -1 } else { bytes[0].to_i32() }) }
         return hb.Value.int(n.to_i32())
     }
@@ -401,7 +388,7 @@ fn file_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, Fi
     f = active(mut vm, c.this)?
     let before = f.at
     let bytes = read_bytes(mut vm, mut f, limit, id == GETLINE)?
-    Files.put(f)
+    Shell.put_file(f)
     if id == GET_BYTE { return hb.Value.int(if bytes.is_empty() { -1 } else { bytes[0].to_i32() }) }
     if id == GETLINE && before == f.at { return hb.NULL }
     if id == READ_BUFFER {
