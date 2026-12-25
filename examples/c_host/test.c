@@ -907,6 +907,43 @@ static void checkpoints(void) {
         CHECK(!strcmp(asked(first), "[]") && strstr(first, "\"value\":7}\n"));
     }
 
+    /* New writes wait for the old ones, also in a prepared run, and more than pending_calls may do so. */
+    hbc_Profile few = hb_default_profile();
+    few.options.limits.pending_calls = 2;
+    static const char crowd[] = "{\"entry\":\"a\",\"export\":\"default\",\"modules\":{\"a\":"
+        "\"export default async n => { const all = [buy(0)]; for (let i = 1; i <= n; i++) all.push(buy(i)); await Promise.all(all); if (n == 1) null.x; return n }\"}}";
+    hbc_Preparation prep = hb_prepare_task_with_profile(BYTES(crowd), BYTES("[\"find\",\"buy\"]"), &few);
+    hbc_RunContext many = from(&s, "", "");
+    h = hb_start_prepared_with_context(prep.program, BYTES("1"), &many);
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    keep(h, first, sizeof first);
+    many = from(&s, first, "");
+    h = hb_start_prepared_with_context(prep.program, BYTES("5"), &many);
+    expect(h, hbc_Kind_Done, "", "5");
+    CHECK(!strcmp(s.log, "1[2] 1[3] 1[4] 1[5] ") && hb_release(h));
+    /* The limit still counts the calls that tools have. */
+    many = from(&s, "", "");
+    many.answer = NULL;
+    h = hb_start_prepared_with_context(prep.program, BYTES("2"), &many);
+    expect(h, hbc_Kind_Failed, "script", "\"RangeError: too many pending host calls\"");
+    CHECK(hb_release(h) && hb_release_program(prep.program));
+    /* A tool that has started above the limit still gives its answer, and nothing waits for it after that. */
+    for (int asks = 0; asks < 2; asks++) {
+        uint8_t count = 0;
+        many = from(&s, "", "");
+        many.answer = begin, many.host = &count;
+        static const char above[] = "export default async () => { const all = [go(1), go(2)]; let e; try { go(3) } catch (x) { e = x.message } await Promise.all(all); await pay(9); return e }";
+        const char *names = asks ? "[\"go\",{\"name\":\"pay\",\"approve\":true}]" : "[\"go\",\"pay\"]";
+        h = hb_start_profile_with_context(BYTES(above), BYTES("null"), (const uint8_t *)names, strlen(names), &few, &many);
+        for (int i = 0; i < 3; i++) CHECK(hb_reply(h, UINT32_C(0x80000000) + i, false, BYTES("7")));
+        if (asks) expect(h, hbc_Kind_Paused, "", "");
+        else {
+            CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "pay", "[9]"), false, BYTES("7")));
+            expect(h, hbc_Kind_Done, "", "\"too many pending host calls\"");
+        }
+        CHECK(!strstr(asked(copy(h, first, sizeof first)), "\"unknown\"") && hb_release(h));
+    }
+
     /* A script that expects a plain value gets it again, and a new write of such a tool cannot wait for the others. */
     h = recorded(&s, "export default async () => { let e; try { price(0) } catch (x) { e = x } buy(1); return [e, price(1) + 1, null.x] }", "", "");
     expect(h, hbc_Kind_Failed, "script", NULL);

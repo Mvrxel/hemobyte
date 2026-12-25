@@ -109,9 +109,7 @@ fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, too
     if !stored { call = r.log.call(.Call, tool, read, args) }
     if answer is .Some((a, _)) {
         if !a.own_call() { fail vm.error(.Type, "invalid tool answer") }
-        let (promise, ticket) = vm.host_pending()?
-        queue.push(Pending { ticket, tool, args: "", call: a.data_len.to_u32(), entry: call })
-        return promise
+        return r.started(mut vm, tool, a.data_len.to_u32(), call, mut queue)?
     }
     if stored { r.log.mark(.Queued, call) }
     r.queue_up(mut vm, tool, move args, call, mut queue)?
@@ -119,8 +117,22 @@ fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, too
 
 /// The host gets the call from hb_next.
 priv fn Record.queue_up(mut r: Record, mut vm: hb.Vm, tool: u32, move args: str, call: u32, mut queue: Vec<Pending>) -> hb.Value fails { hb.Stop } {
-    let (promise, ticket) = vm.host_pending() catch { stop => { r.log.answer(call, .Plain, .Error, std.bytes.of_str(TOO_MANY)); fail stop } }
+    if r.flying >= r.pending {
+        r.log.answer(call, .Plain, .Error, std.bytes.of_str(TOO_MANY))
+        fail vm.error(.Range, TOO_MANY)
+    }
+    r.flying += 1
+    let (promise, ticket) = vm.host_pending()?
     queue.push(Pending { ticket, tool, args: move args, entry: call })
+    promise
+}
+
+/// The host works on the call, whether or not the script gets a promise for it. So its answer always has a ticket.
+priv fn Record.started(mut r: Record, mut vm: hb.Vm, tool: u32, call: u32, entry: u32, mut queue: Vec<Pending>) -> hb.Value fails { hb.Stop } {
+    r.flying += 1
+    let (promise, ticket) = vm.host_pending()?
+    queue.push(Pending { ticket, tool, args: "", call, entry })
+    if r.flying > r.pending { fail vm.error(.Range, TOO_MANY) }
     promise
 }
 
@@ -151,13 +163,13 @@ fn Record.pulled(mut r: Record, c: Config, context: RunContext, call: u32) needs
 
 /// The answer to a call that the host had, with the clock if it moved. It can come after the end of the script.
 fn Record.answer(mut r: Record, c: Config, context: RunContext, call: u32, kind: AnswerKind, data: [u8], time: Option<i64>) needs { Desk } {
-    if r.strict { r.flying -= 1 }
+    r.flying -= 1
     if r.plans(call) { return }
     r.log.answer(call, .Later, fate_of(kind), data, time)
     if r.log.stored { r.log.flush(c, context) }
 }
 fn Record.take_back(mut r: Record, call: u32) {
-    if r.strict { r.flying += 1 }
+    r.flying += 1
     if !r.plans(call) { r.log.take_back() }
 }
 /// The host had a call, but no tool got it.
@@ -259,25 +271,8 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
             let reply = reply_of(mut vm, kind, std.bytes.of_str(r.calls[at.to_u64()].data), c.data)? ?? fail vm.error(.Type, "invalid tool answer")
             hand_over(mut vm, kind, reply)?
         }
-        .Queue => {
-            let id = r.calls[at.to_u64()].id
-            if r.flying >= r.pending {
-                r.log.answer(id, .Plain, .Error, std.bytes.of_str(TOO_MANY))
-                fail vm.error(.Range, TOO_MANY)
-            }
-            let (promise, ticket) = vm.host_pending()?
-            r.flying += 1
-            queue.push(Pending { ticket, tool, args: args.clone(), entry: id })
-            promise
-        }
-        .Started(call) => {
-            // The tool works on it whether or not the script gets a promise.
-            r.flying += 1
-            if r.flying > r.pending { fail vm.error(.Range, TOO_MANY) }
-            let (promise, ticket) = vm.host_pending()?
-            queue.push(Pending { ticket, tool, args: "", call, entry: r.calls[at.to_u64()].id })
-            promise
-        }
+        .Queue => r.queue_up(mut vm, tool, args.clone(), r.calls[at.to_u64()].id, mut queue)?
+        .Started(call) => r.started(mut vm, tool, call, r.calls[at.to_u64()].id, mut queue)?
     }
 }
 
