@@ -91,7 +91,8 @@ pub struct Regexp {
 
 /// Reusable memory for matching. After .Match, caps[2 * g] and caps[2 * g + 1] are where group g
 /// starts and ends in UTF-16 code units, or RE_NONE.
-pub struct RegexpWork { caps: Vec<u32>, stack: Vec<u64>, unsaved: bool = false }
+/// rest: the steps left after the slice that the matcher counts down.
+pub struct RegexpWork { caps: Vec<u32>, stack: Vec<u64>, unsaved: bool = false, rest: u64 = 0 }
 
 /// Steps: the budget ran out. Stack: backtracking needed too much memory.
 @derive(Copy, Eq, Show)
@@ -612,26 +613,41 @@ impl ReUnit for u16 {
 }
 
 /// Searches from `start`, or only at `start` with the y flag. `steps` bounds the work and is
-/// reduced by what was used; 0 means unlimited. Counts backtracks and loop iterations.
-pub fn Regexp.exec(re: Regexp, input: Text, start: u64, mut work: RegexpWork, mut steps: u64) -> RegexpEnd {
+/// reduced by what was used; 0 means unlimited. Counts backtracks and loop iterations. A long search asks `cancelled` now
+/// and then, and ends with Steps when that is true.
+pub fn Regexp.exec(re: Regexp, input: Text, start: u64, mut work: RegexpWork, mut steps: u64, cancelled: () -> bool) -> RegexpEnd {
     if start > input.len() { return .Miss }
-    let left = if steps == 0 { 0xffff_ffff_ffff_ffffu64 } else { steps }
+    let budget = if steps == 0 { std.u64.MAX } else { steps }
+    let left = std.num.min(budget, RE_SLICE)
+    work.rest = budget - left
     work.stack.clear()
     work.caps.clear()
     work.unsaved = false
     for _ in 0..re.slots { work.caps.push(RE_NONE) }
     let end = match input {
-        .Latin1(s) => re_search(re, s, start, re.need.cost > 0, mut work, mut left)
+        .Latin1(s) => re_search(re, s, start, re.need.cost > 0, mut work, mut left, cancelled)
         // An attempt at every code point is harder to count than one at every unit.
-        .Utf16(s) => re_search(re, s, start, re.need.cost > 0 && re.flags & (RE_U | RE_V) == 0, mut work, mut left)
+        .Utf16(s) => re_search(re, s, start, re.need.cost > 0 && re.flags & (RE_U | RE_V) == 0, mut work, mut left, cancelled)
     }
-    if steps != 0 { steps = left }
+    if steps != 0 { steps = left + work.rest }
     if work.stack.len() > RE_STACK_KEEP { work.stack = [] }
     end
 }
 
+/// A slice takes a few milliseconds.
+priv const RE_SLICE: u64 = 1048576
+
+/// Take the next slice, unless there is none or the host wants to stop.
+@cold priv fn RegexpWork.more(mut w: RegexpWork, mut left: u64, cancelled: () -> bool) -> bool {
+    if w.rest == 0 || cancelled() { return false }
+    let slice = std.num.min(w.rest, RE_SLICE)
+    w.rest -= slice
+    left += slice
+    true
+}
+
 /// With `needs`, looks for re.need.text to pass over places where an attempt would fail.
-priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, needs: bool, mut w: RegexpWork, mut left: u64) -> RegexpEnd {
+priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, needs: bool, mut w: RegexpWork, mut left: u64, cancelled: () -> bool) -> RegexpEnd {
     let unicode = re.flags & (RE_U | RE_V) != 0
     let at = start
     // The character at an offset inside a pair is the whole pair.
@@ -639,7 +655,7 @@ priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, needs: bool, mut w:
     if re.anchored && at > 0 { return .Miss }
     let first = at
     if re.anchored || re.flags & RE_Y != 0 {
-        return if at == s.len && re.start != RE_NONE && !re.start_at_end { .Miss } else { re_match(re, s, at, mut w, mut left) }
+        return if at == s.len && re.start != RE_NONE && !re.start_at_end { .Miss } else { re_match(re, s, at, mut w, mut left, cancelled) }
     }
     let least = re.need.least.to_u64()
     let next: Option<u64> = .None       // where the needed text is
@@ -653,7 +669,7 @@ priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, needs: bool, mut w:
             let tries = if re.start == RE_NONE { to - at } else { ReUnit.count(re, s, at, to, re.start, re.start_scan) }
             if !found && (re.start == RE_NONE || re.start_at_end) { tries += 1 }
             let cost = tries * re.need.cost.to_u64()
-            if cost >= left { left = 1; return .Steps }
+            while cost >= left { if !w.more(mut left, cancelled) { left = 1; return .Steps } }
             left -= cost
             if !found { return .Miss }
             at = to
@@ -667,7 +683,7 @@ priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, needs: bool, mut w:
                 continue
             }
         }
-        let end = re_match(re, s, at, mut w, mut left)
+        let end = re_match(re, s, at, mut w, mut left, cancelled)
         if !(end is .Miss) || at >= s.len { return end }
         at += if unicode { re_point(s, at).1 } else { 1 }
     }
@@ -724,7 +740,7 @@ priv fn RegexpWork.miss(mut w: RegexpWork) -> RegexpEnd {
     .Miss
 }
 
-priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, mut left: u64) -> RegexpEnd {
+priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, mut left: u64, cancelled: () -> bool) -> RegexpEnd {
     let ops: [ReOp] = re.ops
     let at = start
     let pc: u64 = 0
@@ -732,7 +748,7 @@ priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, m
     loop {
         if failed {
             // Undo writes until a choice remains.
-            if left == 1 { return .Steps }
+            if left == 1 && !w.more(mut left, cancelled) { return .Steps }
             left -= 1
             if w.stack.len() > RE_STACK_MAX { return .Stack }
             failed = false
@@ -809,7 +825,7 @@ priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, m
                 pc += 1
             }
             .SplitTo(to) => {
-                if left == 1 { return .Steps }
+                if left == 1 && !w.more(mut left, cancelled) { return .Steps }
                 left -= 1
                 if w.stack.len() > RE_STACK_MAX { return .Stack }
                 w.stack.push(re_entry(RE_CHOICE, (pc + 1).to_u32(), at))
@@ -817,7 +833,7 @@ priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, m
             }
             .Jump(to) => {
                 if to.to_u64() < pc {
-                    if left == 1 { return .Steps }
+                    if left == 1 && !w.more(mut left, cancelled) { return .Steps }
                     left -= 1
                     if w.stack.len() > RE_STACK_MAX { return .Stack }
                 }
@@ -889,7 +905,7 @@ priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, m
                 let l = re.loops[i.to_u64()]
                 let n = w.caps[l.slot.to_u64()]
                 if l.may_be_empty && n >= l.min && w.caps[l.slot.to_u64() + 1].to_u64() == at { failed = true } else {
-                    if left == 1 { return .Steps }
+                    if left == 1 && !w.more(mut left, cancelled) { return .Steps }
                     left -= 1
                     if w.stack.len() > RE_STACK_MAX { return .Stack }
                     w.set(l.slot, n + 1)
