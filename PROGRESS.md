@@ -6,7 +6,7 @@ Started 2026-12-24 23:16 UTC from `4a4e3c1`. **It has no end time.** [Speed phas
 
 The [checkpoint after ten hours](results/README.md) puts the interpreter, `shell.main` at `602855e`, at 1.415× the faster reference and the native tier, `native.main`, at 2.234×. The held-out set gives 1.204× and 1.742×. The phase started at 0.614× and 0.612×. `shell.main` stays the standard build. One held-out workload still takes 11% longer in the native tier, and the native tier's peak memory is at 1.52×, over the limit of 1.5×.
 
-**Since 14:28 UTC agents come first**: code that a model writes has to work the first time, and features count more than speed. [Speed phase](docs/speed.md#agents-come-first) has the goal. The [third code mode round](results/README.md) runs the agents' scripts at 1.69× the faster reference through the C library and at 1.81× through the Blood API, and no script is slower than the reference in a release build. The [first-try benchmark](docs/first-try.md) runs 300 scripts that a model wrote: hemobyte gets 299 right, QuickJS 275.
+**Since 14:28 UTC agents come first**: code that a model writes has to work the first time, and features count more than speed. [Speed phase](docs/speed.md#agents-come-first) has the goal. The [fourth code mode round](results/README.md) runs the agents' scripts at 1.74× the faster reference through the C library and at 1.89× through the Blood API. One script, `search`, is level with the reference in a release build of the C library. The [first-try benchmark](docs/first-try.md) runs 300 scripts that a model wrote: hemobyte gets 299 right, QuickJS 275.
 
 | # | Thread | Assignment |
 |---|---|---|

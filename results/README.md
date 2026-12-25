@@ -1,5 +1,33 @@
 # Performance history
 
+## Code mode, fourth round: 1.74× through the C API, 1.89× through the Blood API
+
+**`pivot`, the last script that lost clearly, now beats both references in every host, and a VM that waits for a tool takes 16% less memory.** `004a955` installs `Intl` and `Temporal` in a VM only when a script uses them, and it makes the small arrays and literals of callbacks in place.
+
+| Host | `057be4b` | `004a955` | Slower on | Peak memory |
+|---|---:|---:|---|---:|
+| C API as documented | 1.51× | 1.55× (1.52–1.58) | `search` | 1.73× |
+| C API with LTO and a profile | 1.64× | 1.74× (1.70–1.75) | `search`, by 0.4% | 1.62× |
+| Blood API | 1.78× | 1.89× (1.85–1.92) | none | 1.56× |
+
+Median µs, C API with LTO and a profile:
+
+| Script | Faster reference | `057be4b` | `004a955` |
+|---|---:|---:|---:|
+| `invoices` | 2,857 | 2,027 | 1,647 |
+| `contacts` | 607 | 367 | 331 |
+| `search` | 2,359 | 2,295 | 2,368 |
+| `pivot` | 2,484 | 2,520 | 1,841 |
+
+| Memory per VM, kB | Better reference | C API, `057be4b` | C API, `004a955` | Blood API, `004a955` |
+|---|---:|---:|---:|---:|
+| Waiting for a tool | 167.2 | 161.3 | **135.6** | 128.2 |
+| Holding a tool's reply | 266.9 | 272.8 | **227.6** | 219.8 |
+
+**No agent script is over 5% slower than before.** Eight more rounds put `search` at 0.0% to +0.7%, but parsing a large JSON text inside a script takes 4.8% longer through the C API as documented (3.3% to 6.3%) and 4.4% longer through Blood. It stays 1.8× to 2.2× ahead of the faster reference, and nobody has found the cause yet. The first VM of a process still runs at 0.63× to 0.69× the reference's speed through the C API.
+
+[Raw samples](codemode-round4.json.gz) have 2 warmups and 15 interleaved timings per script and engine, and there is [a record of the repeats](codemode-round4-repeat.json.gz). The hosts of `057be4b` were built from `9b03a21`, which has the same engine source. The held-out scripts did not run.
+
 ## Code mode, third round: 1.69× through the C API, 1.81× through the Blood API
 
 **With a release build, no agent script is slower than the reference any more**, through the C API or through Blood. `9b03a21` takes 22% to 24% less time than `74fb465` in every host. Most of that comes from JSON, which now goes straight between a script's objects and the host's text.

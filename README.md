@@ -213,8 +213,8 @@ Speed is relative to the faster of QuickJS and QuickJS-NG on each program, as a 
 | --- | --- | ---: | ---: | ---: |
 | 84 benchmarks | Interpreter | 1.474× | 10 | 1.27× |
 | 84 benchmarks | Machine code | 2.334× | 3 | 1.48× |
-| 12 agent scripts | C library, release build | 1.69× | 0 | 1.66× |
-| 12 agent scripts | Blood API | 1.81× | 0 | 1.57× |
+| 12 agent scripts | C library, release build | 1.74× | 1 | 1.62× |
+| 12 agent scripts | Blood API | 1.89× | 0 | 1.56× |
 
 The agent scripts take 0.04 to 2.4 ms each, while a model takes seconds to reply, so this difference hardly shows in an agent. It counts when you run many of them.
 
