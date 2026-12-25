@@ -21,8 +21,10 @@ pub enum Op {
     AddInt, SubInt                              // r[a] = r[b] op imm
     Inc                                         // r[a] = ToNumeric(r[b]) + imm, where imm is 1 or -1
     IncLoop                                     // an Inc whose Poll and JumpLt follow it, see Code.join
-    Neg, BitNot, Not, TypeOf, ToNumber, ToNumeric, ToStr        // r[a] = op r[b]
+    Neg, BitNot, Not, TypeOf, ToNumber, ToNumeric               // r[a] = op r[b]
+    Join                                        // r[a] = the string of the c strings and numbers from r[b] on
     ToKey                                       // r[a] = r[b] as a property key. imm 1: TypeError first when r[c], the object, is undefined or null
+                                                // imm 2 or 3: as a piece for Join, a string or number, converted by String() or as + does
     Lt, Le, Gt, Ge, Eq, Ne, SEq, SNe, InstanceOf, In            // r[a] = r[b] op r[c]
     Jump, JumpTrue, JumpFalse, JumpNullish, JumpDefined         // to imm, testing r[a]
     JumpLt, JumpLe, JumpGt, JumpGe, JumpEq, JumpSEq             // to imm when (r[a] op r[b]) == (c != 0)
@@ -122,6 +124,9 @@ pub struct Code {
     evals: Vec<EvalSite> = []
 }
 
+/// The most pieces that one Join takes.
+const JOIN_PIECES: u64 = 16u64
+
 /// Registers a function may use. The interpreter's window is 256 slots, so a u8 operand cannot leave it.
 pub const MAX_REGS: u32 = 250u32
 
@@ -138,7 +143,7 @@ fn regs0(imm: Imm) -> Shape8 { Shape8 { a: false, b: false, c: false, imm } }
 
 fn Op.operands(op: Op) -> Shape8 {
     match op {
-        .Move | .NewCell | .CellGet | .CellSet | .Neg | .BitNot | .Not | .TypeOf | .ToNumber | .ToNumeric | .ToStr => regs2(.Plain)
+        .Move | .NewCell | .CellGet | .CellSet | .Neg | .BitNot | .Not | .TypeOf | .ToNumber | .ToNumeric => regs2(.Plain)
         .AddInt | .SubInt | .Inc | .IncLoop | .SetProto | .CopyProps | .ToObject => regs2(.Plain)
         .IterOpen | .AsyncIterOpen => regs2(.Plain)
         .IterNext | .AsyncIterCall | .IterUnpack | .Yield | .Delegate | .AsyncDelegate => regs3(.Plain)
@@ -162,7 +167,7 @@ fn Op.operands(op: Op) -> Shape8 {
         .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined => regs1(.Target)
         .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq | .Eval => regs2(.Target)
         .GetField | .GetLength | .SetField | .DefField | .DelField => regs2(.Site)
-        .NewArray | .ArrayPush | .Call | .New | .CallSpread | .NewSpread | .CallApply | .Await => regs2(.Plain)
+        .NewArray | .ArrayPush | .Call | .New | .CallSpread | .NewSpread | .CallApply | .Await | .Join => regs2(.Plain)
         .NewFunc => regs1(.Child)
         .InitClass | .DefMethod | .GetSuper | .SetSuper | .DefClassField => regs3(.Plain)
         .SuperBase | .SuperCall | .SetHome | .SetName | .NewPrivate => regs2(.Plain)
@@ -203,7 +208,7 @@ pub fn Code.verify(code: Code, sites: u64) -> bool {
             .Decorate => { if i.imm != DEC_CLASS && (i.imm & ~DEC_STATIC).to_u32() > DEC_FIELD.to_u32() { return false }; 0u32 }
             .RunInitializers => { if i.imm.to_u32() > 2u32 { return false }; 0u32 }
             .CallSpread | .NewSpread => i.b.to_u32() + 3u32
-            .NewArray | .ArrayPush => i.b.to_u32() + i.c.to_u32()
+            .NewArray | .ArrayPush | .Join => i.b.to_u32() + i.c.to_u32()
             .NewLiteral => { if i.c == 0u8 || i.imm.to_u64() + i.c.to_u64() > sites { return false }; i.b.to_u32() + i.c.to_u32() }
             .CopyProps => i.a.to_u32() + 1u32 + i.c.to_u32()
             .Fill => i.a.to_u32() + i.b.to_u32()
@@ -226,7 +231,7 @@ pub fn Code.verify(code: Code, sites: u64) -> bool {
         if i.op == .SuperCall && i.imm != 0i32 && (i.imm != 1i32 || i.c != 1u8) && (i.imm != 2i32 || code.flags & CF_ARGS == 0u32) { return false }
         // The placeholder of an object that a frame without its arguments could not make.
         if i.op == .LoadMisc && i.imm >= LATER_BIT.to_i32() && (code.flags & (CF_ARGS | CF_GENERATOR | CF_ASYNC) != CF_ARGS || i.imm != (LATER_BIT.to_i32() | i.a.to_i32())) { return false }
-        if last > regs { return false }
+        if last > regs || i.op == .Join && i.c.to_u64() > JOIN_PIECES { return false }
     }
     for e in code.evals {
         for v in e.names {

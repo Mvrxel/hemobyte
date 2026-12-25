@@ -140,6 +140,52 @@ test "String normalization bounds compatibility expansion and preserves lone sur
     assert normalized_points(Text.Latin1([0xc5]), .NFD, 0)? == [65, 0x30a]
 }
 
+test "templates, chains of + and array joins agree with adding two values at a time" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 0 })
+        let _ = vm.eval(std.bytes.of_str("var seed = ${seed + 1};"), "seed.js", false)?
+        let src = r#"
+            const pick = n => (seed = seed * 48271 % 2147483647) % n, long = 'é'.repeat(90);
+            let log = '';
+            const values = ['', 'a', 'zz', '\u0100', '\ud83d', '\udc00', long, long + '\u0100', 0, -0, 7, -2147483648, 2147483647, 1.5, 1e21, NaN,
+                null, undefined, true, 10n, Symbol.iterator, {valueOf() { log += 'V'; return 3; }, toString() { log += 'S'; return 's'; }},
+                {toString() { log += 'T'; return long; }}, {[Symbol.toPrimitive](hint) { log += hint; return hint === 'string' ? 'p' : -5; }}];
+            const get = i => { log += i + ','; return values[i]; }, add = (a, b) => a + b, text = x => typeof x === 'symbol' ? x : String(x);
+            const run = (body, locals) => {
+                log = '';
+                const steps = new Function('get', 'add', 'text', 'return function* () {' + locals + 'return ' + body + '}')(get, add, text)();
+                let r, sent = 0;
+                try { do r = steps.next(sent++); while (!r.done); r = typeof r.value + String(r.value); } catch (e) { r = String(e); }
+                return r + ' after ' + log;
+            };
+            // Beyond 64 registers in use, fewer pieces are gathered at a time.
+            const many = 'let ' + Array.from({length: 70}, (_, i) => 'v' + i + ' = ' + i).join() + '; v0 = () => [' + Array.from({length: 70}, (_, i) => 'v' + i) + '];';
+            const operand = () => [`get(${pick(values.length)})`, `get(${pick(values.length)})`, `get(${pick(20)})`, "'x'", '(yield 1)', "('<' + get(1) + 8 + '>')", '(2 * 3)', '`${get(8)}`'][pick(8)];
+            let bad = '';
+            for (let lap = 0; lap < 40; lap++) {
+                const parts = Array.from({length: 2 + pick(pick(4) ? 5 : 40)}, operand), locals = pick(3) ? '' : many;
+                let pairs = parts[0], template = "''";
+                for (const part of parts.slice(1)) pairs = `add(${pairs}, ${part})`;
+                for (const part of parts) template = `add(${template}, text(${part}))`;
+                if (run(parts.join(' + '), locals) !== run(pairs, locals)) bad += '\n' + parts.join(' + ');
+                if (run('`' + parts.map(part => '${' + part + '}').join('') + '`', locals) !== run(template, locals)) bad += '\n`' + parts;
+                const list = Array.from({length: pick(9)}, () => values[pick(values.length)]).filter(v => typeof v !== 'symbol'), sep = values[pick(8)];
+                log = '';
+                const joined = list.join(sep) + ' after ' + log;
+                log = '';
+                let slow = '';
+                list.forEach((v, i) => { if (i) slow = add(slow, sep); if (v !== null && v !== undefined) slow = add(slow, String(v)); });
+                if (joined !== slow + ' after ' + log) bad += '\njoin ' + slow;
+            }
+            bad;
+        "#
+        let bad = vm.eval(std.bytes.of_str(src), "pieces.js", false)?
+        let out = std.bytes.Bytes.new()
+        vm.text(bad).push_utf8(mut out)
+        assert std.text.from_utf8_lossy(out.view_of()) == ""
+    }
+}
+
 /// The rule for output one unit at a time: wide from the first unit above 255, the length limit before the memory limit.
 priv fn slow_put(mut v: Vec<u16>, mut wide: bool, u: u16, limit: u64) -> bool {
     if u > 255 { wide = true }

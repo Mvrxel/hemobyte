@@ -320,6 +320,8 @@ fn Emitter.binary(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
     let spine: Vec<Node> = [n]
     while e.get(spine[spine.len() - 1u64].a).kind == .Binary { spine.push(e.get(spine[spine.len() - 1u64].a)) }
     let i = spine.len() - 1u64
+    let joined = e.joined_from(spine)
+    if joined > 0u64 { return e.concat(spine, joined, dst)? }
     let part = if i > 0u64 { e.alloc()? } else { dst }
     let l = e.operand(spine[i].a, (spine[i].flags & NF_LATER) != 0u16)?
     while i > 0u64 {
@@ -330,6 +332,35 @@ fn Emitter.binary(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
         i -= 1u64
     }
     e.apply(n, l, n.b, dst)?
+}
+/// The i for which spine[0] to spine[i] are all + and all make strings, because spine[i] has a string literal or a template
+/// on one side. 0 when there is none, or only spine[0].
+fn Emitter.joined_from(e: Emitter, spine: [Node]) -> u64 {
+    let found: u64 = 0
+    for i in 0u64..spine.len() {
+        if spine[i].op != .Plus { break }
+        if e.is_text(spine[i].a) || e.is_text(spine[i].b) { found = i }
+    }
+    found
+}
+fn Emitter.is_text(e: Emitter, id: u32) -> bool { e.get(id).kind is .Str | .Template }
+
+/// dst = the string that spine[from] and every + around it make. An operand is converted at the point where its own +
+/// would have done it.
+fn Emitter.concat(mut e: Emitter, spine: [Node], from: u64, dst: u8) fails { Diag } {
+    let pieces = e.pieces(from.to_u32() + 2u32)?
+    let left = e.piece(mut pieces)
+    e.into(spine[from].a, left)?
+    let i = from + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        let right = e.piece(mut pieces)
+        e.into(spine[i].b, right)?
+        e.at = spine[i].at
+        if i == from && !e.is_text(spine[i].a) { let _ = e.op(.ToKey, left, left, 0u8, 3i32) }
+        if !e.is_text(spine[i].b) { let _ = e.op(.ToKey, right, right, 0u8, 3i32) }
+    }
+    e.op3(.Join, dst, pieces.first, pieces.n)
 }
 /// The right operand of an operator that takes it in the instruction.
 fn Emitter.immediate(e: Emitter, op: Op, right: u32) -> Option<i32> {
@@ -462,26 +493,33 @@ fn Emitter.test_of(mut e: Emitter, id: u32, sense: bool, mut out: Vec<u32>) fail
 }
 
 fn Emitter.template(mut e: Emitter, n: Node, dst: u8) fails { Diag } {
-    let t = e.alloc()?
-    let part = e.alloc()?
-    let started = false
-    for i in 0u32..n.b {
+    if n.b == 1u32 { return e.into(e.item(n.a, 0u32), dst)? }
+    let used: Vec<u32> = [i for i in 0u32..n.b if i % 2u32 == 1u32 || e.tree.texts[e.get(e.item(n.a, i)).a.to_u64()].len() > 0u64]
+    let pieces = e.pieces(used.len().to_u32())?
+    for i in used {
         let id = e.item(n.a, i)
         let c = e.get(id)
-        if i % 2u32 == 0u32 {
-            // Skip empty chunks, except the first: it makes the result a string even with one expression.
-            if e.tree.texts[c.a.to_u64()].len() == 0u64 && n.b > 1u32 { continue }
-            e.into(id, if started { part } else { t })?
-        } else {
-            let into = if started { part } else { t }
-            e.into(id, into)?
-            e.at = c.at
-            e.op3(.ToStr, into, into, 0u8)
-        }
-        if started { e.op3(.Add, t, t, part) }
-        started = true
+        let r = e.piece(mut pieces)
+        e.into(id, r)?
+        e.at = c.at
+        if i % 2u32 == 1u32 { let _ = e.op(.ToKey, r, r, 0u8, 2i32) }
     }
-    e.move_to(dst, t)
+    e.op3(.Join, dst, pieces.first, pieces.n)
+}
+
+/// The pieces of one string, gathered in consecutive registers for Join.
+struct Pieces { first: u8, room: u8, n: u8 = 0u8 }
+
+/// Room for up to count pieces. A function that already uses many registers gets only what joining in pairs takes.
+fn Emitter.pieces(mut e: Emitter, count: u32) -> Pieces fails { Diag } {
+    let room = std.num.min(count, if e.f.top > 64u32 { 2u32 } else { JOIN_PIECES.to_u32() })
+    Pieces { first: e.alloc_many(room)?, room: room.to_u8() }
+}
+/// The register for the next piece. When all are taken, the earlier pieces become one.
+fn Emitter.piece(mut e: Emitter, mut p: Pieces) -> u8 {
+    if p.n == p.room { e.op3(.Join, p.first, p.first, p.n); p.n = 1u8 }
+    p.n += 1u8
+    p.first + (p.n - 1u8)
 }
 
 // Properties and calls

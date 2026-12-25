@@ -651,32 +651,47 @@ priv fn ArrayJoin.append(mut b: ArrayJoin, t: Text) -> bool {
     if b.units.len() + b.bytes.len() + t.len() > 1073741823 { return false }
     match t {
         .Latin1(s) => {
-            if b.units.is_empty() { b.bytes.append_copy(s) }
-            else { for u in s { b.units.push(u.to_u16()) } }
+            if b.units.is_empty() { b.bytes.push_bytes(s) } else { append_latin1(mut b.units, s) }
         }
         .Utf16(s) => {
             if !b.bytes.is_empty() {
                 b.units.reserve(b.bytes.len() + s.len())
-                for u in b.bytes { b.units.push(u.to_u16()) }
+                append_latin1(mut b.units, b.bytes)
                 b.bytes = []
             }
-            b.units.append_copy(s)
+            append_units(mut b.units, s)
         }
     }
     true
 }
 
+/// What join puts together, for a plain array that holds nothing but strings of at most FLAT_JOIN units, integers, null and
+/// undefined. Turning those into text runs no JS.
+fn Heap.short_items(h: Heap, o: Value, len: u64, between: Value) -> Option<Vec<Value>> {
+    let id = o.id().to_u64()
+    if h.objs[id].class != .Array || h.text_len(between) > FLAT_JOIN { return .None }
+    let data = h.objs[id].data.to_u64()
+    if len != h.arrays[data].len() { return .None }
+    let pieces: Vec<Value> = Vec.with_capacity(len * 2)
+    for i in 0..len {
+        if i != 0 && h.text_len(between) != 0 { pieces.push(between) }
+        let v = h.arrays[data][i]
+        if v.is_int() || v.is_str() && h.text_len(v) <= FLAT_JOIN { pieces.push(v) } else if v != NULL && v != UNDEF { return .None }
+    }
+    .Some(pieces)
+}
 fn Vm.array_join(mut vm: Vm, o: Value, len: u64, c: Call, locale: bool) -> Value needs { hb.Host } fails { Stop } {
     let arg = vm.arg(c, 0)
-    let sep = if arg == UNDEF || locale { Text.Latin1([',']) } else {
-        let s = vm.to_string(arg)?
-        vm.text(s).to_owned()
+    let between = if arg == UNDEF || locale { vm.new_unit(',')? } else { vm.to_string(arg)? }
+    if !locale && len <= POLL_MASK && vm.heap.short_items(o, len, between) is .Some(pieces) {
+        return vm.heap.join_short(pieces) catch { _ => fail vm.full() }
     }
+    let sep = vm.text(between).to_owned()
     let b = ArrayJoin {}
     let mark = vm.roots.len()
     for i in 0..len {
         vm.poll_chunk(i)?
-        if i != 0 && !b.append(sep) { fail vm.error(.Internal, "string too long") }
+        if i != 0 && sep.len() != 0 && !b.append(sep) { fail vm.error(.Internal, "string too long") }
         let v = vm.array_get(o, i, false)?
         if v != NULL && v != UNDEF {
             if locale {
@@ -686,7 +701,7 @@ fn Vm.array_join(mut vm: Vm, o: Value, len: u64, c: Call, locale: bool) -> Value
                 v = vm.call(f, v, [arg, vm.arg(c, 1)])?
                 vm.array_hold(v)
             }
-            let s = vm.to_string(v)?
+            let s = if v.is_str() { v } else { vm.to_string(v)? }
             if !b.append(vm.text(s)) { fail vm.error(.Internal, "string too long") }
         }
         vm.roots.truncate(mark)
