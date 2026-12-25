@@ -69,6 +69,7 @@ Each worker has its own orb and owns the files its assignment names. A worker re
 tools/references.sh quickjs quickjs-ng test262
 python3 tools/release.py    # writes build/hemobyte
 blood test --release --guard --timeout 90
+(cd tests/models && blood test --release)    # exhaustive models of the caches; run it when their rules change
 python3 tools/conformance.py --engine build/hemobyte
 python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262
 python3 tools/differential.py --engine build/hemobyte tests/differential/cases tests/differential/upstream --json build/all.json

@@ -1,0 +1,276 @@
+namespace models
+
+// The property caches of engine/src/property.blood over the shapes of engine/src/object.blood.
+//
+// Three ordinary objects form the chain O -> P -> Q. O is what programs read and write, and P and Q are prototypes. One
+// site remembers one read or write of O. Whenever its guard passes, it must name the place that a full lookup finds.
+//
+// Three facts keep the search finite. Nothing but a site can hold an old shape id, so all that matters about the id of a
+// dictionary is whether the site has it too. No guard looks at the shape of a prototype, so P and Q have no ids. And a site
+// whose epoch has passed is as good as none.
+
+/// An object. slots packs four bits for each slot: 0 past the end, 1 deleted, else 2 + 2 * key + (1 if read-only).
+/// dict is 0 while its shape is shared, which proto and slots then determine, 1 when it has the dictionary that the site
+/// names, and 2 when it has another.
+@derive(Eq, Ord, Hash, Copy)
+struct Object { dict: u8, fixed: bool, proto: bool, slots: u16 }
+
+/// kind is EMPTY, READ, ABSENT, WRITE, ADD or VALUE, the read of a string or number that inherits from P.
+/// holder: 0 O itself, 1 P, 2 Q.
+@derive(Eq, Ord, Hash, Copy)
+struct Cached { kind: u8, key: u8, shape: u32, slot: u8, holder: u8 }
+
+@derive(Eq, Ord, Hash, Copy)
+struct World { o: Object, p: Object, q: Object, site: Cached }
+
+@derive(Eq, Ord, Hash, Copy)
+enum Act {
+    Define { who: u8, key: u8, fixed: bool }    // Object.defineProperty with writable: !fixed
+    Delete { who: u8, key: u8 }
+    Proto { who: u8, some: bool }               // set the prototype to the next object of the chain, or to null
+    Prevent { who: u8 }                         // Object.preventExtensions
+    Fresh                                       // O is a new object that inherits from P
+    Collect
+    Read { key: u8 }
+    Write { key: u8 }
+    ReadValue { key: u8 }
+}
+
+const EMPTY: u8 = 0u8
+const READ: u8 = 1u8
+const ABSENT: u8 = 2u8
+const WRITE: u8 = 3u8
+const ADD: u8 = 4u8
+const VALUE: u8 = 5u8
+const NONE: u8 = 255u8
+const ROOM: u8 = 3u8           // slots of an object
+const NO_SITE: Cached = Cached { kind: EMPTY, key: 0u8, shape: 0u32, slot: 0u8, holder: 0u8 }
+
+/// One rule of the engine left out.
+@derive(Eq, Copy)
+enum Bug { No, SameId, AddUnseen, DictionaryChain, KeepSites, PreventInPlace, FlagsUnseen, ProtoUnseen, AddWithoutEpoch, ValueUnseen }
+
+/// keys: how many names there are.
+@derive(Copy)
+struct Caches { keys: u8, bug: Bug }
+
+fn slot_at(o: Object, i: u8) -> u8 { ((o.slots >> (i.to_u16() * 4u16)) & 15u16).to_u8() }
+fn with_slot(o: Object, i: u8, v: u8) -> Object {
+    let at = i.to_u16() * 4u16
+    Object { dict: o.dict, fixed: o.fixed, proto: o.proto, slots: (o.slots & ~(15u16 << at)) | (v.to_u16() << at) }
+}
+fn count(o: Object) -> u8 {
+    let n = 0u8
+    while n < ROOM && slot_at(o, n) != 0u8 { n += 1u8 }
+    n
+}
+fn find(o: Object, key: u8) -> u8 {
+    for i in 0u8..count(o) { if slot_at(o, i) >= 2u8 && (slot_at(o, i) - 2u8) / 2u8 == key { return i } }
+    NONE
+}
+fn read_only(o: Object, i: u8) -> bool { slot_at(o, i) % 2u8 == 1u8 }
+/// The shape that a site filled now would remember.
+fn shape(o: Object) -> u32 { if o.dict != 0u8 { 1u32 } else { 256u32 + o.slots.to_u32() * 2u32 + (if o.proto { 1u32 } else { 0u32 }) } }
+
+fn object(w: World, who: u8) -> Object { if who == 0u8 { w.o } else if who == 1u8 { w.p } else { w.q } }
+fn with_object(w: World, who: u8, x: Object) -> World {
+    if who == 0u8 { World { o: x, p: w.p, q: w.q, site: w.site } }
+    else if who == 1u8 { World { o: w.o, p: x, q: w.q, site: w.site } }
+    else { World { o: w.o, p: w.p, q: x, site: w.site } }
+}
+
+/// Heap.touch: only a prototype's change moves proto_epoch, which ends every site that depends on it.
+fn touch(m: Caches, w: World, who: u8) -> World {
+    if who == 0u8 || !by_epoch(m, w.site) { return w }
+    World { o: w.o, p: w.p, q: w.q, site: NO_SITE }
+}
+fn by_epoch(m: Caches, c: Cached) -> bool {
+    match c.kind { READ => c.holder != 0u8, ABSENT => true, VALUE => m.bug != .ValueUnseen, ADD => m.bug != .AddWithoutEpoch, _ => false }
+}
+
+/// Heap.own_shape: a dictionary under an id that nothing else has. Slots keep their places. With KeepSites the id can be
+/// one that a collection freed while the site still had it.
+fn own_shape(m: Caches, w: World, who: u8) -> World {
+    let x = object(w, who)
+    if who != 0u8 || (m.bug == .SameId && x.dict != 0u8) { return w }
+    let again = m.bug == .KeepSites && x.dict != 1u8 && w.site.shape == 1u32
+    with_object(w, who, Object { dict: if again { 1u8 } else { 2u8 }, fixed: x.fixed, proto: x.proto, slots: x.slots })
+}
+
+/// Heap.compact with a lower threshold, so that three slots are enough to see one move.
+fn compact(x: Object) -> Object {
+    let n = count(x)
+    let dead = 0u8
+    for i in 0u8..n { if slot_at(x, i) == 1u8 { dead += 1u8 } }
+    if dead < 2u8 || dead * 2u8 < n { return x }
+    let y = Object { dict: x.dict, fixed: x.fixed, proto: x.proto, slots: 0u16 }
+    let to = 0u8
+    for i in 0u8..n { if slot_at(x, i) != 1u8 { y = with_slot(y, to, slot_at(x, i)); to += 1u8 } }
+    y
+}
+
+/// Where a full lookup of key from O ends: the holder and the slot, NONE and NONE when there is none.
+fn lookup(w: World, key: u8) -> (u8, u8) { lookup_from(w, key, 0u8) }
+fn lookup_from(w: World, key: u8, first: u8) -> (u8, u8) {
+    for who in first..3u8 {
+        let x = object(w, who)
+        let i = find(x, key)
+        if i != NONE { return (who, i) }
+        if !x.proto { break }
+    }
+    (NONE, NONE)
+}
+
+/// Heap.add_slot and Heap.touch.
+fn add(m: Caches, w: World, who: u8, key: u8, fixed: bool) -> Option<World> {
+    let x = object(w, who)
+    let n = count(x)
+    if x.fixed || n == ROOM { return .None }
+    let y = with_object(w, who, with_slot(x, n, 2u8 + key * 2u8 + (if fixed { 1u8 } else { 0u8 })))
+    .Some(if m.bug == .AddUnseen { y } else { touch(m, y, who) })
+}
+
+/// w with the site c. A site that names a dictionary names the one of O.
+fn seen(w: World, c: Cached) -> World {
+    let o = w.o
+    if o.dict != 0u8 { o = Object { dict: if c.shape == 1u32 { 1u8 } else { 2u8 }, fixed: o.fixed, proto: o.proto, slots: o.slots } }
+    World { o, p: w.p, q: w.q, site: c }
+}
+
+fn next(m: Caches, w: World, a: Act) -> Option<World> {
+    match a {
+        .Define { who, key, fixed } => {
+            let x = object(w, who)
+            let i = find(x, key)
+            if i == NONE { return add(m, w, who, key, fixed) }
+            if read_only(x, i) == fixed { return .None }
+            let y = own_shape(m, w, who)
+            let z = with_object(y, who, with_slot(object(y, who), i, 2u8 + key * 2u8 + (if fixed { 1u8 } else { 0u8 })))
+            .Some(if m.bug == .FlagsUnseen { z } else { touch(m, z, who) })
+        }
+        .Delete { who, key } => {
+            let i = find(object(w, who), key)
+            if i == NONE { return .None }
+            let y = own_shape(m, w, who)
+            .Some(touch(m, with_object(y, who, compact(with_slot(object(y, who), i, 1u8))), who))
+        }
+        .Proto { who, some } => {
+            let x = object(w, who)
+            if x.proto == some || x.fixed { return .None }
+            let y = if x.dict != 0u8 { own_shape(m, w, who) } else { w }
+            let z = object(y, who)
+            let t = with_object(y, who, Object { dict: z.dict, fixed: z.fixed, proto: some, slots: z.slots })
+            .Some(if m.bug == .ProtoUnseen { t } else { touch(m, t, who) })
+        }
+        .Prevent { who } => {
+            if object(w, who).fixed { return .None }
+            let y = if m.bug == .PreventInPlace { w } else { own_shape(m, w, who) }
+            let z = object(y, who)
+            .Some(with_object(y, who, Object { dict: z.dict, fixed: true, proto: z.proto, slots: z.slots }))
+        }
+        .Fresh => .Some(with_object(w, 0u8, Object { dict: 0u8, fixed: false, proto: true, slots: 0u16 }))
+        .Collect => if m.bug == .KeepSites || w.site.kind == EMPTY { .None } else { .Some(seen(w, NO_SITE)) }
+        // Vm.find_method
+        .ReadValue { key } => {
+            let (holder, slot) = lookup_from(w, key, 1u8)
+            if holder == NONE { return .None }
+            .Some(seen(w, Cached { kind: VALUE, key, shape: 0u32, slot, holder }))
+        }
+        // Vm.look_up and Vm.has.
+        .Read { key } => {
+            let (holder, slot) = lookup(w, key)
+            let own = holder == 0u8
+            if !own && w.o.dict != 0u8 && m.bug != .DictionaryChain { return .None }
+            .Some(seen(w, Cached { kind: if holder == NONE { ABSENT } else { READ }, key, shape: shape(w.o), slot, holder }))
+        }
+        // Vm.store_field
+        .Write { key } => {
+            let (holder, slot) = lookup(w, key)
+            if holder != NONE && read_only(object(w, holder), slot) { return .None }
+            if holder == 0u8 { return .Some(seen(w, Cached { kind: WRITE, key, shape: shape(w.o), slot, holder })) }
+            let .Some(after) = add(m, w, 0u8, key, false) else { return .None }
+            .Some(if w.o.dict != 0u8 { after } else { seen(after, Cached { kind: ADD, key, shape: shape(w.o), slot: count(w.o), holder: 0u8 }) })
+        }
+    }
+}
+
+impl verify.Named<Act> for Caches {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Define { who, key, fixed } => "define $who.$key fixed=$fixed"
+            .Delete { who, key } => "delete $who.$key"
+            .Proto { who, some } => "proto $who $some"
+            .Prevent { who } => "prevent $who"
+            .Fresh => "fresh"
+            .Collect => "collect"
+            .Read { key } => "read $key"
+            .Write { key } => "write $key"
+            .ReadValue { key } => "read $key of a value"
+        }
+    }
+}
+
+impl verify.Model<World, Act> for Caches {
+    fn init(_m: Self, mut out: Vec<World>) {
+        let x = Object { dict: 0u8, fixed: false, proto: true, slots: 0u16 }
+        out.push(World { o: x, p: x, q: Object { dict: 0u8, fixed: false, proto: false, slots: 0u16 }, site: NO_SITE })
+    }
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        let all: Vec<Act> = [.Fresh, .Collect]
+        for key in 0u8..m.keys {
+            all.push(.Read { key })
+            all.push(.Write { key })
+            all.push(.ReadValue { key })
+            // With one name the chain has three objects, with more it has two.
+            for who in 0u8..(if m.keys == 1u8 { 3u8 } else { 2u8 }) {
+                all.push(.Define { who, key, fixed: false })
+                all.push(.Define { who, key, fixed: true })
+                all.push(.Delete { who, key })
+            }
+        }
+        for who in 0u8..(if m.keys == 1u8 { 2u8 } else { 1u8 }) {
+            all.push(.Proto { who, some: false })
+            all.push(.Proto { who, some: true })
+        }
+        all.push(.Prevent { who: 0u8 })
+        for a in all { if next(m, w, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, w: World, a: Act) -> Option<World> { next(m, w, a) }
+    fn check(m: Self, w: World, mut out: Vec<verify.FailureId>) {
+        let c = w.site
+        if c.kind == EMPTY { return }
+        if c.kind == VALUE {
+            if lookup_from(w, c.key, 1u8) != (c.holder, c.slot) { out.push(verify.FailureId.invariant("site", .Custom("a hit differs from the lookup"))) }
+            return
+        }
+        if c.shape != shape(w.o) || w.o.dict == 2u8 { return }
+        let (holder, slot) = lookup(w, c.key)
+        let right = match c.kind {
+            READ => holder == c.holder && slot == c.slot
+            ABSENT => holder == NONE
+            WRITE => holder == 0u8 && slot == c.slot && !read_only(w.o, slot)
+            _ => holder != 0u8 && (holder == NONE || !read_only(object(w, holder), slot)) && !w.o.fixed && w.o.dict == 0u8 && count(w.o) == c.slot
+        }
+        if !right { out.push(verify.FailureId.invariant("site", .Custom("a hit differs from the lookup"))) }
+    }
+}
+
+test "a cached access that hits names what a lookup finds" {
+    for keys in [1u8, 2u8] {
+        let space = verify.spec<Caches, World, Act>(Caches { keys, bug: .No }).try_explore(.{ name: "caches", max_states: .Some(3000000u64) })
+        space.verdict.assert_proved()
+    }
+}
+
+test "leaving out any rule of the caches is found" {
+    for (keys, bug, what) in [
+        (2u8, Bug.SameId, "a dictionary keeps its id when a property goes"), (1u8, Bug.AddUnseen, "a new property of a prototype is not announced"),
+        (1u8, Bug.DictionaryChain, "an inherited slot is cached for a dictionary"), (1u8, Bug.KeepSites, "ids are used again while a site has them"),
+        (1u8, Bug.PreventInPlace, "a fixed object keeps its shared shape"), (1u8, Bug.FlagsUnseen, "a prototype's property turns read-only silently"),
+        (1u8, Bug.ProtoUnseen, "a prototype changes its prototype silently"), (1u8, Bug.AddWithoutEpoch, "a new property is added without a look at the epoch"),
+        (1u8, Bug.ValueUnseen, "a change of what numbers inherit is not announced")
+    ] {
+        let space = verify.spec<Caches, World, Act>(Caches { keys, bug }).try_explore(.{ name: "caches", max_states: .Some(3000000u64) })
+        verify.breaks(what, space.verdict, .{}).assert_caught()
+    }
+}
