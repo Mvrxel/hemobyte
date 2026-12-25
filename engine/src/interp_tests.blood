@@ -1,0 +1,79 @@
+/// Joined instructions against the separate ones they stand for.
+namespace interp_tests
+
+priv layer Quiet: hb.Host {
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+    fn write(_stream: u8, _bytes: [u8]) {}
+}
+
+/// What a script did within `steps`: its result or error, what it left in the global `log`, and the steps left.
+/// Also how many joined instructions it had, before `split` turned them back.
+priv fn outcome(src: str, steps: u64, interruptible: bool, split: bool) -> (str, u32) needs { hb.Host } fails { hb.EvalError, hb.HandleError } {
+    let vm = hb.Vm.new(hb.Limits { interruptible })
+    let script = vm.prepare(std.bytes.of_str(src), "t.js")?
+    let joined = 0u32
+    for code in mut vm.codes {
+        for i in mut code.ins { if i.op == .IncLoop { joined += 1u32; if split { i.op = .Inc } } }
+    }
+    vm.limits.steps = steps
+    let end = try { let v = vm.run_prepared(script)?; vm.describe(.Thrown(v)) } catch {
+        hb.EvalError.Halted(h) => vm.describe(.Halted(h))
+        hb.EvalError.Thrown(v) => vm.describe(.Thrown(v))
+        _ => ?
+    }
+    let left = vm.fuel
+    vm.limits.steps = 0u64
+    let log = vm.eval(std.bytes.of_str("log"), "log.js", false)?
+    ("$end | ${vm.describe(.Thrown(log))} | $left", joined)
+}
+
+test "a joined loop end converts, compares and stores in the order of its three instructions" {
+    provide { Quiet } {
+        let up = "var log = ''; function up(i, n) { var c = 0; for (; i < n; i++) c++; return c + ':' + String(i) + ':' + typeof i } "
+        let own = "var log = ''; function own() { var k = 0, n = 0, i = { valueOf() { return k++ } }; for (; i < i; i--) { if (++n > 5) return 'runaway'; i = 5 } return n + ':' + i } "
+        // The answers are QuickJS's.
+        for (src, want) in [
+            ("$own own()", "1:4"), ("$up up(1n, 4n)", "3:4:bigint"), ("$up up('1', 4)", "3:4:number")
+            ("$up up({ valueOf() { return 1 } }, 3)", "2:3:number"), ("$up up(2147483645, 2147483650)", "5:2147483650:number")
+            ("$up up(0.5, 3)", "3:3.5:number")
+        ] {
+            let (got, joined) = outcome(src, 0u64, false, false)?
+            assert joined == 1u32 && got.starts_with("\"$want\" |")
+        }
+    }
+}
+
+test "a joined loop end does what the separate instructions do, for any counter, limit and budget" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let values = [
+        "0", "1", "3", "-2", "2147483645", "2147483647", "-2147483648", "-2147483647", "2147483650", "0.5", "-0", "1e300", "NaN", "Infinity"
+        "'1'", "'x'", "''", "1n", "-3n", "9007199254740993n", "true", "null", "undefined", "Symbol('s')", "[2]", "{}"
+        "{ valueOf() { log += 'v'; return 2 } }", "{ valueOf() { log += 'w'; return 1n } }", "{ valueOf() { log += 'x'; throw 'no' } }"
+    ]
+    provide { Quiet } {
+        for _ in 0..25 {
+            let start = values[random.pick(values.len())]
+            // Small ints are the limits of loops that run and end, so they are drawn more often.
+            let limit = values[random.pick(if random.bool() { 5u64 } else { values.len() })]
+            let check = ["i < n", "i < n", "i < i", "n < i", "!(i < n)"][random.pick(5u64)]
+            let step = ["i++", "i--", "++i", "--i"][random.pick(4u64)]
+            let changed = values[random.pick(values.len())]
+            let body = ["", "n = $changed", "i = $changed", "n--", "if (laps == 2) continue", "i += 2", "if (laps == 3) i = $changed"][random.pick(7u64)]
+            let caught = random.bool()
+            let run = "for (; $check; $step) { laps++; log += typeof i + String(i) + ','; $body }"
+            let safe = if caught { "try { $run } catch (e) { log += 'caught' + String(e); $run }" } else { run }
+            let src = "var log = ''; function f(i, n) { let laps = 0; $safe; return laps + typeof i + String(i) } f($start, $limit)"
+            // An interruptible Vm lends window at most 1023 steps, here again 1 to 40, so the loop also goes on after a refill.
+            let interruptible = random.bool()
+            let steps = 1u64 + random.pick(40u64) + (if interruptible { 1024u64 } else { 0u64 })
+            let (joined, n) = outcome(src, steps, interruptible, false)?
+            let (separate, _) = outcome(src, steps, interruptible, true)?
+            assert joined == separate
+            // The other two test the limit first or leave the loop when it holds, so they stay separate.
+            assert (n > 0u32) == (check == "i < n" || check == "i < i")
+        }
+    }
+}
