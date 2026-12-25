@@ -138,9 +138,14 @@ priv fn Vm.array_name(mut vm: Vm, s: str) -> Key fails { Stop } { vm.key_of_text
     vm.heap.dense_item(o.id(), i)
 }
 
+@inline
 priv fn Vm.array_get(mut vm: Vm, o: Value, i: u64, skip_holes: bool) -> Value needs { hb.Host } fails { Stop } {
     let quick = vm.quick_item(o, i)
     if quick != HOLE && !(quick == UNDEF && skip_holes) { vm.array_hold(quick); return quick }
+    vm.array_look_up(o, i, skip_holes)?
+}
+@inline(never)
+priv fn Vm.array_look_up(mut vm: Vm, o: Value, i: u64, skip_holes: bool) -> Value needs { hb.Host } fails { Stop } {
     let key = vm.array_index_key(i)?
     if skip_holes && !vm.has(o, key)? { return HOLE }
     let v = vm.get(o, key)?
@@ -148,8 +153,12 @@ priv fn Vm.array_get(mut vm: Vm, o: Value, i: u64, skip_holes: bool) -> Value ne
     v
 }
 
+@inline
 fn Vm.array_define(mut vm: Vm, o: Value, i: u64, v: Value) needs { hb.Host } fails { Stop } {
-    if vm.heap.dense_define(o.id(), i, v) { return }
+    if !vm.heap.dense_define(o.id(), i, v) { vm.array_define_at(o, i, v)? }
+}
+@inline(never)
+priv fn Vm.array_define_at(mut vm: Vm, o: Value, i: u64, v: Value) needs { hb.Host } fails { Stop } {
     let key = vm.array_index_key(i)?
     if !vm.define(o, key, v, PF_DATA)? { fail vm.error(.Type, "cannot define array element") }
 }
@@ -212,7 +221,7 @@ priv fn Vm.array_new(mut vm: Vm, n: u64) -> Value needs { hb.Host } fails { Stop
 
 /// The result of a method of o: what the species constructor makes of n, or an ordinary array of `len` holes.
 priv fn Vm.array_species(mut vm: Vm, o: Value, n: u64, len: u64) -> Value needs { hb.Host } fails { Stop } {
-    if !vm.array_is_array(o)? { return vm.array_new(len)? }
+    if (vm.plain_elements(o) is .Some(_) && vm.plain_species()) || !vm.array_is_array(o)? { return vm.array_new(len)? }
     let fallback = vm.protos.array_ctor
     let own = vm.get(o, K_CONSTRUCTOR)?
     // An array of another realm does not carry that realm's Array over to this one.
@@ -223,6 +232,26 @@ priv fn Vm.array_species(mut vm: Vm, o: Value, n: u64, len: u64) -> Value needs 
     let result = vm.construct(ctor, ctor, [Value.num(n.to_f64())])?
     vm.root(result)
     result
+}
+
+/// Whether arrays that own no constructor get Array from Array.prototype, and Array still answers for its own species.
+priv fn Vm.plain_species(mut vm: Vm) -> bool {
+    if vm.protos.array_epoch != vm.heap.proto_epoch && !vm.find_array_slot() { return false }
+    // Assigning to it does not change the epoch.
+    vm.heap.objs[vm.protos.array.id().to_u64()].slots[vm.protos.array_slot.to_u64()] == vm.protos.array_ctor
+}
+@inline(never)
+priv fn Vm.find_array_slot(mut vm: Vm) -> bool {
+    // Without this mark, a change would not show in the epoch.
+    let i = vm.protos.array_ctor.id().to_u64()
+    vm.heap.objs[i].flags = vm.heap.objs[i].flags | OF_PROTO
+    let .Some(own) = vm.heap.find_own(vm.protos.array.id(), K_CONSTRUCTOR) else { return false }
+    let .Some(species) = vm.heap.find_own(vm.protos.array_ctor.id(), K_SPECIES) else { return false }
+    if own.slot == NO_ID || species.flags & PF_ACCESSOR == 0
+        || !rx_native(vm, vm.heap.pairs[species.value.id().to_u64()].0, SYMBOL_ID | SYMBOL_SPECIES) { return false }
+    vm.protos.array_epoch = vm.heap.proto_epoch
+    vm.protos.array_slot = own.slot
+    true
 }
 
 priv fn Vm.array_constructor(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
@@ -367,15 +396,16 @@ priv fn Vm.array_ends(mut vm: Vm, d: u64, c: Call, op: ArrayOp) -> Value fails {
     Value.num((len + count).to_f64())
 }
 
-/// pop, or push of one value where the array has room, when no JS can see the steps. HOLE for any other call.
+/// pop, shift, or push of one value where the array has room, when no JS can see the steps. HOLE for any other call.
 fn Vm.quick_ends(mut vm: Vm, index: u8, this: Value, x: Value, argc: u32) -> Value {
     let i = index.to_u64().wrapping_sub(5u64)
     if i >= ARRAY_METHODS.len() { return HOLE }
     let op = ARRAY_METHODS[i].2
-    if op != .Pop && (op != .Push || argc != 1u32) { return HOLE }
+    let takes = op is .Pop | .Shift
+    if !takes && (op != .Push || argc != 1u32) { return HOLE }
     let .Some(d) = vm.plain_elements(this) else { return HOLE }
-    if op == .Pop {
-        let v = vm.heap.arrays[d].pop() ?? UNDEF
+    if takes {
+        let v = if op == .Pop { vm.heap.arrays[d].pop() ?? UNDEF } else { vm.heap.arrays[d].remove_copy(0) ?? UNDEF }
         return if v == HOLE { UNDEF } else { v }
     }
     if vm.heap.arrays[d].len() == vm.heap.arrays[d].cap() { return HOLE }
@@ -460,6 +490,18 @@ priv fn Vm.array_copy_all(mut vm: Vm, result: Value, to: u64, o: Value, from: u6
 }
 
 priv fn Vm.array_slice(mut vm: Vm, o: Value, start: u64, count: u64) -> Value needs { hb.Host } fails { Stop } {
+    if vm.plain_run(o, start, count) is .Some(d) && vm.plain_species() {
+        if !vm.heap.fits(count * 8) { fail vm.full() }
+        let items: Vec<Value> = Vec.with_capacity(count)
+        while items.len() < count {
+            let done = items.len()
+            vm.poll_chunk(done)?
+            items.items.copy_from_slice(done, vm.heap.arrays[d], start + done, std.num.min(count - done, ARRAY_BLOCK))
+        }
+        let copy = vm.new_array(move items)?
+        vm.root(copy)
+        return copy
+    }
     // The copy appends to an empty result without writing holes first, and the length is set in the end.
     let result = vm.array_species(o, count, if vm.plain_elements(o) is .Some(_) { 0 } else { count })?
     vm.array_copy_present(result, 0, o, start, count)?
@@ -572,6 +614,23 @@ fn Vm.array_search(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Valu
     if reverse && from < 0.0 { return miss }
     let start = array_clamp(from, if reverse { len - 1 } else { len })
     let count = if reverse { start + 1 } else { len - start }
+    if vm.plain_run(o, if reverse { 0 } else { start }, count) is .Some(d) {
+        // includes also finds a hole as undefined, and NaN.
+        let hole = includes && target == UNDEF
+        let nan = includes && target.is_num() && target.as_num().is_nan()
+        for k in 0..count {
+            vm.poll_chunk(k)?
+            let i = if reverse { start - k } else { start + k }
+            let v = vm.heap.arrays[d][i]
+            let found = match quick_equal(target, v) {
+                0 => hole && v == HOLE || nan && v.is_num() && v.as_num().is_nan()
+                1 => true
+                _ => vm.strict_eq(target, v)
+            }
+            if found { return if includes { TRUE } else { Value.num(i.to_f64()) } }
+        }
+        return miss
+    }
     let mark = vm.roots.len()
     for k in 0..count {
         vm.poll_chunk(k)?
@@ -781,6 +840,7 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
             comparisons += 1
             vm.poll_chunk(comparisons)?
             let r = vm.recall(f, UNDEF, [a, b])?
+            if r.is_int() { return r.as_int().cmp(0) }
             vm.array_hold(r)
             let d = vm.to_number(r)?
             vm.roots.truncate(mark)

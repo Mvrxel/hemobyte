@@ -211,13 +211,13 @@ pub fn Vm.enter(mut vm: Vm, f: Value, this: Value, args: [Value]) -> Value needs
 
 /// A function that a built-in calls many times, as sort does its comparator. The built-in keeps f alive.
 @derive(Copy)
-struct Callback { f: Value, code: u32, data: u32 }
+struct Callback { f: Value, code: u32, data: u32 = 0, params: u32 = 0, regs: u32 = 0 }
 
 /// What recall needs to know about f. code is NO_ID unless f is a closure whose frame needs no preparation.
 fn Vm.callback(vm: Vm, f: Value) -> Callback {
     let code = vm.closure_code(f)
-    if !vm.runs_here(code) || vm.codes[code.to_u64()].flags & (CF_ARGS | CF_CTOR) != 0u32 { return Callback { f, code: NO_ID, data: 0u32 } }
-    Callback { f, code, data: vm.func_data(f.id()).to_u32() }
+    if !vm.runs_here(code) || vm.codes[code.to_u64()].flags & (CF_ARGS | CF_CTOR) != 0u32 { return Callback { f, code: NO_ID } }
+    Callback { f, code, data: vm.func_data(f.id()).to_u32(), params: vm.codes[code.to_u64()].params, regs: vm.codes[code.to_u64()].regs }
 }
 /// Vm.enter for a Callback. A closure that returns from the window costs no nested run.
 fn Vm.recall(mut vm: Vm, c: Callback, this: Value, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
@@ -225,25 +225,39 @@ fn Vm.recall(mut vm: Vm, c: Callback, this: Value, args: [Value]) -> Value needs
     let base = at + 1u64
     if c.code == NO_ID || vm.depth >= vm.limits.native_depth || base + args.len() + (WINDOW * 2u64) > vm.stack.len() { return vm.enter(c.f, this, args)? }
     vm.poll_tick()?
-    vm.stack[at] = c.f
-    vm.stack[base] = this
-    for i in 0u64..args.len() { vm.stack[base + 1u64 + i] = args[i] }
-    for i in args.len()..vm.codes[c.code.to_u64()].params.to_u64() { vm.stack[base + 1u64 + i] = UNDEF }
+    let given = args.len()
+    let slots = vm.stack.slice_mut(at, base + WINDOW + given)
+    slots[0u64] = c.f
+    slots[1u64] = this
+    for i in 0u64..given { slots[2u64 + i] = args[i] }
+    for i in given..c.params.to_u64() { slots[2u64 + i] = UNDEF }
     let floor = vm.frames.len()
     vm.frames.push(Frame { code: c.code, func: c.f.id(), data: c.data, base: base.to_u32(), pc: std.u32.MAX, flags: FF_ENTRY, new_target: UNDEF })
-    vm.top = base + vm.codes[c.code.to_u64()].regs.to_u64()
-    vm.high = std.num.max(vm.high, std.num.max(vm.top, base + 1u64 + args.len()))
+    vm.top = base + c.regs.to_u64()
+    vm.high = std.num.max(vm.high, std.num.max(vm.top, base + 1u64 + given))
     vm.depth += 1u32
-    let pc = window(mut vm, if vm.limits.interruptible { POLL_MASK } else { std.u64.MAX })
-    vm.depth -= 1u32
-    if vm.frames.len() == floor + 1u64 {
+    let pc = 0u32
+    loop {
+        pc = window(mut vm, if vm.limits.interruptible { POLL_MASK } else { std.u64.MAX })
+        if vm.frames.len() != floor + 1u64 { break }
         let i = vm.codes[c.code.to_u64()].ins[pc.to_u64()]
         if i.op is .Return | .ReturnUndef {
+            vm.depth -= 1u32
             vm.frames.truncate(floor)
             vm.top = at
             return if i.op == .Return { vm.stack[base + i.a.to_u64()] } else { UNDEF }
         }
+        // drive has these steps too, but behind a nested run.
+        vm.frames[floor].pc = pc
+        let done = match i.op {
+            .SEq | .SNe | .JumpEq | .JumpSEq => vm.same_here(i, base)
+            .Lt | .Le | .Gt | .Ge | .JumpLt | .JumpLe | .JumpGt | .JumpGe => vm.order_here(i, base)
+            .GetField | .GetLength => vm.read_again(i, base)
+            _ => false
+        }
+        if !done { break }
     }
+    vm.depth -= 1u32
     // The window starts after pc, so it stops at this instruction again and drive finishes it.
     let last = vm.frames.len() - 1u64
     vm.frames[last].pc = pc.wrapping_sub(1u32)
