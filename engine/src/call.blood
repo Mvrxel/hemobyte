@@ -77,7 +77,8 @@ fn Vm.call_rest(mut vm: Vm, i: Ins, base: u64, argc: u32) needs { hb.Host } fail
         if inner.is_some() { vm.tick()? }
         return vm.push_frame(code, vm.stack[from].id(), from, given, 0u32, UNDEF)?
     }
-    let v = vm.call_other(from, given, UNDEF, inner.is_none())?
+    let v = if inner.is_none() { HOLE } else { vm.quick_native(from, given) }
+    if v == HOLE { v = vm.call_other(from, given, UNDEF, inner.is_none())? }
     vm.stack[base + i.a.to_u64()] = v
 }
 
@@ -126,6 +127,7 @@ fn Vm.unwrap_bound(mut vm: Vm, data: u64, at: u64, argc: u32) -> Option<u32> fai
 fn Vm.plain_length(vm: Vm, list: Value) -> Option<u64> {
     if !(vm.class_of(list) is .Array | .Arguments) || !vm.heap.is_dense(list.id()) { return .None }
     let stored = vm.heap.arrays[vm.heap.objs[list.id().to_u64()].data.to_u64()].len()
+    if vm.class_of(list) == .Array { return if stored > MAX_ARGUMENTS { .None } else { .Some(stored) } }
     let .Some(p) = vm.heap.find_own(list.id(), K_LENGTH) else { return .None }
     if p.flags & PF_ACCESSOR != 0u8 || !p.value.is_int() || p.value.as_int() < 0i32 || p.value.as_int().to_u64() > std.num.min(stored, MAX_ARGUMENTS) { return .None }
     .Some(p.value.as_int().to_u64())
@@ -169,6 +171,27 @@ fn Vm.argument_at(vm: Vm, base: u64, v: Value, k: Value) -> Option<Value> {
     let (n, from) = vm.arguments_of(base)
     let i = k.as_int().to_u32().to_u64()
     if i < n { .Some(vm.heap.element(vm.argument(base, from, i))) } else { .None }
+}
+/// Where the arguments object v keeps its elements and how many a script finds there, if v still has just the properties it
+/// was made with, and its own iterator method. An entry can be a variable's cell, or absent.
+fn Vm.plain_arguments(vm: Vm, v: Value) -> Option<(u64, u64)> {
+    if vm.class_of(v) != .Arguments || !vm.heap.is_dense(v.id()) { return .None }
+    let i = v.id().to_u64()
+    let shape = vm.heap.objs[i].shape
+    if shape != vm.protos.arguments_shapes[0u64] && shape != vm.protos.arguments_shapes[1u64] { return .None }
+    let n = vm.heap.objs[i].slots[0u64]
+    let d = vm.heap.objs[i].data.to_u64()
+    if !n.is_int() || n.as_int() < 0i32 || n.as_int().to_u64() > vm.heap.arrays[d].len() || vm.heap.objs[i].slots[2u64] != vm.protos.array_values { return .None }
+    .Some((d, n.as_int().to_u64()))
+}
+/// Append elements from..end of such an object to out. False, with some of them there, if one is absent.
+fn Heap.copy_arguments(h: Heap, d: u64, from: u64, end: u64, mut out: Vec<Value>) -> bool {
+    for i in from..end {
+        let v = h.element(h.arrays[d][i])
+        if v == HOLE { return false }
+        out.push(v)
+    }
+    true
 }
 /// v itself, or the object that the placeholder v stands for, which this makes the first time.
 fn Vm.arguments_in(mut vm: Vm, base: u64, v: Value) -> Value fails { Stop } {

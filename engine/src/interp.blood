@@ -600,6 +600,13 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
             .Not | .JumpTrue | .JumpFalse => { if vm.truth_here(i, base) { continue } }
             .Sub | .Mul | .Div | .Rem | .Pow | .And | .Or | .Xor | .Shl | .Sar | .Shr | .ToNumber | .ToNumeric => { if vm.number_here(i, base) || vm.big_here(i, base) { continue } }
             .ArrayPush => { if vm.push_here(i, base) { continue } }
+            .Rest => { if vm.rest_here(i, base) { continue } }
+            .Arguments => {
+                vm.safe_point()?
+                let v = vm.new_arguments(base)?
+                vm.stack[base + i.a.to_u64()] = v
+                continue
+            }
             .JumpEq => { if vm.loose_here(i, base) || vm.same_here(i, base) { continue } }
             .SEq | .SNe | .JumpSEq => { if vm.same_here(i, base) { continue } }
             .Lt | .Le | .Gt | .Ge | .JumpLt | .JumpLe | .JumpGt | .JumpGe => { if vm.order_here(i, base) { continue } }
@@ -719,6 +726,15 @@ fn Vm.quick_own(mut vm: Vm, o: Value, x: Value) -> Value {
     Value.bool(vm.heap.shapes[vm.heap.objs[o.id().to_u64()].shape.to_u64()].slot(k) != NO_ID)
 }
 
+/// Rest, unless a collection is due or memory is short. Like append, not an arm of window.
+@inline(never)
+fn Vm.rest_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    if vm.heap.wants_collect() { return false }
+    let (n, from) = vm.arguments_of(base)
+    let v = vm.heap.add_array(vm.protos.array, vm.stack[from + std.num.min(i.imm.to_u32().to_u64(), n)..from + n].to_vec()) catch { _ => return false }
+    vm.stack[base + i.a.to_u64()] = v
+    true
+}
 /// ArrayPush of the values in r[b] and up, where the array has room. Like append, not an arm of window.
 @inline(never)
 fn Vm.push_here(mut vm: Vm, i: Ins, base: u64) -> bool {
@@ -729,13 +745,19 @@ fn Vm.push_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     true
 }
 
-/// GetElem and SetElem of a number in a typed array. Like append, not arms of window.
+/// GetElem and SetElem of a number in a typed array, or an arguments object. Like append, not arms of window.
 @inline(never)
 fn Vm.load_item(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.b.to_u64()]
     let k = vm.stack[base + i.c.to_u64()]
-    if vm.class_of(o) != .TypedArray || !k.is_int() { return false }
-    let v = vm.heap.quick_element(vm.heap.objs[o.id().to_u64()].data.to_u64(), k.as_int().to_u32().to_u64())
+    if !k.is_int() { return false }
+    if o.is_later() {
+        let .Some(v) = vm.argument_at(base, o, k) else { return false }
+        vm.stack[base + i.a.to_u64()] = v
+        return true
+    }
+    let v = if vm.class_of(o) == .TypedArray { vm.heap.quick_element(vm.heap.objs[o.id().to_u64()].data.to_u64(), k.as_int().to_u32().to_u64()) }
+        else if vm.class_of(o) == .Arguments { vm.heap.arguments_item(o.id(), k.as_int().to_u32().to_u64()) } else { HOLE }
     if v == HOLE { return false }
     vm.stack[base + i.a.to_u64()] = v
     true
@@ -744,6 +766,7 @@ fn Vm.load_item(mut vm: Vm, i: Ins, base: u64) -> bool {
 fn Vm.store_item(mut vm: Vm, i: Ins, base: u64) -> bool {
     let o = vm.stack[base + i.a.to_u64()]
     let k = vm.stack[base + i.b.to_u64()]
+    if vm.class_of(o) == .Arguments && k.is_int() { return vm.heap.store_argument(o.id(), k.as_int().to_u32().to_u64(), vm.stack[base + i.c.to_u64()]) }
     if vm.class_of(o) != .TypedArray || !k.is_int() { return false }
     vm.heap.quick_store(vm.heap.objs[o.id().to_u64()].data.to_u64(), k.as_int().to_u32().to_u64(), vm.stack[base + i.c.to_u64()])
 }
@@ -964,6 +987,7 @@ fn Vm.read_again(mut vm: Vm, i: Ins, base: u64) -> bool {
         return true
     }
     if !o.is_obj() {
+        if o.is_later() && i.op == .GetLength && vm.stack[base + (o.raw & 255u64)] == o { vm.stack[a] = Value.int(vm.arguments_of(base).0.to_i32()); return true }
         let site = vm.sites[s]
         if !o.is_num() || site.shape != NUMBER_VALUE || site.epoch != vm.heap.proto_epoch { return false }
         vm.stack[a] = vm.heap.objs[site.holder.to_u64()].slots[site.slot.to_u64()]
@@ -1055,7 +1079,7 @@ fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
         3u16 => vm.quick_array(index, this, at + 2u64, argc)
         4u16 => if index != 0u8 && index <= STR_POINT && index != STR_CONCAT { vm.heap.quick_unit(index, this, x, argc) } else { vm.quick_text(index, this, x, y, argc) }
         5u16 => vm.heap.quick_number(index, this, x, y)
-        6u16 => quick_math(index, x, y, argc)
+        6u16 => if argc <= 2u32 { quick_math(index, x, y, argc) } else { quick_most(index, vm.stack[at + 2u64..at + 2u64 + argc.to_u64()]) }
         // A new symbol or entry takes memory, so where a collection is due the general call makes it first.
         9u16 => if vm.heap.wants_collect() { HOLE } else { vm.heap.quick_symbol(index, x) }
         11u16 => if vm.heap.wants_collect() { HOLE } else { vm.heap.quick_collection(index, this, x, y) }

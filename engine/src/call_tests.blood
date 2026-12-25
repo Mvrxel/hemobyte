@@ -271,3 +271,107 @@ test "new finds the prototype of a constructor whose properties were deleted and
         assert vm.eval(std.bytes.of_str(src), "moved.js", false)? == hb.TRUE
     }
 }
+
+priv const ARGUMENTS_TWINS: str = r#"
+    // Every function runs twice. The second time its arguments object owns one more property, so that only the general code
+    // reads, copies and iterates over it.
+    let picks, log, marked;
+    const pick = n => (picks.length ? picks.shift() : 0) % n;
+    const mark = a => { if (marked) Object.defineProperty(a, 'extra', { value: 1, configurable: true, enumerable: false }); return a; };
+    const list = (...v) => v.map(String).join();
+    const place = () => [0, 1, 2, 3, 4, -1, -2, undefined, 1.5, '1', 9][pick(11)];
+    const accessor = a => Object.defineProperty(a, 1, { get() { log += 'get;'; return 'got'; }, configurable: true, enumerable: true });
+    const Array_next = Object.getPrototypeOf([][Symbol.iterator]()), next = Array_next.next;
+    // Each may change the object, and what it returns comes after what it did.
+    const steps = [
+        a => a.length,
+        a => { const i = place(); return [i in a, a[i], a[pick(5)]]; },
+        a => Array.prototype.slice.call(a, place(), place()),
+        a => Array.prototype.slice.call(a),
+        a => [...a],
+        a => [pick(9), ...a, ...[1, 2], ...a],
+        a => list(...a),
+        a => Math.max(...a),
+        a => list.apply(null, a),
+        a => Array.from(a),
+        a => Array.from(a, x => x + '!'),
+        a => { const out = []; for (const x of a) { out.push(x); if (pick(9) === 0) a.length = 1; } return out; },
+        a => { const [x, y = 'none', ...z] = a; return [x, y, z.length]; },
+        a => [].concat(a, [a[0]]).length,
+        a => Array.prototype.map.call(a, x => typeof x),
+        a => Array.prototype.join.call(a, '-'),
+        a => Array.prototype.indexOf.call(a, a[pick(4)]),
+        a => { a[pick(4)] = 'set' + pick(9); },
+        a => { a.length = pick(6); },
+        a => delete a[pick(4)],
+        a => { Array.prototype.push.call(a, 'pushed'); return a.length; },
+        a => Array.prototype.shift.call(a),
+        a => { accessor(a); },
+        a => { Object.freeze(a); },
+        a => { a[Symbol.iterator] = function* () { yield 'own'; }; },
+        a => { a.length = 'x'; },
+        a => { a[7] = 'far'; },
+        a => { a.name = pick(5); return a.name; },
+        // Other properties move to where length and the iterator method were.
+        a => {
+            const more = ['p0', 'p1', 'p2', 'p3', 'p4'];
+            for (const k of more) a[k] = 0;
+            for (const k of ['length', 'callee', Symbol.iterator, ...more]) delete a[k];
+            a.x = 2; a.y = 0; a.z = Array.prototype.values;
+            return Array.prototype.slice.call(a).length;
+        },
+        a => { Array_next.next = function () { log += 'next;'; return next.call(this); }; },
+        a => { Object.prototype[1] = 'inherited'; Array.prototype[2] = 'listed'; },
+        a => Object.getOwnPropertyNames(a).filter(k => k !== 'extra').join() + Object.keys(a),
+        a => { const d = Object.getOwnPropertyDescriptor(a, 'callee'); return [typeof d.value, typeof d.get, d.get === d.set, d.enumerable, d.configurable]; },
+        a => { const it = a[Symbol.iterator](); return [it.next().value, it.next().done, Object.prototype.toString.call(it), Object.prototype.toString.call(a)]; },
+        a => { const e = Array.prototype.entries.call(a), out = []; for (const [k, v] of e) out.push(k + ':' + v); return out; }
+    ];
+    const act = a => {
+        let out = '';
+        for (let n = 1 + pick(5); n > 0; n--) {
+            const s = steps[pick(steps.length)];
+            try { const v = s(a); out += Array.isArray(v) ? `[${v.length}:${v.map(x => typeof x === 'object' ? 'o' : String(x)).join()}]` : String(v); } catch (e) { out += e.name; }
+            out += ' ';
+        }
+        return out;
+    };
+    // The object and the parameters in every combination: shared, strict, captured, too few, too many, or none.
+    const functions = [
+        function () { return act(mark(arguments)); },
+        function (x, y) { const a = mark(arguments); let out = act(a); x = 'x'; out += a[0]; a[1] = 'w'; return out + y + act(a) + x; },
+        function (x, y) { 'use strict'; const a = mark(arguments); let out = act(a); x = 'x'; out += a[0]; a[1] = 'w'; return out + y + act(a) + x; },
+        function (x, y, z) { const a = mark(arguments), g = () => { y = 'closed'; return x; }; const out = act(a) + g() + a[1]; return out + act(a) + y + z; },
+        function (x, y = 'd') { return act(mark(arguments)) + x + y; },
+        function (x) { return (() => act(mark(arguments)))() + x; },
+        // Forwarded without an object of its own.
+        function (x) { return marked ? list.apply(null, [].slice.call(mark(arguments))) : list.apply(null, arguments); },
+        function (x) { return marked ? list(...[].slice.call(mark(arguments))) : list(...arguments); },
+        function (x, y) { x = 5; return marked ? list(...Array.from(mark(arguments))) + arguments[1] : [...arguments].map(String).join() + arguments[1]; }
+    ];
+    const run = (random, general) => {
+        picks = random.slice(); log = ''; marked = general;
+        const f = functions[pick(functions.length)], args = [];
+        for (let n = pick(5); n > 0; n--) args.push([1, 'two', undefined, null, 4.5, NaN, true][pick(7)]);
+        let out = '';
+        try { out += pick(2) ? f(...args) : f.apply({}, args); if (pick(3) === 0) out += f(...args); } catch (e) { out += e.name; }
+        Array_next.next = next; delete Object.prototype[1]; delete Array.prototype[2];
+        return out + log;
+    };
+    const same = random => run(random, false) === run(random, true);
+"#
+
+test "arguments objects as they were made agree with those that own one more property" (seed: u64) {
+    provide { Quiet } {
+        let t = std.tape.fresh(seed)
+        // Where a collection is due, every call is a general one, so few seeds ask for that.
+        let vm = hb.Vm.new(hb.Limits { gc_stress: seed % 16 == 5 })
+        let _ = vm.eval(std.bytes.of_str(ARGUMENTS_TWINS), "twins.js", false)?
+        for _ in 0..60 {
+            let picks = ""
+            for _ in 0..40 { picks = "$picks${t.pick(1 << 20)}," }
+            let src = "same([$picks])"
+            std.test.assert_eq(src, vm.eval(std.bytes.of_str(src), "round.js", false)? == hb.TRUE, true)
+        }
+    }
+}

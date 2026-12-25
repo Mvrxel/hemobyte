@@ -143,6 +143,7 @@ priv fn Vm.array_name(mut vm: Vm, s: str) -> Key fails { Stop } { vm.key_of_text
 @inline fn Vm.quick_item(vm: Vm, o: Value, i: u64) -> Value {
     let v = vm.heap.dense_item(o.id(), i)
     if v == HOLE && vm.class_of(o) == .TypedArray { return vm.heap.quick_element(vm.heap.objs[o.id().to_u64()].data.to_u64(), i) }
+    if v == HOLE && vm.class_of(o) == .Arguments { return vm.heap.arguments_item(o.id(), i) }
     v
 }
 
@@ -437,11 +438,33 @@ fn Vm.quick_array(mut vm: Vm, index: u8, this: Value, at: u64, argc: u32) -> Val
     vm.heap.arrays[d].push(vm.stack[at])
     Value.num(vm.heap.arrays[d].len().to_f64())
 }
-/// The same for Array(...), Array.isArray and Array.of.
+/// The same for Array(...), Array.isArray, Array.from and Array.of.
 @inline(never)
 priv fn Vm.quick_static(mut vm: Vm, index: u8, this: Value, at: u64, argc: u64) -> Value {
     if index == 1 && argc != 0 && vm.class_of(vm.stack[at]) != .Proxy { return Value.bool(vm.class_of(vm.stack[at]) == .Array) }
-    if index == 0 || index == 3 && this == vm.protos.array_ctor { vm.quick_list(at, argc, index == 3) } else { HOLE }
+    if index == 0 || index == 3 && this == vm.protos.array_ctor { return vm.quick_list(at, argc, index == 3) }
+    if index != 2 || argc != 1 || this != vm.protos.array_ctor || vm.heap.wants_collect() || !vm.hides_literals() { return HOLE }
+    // Array.from of what iterates over its elements unseen.
+    let x = vm.stack[at]
+    let items: Vec<Value> = []
+    if vm.plain_elements(x) is .Some(d) {
+        if vm.heap.arrays[d].len() > ARRAY_BLOCK { return HOLE }
+        items = [if v == HOLE { UNDEF } else { v } for v in vm.heap.arrays[d]]
+    } else {
+        let .Some((d, n)) = vm.plain_arguments(x) else { return HOLE }
+        if n > ARRAY_BLOCK { return HOLE }
+        items.reserve(n)
+        if !vm.heap.copy_arguments(d, 0, n, mut items) { return HOLE }
+    }
+    vm.heap.add_array(vm.protos.array, move items) catch { _ => HOLE }
+}
+/// slice of an arguments object.
+priv fn Vm.slice_arguments(mut vm: Vm, d: u64, n: u64, x: Value, y: Value) -> Value {
+    let .Some((from, end)) = quick_range(x, y, n) else { return HOLE }
+    if end - from > ARRAY_BLOCK || vm.heap.wants_collect() { return HOLE }
+    let items: Vec<Value> = Vec.with_capacity(end - from)
+    if !vm.heap.copy_arguments(d, from, end, mut items) { return HOLE }
+    vm.heap.add_array(vm.protos.array, move items) catch { _ => HOLE }
 }
 /// The array that Array.of, or `new Array` if listed is false, makes of the arguments in stack[at] and up, or HOLE where
 /// the general call has to.
@@ -456,6 +479,9 @@ fn Vm.quick_list(mut vm: Vm, at: u64, argc: u64, listed: bool) -> Value {
 @inline(never)
 priv fn Vm.quick_items(mut vm: Vm, op: ArrayOp, this: Value, at: u64, argc: u64) -> Value {
     if !(op is .Push | .Unshift | .At | .IndexOf | .Includes | .Fill | .Reverse | .Slice | .Splice) { return HOLE }
+    if op == .Slice && vm.plain_arguments(this) is .Some((d, n)) {
+        return vm.slice_arguments(d, n, if argc > 0 { vm.stack[at] } else { UNDEF }, if argc > 1 { vm.stack[at + 1] } else { UNDEF })
+    }
     let .Some(d) = vm.plain_elements(this) else { return HOLE }
     if op is .Push | .Unshift {
         if !vm.room_here(d, argc) { return HOLE }
