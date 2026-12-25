@@ -11,25 +11,40 @@ priv layer Quiet: hb.Host {
 
 const VALUES: [str; 9] = ["1", "-7", "2.5", "'s'", "undefined", "null", "NaN", "[4, 5]", "{ v: 'o' + 1 }"]
 const KEYS: [str; 9] = ["0", "1", "2", "5", "-1", "1.5", "'length'", "'1'", "'x'"]
-const TARGETS: [str; 13] = [
-    "sloppy", "strict", "gather", "Math.max", "bound", "own", "keeps", "Made", "proxy", "missing", "nested", "thrower", "String.fromCharCode"
+const TARGETS: [str; 16] = [
+    "own", "own", "own", "sloppy", "strict", "gather", "Math.max", "bound", "own", "keeps", "Made", "proxy", "missing", "nested", "thrower", "String.fromCharCode"
 ]
 /// The functions that generated code calls. `show` gives every value a text that does not depend on the path taken.
 const SETUP: str = r#"
     let out = [];
-    const show = (v, deep = 0) => typeof v === 'object' && v !== null ? deep > 2 ? '..' : v === globalThis ? 'global' :
-        Object.prototype.toString.call(v) + Object.getOwnPropertyNames(v).map(k => k === 'callee' ? k : k + '=' + show(v[k], deep + 1)) : typeof v + String(v);
+    const show = (v, deep = 0) => typeof v !== 'object' || v === null ? typeof v + String(v) : deep > 2 ? '..' : v === globalThis ? 'global' :
+        (models.has(v) ? '[object Arguments]' : Object.prototype.toString.call(v)) +
+        Object.getOwnPropertyNames(v).filter(k => k !== 'callee').map(k => k + '=' + show(v[k], deep + 1));
+    // What `arguments` must be, without using it: an ordinary object whose mapped elements read and write the parameters.
+    const models = new WeakSet();
+    let given;
+    const model = params => {
+        const o = {}, hidden = value => ({ value, writable: true, configurable: true });
+        given.forEach((value, i) => Object.defineProperty(o, i, i < params.length ? { get: params[i][0], set: params[i][1], enumerable: true, configurable: true }
+            : { value, writable: true, enumerable: true, configurable: true }));
+        Object.defineProperty(o, 'length', hidden(given.length));
+        Object.defineProperty(o, Symbol.iterator, hidden(Array.prototype.values));
+        models.add(o);
+        return o;
+    };
     const note = v => { out.push(show(v)); return v; };
     function sloppy(a, b) { note(this); note(arguments); note(a); b = 6; return arguments[1]; }
     function strict(a, b) { 'use strict'; note(this); a = 8; return [arguments[0], arguments.length, b]; }
     const gather = (a, ...rest) => { note(a); return rest; };
     const bound = strict.bind('b', 11);
-    const own = { apply(t, list) { note(list); list[0] = 'changed'; return list.length; }, call(...list) { return note(list); } };
+    const own = { apply(t, list) { note(list); list[0] = 'changed'; if (list.length > 2) list.length = 2; return list.length; }, call(...list) { return note(list); } };
     let kept;
     const keeps = { apply(t, list) { const same = kept === list; kept = list; return same; }, call() { return arguments; } };
     class Made { constructor(...list) { note(list); } }
     const proxy = new Proxy(sloppy, {});
     const missing = {};
+    // A new list each time, whose length is more than the elements it stores.
+    const grown = () => (function () { arguments.length = 4; return arguments; })(1, 2);
     function nested() { return strict.apply(this, arguments); }
     function thrower(a) { throw a; }
     const generic_apply = (f, ...list) => f === own || f === keeps || f === missing ? f.apply(...list) : Reflect.apply(Function.prototype.apply, f, list);
@@ -44,9 +59,14 @@ const SETUP: str = r#"
     class Derived extends Base {}
     class Spelled extends Base { constructor(...list) { super(...list); } }
     // Three ways into each function: from a native, as a plain call and as a constructor that forwards its arguments.
-    const compare = (fast, slow, self, list, call, construct) => {
+    const compare = (fast, slow, self, list, call, construct, inherited) => {
+        given = list;
+        // A hole reads what a prototype has there.
+        if (inherited) { Array.prototype[1] = 'below'; Object.prototype[2] = 'bottom'; }
         const ways = [f => Reflect.apply(f, self, list), call].map(way => [outcome(() => way(fast)), outcome(() => way(slow))]);
         ways.push([Derived, Spelled].map(C => outcome(() => { construct(C); })));
+        delete Array.prototype[1];
+        delete Object.prototype[2];
         const wrong = ways.findIndex(([a, b]) => a !== b);
         return wrong < 0 || `way ${wrong}\n${ways[wrong].join('\n--- but generic\n')}`;
     };
@@ -63,34 +83,39 @@ fn commas(parts: Vec<str>) -> str {
     std.text.from_utf8_lossy(all.view_of())
 }
 
-/// A statement twice: as it is, and with `call` and `apply` through their natives.
-fn statement(mut t: std.Tape, params: u64, depth: u64) -> (str, str) {
+/// A statement twice: as it is, and with the model for `arguments` and the natives for `call` and `apply`.
+fn statement(mut t: std.Tape, params: u64, depth: u64, early: bool) -> (str, str) {
+    let (fast, slow) = both(mut t, params, depth, early)
+    (fast, slow.replace("arguments", "args"))
+}
+fn both(mut t: std.Tape, params: u64, depth: u64, early: bool) -> (str, str) {
     let v = one_of(mut t, VALUES)
     let k = one_of(mut t, KEYS)
-    match t.pick(if depth > 1u64 { 9u64 } else { 12u64 }) {
+    match t.pick(if depth > 1u64 { 9u64 } else { 13u64 }) {
         0 | 1 => { let s = "note(arguments[${k}]);"; (s.clone(), s) }
         2 => ("note(arguments.length);", "note(arguments.length);")
         3 => {
             if params == 0u64 { return ("note(this);", "note(this);") }
-            let s = "p${t.pick(params)} = ${v};"
+            let p = t.pick(params)
+            let s = if t.bool() { "p$p = ${v};" } else { "note(p$p);" }
             (s.clone(), s)
         }
         4 | 5 => {
             let f = one_of(mut t, TARGETS)
             ("note(${f}.apply(${v}, arguments));", "note(generic_apply(${f}, ${v}, arguments));")
         }
-        6 => {
+        6 | 7 => {
             let f = one_of(mut t, TARGETS)
-            let list = one_of(mut t, ["[1, 2]", "[]", "[3, , 4]", "undefined", "null", "{ length: 2, 0: 'like' }", "5", "Array(3)", "new Uint8Array([7, 9])"])
+            let list = one_of(mut t, ["[1, 2]", "grown()", "[]", "[3, , 4]", "[, , 5]", "[6, , ,]", "undefined", "null", "{ length: 2, 0: 'like' }", "5", "Array(3)", "new Uint8Array([7, 9])"])
             ("note(${f}.apply(${v}, ${list}));", "note(generic_apply(${f}, ${v}, ${list}));")
         }
-        7 => {
+        8 => {
             let f = one_of(mut t, TARGETS)
             let rest = one_of(mut t, ["", ", 1", ", 1, 'two'", ", ...[1, 2, 3]", ", arguments[0], arguments.length"])
             ("note(${f}.call(${v}${rest}));", "note(generic_call(${f}, ${v}${rest}));")
         }
-        // These make the function build its object at once, or change it.
-        8 => {
+        // These make the function build its object on entry. Without them it waits until a call needs it.
+        9 if early => {
             let s = match t.pick(5u64) {
                 0 => "arguments[${k}] = ${v};"
                 1 => "arguments.length = ${t.pick(4u64)};"
@@ -100,16 +125,16 @@ fn statement(mut t: std.Tape, params: u64, depth: u64) -> (str, str) {
             }
             (s.clone(), s)
         }
-        9 => {
-            let (a, b) = statement(mut t, params, depth + 1u64)
+        9 | 10 => {
+            let (a, b) = statement(mut t, params, depth + 1u64, early)
             ("try { ${a} throw 1; } catch (e) { note(arguments[${k}]); }", "try { ${b} throw 1; } catch (e) { note(arguments[${k}]); }")
         }
-        10 => {
-            let (a, b) = statement(mut t, params, depth + 1u64)
+        11 => {
+            let (a, b) = statement(mut t, params, depth + 1u64, early)
             ("for (let i = 0; i < 2; i++) { ${a} }", "for (let i = 0; i < 2; i++) { ${b} }")
         }
         _ => {
-            let (a, b) = statement(mut t, params, depth + 1u64)
+            let (a, b) = statement(mut t, params, depth + 1u64, early)
             let n = t.pick(4u64)
             ("if (arguments.length > $n) { ${a} }", "if (arguments.length > $n) { ${b} }")
         }
@@ -129,11 +154,13 @@ pub fn program(mut t: std.Tape) -> str {
             _ => {}
         }
     }
-    let head = "(${commas(names)}) { ${if plain && t.bool() { "'use strict'; " } else { "" }}"
+    let strict = plain && t.bool()
+    let head = "(${commas(names)}) { ${if strict { "'use strict'; " } else { "" }}"
     let fast = std.bytes.Bytes.new()
     let slow = std.bytes.Bytes.new()
-    for _i in 0u64..1u64 + t.pick(6u64) {
-        let (a, b) = statement(mut t, params, 0u64)
+    let early = t.bool()
+    for _i in 0u64..2u64 + t.pick(7u64) {
+        let (a, b) = statement(mut t, params, 0u64, early)
         fast.push_str(a)
         slow.push_str(b)
     }
@@ -143,8 +170,9 @@ pub fn program(mut t: std.Tape) -> str {
     let this = one_of(mut t, VALUES)
     let f = std.text.from_utf8_lossy(fast.view_of())
     let s = std.text.from_utf8_lossy(slow.view_of())
-    // Naming the whole object once makes the function build it on entry.
-    "compare(function ${head}${f} }, function ${head}arguments; ${s} }, ${this}, [${list}], f => f(${list}), C => new C(${list}))"
+    let mapped: Vec<str> = []
+    if plain && !strict { for i in 0u64..params { mapped.push("[() => p$i, v => { p$i = v; }]") } }
+    "compare(function ${head}${f} }, function ${head}const args = model([${commas(mapped)}]); ${s} }, ${this}, [${list}], f => f(${list}), C => new C(${list}), ${t.bool()})"
 }
 
 test "call, apply and arguments without their object agree with the natives and the object" (seed: u64) {

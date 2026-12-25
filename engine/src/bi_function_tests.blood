@@ -206,3 +206,66 @@ test "bind counts only numeric lengths, truncates before subtraction and clamps 
     }
     assert bound_length(Value.f64(2.99), 2) == Value.int(0)
 }
+
+/// `instanceof` against its definition written in JS, while classes gain and lose the things that its caches rely on.
+test "instanceof agrees with its definition as prototypes and hasInstance change" (seed: u64) {
+    provide { FunctionTestHost } {
+        let t = std.tape.fresh(seed)
+        let vm = Vm.new(Limits { gc_stress: seed % 4u64 == 3u64 })
+        let setup = r#"
+            const original = Function.prototype[Symbol.hasInstance];
+            const ordinary = (f, v) => {
+                if (typeof f !== 'function') return false;
+                const target = targets.get(f);
+                if (target) return defined(v, target);
+                if (Object(v) !== v) return false;
+                const p = f.prototype;
+                if (Object(p) !== p) throw new TypeError();
+                while ((v = Object.getPrototypeOf(v))) if (v === p) return true;
+                return false;
+            };
+            const defined = (v, f) => {
+                if (Object(f) !== f) throw new TypeError();
+                const h = f[Symbol.hasInstance];
+                if (h == null) { if (typeof f !== 'function') throw new TypeError(); return ordinary(f, v); }
+                return h === original ? ordinary(f, v) : !!h.call(f, v);
+            };
+            const targets = new Map();
+            class A {} class B extends A {} class C {}
+            function F() {}
+            const bound = B.bind(null), plain = Object.create(F), log = [];
+            targets.set(bound, B);
+            const watched = new Proxy(new B(), { getPrototypeOf(o) { log.push('asked'); return Object.getPrototypeOf(o); } });
+            const fs = [A, B, C, F, bound, plain, new Proxy(A, {}), x => x, Object, Array, {}, 1, Math.max];
+            const vs = [new A(), new B(), new C(), new F(), Object.create(watched), watched, [], {}, Object.create(null), 1, 'a', null, A];
+            const answer = f => { log.length = 0; let r; try { r = f(); } catch (e) { r = e.constructor.name; } return r + log.join(); };
+            const wrong = [];
+            // One instruction meets every pair, so its caches are shared.
+            const check = (i, j) => {
+                const f = fs[i], v = vs[j], a = answer(() => v instanceof f), b = answer(() => defined(v, f));
+                if (a !== b) wrong.push(`${i} ${j} ${a} ${b}`);
+            };
+            const hooks = [() => true, function (v) { return this === A || v === 1; }, null, undefined, original, 5];
+        "#
+        let _ = vm.eval(std.bytes.of_str(setup), "setup.js", false)?
+        for _i in 0u64..120u64 {
+            let f = t.pick(4u64)
+            let g = t.pick(4u64)
+            let v = t.pick(7u64)
+            let change = match t.pick(14u64) {
+                0 => "Object.setPrototypeOf(vs[$v], fs[$g].prototype)"
+                1 => "Object.setPrototypeOf(vs[$v], null)"
+                2 => "F.prototype = [fs[$g].prototype, null, 1, {}][${t.pick(4u64)}]"
+                3 => "Object.defineProperty(fs[$f], Symbol.hasInstance, { value: hooks[${t.pick(6u64)}], configurable: true })"
+                4 | 5 => "delete fs[$f][Symbol.hasInstance]"
+                6 => "Object.defineProperty(fs[$f], Symbol.hasInstance, { get() { return hooks[0]; }, configurable: true })"
+                7 => "Object.setPrototypeOf(fs[$f], [Function.prototype, C, Object.prototype, null][${t.pick(4u64)}])"
+                8 => "fs[$f].extra$v = 1"
+                9 => "vs[$v] = new C()"
+                _ => "0"
+            }
+            let src = "try { $change } catch {} check($f, $v); check(${t.pick(13u64)}, ${t.pick(13u64)}); check($f, $v); wrong.length === 0"
+            assert vm.eval(std.bytes.of_str(src), "change.js", false)? == TRUE
+        }
+    }
+}
