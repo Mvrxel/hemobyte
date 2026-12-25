@@ -424,7 +424,7 @@ fn Vm.look_up(mut vm: Vm, o: Value, k: Key, receiver: Value, s: u64) -> Value ne
 }
 /// Make site s, or for an accessor the shared one, remember that a lookup of k from o ended at p.
 fn Vm.remember(mut vm: Vm, o: Value, k: Key, p: Prop, s: u64) {
-    let shape = vm.heap.objs[o.id().to_u64()].shape
+    let shape = vm.heap.seen_shape(o.id())
     // A dictionary can gain the property itself without a new shape, so only its own slots are cached.
     let own = p.holder == o.id()
     if p.slot == NO_ID || (!own && vm.heap.shapes[shape.to_u64()].dictionary) { return }
@@ -454,17 +454,30 @@ fn Vm.get_known(mut vm: Vm, o: Value, first: u64) -> Value needs { hb.Host } fai
     if site.shape == shape && (site.holder == NO_ID || site.epoch == vm.heap.proto_epoch) {
         return vm.heap.objs[if site.holder == NO_ID { i } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
     }
-    vm.load_field(o, s)?
+    // Another shape may have taken the site since. Then the shared one often still knows.
+    let shared = vm.sites[seen_site(shape, site.key)]
+    if shared.shape != shape || shared.key != site.key || shared.next_shape == GETTER || (shared.holder != NO_ID && shared.epoch != vm.heap.proto_epoch) { return vm.load_field(o, s)? }
+    vm.sites[s] = shared
+    vm.heap.objs[if shared.holder == NO_ID { i } else { shared.holder.to_u64() }].slots[shared.slot.to_u64()]
 }
 
 /// What get_known would return, if that takes no lookup and calls nothing. o is an object.
-@inline
+@inline(always)
 fn Vm.peek_known(vm: Vm, o: Value, first: u64) -> Option<Value> {
     let i = o.id().to_u64()
     let shape = vm.heap.objs[i].shape
     let s = first + (shape.to_u64() & (WAYS - 1u64))
-    if vm.sites[s].shape != shape || (vm.sites[s].holder != NO_ID && vm.sites[s].epoch != vm.heap.proto_epoch) { return .None }
+    if vm.sites[s].shape != shape { return vm.peek_shared(i, shape, vm.sites[s].key) }
+    if vm.sites[s].holder != NO_ID && vm.sites[s].epoch != vm.heap.proto_epoch { return .None }
     .Some(vm.heap.objs[if vm.sites[s].holder == NO_ID { i } else { vm.sites[s].holder.to_u64() }].slots[vm.sites[s].slot.to_u64()])
+}
+
+/// The same from the shared site, for the object at i.
+@inline(never)
+fn Vm.peek_shared(vm: Vm, i: u64, shape: u32, k: Key) -> Option<Value> {
+    let site = vm.sites[seen_site(shape, k)]
+    if site.shape != shape || site.key != k || site.next_shape == GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return .None }
+    .Some(vm.heap.objs[if site.holder == NO_ID { i } else { site.holder.to_u64() }].slots[site.slot.to_u64()])
 }
 
 /// Where a store to k in objects of this shape is remembered for every SetField.
@@ -505,7 +518,7 @@ fn Vm.store(mut vm: Vm, o: Value, k: Key, v: Value, strict: bool, s: u64) needs 
     if after != before || vm.heap.objs[i].slots.len() != count {
         if !shared || vm.heap.shapes[after.to_u64()].dictionary || vm.heap.objs[i].slots.len() != count + 1u64 || slot.to_u64() != count { return }
         now.next_shape = after
-    }
+    } else { let _ = vm.heap.seen_shape(o.id()) }
     if vm.sites[s].shape != NO_ID { vm.sites[stored_site(before, k)] = now }
     vm.sites[s] = now
 }
@@ -588,7 +601,7 @@ fn Vm.store_global(mut vm: Vm, s: u64, v: Value, strict: bool) needs { hb.Host }
     // Reads and writes of a global share one rule: an own, writable data slot.
     if vm.own(g.id(), k)? is .Some(p) {
         if p.slot != NO_ID && p.flags & (PF_WRITE | PF_ACCESSOR) == PF_WRITE {
-            vm.sites[s] = Site { key: k, shape: vm.heap.objs[g.id().to_u64()].shape, slot: p.slot, holder: NO_ID, epoch: 0u32, next_shape: NO_ID }
+            vm.sites[s] = Site { key: k, shape: vm.heap.seen_shape(g.id()), slot: p.slot, holder: NO_ID, epoch: 0u32, next_shape: NO_ID }
         }
     }
 }
