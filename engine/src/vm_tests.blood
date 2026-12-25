@@ -1538,6 +1538,50 @@ test "every entry to JS code costs one step, whether a call instruction or a bui
     }
 }
 
+/// Read names of numbers, strings and booleans through instructions that remember what they found, while what those
+/// inherit changes at random. Reflect.get remembers nothing, and it starts at the prototype because boxing a number would
+/// mark Number.prototype as one. The answer is the first difference, or the empty string.
+priv const INHERITED_READS: str = r#"(seed, steps) => {
+    let x = seed | 1;
+    const pick = n => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) % n; };
+    const names = ['a', 'b', 'toString', 'length', 'NaN'];
+    const read = names.map(n => [0, 1, 2, 3].map(() => eval('(o => o.' + n + ')')));
+    const values = [7, 1.5, NaN, -0, 'abc', '', true], up = Object.prototype, middle = { b: 'middle' };
+    const from = { number: Number.prototype, string: String.prototype, boolean: Boolean.prototype };
+    const protos = [from.number, from.string, from.boolean, middle, up];
+    for (let step = 0; step < steps; step++) {
+        const n = names[pick(names.length)], o = protos[pick(5)], v = 'v' + step;
+        switch (pick(6)) {
+        case 0: Reflect.set(o, n, v); break;
+        case 1: Reflect.deleteProperty(o, n); break;
+        case 2: Reflect.defineProperty(o, n, { get() { 'use strict'; return typeof this + v; }, configurable: true }); break;
+        case 3: Reflect.defineProperty(o, n, { value: v, configurable: true, writable: pick(2) > 0 }); break;
+        case 4: Reflect.setPrototypeOf(protos[pick(3)], [middle, up, null][pick(3)]); break;
+        default: Reflect.setPrototypeOf(middle, [up, null, Object.setPrototypeOf(new Uint8Array(1), null), new Proxy({}, { get: (t, k) => k === n ? v : undefined })][pick(4)]);
+        }
+        // The first two readers of a name see numbers only and strings only, and the others see everything.
+        for (let i = 0; i < names.length; i++) for (const o of values) {
+            const n = names[i], t = typeof o, want = t === 'string' && n === 'length' ? o.length : Reflect.get(from[t], n, o);
+            const got = read[i][t === 'boolean' || pick(3) ? 2 + pick(2) : t === 'string' ? 1 : 0](o);
+            if (!Object.is(got, want)) return step + ' ' + t + ' ' + n;
+        }
+    }
+    return '';
+}"#
+
+test "reads that remember what numbers and strings inherit agree with a plain lookup" (seed: u64) {
+    provide { Recorder } {
+        let gc_stress = seed % 16 == 0
+        let steps: u32 = if gc_stress { 4 } else { 150 }
+        let vm = hb.Vm.new(hb.Limits { gc_stress })
+        let src = std.bytes.of_str("print((")
+        src.push_str(INHERITED_READS)
+        src.push_str(")(${(seed * 2654435761) % 4294967296}, $steps))")
+        let _ = vm.eval(src, "reads.js", false)?
+        assert std.text.from_utf8_lossy(Captured.take()) == "\n"
+    }
+}
+
 test "recursion through accessors, conversions, traps and new cannot outrun the step limit" {
     provide { Recorder } {
         for (setup, enter) in [
