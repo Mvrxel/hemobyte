@@ -83,6 +83,7 @@ pub struct Heap {
     proto_epoch: u32, bytes: u64, limit: u64, next_collect: u64
     code_bytes: u64 = 0        // the part of bytes that belongs to loaded scripts, which the core frees
     loans: Vec<Loan> = []      // at most two, until the next collection
+    units: Vec<Value> = Vec.filled(256u64, UNDEF)  // strings of one Latin1 unit made since the last collection began, or UNDEF. Not roots.
     evicted: bool = false      // the last collection found no room for them
     lifted: u64 = std.u64.MAX  // the limit from before Vm.error lifted it, which text of ropes still has to respect
     stress: bool               // collect at every safe point and never reuse an id, so a missing root is caught
@@ -255,6 +256,42 @@ pub fn Heap.join(mut h: Heap, a: Value, b: Value) -> Value fails { Full } {
     if h.bytes > h.limit || n > h.limit - h.bytes { fail Full {} }
     h.charge(STR_BYTES)?
     h.put_str(Text.Latin1([]), Str { len: n.to_u32(), left: a.id(), right: b.id(), key: 0u32 })
+}
+
+/// The string of one unit. Those that fit in a byte are shared until the next collection, so reading a text one character
+/// at a time makes few strings, and each finds its key once.
+pub fn Heap.unit_text(mut h: Heap, u: u16) -> Value fails { Full } {
+    if u > 255u16 { return h.add_text(.Utf16([u]))? }
+    let i = u.to_u64()
+    if h.units[i] == UNDEF { h.units[i] = h.add_text(.Latin1([u.to_u8()]))? }
+    h.units[i]
+}
+
+/// The string s joined with the digits of n, after s or before it, without a string for the digits. None when s is wide
+/// or so long that Heap.join might make a rope.
+fn Heap.join_int(mut h: Heap, s: Value, n: i32, after: bool) -> Option<Value> fails { Full } {
+    let len = h.text_len(s)
+    if len + 11u64 > FLAT_JOIN { return .None }
+    let digits: [u8; 11] = [0u8; 11]
+    let at: u64 = 11
+    let rest = n.unsigned_abs()
+    loop {
+        at -= 1u64
+        digits[at] = '0' + (rest % 10u32).to_u8()
+        rest /= 10u32
+        if rest == 0u32 { break }
+    }
+    if n < 0i32 { at -= 1u64; digits[at] = '-' }
+    let bytes: Vec<u8> = Vec.with_capacity(len + 11u64 - at)
+    match h.texts[s.id().to_u64()] {
+        .Utf16(_) => return .None
+        .Latin1(b) => {
+            if after { bytes.append_copy(b) }
+            append_units(mut bytes, digits[at..11u64])
+            if !after { bytes.append_copy(b) }
+        }
+    }
+    .Some(h.add_text(.Latin1(move bytes))?)
 }
 
 /// Precondition: is_str. Flattens a rope first. To read two strings at once, call this on each and then use Heap.flat.
@@ -684,6 +721,7 @@ pub fn Heap.is_live(h: Heap, v: Value) -> bool {
 pub fn Heap.begin(mut h: Heap) {
     h.marks.color = 3u8 - h.marks.color
     h.evicted = false
+    for v in mut h.units { v = UNDEF }
     h.code_marks.clear()
     h.realm_marks.clear()
     let keep = if h.key_holders > 0u32 { h.atoms.len() } else { h.pinned.to_u64() }
