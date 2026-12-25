@@ -8,8 +8,8 @@ Started 2026-12-24 23:16 UTC from `4a4e3c1`. [Speed phase](docs/speed.md) has th
 |---|---|---|
 | 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Suite, fastest reference builds, benchmark machine and its queue |
 | 02 | `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7` | Why each losing workload loses, and the five commits in `5ee2352` |
-| 04a | `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1` | Improve the current interpreter loop |
-| 04b | `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4` | Competing loop with another dispatch design |
+| 04a | `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1` | Operations that leave the main loop: equality, native calls, iteration, string operands |
+| 04b | `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4` | Joined instructions, then JS calls and returns, in the current main loop |
 | 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Objects by address with inline slots |
 | 05b | `T-01a2aa65-cea9-7029-bd55-5c3fe3847044` | Competing layout that keeps object ids |
 | 06 | `T-01a2aa65-d922-769c-b6d8-ebd65277b75e` | Collector cost and peak memory |
