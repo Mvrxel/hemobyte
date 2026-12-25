@@ -34,18 +34,20 @@ const CELL: str = "cell"
 /// Start a cell. Returns false while another one runs, and for source that is not UTF-8 or too long. Events of an earlier
 /// cell that nobody read are gone, and so are calls that it left without an answer.
 @export("hb_run_cell") pub fn run_cell(session: u64, source: [u8], context: RunContext) -> bool {
-    let started = provide { std.Unsafe } { provide { Callbacks } { borrow(session, RUNS) { mut run =>
+    let started = provide { std.Unsafe } { provide { Callbacks } { lend(session) { mut run, mut watch =>
         let .Single(c) = run.owner else { return false }
         if run.session.book.is_empty() || run.session.book[0].idle.is_empty() { return false }
         if source.len() > run.session.book[0].source_bytes || !std.bytes.is_valid_utf8(source) { return false }
-        if !valid_epoch(context.epoch_ms) || !bind_attempt(context.attempt) { return false }
-        run.session.next_cell(c, std.text.from_utf8_lossy(source), context)
+        if !valid_epoch(context.epoch_ms) { return false }
+        let .Some(own) = bind_attempt(context.attempt) else { return false }
+        Watch.close(std.mem.replace(mut watch, move own))
+        run.session.next_cell(c, watch, std.text.from_utf8_lossy(source), context)
         true
     } } }
     started ?? false
 }
 
-priv fn Session.next_cell(mut s: Session, c: Config, move source: str, context: RunContext) needs { Desk } {
+priv fn Session.next_cell(mut s: Session, c: Config, watch: Watch, move source: str, context: RunContext) needs { Desk } {
     s.turn_page()
     let own = context
     if s.book[0].cells != 0 { own.seed = s.book[0].seed }
@@ -54,25 +56,25 @@ priv fn Session.next_cell(mut s: Session, c: Config, move source: str, context: 
     s.context = next.context
     s.record = move next.record
     // Nothing runs if its checkpoint is refused or needs a decision first. Then the record is there for hb_checkpoint only.
-    if s.messages.is_empty() { s.launch(c, move source, Budget { steps: c.policy.steps, calls: c.policy.max_calls }) }
+    if s.messages.is_empty() { s.launch(c, watch, move source, Budget { steps: c.policy.steps, calls: c.policy.max_calls }) }
 }
 
 /// Precondition: the book has the VM, and the session the record and context of this cell.
-fn Session.launch(mut s: Session, c: Config, move source: str, budget: Budget) needs { Desk } {
+fn Session.launch(mut s: Session, c: Config, watch: Watch, move source: str, budget: Budget) needs { Desk } {
     let task = s.book[0].idle.pop() catch { _ => return }
     let context = s.context
     if s.book[0].cells == 0 { s.book[0].seed = context.seed }
     s.book[0].cells += 1
     s.book[0].budget = budget
     if !context.store.is_null() { s.book[0].refusal = .Some(.Stored) }
-    provide { Capture(c, context) } {
+    provide { Capture(c, context, watch) } {
         Outbox.swap_record(mut s.record)
         // The record counts the calls that a tool has.
         task.run_cell(budget.calls.to_u32(), budget.calls.to_u32(), std.bytes.of_str(source), "$CELL ${s.book[0].cells}", .Some(budget.steps))
         s.book[0].source = move source
         s.advance(c, move task)
     }
-    s.follow(c)
+    s.follow(c, watch)
 }
 
 /// The value of a cell is JSON. For one that JSON cannot hold, the event has the word of `typeof` as its name, and what

@@ -43,20 +43,21 @@ struct Log {
     items: Vec<Item> = [], data: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn Log.add(mut l: Log, item: Item, data: [u8]) {
-    let size = data.len() + STEP_BYTES
+/// False if there is no room for steps with this much text.
+priv fn Log.takes(mut l: Log, size: u64) -> bool {
     if !l.stored {
         if size > l.room { l.lose() }
-        if l.lost { return }
+        if l.lost { return false }
         l.room -= size
     }
-    l.start_lists()
-    l.items.push(item)
-    l.data.push_bytes(data)
+    true
 }
 /// Most scripts make a few calls, so growing from nothing would cost more than the calls.
 priv fn Log.start_lists(mut l: Log) {
     if l.items.is_empty() { l.items = Vec.with_capacity(8); l.data = std.bytes.Bytes.with_capacity(512) }
+}
+priv fn Log.add(mut l: Log, item: Item, data: [u8]) {
+    if l.takes(data.len() + STEP_BYTES) { l.start_lists(); l.items.push(item); l.data.push_bytes(data) }
 }
 /// The answer that was added last was not valid.
 fn Log.take_back(mut l: Log) {
@@ -76,20 +77,32 @@ fn Log.lose(mut l: Log) {
 fn Log.call(mut l: Log, step: Step, tool: u32, read: bool, args: str, instead: u32 = 0) -> u32 {
     l.calls += 1
     let call = l.calls
-    l.add(Item { step, call, tool, read, instead, len: args.len().to_u32() }, std.bytes.of_str(args))
+    // Not Log.add, because the bytes of a str are a copy.
+    if l.takes(args.len() + STEP_BYTES) { l.start_lists(); l.items.push(Item { step, call, tool, read, instead, len: args.len().to_u32() }); l.data.push_str(args) }
     call
 }
-/// A call that the host's function answered at once.
-fn Log.both(mut l: Log, tool: u32, read: bool, args: str, way: Way, fate: Fate, data: [u8]) {
-    l.calls += 1
-    let size = args.len() + data.len() + 2 * STEP_BYTES
-    if size > l.room { l.lose() }
-    if l.lost { return }
-    l.room -= size
+/// The host's function gets a call. It puts its answer behind `args` in `data`, so that a large one is copied only once, and
+/// then Log.asked has to follow. Returns where the answer starts.
+fn Log.ask(mut l: Log, args: str) -> u64 {
     l.start_lists()
-    l.items.push(Item { step: .Both, way, fate, read, call: l.calls, tool, len: args.len().to_u32(), more: data.len().to_u32() })
     l.data.push_str(args)
-    l.data.push_bytes(data)
+    l.data.len()
+}
+/// `answer` is None if there is none, or not a valid one. `call` is the number of the call if the log has it already, and
+/// otherwise 0. Returns that number.
+fn Log.asked(mut l: Log, call: u32, tool: u32, read: bool, args: str, at: u64, answer: Option<(Way, Fate)>) -> u32 {
+    if answer.is_none() { l.data.truncate(at) }
+    let more = (l.data.len() - at).to_u32()
+    if call != 0 {
+        if answer is .Some((way, fate)) { l.items.push(Item { step: .Answer, way, fate, call, len: more }) }
+        return call
+    }
+    l.calls += 1
+    let item = Item { step: .Call, read, call: l.calls, tool, len: args.len().to_u32(), more }
+    let size = args.len() + more.to_u64() + STEP_BYTES
+    if answer is .Some((way, fate)) { item.step = .Both; item.way = way; item.fate = fate; size += STEP_BYTES }
+    if l.takes(size) { l.items.push(item) } else { l.data = std.bytes.Bytes.new() }
+    l.calls
 }
 fn Log.mark(mut l: Log, step: Step, call: u32) { l.add(Item { step, call }, []) }
 /// `instead` is a call that waited, and that gets the answer of `call`.

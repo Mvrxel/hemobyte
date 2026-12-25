@@ -1085,9 +1085,9 @@ static void checkpoints(void) {
         if (!turn) snprintf(decisions, sizeof decisions, "{\"approve\":[%.*s]}", 12, asked(first) + 7);
     }
 
-    /* Above its limit the run goes on, and no other can start from it. */
+    /* Above its limit the run goes on, and no other can start from it. These calls take 1,179 bytes, and their answers 63. */
     ctx = from(&s, "", "");
-    h = shopping("export default async () => { for (let i = 0; i < 9; i++) await buy(i); null.x }", "[\"find\",\"buy\"]", &ctx, 1000);
+    h = shopping("export default async () => { for (let i = 0; i < 9; i++) await buy(i); null.x }", "[\"find\",\"buy\"]", &ctx, 1200);
     expect(h, hbc_Kind_Failed, "script", NULL);
     keep(h, first, sizeof first);
     CHECK(!strcmp(first, "{\"step\":\"start\",\"version\":1,\"lost\":true}\n") && strstr(s.log, "1[8]"));

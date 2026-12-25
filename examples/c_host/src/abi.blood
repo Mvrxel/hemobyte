@@ -45,10 +45,11 @@ fn valid_epoch(ms: i64) -> bool { ms >= -hb.T_LIMIT_MS && ms <= hb.T_LIMIT_MS }
 priv struct Program { config: Config, image: hb.AgentProgram, runs: u64 = 0 }
 enum Owner { Single(Config), Prepared(u64) }
 struct Run { owner: Owner, session: Session }
+priv struct Slot { run: Vec<Run>, watch: Watch }
 
 // A handle names a list of one. To lend a value, its cell moves it out and back, and these have thousands of bytes. The
 // keys are constants because making one takes a hash.
-const RUNS: std.hot.BoxKey<Vec<Run>> = std.hot.box_key<Vec<Run>>()
+priv const RUNS: std.hot.BoxKey<Slot> = std.hot.box_key<Slot>()
 priv const PROGRAMS: std.hot.BoxKey<Vec<Program>> = std.hot.box_key<Vec<Program>>()
 
 // A literal would take room for four.
@@ -59,12 +60,23 @@ fn one<T: std.Storable>(move value: T) -> Vec<T> {
 }
 
 // None for a handle that is stale, of another kind or thread, or in use.
-fn borrow<T: std.Storable, R>(handle: u64, key: std.hot.BoxKey<Vec<T>>, f: (mut T) -> R) -> Option<R> {
-    match std.hot.try_box_lease<Vec<T>>(handle, key) {
+priv fn borrow<R>(program: u64, f: (mut Program) -> R) -> Option<R> {
+    match std.hot.try_box_lease<Vec<Program>>(program, PROGRAMS) {
         .Claimed(pair) => {
             let (lease, one) = move pair
             let result = f(mut one[0])
             std.hot.box_restore(move lease, move one)
+            .Some(move result)
+        }
+        .Invalid | .Busy => .None
+    }
+}
+fn lend<R>(handle: u64, f: (mut Run, mut Watch) -> R) -> Option<R> {
+    match std.hot.try_box_lease<Slot>(handle, RUNS) {
+        .Claimed(pair) => {
+            let (lease, slot) = move pair
+            let result = f(mut slot.run[0], mut slot.watch)
+            std.hot.box_restore(move lease, move slot)
             .Some(move result)
         }
         .Invalid | .Busy => .None
@@ -75,7 +87,7 @@ fn borrow<T: std.Storable, R>(handle: u64, key: std.hot.BoxKey<Vec<T>>, f: (mut 
 
 /// Query without consuming an event. An invalid handle returns all zeros.
 @export("hb_effective_limits") pub fn effective_limits(handle: u64) -> taskmap.RunPolicy {
-    let limits = borrow(handle, RUNS) { mut run => match run.owner {
+    let limits = lend(handle) { mut run, _ => match run.owner {
         .Single(c) => c.policy.clone()
         .Prepared(id) => program_limits(id)
     } }
@@ -83,7 +95,7 @@ fn borrow<T: std.Storable, R>(handle: u64, key: std.hot.BoxKey<Vec<T>>, f: (mut 
 }
 
 priv fn program_limits(id: u64) -> taskmap.RunPolicy {
-    let limits = borrow(id, PROGRAMS) { mut p => p.config.policy.clone() }
+    let limits = borrow(id) { mut p => p.config.policy.clone() }
     limits ?? taskmap.RunPolicy {}
 }
 
@@ -122,9 +134,9 @@ priv fn program_limits(id: u64) -> taskmap.RunPolicy {
 /// What a run did as text, for the `checkpoint` of a later one. Returns its length and copies nothing if `data` is shorter.
 /// It is complete at any time outside of hb_* calls, also after the end of the run, until hb_release.
 @export("hb_checkpoint") pub fn checkpoint(handle: u64, mut data: [u8]) -> u64 {
-    let text = borrow(handle, RUNS) { mut run => if run.session.record.is_empty() { "" } else { match run.owner {
+    let text = lend(handle) { mut run, _ => if run.session.record.is_empty() { "" } else { match run.owner {
         .Single(c) => run.session.log_text(c)
-        .Prepared(id) => borrow(id, PROGRAMS) { mut p => run.session.log_text(p.config) } ?? ""
+        .Prepared(id) => borrow(id) { mut p => run.session.log_text(p.config) } ?? ""
     } } } ?? ""
     give(mut data, text)
 }
@@ -190,20 +202,28 @@ priv fn begin(move files: taskmap.Task, input: [u8], tools: [u8], profile: Profi
     if input.len() > profile.json_bytes || !valid_epoch(context.epoch_ms) { return 0 }
     if (try std.json.Doc.parse_bytes(input)).is_err() { return 0 }
     let .Some(config) = Config.new(move files, tools, profile) else { return 0 }
-    if !bind_attempt(context.attempt) { return 0 }
+    let .Some(watch) = bind_attempt(context.attempt) else { return 0 }
     // The table of handles can be full. Find out before the script calls a tool.
-    let id = register(.Single(move config), Session { context })
-    let _ = borrow(id, RUNS) { mut run =>
-        if run.owner is .Single(c) { run.session = Session.start(c, input, context) }
+    let id = register(.Single(move config), Session { context }, move watch)
+    let _ = lend(id) { mut run, watch =>
+        if run.owner is .Single(c) { run.session = Session.start(c, watch, input, context) }
     }
     id
 }
 
-fn register(move owner: Owner, move session: Session) -> u64 {
-    match std.hot.try_box_new<Vec<Run>>(one(move Run { owner: move owner, session: move session })) {
+fn register(move owner: Owner, move session: Session, move watch: Watch = Watch {}) -> u64 {
+    let made = std.hot.try_box_new<Slot>(Slot { run: one(move Run { owner: move owner, session: move session }), watch: move watch })
+    match move made {
         .Ok(handle) => handle
-        .Err(run) => { let _ = end_attempt(run[0].session.context.attempt); 0 }
+        .Err(slot) => { let _ = close(move slot); 0 }
     }
+}
+/// The run no longer has a handle.
+priv fn close(move slot: Slot) -> Vec<Run> {
+    let Slot { run, watch } = move slot
+    Watch.close(move watch)
+    let _ = end_attempt(run[0].session.context.attempt)
+    move run
 }
 
 @export("hb_prepare_task") pub fn prepare_task(manifest: [u8], tools: [u8]) -> Preparation {
@@ -255,15 +275,15 @@ priv fn prepare(manifest: [u8], tools: [u8], profile: Profile) -> Preparation ne
 
 priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 needs { Desk } {
     if !valid_epoch(context.epoch_ms) { return 0 }
-    let handle = borrow(program, PROGRAMS) { mut p =>
+    let handle = borrow(program) { mut p =>
         if input.len() > p.config.json_bytes { return 0u64 }
         if (try std.json.Doc.parse_bytes(input)).is_err() { return 0u64 }
-        if !bind_attempt(context.attempt) { return 0u64 }
-        let id = register(.Prepared(program), Session { context })
+        let .Some(watch) = bind_attempt(context.attempt) else { return 0u64 }
+        let id = register(.Prepared(program), Session { context }, move watch)
         if id == 0 { return 0u64 }
         p.runs += 1
-        let _ = borrow(id, RUNS) { mut run =>
-            run.session = Session.start_prepared(p.config, mut p.image, input, context)
+        let _ = lend(id) { mut run, watch =>
+            run.session = Session.start_prepared(p.config, mut p.image, watch, input, context)
         }
         id
     }
@@ -271,15 +291,15 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
 }
 
 @export("hb_release_program") pub fn release_program(program: u64) -> bool {
-    let unused = borrow(program, PROGRAMS) { mut p => p.runs == 0 }
+    let unused = borrow(program) { mut p => p.runs == 0 }
     (unused ?? false) && std.hot.try_box_drop<Vec<Program>>(program)
 }
 
 /// Short buffers report the required sizes without copying or consuming anything.
 @export("hb_next") pub fn next(handle: u64, mut name: [u8], mut data: [u8]) -> Event {
     let entry = 0u32
-    let event = borrow(handle, RUNS) { mut run =>
-        run.session.check_interrupt()
+    let event = lend(handle) { mut run, watch =>
+        if watch.stopped() { let _ = run.session.cancel() }
         let .Some(msg) = run.session.messages.front() else {
             return Event { kind: if run.session.active.is_some() { Kind.Waiting } else { Kind.Closed } }
         }
@@ -289,15 +309,14 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
         put(mut name, msg.name)
         put(mut data, msg.data)
         if msg.ticket is .Some(ticket) {
-            run.session.delivered = call
-            run.session.tickets.insert(call, Open { ticket, entry: msg.entry })
+            run.session.give(Open { ticket, entry: msg.entry })
             if run.session.record[0].follows_calls() { entry = msg.entry }
         }
         let _ = run.session.messages.pop_front()
         move e
     }
     if entry != 0 { provide { std.Unsafe } { provide { Callbacks } {
-        let _ = borrow(handle, RUNS) { mut run => run.owner.pulled(mut run.session, entry) }
+        let _ = lend(handle) { mut run, _ => run.owner.pulled(mut run.session, entry) }
     } } }
     event ?? Event { kind: .Invalid }
 }
@@ -319,9 +338,9 @@ priv fn put(mut to: [u8], text: str) {
 
 /// No tool got this call after all, so a later run may make it again. The script never gets an answer to it: end this run.
 @export("hb_unsend") pub fn unsend(handle: u64, call: u32) -> bool {
-    provide { std.Unsafe } { provide { Callbacks } { borrow(handle, RUNS) { mut run => match run.owner {
+    provide { std.Unsafe } { provide { Callbacks } { lend(handle) { mut run, _ => match run.owner {
         .Single(c) => run.session.unsend(c, call)
-        .Prepared(id) => borrow(id, PROGRAMS) { mut p => run.session.unsend(p.config, call) } ?? false
+        .Prepared(id) => borrow(id) { mut p => run.session.unsend(p.config, call) } ?? false
     } } ?? false } }
 }
 
@@ -331,10 +350,10 @@ priv fn put(mut to: [u8], text: str) {
 }
 
 priv fn deliver(handle: u64, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
-    let accepted = borrow(handle, RUNS) { mut run =>
+    let accepted = lend(handle) { mut run, watch =>
         if data.len() > run.session.json_bytes { return false }
-        run.session.check_interrupt()
-        run.owner.reply(mut run.session, call, kind, data, epoch_ms)
+        if watch.stopped() { let _ = run.session.cancel() }
+        run.owner.reply(mut run.session, watch, call, kind, data, epoch_ms)
     }
     accepted ?? false
 }
@@ -343,20 +362,20 @@ priv fn Owner.pulled(owner: Owner, mut session: Session, entry: u32) needs { Des
     let context = session.context
     match owner {
         .Single(c) => session.record[0].pulled(c, context, entry)
-        .Prepared(id) => { let _ = borrow(id, PROGRAMS) { mut p => session.record[0].pulled(p.config, context, entry) } }
+        .Prepared(id) => { let _ = borrow(id) { mut p => session.record[0].pulled(p.config, context, entry) } }
     }
 }
 
-priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
+priv fn Owner.reply(owner: Owner, mut session: Session, watch: Watch, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
     match owner {
         .Single(c) => {
-            let ok = session.reply(c, call, kind, data, epoch_ms)
+            let ok = session.reply(c, watch, call, kind, data, epoch_ms)
             session.deliver(c, finish_once)
             ok
         }
         .Prepared(id) => {
-            let ok = borrow(id, PROGRAMS) { mut p =>
-                session.reply_prepared(p.config, mut p.image, call, kind, data, epoch_ms)
+            let ok = borrow(id) { mut p =>
+                session.reply_prepared(p.config, mut p.image, watch, call, kind, data, epoch_ms)
             }
             ok ?? false
         }
@@ -364,15 +383,15 @@ priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, kind: AnswerK
 }
 
 @export("hb_cancel") pub fn cancel(handle: u64) -> bool {
-    let accepted = borrow(handle, RUNS) { mut run => run.session.cancel() }
+    let accepted = lend(handle) { mut run, _ => run.session.cancel() }
     accepted ?? false
 }
 
 @export("hb_release") pub fn release(handle: u64) -> bool {
-    let .Some(run) = std.hot.try_box_into_inner<Vec<Run>>(handle) else { return false }
-    let _ = end_attempt(run[0].session.context.attempt)
+    let .Some(slot) = std.hot.try_box_into_inner<Slot>(handle) else { return false }
+    let run = close(move slot)
     if run[0].owner is .Prepared(id) {
-        let _ = borrow(id, PROGRAMS) { mut p => p.runs -= 1 }
+        let _ = borrow(id) { mut p => p.runs -= 1 }
     }
     true
 }

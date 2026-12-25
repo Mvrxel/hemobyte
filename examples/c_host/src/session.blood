@@ -5,25 +5,17 @@ namespace hbc
 struct Pending { ticket: hb.HostTicket, tool: u32, args: str, call: u32 = 0, entry: u32 = 0 }
 /// hb_next counts its calls from 1. The host's own numbers start here.
 const FIRST_OWN_CALL: u64 = 0x8000_0000
-/// The record is in here while the VM runs.
-priv struct Queue { calls: Vec<Pending> = [], record: Vec<Record> = [] }
-service Outbox {
-    fn take() -> Vec<Pending>
-    fn swap_record(mut record: Vec<Record>)
-}
+service Outbox { fn swap_record(mut record: Vec<Record>) }
 
 // Each value that this holds goes along with every call in the engine that can run JS.
-layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs { Desk } {
-    let watch: Watch = Watch.open(context)
-    let queue: std.sync.Mutex<Queue> = std.sync.Mutex.new(Queue {})
-    defer Watch.close(move watch)
+layer Capture(config: Config, context: RunContext, watch: Watch): hb.Host, Outbox needs { Desk } {
+    let record: std.sync.Mutex<Vec<Record>> = std.sync.Mutex.new([])    // The session's, while the VM runs.
     fn cancelled() -> bool {
         let stop = watch.poll() || Desk.stop(context)
         // A session repeats its cells, and has to stop them in the same place.
-        if config.session { queue.with { mut q => q.record[0].polled(stop) } } else { stop }
+        if config.session { record.with { mut r => r[0].polled(stop) } } else { stop }
     }
-    fn take() -> Vec<Pending> { queue.with { mut q => std.mem.take(mut q.calls) } }
-    fn swap_record(mut record: Vec<Record>) { queue.with { mut q => std.mem.swap(mut q.record, mut record) } }
+    fn swap_record(mut other: Vec<Record>) { record.with { mut r => std.mem.swap(mut r, mut other) } }
     fn write(stream: u8, bytes: [u8]) { Desk.write(context, stream, bytes) }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { config.files.load(specifier, referrer) }
     fn now_ms() -> f64 { context.epoch_ms.to_f64() }
@@ -31,7 +23,7 @@ layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs { Desk
     fn seed() -> u64 { context.seed }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         let args = vm.snapshot_args_json(c, config.data)?
-        let result: Result<hb.Value, hb.Stop> = queue.with { mut q => try q.record[0].call(mut vm, config, context, id, move args, mut q.calls) }
+        let result: Result<hb.Value, hb.Stop> = record.with { mut r => try r[0].call(mut vm, config, context, id, move args) }
         result?
     }
 }
@@ -48,7 +40,10 @@ struct Session {
     context: RunContext = RunContext {}
     active: Option<hb.AgentRun> = .None
     messages: std.VecDeque<Message> = std.VecDeque.new()
-    tickets: Map<u32, Open> = Map.new(), delivered: u32 = 0
+    // Calls of hb_next, which counts them, from the number `first` on. One that is closed keeps its place with entry 0 until
+    // none of them is open.
+    given: Vec<Open> = [], first: u32 = 0, open: u32 = 0, delivered: u32 = 0
+    own: Map<u32, Open> = Map.new()     // By the number that the host chose.
     record: Vec<Record> = []
     repair: str = ""    // for hb_failure
     book: Vec<Book> = []        // One for a session, see cells.blood. Then `active` has its cell, and the book the idle VM.
@@ -115,7 +110,9 @@ fn Config.limits(c: Config, interruptible: bool) -> Option<hb.Limits> {
 fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> needs { Desk } {
     // Only a run owns a clock, random stream and optional interruption token.
     let .Some(limits) = c.limits(true) else { return .Err(failure("requirements")) }
-    provide { Capture(c, RunContext {}) } {
+    let watch = Watch {}
+    defer Watch.close(move watch)
+    provide { Capture(c, RunContext {}, watch) } {
         let image = hb.AgentProgram.prepare_module(limits, c.tools, c.files.source(), c.files.entry, c.files.export_name) catch {
             hb.AgentFailure.Steps => return .Err(failure("steps"))
             hb.AgentFailure.Script(text) => return .Err(limit_failure(text))
@@ -125,18 +122,18 @@ fn Config.prepare(c: Config) -> Result<hb.AgentProgram, Message> needs { Desk } 
     }
 }
 
-fn Session.start(c: Config, input: [u8], context: RunContext) -> Session needs { Desk } {
+fn Session.start(c: Config, watch: Watch, input: [u8], context: RunContext) -> Session needs { Desk } {
     let s = Session.begin(c, context)
     if !s.messages.is_empty() { return move s }
     let context = s.context
     let .Some(limits) = c.limits(context.attempt != 0 || !context.stop.is_null()) else { s.finish(failure("requirements")); return move s }
-    provide { Capture(c, context) } {
+    provide { Capture(c, context, watch) } {
         Outbox.swap_record(mut s.record)
         let task = hb.AgentRun.start_module_with(limits, c.policy.max_calls.to_u32(), c.tools, c.files.source(),
                                                  c.files.entry, c.files.export_name, hb.JsonText { text: input }, c.data)
         s.advance(c, move task)
     }
-    s.follow(c)
+    s.follow(c, watch)
     s.deliver(c, finish_once)
     move s
 }
@@ -157,7 +154,7 @@ fn Session.begin(c: Config, context: RunContext, exact: bool = false) -> Session
 }
 
 /// Take a waiting run as far as its record goes: give it the answers that are due, and send the writes that waited.
-fn Session.follow(mut s: Session, c: Config) needs { Desk } {
+fn Session.follow(mut s: Session, c: Config, watch: Watch) needs { Desk } {
     if !s.record[0].strict { return }
     while s.active.take() is .Some(task) {
         if task.state() is .Done(_) { s.active = .Some(move task); return }
@@ -168,16 +165,16 @@ fn Session.follow(mut s: Session, c: Config) needs { Desk } {
             .Pause => { task.abort(); s.finish(s.record[0].paused(c)); s.keep(move task) }
             .Differ => { task.abort(); s.finish(s.record[0].different()); s.keep(move task) }
             .Release => {
-                let queue = s.record[0].release(c, s.context)
+                s.record[0].release(c, s.context)
                 if s.record[0].last_word.take() is .Some(message) { task.abort(); s.finish(move message); s.keep(move task); return }
-                s.enqueue(c, move queue)
+                s.enqueue(c)
                 s.active = .Some(move task)
             }
             .Answer(i) => {
                 let (due, kind, data, time) = s.record[0].take_due(i, s.context.epoch_ms)
                 s.context.epoch_ms = time
                 let context = s.context
-                provide { Capture(c, context) } {
+                provide { Capture(c, context, watch) } {
                     Outbox.swap_record(mut s.record)
                     let _ = try task.settle(due.ticket) { mut vm => try {
                         reply_of(mut vm, kind, std.bytes.of_str(data), c.data)? ?? hb.HostReply.Keep
@@ -189,43 +186,67 @@ fn Session.follow(mut s: Session, c: Config) needs { Desk } {
     }
 }
 
-fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: [u8], context: RunContext) -> Session needs { Desk } {
+fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, watch: Watch, input: [u8], context: RunContext) -> Session needs { Desk } {
     let s = Session.begin(c, context)
     if !s.messages.is_empty() { return move s }
     let context = s.context
-    provide { Capture(c, context) } {
+    provide { Capture(c, context, watch) } {
         Outbox.swap_record(mut s.record)
         let task = image.start_module_with(c.policy.max_calls.to_u32(), hb.JsonText { text: input }, c.data)
         s.advance(c, move task)
     }
-    s.follow(c)
+    s.follow(c, watch)
     s.deliver(c) { move run, limits => recycle(mut image, move run, limits) }
     move s
 }
 
-fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, call: u32, kind: AnswerKind,
+fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, watch: Watch, call: u32, kind: AnswerKind,
                           data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
-    let valid = s.reply(c, call, kind, data, epoch_ms)
+    let valid = s.reply(c, watch, call, kind, data, epoch_ms)
     s.deliver(c) { move run, limits => recycle(mut image, move run, limits) }
     valid
 }
 
+/// hb_next gives a call to the host.
+fn Session.give(mut s: Session, open: Open) {
+    s.delivered += 1
+    if s.open == 0 { s.given.clear(); s.first = s.delivered }
+    s.open += 1
+    s.given.push(open)
+}
+priv fn Session.open_call(s: Session, call: u32) -> Option<Open> {
+    if call.to_u64() >= FIRST_OWN_CALL {
+        let open = s.own.get(call) catch { _ => return .None }
+        return .Some(open)
+    }
+    if call < s.first || (call - s.first).to_u64() >= s.given.len() { return .None }
+    let open = s.given[(call - s.first).to_u64()]
+    if open.entry == 0 { .None } else { .Some(open) }
+}
+/// Precondition: the call is open.
+priv fn Session.close_call(mut s: Session, call: u32) {
+    if call.to_u64() >= FIRST_OWN_CALL { let _ = s.own.remove(call); return }
+    s.given[(call - s.first).to_u64()].entry = 0
+    s.open -= 1
+}
+
 /// `data` is JSON, or for .Fail the message. Session.deliver has to follow.
-fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
-    let .Some(open) = s.tickets.remove(call) else { return false }
+fn Session.reply(mut s: Session, c: Config, watch: Watch, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
+    let .Some(open) = s.open_call(call) else { return false }
     let before = s.context.epoch_ms
     // A store and the record of a run that has ended get nothing back, and a session has to repeat all that its VM did.
-    if (s.record[0].log.stored || s.active.is_none() || !s.book.is_empty()) && !readable(kind, data) {
-        s.tickets.insert(call, open)
-        return false
+    if (s.record[0].log.stored || s.active.is_none() || !s.book.is_empty()) && !readable(kind, data) { return false }
+    let .Some(task) = s.active.take() else {
+        s.close_call(call)
+        s.record[0].answer(c, s.context, open.entry, kind, data, .None)
+        return true
     }
-    let .Some(task) = s.active.take() else { s.record[0].answer(c, s.context, open.entry, kind, data, .None); return true }
     // A stale ticket cannot change the snapshot. Settlement itself can reenter JS, whose calls come after the answer.
     if !s.record[0].plans(open.entry) { s.context.epoch_ms = s.record[0].clock(before, epoch_ms) }
     s.record[0].answer(c, s.context, open.entry, kind, data, if s.context.epoch_ms != before { .Some(s.context.epoch_ms) } else { .None })
     let context = s.context
     let valid = false
-    provide { Capture(c, context) } {
+    provide { Capture(c, context, watch) } {
         Outbox.swap_record(mut s.record)
         let delivered = try task.settle(open.ticket) { mut vm => try {
             let .Some(reply) = reply_of(mut vm, kind, data, c.data)? else { return .Ok(.Keep) }
@@ -235,11 +256,10 @@ fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [
         let refused = !valid && delivered.is_ok() && task.state() is .Waiting(_)
         // A run can end before it has read the text. The log keeps that answer too, unless it is not JSON.
         if !valid && !refused { valid = readable(kind, data) }
-        if !valid {
+        if valid { s.close_call(call) } else {
             Outbox.swap_record(mut s.record)
             s.record[0].take_back(open.entry)
             Outbox.swap_record(mut s.record)
-            s.tickets.insert(call, open)
         }
         if refused {
             Outbox.swap_record(mut s.record)
@@ -252,22 +272,19 @@ fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [
             s.keep(move task)
         } else { s.advance(c, move task) }
     }
-    s.follow(c)
+    s.follow(c, watch)
     valid
 }
 
 /// No tool got this call after all. The script gets no answer, and a later run may make the call again.
 fn Session.unsend(mut s: Session, c: Config, call: u32) -> bool needs { Desk } {
-    let .Some(open) = s.tickets.remove(call) else { return false }
+    let .Some(open) = s.open_call(call) else { return false }
+    s.close_call(call)
     s.record[0].unsend(c, s.context, open.entry)
     true
 }
 
 fn readable(kind: AnswerKind, data: [u8]) -> bool { kind is .Fail || (try std.json.Doc.parse_bytes(data)).is_ok() }
-
-fn Session.check_interrupt(mut s: Session) {
-    if interrupted(s.context.attempt) { let _ = s.cancel() }
-}
 
 fn Session.cancel(mut s: Session) -> bool {
     let .Some(task) = s.active.take() else { return false }
@@ -329,11 +346,10 @@ fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun) needs { hb
     while task.state() is .Ready { task.pump(16) }
     Outbox.swap_record(mut s.record)
     if s.record[0].log.stored { s.record[0].log.flush(c, s.context) }
-    let queue = Outbox.take()
     let last: Option<Message> = .None
-    if s.record[0].strict && !(task.state() is .Waiting(_)) { last = s.record[0].verdict(c, s.context, task.state() is .Done(_), mut queue) }
+    if s.record[0].strict && !(task.state() is .Waiting(_)) { last = s.record[0].verdict(c, s.context, task.state() is .Done(_)) }
     // Also at the end of a script: some tools may have started, and the log has to know which calls no tool got.
-    s.enqueue(c, move queue)
+    s.enqueue(c)
     if last is .Some(message) { s.finish(move message); s.keep(move task); return }
     if !s.book.is_empty() && !(task.state() is .Waiting(_)) { s.end_cell(move task); return }
     if task.state() is .Failed(_) { s.finish(run_failure(task)); return }
@@ -347,12 +363,14 @@ fn Session.deliver(mut s: Session, c: Config, complete: (move hb.AgentRun, hb.Da
     s.finish(complete(move task, c.data) ?? failure("script", "missing result"))
 }
 
-priv fn Session.enqueue(mut s: Session, c: Config, move queue: Vec<Pending>) {
-    for item in move queue {
-        if item.call != 0 { s.tickets.insert(item.call, Open { ticket: item.ticket, entry: item.entry }); continue }
-        s.messages.push_back(Message { kind: .Call, name: c.tools[item.tool.to_u64()].name.clone(),
-                                       data: move item.args, ticket: .Some(item.ticket), entry: item.entry })
+priv fn Session.enqueue(mut s: Session, c: Config) {
+    for i in 0..s.record[0].queue.len() {
+        let args = std.mem.take(mut s.record[0].queue[i].args)
+        let item = s.record[0].queue[i]
+        if item.call != 0 { s.own.insert(item.call, Open { ticket: item.ticket, entry: item.entry }); continue }
+        s.messages.push_back(Message { kind: .Call, name: c.tools[item.tool.to_u64()].name.clone(), data: move args, ticket: .Some(item.ticket), entry: item.entry })
     }
+    s.record[0].queue.clear()   // Keeps its room for the next calls.
 }
 
 fn finish_once(move task: hb.AgentRun, data: hb.DataLimits) -> Option<Message> {

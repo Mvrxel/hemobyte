@@ -29,13 +29,17 @@ priv fn claim(id: u64) -> Option<(std.hot.BoxLease<Attempt>, Attempt)> {
     }
 }
 
-fn bind_attempt(id: u64) -> bool {
-    if id == 0 { return true }
-    let .Some((lease, a)) = claim(id) else { return false }
+/// None for a token that is stale or that another run has. Without a token, nothing interrupts the run.
+fn bind_attempt(id: u64) -> Option<Watch> {
+    if id == 0 { return .Some(Watch {}) }
+    let .Some((lease, a)) = claim(id) else { return .None }
     let fresh = !a.bound
     a.bound = true
+    let watch = Watch { signal: .Some(a.signal.share()) }
     std.hot.box_restore(move lease, move a)
-    fresh
+    if fresh { return .Some(move watch) }
+    Watch.close(move watch)
+    .None
 }
 
 @export("hb_interrupt") pub fn interrupt(attempt: u64) -> bool {
@@ -73,27 +77,18 @@ fn end_attempt(id: u64) -> bool {
     stopped
 }
 
-/// Between two steps of the VM. Unlike Watch.poll, this is no checkpoint and counts as none.
-fn interrupted(id: u64) -> bool {
-    if id == 0 { return false }
-    let .Some((lease, a)) = claim(id) else { return false }
-    let stopped = a.signal.with { s => s.stop.load(.Relaxed) }
-    std.hot.box_restore(move lease, move a)
-    stopped
-}
-
+/// A run keeps its signal as long as its handle lives. To look at the token instead takes a lease, which is about 160
+/// instructions more for every hb_next and hb_reply.
 struct Watch { priv signal: Option<std.sync.Shared<Signal>> = .None }
-
-fn Watch.open(context: RunContext) -> Watch {
-    if context.attempt == 0 { return Watch {} }
-    let .Some((lease, a)) = claim(context.attempt) else { return Watch {} }
-    let signal = a.signal.share()
-    std.hot.box_restore(move lease, move a)
-    Watch { signal: .Some(move signal) }
-}
 
 fn Watch.close(move w: Watch) {
     if move w.signal is .Some(signal) { std.sync.Shared.release(move signal) }
+}
+
+/// Between two steps of the VM. Unlike Watch.poll, this is no checkpoint and counts as none.
+fn Watch.stopped(w: Watch) -> bool {
+    let .Some(signal) = w.signal else { return false }
+    signal.with { s => s.stop.load(.Relaxed) }
 }
 
 fn Watch.poll(w: Watch) -> bool {

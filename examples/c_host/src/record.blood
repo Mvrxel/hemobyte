@@ -54,6 +54,7 @@ struct Record {
     pending: u32 = 0                            // The most calls that may wait for a tool at the same time.
     flying: u32 = 0                             // Calls that the host has or finds in hb_next.
     waiting: u32 = 0                            // Calls that wait for a person.
+    queue: Vec<Pending> = []                    // Calls that Session.enqueue has not seen yet.
     last_word: Option<Message> = .None          // Why the run ends, whatever the script says.
     ended: bool = false
     polls: u64 = 0, stopped: u64 = 0            // Of a session's cell: how often the VM asked whether to stop, and at which time it had to.
@@ -87,35 +88,36 @@ fn Record.new(c: Config, context: RunContext) -> Record {
 // Calls
 
 /// One call of the script. Its answer comes from the checkpoint, from the tool or later.
-fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, tool: u32, move args: str, mut queue: Vec<Pending>) -> hb.Value needs { Desk } fails { hb.Stop } {
-    if r.strict { return r.strict_call(mut vm, c, context, tool, args, mut queue)? }
+fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, tool: u32, move args: str) -> hb.Value needs { Desk } fails { hb.Stop } {
+    if r.strict { return r.strict_call(mut vm, c, context, tool, args)? }
     let read = c.rule(tool) & READ != 0
     if context.answer.is_null() {
         // Without a store, the log needs no line for a call that hb_next takes: the ones that it did not take are known.
         let call = r.log.call(if r.log.stored { Step.Queue } else { .Call }, tool, read, args)
-        return r.queue_up(mut vm, tool, move args, call, mut queue)?
+        return r.queue_up(mut vm, tool, move args, call)?
     }
     // A store has the call before the host's function starts to work on it.
     let stored = r.log.stored
     let call = 0u32
     if stored { call = r.log.call(.Call, tool, read, args); r.log.flush(c, context) }
-    let answer = Desk.answer(context, tool, args, c.json_bytes)
-    if answer is .Some((a, json)) && !(a.kind is .Started) {
+    let at = if stored { r.log.ask("") } else { r.log.ask(args) }
+    let answer = Desk.answer(context, tool, args, c.json_bytes, mut r.log.data)
+    if answer is .Some(a) && !(a.kind is .Started) {
         // Invalid JSON gets no answer in the log, so that the host has to say what became of the call.
+        let json = r.log.data.view_of()[at..r.log.data.len()]
         let reply = try reply_of(mut vm, a.kind, json, c.data)
         let good = reply is .Ok(.Some(_)) || reply.is_err() && readable(a.kind, json)
-        if stored { if good { r.log.answer(call, way_of(a.kind), fate_of(a.kind), json); r.log.flush(c, context) } }
-        else if good { r.log.both(tool, read, args, way_of(a.kind), fate_of(a.kind), json) }
-        else { let _ = r.log.call(.Call, tool, read, args) }
+        let _ = r.log.asked(call, tool, read, args, at, if good { .Some((way_of(a.kind), fate_of(a.kind))) } else { .None })
+        if stored { r.log.flush(c, context) }
         return hand_over(mut vm, a.kind, reply? ?? fail r.invalid(mut vm))?
     }
-    if !stored { call = r.log.call(.Call, tool, read, args) }
-    if answer is .Some((a, _)) {
+    call = r.log.asked(call, tool, read, args, at, .None)
+    if answer is .Some(a) {
         if !a.own_call() { fail r.invalid(mut vm) }
-        return r.started(mut vm, tool, a.data_len.to_u32(), call, mut queue)?
+        return r.started(mut vm, tool, a.data_len.to_u32(), call)?
     }
     if stored { r.log.mark(.Queued, call) }
-    r.queue_up(mut vm, tool, move args, call, mut queue)?
+    r.queue_up(mut vm, tool, move args, call)?
 }
 
 /// The script gets an error that is not in the log, because nobody knows what became of the call.
@@ -125,22 +127,22 @@ priv fn Record.invalid(mut r: Record, mut vm: hb.Vm) -> hb.Stop {
 }
 
 /// The host gets the call from hb_next.
-priv fn Record.queue_up(mut r: Record, mut vm: hb.Vm, tool: u32, move args: str, call: u32, mut queue: Vec<Pending>) -> hb.Value fails { hb.Stop } {
+priv fn Record.queue_up(mut r: Record, mut vm: hb.Vm, tool: u32, move args: str, call: u32) -> hb.Value fails { hb.Stop } {
     if r.flying >= r.pending {
         r.log.answer(call, .Plain, .Error, std.bytes.of_str(TOO_MANY))
         fail vm.too_many_pending()
     }
     r.flying += 1
     let (promise, ticket) = vm.host_pending()?
-    queue.push(Pending { ticket, tool, args: move args, entry: call })
+    r.queue.push(Pending { ticket, tool, args: move args, entry: call })
     promise
 }
 
 /// The host works on the call, whether or not the script gets a promise for it. So its answer always has a ticket.
-priv fn Record.started(mut r: Record, mut vm: hb.Vm, tool: u32, call: u32, entry: u32, mut queue: Vec<Pending>) -> hb.Value fails { hb.Stop } {
+priv fn Record.started(mut r: Record, mut vm: hb.Vm, tool: u32, call: u32, entry: u32) -> hb.Value fails { hb.Stop } {
     r.flying += 1
     let (promise, ticket) = vm.host_pending()?
-    queue.push(Pending { ticket, tool, args: "", call, entry })
+    r.queue.push(Pending { ticket, tool, args: "", call, entry })
     if r.flying > r.pending { r.broken = true; fail vm.too_many_pending() }
     promise
 }
@@ -204,7 +206,7 @@ fn Record.clock(mut r: Record, shown: i64, epoch_ms: Option<i64>) -> i64 {
 
 priv fn Record.end(mut r: Record, move message: Message) { r.last_word = .Some(move message); r.ended = true }
 
-priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, tool: u32, args: str, mut queue: Vec<Pending>) -> hb.Value needs { Desk } fails { hb.Stop } {
+priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, tool: u32, args: str) -> hb.Value needs { Desk } fails { hb.Stop } {
     if r.ended { fail hb.Stop.Halt(.Steps) }
     let name = c.tools[tool.to_u64()].name
     let rule = c.rule(tool)
@@ -284,8 +286,8 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
             let reply = reply_of(mut vm, kind, std.bytes.of_str(r.calls[at.to_u64()].data), c.data)? ?? fail vm.error(.Type, "invalid tool answer")
             hand_over(mut vm, kind, reply)?
         }
-        .Queue => r.queue_up(mut vm, tool, args.clone(), r.calls[at.to_u64()].id, mut queue)?
-        .Started(call) => r.started(mut vm, tool, call, r.calls[at.to_u64()].id, mut queue)?
+        .Queue => r.queue_up(mut vm, tool, args.clone(), r.calls[at.to_u64()].id)?
+        .Started(call) => r.started(mut vm, tool, call, r.calls[at.to_u64()].id)?
     }
 }
 
@@ -311,13 +313,15 @@ priv fn Record.send(mut r: Record, at: u32, c: Config, context: RunContext, tool
     if context.answer.is_null() { return .Queue }
     if waited && !plan { r.log.mark(.Sent, id) }
     r.log.flush(c, context)
-    let .Some((a, json)) = Desk.answer(context, tool, r.calls[i].args, c.json_bytes) else { if !plan { r.log.mark(.Queued, id) }; return .Queue }
+    let out = std.bytes.Bytes.new()
+    let .Some(a) = Desk.answer(context, tool, r.calls[i].args, c.json_bytes, mut out) else { if !plan { r.log.mark(.Queued, id) }; return .Queue }
     if !plan { r.calls[i].fate = .Sent }
     r.calls[i].old = NONE
     if a.kind is .Started {
         if !a.own_call() { r.end(failure("tool_answer", "invalid tool answer")); return .Ended }
         return .Started(a.data_len.to_u32())
     }
+    let json = out.view_of()
     if !readable(a.kind, json) { r.end(failure("tool_answer", "invalid tool answer")); return .Ended }
     // The clock of a run from a checkpoint can only move while the script waits, so before `live` it gets the answer then.
     let way = if a.kind is .Return | .Throw { Way.Plain } else if held || !r.live { Way.Due } else { Way.Settled }
@@ -435,10 +439,9 @@ priv fn Record.take_made(mut r: Record, h: Held) -> bool {
     true
 }
 
-/// Send the writes that waited, as many as may be open. The host finds the ones for hb_next in the result.
-fn Record.release(mut r: Record, c: Config, context: RunContext) -> Vec<Pending> needs { Desk } {
+/// Send the writes that waited, as many as may be open. The ones for hb_next go into the queue.
+fn Record.release(mut r: Record, c: Config, context: RunContext) needs { Desk } {
     r.live = true
-    let queue: Vec<Pending> = []
     let rest: Vec<Held> = []
     for h in std.mem.take(mut r.held) {
         if r.ended { break }
@@ -458,17 +461,16 @@ fn Record.release(mut r: Record, c: Config, context: RunContext) -> Vec<Pending>
             .Answered(_, _) => r.due.push(Due { at: NONE, call: h.call, ticket: h.ticket })
             .Queue => {
                 r.flying += 1
-                queue.push(Pending { ticket: h.ticket, tool: h.tool, args: r.calls[h.call.to_u64()].args.clone(), entry })
+                r.queue.push(Pending { ticket: h.ticket, tool: h.tool, args: r.calls[h.call.to_u64()].args.clone(), entry })
             }
             .Started(call) => {
                 r.flying += 1
-                queue.push(Pending { ticket: h.ticket, tool: h.tool, args: "", call, entry })
+                r.queue.push(Pending { ticket: h.ticket, tool: h.tool, args: "", call, entry })
             }
         }
     }
     r.held = move rest
     r.log.flush(c, context)
-    move queue
 }
 
 /// Take an answer that is due, with its kind and the time that the script sees from then on.
@@ -489,7 +491,7 @@ fn Record.take_due(mut r: Record, i: u64, shown: i64) -> (Due, AnswerKind, str, 
 }
 
 /// What such a run ends with instead of the result or failure of its script.
-fn Record.verdict(mut r: Record, c: Config, context: RunContext, done: bool, mut queue: Vec<Pending>) -> Option<Message> needs { Desk } {
+fn Record.verdict(mut r: Record, c: Config, context: RunContext, done: bool) -> Option<Message> needs { Desk } {
     if !r.ended && done {
         if r.made_left > 0 {
             let rest: Vec<Held> = []
@@ -499,7 +501,7 @@ fn Record.verdict(mut r: Record, c: Config, context: RunContext, done: bool, mut
         if r.made_left > 0 { return .Some(r.different()) }
         // The script did not await these. No call for hb_next outlives the script.
         r.pending = NONE
-        for call in move r.release(c, context) { queue.push(move call) }
+        r.release(c, context)
         if !r.ended && r.waiting > 0 { return .Some(r.paused(c)) }
     }
     r.last_word.take()
