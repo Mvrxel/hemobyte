@@ -39,7 +39,7 @@ What is left:
 - **A regular expression that backtracks a lot** stops 11 to 17 ms after the host asks. QuickJS needs less than 0.2 ms.
 - **256 open runs** peak at 61 MiB in the C hosts, up from 56.
 
-[Raw samples](codemode-round3.json.gz) have 2 warmups and 15 interleaved timings per script and engine. `hb.9b03a21-trees` is the Blood host that passes trees. The held-out scripts have not run on this revision yet.
+[Raw samples](codemode-round3.json.gz) have 2 warmups and 15 interleaved timings per script and engine. `hb.9b03a21-trees` is the Blood host that passes trees. The six held-out scripts give 1.73× (1.69–1.79), 1.97× (1.91–2.00) and 2.11× (2.05–2.17) in the same order of hosts, where `74fb465` gave 1.57×, 1.76× and 1.91×. None is slower than the reference.
 
 ## Code mode, second round: 1.29× through the C API, 1.39× through the Blood API
 
@@ -147,9 +147,30 @@ Three workloads got slower without running more instructions, which points to wh
 
 **The native tier is back under the memory limit of 1.5×.** The plain loops above are still slow: against `4767035`, `short-loop` takes 12.2% longer, `crypto` 10.3%, `mb-iterate` 6.5%, `typed-array` 6.2% and `typed-sha256` 5.3%. Most of it comes from where the code lies in memory. A block that many instructions share crosses a 64-byte line there. The [release step](../docs/release.md#the-interpreter-loop-is-laid-out-in-cache-lines) in `b9a6c05` keeps every piece of the loop at its place in a line. On a worker's orb all of them are then within 3.3% of `4767035`.
 
-In the native tier `generators` read 8.4% slower than `1d88bf7` (1.8% to 17.1%) and `compile` 5.5% (0.7% to 11.1%). Neither has been repeated yet.
+In the native tier `generators` read 8.4% slower than `1d88bf7` (1.8% to 17.1%) and `compile` 5.5% (0.7% to 11.1%). Six more reloads against `4767035` show neither.
 
-[Raw samples](codemode-round1.json.gz) have 2 warmups and 15 interleaved timings per script and engine, with no wrong answer. `before` is `2586bb7`, `now` is `4767035` and `cand` is `3853d12`, whose LTO build reuses the profile of `4767035`. An [earlier session](codemode-start.json.gz) timed `2586bb7` alone. [The samples of the 84 workloads](speed-round10.json.gz) have 15 timings each. There, `m-shell-2002` and `m-native-2002` are `2002009`, `r38-shell` and `r38-native` have the engine of `4767035`, and `r38-13a` is the native tier with only the step for evaluated code. The sessions with [`1d88bf7`](speed-round11.json.gz) and [`74fb465`](speed-round12.json.gz) name the engines by commit. The builds called `74fb465` were made from the same engine sources before its docs were committed. The held-out samples stay out of the repository.
+### The plain loops are back: 1.474× and 2.334×
+
+| Build | `74fb465` | `9b03a21`, JSON and arrays | `057be4b`, new loop layout | Slower on | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| Interpreter, `shell.main` | 1.454× (1.444–1.462) | 1.460× (1.451–1.469) | 1.474× (1.466–1.484) | 10 | 1.27× |
+| Native tier, `native.main` | 2.319× (2.299–2.329) | 2.341× (2.326–2.357) | 2.334× (2.322–2.352) | 3 | 1.479× |
+
+**Every workload that had lost over 5% is back at the speed of `4767035`.** These are six more reloads with 31 timings each in the interpreter:
+
+| Workload | The new layout alone | `057be4b` over `4767035` |
+|---|---:|---:|
+| `short-loop` | 0.881 (0.873–0.890) | 0.981 (0.975–0.988) |
+| `crypto` | 0.925 (0.914–0.937) | 1.016 (1.004–1.027) |
+| `typed-sha256` | 0.944 (0.940–0.949) | 0.949 (0.938–0.960) |
+| `typed-array` | 0.948 (0.942–0.953) | 1.000 (0.986–1.014) |
+| `mb-iterate` | 0.948 (0.940–0.956) | 0.989 (0.985–0.992) |
+| `navier-stokes` | 0.957 (0.949–0.964) | 1.004 (0.993–1.014) |
+| `int` | 1.006 (0.995–1.017) | **1.044 (1.038–1.049)** |
+
+`int` kept a loss of its own, which the layout does not touch. In the native tier the layout changes none of the 13 repeated workloads.
+
+[Raw samples](codemode-round1.json.gz) have 2 warmups and 15 interleaved timings per script and engine, with no wrong answer. `before` is `2586bb7`, `now` is `4767035` and `cand` is `3853d12`, whose LTO build reuses the profile of `4767035`. An [earlier session](codemode-start.json.gz) timed `2586bb7` alone. [The samples of the 84 workloads](speed-round10.json.gz) have 15 timings each. There, `m-shell-2002` and `m-native-2002` are `2002009`, `r38-shell` and `r38-native` have the engine of `4767035`, and `r38-13a` is the native tier with only the step for evaluated code. The sessions with [`1d88bf7`](speed-round11.json.gz) and [`74fb465`](speed-round12.json.gz) name the engines by commit, and so do the one with [`057be4b`](speed-round13.json.gz) and its repeats for the [interpreter](speed-round13-repeat-shell.json.gz) and the [native tier](speed-round13-repeat-native.json.gz). The builds called `74fb465` were made from the same engine sources before its docs were committed. The held-out samples stay out of the repository.
 
 ## Speed phase checkpoint after ten hours: 2.234× with machine code, 1.415× without
 

@@ -50,6 +50,7 @@ This is the first run on the frozen files. The hemobyte that ran is the command 
 - **Node is the measure**, so a script that misunderstands the request the same way everywhere counts as right.
 - **The prompt does not say that `Intl` may be missing.** A product on QuickJS could say so, or load a library for dates, and some of these scripts would then work.
 - **300 scripts are a sample.** 299 of 300 fits a true rate between about 98% and 99.9%, and 275 of 300 one between about 88% and 94%.
+- **A pilot of 30 other scripts came first**, in [`bench/agents/pilot/`](../bench/agents/pilot). hemobyte ran all 30 right and each of the three others 29. They are not in the numbers above. The rules changed after it, so `run --set pilot` refuses to start.
 - The host is JavaScript and runs in the engine that is tested. In a product the host is native code.
 
 ## Run it again

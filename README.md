@@ -114,13 +114,16 @@ In the TypeScript and Python hosts, a script is the body of an async function. E
 - **A tool call returns a promise.** The host can settle calls in any order, and other runs go on while one waits.
 - **Data crosses as JSON.** The host gets what `JSON.stringify` writes, and the script gets what `JSON.parse` returns. A copy never runs script code, so a getter, a `toJSON` method, a cycle or a `BigInt` raises a `TypeError`. [Details](docs/agents.md#data-crosses-as-json)
 - **Runs can repeat exactly.** With the same seed, clock and order of replies, a script does the same thing again.
+- **You can see what a script uses before it runs.** `await sandbox.names(script, { tools })` lists the tools and the globals that it names, to show to a person or to send back to the model. It is a hint, because `eval` and `globalThis[x]` can reach more. [Details](wasm/README.md#see-what-a-script-uses-before-it-runs)
+- **You can refuse code from strings.** With `codeFromStrings: false`, `eval` and `Function` throw an `EvalError`, so the source that you passed is all that runs. [Details](wasm/README.md#run-only-the-code-that-you-were-given)
 
 A failed run raises a `ScriptError` with a `line`, a `column` and one of these codes:
 
 | `code` | Cause |
 | --- | --- |
-| `script` | A syntax error, an uncaught exception, a refused value or no memory left |
+| `script` | A syntax error, an uncaught exception or a refused value |
 | `steps` | The step budget ran out |
+| `memory` | The heap is full, and the script did not catch the error |
 | `call_limit` | Too many tool calls |
 | `timeout` | The time limit passed |
 | `stalled` | The script waits for a promise that nothing can settle |
@@ -162,9 +165,7 @@ The journal cannot tell what happened inside your tool. If the process dies afte
 | Feature | What it does |
 | --- | --- |
 | Errors for models | An error suggests a fix. For example, `fs.write is not a function` points to `fs.read` |
-| Tools before a run | Lists the tools that a script uses before it starts |
 | Hooks | Your code runs before and after each tool call, to ask for approval or to do a dry run: reads are real, and writes wait in a list until you approve them |
-| No `eval` | An option turns off `eval` and `Function` |
 | Saved runs | Saves the state of a paused run when you ask for it |
 | Sessions | Keeps state from one script to the next, in the C and WebAssembly APIs |
 | TypeScript in scripts | An option erases the types and runs the rest. It does not check them |
@@ -191,9 +192,18 @@ More about [machine code](docs/native-tier.md), the [release build](docs/release
 
 **103,956 of 103,970** test262 runs pass, and none crashes or times out. The suite covers modules, async generators, decorators, `using`, `Temporal`, `Intl`, `SharedArrayBuffer` and `ShadowRealm`. Of the 14 failures, 13 are in the suite's `staging` folder. [How we run it](docs/conformance.md)
 
-Models write code for the JavaScript they know, so an engine for agents has to run it unchanged. `Intl` and `Temporal` make dates, time zones and currency formats work. QuickJS-NG 0.19 defines neither. In the TypeScript package they will load on first use, which is coming soon. No build has a `WebAssembly` object.
+Models write code for the JavaScript they know, so an engine for agents has to run it unchanged. `Intl` and `Temporal` make dates, time zones and currency formats work. QuickJS-NG 0.19 defines neither. In the TypeScript package they are a second file, which loads when a script first uses them. No build has a `WebAssembly` object.
 
-**Planned:** a benchmark of a few hundred agent scripts written by models, which counts how many run correctly on hemobyte, QuickJS and QuickJS-NG. There are no results yet.
+**We counted how often a model's script works on the first try.** Claude Opus 5.6 wrote 300 ordinary requests and one script for each. Nobody repaired a script, and Node decides what is right:
+
+| Engine | Right on the first try |
+| --- | ---: |
+| **hemobyte** | **299 of 300** |
+| QuickJS `--experimental` | 287 of 300 |
+| QuickJS | 275 of 300 |
+| QuickJS-NG | 275 of 300 |
+
+One model wrote all of it, and other models may do better or worse. [Method, causes and every script](docs/first-try.md)
 
 ## Performance
 
@@ -201,8 +211,8 @@ Speed is relative to the faster of QuickJS and QuickJS-NG on each program, as a 
 
 | Programs | Build | Speed | Slower on | Peak memory |
 | --- | --- | ---: | ---: | ---: |
-| 84 benchmarks | Interpreter | 1.452× | 10 | 1.27× |
-| 84 benchmarks | Machine code | 2.313× | 2 | 1.48× |
+| 84 benchmarks | Interpreter | 1.474× | 10 | 1.27× |
+| 84 benchmarks | Machine code | 2.334× | 3 | 1.48× |
 | 12 agent scripts | C library, release build | 1.69× | 0 | 1.66× |
 | 12 agent scripts | Blood API | 1.81× | 0 | 1.57× |
 

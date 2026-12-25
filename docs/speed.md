@@ -16,6 +16,19 @@ The speedup of a workload is the reference time divided by hemobyte's time. The 
 
 The phase stops when all of that holds, when three measured rounds in a row gain nothing, or when its budget is used up. Work is chosen by expected gain per hour.
 
+## Agents come first
+
+**On December 25 at 14:28 UTC Marcel narrowed the speed work.** An agent's script takes 0.05 to 3 ms, and the model's reply takes seconds. So what counts from now on is that code which a model writes works the first time, and features that agents need:
+
+- A checkpoint of every run: a run that failed, or waits for a person, goes on later without repeating a write.
+- What helps a model write and repair a script: errors with suggestions, the names a script uses before it runs, hooks around tool calls, an option without `eval`, and TypeScript.
+- Sessions that keep their variables from one piece of code to the next, and saving a paused VM on demand.
+- The npm package for Node and Cloudflare Workers, with `Intl` and `Temporal` loaded when a script uses them.
+- A benchmark of a few hundred scripts that a model wrote, which counts how many run correctly.
+- yt-dlp takes hemobyte as its JavaScript engine.
+
+The goals below stay as they were written, but nobody works any more on the interpreter workloads that are still slower than the reference, on the process's peak memory in general, or on gains of a few percent. The rules for a change still hold: no passing test is lost, and no workload gets more than 5% slower. A new feature adds no work to a step of the VM.
+
 ## Code mode comes first
 
 On December 25 at 09:56 UTC Marcel asked for hemobyte to be the better choice for code mode. There, a host embeds an engine and runs a short script that an LLM agent wrote. The script runs once in a fresh sandbox, awaits the host's tools and reshapes JSON. Workers go to the code mode workloads before the ones above.
