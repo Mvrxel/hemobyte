@@ -135,10 +135,12 @@ Event run_next(Run *run) {
     case hbc_Kind_Waiting: out.kind = EVENT_WAITING; break;
     case hbc_Kind_Done: out.kind = EVENT_DONE; break;
     default:
-        // The API names the failure and gives a message as a JSON string, without a place.
+        // The API names the failure and gives a message as a JSON string.
         out.kind = EVENT_FAILED;
         snprintf(run->failure, sizeof run->failure, "%.*s", (int)e.name_len, name);
         out.failure = run->failure;
+        out.line = e.line;
+        out.column = e.column;
     }
     return out;
 }
