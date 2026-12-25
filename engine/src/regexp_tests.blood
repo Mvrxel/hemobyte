@@ -235,3 +235,69 @@ test "RegExp stops at its step budget and reports what it used" {
     assert re.exec(Text.from_utf8("aaaaac")?, 0, mut work, mut unlimited) == .Miss
     assert unlimited == 0
 }
+
+// Searching. Pieces that make the start of a pattern easy or hard to look for, and text that often holds parts of it.
+// The last class has too many kinds of rows in its bitmap for a scan with SIMD.
+priv const PIECES: [str; 37] = ["ab", "abc", "ca", "\"a", "a", "b", "\u{142}b", "\u{1f600}", "\u{e9}a", "[ab]", "[^a]", "[^\\\\]", ".", "\\w", "\\W", "\\s", "[a-c\u{142}]", "[^]"
+    "(^|[^b])", "(a|b)", "(?:ab|c)", "(?:a|)", "(ca|cb|\\d)", "a?", "b*", "[ab]*", "[^c]+", "c+?", "a{2}", "\\w{2}", "(?:ab)*", "\\b", "^", "$", "(?=b)", "\\1", "[\\x00\\x11\\x22\\x33\\x44\\x55\\x66\\x87\\xe9]"]
+priv const FLAGS: [str; 9] = ["", "", "", "i", "u", "iu", "m", "s", "y"]
+
+priv fn searched_pattern(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..1 + t.pick(5) {
+        out.push(PIECES[t.pick(PIECES.len)])
+        if t.pick(3) == 0 { out.push(PIECES[t.pick(8)]) }
+    }
+    if t.pick(12) == 0 { out.push("|"); out.push(PIECES[t.pick(PIECES.len)]) }
+    out
+}
+
+priv fn searched_text(mut t: std.Tape) -> Text {
+    let units: Vec<u16> = []
+    let wide = t.pick(3) == 0
+    let same = t.pick(3) == 0
+    for _ in 0..t.pick([4u64, 20, 90][t.pick(3)]) {
+        let kind = if same && t.pick(8) != 0 { 3 } else { t.pick(16) }
+        match kind {
+            0 | 1 | 2 => { for c in 'a'..='c' { units.push(c.to_u16()) } }
+            3 | 4 | 5 => units.push('a')
+            6 | 7 => units.push('b')
+            8 => units.push('c')
+            9 => { units.push('"'); units.push('a') }
+            10 => units.push(' ')
+            11 => units.push('\n')
+            12 => units.push(0xe9)
+            13 => units.push(if wide { 0x142 } else { '1' })
+            14 => { if wide { units.push(0xd83d); units.push(0xde00) } else { units.push('\\') } }
+            _ => units.push(if wide { [0xd83du16, 0xde00][t.pick(2)] } else { 'A' })
+        }
+    }
+    Text.compact(move units)
+}
+
+test "RegExp searches find the same matches for the same steps without their shortcuts" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..200 {
+        let pattern = searched_pattern(mut t)
+        let flags = Text.from_utf8(FLAGS[t.pick(FLAGS.len)])?
+        let budget = RegexpBudget {}
+        // Some patterns are errors with u.
+        let re = match try Regexp.compile(Text.from_utf8(pattern)?, flags, mut budget) { .Ok(re) => re, .Err(_) => continue }
+        let plain = re.clone()
+        plain.need = ReNeed {}
+        plain.start_scan = RE_NONE
+        for r in mut plain.runs { r.scan = RE_NONE }
+        for _ in 0..6 {
+            let text = searched_text(mut t)
+            let start = if t.pick(2) == 0 { 0 } else { t.pick(text.len() + 1) }
+            // 0 is unlimited, and few steps make the search stop at every point.
+            let steps = [0u64, 1 + t.pick(12), 1 + t.pick(200), 1000000][t.pick(4)]
+            let (left, same) = (steps, steps)
+            let (work, other) = (RegexpWork.new(), RegexpWork.new())
+            let end = re.exec(text, start, mut work, mut left)
+            let shown = "/$pattern/ from $start with $steps"
+            std.test.assert_eq(shown, "$end $left", "${plain.exec(text, start, mut other, mut same)} $same")
+            if end is .Match { for i in 0..re.groups.to_u64() * 2 { assert work.caps[i] == other.caps[i] } }
+        }
+    }
+}

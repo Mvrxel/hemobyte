@@ -50,7 +50,7 @@ priv enum ReOp {
 /// `follow` is a class that must match right after the run, or RE_NONE when unknown.
 /// A possessive run never gives anything back, because what follows cannot match inside it.
 @derive(Copy)
-priv struct ReRun { set: u32, min: u32, max: u32, points: bool, possessive: bool = false, follow: u32 = 0xffff_ffff }
+priv struct ReRun { set: u32, min: u32, max: u32, points: bool, possessive: bool = false, follow: u32 = 0xffff_ffff, scan: u32 = 0xffff_ffff }
 
 /// `slot` counts iterations. `slot + 1` holds the start of one that may match nothing.
 @derive(Copy)
@@ -59,6 +59,15 @@ priv struct ReLoop { slot: u32, min: u32, max: u32, lazy: bool, may_be_empty: bo
 /// Classes from 256 up are inclusive pairs in Regexp.spans; the rest is a bitmap.
 @derive(Copy)
 priv struct ReClass { from: u32, to: u32 }
+
+/// A class for std.bytes.find_stop_nibble: it holds the byte c if low[c & 15] & high[c >> 4] is not 0.
+@derive(Copy)
+priv struct ReScan { low: [u8; 16], high: [u8; 16] }
+
+/// Text that every match contains, from `least` to `most` units after its start. most is RE_NONE without a bound.
+/// Where the text is missing, an attempt always spends `cost` steps, so a search charges for the place without trying it.
+/// A cost of 0 means that there is no such text.
+struct ReNeed { text: Text = .Latin1([]), least: u32 = 0, most: u32 = 0, cost: u32 = 0 }
 
 /// Immutable: compile a literal once and reuse it.
 pub struct Regexp {
@@ -69,17 +78,20 @@ pub struct Regexp {
     runs: Vec<ReRun>
     loops: Vec<ReLoop>
     classes: Vec<ReClass>
-    bits: Vec<u8>           // 32 bytes for each class
+    bits: Vec<[u32; 8]>     // for each class
     spans: Vec<u32>
     slots: u32
     start: u32              // class of the first unit of any match, or RE_NONE
     start_at_end: bool      // whether a match can start at the end of the input
     anchored: bool          // starts with ^
+    scans: Vec<ReScan> = []
+    start_scan: u32 = RE_NONE
+    need: ReNeed = ReNeed {}
 }
 
 /// Reusable memory for matching. After .Match, caps[2 * g] and caps[2 * g + 1] are where group g
 /// starts and ends in UTF-16 code units, or RE_NONE.
-pub struct RegexpWork { caps: Vec<u32>, stack: Vec<u64> }
+pub struct RegexpWork { caps: Vec<u32>, stack: Vec<u64>, unsaved: bool = false }
 
 /// Steps: the budget ran out. Stack: backtracking needed too much memory.
 @derive(Copy, Eq, Show)
@@ -407,10 +419,10 @@ priv fn ReBuild.finish(move b: ReBuild, flags: u32, groups: u32, move names: Vec
     while b.ops[anchor] is .Save(_) { anchor += 1 }
     let anchored = b.ops[anchor] is .At(.Start)
     let classes: Vec<ReClass> = Vec.with_capacity(b.sets.len())
-    let bits: Vec<u8> = Vec.with_capacity(b.sets.len() * 32)
+    let bits: Vec<[u32; 8]> = Vec.with_capacity(b.sets.len())
     let spans: Vec<u32> = []
     for s in b.sets {
-        s.push_bits(mut bits)
+        bits.push(s.bits())
         let from = spans.len().to_u32()
         for x in s.spans {
             if x.hi < 256 { continue }
@@ -419,19 +431,185 @@ priv fn ReBuild.finish(move b: ReBuild, flags: u32, groups: u32, move names: Vec
         }
         classes.push(ReClass { from, to: spans.len().to_u32() })
     }
+    let scans: Vec<ReScan> = []
+    for r in mut b.runs { if r.max > 16 && !r.points { r.scan = scan_for(mut scans, bits[r.set.to_u64()]) } }
+    let start_scan = if start == RE_NONE { RE_NONE } else { scan_for(mut scans, bits[start.to_u64()]) }
+    let need = if anchored { ReNeed {} } else { b.need() }
     let ReBuild { ops, runs, loops, slots, .. } = move b
     Regexp {
         flags, groups, names: move names, ops: move ops, runs: move runs, loops: move loops
         classes: move classes, bits: move bits, spans: move spans, slots
-        start, start_at_end: first.at_end, anchored
+        start, start_at_end: first.at_end, anchored, scans: move scans, start_scan, need: move need
     }
+}
+
+/// The index of a new scan, or RE_NONE for a class with more than 8 kinds of rows in its bitmap.
+priv fn scan_for(mut scans: Vec<ReScan>, bits: [u32; 8]) -> u32 {
+    let x = ReScan { low: [0; 16], high: [0; 16] }
+    let kinds: [u32; 8] = [0; 8]
+    let known: u64 = 0
+    for i in 0u64..16 {
+        let row = bits[i / 2] >> (i % 2 * 16).to_u32() & 0xffff
+        if row == 0 { continue }
+        let kind: u64 = 0
+        while kind < known && kinds[kind] != row { kind += 1 }
+        if kind == 8 { return RE_NONE }
+        let bit = 1u8 << kind.to_u8()
+        if kind == known {
+            kinds[kind] = row
+            known += 1
+            for j in 0u64..16 { if row >> j.to_u32() & 1 != 0 { x.low[j] |= bit } }
+        }
+        x.high[i] = bit
+    }
+    scans.push(x)
+    (scans.len() - 1).to_u32()
+}
+
+/// The longest text of two or more units that a search can look for.
+priv fn ReBuild.need(b: ReBuild) -> ReNeed {
+    let joins: Vec<bool> = Vec.filled(b.ops.len(), false)
+    for op in b.ops { match op { .Jump(to) | .Split(to) | .SplitTo(to) => { joins[to.to_u64()] = true }, _ => {} } }
+    let best = ReNeed {}
+    let miss = ReMissing { from: 0, fuel: 256 }
+    let at: u64 = 0
+    while at < b.ops.len() {
+        let from = at
+        let units: u64 = 0
+        while at == from || !joins[at] {
+            if b.ops[at] is .Unit(_) { units += 1 } else if units == 0 || !(b.ops[at] is .Save(_) | .At(_)) { break }
+            at += 1
+        }
+        if units > 1 && units > best.text.len() {
+            miss = ReMissing { from, fuel: miss.fuel }
+            if b.miss_cost(0, 0, 0, mut miss) is .Some(cost) {
+                let text: Vec<u16> = Vec.with_capacity(units)
+                for i in from..at { if b.ops[i] is .Unit(c) { text.push(c.to_u16()) } }
+                best = ReNeed { text: Text.compact(move text), least: miss.least, most: miss.most, cost }
+            }
+        }
+        if at == from { at += 1 }
+    }
+    best
+}
+
+/// The text whose units start at instruction `from`, and how far after the start of an attempt that can be.
+priv struct ReMissing { from: u64, fuel: u32, least: u32 = RE_INFINITY, most: u32 = 0 }
+
+/// How many steps going on from pc spends before it fails, if the text is missing. None unless that is always the same.
+/// least and most are how far pc can be from the start.
+priv fn ReBuild.miss_cost(b: ReBuild, pc: u64, least: u64, most: u64, mut miss: ReMissing) -> Option<u32> {
+    if pc == miss.from {
+        miss.least = std.num.min(miss.least, least.to_u32())
+        miss.most = std.num.max(miss.most, most.to_u32())
+        return .Some(1)
+    }
+    if pc > miss.from || miss.fuel == 0 { return .None }
+    miss.fuel -= 1
+    let (shortest, longest): (u64, u64) = match b.ops[pc] {
+        // The search only looks for text where every point is one unit.
+        .Unit(_) | .Set(_) | .Point(_) => (1, 1)
+        .At(_) => (0, 0)
+        .Run(i) => {
+            let run = b.runs[i.to_u64()]
+            if !run.possessive && run.min != run.max { return .None }
+            (run.min.to_u64(), run.max.to_u64())
+        }
+        .Save(_) | .Forget { .. } => { return b.miss_cost(pc + 1, least, most, mut miss) }
+        // Going back spends a step, but no way out of a loop always costs the same.
+        .Jump(to) => { return if to.to_u64() > pc { b.miss_cost(to.to_u64(), least, most, mut miss) } else { .None } }
+        .Split(to) => {
+            let Some(one) = b.miss_cost(pc + 1, least, most, mut miss) else { return .None }
+            let Some(other) = b.miss_cost(to.to_u64(), least, most, mut miss) else { return .None }
+            return .Some(one + other)
+        }
+        _ => { return .None }
+    }
+    let far = RE_INFINITY.to_u64()
+    // This can fail too, which is one step.
+    if b.miss_cost(pc + 1, std.num.min(least + shortest, far), std.num.min(most + longest, far), mut miss) is .Some(1) { .Some(1) } else { .None }
 }
 
 // Matching
 
-trait ReUnit { fn wide(x: Self) -> u32 }
-impl ReUnit for u8 { @inline fn wide(x: u8) -> u32 { x.to_u32() } }
-impl ReUnit for u16 { @inline fn wide(x: u16) -> u32 { x.to_u32() } }
+trait ReUnit {
+    fn wide(x: Self) -> u32
+    /// Where `text`, which is not empty, is next, or s.len. Precondition: from <= s.len.
+    fn find(s: [Self], from: u64, text: Text) -> u64
+    /// The first place in at..end whose unit is in the class or, if `skip`, is not in it. Otherwise end.
+    fn seek(re: Regexp, s: [Self], at: u64, end: u64, class: u32, scan: u32, skip: bool) -> u64
+    /// How many units in at..end are in the class.
+    fn count(re: Regexp, s: [Self], at: u64, end: u64, class: u32, scan: u32) -> u64
+}
+impl ReUnit for u8 {
+    @inline fn wide(x: u8) -> u32 { x.to_u32() }
+    fn find(s: [u8], from: u64, text: Text) -> u64 {
+        match text { .Latin1(t) => std.bytes.find(s, from, s.len, t), .Utf16(_) => s.len }
+    }
+    fn seek(re: Regexp, s: [u8], at: u64, end: u64, class: u32, scan: u32, skip: bool) -> u64 {
+        // Most runs are short.
+        let near = if end - at < 8 || scan == RE_NONE { end } else { at + 8 }
+        let i = re_seek(re, s, at, near, class, skip)
+        if i < near || i == end { return i }
+        let x = re.scans[scan.to_u64()]
+        if skip { std.bytes.find_stop_nibble_not(s, i, end, x.low, x.high) } else { std.bytes.find_stop_nibble(s, i, end, x.low, x.high) }
+    }
+    fn count(re: Regexp, s: [u8], at: u64, end: u64, class: u32, scan: u32) -> u64 {
+        let i = at
+        let n: u64 = 0
+        if scan != RE_NONE {
+            let x = re.scans[scan.to_u64()]
+            let (low, high) = (std.simd.u8x16.from_array(x.low), std.simd.u8x16.from_array(x.high))
+            let (nibble, four, none) = (std.simd.u8x16.splat(15), std.simd.u8x16.splat(4), std.simd.u8x16.splat(0))
+            while end - i >= 16 {
+                let v = std.simd.u8x16.load_slice(s, i)
+                let kinds = std.simd.u8x16.swizzle(low, v & nibble) & std.simd.u8x16.swizzle(high, v >> four)
+                n += 16 - (kinds == none).bitmask().popcount().to_u64()
+                i += 16
+            }
+        }
+        n + re_count(re, s, i, end, class)
+    }
+}
+impl ReUnit for u16 {
+    @inline fn wide(x: u16) -> u32 { x.to_u32() }
+    fn find(s: [u16], from: u64, text: Text) -> u64 {
+        let n = text.len()
+        if s.len - from < n { return s.len }
+        let first = text.unit(0)
+        let (one, other) = (std.simd.u16x16.splat(first), std.simd.u16x16.splat(text.unit(n - 1)))
+        let i = from
+        let last = s.len - n
+        while i <= last {
+            if last - i >= 15 {
+                let found = ((std.simd.u16x16.load_slice(s, i) == one) & (std.simd.u16x16.load_slice(s, i + n - 1) == other)).bitmask()
+                if found == 0 { i += 16; continue }
+                i += found.trailing_zeros().to_u64()
+            }
+            if s[i] == first {
+                let same: u64 = 1
+                while same < n && s[i + same] == text.unit(same) { same += 1 }
+                if same == n { return i }
+            }
+            i += 1
+        }
+        s.len
+    }
+    @inline fn seek(re: Regexp, s: [u16], at: u64, end: u64, class: u32, _scan: u32, skip: bool) -> u64 { re_seek(re, s, at, end, class, skip) }
+    @inline fn count(re: Regexp, s: [u16], at: u64, end: u64, class: u32, _scan: u32) -> u64 { re_count(re, s, at, end, class) }
+}
+
+@inline priv fn re_count<T: ReUnit>(re: Regexp, s: [T], at: u64, end: u64, class: u32) -> u64 {
+    let n: u64 = 0
+    for i in at..end { if re.has_unit(class, s[i].wide()) { n += 1 } }
+    n
+}
+
+@inline priv fn re_seek<T: ReUnit>(re: Regexp, s: [T], at: u64, end: u64, class: u32, skip: bool) -> u64 {
+    let i = at
+    while i < end && re.has_unit(class, s[i].wide()) == skip { i += 1 }
+    i
+}
 
 /// Searches from `start`, or only at `start` with the y flag. `steps` bounds the work and is
 /// reduced by what was used; 0 means unlimited. Counts backtracks and loop iterations.
@@ -440,27 +618,48 @@ pub fn Regexp.exec(re: Regexp, input: Text, start: u64, mut work: RegexpWork, mu
     let left = if steps == 0 { 0xffff_ffff_ffff_ffffu64 } else { steps }
     work.stack.clear()
     work.caps.clear()
+    work.unsaved = false
     for _ in 0..re.slots { work.caps.push(RE_NONE) }
     let end = match input {
-        .Latin1(s) => re_search(re, s, start, mut work, mut left)
-        .Utf16(s) => re_search(re, s, start, mut work, mut left)
+        .Latin1(s) => re_search(re, s, start, re.need.cost > 0, mut work, mut left)
+        // An attempt at every code point is harder to count than one at every unit.
+        .Utf16(s) => re_search(re, s, start, re.need.cost > 0 && re.flags & (RE_U | RE_V) == 0, mut work, mut left)
     }
     if steps != 0 { steps = left }
     if work.stack.len() > RE_STACK_KEEP { work.stack = [] }
     end
 }
 
-priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, mut left: u64) -> RegexpEnd {
+/// With `needs`, looks for re.need.text to pass over places where an attempt would fail.
+priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, needs: bool, mut w: RegexpWork, mut left: u64) -> RegexpEnd {
     let unicode = re.flags & (RE_U | RE_V) != 0
     let at = start
     // The character at an offset inside a pair is the whole pair.
     if unicode && re_splits_pair(s, at) { at -= 1 }
     if re.anchored && at > 0 { return .Miss }
     let first = at
-    let once = re.anchored || re.flags & RE_Y != 0
+    if re.anchored || re.flags & RE_Y != 0 {
+        return if at == s.len && re.start != RE_NONE && !re.start_at_end { .Miss } else { re_match(re, s, at, mut w, mut left) }
+    }
+    let least = re.need.least.to_u64()
+    let next: Option<u64> = .None       // where the needed text is
     loop {
+        if needs && !(next is .Some(i) && i >= at + least) {
+            let i = if at + least > s.len { s.len } else { ReUnit.find(s, at + least, re.need.text) }
+            next = .Some(i)
+            let found = i < s.len
+            // No attempt before `to` can reach the text.
+            let to = if !found { s.len } else if re.need.most.to_u64() >= i - at { at } else { i - re.need.most.to_u64() }
+            let tries = if re.start == RE_NONE { to - at } else { ReUnit.count(re, s, at, to, re.start, re.start_scan) }
+            if !found && (re.start == RE_NONE || re.start_at_end) { tries += 1 }
+            let cost = tries * re.need.cost.to_u64()
+            if cost >= left { left = 1; return .Steps }
+            left -= cost
+            if !found { return .Miss }
+            at = to
+        }
         if re.start != RE_NONE {
-            while at < s.len && !once && !re.has_unit(re.start, s[at].wide()) { at += 1 }
+            at = ReUnit.seek(re, s, at, s.len, re.start, re.start_scan, false)
             if at == s.len && !re.start_at_end { return .Miss }
             // Stepping by units can stop on the second half of a pair, where no match starts.
             if unicode && at > first && re_splits_pair(s, at) {
@@ -469,13 +668,13 @@ priv fn re_search<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, 
             }
         }
         let end = re_match(re, s, at, mut w, mut left)
-        if !(end is .Miss) || once || at >= s.len { return end }
+        if !(end is .Miss) || at >= s.len { return end }
         at += if unicode { re_point(s, at).1 } else { 1 }
     }
 }
 
 @inline priv fn Regexp.has_unit(re: Regexp, class: u32, c: u32) -> bool {
-    if c < 256 { return re.bits[(class * 32 + (c >> 3)).to_u64()] >> (c & 7).to_u8() & 1 != 0 }
+    if c < 256 { return re.bits[class.to_u64()][(c >> 5).to_u64()] >> (c & 31) & 1 != 0 }
     re.has_wide(class, c)
 }
 
@@ -512,10 +711,17 @@ priv const RE_LAZY: u64 = 3u64 << 62      // the RunLazy there may continue from
 
 @inline priv fn re_entry(kind: u64, index: u32, value: u64) -> u64 { kind | (index.to_u64() << 32) | value }
 
+/// Without a choice to go back to, only a new attempt needs the old values, and those are all RE_NONE.
 @inline priv fn RegexpWork.set(mut w: RegexpWork, slot: u32, value: u32) {
     let i = slot.to_u64()
-    w.stack.push(re_entry(RE_UNDO, slot, w.caps[i].to_u64()))
+    if w.stack.is_empty() { w.unsaved = true } else { w.stack.push(re_entry(RE_UNDO, slot, w.caps[i].to_u64())) }
     w.caps[i] = value
+}
+
+priv fn RegexpWork.miss(mut w: RegexpWork) -> RegexpEnd {
+    if w.unsaved { for i in 0..w.caps.len() { w.caps[i] = RE_NONE } }
+    w.unsaved = false
+    .Miss
 }
 
 priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, mut left: u64) -> RegexpEnd {
@@ -531,7 +737,7 @@ priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, m
             if w.stack.len() > RE_STACK_MAX { return .Stack }
             failed = false
             while true {
-                let entry = w.stack.pop() ?? { return .Miss }
+                let entry = w.stack.pop() ?? { return w.miss() }
                 let index = (entry >> 32) & 0x3fff_ffff
                 let value = entry & 0xffff_ffff
                 let kind = entry >> 62 << 62
@@ -636,7 +842,7 @@ priv fn re_match<T: ReUnit>(re: Regexp, s: [T], start: u64, mut w: RegexpWork, m
                     }
                 } else {
                     let end = if run.max.to_u64() < s.len - at { at + run.max.to_u64() } else { s.len }
-                    while at < end && re.has_unit(run.set, s[at].wide()) { at += 1 }
+                    at = ReUnit.seek(re, s, at, end, run.set, run.scan, true)
                     n = (at - shortest).to_u32()
                     shortest += run.min.to_u64()
                 }
