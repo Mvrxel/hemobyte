@@ -4,7 +4,11 @@
 
 **Built with the [release command](../docs/release.md), `15f0a8b` runs the 84 tuning workloads at 1.070× the speed of the faster reference** (95% interval 1.064–1.075×), with peak memory at 1.26× the reference's. 38 of the 84 are still slower. The ordinary build of the same commit reaches 0.939× (0.933–0.944×). `ab0f925` from round 1 is at 0.747× in this session.
 
-Two workloads carry a large part of this: `plain-add` and `throw-add` run about ten times as fast as the references. Without them, the release build is at 1.013× and the ordinary build at 0.892×. The references use a profile too, but not yet the function order that the release command adds. The held-out set is being timed next.
+Two workloads carry a large part of this: `plain-add` and `throw-add` run about ten times as fast as the references. Without them, the release build is at 1.013× and the ordinary build at 0.892×. The references use a profile too, but not yet the function order that the release command adds.
+
+**The held-out set gives 0.957× (0.949–0.963×) for the same release build**, 10.6% below the tuning headline and inside the 15% limit. It was at 0.612× when the phase started. Peak memory is 1.22× the reference's, and 15 of the 28 are slower. Without the three workloads whose definitions a worker saw, it is 0.935× (0.927–0.942×), 12.6% below.
+
+The two sets hold different groups, and that explains the gap. The held-out set has nothing from `octane`, `micro` and `roots`, where the tuning set does best. If the tuning groups counted as often as they do in the held-out set, the tuning headline would be about 0.90×. In the three groups with more than one held-out workload, the held-out ones do better: 0.93× against 0.86× in `quickjs`, 0.93× against 0.85× in `everyday` and 1.27× against 1.19× in `code`.
 
 | Group | Workloads | `ab0f925` | `15f0a8b` | `15f0a8b`, release build | Peak memory, release build | Slower on, release build |
 |---|---:|---:|---:|---:|---:|---:|
