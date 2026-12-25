@@ -20,9 +20,10 @@ The phase stops when all of that holds, when three measured rounds in a row gain
 
 On December 25 at 09:56 UTC Marcel asked for hemobyte to be the better choice for code mode. There, a host embeds an engine and runs a short script that an LLM agent wrote. The script runs once in a fresh sandbox, awaits the host's tools and reshapes JSON. Workers go to the code mode workloads before the ones above.
 
-- The workloads run through the embedding APIs, inside one host process: QuickJS and QuickJS-NG through their C API, hemobyte through the [C host](../examples/c_host/README.md). Every run gets a new VM and a new script text.
+- The workloads run through the embedding APIs, inside one host process: QuickJS and QuickJS-NG through their C API, hemobyte through the [C host](../examples/c_host/README.md) and through its Blood API. Every run gets a new VM and a new script text. [`tools/codemode.py`](benchmark.md#code-mode-agents-scripts-through-the-embedding-api) runs them.
 - hemobyte has to beat the faster reference on every one of them, with peak memory per VM at most the reference's.
-- Part of the scripts is held out, under the same rules as below.
+- Six of the 18 scripts are held out, under the same rules as below. The suite is frozen.
+- What crosses between script and host has to look as it does with `JSON.stringify` and `JSON.parse`, because hosts of QuickJS use those. A transfer still runs none of the script's code.
 - The native tier does not count here. A script that runs once is over before machine code pays off.
 
 ## The suite is frozen before any optimization lands

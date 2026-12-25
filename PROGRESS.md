@@ -10,11 +10,11 @@ The [checkpoint after ten hours](results/README.md) puts the interpreter, `shell
 
 | # | Thread | Assignment |
 |---|---|---|
-| 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Benchmark machine, the code mode suite, and a second held-out set |
-| 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | The C, Python and Blood hosts as code mode needs them, then what WebAssembly would take |
-| 11 | `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047` | JSON between host and script without a tree in between |
-| 13a | `T-01a2aa66-429e-7467-bbb1-23ae123234b8` | Host calls and resuming after `await` |
-| 07 | `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6` | Creating and dropping a VM, its memory, and the first run of a process |
+| 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Benchmark machine and the code mode suite, which is frozen with 12 tuning and 6 held-out scripts |
+| 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | The C, Python and Blood hosts as code mode needs them, then a build script for WebAssembly. A larger port waits for Marcel |
+| 11 | `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047` | JSON between host and script without a tree in between, with the results of `JSON.stringify` and `JSON.parse` |
+| 13a | `T-01a2aa66-429e-7467-bbb1-23ae123234b8` | The first run of a process through the C library |
+| 07 | `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6` | Memory per VM, creating and dropping one, and prepared programs |
 | 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Object shapes and dictionaries, then compiling small scripts |
 | 12 | `T-01a2aa66-369a-7657-9c91-53aadc1612ee` | RegExp matching, then a release build of the C library with its own profile |
 
