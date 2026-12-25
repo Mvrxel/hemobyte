@@ -1,5 +1,36 @@
 # Performance history
 
+## Speed phase round 9: 1.995× with machine code, 1.372× without
+
+**The native tier runs the 84 tuning workloads at 1.995× the speed of the faster reference** (95% interval 1.983–2.006), and the interpreter alone at 1.372× (1.367–1.381). Both are release builds of the engine at `ed01e83`. `c259ae6` from round 8 is at 1.360× in the same session, and the phase started at 0.614×. Two later commits are not in these numbers: `c7fb1b0` ends the shell faster, and `5683200` repairs the start of the native tier.
+
+**`shell.main` stays the standard build, because `cleanup` and `regexp` are at the limit.** No workload may take over 5% longer in the native tier. With 31 timings at `5683200`, `cleanup` takes 5.8% longer (2.0% to 10.6%) and `regexp` 4.8% (0.4% to 8.1%). `startup` now takes 1.1% longer (0.5% to 1.6%), down from 5.5%. Peak memory is 1.43× the reference's in the tier and 1.28× in the interpreter.
+
+`plain-add` and `throw-add` lift these means. Without them, the headlines are 1.912× (1.901–1.923) and 1.304× (1.299–1.312).
+
+| Group | Workloads | `c259ae6` | `ed01e83` | Native tier | Peak memory of `ed01e83` | Peak memory, native | Slower on, `ed01e83` | Slower on, native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `load` | 4 | 1.277× | 1.311× (1.257–1.345) | 1.275× (1.231–1.305) | 1.46× | 1.54× | 0 | 1 |
+| `roots` | 3 | 5.175× | 5.204× (5.078–5.478) | 5.290× (5.050–5.537) | 1.28× | 1.44× | 0 | 0 |
+| `control` | 1 | 1.852× | 1.874× (1.759–1.891) | 9.284× (8.818–9.522) | 0.88× | 0.99× | 0 | 0 |
+| `micro` | 10 | 1.542× | 1.528× (1.510–1.546) | 4.210× (4.133–4.265) | 1.11× | 1.23× | 0 | 0 |
+| `real` | 10 | 1.251× | 1.274× (1.261–1.306) | 1.552× (1.531–1.575) | 1.36× | 1.50× | 2 | 2 |
+| `memory` | 1 | 0.768× | 0.810× (0.789–0.838) | 0.962× (0.931–1.003) | 1.71× | 1.91× | 1 | 1 |
+| `octane` | 8 | 1.555× | 1.558× (1.533–1.573) | 2.763× (2.720–2.818) | 1.24× | 1.46× | 0 | 0 |
+| `app` | 3 | 1.170× | 1.179× (1.144–1.216) | 1.357× (1.324–1.429) | 1.29× | 1.62× | 0 | 0 |
+| `quickjs` | 15 | 1.248× | 1.246× (1.236–1.268) | 1.962× (1.933–1.975) | 1.28× | 1.37× | 4 | 1 |
+| `everyday` | 23 | 1.179× | 1.198× (1.190–1.209) | 1.529× (1.513–1.541) | 1.30× | 1.45× | 6 | 2 |
+| `code` | 6 | 1.373× | 1.395× (1.371–1.419) | 1.433× (1.416–1.469) | 1.40× | 1.59× | 0 | 0 |
+| All | 84 | 1.360× | 1.372× (1.367–1.381) | 1.995× (1.983–2.006) | 1.28× | 1.43× | 13 | 7 |
+
+- **The interpreter gained 1.009× (1.006–1.014)** over `c259ae6`. `date-calendar` runs 1.118×, `iterators` 1.112×, `array-pipeline` 1.089×, `string-case` 1.089× and `set-algebra` 1.073× as fast. `mb-string-join` read 6% slower in the full set and is level at `5683200` with 31 timings.
+- **The shell no longer frees its heap when it ends** (`c7fb1b0`). Against `c259ae6`, `splay` runs 1.104× and `collections` 1.079× as fast, partly from the other steps. On workers' orbs the exit alone was worth 1.1% to 1.2% over the whole set. Both references free their heap at the end, so this is a gain of our command line and not of the engine. A host that embeds the engine does not get it.
+- **`o[k]` and `k in o` got slower in the native tier** for objects with few properties, because the new short path does not fill the cache that machine code reads. A loop over 2,400 such statements took 2,969 ms in place of 71 on a worker's orb. The effect on the workloads has not been measured by itself. The next change to the tier repairs it.
+
+The native tier is still slower than the faster reference on `mb-bigint` (0.34×), `collections` (0.75×), `bigint` (0.85×), `string-case` (0.91×), `startup` (0.93×), `churn` (0.96×) and `set-algebra` (0.96×).
+
+[Raw samples](speed-round9.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.72 at the start. In the file, `m-typed-al` has the engine of `c259ae6`, `m-next24` that of `ed01e83`, and `m-native24` is `native.main` of the same tree. `m-buffers-al` has the engine of `665fa9f`. `qjs` and `qjs-ng` are the references, and `qjs-script` is a QuickJS that a corrected build script makes, at 0.996× (0.993–1.003) of `qjs`. The timings of `5683200` come from separate runs of twelve workloads.
+
 ## Speed phase round 8: 1.965× with machine code, 1.361× without
 
 **The new [native tier](../docs/native-tier.md) runs the 84 tuning workloads at 1.965× the speed of the faster reference** (95% interval 1.953–1.972). It is a separate build, `native.main`, with a compiler to x86-64 machine code. The interpreter alone, `shell.main` at `c259ae6`, is at 1.361× (1.353–1.367). `665fa9f` from round 7 is at 1.317× in the same session, and the phase started at 0.614×.
