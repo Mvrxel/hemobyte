@@ -116,3 +116,140 @@ test "elements that a loop reads and writes agree with a DataView" (seed: u64) {
         std.test.assert_eq("result", bytes.to_str() ?? "?", "agree")
     }
 }
+
+priv const TYPED_TWINS: str = r#"
+    // Every call runs twice: once as written, and once with arguments that need a conversion, which only the general code does.
+    // Copies also have a model that moves single bytes or elements.
+    const Kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array, Float16Array, Float32Array, Float64Array];
+    const views = ['Int8', 'Uint8', 'Int16', 'Uint16', 'Int32', 'Uint32', 'BigInt64', 'BigUint64', 'Float16', 'Float32', 'Float64'];
+    const Base = Object.getPrototypeOf(Int8Array), species = Object.getOwnPropertyDescriptor(Base, Symbol.species);
+    const numbers = [0, 1, -1, 127, 128, 255, 256, 300, -129, 65535, 65536, 2147483647, 2147483648, 4294967295, 4294967296, -2147483649, 0.5, 1.5, 2.5, -0.5, 254.5, -0, NaN, Infinity, -Infinity, 1e300, 5e-324, 1.1, 65504, 65520];
+    let picks, log;
+    const pick = n => (picks.length ? picks.shift() : 0) % n;
+    const big = K => K === BigInt64Array || K === BigUint64Array;
+    const number = K => big(K) ? BigInt(pick(5) - 2) : numbers[pick(numbers.length)];
+    const bytes = v => Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    // Two buffers, and a view that may cover part of either. A few buffers are detached, resizable, shared or cannot change.
+    const setup = () => {
+        const make = kind => {
+            const b = kind === 1 ? new ArrayBuffer(64, { maxByteLength: 96 }) : kind === 2 ? new SharedArrayBuffer(64) : new ArrayBuffer(64), u = new Uint8Array(b);
+            for (let i = 0; i < 64; i++) u[i] = i * 37 + 11;
+            return kind === 3 ? b.transferToImmutable() : b;
+        };
+        const pool = [make(0), make(pick(12))];
+        const view = () => {
+            const K = Kinds[pick(12)], w = K.BYTES_PER_ELEMENT, at = pick(5) * 8 + w * pick(3), b = pool[pick(3) >> 1];
+            const v = pick(6) ? new K(b, at, pick(1 + (64 - at) / w)) : new K(b, at);
+            if (pick(24) === 0) v.constructor = Kinds[pick(12)];
+            if (pick(24) === 0) Object.setPrototypeOf(v, class extends K {}.prototype);
+            return v;
+        };
+        return { pool, view };
+    };
+    const show = v => {
+        if (ArrayBuffer.isView(v)) {
+            const props = [v.length, v.byteLength, v.byteOffset];
+            let data; try { data = bytes(v); } catch (e) { data = e.name; }
+            return `${Object.prototype.toString.call(v)} ${Object.getPrototypeOf(v) === Object.getPrototypeOf(new v.constructor(0))} ${props} ${data} ${v.buffer.byteLength}`;
+        }
+        if (v instanceof ArrayBuffer) return `buffer ${v.byteLength} ${Array.from(new Uint8Array(v))}`;
+        return typeof v + (Object.is(v, -0) ? '-0' : String(v));
+    };
+    const wrap = general => x => general && typeof x === 'number' ? String(x) : x;
+    const hide = general => x => general ? { valueOf() { return x; } } : x;
+    // Positions are small, and sometimes missing, negative, fractional or too large.
+    const place = () => [0, 1, 2, 3, 5, 8, 16, 31, 64, 70, -1, -2, -9, -70, undefined, 1.5, 4294967297][pick(17)];
+    const ops = [
+        (a, view, w, e, K) => a.set(view(), w(place() ?? 0)),
+        (a, view, w, e, K) => { const s = pick(3) ? view() : a.subarray(pick(3), 9); return pick(2) ? a.set(s, w(place() ?? 0)) : w(1) === 1 ? a.set(s) : Reflect.apply(a.set, a, [s]); },
+        (a, view, w, e, K) => { const l = pick(9), list = []; for (let i = 0; i < l; i++) list.push(e(number(pick(9) ? K : Kinds[pick(12)]))); if (pick(9) === 0) list.length++; return a.set(list, w(place())); },
+        (a, view, w, e, K) => a.fill(e(number(K)), w(place()), w(place())),
+        (a, view, w, e, K) => a.copyWithin(w(place()), w(place()), w(place())),
+        (a, view, w, e, K) => a.slice(w(place()), w(place())),
+        (a, view, w, e, K) => a.subarray(w(place()), w(place())),
+        (a, view, w, e, K) => a.at(w(place())),
+        (a, view, w, e, K) => { const x = pick(2) ? a[pick(4)] : number(K); return typeof w(0) === 'number' ? [a.indexOf(x), a.includes(x)] : [a.indexOf(x, 0), a.includes(x, 0)]; },
+        (a, view, w, e, K) => { const s = view(); return w(1) === 1 ? new K(s) : Reflect.construct(K, [s]); },
+        (a, view, w, e, K) => new K(a.buffer, w(place()), w(place())),
+        (a, view, w, e, K) => new K(w(place() ?? 3)),
+        (a, view, w, e, K) => { const l = pick(9), list = []; for (let i = 0; i < l; i++) list.push(e(number(K))); return w(1) !== 1 ? pick(2) ? Reflect.construct(K, [list]) : Reflect.apply(K.from, K, [list]) : pick(2) ? new K(list) : K.from(list); },
+        (a, view, w, e, K) => new DataView(a.buffer, w(place()), w(place())),
+        (a, view, w, e, K) => new ArrayBuffer(w(place() ?? 3)),
+        (a, view, w, e, K) => a.buffer.slice(w(place()), w(place())),
+        (a, view, w, e, K) => { const v = new DataView(a.buffer, pick(9), pick(2) ? undefined : pick(50)), n = views[pick(11)]; return v['get' + n](w(place()), pick(3) ? !!pick(2) : undefined); },
+        (a, view, w, e, K) => { const v = new DataView(a.buffer, pick(9), pick(2) ? undefined : pick(50)), i = pick(11), n = views[i]; return v['set' + n](w(place()), e(i === 6 || i === 7 ? 7n : number(Float64Array)), pick(3) ? !!pick(2) : undefined); },
+        (a, view, w, e, K) => { let out = ''; if (w(1) === 1) for (const x of a) out += Object.is(x, -0) ? '-0,' : x + ','; else for (let i = a[Symbol.iterator](), r; !(r = i.next()).done;) out += Object.is(r.value, -0) ? '-0,' : r.value + ','; return out; },
+        (a, view, w, e, K) => { const v = new DataView(a.buffer); return [a.length, a.byteLength, a.byteOffset, a.buffer === v.buffer, ArrayBuffer.isView(a), ArrayBuffer.isView(K), v.byteLength, v.byteOffset, a.buffer.byteLength]; },
+        // Either zero finds the other.
+        (a, view, w) => { a[1] = pick(2) ? 0 : -0; const x = pick(2) ? 0 : -0; return w(1) === 1 ? [a.indexOf(x), a.includes(x)] : [a.indexOf(x, 0), a.includes(x, 0)]; },
+        // The model of set reads everything first. An element that is NaN may lose its other bits on the way.
+        (a, view, w) => {
+            const s = view(), at = pick(9), items = Array.from({ length: s.length }, (_, i) => s[i]);
+            if (!items.length || typeof items[0] !== typeof a[0] || items.some(x => x !== x)) return 'skipped';
+            const copy = T => { const t = new T(items.length); t.set(w(1) === 1 ? s : items); return bytes(t).join(); };
+            const out = Kinds.filter(T => big(T) === (typeof items[0] === 'bigint')).map(copy);
+            a.set(w(1) === 1 ? s : items, at);
+            return out;
+        },
+        (a, view, w) => {
+            const x = a[pick(4)], from = pick(9), end = pick(64);
+            if (x === undefined || x !== x) return 'skipped';
+            if (w(1) === 1) { a.fill(x, from, end); return; }
+            a.fill(x, 0, 0);
+            for (let i = from; i < end && i < a.length; i++) a[i] = x;
+        },
+        (a, view, w) => {
+            const to = pick(9), from = pick(9), end = pick(64), items = Array.from({ length: a.length }, (_, i) => a[i]);
+            if (items.some(x => x !== x)) return 'skipped';
+            if (w(1) === 1) { a.copyWithin(to, from, end); return; }
+            a.copyWithin(0, 0, 0);
+            for (let i = 0; from + i < end && from + i < items.length && to + i < items.length; i++) a[to + i] = items[from + i];
+        }
+    ];
+    // Each changes the realm. The first leaves it alone.
+    const realms = [
+        () => {}, () => {}, () => {}, () => {}, () => {}, () => {},
+        () => { Object.defineProperty(ArrayBuffer, Symbol.species, { value: function (n) { log += 'buffer;'; return new ArrayBuffer(n + 1); }, configurable: true }); },
+        () => { ArrayBuffer.prototype.constructor = undefined; },
+        K => { Object.defineProperty(K, Symbol.species, { value: Kinds[pick(12)], configurable: true }); },
+        K => { Object.defineProperty(Base, Symbol.species, { get() { log += 'species;'; return this; }, configurable: true }); },
+        K => { K.prototype.constructor = Kinds[pick(12)]; },
+        K => { Object.defineProperty(K.prototype, 'constructor', { get() { log += 'constructor;'; return K; }, configurable: true }); },
+        K => { Array.prototype[1] = 7; }
+    ];
+    const run = (random, general) => {
+        picks = random.slice(); log = '';
+        const { pool, view } = setup(), w = wrap(general), e = hide(general), K = Kinds[pick(12)], n = 1 + pick(3);
+        let a = view(), out = '';
+        const change = pick(realms.length);
+        realms[change](K);
+        if (pick(20) === 0) pool[0].transfer();
+        for (let i = 0; i < n; i++) {
+            const op = ops[pick(ops.length)];
+            // Both runs draw the same picks, since no operation draws more after one that throws.
+            try { const v = op(a, view, w, e, pick(3) ? a.constructor : K); out += Array.isArray(v) ? v.join() : show(v); if (v === a) out += ' same'; } catch (e) { out += e.name; }
+            out += '\n' + pool.map(b => { try { return Array.from(new Uint8Array(b)); } catch (e) { return e.name; } }).join(' ') + '\n';
+        }
+        delete K[Symbol.species]; delete Array.prototype[1];
+        Object.defineProperty(Base, Symbol.species, species); Object.defineProperty(ArrayBuffer, Symbol.species, species);
+        ArrayBuffer.prototype.constructor = ArrayBuffer;
+        for (const T of Kinds) Object.defineProperty(T.prototype, 'constructor', { value: T, writable: true, configurable: true, enumerable: false });
+        return out + log;
+    };
+    const same = random => run(random, false) === run(random, true);
+"#
+
+test "calls of typed arrays, DataViews and buffers that convert nothing agree with the general ones" (seed: u64) {
+    provide { IterTestHost } {
+        let t = std.tape.fresh(seed)
+        // Where a collection is due, every call is a general one, so few seeds ask for that.
+        let vm = Vm.new(Limits { gc_stress: seed % 16 == 5 })
+        let _ = vm.eval(std.bytes.of_str(TYPED_TWINS), "twins.js", false)?
+        for _ in 0..60 {
+            let picks = ""
+            for _ in 0..40 { picks = "$picks${t.pick(1 << 20)}," }
+            let src = "same([$picks])"
+            std.test.assert_eq(src, vm.eval(std.bytes.of_str(src), "round.js", false)? == TRUE, true)
+        }
+    }
+}

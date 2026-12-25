@@ -3,7 +3,7 @@ namespace hb
 
 priv const TYPED: u16 = 20u16 << 8
 pub const TYPED_LENGTH: u16 = TYPED + 16
-priv const TYPED_KINDS: [(str, ViewKind); 12] = [
+const TYPED_KINDS: [(str, ViewKind); 12] = [
     ("Int8Array", .Int8), ("Uint8Array", .Uint8), ("Uint8ClampedArray", .Uint8C)
     ("Int16Array", .Int16), ("Uint16Array", .Uint16), ("Int32Array", .Int32), ("Uint32Array", .Uint32)
     ("BigInt64Array", .BigInt64), ("BigUint64Array", .BigUint64)
@@ -11,14 +11,14 @@ priv const TYPED_KINDS: [(str, ViewKind); 12] = [
 ]
 
 @derive(Copy, Eq)
-priv enum TypedOp {
+enum TypedOp {
     Length, At, With, Buffer, ByteLength, ByteOffset, Set, Values, Keys, Entries, CopyWithin
     Every, Some, ForEach, Map, Filter, Reduce, ReduceRight, Fill, Find, FindIndex, FindLast, FindLastIndex
     Reverse, ToReversed, Slice, Subarray, Sort, ToSorted, Join, ToLocaleString, IndexOf, LastIndexOf, Includes
 }
 
 // 0..12 are constructor indices, 12..16 are the abstract constructor, from, of and @@toStringTag.
-priv const TYPED_OPS: [(str, u32, TypedOp); 34] = [
+const TYPED_OPS: [(str, u32, TypedOp); 34] = [
     ("length", 0, .Length), ("at", 1, .At), ("with", 2, .With), ("buffer", 0, .Buffer)
     ("byteLength", 0, .ByteLength), ("byteOffset", 0, .ByteOffset), ("set", 1, .Set)
     ("values", 0, .Values), ("keys", 0, .Keys), ("entries", 0, .Entries), ("copyWithin", 2, .CopyWithin)
@@ -94,13 +94,20 @@ fn Vm.typed_view(mut vm: Vm, o: Value) -> View fails { Stop } {
     vm.heap.views[vm.heap.objs[o.id().to_u64()].data.to_u64()]
 }
 
-/// What the getter f gives for o when it is one that reads the length of a typed array or the size of a Map or Set, and
-/// HOLE for any other.
+/// What the getter f gives for o when it is one that reads the size or place of a view or buffer, or the size of a Map or
+/// Set, and HOLE for any other.
 fn Vm.read_size(vm: Vm, f: Value, o: Value) -> Value {
     if vm.class_of(f) != .Native { return HOLE }
     let native = vm.native_of(f)
     match vm.class_of(o) {
-        .TypedArray if native == TYPED_LENGTH => if vm.heap.view_range(o) is .Some(r) { Value.int(r.len.to_i32()) } else { Value.int(0) }
+        .TypedArray | .DataView | .ArrayBuffer => {
+            if native == TYPED_LENGTH && vm.class_of(o) == .TypedArray {
+                // The common one. A view whose buffer lost bytes reaches past the end of it.
+                let d = vm.heap.objs[o.id().to_u64()].data.to_u64()
+                if vm.heap.views[d].end <= vm.heap.buffers[vm.heap.views[d].data.to_u64()].bytes.len() { return Value.count(vm.heap.views[d].length) }
+            }
+            vm.heap.view_getter(native, o)
+        }
         .Map if native == MAP_SIZE => Value.int(vm.heap.collections[vm.heap.objs[o.id().to_u64()].data.to_u64()].size.to_i32())
         .Set if native == SET_SIZE => Value.int(vm.heap.collections[vm.heap.objs[o.id().to_u64()].data.to_u64()].size.to_i32())
         _ => HOLE
@@ -276,6 +283,20 @@ priv fn Vm.typed_copy(mut vm: Vm, out: Value, to: u64, src: Value, from: u64, co
     let same = s.buffer == d.buffer || (backing.is_some() && backing == vm.heap.buffers[d.buffer].backing)
     let overlap = !slice && same && dest < end && start < dest + count * output.width()
     let reverse = overlap && dest > start
+    // A species constructor's array over the same bytes needs the loop, which repeats what it copied.
+    let repeats = slice && same && start < dest && dest < end
+    if output.takes_bits(input) && !repeats && backing.is_none() && vm.heap.buffers[d.buffer].backing.is_none() {
+        let width = input.width()
+        let done = 0u64
+        while done < count {
+            vm.poll_chunk(done)?
+            let n = std.num.min(count - done, TYPED_BLOCK)
+            let at = (if reverse { count - done - n } else { done }) * width
+            vm.heap.move_bytes(s.buffer, start + at, d.buffer, dest + at, n * width)
+            done += n
+        }
+        return
+    }
     let snapshot: Vec<u8> = if overlap && input.width() != output.width() {
         vm.charge(end - start)?
         vm.heap.buffers[s.buffer].read_bytes(start, end)?
@@ -342,9 +363,13 @@ priv fn Vm.typed_mutate(mut vm: Vm, c: Call, kind: ViewKind, len: u64, fill: boo
     let r = vm.typed_range(c.this)?
     let stop = std.num.min(end, r.len)
     if fill {
-        for i in from..stop {
+        let i = from
+        while i < stop {
             vm.poll_chunk(i - from)?
-            vm.heap.write_bits(kind, r.buffer, r.from + i * kind.width(), true, first)?
+            let n = if vm.heap.buffers[r.buffer].backing.is_some() { 1u64 } else { std.num.min(stop - i, TYPED_BLOCK) }
+            if n == 1 { vm.heap.write_bits(kind, r.buffer, r.from + i * kind.width(), true, first)? }
+            else { vm.heap.fill_elements(r.buffer, r.from + i * kind.width(), n, kind, first) }
+            i += n
         }
     } else if from < stop && first < r.len {
         let n = std.num.min(stop - from, std.num.min(len, r.len) - first)
@@ -562,12 +587,7 @@ pub fn typed_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
         vm.buffer_mutable(id)?
     }
     match op {
-        .Buffer => return view.buffer
-        .Length | .ByteLength | .ByteOffset => {
-            let .Some(r) = vm.heap.view_range(o) else { return Value.int(0) }
-            let n = if op == .ByteOffset { r.from } else if op == .ByteLength { r.len * kind.width() } else { r.len }
-            return Value.num(n.to_f64())
-        }
+        .Buffer | .Length | .ByteLength | .ByteOffset => return vm.heap.view_property(o, op)
         .Set => return vm.typed_set(c)?
         .Slice | .Subarray => return vm.typed_part(c, view, op == .Subarray)?
         _ => {}

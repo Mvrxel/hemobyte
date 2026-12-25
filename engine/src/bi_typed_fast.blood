@@ -1,0 +1,327 @@
+/// Methods and constructors of typed arrays, DataViews and ArrayBuffers where the call runs no JS and converts nothing
+/// but numbers. Each function gives HOLE, having changed nothing that a script can see, when the general call in
+/// bi_typed, bi_view or bi_buffer has to run. That one also asks for cancellation, so it takes the long copies.
+namespace hb
+
+/// A direct copy asks for cancellation after this many elements, where poll_chunk does in a loop over single ones.
+const TYPED_BLOCK: u64 = POLL_MASK + 1
+/// A call here moves at most this many bytes at once, which takes less time than a few calls.
+priv const TYPED_MOVE: u64 = 32768
+
+/// The place in Heap.views of a typed array or DataView of fixed length whose bytes are all there and nobody shares.
+@inline
+priv fn Heap.whole_view(h: Heap, v: Value) -> Option<u64> {
+    let d = h.objs[v.id().to_u64()].data.to_u64()
+    let b = h.views[d].data.to_u64()
+    // A buffer that is detached or shared with a worker has no bytes of its own.
+    if h.views[d].end > h.buffers[b].bytes.len() || h.views[d].end == 0 && (h.buffers[b].detached || h.buffers[b].backing.is_some()) { return .None }
+    .Some(d)
+}
+/// Whether an element keeps its bits when it is stored as another kind.
+fn ViewKind.takes_bits(to: ViewKind, from: ViewKind) -> bool {
+    if to == from { return true }
+    if to.width() != from.width() || to is .Float16 | .Float32 | .Float64 || from is .Float16 | .Float32 | .Float64 { return false }
+    to != .Uint8C || from == .Uint8
+}
+/// Copy count bytes from place at of buffers[from] to place dest of buffers[to]. The two may be one buffer and overlap.
+fn Heap.move_bytes(mut h: Heap, from: u64, at: u64, to: u64, dest: u64, count: u64) {
+    if from == to { h.buffers[to].bytes.copy_within(dest, at, count); return }
+    let source = std.mem.take(mut h.buffers[from].bytes)
+    assert dest + count <= h.buffers[to].bytes.len()
+    h.buffers[to].bytes.items.copy_from_slice(dest, source, at, count)
+    h.buffers[from].bytes = move source
+}
+/// Store the same element count times, from place at of buffers[b].
+fn Heap.fill_elements(mut h: Heap, b: u64, at: u64, count: u64, kind: ViewKind, bits: u64) {
+    let width = kind.width()
+    let all = count * width
+    if all < 8 {
+        for i in 0..count { store_bits(mut h.buffers[b].bytes, at + i * width, kind, true, bits) }
+        return
+    }
+    let first = match width {
+        1 => (bits & 0xff) * 0x0101_0101_0101_0101
+        2 => (bits & 0xffff) * 0x0001_0001_0001_0001
+        4 => (bits & 0xffff_ffff) * 0x0000_0001_0000_0001
+        _ => bits
+    }
+    store_bits(mut h.buffers[b].bytes, at, .Float64, true, first)
+    let done = 8u64
+    while done < all {
+        let n = std.num.min(done, all - done)
+        h.buffers[b].bytes.copy_within(at + done, at, n)
+        done += n
+    }
+}
+/// The first of n elements, from place at on, whose bits these are, or n.
+priv fn find_bits(bytes: [u8], at: u64, n: u64, kind: ViewKind, bits: u64) -> u64 {
+    let i = 0u64
+    match kind.width() {
+        1 => { while i < n && bytes[at + i].to_u64() != bits { i += 1 } }
+        2 => { while i < n && std.bytes.load_u16_le(bytes, at + i * 2).to_u64() != bits { i += 1 } }
+        4 => { while i < n && std.bytes.load_u32_le(bytes, at + i * 4).to_u64() != bits { i += 1 } }
+        _ => { while i < n && std.bytes.load_u64_le(bytes, at + i * 8) != bits { i += 1 } }
+    }
+    i
+}
+/// What the getters length, buffer, byteLength and byteOffset give for a typed array or DataView.
+fn Heap.view_property(h: Heap, o: Value, what: TypedOp) -> Value {
+    let v = h.views[h.objs[o.id().to_u64()].data.to_u64()]
+    if what == .Buffer { return v.buffer }
+    let .Some(r) = h.view_range(o) else { return Value.int(0) }
+    Value.num((if what == .ByteOffset { r.from } else if what == .ByteLength { r.len * v.kind.width() } else { r.len }).to_f64())
+}
+
+/// What the native getter gives for a typed array, DataView or buffer, or HOLE if it is none of theirs that reads a size or place.
+fn Heap.view_getter(h: Heap, native: u16, o: Value) -> Value {
+    let i = (native & 255).to_u64()
+    match h.objs[o.id().to_u64()].class {
+        .TypedArray => {
+            if native < TYPED_LENGTH || i - 16 >= TYPED_OPS.len() || native >> 8 != TYPED_LENGTH >> 8 { return HOLE }
+            let op = TYPED_OPS[i - 16].2
+            if op is .Length | .Buffer | .ByteLength | .ByteOffset { h.view_property(o, op) } else { HOLE }
+        }
+        .DataView => if native >> 8 != VIEW_ID >> 8 || i == 0 || i > VIEW_PROPERTIES.len() { HOLE } else { h.view_property(o, VIEW_PROPERTIES[i - 1]) }
+        _ => {
+            let b = h.objs[o.id().to_u64()].data.to_u64()
+            if native == (if h.buffers[b].shared { SHARED_LENGTH } else { BUFFER_LENGTH }) { Value.num(h.buffers[b].byte_length().to_f64()) } else { HOLE }
+        }
+    }
+}
+
+/// The part of len elements that two relative arguments name, as its start and end. None if one needs a conversion.
+priv fn quick_range(x: Value, y: Value, len: u64) -> Option<(u64, u64)> {
+    if !(x == UNDEF || x.is_int()) || !(y == UNDEF || y.is_int()) { return .None }
+    let from = if x == UNDEF { 0u64 } else { quick_bound(x.as_int(), len) }
+    .Some((from, std.num.max(from, if y == UNDEF { len } else { quick_bound(y.as_int(), len) })))
+}
+/// An offset or length argument, or `other` if it is missing. None if it needs a conversion or is out of range.
+priv fn quick_index(x: Value, other: u64) -> Option<u64> {
+    if x == UNDEF { return .Some(other) }
+    if x.is_int() && x.as_int() >= 0i32 { .Some(x.as_int().to_u64()) } else { .None }
+}
+
+/// The result of a typed array method. Its arguments are in stack[at] and up.
+@inline(never)
+fn Vm.quick_typed(mut vm: Vm, index: u8, this: Value, at: u64, argc: u32) -> Value {
+    if index == 13 {
+        // from without a mapper reads the array as the constructor does.
+        let i = if argc == 1 && vm.class_of(vm.stack[at]) == .Array { vm.typed_family(this) } else { NO_ID }
+        return if i == NO_ID { HOLE } else { vm.quick_typed_new(i.to_u64(), at, argc) }
+    }
+    if index < 16 || (index - 16).to_u64() >= TYPED_OPS.len() || vm.class_of(this) != .TypedArray { return HOLE }
+    let op = TYPED_OPS[(index - 16).to_u64()].2
+    if !(op is .Set | .At | .Fill | .CopyWithin | .IndexOf | .Includes | .Slice | .Subarray) { return HOLE }
+    let .Some(d) = vm.heap.whole_view(this) else { return HOLE }
+    let x = if argc > 0 { vm.stack[at] } else { UNDEF }
+    let y = if argc > 1 { vm.stack[at + 1] } else { UNDEF }
+    let v = vm.heap.views[d]
+    let b = v.data.to_u64()
+    let width = v.kind.width()
+    if op is .Set | .Fill | .CopyWithin && vm.heap.buffers[b].immutable { return HOLE }
+    match op {
+        .Set => vm.quick_set(d, x, y)
+        .At => {
+            if !x.is_int() { return HOLE }
+            let n = if x.as_int() < 0i32 { v.length.to_i64() + x.as_int().to_i64() } else { x.as_int().to_i64() }
+            if n < 0 || n >= v.length.to_i64() { UNDEF } else { vm.heap.quick_element(d, n.to_u64()) }
+        }
+        .IndexOf | .Includes => {
+            // Only includes finds NaN, and either zero finds the other.
+            if argc != 1 || !x.is_num() || x.as_num() != x.as_num() || v.length > TYPED_BLOCK || v.kind is .BigInt64 | .BigUint64 { return HOLE }
+            if x.as_num() == 0.0 && v.kind is .Float16 | .Float32 | .Float64 { return HOLE }
+            let bits = number_bits(v.kind, x.as_num())
+            let bits = if width == 8 { bits } else { bits & ((1u64 << (width * 8)) - 1) }
+            let same = (vm.heap.element_value(v.kind, bits) catch { _ => return HOLE }).as_num() == x.as_num()
+            let n = if same { find_bits(vm.heap.buffers[b].bytes, v.offset, v.length, v.kind, bits) } else { v.length }
+            if op == .Includes { Value.bool(n < v.length) } else { Value.int(if n < v.length { n.to_i32() } else { -1i32 }) }
+        }
+        .Fill | .CopyWithin => {
+            let .Some((from, end)) = quick_range(y, if argc > 2 { vm.stack[at + 2] } else { UNDEF }, v.length) else { return HOLE }
+            // The general call can stop a longer fill between blocks.
+            if end - from > (if op == .Fill { TYPED_BLOCK } else { TYPED_MOVE / width }) { return HOLE }
+            if op == .Fill {
+                if !x.is_num() || v.kind is .BigInt64 | .BigUint64 { return HOLE }
+                vm.heap.fill_elements(b, v.offset + from * width, end - from, v.kind, number_bits(v.kind, x.as_num()))
+                return this
+            }
+            let .Some((to, _)) = quick_range(x, UNDEF, v.length) else { return HOLE }
+            let n = std.num.min(end - from, v.length - to)
+            vm.heap.move_bytes(b, v.offset + from * width, b, v.offset + to * width, n * width)
+            this
+        }
+        _ => {
+            let .Some((from, end)) = quick_range(x, y, v.length) else { return HOLE }
+            let i = v.kind.typed_index()
+            if op == .Slice && (end - from) * width > TYPED_MOVE || vm.heap.wants_collect() || !vm.plain_typed(this, i) { return HOLE }
+            if op == .Subarray { return vm.quick_view_of(vm.protos.typed[i], View { buffer: v.buffer, offset: v.offset + from * width, length: end - from, kind: v.kind }) }
+            let out = vm.quick_elements(i, end - from)
+            if out != HOLE { vm.heap.move_bytes(b, v.offset + from * width, vm.heap.views[vm.heap.objs[out.id().to_u64()].data.to_u64()].data.to_u64(), 0, (end - from) * width) }
+            out
+        }
+    }
+}
+/// typedArray.set(src, offset). d is the receiver's place in Heap.views.
+priv fn Vm.quick_set(mut vm: Vm, d: u64, src: Value, offset: Value) -> Value {
+    let .Some(skip) = quick_index(offset, 0) else { return HOLE }
+    let v = vm.heap.views[d]
+    match vm.class_of(src) {
+        .TypedArray => {
+            let .Some(e) = vm.heap.whole_view(src) else { return HOLE }
+            let from = vm.heap.views[e]
+            if from.length > v.length || skip > v.length - from.length { return HOLE }
+            if vm.heap.copy_elements(e, d, skip) { UNDEF } else { HOLE }
+        }
+        .Array => vm.quick_numbers(d, skip, src)
+        _ => HOLE
+    }
+}
+/// Copy all of views[from] to place skip of views[to] and up, which has the room. False, having copied nothing that the general
+/// call does not copy again, for the long ones and where that call has to read everything first.
+priv fn Heap.copy_elements(mut h: Heap, from: u64, to: u64, skip: u64) -> bool {
+    let x = h.views[from]
+    let y = h.views[to]
+    let width = y.kind.width()
+    if y.kind.takes_bits(x.kind) {
+        if x.length * width > TYPED_MOVE { return false }
+        h.move_bytes(x.data.to_u64(), x.offset, y.data.to_u64(), y.offset + skip * width, x.length * width)
+        return true
+    }
+    if x.data == y.data || x.length > TYPED_BLOCK { return false }
+    for n in 0..x.length { if !h.quick_store(to, skip + n, h.quick_element(from, n)) { return false } }
+    true
+}
+/// Store the elements of an array from place skip of views[d]. The general call repeats this if one is no number.
+priv fn Vm.quick_numbers(mut vm: Vm, d: u64, skip: u64, src: Value) -> Value {
+    if !vm.heap.is_dense(src.id()) { return HOLE }
+    let items = vm.heap.objs[src.id().to_u64()].data.to_u64()
+    let n = vm.heap.arrays[items].len()
+    let len = vm.heap.views[d].length
+    if n > TYPED_BLOCK || n > len || skip > len - n { return HOLE }
+    for k in 0..n { if !vm.heap.quick_store(d, skip + k, vm.heap.arrays[items][k]) { return HOLE } }
+    UNDEF
+}
+
+/// What `new` makes of the native constructor f of this realm. Its arguments are in stack[at] and up.
+@inline(never)
+fn Vm.quick_new(mut vm: Vm, f: Value, at: u64, argc: u32) -> Value {
+    if vm.class_of(f) != .Native || vm.depth >= vm.limits.native_depth || vm.heap.wants_collect() { return HOLE }
+    let d = vm.heap.objs[f.id().to_u64()].data.to_u64()
+    if vm.heap.builtins[d].realm != vm.realm { return HOLE }
+    let id = vm.heap.builtins[d].native
+    match id >> 8 {
+        3 => if id & 255 == 0 { vm.quick_list(at, argc.to_u64(), false) } else { HOLE }
+        18 => {
+            if id & 255 != 0 || argc != 1 || !vm.stack[at].is_int() || vm.stack[at].as_int() < 0i32 { return HOLE }
+            vm.heap.add_buffer(vm.protos.array_buffer, vm.stack[at].as_int().to_u64(), NO_MAX) catch { _ => HOLE }
+        }
+        19 => {
+            if id & 255 != 0 || argc == 0 || vm.class_of(vm.stack[at]) != .ArrayBuffer { return HOLE }
+            vm.quick_window(vm.protos.data_view, .Bytes, at, argc)
+        }
+        20 => if id & 255 < 12 && argc != 0 { vm.quick_typed_new((id & 255).to_u64(), at, argc) } else { HOLE }
+        _ => HOLE
+    }
+}
+/// A typed array of the kind TYPED_KINDS[i] from what is in stack[at] and up.
+priv fn Vm.quick_typed_new(mut vm: Vm, i: u64, at: u64, argc: u32) -> Value {
+    let x = vm.stack[at]
+    let kind = TYPED_KINDS[i].1
+    if vm.heap.wants_collect() { return HOLE }
+    if x.is_int() { return if x.as_int() < 0i32 { HOLE } else { vm.quick_elements(i, x.as_int().to_u64()) } }
+    match vm.class_of(x) {
+        .ArrayBuffer => vm.quick_window(vm.protos.typed[i], kind, at, argc)
+        .TypedArray => {
+            let .Some(e) = vm.heap.whole_view(x) else { return HOLE }
+            // Unlike set, this throws for BigInts and numbers even when there is nothing to copy.
+            if vm.heap.views[e].length * kind.width() > TYPED_MOVE || vm.heap.views[e].length == 0 { return HOLE }
+            let out = vm.quick_elements(i, vm.heap.views[e].length)
+            if out == HOLE || !vm.heap.copy_elements(e, vm.heap.objs[out.id().to_u64()].data.to_u64(), 0) { HOLE } else { out }
+        }
+        .Array => {
+            let .Some(items) = vm.plain_elements(x) else { return HOLE }
+            if vm.heap.arrays[items].len() > TYPED_BLOCK || !vm.hides_literals() { return HOLE }
+            let out = vm.quick_elements(i, vm.heap.arrays[items].len())
+            if out == HOLE || vm.quick_numbers(vm.heap.objs[out.id().to_u64()].data.to_u64(), 0, x) == HOLE { HOLE } else { out }
+        }
+        _ => HOLE
+    }
+}
+/// A typed array or DataView over the ArrayBuffer in stack[at], from an offset and with a length that may follow.
+priv fn Vm.quick_window(mut vm: Vm, proto: Value, kind: ViewKind, at: u64, argc: u32) -> Value {
+    let b = vm.heap.objs[vm.stack[at].id().to_u64()].data.to_u64()
+    if vm.heap.buffers[b].detached || vm.heap.buffers[b].max != NO_MAX || vm.heap.buffers[b].backing.is_some() { return HOLE }
+    let end = vm.heap.buffers[b].bytes.len()
+    let width = kind.width()
+    let .Some(offset) = quick_index(if argc > 1 { vm.stack[at + 1] } else { UNDEF }, 0) else { return HOLE }
+    if offset > end || offset % width != 0 { return HOLE }
+    let size = if argc > 2 { vm.stack[at + 2] } else { UNDEF }
+    if size == UNDEF && end % width != 0 { return HOLE }
+    let .Some(length) = quick_index(size, (end - offset) / width) else { return HOLE }
+    if length > (end - offset) / width { return HOLE }
+    vm.quick_view_of(proto, View { buffer: vm.stack[at], offset, length, kind })
+}
+priv fn Vm.quick_view_of(mut vm: Vm, proto: Value, view: View) -> Value {
+    vm.heap.add_view(if view.kind == .Bytes { .DataView } else { .TypedArray }, proto, view) catch { _ => HOLE }
+}
+/// A typed array of n zeros.
+priv fn Vm.quick_elements(mut vm: Vm, i: u64, n: u64) -> Value {
+    let kind = TYPED_KINDS[i].1
+    if n > MAX_BUFFER / kind.width() { return HOLE }
+    let buffer = vm.heap.add_buffer(vm.protos.array_buffer, n * kind.width(), NO_MAX) catch { _ => return HOLE }
+    vm.quick_view_of(vm.protos.typed[i], View { buffer, offset: 0, length: n, kind })
+}
+/// After the indexes of TYPED_KINDS, the one that stands for ArrayBuffer in Protos.typed_epoch.
+priv const BUFFER_KIND: u64 = 12
+/// Which constructor of a typed array of this realm f is, or NO_ID.
+priv fn Vm.typed_family(vm: Vm, f: Value) -> u32 {
+    if vm.class_of(f) != .Native { return NO_ID }
+    let id = vm.heap.builtins[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
+    if id >> 8 != 20 || id & 255 >= 12 || vm.protos.typed_ctors[(id & 255).to_u64()] != f { NO_ID } else { (id & 255).to_u32() }
+}
+/// Whether o, of the kind TYPED_KINDS[i] or an ArrayBuffer, owns no property and the intrinsic constructor still makes its
+/// slices.
+priv fn Vm.plain_typed(mut vm: Vm, o: Value, i: u64) -> bool {
+    let s = vm.heap.objs[o.id().to_u64()].shape.to_u64()
+    let proto = if i == BUFFER_KIND { vm.protos.array_buffer } else { vm.protos.typed[i] }
+    let ctor = if i == BUFFER_KIND { vm.protos.array_buffer_ctor } else { vm.protos.typed_ctors[i] }
+    if vm.heap.shapes[s].keys.len() != 0 || vm.heap.shapes[s].proto != proto { return false }
+    if vm.protos.typed_epoch[i] != vm.heap.proto_epoch {
+        let slot = vm.own_species(proto, ctor)
+        if slot == NO_ID { return false }
+        vm.protos.typed_epoch[i] = vm.heap.proto_epoch
+        vm.protos.typed_slot[i] = slot
+    }
+    // Assigning to it does not change the epoch.
+    vm.heap.objs[proto.id().to_u64()].slots[vm.protos.typed_slot[i].to_u64()] == ctor
+}
+
+/// The result of ArrayBuffer.isView, or of slice of an ArrayBuffer.
+fn Vm.quick_buffer(mut vm: Vm, index: u8, this: Value, x: Value, y: Value, argc: u32) -> Value {
+    if index == 1 && argc != 0 { return Value.bool(vm.class_of(x) is .TypedArray | .DataView) }
+    if index != 8 || vm.class_of(this) != .ArrayBuffer || vm.heap.wants_collect() { return HOLE }
+    let b = vm.heap.objs[this.id().to_u64()].data.to_u64()
+    if vm.heap.buffers[b].detached || vm.heap.buffers[b].immutable || vm.heap.buffers[b].shared { return HOLE }
+    let .Some((from, end)) = quick_range(x, y, vm.heap.buffers[b].bytes.len()) else { return HOLE }
+    if end - from > TYPED_MOVE || !vm.plain_typed(this, BUFFER_KIND) { return HOLE }
+    let out = vm.heap.add_buffer(vm.protos.array_buffer, end - from, NO_MAX) catch { _ => return HOLE }
+    vm.heap.move_bytes(b, from, vm.heap.objs[out.id().to_u64()].data.to_u64(), 0, end - from)
+    out
+}
+/// The result of a DataView method.
+@inline(never)
+fn Heap.quick_view(mut h: Heap, index: u8, this: Value, x: Value, y: Value, z: Value) -> Value {
+    if index < VIEW_GET.to_u8() || !this.is_obj() || h.objs[this.id().to_u64()].class != .DataView || !x.is_int() || x.as_int() < 0i32 { return HOLE }
+    let kind = VIEW_ELEMENTS[(index & 15).to_u64()].1
+    let .Some(d) = h.whole_view(this) else { return HOLE }
+    if kind is .BigInt64 | .BigUint64 || x.as_int().to_u64() + kind.width() > h.views[d].length { return HOLE }
+    let b = h.views[d].data.to_u64()
+    let at = h.views[d].offset + x.as_int().to_u64()
+    let set = index >= VIEW_SET.to_u8()
+    let order = if set { z } else { y }
+    if !(order == TRUE || order == FALSE || order == UNDEF) || set && (!y.is_num() || h.buffers[b].immutable) { return HOLE }
+    if !set { return h.element_value(kind, load_bits(h.buffers[b].bytes, at, kind, order == TRUE)) catch { _ => HOLE } }
+    let bits = if y.is_int() && !(kind is .Float16 | .Float32 | .Float64) { y.as_int().to_u32().to_u64() } else { number_bits(kind, y.as_num()) }
+    store_bits(mut h.buffers[b].bytes, at, kind, order == TRUE, bits)
+    UNDEF
+}

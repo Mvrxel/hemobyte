@@ -971,9 +971,13 @@ fn Vm.read_again(mut vm: Vm, i: Ins, base: u64) -> bool {
     }
     let shape = vm.heap.objs[o.id().to_u64()].shape
     let site = vm.shared_at(seen_site(shape, vm.sites[s].key))
-    if site.shape != shape || site.key != vm.sites[s].key || site.next_shape == GETTER || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
-    vm.sites[s] = site
-    vm.stack[a] = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
+    if site.shape != shape || site.key != vm.sites[s].key || (site.holder != NO_ID && site.epoch != vm.heap.proto_epoch) { return false }
+    let v = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
+    if site.next_shape == GETTER {
+        v = vm.read_size(vm.heap.pairs[v.id().to_u64()].0, o)
+        if v == HOLE { return false }
+    } else { vm.sites[s] = site }
+    vm.stack[a] = v
     true
 }
 
@@ -990,12 +994,6 @@ fn Vm.getter_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails
     let pair = vm.heap.objs[if site.holder == NO_ID { o.id().to_u64() } else { site.holder.to_u64() }].slots[site.slot.to_u64()]
     let f = vm.heap.pairs[pair.id().to_u64()].0
     let code = vm.closure_code(f)
-    if code == NO_ID {
-        let n = vm.read_size(f, o)
-        if n == HOLE { return false }
-        vm.stack[base + i.a.to_u64()] = n
-        return true
-    }
     if !vm.runs_here(code) { return false }
     vm.poll_tick()?
     let at = vm.top
@@ -1044,7 +1042,10 @@ fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
     let w: [Value] = vm.stack[at..at + 4u64]
     let f = w[0u64]
     if vm.class_of(f) != .Native || vm.depth >= vm.limits.native_depth { return HOLE }
-    let id = vm.heap.builtins[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
+    let d = vm.heap.objs[f.id().to_u64()].data.to_u64()
+    // A function of another realm makes objects of that realm.
+    if vm.heap.builtins[d].realm != vm.realm { return HOLE }
+    let id = vm.heap.builtins[d].native
     let this = w[1u64]
     let x = if argc > 0u32 { w[2u64] } else { UNDEF }
     let y = if argc > 1u32 { w[3u64] } else { UNDEF }
@@ -1058,6 +1059,9 @@ fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
         // A new symbol or entry takes memory, so where a collection is due the general call makes it first.
         9u16 => if vm.heap.wants_collect() { HOLE } else { vm.heap.quick_symbol(index, x) }
         11u16 => if vm.heap.wants_collect() { HOLE } else { vm.heap.quick_collection(index, this, x, y) }
+        18u16 => vm.quick_buffer(index, this, x, y, argc)
+        19u16 => vm.heap.quick_view(index, this, x, y, if argc > 2u32 { vm.stack[at + 4u64] } else { UNDEF })
+        20u16 => vm.quick_typed(index, this, at + 2u64, argc)
         _ => HOLE
     }
 }
