@@ -58,3 +58,35 @@ throw Error(log)"
         assert want.error.starts_with("Error: 6,9,6,xy,01,15,12") && units > 0u64
     } }
 }
+
+/// Run `call` while `held` has the target of `ref`, with a collection due after so many bytes. Returns whether the target died,
+/// and whether there was a collection.
+priv fn weigh(mut vm: hb.Vm, call: str, bytes: u64) -> (bool, bool) needs { hb.Host } fails { hb.EvalError } {
+    vm.collect()
+    let _ = vm.eval(std.bytes.of_str("held = {}; ref = new WeakRef(held)"), "b.js", false)?
+    let due = vm.heap.bytes + bytes
+    vm.heap.next_collect = due
+    (vm.eval(std.bytes.of_str(call), "c.js", false)? == hb.TRUE, vm.heap.next_collect != due)
+}
+/// If a loop's step left a due collection to the next call, the call would find that nothing holds the target any more.
+test "a step over a Set or an iterator in machine code runs a collection that is due" {
+    let src = "var held = {}, ref = new WeakRef(held), bag = new Set; for (var i = 0; i < 12; i++) bag.add(i);
+function Count() { this.i = 0 } Count.prototype[Symbol.iterator] = function () { return this }; Count.prototype.next = function () { return { value: this.i, done: this.i++ > 11 } }
+function values(s, at) { var k = 0, dead, o; for (var x of s) { if (k++ == at) { held = null; dead = !ref.deref() } o = { a: k, b: k } } return dead }
+var answers = Function('return ' + values)(); for (var i = 0; i < 300; i++) { values(bag, i % 20); answers(new Count, i % 20) }"
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let (vm, plain) = (hb.Vm.new(hb.Limits {}), hb.Vm.new(hb.Limits {}))
+        let _ = provide { Native } { vm.eval(std.bytes.of_str(src), "a.js", false)? }
+        let _ = provide { Quiet } { plain.eval(std.bytes.of_str(src), "a.js", false)? }
+        for call in ["values(bag, 6)", "answers(new Count, 6)"] {
+            let collected = 0u64
+            for left in 1u64..128u64 {
+                let want = provide { Quiet } { weigh(mut plain, call, left * 32u64)? }
+                let got = provide { Native } { weigh(mut vm, call, left * 32u64)? }
+                assert got == want
+                if want.1 { collected += 1u64 }
+            }
+            assert collected != 0u64 && collected != 127u64
+        }
+    } }
+}
