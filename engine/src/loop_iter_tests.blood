@@ -8,27 +8,27 @@ test "loop records cache next and stay finished after either next or return thro
         let mark = vm.roots.len()
         let record = vm.loop_open(it.iterator, false)?
         assert vm.roots.len() == mark
-        vm.root(record)
+        vm.root(record.it)
         assert vm.heap.put_own(it.iterator.id(), K_RETURN, TRUE, PF_DATA)?
         assert vm.heap.put_own(it.iterator.id(), K_NEXT, FALSE, PF_DATA)?
-        assert vm.loop_next(record)? is .Some(x) && x == TRUE
-        assert (try vm.loop_close(record, false)) is .Err(.Throw(_))
-        vm.loop_close(record, false)?
-        assert vm.loop_next(record)? is .None
+        assert vm.loop_next(mut record)? is .Some(x) && x == TRUE
+        assert (try vm.loop_close(mut record, false)) is .Err(.Throw(_))
+        vm.loop_close(mut record, false)?
+        assert vm.loop_next(mut record)? is .None
         let bad = vm.loop_open(it.iterator, false)?
-        vm.root(bad)
-        assert (try vm.loop_next(bad)) is .Err(.Throw(_))
-        assert vm.loop_next(bad)? is .None
-        vm.loop_close(bad, false)?
+        vm.root(bad.it)
+        assert (try vm.loop_next(mut bad)) is .Err(.Throw(_))
+        assert vm.loop_next(mut bad)? is .None
+        vm.loop_close(mut bad, false)?
         let pending = vm.loop_open(it.iterator, false)?
-        vm.root(pending)
-        vm.loop_close(pending, true)?
-        vm.loop_close(pending, false)?
+        vm.root(pending.it)
+        vm.loop_close(mut pending, true)?
+        vm.loop_close(mut pending, false)?
     }
 }
 
-priv fn enum_key(mut vm: Vm, record: Value, want: str) needs { hb.Host } fails { Stop } {
-    let .Some(v) = vm.loop_next(record)? else { assert false; return }
+priv fn enum_key(mut vm: Vm, mut record: Loop, want: str) needs { hb.Host } fails { Stop } {
+    let .Some(v) = vm.loop_next(mut record)? else { assert false; return }
     assert v.is_str() && vm.text(v).eq(.Latin1(std.bytes.of_str(want)))
 }
 
@@ -40,8 +40,8 @@ test "for-in counts lazy function properties as non-enumerable shadows" {
         for s in ["name", "length", "prototype", "other"] { vm.constant(p, s, TRUE, PF_DATA)? }
         assert vm.heap.set_proto(f.id(), p)?
         let record = vm.loop_open(f, true)?
-        enum_key(mut vm, record, "other")?
-        assert vm.loop_next(record)? is .None
+        enum_key(mut vm, mut record, "other")?
+        assert vm.loop_next(mut record)? is .None
     }
 }
 
@@ -58,15 +58,15 @@ test "for-in snapshots one level at a time and rechecks deletions, without invok
         assert vm.heap.put_accessor(o.id(), K_DONE, UNDEF, UNDEF, PF_ENUM)?
         assert vm.heap.put_own(o.id(), K_ITERATOR, TRUE, PF_DATA)?
         let record = vm.loop_open(o, true)?
-        vm.root(record)
-        enum_key(mut vm, record, "first")?
+        vm.root(record.it)
+        enum_key(mut vm, mut record, "first")?
         let gone = vm.key_of_text(.Latin1(std.bytes.of_str("gone")))?
         assert vm.heap.delete_own(o.id(), gone)?
         vm.constant(o, "late", TRUE, PF_DATA)?
         vm.constant(p, "inherited", TRUE, PF_DATA)?
-        enum_key(mut vm, record, "done")?
-        enum_key(mut vm, record, "inherited")?
-        assert vm.loop_next(record)? is .None && vm.loop_next(record)? is .None
+        enum_key(mut vm, mut record, "done")?
+        enum_key(mut vm, mut record, "inherited")?
+        assert vm.loop_next(mut record)? is .None && vm.loop_next(mut record)? is .None
     }
 }
 
@@ -75,23 +75,105 @@ test "for-in handles dense arrays, holes, UTF-16 indices and nullish inputs" {
         let vm = Vm.new(Limits {})
         for v in [NULL, UNDEF] {
             let empty = vm.loop_open(v, true)?
-            assert vm.loop_next(empty)? is .None
+            assert vm.loop_next(mut empty)? is .None
         }
         let s = vm.new_text(.Utf16([0xd83d, 0xdc9c]))?
         let chars = vm.loop_open(s, true)?
-        enum_key(mut vm, chars, "0")?
-        enum_key(mut vm, chars, "1")?
-        assert vm.loop_next(chars)? is .None
+        enum_key(mut vm, mut chars, "0")?
+        enum_key(mut vm, mut chars, "1")?
+        assert vm.loop_next(mut chars)? is .None
         for middle in [HOLE, TRUE] {
             let a = vm.new_array([FALSE, middle, FALSE])?
             let rec = vm.loop_open(a, true)?
-            enum_key(mut vm, rec, "0")?
+            enum_key(mut vm, mut rec, "0")?
             let k = vm.array_index_key(1)?
             assert vm.heap.delete_own(a.id(), k)?
             assert vm.heap.put_own(vm.protos.array.id(), k, TRUE, PF_DATA)?
-            enum_key(mut vm, rec, "2")?
-            enum_key(mut vm, rec, "1")?
-            assert vm.loop_next(rec)? is .None
+            enum_key(mut vm, mut rec, "2")?
+            enum_key(mut vm, mut rec, "1")?
+            assert vm.loop_next(mut rec)? is .None
         }
+    }
+}
+
+/// Random loops over arrays, Maps and Sets whose bodies change the source and the iterator prototypes.
+priv const LOOP_PATHS: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    const protos = [[], new Map(), new Set()].map(x => Object.getPrototypeOf(x[Symbol.iterator]()));
+
+    // The same loop three ways: 0 lets the loop step the source itself, 1 hides the source, so that the loop steps an
+    // iterator, and 2 follows the protocol by hand.
+    function each(way, source, body) {
+        if (way == 0) { for (const v of source) if (body(v)) break; return; }
+        if (way == 1) { for (const v of { [Symbol.iterator]: () => source[Symbol.iterator]() }) if (body(v)) break; return; }
+        const it = source[Symbol.iterator](), next = it.next;
+        for (;;) {
+            const r = Reflect.apply(next, it, []);
+            if (r.done) return;
+            let stop;
+            try { stop = body(r.value); } catch (e) { try { it.return?.(); } catch { } throw e; }
+            if (stop) {
+                const close = it.return;
+                if (close != null && Object(close.call(it)) !== it) throw new TypeError('close');
+                return;
+            }
+        }
+    }
+    function loops(seed, way) {
+        const r = random(seed), log = [], kind = r(3), n = r(6);
+        const items = Array.from({ length: n }, (_, i) => i);
+        const source = kind == 0 ? items : kind == 1 ? new Map(items.map(i => [i, i * 2])) : new Set(items);
+        const proto = protos[kind], next = proto.next;
+        if (kind == 0 && n && r(4) == 0) delete source[r(n)];
+        let turns = 0;
+        const body = v => {
+            log.push(Array.isArray(v) ? 'e' + v.join(':') : String(v));
+            for (let i = r(3); i; i--) {
+                const k = r(8), what = r(12);
+                if (what == 9) proto.return = function () { log.push('close', [...this].join()); return this; };
+                else if (what == 10) proto.next = () => ({ done: true });
+                else if (what == 11) delete proto.return;
+                else if (kind == 0) {
+                    if (what < 3) source.push(k);
+                    else if (what < 5) source.pop();
+                    else if (what == 5) delete source[k % (source.length + 1)];
+                    else if (what == 6) source.shift();
+                    else if (what == 7) source.length = r(source.length + 2);
+                    else if (source.length) Object.defineProperty(source, k % source.length, { get() { return 'get' + k; }, configurable: true, enumerable: true });
+                }
+                else if (what < 4) kind == 1 ? source.set(k, turns) : source.add(k);
+                else if (what < 8) source.delete(k);
+                else source.clear();
+            }
+            proto.next = next;
+            if (++turns > 12 || r(9) == 0) return true;
+            if (r(12) == 0) throw 'body';
+        };
+        try { each(way, source, body); log.push('end'); } catch (e) { log.push('caught ' + (e.name ?? e)); }
+        finally { proto.next = next; delete proto.return; }
+        return log.join(' ');
+    }
+
+    return seed => { const a = loops(seed, 0); return a === loops(seed, 1) && a === loops(seed, 2); };
+})()"#
+
+test "a loop that steps its source itself matches one over an iterator and the protocol by hand" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let check = vm.eval(std.bytes.of_str(LOOP_PATHS), "paths", false)?
+        vm.root(check)
+        for i in 0..10u64 {
+            let n = Value.num(((seed * 10 + i) % 0x1_0000_0000).to_f64())
+            assert vm.call(check, UNDEF, [n])? == TRUE
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
     }
 }
