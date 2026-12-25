@@ -28,6 +28,24 @@ On `Failed`, branch on the event name. The adapter maps typed run failures to `s
 
 `event.line` and `event.column` say where the script threw, counting from one, also after an `await`. For a module map they refer to the module that threw. Both are zero if no place is known, as when the result is not plain data. To let a model repair its script, send back the message, the line and the text of that line.
 
+## Run a script from Python
+
+[`sandbox.py`](sandbox.py) wraps the library with `ctypes` and needs nothing else. A script is the body of an async function, as a model writes it. Tools are Python functions, async or not:
+
+```python
+from sandbox import Sandbox, ScriptError, ToolError
+
+box = Sandbox('build/libhemobyte.so', steps=10_000_000, max_calls=100, pending_calls=20)
+try:
+    rows = await box.run(script, {'search': search}, {'query': 'bolt'}, seconds=2, log=print)
+except ScriptError as e:
+    feedback = f'{e.message} on line {e.line}'
+```
+
+The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run and reaches your code, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output and must not raise. Scripts see the current time unless you pass `epoch_ms`.
+
+Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
+
 ## Interrupt active JavaScript from another thread
 
 ```sh
