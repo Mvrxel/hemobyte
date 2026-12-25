@@ -245,6 +245,8 @@ A prepared program copies the limits for every run. `hb_effective_limits` still 
 
 The input, each argument list, each reply and the result each have a fresh data budget. Bytes count decoded UTF-8 keys, strings and number spellings. An oversized encoded reply returns false without spending its call ID. A valid reply exceeding the decoded budget consumes the ID and fails the run.
 
+`steps` counts turns of loops and calls. Long work of a built-in costs one more step for each 64 units, and up to 32 where a unit takes longer, as in `normalize`. A unit is a character, an array element, a property, an entry of a `Map` or `Set`, or 8 bytes of a buffer. An interruption or `stop` therefore acts within a few hundredths of a second. A few single operations take longer: up to 0.8 s for `String` of a BigInt with a million bits.
+
 `memory_bytes` covers the script's heap. The arguments of calls that wait in the queue come on top, up to `pending_calls` times `data_bytes`.
 
 Run scripts on a thread with a stack of at least 2 MiB, or 6 MiB if you raise `native_depth` to 200. The worst scripts we found need 1.7 MiB and 4.5 MiB. `native_depth` also limits how deeply source may nest: at 64 about 275 brackets, or 740 links in a chain such as `a.b.c`. Threads get 8 MiB on most Linux systems, but 512 KiB on macOS and 128 KiB with musl.

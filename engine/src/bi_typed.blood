@@ -119,8 +119,9 @@ fn Vm.typed_range(mut vm: Vm, o: Value) -> ViewRange fails { Stop } {
     r
 }
 
-priv fn Vm.typed_new(mut vm: Vm, proto: Value, kind: ViewKind, length: u64) -> Value fails { Stop } {
+priv fn Vm.typed_new(mut vm: Vm, proto: Value, kind: ViewKind, length: u64) -> Value needs { hb.Host } fails { Stop } {
     if length > MAX_BUFFER / kind.width() { fail vm.error(.Range, "invalid array buffer length") }
+    vm.poll_steps(byte_steps(length * kind.width()))?
     let buffer = vm.heap.add_buffer(vm.protos.array_buffer, length * kind.width(), NO_MAX) catch { _ => fail vm.full() }
     let view = View { buffer, offset: 0, length, kind }
     vm.heap.add_view(.TypedArray, proto, view) catch { _ => fail vm.full() }
@@ -289,8 +290,9 @@ priv fn Vm.typed_copy(mut vm: Vm, out: Value, to: u64, src: Value, from: u64, co
         let width = input.width()
         let done = 0u64
         while done < count {
-            vm.poll_chunk(done)?
             let n = std.num.min(count - done, TYPED_BLOCK)
+            if done != 0 { vm.poll()? }
+            vm.poll_steps(byte_steps(n * width))?
             let at = (if reverse { count - done - n } else { done }) * width
             vm.heap.move_bytes(s.buffer, start + at, d.buffer, dest + at, n * width)
             done += n
@@ -365,8 +367,11 @@ priv fn Vm.typed_mutate(mut vm: Vm, c: Call, kind: ViewKind, len: u64, fill: boo
     if fill {
         let i = from
         while i < stop {
-            vm.poll_chunk(i - from)?
             let n = if vm.heap.buffers[r.buffer].backing.is_some() { 1u64 } else { std.num.min(stop - i, TYPED_BLOCK) }
+            if n == 1 { vm.poll_chunk(i - from)? } else {
+                if i != from { vm.poll()? }
+                vm.poll_steps(byte_steps(n * kind.width()))?
+            }
             if n == 1 { vm.heap.write_bits(kind, r.buffer, r.from + i * kind.width(), true, first)? }
             else { vm.heap.fill_elements(r.buffer, r.from + i * kind.width(), n, kind, first) }
             i += n
@@ -518,6 +523,7 @@ priv fn Vm.typed_sort(mut vm: Vm, c: Call, kind: ViewKind, len: u64, copy: bool)
         }
         let n = sorted.len()
         if vm.sorts_at_once(n) {
+            vm.poll_bulk(sort_units(n))?
             let all = sorted.slice_mut(0, n)
             std.slice.sort_u64(mut all)
             vm.poll()?

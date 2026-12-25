@@ -134,7 +134,7 @@ A script cannot catch `steps`, `call_limit` or `timeout`.
 
 | Limit | TypeScript | Python and C | What it counts |
 | --- | ---: | ---: | --- |
-| Steps | 20,000,000 | 100,000 | Mainly loop iterations, calls and regular expression backtracks |
+| Steps | 20,000,000 | 100,000 | Loop iterations, calls, regular expression backtracks and long work of built-ins |
 | Memory | 32 MiB | 16 MiB | The script's heap |
 | Tool calls | 1,000 | 32 | Per run |
 | Pending calls | 100 | 8 | Waiting at the same time |
@@ -143,7 +143,7 @@ A script cannot catch `steps`, `call_limit` or `timeout`.
 
 These are defaults, and a host can [raise or lower each one](examples/c_host/README.md#choose-your-own-budgets).
 
-The engine asks the host whether to stop at least every 1,024 steps. One built-in call on a large value can take longer than that, so a time limit is not a hard deadline.
+The engine asks the host whether to stop at least every 1,024 steps. Long built-ins take steps too, so a script ends within a few hundredths of a second of its time limit. A few operations on very large values take longer, so a time limit is not a hard deadline.
 
 > [!IMPORTANT]
 > Limits do not isolate a script from your process. Run hostile code in [a process of its own](examples/supervised/README.md).

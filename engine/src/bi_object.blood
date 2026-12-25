@@ -179,7 +179,10 @@ fn object_enum_value(mut vm: Vm, o: Value, k: Key) -> Option<Value> needs { hb.H
 fn object_keys(mut vm: Vm, o: Value, which: u8) -> Value needs { hb.Host } fails { Stop } {
     let keys = vm.own_keys(o, which)?
     let items: Vec<Value> = Vec.with_capacity(keys.len())
-    for k in keys { items.push(vm.key_value(k)?) }
+    for n in 0..keys.len() {
+        vm.poll_chunk(n)?
+        items.push(vm.key_value(keys[n])?)
+    }
     vm.new_array(move items)?
 }
 
@@ -193,7 +196,9 @@ priv fn object_list(mut vm: Vm, v: Value, index: u8) -> Value needs { hb.Host } 
     // Values and entries check enumerability at the time of each read.
     let keys = vm.own_keys(o, 1)?
     let items: Vec<Value> = []
-    for k in keys {
+    for n in 0..keys.len() {
+        vm.poll_chunk(n)?
+        let k = keys[n]
         let .Some(value) = object_enum_value(mut vm, o, k)? else { continue }
         let item = if index == 11 { vm.new_array([vm.key_value(k)?, value])? } else { value }
         vm.root(item)
@@ -213,7 +218,9 @@ priv fn object_assign(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { St
         // QuickJS snapshots ordinary enumerable names but checks proxies just before each Get.
         let proxy = vm.class_of(source) == .Proxy
         let keys = vm.own_keys(source, if proxy { 3 } else { 7 })?
-        for k in keys {
+        for n in 0..keys.len() {
+            vm.poll_chunk(n)?
+            let k = keys[n]
             let value = if proxy {
                 let .Some(v) = object_enum_value(mut vm, source, k)? else { continue }
                 v
@@ -268,6 +275,7 @@ fn object_try_define(mut vm: Vm, o: Value, k: Key, desc: Desc) -> bool needs { h
     let d = desc
     if k == K_LENGTH && vm.class_of(o) == .Array && d.has & DH_VALUE != 0 {
         d.value = vm.array_length(d.value)?
+        vm.pay_holes(o, d.value.as_num().to_u64())?
     }
     vm.heap.define(o.id(), k, d) catch { Full {} => fail vm.full() }
 }
@@ -301,13 +309,17 @@ priv fn object_define_properties(mut vm: Vm, o: Value, properties: Value) needs 
     // them one at a time. A bad later descriptor leaves earlier writes intact.
     let keys = vm.own_keys(source, 3)?
     let entries: Vec<(Key, Value)> = []
-    for k in keys {
+    for n in 0..keys.len() {
+        vm.poll_chunk(n)?
+        let k = keys[n]
         if object_enum_value(mut vm, source, k)? is .Some(v) {
             vm.root(v)
             entries.push((k, v))
         }
     }
-    for (k, v) in entries {
+    for n in 0..entries.len() {
+        vm.poll_chunk(n)?
+        let (k, v) = entries[n]
         let d = object_read_desc(mut vm, v)?
         object_apply(mut vm, o, k, d)?
     }
@@ -346,7 +358,9 @@ priv fn object_descriptors(mut vm: Vm, v: Value) -> Value needs { hb.Host } fail
     let keys = vm.own_keys(o, 3)?
     let result = vm.new_object(.Object, vm.protos.object)?
     vm.root(result)
-    for k in keys {
+    for n in 0..keys.len() {
+        vm.poll_chunk(n)?
+        let k = keys[n]
         let d = object_descriptor(mut vm, o, k)?
         if d != UNDEF {
             vm.root(d)
@@ -362,7 +376,9 @@ priv fn object_lock(mut vm: Vm, o: Value, index: u8) needs { hb.Host } fails { S
     if !vm.prevent_extensions(o)? { fail vm.error(.Type, "proxy preventExtensions handler returned false") }
     if index == 13 { return }
     let keys = vm.own_keys(o, 3)?
-    for k in keys {
+    for n in 0..keys.len() {
+        vm.poll_chunk(n)?
+        let k = keys[n]
         if vm.class_of(o) == .Proxy {
             // Seal always defines configurable; only freeze first reads the descriptor.
             let has = PF_CONFIG
@@ -381,7 +397,9 @@ priv fn object_locked(mut vm: Vm, o: Value, frozen: bool) -> bool needs { hb.Hos
     if vm.is_extensible(o)? { return false }
     let mask = if frozen { PF_CONFIG | PF_WRITE } else { PF_CONFIG }
     let keys = vm.own_keys(o, 3)?
-    for k in keys {
+    for n in 0..keys.len() {
+        vm.poll_chunk(n)?
+        let k = keys[n]
         if object_flags(mut vm, o, k)? is .Some(flags) && flags & mask != 0 { return false }
     }
     true
@@ -592,7 +610,7 @@ pub fn object_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
             Value.bool(object_flags(mut vm, o, k)?.is_some())
         }
         15 => object_descriptors(mut vm, a)?
-        16 => Value.bool(if a.is_num() && b.is_num() { num_same(a.as_num(), b.as_num(), false) } else { vm.strict_eq(a, b) })
+        16 => Value.bool(if a.is_num() && b.is_num() { num_same(a.as_num(), b.as_num(), false) } else { vm.strict_op(a, b)? })
         17 => object_assign(mut vm, c)?
         20 | 21 => Value.bool(object_locked(mut vm, a, index == 21)?)
         22 => object_from_entries(mut vm, a)?

@@ -24,7 +24,7 @@ pub fn Vm.to_number(mut vm: Vm, v: Value) -> f64 needs { hb.Host } fails { Stop 
     if v.is_num() { return v.as_num() }
     let p = vm.to_primitive(v, 1u8)?
     if p.is_num() { return p.as_num() }
-    if p.is_str() { return text_to_num(vm.heap.text(p)) }
+    if p.is_str() { vm.poll_bulk(vm.heap.text_len(p))?; return text_to_num(vm.heap.text(p)) }
     if p == UNDEF { return std.f64.NAN }
     if p == TRUE { return 1.0 }
     if p.raw >> 48u64 == TAG_SYM { fail vm.error(.Type, "cannot convert symbol to number") }
@@ -39,6 +39,7 @@ pub fn Vm.to_integer(mut vm: Vm, v: Value) -> f64 needs { hb.Host } fails { Stop
 /// ToString. The result is a string Value.
 pub fn Vm.to_string(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop } {
     let p = vm.to_primitive(v, 2u8)?
+    if p.is_long() { vm.poll_steps(vm.heap.big_text_steps(p, 10u32))? }
     vm.primitive_text(p)?
 }
 fn Vm.primitive_text(mut vm: Vm, p: Value) -> Value fails { Stop } {
@@ -61,6 +62,8 @@ pub fn Vm.to_key(mut vm: Vm, v: Value) -> Key needs { hb.Host } fails { Stop } {
     if v.is_double() && v.as_num() >= 0.0 && v.as_num() < 2147483648.0 && v.as_num().floor() == v.as_num() { return Key { raw: INDEX_BIT | v.as_num().to_u32() } }
     let p = vm.to_primitive(v, 2u8)?
     if p.is_sym() { return p.sym_key() }
+    // Finding the name for the first time reads all of it.
+    if p.is_str() && vm.heap.strs[p.id().to_u64()].key == 0 { vm.poll_bulk(vm.heap.text_len(p))? }
     vm.string_key(vm.primitive_text(p)?)?
 }
 pub fn Vm.to_object(mut vm: Vm, v: Value) -> Value fails { Stop } {
@@ -88,6 +91,29 @@ fn Heap.same_flat(h: Heap, a: Value, b: Value) -> bool {
     let same = h.strs[a.id().to_u64()].same(h.strs[b.id().to_u64()])
     same == 1u8 || same == 2u8 && h.flat(a).eq(h.flat(b))
 }
+/// Comparing fewer units than this is part of the instruction: it takes no longer than a call.
+const COMPARED: u64 = 1024
+/// The steps for reading two long strings to compare them, where what Str keeps of them does not decide it.
+fn Heap.compare_steps(mut h: Heap, a: Value, b: Value, equal: bool) -> u64 {
+    let n = std.num.min(h.text_len(a), h.text_len(b))
+    if n < COMPARED || a == b || equal && h.text_len(a) != h.text_len(b) { return 0 }
+    let _ = h.look(a)
+    let _ = h.look(b)
+    let p = h.strs[a.id().to_u64()]
+    let q = h.strs[b.id().to_u64()]
+    if (if equal { p.same(q) != 2u8 } else { p.order(q) != 0i32 }) { 0 } else { n / 64 }
+}
+/// Pay for them, and for making them flat.
+fn Vm.pay_compare(mut vm: Vm, a: Value, b: Value, equal: bool) needs { hb.Host } fails { Stop } {
+    if !a.is_str() || !b.is_str() { return }
+    for v in [a, b] { if vm.heap.is_rope(v) { vm.poll_bulk(vm.heap.text_len(v))? } }
+    vm.poll_steps(vm.heap.compare_steps(a, b, equal))?
+}
+/// strict_eq for an operator.
+fn Vm.strict_op(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fails { Stop } {
+    vm.pay_compare(a, b, true)?
+    vm.strict_eq(a, b)
+}
 pub fn Vm.strict_eq(mut vm: Vm, a: Value, b: Value) -> bool {
     match quick_equal(a, b) { 0u8 => false, 1u8 => true, _ => if a.is_str() { vm.same_text(a, b) } else { vm.heap.same_big(a, b) } }
 }
@@ -95,7 +121,7 @@ pub fn Vm.loose_eq(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fai
     let x = a
     let y = b
     loop {
-        if x.is_num() && y.is_num() || x.raw >> 48u64 == y.raw >> 48u64 && !(x.raw >> 48u64 == TAG_MISC) { return vm.strict_eq(x, y) }
+        if x.is_num() && y.is_num() || x.raw >> 48u64 == y.raw >> 48u64 && !(x.raw >> 48u64 == TAG_MISC) { return vm.strict_op(x, y)? }
         let empty = (x == UNDEF || x == NULL, y == UNDEF || y == NULL)
         if empty.0 { return empty.1 || vm.is_html_dda(y) }
         if empty.1 { return vm.is_html_dda(x) }
@@ -107,8 +133,8 @@ pub fn Vm.loose_eq(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fai
         if x.is_big() && y.is_str() { match vm.text_to_big(y)? { .Some(n) => { y = n; continue }, .None => return false } }
         if x.is_str() && y.is_big() { match vm.text_to_big(x)? { .Some(n) => { x = n; continue }, .None => return false } }
         if x.is_big() || y.is_big() { return (x.is_num() || y.is_num()) && vm.numeric_order(x, y) is .Some(.Equal) }
-        if x.is_num() && y.is_str() { return x.as_num() == text_to_num(vm.heap.text(y)) }
-        if x.is_str() && y.is_num() { return text_to_num(vm.heap.text(x)) == y.as_num() }
+        if x.is_num() && y.is_str() { return x.as_num() == vm.to_number(y)? }
+        if x.is_str() && y.is_num() { return vm.to_number(x)? == y.as_num() }
         return false
     }
 }
@@ -123,6 +149,7 @@ fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> 
     let x = if swapped { second } else { first }
     let y = if swapped { first } else { second }
     if x.is_str() && y.is_str() {
+        vm.pay_compare(x, y, false)?
         let _ = vm.heap.look(x)
         let _ = vm.heap.look(y)
         let order = vm.heap.text_order(x, y)
@@ -170,7 +197,7 @@ fn Vm.same_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     let q = vm.heap.strs[y.id().to_u64()]
     let same = false
     if p.len == q.len {
-        if p.is_rope() || q.is_rope() { return false }
+        if p.is_rope() || q.is_rope() || p.len >= COMPARED && !vm.charge_here(vm.heap.compare_steps(x, y, true)) { return false }
         same = vm.same_text(x, y)
     }
     vm.decide(i, base, jumps, same != (i.op == .SNe))
@@ -184,6 +211,7 @@ fn Vm.order_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     let y = vm.stack[base + (if jumps { i.b } else { i.c }).to_u64()]
     let bigs = x.is_big() && y.is_big()
     if !bigs && (!x.is_str() || !y.is_str() || vm.heap.is_rope(x) || vm.heap.is_rope(y)) { return false }
+    if !bigs && vm.heap.text_len(x) >= COMPARED && !vm.charge_here(vm.heap.compare_steps(x, y, false)) { return false }
     let order = if bigs { match vm.heap.big_order(x, y) { .Less => -1i32, .Equal => 0i32, .Greater => 1i32 } } else {
         let _ = vm.heap.look(x)
         let _ = vm.heap.look(y)
@@ -210,10 +238,10 @@ fn Vm.truth_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     }
     true
 }
-/// The number that v is or, as a flat string, spells.
+/// The number that v is or, as a flat string, spells. Vm.to_number pays for a long one.
 @inline fn Heap.quick_num(h: Heap, v: Value) -> Option<f64> {
     if v.is_num() { return .Some(v.as_num()) }
-    if v.is_str() && !h.is_rope(v) { .Some(text_to_num(h.flat(v))) } else { .None }
+    if v.is_str() && !h.is_rope(v) && h.text_len(v) < 64 { .Some(text_to_num(h.flat(v))) } else { .None }
 }
 /// ToNumber, ToNumeric or arithmetic apart from Add, on numbers and flat strings. Like append, not arms of window.
 @inline(never)
@@ -352,9 +380,9 @@ fn Vm.unary(mut vm: Vm, op: Op, v: Value, step: i32) -> Value needs { hb.Host } 
     match r { .Ok(n) => vm.new_big(n.clone())?, .Err(e) => { fail vm.error(.Range, e.message()) } }
 }
 
-/// The number that a number or string converts to. Nothing else converts without a look at what it is.
+/// The number that a number or short string converts to. Nothing else converts without a look at what it is.
 @inline fn Vm.simple_number(mut vm: Vm, v: Value) -> Option<f64> {
-    if v.is_num() { .Some(v.as_num()) } else if v.is_str() { .Some(text_to_num(vm.heap.text(v))) } else { .None }
+    if v.is_num() { .Some(v.as_num()) } else if v.is_str() && vm.heap.text_len(v) < 64 { .Some(text_to_num(vm.heap.text(v))) } else { .None }
 }
 fn Vm.arithmetic(mut vm: Vm, op: Op, a: Value, b: Value) -> Value needs { hb.Host } fails { Stop } {
     if vm.simple_number(a) is .Some(x) && vm.simple_number(b) is .Some(y) { return number_op(op, x, y) }
@@ -392,12 +420,17 @@ fn number_op(op: Op, x: f64, y: f64) -> Value {
 @inline(never)
 fn Vm.big_here(mut vm: Vm, i: Ins, base: u64) -> bool {
     if !i.op.is_arithmetic() { return false }
-    let v = vm.heap.big_step(i.op, vm.stack[base + i.b.to_u64()], vm.stack[base + i.c.to_u64()], i.imm)
+    let (x, y) = (vm.stack[base + i.b.to_u64()], vm.stack[base + i.c.to_u64()])
+    let steps = if x.is_big() && y.is_big() && i.op != .Shr { vm.heap.big_steps(i.op, x, y) } else { 0u64 }
+    let v = if steps == 0 { vm.heap.big_step(i.op, x, y, i.imm) }
+        else if vm.heap.wants_collect() || !vm.charge_here(steps) { HOLE }
+        else { vm.heap.long_step(i.op, x, y, i.imm) }
     if v == HOLE { return false }
     vm.stack[base + i.a.to_u64()] = v
     true
 }
-fn Vm.big_arithmetic(mut vm: Vm, op: Op, x: Value, y: Value) -> Value fails { Stop } {
+fn Vm.big_arithmetic(mut vm: Vm, op: Op, x: Value, y: Value) -> Value needs { hb.Host } fails { Stop } {
+    vm.poll_steps(vm.heap.big_steps(op, x, y))?
     vm.heap.big_result(op, x, y) catch { Full {} => fail vm.full(), e => fail vm.error(.Range, e.message()) }
 }
 /// The order of two numeric values, .None when one is NaN.
@@ -413,7 +446,8 @@ fn Vm.numeric_order(vm: Vm, x: Value, y: Value) -> Option<std.Ordering> {
     if p < q { .Some(.Less) } else if p > q { .Some(.Greater) } else if p == q { .Some(.Equal) } else { .None }
 }
 /// The BigInt a string spells, to compare it with one. .None when it spells none.
-fn Vm.text_to_big(mut vm: Vm, s: Value) -> Option<Value> fails { Stop } {
+fn Vm.text_to_big(mut vm: Vm, s: Value) -> Option<Value> needs { hb.Host } fails { Stop } {
+    vm.poll_steps(big_parse_steps(vm.heap.text(s)))?
     let parsed: Option<std.bigint.BigInt> = try big_parse(vm.heap.text(s))
     match move parsed { .Some(x) => .Some(vm.new_big(move x)?), .None => .None }
 }

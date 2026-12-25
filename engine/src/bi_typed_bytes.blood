@@ -44,6 +44,7 @@ priv fn Vm.uint8_encode(mut vm: Vm, o: Value, hex: bool, opts: Value) -> Value n
     let r = vm.typed_range(o)?
     let n = if hex { 2 * r.len } else { std.enc.base64_encoded_len(r.len, alphabet) }
     if n > MAX_TEXT { fail vm.error(.Range, "output too large") }
+    vm.poll_bulk(n)?
     if vm.heap.buffers[r.buffer].backing.is_some() {
         if !vm.heap.fits(r.len + n) { fail vm.full() }
         let copy = vm.heap.buffers[r.buffer].read_bytes(r.from, r.from + r.len)?
@@ -55,9 +56,14 @@ priv fn Vm.uint8_encode(mut vm: Vm, o: Value, hex: bool, opts: Value) -> Value n
     vm.new_text(.Latin1(std.bytes.of_str(s)))?
 }
 
-priv fn uint8_hex(t: Text, limit: u64, mut bytes: Vec<u8>) -> Option<u64> {
+/// The host stopped a decoder. Nothing is written yet.
+priv struct Cancelled {}
+
+priv fn uint8_hex(t: Text, limit: u64, mut bytes: Vec<u8>, cancelled: () -> bool) -> Option<u64> fails { Cancelled } {
     if t.len() % 2 != 0 { return .None }
+    let next = BULK
     for i in 0..std.num.min(t.len() / 2, limit) {
+        if stops_at(2 * i, mut next, cancelled) { fail Cancelled {} }
         let a = t.unit(2 * i)
         let b = t.unit(2 * i + 1)
         if a > 127 || b > 127 { return .None }
@@ -78,13 +84,16 @@ priv fn uint8_digit(u: u16, url: bool) -> u32 {
 }
 
 /// A whole-string RFC 4648 decoder cannot report the input offset before a partial
-/// chunk or preserve complete chunks when a later one is malformed.
-priv fn uint8_base64(t: Text, url: bool, last: LastChunk, limit: u64, mut bytes: Vec<u8>) -> Option<u64> {
+/// chunk or preserve complete chunks when a later one is malformed. seen counts the units it looked at.
+priv fn uint8_base64(t: Text, url: bool, last: LastChunk, limit: u64, mut bytes: Vec<u8>, mut seen: u64, cancelled: () -> bool) -> Option<u64> fails { Cancelled } {
     let read = 0u64
     let acc = 0u32
     let digits = 0u64
     let pads = 0u64
+    let next = BULK
     for i in 0..t.len() {
+        seen = i
+        if stops_at(i, mut next, cancelled) { fail Cancelled {} }
         if bytes.len() == limit { return .Some(read) }
         let u = t.unit(i)
         if u == 9 || u == 10 || u == 12 || u == 13 || u == 32 { continue }
@@ -141,9 +150,17 @@ fn typed_bytes_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } f
     let last = vm.uint8_last(opts)?
     // Option getters can detach or resize the receiver. No JS runs from here to the copy.
     let limit = if set { vm.typed_range(c.this)?.len } else { MAX_BUFFER }
+    let enabled = vm.limits.interruptible
+    let paid = std.num.min(vm.heap.text_len(arg), 2 * limit)
+    vm.poll_bulk(paid, 4)?
     let bytes: Vec<u8> = []
-    let read = if hex { uint8_hex(vm.text(arg), limit, mut bytes) }
-        else { uint8_base64(vm.text(arg), url, last, limit, mut bytes) }
+    let seen = 0u64
+    let read = try {
+        if hex { uint8_hex(vm.text(arg), limit, mut bytes) { enabled && Host.cancelled() }? }
+        else { uint8_base64(vm.text(arg), url, last, limit, mut bytes, mut seen) { enabled && Host.cancelled() }? }
+    } catch { _ => fail vm.cancel_turn() }
+    // White space does not count toward the limit.
+    vm.poll_bulk(seen.saturating_sub(paid), 4)?
     let length = bytes.len()
     if set {
         let r = vm.typed_range(c.this)?

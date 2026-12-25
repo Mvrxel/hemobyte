@@ -3,7 +3,7 @@ namespace hb
 
 priv const ARRAY_FAMILY: u16 = 3u16 << 8u16
 const ARRAY_MAX_SAFE: u64 = 9007199254740991
-/// A direct copy asks for cancellation after this many elements, where poll_chunk does in a loop over single ones.
+/// A direct copy moves at most this many elements at a time, and pays and asks for cancellation as a loop over them does.
 priv const ARRAY_BLOCK: u64 = POLL_MASK + 1
 
 @derive(Copy, Eq)
@@ -75,6 +75,7 @@ pub fn array_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fai
     if i >= ARRAY_METHODS.len() { fail vm.unsupported("Array method") }
     let op = ARRAY_METHODS[i].2
     if op is .Push | .Pop | .Shift | .Unshift && vm.plain_elements(c.this) is .Some(d) {
+        if op is .Shift | .Unshift { vm.poll_steps(steps_behind(vm.heap.arrays[d].len()))? }
         return vm.array_ends(d, c.base.to_u64(), c.argc.to_u64(), op) catch { _ => fail vm.full() }
     }
     if op is .Sort | .ToSorted && arg != UNDEF && !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
@@ -201,6 +202,7 @@ pub fn Vm.array_len(mut vm: Vm, o: Value) -> u64 needs { hb.Host } fails { Stop 
 
 fn Vm.array_set_len(mut vm: Vm, o: Value, n: u64) needs { hb.Host } fails { Stop } {
     if n <= std.u32.MAX.to_u64() && vm.plain_elements(o) is .Some(_) {
+        vm.pay_holes(o, n)?
         let _ = vm.heap.set_length(o.id(), n.to_u32()) catch { _ => fail vm.full() }
         return
     }
@@ -280,7 +282,11 @@ priv fn Vm.array_constructor(mut vm: Vm, c: Call) -> Value needs { hb.Host } fai
     let proto = vm.new_proto(c.new_target, fallback)?
     if proto != fallback { vm.root(proto) }
     let first = vm.arg(c, 0)
-    if c.argc == 1 && first.is_num() { return vm.array_sized(proto, first)? }
+    if c.argc == 1 && first.is_num() {
+        // A method that makes an array pays as it fills it.
+        if first.is_int() && first.as_int() > 0 && first.as_int().to_u64() <= MAX_FILL { vm.poll_steps(steps_behind(first.as_int().to_u64()))? }
+        return vm.array_sized(proto, first)?
+    }
     vm.new_array_with(proto, [vm.arg(c, i) for i in 0u32..c.argc])?
 }
 
@@ -381,8 +387,8 @@ priv fn Vm.array_move(mut vm: Vm, o: Value, to: u64, from: u64, count: u64, back
             for _hole in 0..more { vm.heap.arrays[d].push(HOLE) }
             let done = 0u64
             while done < count {
-                vm.poll_chunk(done)?
                 let n = std.num.min(count - done, ARRAY_BLOCK)
+                vm.poll_block(done, done + n)?
                 let i = if backward { count - done - n } else { done }
                 vm.heap.arrays[d].copy_within(to + i, from + i, n)
                 done += n
@@ -428,6 +434,7 @@ fn Vm.quick_array(mut vm: Vm, index: u8, this: Value, at: u64, argc: u32) -> Val
     if !takes && (op != .Push || argc != 1u32) { return vm.quick_items(op, this, at, argc.to_u64()) }
     let .Some(d) = vm.plain_elements(this) else { return HOLE }
     if takes {
+        if op == .Shift && !vm.charge_here(steps_behind(vm.heap.arrays[d].len())) { return HOLE }
         let v = if op == .Pop { vm.heap.arrays[d].pop() ?? UNDEF } else { vm.heap.arrays[d].remove_copy(0) ?? UNDEF }
         return if v == HOLE { UNDEF } else { v }
     }
@@ -445,13 +452,13 @@ priv fn Vm.quick_static(mut vm: Vm, index: u8, this: Value, at: u64, argc: u64) 
     let x = vm.stack[at]
     let items: Vec<Value> = []
     if vm.plain_elements(x) is .Some(d) {
-        if vm.heap.arrays[d].len() > ARRAY_BLOCK { return HOLE }
+        if vm.heap.arrays[d].len() > ARRAY_BLOCK || !vm.charge_here(vm.heap.arrays[d].len() / 64) { return HOLE }
         items = [if v == HOLE { UNDEF } else { v } for v in vm.heap.arrays[d]]
     } else {
         let .Some((d, n)) = vm.plain_arguments(x) else { return HOLE }
         if n > ARRAY_BLOCK { return HOLE }
         items.reserve(n)
-        if !vm.heap.copy_arguments(d, 0, n, mut items) { return HOLE }
+        if !vm.heap.copy_arguments(d, 0, n, mut items) || !vm.charge_here(n / 64) { return HOLE }
     }
     vm.heap.add_array(vm.protos.array, move items) catch { _ => HOLE }
 }
@@ -460,7 +467,7 @@ priv fn Vm.slice_arguments(mut vm: Vm, d: u64, n: u64, x: Value, y: Value) -> Va
     let .Some((from, end)) = quick_range(x, y, n) else { return HOLE }
     if end - from > ARRAY_BLOCK || vm.heap.wants_collect() { return HOLE }
     let items: Vec<Value> = Vec.with_capacity(end - from)
-    if !vm.heap.copy_arguments(d, from, end, mut items) { return HOLE }
+    if !vm.heap.copy_arguments(d, from, end, mut items) || !vm.charge_here(steps_behind(end - from)) { return HOLE }
     vm.heap.add_array(vm.protos.array, move items) catch { _ => HOLE }
 }
 /// The array that Array.of, or `new Array` if listed is false, makes of the arguments in stack[at] and up, or HOLE where
@@ -468,7 +475,7 @@ priv fn Vm.slice_arguments(mut vm: Vm, d: u64, n: u64, x: Value, y: Value) -> Va
 fn Vm.quick_list(mut vm: Vm, at: u64, argc: u64, listed: bool) -> Value {
     if vm.heap.wants_collect() { return HOLE }
     let x = if argc == 1 && !listed { vm.stack[at] } else { UNDEF }
-    if x.is_num() && (!x.is_int() || x.as_int() < 0i32 || x.as_int().to_u64() > ARRAY_BLOCK) { return HOLE }
+    if x.is_num() && (!x.is_int() || x.as_int() < 0i32 || x.as_int().to_u64() > ARRAY_BLOCK || !vm.charge_here(steps_behind(x.as_int().to_u64()))) { return HOLE }
     let items = if x.is_num() { Vec.filled(x.as_int().to_u64(), HOLE) } else { vm.stack[at..at + argc].to_vec() }
     vm.heap.add_array(vm.protos.array, move items) catch { _ => HOLE }
 }
@@ -481,7 +488,7 @@ priv fn Vm.quick_items(mut vm: Vm, op: ArrayOp, this: Value, at: u64, argc: u64)
     }
     let .Some(d) = vm.plain_elements(this) else { return HOLE }
     if op is .Push | .Unshift {
-        if !vm.room_here(d, argc) { return HOLE }
+        if !vm.room_here(d, argc) || op == .Unshift && !vm.charge_here(steps_behind(vm.heap.arrays[d].len())) { return HOLE }
         return vm.array_ends(d, at, argc, op) catch { _ => HOLE }
     }
     let len = vm.heap.arrays[d].len()
@@ -501,16 +508,18 @@ priv fn Vm.quick_items(mut vm: Vm, op: ArrayOp, this: Value, at: u64, argc: u64)
             for i in 0..len {
                 let r = quick_equal(x, vm.heap.arrays[d][i])
                 if r == 2u8 { return HOLE }
-                if r == 1u8 { return if op == .Includes { TRUE } else { Value.int(i.to_i32()) } }
+                if r == 1u8 { return if !vm.charge_here(i / 64) { HOLE } else if op == .Includes { TRUE } else { Value.int(i.to_i32()) } }
             }
+            if !vm.charge_here(steps_behind(len)) { return HOLE }
             if op == .Includes { FALSE } else { Value.int(-1i32) }
         }
         .Fill => {
-            if argc != 1 { return HOLE }
+            if argc != 1 || !vm.charge_here(steps_behind(len)) { return HOLE }
             for i in 0..len { vm.heap.arrays[d][i] = x }
             this
         }
         .Reverse => {
+            if !vm.charge_here(steps_behind(len / 2)) { return HOLE }
             for i in 0..len / 2 {
                 let v = vm.heap.arrays[d][i]
                 vm.heap.arrays[d][i] = vm.heap.arrays[d][len - i - 1]
@@ -524,10 +533,11 @@ priv fn Vm.quick_items(mut vm: Vm, op: ArrayOp, this: Value, at: u64, argc: u64)
             let start = quick_bound(x.as_int(), len)
             let take = if argc == 1 { len - start } else if op == .Slice { std.num.max(quick_bound(y.as_int(), len), start) - start }
                 else { std.num.min(std.num.max(y.as_int(), 0i32).to_u64(), len - start) }
+            let add = argc.saturating_sub(2)
+            let moved = if op == .Slice || add == take { 0 } else { len - start - take }
+            if op == .Splice && add > take && !vm.room_here(d, add - take) || len > 64 && !vm.charge_here(steps_behind(take) + steps_behind(moved)) { return HOLE }
             let cut = vm.heap.add_array(vm.protos.array, vm.heap.arrays[d][start..start + take].to_vec()) catch { _ => return HOLE }
             if op == .Slice { return cut }
-            let add = argc.saturating_sub(2)
-            if add > take && !vm.room_here(d, add - take) { return HOLE }
             if add > take { add_holes(mut vm.heap.arrays[d], add - take) }
             if add != take { vm.heap.arrays[d].copy_within(start + add, start + take, len - start - take) }
             for k in 0..add { vm.heap.arrays[d][start + k] = vm.stack[at + 2 + k] }
@@ -572,8 +582,8 @@ priv fn Vm.array_copy_present(mut vm: Vm, result: Value, to: u64, o: Value, from
             Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.heap.arrays[r], end) catch { _ => fail vm.full() }
             let done = 0u64
             while done < end {
-                vm.poll_chunk(done)?
                 let count = std.num.min(end - done, ARRAY_BLOCK)
+                vm.poll_block(done, done + count)?
                 let out = std.mem.take(mut vm.heap.arrays[r])
                 out.items.copy_from_slice(to + done, vm.heap.arrays[d], from + done, count)
                 vm.heap.arrays[r] = move out
@@ -597,8 +607,8 @@ priv fn Vm.array_copy_all(mut vm: Vm, result: Value, to: u64, o: Value, from: u6
     if vm.plain_run(o, from, n) is .Some(d) && vm.plain_run(result, to, n) is .Some(r) {
         let done = 0u64
         while done < n {
-            vm.poll_chunk(to + done)?
             let end = std.num.min(done + ARRAY_BLOCK - (to + done) % ARRAY_BLOCK, n)
+            vm.poll_block(to + done, to + end)?
             let out = std.mem.take(mut vm.heap.arrays[r])
             for k in done..end {
                 let v = vm.heap.arrays[d][from + (if down { n - k - 1 } else { k })]
@@ -624,8 +634,9 @@ priv fn Vm.array_slice(mut vm: Vm, o: Value, start: u64, count: u64) -> Value ne
         let items: Vec<Value> = Vec.with_capacity(count)
         while items.len() < count {
             let done = items.len()
-            vm.poll_chunk(done)?
-            items.items.copy_from_slice(done, vm.heap.arrays[d], start + done, std.num.min(count - done, ARRAY_BLOCK))
+            let n = std.num.min(count - done, ARRAY_BLOCK)
+            vm.poll_block(done, done + n)?
+            items.items.copy_from_slice(done, vm.heap.arrays[d], start + done, n)
         }
         let copy = vm.new_array(move items)?
         vm.root(copy)
@@ -669,8 +680,8 @@ priv fn Vm.array_reverse(mut vm: Vm, o: Value, len: u64, copy: bool) -> Value ne
     if vm.plain_run(o, 0, len) is .Some(d) {
         let lo = 0u64
         while lo < count {
-            vm.poll_chunk(lo)?
             let end = std.num.min(lo + ARRAY_BLOCK, count)
+            vm.poll_block(lo, end)?
             let items = std.mem.take(mut vm.heap.arrays[d])
             for i in lo..end {
                 let v = items[i]
@@ -747,6 +758,9 @@ fn Vm.array_search(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Valu
         // includes also finds a hole as undefined, and NaN.
         let hole = includes && target == UNDEF
         let nan = includes && target.is_num() && target.as_num().is_nan()
+        // Finding out that a comparison costs no steps takes longer than most comparisons.
+        // Making a rope flat does cost steps.
+        let short = target.is_str() && vm.heap.text_len(target) < COMPARED && !vm.heap.is_rope(target)
         for k in 0..count {
             vm.poll_chunk(k)?
             let i = if reverse { start - k } else { start + k }
@@ -754,7 +768,7 @@ fn Vm.array_search(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Valu
             let found = match quick_equal(target, v) {
                 0 => hole && v == HOLE || nan && v.is_num() && v.as_num().is_nan()
                 1 => true
-                _ => vm.strict_eq(target, v)
+                _ => if short && !vm.heap.is_rope(v) { vm.same_text(target, v) } else { vm.strict_op(target, v)? }
             }
             if found { return if includes { TRUE } else { Value.num(i.to_f64()) } }
         }
@@ -765,7 +779,7 @@ fn Vm.array_search(mut vm: Vm, o: Value, len: u64, c: Call, op: ArrayOp) -> Valu
         vm.poll_chunk(k)?
         let i = if reverse { start - k } else { start + k }
         let v = vm.array_get(o, i, !includes)?
-        if v != HOLE && vm.strict_eq(target, v) { return if includes { TRUE } else { Value.num(i.to_f64()) } }
+        if v != HOLE && vm.strict_op(target, v)? { return if includes { TRUE } else { Value.num(i.to_f64()) } }
         if includes && target.is_num() && v.is_num() && num_same(target.as_num(), v.as_num(), true) { return TRUE }
         vm.roots.truncate(mark)
     }
@@ -834,8 +848,7 @@ priv fn Vm.array_to_string(mut vm: Vm, o: Value) -> Value needs { hb.Host } fail
 // piece arrives. A JS conversion can collect, so no Text view survives one.
 priv struct ArrayJoin { bytes: Vec<u8> = [], units: Vec<u16> = [] }
 
-priv fn ArrayJoin.append(mut b: ArrayJoin, t: Text) -> bool {
-    if b.units.len() + b.bytes.len() + t.len() > 1073741823 { return false }
+priv fn ArrayJoin.append(mut b: ArrayJoin, t: Text) {
     match t {
         .Latin1(s) => {
             if b.units.is_empty() { b.bytes.push_bytes(s) } else { append_latin1(mut b.units, s) }
@@ -849,7 +862,12 @@ priv fn ArrayJoin.append(mut b: ArrayJoin, t: Text) -> bool {
             append_units(mut b.units, s)
         }
     }
-    true
+}
+/// Refuse n more units before their memory is taken, as the string made of them would be.
+priv fn Vm.join_room(mut vm: Vm, b: ArrayJoin, n: u64) fails { Stop } {
+    let size = b.bytes.len() + b.units.len() + n
+    if size > MAX_TEXT { fail vm.error(.Internal, "string too long") }
+    if vm.limits.memory_bytes != 0 && size + b.units.len() > vm.limits.memory_bytes { fail vm.full() }
 }
 
 /// What join puts together, for a plain array that holds nothing but strings of at most FLAT_JOIN units, integers, null and
@@ -871,14 +889,16 @@ fn Vm.array_join(mut vm: Vm, o: Value, len: u64, c: Call, locale: bool) -> Value
     let arg = vm.arg(c, 0)
     let between = if arg == UNDEF || locale { vm.new_unit(',')? } else { vm.to_string(arg)? }
     if !locale && len <= POLL_MASK && vm.heap.short_items(o, len, between) is .Some(pieces) {
+        vm.poll_steps(steps_behind(len))?
         return vm.heap.join_short(pieces) catch { _ => fail vm.full() }
     }
     let sep = vm.text(between).to_owned()
     let b = ArrayJoin {}
+    let owed = 0u64
     let mark = vm.roots.len()
     for i in 0..len {
         vm.poll_chunk(i)?
-        if i != 0 && sep.len() != 0 && !b.append(sep) { fail vm.error(.Internal, "string too long") }
+        if i != 0 && sep.len() != 0 { vm.join_room(b, sep.len())?; b.append(sep) }
         let v = vm.array_get(o, i, false)?
         if v != NULL && v != UNDEF {
             if locale {
@@ -889,10 +909,13 @@ fn Vm.array_join(mut vm: Vm, o: Value, len: u64, c: Call, locale: bool) -> Value
                 vm.array_hold(v)
             }
             let s = if v.is_str() { v } else { vm.to_string(v)? }
-            if !b.append(vm.text(s)) { fail vm.error(.Internal, "string too long") }
+            vm.join_room(b, vm.heap.text_len(s))?
+            b.append(vm.text(s))
+            vm.owe(mut owed, vm.heap.text_len(s) + sep.len())?
         }
         vm.roots.truncate(mark)
     }
+    vm.poll_bulk(owed)?
     if b.units.is_empty() { vm.new_text(.Latin1(move b.bytes))? } else { vm.new_text(.Utf16(move b.units))? }
 }
 
@@ -939,8 +962,6 @@ priv fn Vm.array_flat(mut vm: Vm, o: Value, len: u64, c: Call, map: bool) -> Val
     result
 }
 
-priv struct ArraySortKey { ready: bool = false, text: Text = .Latin1([]) }
-
 priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) -> Value needs { hb.Host } fails { Stop } {
     if !copy && len <= 1 { return o }
     let result = if copy { vm.array_new(len)? } else { o }
@@ -977,7 +998,10 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
         }?
     } else {
         let direct = (ints || strings) && vm.sorts_at_once(values.len())
-        if direct { vm.charge(values.len() * 32)? }
+        if direct {
+            vm.charge(values.len() * 32)?
+            vm.poll_bulk(sort_units(values.len()))?
+        }
         if direct && ints { sort_ints(mut values) }
         else if !direct || !vm.sort_strings(mut values)? { vm.sort_as_text(mut values)? }
         if direct { vm.poll()? }
@@ -993,25 +1017,30 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
 /// Whether n elements are few enough to sort without a poll. A host that can cancel must not wait for millions. Poll
 /// after the sort, so that a cancelled one writes nothing.
 fn Vm.sorts_at_once(vm: Vm, n: u64) -> bool { n <= 100_000 || !vm.limits.interruptible }
+/// The units that such a sort of n elements counts as.
+fn sort_units(n: u64) -> u64 { n * (64 - n.leading_zeros()) }
 
 /// The default order for values of any type. Like QuickJS, convert each at most once, when it is first compared.
 priv fn Vm.sort_as_text(mut vm: Vm, mut values: Vec<Value>) needs { hb.Host } fails { Stop } {
     let n = values.len()
-    vm.charge(n * std.mem.size_of<ArraySortKey>())?
-    let keys: Vec<ArraySortKey> = [ArraySortKey {} for _i in 0..n]
+    vm.charge(n * 16)?
+    let keys: Vec<Value> = Vec.filled(n, HOLE)
     let order: Vec<u64> = [i for i in 0..n]
     let comparisons = 0u64
     order.sort_by { a, b =>
         comparisons += 1
         vm.poll_chunk(comparisons)?
         for i in [a, b] {
-            if !keys[i].ready {
+            if keys[i] == HOLE {
                 let s = vm.to_string(values[i])?
-                keys[i].text = vm.text(s).to_owned()
-                keys[i].ready = true
+                vm.root(s)
+                keys[i] = s
             }
         }
-        let d = keys[a].text.cmp(keys[b].text)
+        vm.pay_compare(keys[a], keys[b], false)?
+        let _ = vm.heap.look(keys[a])
+        let _ = vm.heap.look(keys[b])
+        let d = vm.heap.text_order(keys[a], keys[b])
         if d < 0 { std.Ordering.Less } else if d > 0 { .Greater } else { .Equal }
     }?
     let sorted: Vec<Value> = [values[i] for i in order]
@@ -1054,7 +1083,7 @@ fn Vm.sort_strings(mut vm: Vm, mut values: Vec<Value>) -> bool needs { hb.Host }
         let (first, end, same) = runs[runs.len() - 1]
         runs.truncate(runs.len() - 1)
         handled += end - first
-        if handled > POLL_MASK { vm.poll()?; handled = 0 }
+        if handled > POLL_MASK { vm.poll()?; vm.poll_bulk(handled)?; handled = 0 }
         for i in first..end { items[i].0 = vm.heap.texts[items[i].1.to_u64()].key_at(same, wide) }
         let run = items.slice_mut(first, end)
         run.sort()

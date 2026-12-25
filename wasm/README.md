@@ -254,7 +254,7 @@ The list is empty if no name is missing, as after `throw`, or if the engine cann
 
 `checkpointBytes` bounds the record of the calls, which `memoryBytes` does not count. A run whose record gets longer goes on, but nothing can continue it. If it fails, its error has a `warning` instead of a `checkpoint`.
 
-**`timeoutMs` and `steps` end loops, but not a single long operation.** The sandbox checks the time at least every 1,024 steps, and some built-in functions do much work in one step. A hostile script that calls `normalize` on long strings ran for 19 seconds with a limit of one. If you run scripts from people you do not trust, use a low `memoryBytes`, which bounds each operation, and a process or Worker that you can end.
+**`timeoutMs` and `steps` also end a long call of a built-in function.** The sandbox checks the time at least every 1,024 steps, and a built-in takes a step for each 64 characters, elements or properties that it works on. We ran 298 hostile scripts with values of up to 64 MB. The slowest ended 83 ms after its limit. Turning a BigInt of a million bits into text takes longer, 1.6 s here, and nothing can stop it halfway. If you run scripts from people you do not trust, also use a low `memoryBytes`, and a process or Worker that you can end.
 
 ## Keep large IDs exact
 

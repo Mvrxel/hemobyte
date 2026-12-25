@@ -90,14 +90,17 @@ pub fn string_install(mut vm: Vm) fails { Stop } {
     vm.native(p, "localeCompare", 1, STRING_BASE | STR_LOCALE_COMPARE.to_u16())?
 }
 
+/// A piece of a split or replaced string costs as much as looking at this many units.
+priv const STRING_PIECE: u64 = 8
+
 /// Temporary output owns code units, never a heap view across JS calls. Grow wide only once.
 priv struct StringOut { bytes: Vec<u8> = [], units: Vec<u16> = [], limit: u64 }
 @derive(Copy, Eq, Show)
-priv enum StringOverflow { Length, Memory }
+priv enum StringOverflow { Length, Memory, Cancelled }
 
 /// Whether n more units of this many bytes fit. Appending them one at a time would report the same limit.
 priv fn StringOut.room(out: StringOut, n: u64, width: u64) fails { StringOverflow } {
-    let total = out.bytes.len() + out.units.len() + n
+    let total = out.len() + n
     let most = if out.limit == 0 { MAX_TEXT } else { std.num.min(out.limit / width, MAX_TEXT) }
     if total > most { if most == MAX_TEXT { fail .Length } else { fail .Memory } }
 }
@@ -159,6 +162,7 @@ priv fn StringOut.point(mut out: StringOut, cp: u32) fails { StringOverflow } {
     }
 }
 
+priv fn StringOut.len(out: StringOut) -> u64 { out.bytes.len() + out.units.len() }
 priv fn StringOut.finish(move out: StringOut) -> Text {
     if out.units.is_empty() { .Latin1(move out.bytes) } else { .Utf16(move out.units) }
 }
@@ -243,14 +247,19 @@ priv fn string_raw(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop,
     let n = vm.array_len(raw)?
     let out = StringOut { limit: vm.limits.memory_bytes }
     let mark = vm.roots.len()
+    let owed = 0u64
     for i in 0..n {
+        vm.poll_chunk(i)?
+        let before = out.len()
         if i > 0 && i < c.argc.to_u64() { string_append(mut vm, mut out, vm.arg(c, i.to_u32()))? }
         let key = vm.array_index_key(i)?
         let part = vm.get(raw, key)?
         if part.is_obj() { vm.root(part) }
         string_append(mut vm, mut out, part)?
+        vm.owe(mut owed, out.len() - before)?
         vm.roots.truncate(mark)
     }
+    vm.poll_bulk(owed)?
     vm.new_text(out.finish())?
 }
 
@@ -280,21 +289,14 @@ priv fn string_range(op: u8, n: u64, a: f64, b: f64) -> (u64, u64) {
     if op == STR_SUBSTRING && end < start { (end, start) } else { (start, end) }
 }
 
-priv fn string_search(op: u8, s: Text, q: Text, pos: f64) -> Value {
-    let n = s.len()
-    let at = if op == STR_LAST && pos.is_nan() { n } else { string_position(pos, n, false) }
+priv fn string_search_from(op: u8, n: u64, pos: f64) -> u64 { if op == STR_LAST && pos.is_nan() { n } else { string_position(pos, n, false) } }
+
+/// HOLE when it has looked at `work` units and has to go on from `at`. The two that look at one place count nothing.
+priv fn string_search(op: u8, s: Text, q: Text, mut at: u64, mut work: u64) -> Value {
     if op == STR_STARTS { return Value.bool(s.matches(q, at)) }
     if op == STR_ENDS { return Value.bool(q.len() <= at && s.matches(q, at - q.len())) }
-    if op == STR_LAST {
-        if q.len() > n { return Value.int(-1) }
-        let i = std.num.min(at, n - q.len())
-        while !s.matches(q, i) {
-            if i == 0 { return Value.int(-1) }
-            i -= 1
-        }
-        return Value.int(i.to_i32())
-    }
-    let found = s.find(q, at)
+    let found = if op == STR_LAST { s.find_last_part(q, mut at, mut work) } else { s.find_part(q, mut at, mut work) }
+    if found.is_none() && work == 0 { return HOLE }
     if op == STR_INCLUDES { return Value.bool(found.is_some()) }
     if found is .Some(i) { Value.int(i.to_i32()) } else { Value.int(-1) }
 }
@@ -321,6 +323,26 @@ priv fn string_trim(s: Text, op: u8) -> (u64, u64) {
     (start, end)
 }
 
+/// The first place of q in s from `at` on.
+priv fn string_find(mut vm: Vm, s: Value, q: Text, at: u64, mut owed: u64) -> Option<u64> needs { hb.Host } fails { Stop } {
+    // Most texts fit into one block. This counts the same units as find_part.
+    let _ = vm.text(s)
+    let n = vm.heap.text_len(s)
+    let near = q.len() != 0 && at + q.len() <= n && n - at <= BULK
+    let i = if near && vm.heap.flat(s) is .Latin1(x) && q is .Latin1(y) { std.bytes.find(x, at, n, y) } else { n + 1 }
+    if i <= n {
+        vm.owe(mut owed, i - at)?
+        return if i == n { .None } else { .Some(i) }
+    }
+    let at = at
+    loop {
+        let work = BULK
+        let found = vm.text(s).find_part(q, mut at, mut work)
+        vm.owe(mut owed, BULK - work)?
+        if found.is_some() || work > 0 { return found }
+    }
+}
+
 priv fn string_split(mut vm: Vm, s: Value, sep: Value, limit: Value) -> Value needs { hb.Host } fails { Stop } {
     let cap = if limit == UNDEF { std.u32.MAX } else { to_uint32(vm.to_number(limit)?) }
     if sep == UNDEF { return vm.new_array(if cap == 0 { [] } else { [s] })? }
@@ -331,13 +353,16 @@ priv fn string_split(mut vm: Vm, s: Value, sep: Value, limit: Value) -> Value ne
     let n = vm.heap.text_len(s)
     let items: Vec<Value> = []
     let start: u64 = 0
+    let owed: u64 = 0
     while items.len() < cap.to_u64() {
         if q.len() == 0 && start == n { break }
-        let end = if q.len() == 0 { start + 1 } else { vm.text(s).find(q, start) ?? n }
+        let end = if q.len() == 0 { start + 1 } else { string_find(mut vm, s, q, start, mut owed)? ?? n }
         items.push(string_part(mut vm, s, start, end)?)
+        vm.owe(mut owed, STRING_PIECE)?
         if end == n { break }
         start = end + q.len()
     }
+    if n >= 64 { vm.poll_bulk(owed)? }
     vm.new_array(move items)?
 }
 
@@ -371,6 +396,7 @@ priv fn string_pad(mut vm: Vm, s: Value, size: u64, fill: Value, before: bool) -
     }
     if pattern.len() == 0 { return s }
     if size > MAX_TEXT { fail vm.error(.Range, "invalid string length") }
+    vm.poll_bulk(size)?
     let limit = vm.limits.memory_bytes
     let t = string_fill(vm.text(s), pattern, size, before, limit)?
     vm.new_text(move t)?
@@ -407,9 +433,11 @@ priv fn string_replace(mut vm: Vm, s: Value, a: Value, b: Value, all: bool) -> V
     let out = StringOut { limit: vm.limits.memory_bytes }
     let start: u64 = 0
     let next: u64 = 0
+    let owed: u64 = 0
     while next <= n {
-        let .Some(pos) = vm.text(s).find(q, next) else {
-            if next == 0 { return s }
+        let before = out.len()
+        let .Some(pos) = string_find(mut vm, s, q, next, mut owed)? else {
+            if next == 0 { vm.poll_bulk(owed)?; return s }
             break
         }
         out.span(vm.text(s), start, pos)?
@@ -424,11 +452,13 @@ priv fn string_replace(mut vm: Vm, s: Value, a: Value, b: Value, all: bool) -> V
         } else {
             string_substitute(mut out, vm.text(s), pos, start, replacement)?
         }
+        vm.owe(mut owed, out.len() - before + STRING_PIECE)?
         if !all { break }
         // An empty search matches at each boundary, including after the last unit.
         next = if q.len() == 0 { start + 1 } else { start }
     }
     out.span(vm.text(s), start, n)?
+    if n >= 64 { vm.poll_bulk(owed)? }
     vm.new_text(out.finish())?
 }
 
@@ -586,12 +616,14 @@ priv enum GreekAccent { None, Combining, Precomposed }
 /// Use the pinned canonical decomposition of each Greek letter in isolation.
 /// ICU's Greek tailoring preserves the spelling of a tonos or dialytika, so
 /// normalizing the whole string would lose observable composition boundaries.
-priv fn greek_upper(s: Text, limit: u64) -> Text fails { StringOverflow } {
+priv fn greek_upper(s: Text, limit: u64, cancelled: () -> bool) -> Text fails { StringOverflow } {
     let out = StringOut { limit }
+    let next = BULK
     let d = Decomposition { compat: false, limit: 0 }
     let previous = GreekAccent.None
     let i = 0u64
     while i < s.len() {
+        if stops_at(i, mut next, cancelled) { fail .Cancelled }
         let start = i
         let cp = string_point(s, i)
         i += if cp > 0xffff { 2 } else { 1 }
@@ -654,8 +686,11 @@ priv fn case_keeps(s: [u8], upper: bool) -> Option<bool> {
     if upper && wide { .None } else { .Some(changed == 0) }
 }
 
+/// The steps for mapping the case of s, which takes longer where a unit has more than one byte.
+priv fn Heap.case_steps(h: Heap, s: Value) -> u64 { h.text_len(s) / 64 * (if h.flat(s) is .Latin1(_) { 1u64 } else { 8u64 }) }
+
 /// The string s after mapping, itself when nothing changes.
-priv fn string_mapped(mut vm: Vm, s: Value, op: u8, limit: u64) -> Value fails { Stop, StringOverflow } {
+priv fn string_mapped(mut vm: Vm, s: Value, op: u8, limit: u64, cancelled: () -> bool) -> Value fails { Stop, StringOverflow } {
     let _ = vm.text(s)
     let same = match vm.heap.flat(s) { .Latin1(b) => op == STR_TO_WELL || case_keeps(b, op == STR_UPPER) == .Some(true), .Utf16(_) => false }
     if same { return s }
@@ -664,18 +699,18 @@ priv fn string_mapped(mut vm: Vm, s: Value, op: u8, limit: u64) -> Value fails {
         let b = vm.heap.flat(s).unit(0)
         return vm.new_unit(b ^ 32)?
     }
-    let t = string_transform(vm.text(s), op, limit)?
+    let t = string_transform(vm.text(s), op, limit, .Default, cancelled)?
     vm.new_text(move t)?
 }
 
-priv fn string_transform(s: Text, op: u8, limit: u64, locale: CaseLocale = .Default) -> Text fails { StringOverflow } {
+priv fn string_transform(s: Text, op: u8, limit: u64, locale: CaseLocale, cancelled: () -> bool) -> Text fails { StringOverflow } {
     if s is .Latin1(bytes) && locale == .Default && (op == STR_LOWER || op == STR_UPPER) && case_keeps(bytes, op == STR_UPPER) is .Some(_) {
         if limit != 0 && bytes.len() > limit { fail .Memory }
         let out = bytes.view_of().to_vec()
         for b in mut out { b ^= case_bit(b, op == STR_UPPER) }
         return .Latin1(move out)
     }
-    if locale == .Greek && op == STR_UPPER { return greek_upper(s, limit)? }
+    if locale == .Greek && op == STR_UPPER { return greek_upper(s, limit, cancelled)? }
     let soft = CharSet.new()
     if locale == .Lithuanian && op == STR_UPPER {
         if ClassSet.property("Soft_Dotted", .None) is .Some(set) { soft = move set.chars }
@@ -683,7 +718,9 @@ priv fn string_transform(s: Text, op: u8, limit: u64, locale: CaseLocale = .Defa
     let out = StringOut { limit }
     let skip_dot = s.len()
     let i: u64 = 0
+    let next = BULK
     while i < s.len() {
+        if stops_at(i, mut next, cancelled) { fail .Cancelled }
         if i == skip_dot { i += 1; continue }
         let cp = string_point(s, i)
         i += if cp > 0xffff { 2 } else { 1 }
@@ -786,9 +823,12 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
     let s = vm.to_string(c.this)?
     if s != c.this { vm.root(s) }
     if op >= STR_HTML && (op - STR_HTML).to_u64() < STRING_HTML.len() {
+        vm.poll_bulk(vm.heap.text_len(s) + (if a.is_str() { vm.heap.text_len(a) } else { 0u64 }))?
         return string_html(mut vm, (op - STR_HTML).to_u64(), s, a)?
     }
+    if vm.heap.is_rope(s) { vm.poll_bulk(vm.heap.text_len(s))? }
     let limit = vm.limits.memory_bytes
+    let enabled = vm.limits.interruptible
     match op {
         STR_AT | STR_CHAR | STR_CHAR_CODE | STR_POINT => {
             let pos = vm.to_integer(a)?
@@ -798,6 +838,7 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
             let x = vm.to_integer(a)?
             let y = if b == UNDEF { std.f64.INFINITY } else { vm.to_integer(b)? }
             let (from, to) = string_range(op, vm.heap.text_len(s), x, y)
+            vm.poll_steps(byte_steps(to.saturating_sub(from)))?
             string_part(mut vm, s, from, to)?
         }
         STR_INDEX | STR_LAST | STR_INCLUDES | STR_STARTS | STR_ENDS => {
@@ -809,12 +850,20 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
             let pos = if b == UNDEF { if op == STR_ENDS { std.f64.INFINITY } else { std.f64.NAN } } else { vm.to_number(b)? }
             let _ = vm.text(s)
             let _ = vm.text(search)
-            string_search(op, vm.heap.flat(s), vm.heap.flat(search), pos)
+            if op == STR_STARTS || op == STR_ENDS { vm.poll_bulk(vm.heap.text_len(search))? }
+            let at = string_search_from(op, vm.heap.text_len(s), pos)
+            loop {
+                let work = BULK
+                let v = string_search(op, vm.heap.flat(s), vm.heap.flat(search), mut at, mut work)
+                vm.poll_bulk(BULK - work)?
+                if v != HOLE { return v }
+            }
         }
         STR_SPLIT => string_split(mut vm, s, a, b)?
         STR_REPLACE | STR_REPLACE_ALL => string_replace(mut vm, s, a, b, op == STR_REPLACE_ALL)?
         STR_TRIM | STR_TRIM_START | STR_TRIM_END => {
             let (from, to) = string_trim(vm.text(s), op)
+            vm.poll_bulk(from + vm.heap.text_len(s) - to)?
             string_part(mut vm, s, from, to)?
         }
         STR_CONCAT => {
@@ -834,6 +883,7 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
             if n == 0 || count == 1.0 { return s }
             if count == 0.0 { return vm.new_text(.Latin1([]))? }
             if count > (MAX_TEXT / n).to_f64() { fail .Length }
+            vm.poll_bulk(n * count.to_u64())?
             let t = vm.text(s)
             let result = string_fill(t, t, n * count.to_u64(), false, limit)?
             vm.new_text(move result)?
@@ -845,7 +895,8 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
         STR_LOCALE_LOWER | STR_LOCALE_UPPER => {
             let tags = vm.intl_locales(a)?
             let target = if op == STR_LOCALE_LOWER { STR_LOWER } else { STR_UPPER }
-            let t = string_transform(vm.text(s), target, limit, string_case_locale(tags))?
+            vm.poll_bulk(vm.heap.text_len(s), 16)?
+            let t = string_transform(vm.text(s), target, limit, string_case_locale(tags)) { enabled && Host.cancelled() }?
             vm.new_text(move t)?
         }
         STR_NORMALIZE => {
@@ -855,9 +906,9 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
                 let .Some(parsed) = normal_form(vm.text(f)) else { fail vm.error(.Range, "bad normalization form") }
                 form = parsed
             }
-            let t = vm.text(s)
-            if form == .NFC && t is .Latin1(_) { return s }
-            let points = normalized_points(t, form, limit)?
+            if form == .NFC && vm.text(s) is .Latin1(_) { return s }
+            vm.poll_bulk(vm.heap.text_len(s), 32)?
+            let points = normalized_points(vm.text(s), form, limit) { enabled && Host.cancelled() }?
             let out = StringOut { limit }
             for cp in points { out.point(cp)? }
             vm.new_text(out.finish())?
@@ -866,13 +917,18 @@ priv fn string_run(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails
             let other = vm.to_string(a)?
             vm.intl_locale_compare(s, other, b, vm.arg(c, 2))?
         }
-        STR_IS_WELL => Value.bool(string_well_formed(vm.text(s)))
+        STR_IS_WELL => { vm.poll_bulk(vm.heap.text_len(s))?; Value.bool(string_well_formed(vm.text(s))) }
         STR_TO_WELL | STR_UPPER | STR_LOWER => {
-            string_mapped(mut vm, s, op, limit)?
+            let _ = vm.text(s)
+            vm.poll_steps(vm.heap.case_steps(s))?
+            string_mapped(mut vm, s, op, limit) { enabled && Host.cancelled() }?
         }
         _ => fail vm.unsupported("String")
     }
 }
+
+/// How many units quick_text looks at.
+priv const QUICK_WORK: u64 = 8192
 
 /// The result of a native of this file called on a flat string s, when no argument needs a conversion and there is room for
 /// the result. HOLE leaves the call to string_call.
@@ -892,7 +948,12 @@ fn Vm.quick_text(mut vm: Vm, op: u8, s: Value, x: Value, y: Value, argc: u32) ->
     if op <= STR_STARTS {
         if !x.is_str() || vm.heap.is_rope(x) { return HOLE }
         let pos = if y.is_int() { y.as_num() } else if op == STR_ENDS { std.f64.INFINITY } else { std.f64.NAN }
-        return string_search(op, vm.heap.flat(s), vm.heap.flat(x), pos)
+        // string_call asks the host during a longer search.
+        if (op == STR_STARTS || op == STR_ENDS) && vm.heap.text_len(x) >= 64 { return HOLE }
+        let at = string_search_from(op, vm.heap.text_len(s), pos)
+        let work = QUICK_WORK
+        let v = string_search(op, vm.heap.flat(s), vm.heap.flat(x), mut at, mut work)
+        return if v != HOLE && vm.charge_here((QUICK_WORK - work) / 64) { v } else { HOLE }
     }
     // A mapped unit takes at most three of two bytes, in a buffer that can be twice as long.
     if vm.heap.wants_collect() || !vm.heap.fits(vm.heap.text_len(s) * 12 + 256) { return HOLE }
@@ -900,15 +961,21 @@ fn Vm.quick_text(mut vm: Vm, op: u8, s: Value, x: Value, y: Value, argc: u32) ->
         STR_SLICE | STR_SUBSTRING | STR_SUBSTR => {
             if !x.is_int() { return HOLE }
             let (from, to) = string_range(op, vm.heap.text_len(s), x.as_num(), if y.is_int() { y.as_num() } else { std.f64.INFINITY })
+            if !vm.charge_here(byte_steps(to.saturating_sub(from))) { return HOLE }
             string_part(mut vm, s, from, to) catch { _ => HOLE }
         }
         STR_TRIM | STR_TRIM_START | STR_TRIM_END => {
+            let n = vm.heap.text_len(s)
+            if n > QUICK_WORK { return HOLE }
             let (from, to) = string_trim(vm.heap.flat(s), op)
+            if n >= 64 && !vm.charge_here((from + n - to) / 64) { return HOLE }
             string_part(mut vm, s, from, to) catch { _ => HOLE }
         }
         STR_LOWER | STR_UPPER => {
+            let n = vm.heap.text_len(s)
+            if n >= 64 && (n > QUICK_WORK || !vm.charge_here(vm.heap.case_steps(s))) { return HOLE }
             let limit = vm.limits.memory_bytes
-            string_mapped(mut vm, s, op, limit) catch { _ => HOLE }
+            string_mapped(mut vm, s, op, limit) { false } catch { _ => HOLE }
         }
         _ => HOLE
     }
@@ -948,6 +1015,7 @@ pub fn string_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
     string_run(mut vm, index, c) catch {
         StringOverflow.Length => fail vm.error(.Range, "string too long")
         StringOverflow.Memory => fail vm.limit_error(.Internal, "out of memory")
+        StringOverflow.Cancelled => fail vm.cancel_turn()
         _ => ?
     }
 }

@@ -134,6 +134,7 @@ fn Vm.quick_typed(mut vm: Vm, index: u8, this: Value, at: u64, argc: u32) -> Val
             let bits = if width == 8 { bits } else { bits & ((1u64 << (width * 8)) - 1) }
             let same = (vm.heap.element_value(v.kind, bits) catch { _ => return HOLE }).as_num() == x.as_num()
             let n = if same { find_bits(vm.heap.buffers[b].bytes, v.offset, v.length, v.kind, bits) } else { v.length }
+            if !vm.charge_here(if n < v.length { n / 64 } else { steps_behind(n) }) { return HOLE }
             if op == .Includes { Value.bool(n < v.length) } else { Value.int(if n < v.length { n.to_i32() } else { -1i32 }) }
         }
         .Fill | .CopyWithin => {
@@ -141,12 +142,13 @@ fn Vm.quick_typed(mut vm: Vm, index: u8, this: Value, at: u64, argc: u32) -> Val
             // The general call can stop a longer fill between blocks.
             if end - from > (if op == .Fill { TYPED_BLOCK } else { TYPED_MOVE / width }) { return HOLE }
             if op == .Fill {
-                if !x.is_num() || v.kind is .BigInt64 | .BigUint64 { return HOLE }
+                if !x.is_num() || v.kind is .BigInt64 | .BigUint64 || !vm.charge_here(byte_steps((end - from) * width)) { return HOLE }
                 vm.heap.fill_elements(b, v.offset + from * width, end - from, v.kind, number_bits(v.kind, x.as_num()))
                 return this
             }
             let .Some((to, _)) = quick_range(x, UNDEF, v.length) else { return HOLE }
             let n = std.num.min(end - from, v.length - to)
+            if !vm.charge_here(byte_steps(n * width)) { return HOLE }
             vm.heap.move_bytes(b, v.offset + from * width, b, v.offset + to * width, n * width)
             this
         }
@@ -155,6 +157,8 @@ fn Vm.quick_typed(mut vm: Vm, index: u8, this: Value, at: u64, argc: u32) -> Val
             let i = v.kind.typed_index()
             if op == .Slice && (end - from) * width > TYPED_MOVE || vm.heap.wants_collect() || !vm.plain_typed(this, i) { return HOLE }
             if op == .Subarray { return vm.quick_view_of(vm.protos.typed[i], View { buffer: v.buffer, offset: v.offset + from * width, length: end - from, kind: v.kind }) }
+            // Making the zeros counts, too.
+            if !vm.charge_here(2 * byte_steps((end - from) * width)) { return HOLE }
             let out = vm.quick_elements(i, end - from)
             if out != HOLE { vm.heap.move_bytes(b, v.offset + from * width, vm.heap.views[vm.heap.objs[out.id().to_u64()].data.to_u64()].data.to_u64(), 0, (end - from) * width) }
             out
@@ -170,36 +174,38 @@ priv fn Vm.quick_set(mut vm: Vm, d: u64, src: Value, offset: Value) -> Value {
             let .Some(e) = vm.heap.whole_view(src) else { return HOLE }
             let from = vm.heap.views[e]
             if from.length > v.length || skip > v.length - from.length { return HOLE }
-            if vm.heap.copy_elements(e, d, skip) { UNDEF } else { HOLE }
+            if vm.copy_elements(e, d, skip, 0) { UNDEF } else { HOLE }
         }
-        .Array => vm.quick_numbers(d, skip, src)
+        .Array => vm.quick_numbers(d, skip, src, 0)
         _ => HOLE
     }
 }
-/// Copy all of views[from] to place skip of views[to] and up, which has the room. False, having copied nothing that the general
-/// call does not copy again, for the long ones and where that call has to read everything first.
-priv fn Heap.copy_elements(mut h: Heap, from: u64, to: u64, skip: u64) -> bool {
-    let x = h.views[from]
-    let y = h.views[to]
+/// Copy all of views[from] to place skip of views[to] and up, which has the room, and charge for it and `more` steps. False,
+/// having copied nothing that the general call does not copy again, for the long ones and where that call has to read
+/// everything first.
+priv fn Vm.copy_elements(mut vm: Vm, from: u64, to: u64, skip: u64, more: u64) -> bool {
+    let x = vm.heap.views[from]
+    let y = vm.heap.views[to]
     let width = y.kind.width()
     if y.kind.takes_bits(x.kind) {
-        if x.length * width > TYPED_MOVE { return false }
-        h.move_bytes(x.data.to_u64(), x.offset, y.data.to_u64(), y.offset + skip * width, x.length * width)
+        if x.length * width > TYPED_MOVE || !vm.charge_here(byte_steps(x.length * width) + more) { return false }
+        vm.heap.move_bytes(x.data.to_u64(), x.offset, y.data.to_u64(), y.offset + skip * width, x.length * width)
         return true
     }
     if x.data == y.data || x.length > TYPED_BLOCK { return false }
-    for n in 0..x.length { if !h.quick_store(to, skip + n, h.quick_element(from, n)) { return false } }
-    true
+    for n in 0..x.length { if !vm.heap.quick_store(to, skip + n, vm.heap.quick_element(from, n)) { return false } }
+    vm.charge_here(steps_behind(x.length) + more)
 }
-/// Store the elements of an array from place skip of views[d]. The general call repeats this if one is no number.
-priv fn Vm.quick_numbers(mut vm: Vm, d: u64, skip: u64, src: Value) -> Value {
+/// Store the elements of an array from place skip of views[d], and charge for it and `more` steps. The general call repeats
+/// this if one is no number.
+priv fn Vm.quick_numbers(mut vm: Vm, d: u64, skip: u64, src: Value, more: u64) -> Value {
     if !vm.heap.is_dense(src.id()) { return HOLE }
     let items = vm.heap.objs[src.id().to_u64()].data.to_u64()
     let n = vm.heap.arrays[items].len()
     let len = vm.heap.views[d].length
     if n > TYPED_BLOCK || n > len || skip > len - n { return HOLE }
     for k in 0..n { if !vm.heap.quick_store(d, skip + k, vm.heap.arrays[items][k]) { return HOLE } }
-    UNDEF
+    if vm.charge_here(steps_behind(n) + more) { UNDEF } else { HOLE }
 }
 
 /// What `new` makes of the native constructor f of this realm. Its arguments are in stack[at] and up.
@@ -213,7 +219,9 @@ fn Vm.quick_new(mut vm: Vm, f: Value, at: u64, argc: u32) -> Value {
         3 => if id & 255 == 0 { vm.quick_list(at, argc.to_u64(), false) } else { HOLE }
         18 => {
             if id & 255 != 0 || argc != 1 || !vm.stack[at].is_int() || vm.stack[at].as_int() < 0i32 { return HOLE }
-            vm.heap.add_buffer(vm.protos.array_buffer, vm.stack[at].as_int().to_u64(), NO_MAX) catch { _ => HOLE }
+            let n = vm.stack[at].as_int().to_u64()
+            if !vm.charge_here(byte_steps(n)) { return HOLE }
+            vm.heap.add_buffer(vm.protos.array_buffer, n, NO_MAX) catch { _ => HOLE }
         }
         19 => {
             if id & 255 != 0 || argc == 0 || vm.class_of(vm.stack[at]) != .ArrayBuffer { return HOLE }
@@ -228,21 +236,24 @@ priv fn Vm.quick_typed_new(mut vm: Vm, i: u64, at: u64, argc: u32) -> Value {
     let x = vm.stack[at]
     let kind = TYPED_KINDS[i].1
     if vm.heap.wants_collect() { return HOLE }
-    if x.is_int() { return if x.as_int() < 0i32 { HOLE } else { vm.quick_elements(i, x.as_int().to_u64()) } }
+    if x.is_int() { return if x.as_int() < 0i32 || !vm.charge_here(byte_steps(x.as_int().to_u64() * kind.width())) { HOLE } else { vm.quick_elements(i, x.as_int().to_u64()) } }
     match vm.class_of(x) {
         .ArrayBuffer => vm.quick_window(vm.protos.typed[i], kind, at, argc)
         .TypedArray => {
             let .Some(e) = vm.heap.whole_view(x) else { return HOLE }
             // Unlike set, this throws for BigInts and numbers even when there is nothing to copy.
-            if vm.heap.views[e].length * kind.width() > TYPED_MOVE || vm.heap.views[e].length == 0 { return HOLE }
-            let out = vm.quick_elements(i, vm.heap.views[e].length)
-            if out == HOLE || !vm.heap.copy_elements(e, vm.heap.objs[out.id().to_u64()].data.to_u64(), 0) { HOLE } else { out }
+            let n = vm.heap.views[e].length
+            if n * kind.width() > TYPED_MOVE || n == 0 { return HOLE }
+            let out = vm.quick_elements(i, n)
+            if out == HOLE || !vm.copy_elements(e, vm.heap.objs[out.id().to_u64()].data.to_u64(), 0, byte_steps(n * kind.width())) { HOLE } else { out }
         }
         .Array => {
             let .Some(items) = vm.plain_elements(x) else { return HOLE }
-            if vm.heap.arrays[items].len() > TYPED_BLOCK || !vm.hides_literals() { return HOLE }
-            let out = vm.quick_elements(i, vm.heap.arrays[items].len())
-            if out == HOLE || vm.quick_numbers(vm.heap.objs[out.id().to_u64()].data.to_u64(), 0, x) == HOLE { HOLE } else { out }
+            let n = vm.heap.arrays[items].len()
+            if n > TYPED_BLOCK || !vm.hides_literals() { return HOLE }
+            let out = vm.quick_elements(i, n)
+            // The general call takes the elements out of the array first.
+            if out == HOLE || vm.quick_numbers(vm.heap.objs[out.id().to_u64()].data.to_u64(), 0, x, steps_behind(n) + byte_steps(n * kind.width())) == HOLE { HOLE } else { out }
         }
         _ => HOLE
     }
@@ -303,7 +314,7 @@ fn Vm.quick_buffer(mut vm: Vm, index: u8, this: Value, x: Value, y: Value, argc:
     let b = vm.heap.objs[this.id().to_u64()].data.to_u64()
     if vm.heap.buffers[b].detached || vm.heap.buffers[b].immutable || vm.heap.buffers[b].shared { return HOLE }
     let .Some((from, end)) = quick_range(x, y, vm.heap.buffers[b].bytes.len()) else { return HOLE }
-    if end - from > TYPED_MOVE || !vm.plain_typed(this, BUFFER_KIND) { return HOLE }
+    if end - from > TYPED_MOVE || !vm.plain_typed(this, BUFFER_KIND) || !vm.charge_here(2 * byte_steps(end - from)) { return HOLE }
     let out = vm.heap.add_buffer(vm.protos.array_buffer, end - from, NO_MAX) catch { _ => return HOLE }
     vm.heap.move_bytes(b, from, vm.heap.objs[out.id().to_u64()].data.to_u64(), 0, end - from)
     out

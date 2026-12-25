@@ -43,9 +43,9 @@ class StandardModule(unittest.TestCase):
             catch (e) { print(e.name, e.message); }
         '''
         for size in ('4194304', '4096K', '4096k', '4M'):
-            self.check('--steps', '10000', '--memory-limit', size, '-e', source,
+            self.check('--steps', '100000', '--memory-limit', size, '-e', source,
                        out='InternalError out of memory\n')
-        self.check('--memory-limit', '16M', '--steps', '10000', '-e', source, out='8388608\n')
+        self.check('--memory-limit', '16M', '--steps', '100000', '-e', source, out='8388608\n')
         self.check('-e', source, '--memory-limit', '4M', out='InternalError out of memory\n')
         self.check('-e', source, '--', '--memory-limit', '4M', out='8388608\n')
         for arg in ('', '0', '-1', '1MB', '17179869184G', '18446744073709551616'):

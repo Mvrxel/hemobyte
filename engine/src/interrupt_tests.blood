@@ -196,13 +196,13 @@ test "cancel: a bulk prepayment that skips a checkpoint polls before consuming f
 
 test "cancel: JSON bulk charges keep the same exact fuel limit, even across a poll boundary" {
     provide { Watch } {
-        // repeat + parse + one JSON value + 65536 / 64 units.
+        // repeat + parse + one JSON value + 65536 / 64 units twice, since repeat costs as much.
         let src = "JSON.parse(' '.repeat(65536) + '1')"
         for enabled in [false, true] {
             Switch.after(if enabled { std.u32.MAX } else { 0u32 })
-            let short = hb.Vm.new(hb.Limits { steps: 1026, interruptible: enabled })
+            let short = hb.Vm.new(hb.Limits { steps: 2050, interruptible: enabled })
             assert (try eval(mut short, src)) is .Err(.Halted(.Steps)) && !short.cancelled
-            let exact = hb.Vm.new(hb.Limits { steps: 1027, interruptible: enabled })
+            let exact = hb.Vm.new(hb.Limits { steps: 2051, interruptible: enabled })
             assert eval(mut exact, src)? == hb.Value.int(1) && exact.fuel == 0
             if !enabled { assert Switch.polls() == 0 }
         }
@@ -452,5 +452,200 @@ test "cancel: a host can let the jobs and calls of other scripts go on" {
         vm.host_settle(ticket, .Resolve(value))?
         vm.run_jobs()?
         assert eval(mut vm, "seen === 'job reply' && turns > 0 && turns < 50")? == hb.TRUE
+    }
+}
+
+/// The steps that src takes in vm.
+priv fn cost(mut vm: hb.Vm, src: str) -> u64 needs { hb.Host } fails { hb.EvalError } {
+    let _ = eval(mut vm, src)?
+    vm.limits.steps - vm.fuel
+}
+
+const OPERANDS: str = "var L = 'x'.repeat(200000), W = 'Ā'.repeat(200000), B = (1n << 200000n) - 1n, D = '9'.repeat(60000), P = 'a,'.repeat(100000), E = '%41'.repeat(60000), S = ' '.repeat(200000), M = 'x'.repeat(6400), N = 'Ā'.repeat(6400), T = ' '.repeat(6400)"
+
+test "cancel: long work of string, URI and BigInt built-ins costs its steps and stops wherever the host is asked" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true, steps: 1000000000 })
+        Switch.after(std.u32.MAX)
+        let _ = eval(mut vm, OPERANDS)?
+        // 200,000 units are 3,125 steps. The last number is how often the host is asked at least.
+        let cases: [(str, u64, u32); 55] = [
+            ("L.indexOf('y')", 3125, 4), ("L.includes('y')", 3125, 4), ("L.lastIndexOf('y')", 3125, 4), ("W.indexOf('ā')", 3125, 4), ("W.lastIndexOf('ā')", 3125, 4)
+            ("L.startsWith(L)", 3125, 1), ("L.endsWith(L)", 3125, 1)
+            // The interpreter's own calls take care of shorter ones.
+            ("M.indexOf('y')", 100, 0), ("M.lastIndexOf('y')", 100, 0), ("M.startsWith(M)", 100, 0), ("M.toUpperCase()", 100, 0), ("N.toLowerCase()", 800, 0), ("T.trim()", 100, 0)
+            // 199,000 places at which 512 units match, and more in a block with another.
+            ("W.indexOf('Ā'.repeat(1000) + 'y')", 1588000, 1500), ("W.replaceAll('Ā'.repeat(1000) + 'y', '')", 1588000, 1500), ("W.split('Ā'.repeat(1000) + 'y')", 1588000, 1500)
+            // Each of the 100,000 pieces counts as 8 units and what it adds to the output.
+            ("L.split('y')", 3125, 4), ("P.split(',')", 14062, 14), ("P.replaceAll(',', ';')", 17187, 17), ("L.replaceAll('y', '')", 3125, 4), ("P.replaceAll(',', () => ';')", 117187, 110)
+            ("L.toUpperCase()", 3125, 1), ("W.toLowerCase()", 25000, 4), ("W.toLocaleUpperCase('el')", 50000, 4), ("L.toLocaleLowerCase('tr')", 50000, 4)
+            ("W.normalize('NFD')", 100000, 10), ("W.normalize()", 100000, 13), ("S.trim()", 3125, 1), ("L.repeat(2)", 6250, 1), ("'a'.padEnd(200000)", 3125, 1), ("'a'.padStart(200000, 'bc')", 3125, 1)
+            ("L.localeCompare(W)", 52343, 10), ("L.slice(1)", 390, 0), ("L.substring(1, 150000)", 292, 0), ("M.slice(1)", 12, 0), ("W.isWellFormed()", 3125, 1), ("W.toWellFormed()", 25000, 4), ("L.anchor(L)", 6250, 1), ("(L + 'y').at(0)", 3125, 1), ("(L + 'y').charCodeAt(5)", 3125, 1)
+            ("encodeURI(W)", 25000, 4), ("encodeURIComponent(L)", 25000, 4), ("decodeURI(E)", 22496, 3), ("decodeURIComponent(E)", 22496, 3), ("escape(W)", 25000, 4), ("unescape(E)", 22496, 3)
+            // 3,125 words, and 60,000 digits in 3,157 words.
+            ("String(B)", 305175, 1), ("B.toString(16)", 781, 0), ("B.toLocaleString()", 305175, 1), ("B * B", 9536, 1), ("(B * B) / B", 85829, 2), ("BigInt(D)", 38931, 1), ("1n == D", 38931, 1), ("3n ** 100000n", 9536, 1), ("2n ** 100000n", 0, 0)
+        ]
+        let wrong = ""
+        for (src, steps, asked) in cases {
+            Switch.after(std.u32.MAX)
+            let used = cost(mut vm, src)?
+            let polls = Switch.polls()
+            // Each source also has a few instructions and calls of its own.
+            if used < steps || used > steps + steps / 50 + 10 || polls < asked { wrong = "$wrong$src took $used steps and asked $polls times; " }
+            for k in 0..std.num.min(polls, 20) {
+                Switch.after(k * polls / std.num.min(polls, 20))
+                assert (try eval(mut vm, src)) is .Err(.Halted(.Steps)) && vm.cancelled && vm.roots.is_empty()
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+test "steps: built-ins on fewer than 64 units or 100 digits cost no more than their call" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000000 })
+        let bodies = ["s.indexOf('y')", "s.lastIndexOf('y')", "s.split('')", "s.split('x')", "s.replaceAll('x', 'yy')", "s.toUpperCase()", "w.toLowerCase()", "w.toLocaleUpperCase('el')"
+                      "w.normalize('NFD')", "s.trim()", "s.padEnd(63)", "s.localeCompare(s + '')", "encodeURI(w)", "decodeURI(s)", "escape(w)", "(s + '').at(0)", "w.toWellFormed()"
+                      "String(b)", "b * b", "b * b / b", "BigInt(d)", "3n ** 1000n"]
+        let wrong = ""
+        for body in bodies {
+            let f = "(s, w, b, d) => { $body }"
+            let least = cost(mut vm, "($f)('x', 'Ā', 9n, '9')")?
+            let more = cost(mut vm, "($f)('x'.repeat(63), 'Ā'.repeat(63), 2n ** 300n, '9'.repeat(90))")?
+            if more > least + 4 { wrong = "$wrong$body took $more steps instead of $least; " }
+        }
+        assert wrong == ""
+    }
+}
+
+test "steps: long string and BigInt work costs the same wherever the next question to the host is" {
+    provide { Watch } {
+        let src = "var s = 'x'.repeat(5000), w = 'Ā'.repeat(300), b = 2n ** 9000n - 1n; [s.indexOf('y'), s.lastIndexOf('y'), s.toUpperCase(), w.toUpperCase(), (s + ' ').trim(), b * b, b * b / b, String(b)].length"
+        for enabled in [false, true] {
+            Switch.after(std.u32.MAX)
+            let used = 0u64
+            for extra in 0u64..70 {
+                let vm = hb.Vm.new(hb.Limits { interruptible: enabled, steps: 100000 + 15 * extra })
+                let now = cost(mut vm, src)?
+                assert used == 0 || now == used
+                used = now
+            }
+            let exact = hb.Vm.new(hb.Limits { interruptible: enabled, steps: used })
+            assert cost(mut exact, src)? == used
+            let short = hb.Vm.new(hb.Limits { interruptible: enabled, steps: used - 1 })
+            assert (try eval(mut short, src)) is .Err(.Halted(.Steps)) && !short.cancelled
+        }
+        // Also where a collection is due. A lap takes a step and the product of 141 words 19.
+        let vm = hb.Vm.new(hb.Limits { steps: 1000000, memory_bytes: 4000000 })
+        let none = cost(mut vm, "var b = 2n ** 9000n - 1n, n = 0; for (let i = 0; i < n; i++) b * b")?
+        assert cost(mut vm, "n = 5000; for (let i = 0; i < n; i++) b * b")? == none + 5000 * 20 && vm.heap.turns > 1
+    }
+}
+
+const LISTS: str = "var A = Array.from({ length: 200000 }, (_, i) => i), B = A.slice(0, 100000), Q = A.slice(0, 60000), T = new Float64Array(200000), V = new Uint8Array(150000), D = '9'.repeat(200000), C = 'AAAA'.repeat(50000), H = 'ab'.repeat(100000), J = 'c' + D, K = J.slice(0, -1) + '8', N = A.slice(0, 20000), O = Object.fromEntries(N.map(i => ['k' + i, i])), E = Object.entries(O), S = new Set(N), Z = new Set(N.map(i => -1 - i)), R = new ArrayBuffer(8, { maxByteLength: 1600000 }), F = Object.freeze({ ...O }), G = () => 1, X = G.bind(0, ...Q); K.at(0); var Y = eval('() => 1' + ' '.repeat(200000) + '+ 1')"
+
+test "cancel: long work of array, typed array, object and collection built-ins costs its steps and stops wherever the host is asked" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true, steps: 1000000000 })
+        Switch.after(std.u32.MAX)
+        let _ = eval(mut vm, LISTS)?
+        // Reading, writing or filling 200,000 elements are 3,125 steps each. The last number is how often the host is asked at least.
+        let cases: [(str, u64, u32); 94] = [
+            ("A.indexOf(-1)", 3125, 195), ("A.includes(-1)", 3125, 195), ("A.lastIndexOf(-1)", 3125, 195), ("A.slice()", 3125, 195), ("A.concat(1)", 3125, 195), ("A.copyWithin(0, 1)", 3125, 195)
+            ("A.toReversed()", 3125, 195), ("A.with(5, 0)", 3125, 195), ("A.toSpliced(5, 1)", 3125, 195), ("A.reverse()", 1562, 97), ("A.fill(1)", 3125, 195), ("A.join()", 3125 + 6250, 195), ("A.flat()", 3125, 195)
+            ("A.push(A.shift())", 3125, 1), ("A.unshift(A.pop())", 3125, 1), ("A.push(A.splice(0, 1)[0])", 3125, 195), ("A.unshift(1, 2); A.length = 200000", 3125, 1)
+            ("new Array(200000)", 3125, 1), ("var a = []; a.length = 200000", 3125, 1), ("var a = []; Reflect.set(a, 'length', 200000)", 3125, 1), ("var a = []; Object.defineProperty(a, 'length', { value: 200000 })", 3125, 1)
+            ("Array.from(A)", 3125, 195), ("Array.from({ length: 200000 })", 6250, 195), ("[].concat.call([], A, A)", 6250, 390), ("A.slice.call({ length: 200000 })", 3125, 195)
+            // 100,000 elements in 17 rounds. More are sorted by single comparisons, 199,999 for what is in order.
+            ("B.sort()", 26562 + 3125, 100), ("B.toSorted()", 26562 + 3125, 100), ("T.sort()", 3 * 3125, 300)
+            ("T.fill(1)", 3125, 195), ("T.indexOf(5)", 3125, 195), ("T.slice()", 6250, 195), ("T.set(T.subarray(1))", 3125, 195), ("T.set(A)", 3125, 195), ("T.copyWithin(0, 1)", 3125, 195), ("T.with(5, 0)", 6250, 195), ("T.reverse()", 1562, 97)
+            ("T.toReversed()", 6250, 195), ("T.join()", 3125 + 6250, 195), ("new Float64Array(200000)", 3125, 1), ("new Float64Array(T)", 6250, 195), ("new Float32Array(T)", 1562 + 3125, 195), ("new Float64Array(A)", 3 * 3125, 390)
+            ("new ArrayBuffer(1600000)", 3125, 1), ("T.buffer.slice(0)", 6250, 2), ("T.buffer.sliceToImmutable(0)", 6250, 2), ("R.resize(1600000); R.resize(0)", 3125, 1), ("new ArrayBuffer(1600000).transfer(1599999)", 6250, 2)
+            // Text counts by its units, and reading it as bytes four times.
+            ("V.toBase64()", 3125, 1), ("V.toHex()", 4687, 1), ("Uint8Array.fromBase64(C)", 12500, 4), ("Uint8Array.fromHex(H)", 12500, 4), ("new Uint8Array(8).setFromBase64(' '.repeat(200000))", 12500 + 3125, 4), ("RegExp.escape(D)", 12500, 1)
+            ("+D", 3125, 1), ("D == 1", 3125, 1), ("parseInt(D)", 3125, 1), ("parseFloat(D)", 3125, 1), ("O[D + 'x']", 3125, 1), ("D * 1", 3125, 1), ("-D", 3125, 1)
+            // Two strings that are the same up to their last unit.
+            ("J === K", 3125, 1), ("J == K", 3125, 1), ("J != K", 3125, 1), ("J < K", 3125, 1), ("J >= K", 3125, 1), ("J === D", 0, 0), ("J < 'b' + D", 3125, 1), ("Symbol(D).toString()", 3125, 1)
+            // So do the keys of a Map or Set, and texts that a search or sort compares. Those of the numbers in Q have 288,890 units.
+            ("new Map([[J, 1]]).get(K)", 6250, 2), ("[J, K].indexOf(K)", 3125, 1), ("[J, K, 1].sort()", 3125, 1), ("Object.is(J, K)", 3125, 1), ("String.raw({ raw: Q })", 937 + 4513, 58)
+            ("try { Temporal.PlainDate.from(D) } catch { }", 12500, 1), ("try { Intl.getCanonicalLocales(D) } catch { }", 12500, 1), ("new Intl.NumberFormat('en').format(D)", 12500, 1)
+            // The names of 20,000 properties are 312 steps, and so is each loop over them.
+            ("Object.keys(O)", 625, 19), ("Object.getOwnPropertySymbols(O)", 312, 0), ("Object.entries(O)", 625, 19), ("Object.assign({}, O)", 625, 19), ("({ ...O })", 312, 0), ("Object.getOwnPropertyDescriptors(O)", 625, 19), ("Object.isFrozen(F)", 625, 19), ("Object.fromEntries(E)", 312, 19), ("for (var k in O) break", 625, 19)
+            ("new Set(N)", 312, 19), ("S.union(Z)", 625, 38), ("S.intersection(S)", 312, 19), ("S.isDisjointFrom(Z)", 312, 19), ("S.difference(S)", 625, 38)
+            // 60,000 arguments.
+            ("G.apply(0, Q)", 937, 0), ("X()", 937, 0)
+            ("Y.toString()", 3125, 1), ("var w = N.values().windows(10000); for (var i = 0; i < 20; i++) w.next()", 10000 + 19 * 156, 9)
+        ]
+        let wrong = ""
+        for (src, steps, asked) in cases {
+            Switch.after(std.u32.MAX)
+            let used = cost(mut vm, src)?
+            let polls = Switch.polls()
+            // Each source also has a few instructions and calls of its own, and each loop starts with a free unit.
+            if used + 5 < steps || used > steps + steps / 50 + 10 || polls < asked { wrong = "$wrong$src took $used steps and asked $polls times; " }
+            for k in 0..std.num.min(polls, 10) {
+                Switch.after(k * polls / std.num.min(polls, 10))
+                assert (try eval(mut vm, src)) is .Err(.Halted(.Steps)) && vm.cancelled && vm.roots.is_empty()
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+test "steps: the host is asked once in 1,024 steps, whichever of them belong to built-ins" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true, steps: 1000000000 })
+        Switch.after(std.u32.MAX)
+        let wrong = ""
+        for body in ["a.lastIndexOf(-1)", "a.indexOf(-1)", "a.concat(1)", "a.toReversed()", "Object.keys(o)", "+d", "t.fill(1)", "t.reverse()", "m.get(d)", "d === e"] {
+            for n in 1u64..17 {
+                let _ = eval(mut vm, "var n = $n * 64 + 1, a = Array.from({ length: n }, (_, i) => i), t = new Float64Array(a), o = { ...a }, d = '9'.repeat(n * 8), e = d.slice(0, -1) + '8', m = new Map([[d, 1]]); e.at(0)")?
+                Switch.after(std.u32.MAX)
+                let used = cost(mut vm, "for (let i = 0; i < 1000; i++) $body")?
+                if (Switch.polls().to_u64() + 1) * 1024 < used { wrong = "$wrong$body with $n: ${Switch.polls()} times in $used steps; " }
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+test "steps: array, typed array, object and collection built-ins on 1,000 units cost a step for each 64" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000000 })
+        // One pass over 1,000 elements or 8,000 bytes is 15 steps. Comparing so few units is part of the call.
+        let cases: [(str, u64); 50] = [
+            ("a.indexOf(-1)", 15), ("a.indexOf(639)", 9), ("a.includes(-1)", 15), ("a.lastIndexOf(-1)", 15), ("a.slice()", 15), ("a.slice(500)", 7), ("a.splice(0, 1)", 15), ("a.splice(0, 1, 2)", 0), ("a.reverse()", 7), ("a.toReversed()", 15), ("a.shift()", 15), ("a.unshift(1)", 15), ("a.fill(1)", 15), ("a.flat()", 15), ("a.concat(1)", 15), ("a.with(0, 1)", 15)
+            ("Array.from(a)", 15), ("new Array(n)", 15), ("[].length = n", 15), ("(function () { return Array.from(arguments) }).apply(0, a)", 30), ("(function () { return Array.prototype.slice.call(arguments) }).apply(0, a)", 30)
+            ("t.fill(1)", 15), ("t.slice()", 30), ("t.set(a)", 15), ("t.set(u)", 15), ("t.set(b)", 15), ("t.indexOf(5)", 15), ("t.copyWithin(0, 1)", 15), ("t.reverse()", 7), ("new Float64Array(n)", 15), ("new Float64Array(t)", 30), ("new Float32Array(t)", 22), ("new Float64Array(a)", 45), ("t.buffer.slice(0)", 30), ("new ArrayBuffer(8 * n)", 15), ("b.toHex()", 31)
+            ("Object.keys(o)", 30), ("Object.entries(o)", 30), ("({ ...o })", 15), ("new Set(a)", 15), ("s.union(s)", 30), ("+d", 15), ("parseInt(d)", 15), ("m.get(d)", 15), ("m.set(d, 1)", 15), ("[d, e].indexOf(e)", 0)
+            // 10 rounds are 156 steps, and it reads and writes the elements once.
+            ("a.sort()", 186), ("t.sort()", 186), ("a.join()", 15), ("o[d]", 15)
+        ]
+        let wrong = ""
+        for (body, steps) in cases {
+            let f = "(n => { const a = Array.from({ length: n }, (_, i) => i), t = new Float64Array(n), u = new Float64Array(n), b = new Uint8Array(n), o = {}, s = new Set(a), d = '9'.repeat(n), e = d.slice(0, -1) + '8', m = new Map([[e, 1]]); for (const i of a) o['k' + i] = i; return m_ => { if (m_) $body } })"
+            let least = cost(mut vm, "var f = $f(1); f(1)")? - cost(mut vm, "var f = $f(1); f(0)")?
+            let more = cost(mut vm, "var f = $f(1000); f(1)")? - cost(mut vm, "var f = $f(1000); f(0)")?
+            if more != least + steps { wrong = "$wrong$body took $more steps instead of ${least + steps}; " }
+        }
+        assert wrong == ""
+    }
+}
+
+test "steps: array, typed array, object and collection built-ins on fewer than 64 units cost no more than their call" {
+    provide { Watch } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000000 })
+        let bodies = ["a.indexOf(-1)", "a.slice()", "a.splice(0, 1)", "a.reverse()", "a.toReversed()", "a.shift()", "a.unshift(1)", "a.fill(1)", "a.join()", "a.flat()", "a.concat(1)", "a.with(0, 1)", "Array.from(a)", "new Array(n)", "[].length = n"
+                      "t.fill(1)", "t.slice()", "t.set(a)", "t.indexOf(5)", "t.reverse()", "new Float64Array(n)", "new Float32Array(t)", "new Float64Array(a)", "t.buffer.slice(0)", "new Uint8Array(n >> 1).toHex()"
+                      "Object.keys(o)", "Object.entries(o)", "Object.assign({}, o)", "({ ...o })", "Object.freeze(o)", "Object.getOwnPropertyDescriptors(o)"
+                      "new Set(a)", "s.union(s)", "s.intersection(s)", "+d", "parseInt(d)", "o[d]", "(() => 1).apply(0, a)"]
+        let wrong = ""
+        for body in bodies {
+            let f = "(n => { const a = Array.from({ length: n }, (_, i) => i), t = new Float64Array(n), o = { ...a }, s = new Set(a), d = '9'.repeat(n); return m => { if (m) $body } })"
+            let least = cost(mut vm, "var f = $f(1); f(1)")? - cost(mut vm, "var f = $f(1); f(0)")?
+            let more = cost(mut vm, "var f = $f(63); f(1)")? - cost(mut vm, "var f = $f(63); f(0)")?
+            if more > least { wrong = "$wrong$body took $more steps instead of $least; " }
+        }
+        assert wrong == ""
     }
 }

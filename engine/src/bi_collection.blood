@@ -89,10 +89,14 @@ priv fn Vm.collection_property(mut vm: Vm, o: Value, name: str) -> Value needs {
     vm.get(o, k)?
 }
 
+/// Finding a string reads all of it at least once.
+@inline
+priv fn Vm.pay_key(mut vm: Vm, key: Value) needs { hb.Host } fails { Stop } { if key.is_str() { vm.poll_bulk(vm.heap.text_len(key))? } }
+
 /// The constructor calls the actual adder, including a subclass override, unless direct says that this is the built-in
 /// one of a Map or Set. Both reads of a pair may run JS.
 priv fn Vm.collection_add_item(mut vm: Vm, set: bool, result: Value, adder: Value, item: Value, direct: bool) needs { hb.Host } fails { Stop } {
-    if direct && set { vm.collection_store(vm.collection_data(result), item, UNDEF)?; return }
+    if direct && set { vm.pay_key(item)?; vm.collection_store(vm.collection_data(result), item, UNDEF)?; return }
     vm.root(item)
     if set {
         let _ = vm.call(adder, result, [item])?
@@ -103,7 +107,7 @@ priv fn Vm.collection_add_item(mut vm: Vm, set: bool, result: Value, adder: Valu
         vm.root(key)
         let value = vm.heap.dense_item(item.id(), 1)
         if value == HOLE { value = vm.get(item, Key { raw: 0x8000_0001 })? }
-        if direct { vm.collection_store(vm.collection_data(result), key, value)?; return }
+        if direct { vm.pay_key(key)?; vm.collection_store(vm.collection_data(result), key, value)?; return }
         vm.root(value)
         let _ = vm.call(adder, result, [key, value])?
     }
@@ -213,6 +217,7 @@ priv fn Vm.group_item(mut vm: Vm, d: u64, f: Callback, item: Value, index: u64) 
     if index >= 9007199254740991 { fail vm.error(.Type, "too many items") }
     vm.root(item)
     let key = vm.recall(f, UNDEF, [item, Value.count(index)])?
+    vm.pay_key(key)?
     if vm.heap.collection_get(d, key) is .Some(list) {
         let n = vm.heap.length(list.id())
         if n == NO_ID { fail vm.error(.Range, "invalid array length") }
@@ -266,8 +271,9 @@ priv fn Vm.set_like(mut vm: Vm, other: Value) -> SetLike needs { hb.Host } fails
     SetLike { obj: other, size: n, has, keys }
 }
 
-priv fn Vm.copy_set(mut vm: Vm, from: u64, to: u64) fails { Stop } {
+priv fn Vm.copy_set(mut vm: Vm, from: u64, to: u64) needs { hb.Host } fails { Stop } {
     for i in 0..vm.heap.collections[from].entries.len() {
+        vm.poll_chunk(i)?
         let key = vm.heap.collections[from].entries[i].key
         if key != HOLE { vm.collection_store(to, key, UNDEF)? }
     }
@@ -279,7 +285,10 @@ priv fn Vm.set_via_has(mut vm: Vm, source: Value, other: SetLike, op: u8, result
     let d = vm.collection_data(target)
     let it = Iter { target, serial: 0, index: 0, kind: 0 }
     let mark = vm.roots.len()
+    let n = 0u64
     while vm.heap.collections[d].next(mut it) is .Some(e) {
+        vm.poll_chunk(n)?
+        n += 1
         vm.root(e.key)
         let v = vm.call(other.has, other.obj, [e.key])?
         let found = vm.truthy(v)
@@ -299,7 +308,11 @@ priv fn Vm.set_via_keys(mut vm: Vm, d: u64, other: SetLike, op: u8, result: Valu
         if (try vm.copy_set(d, vm.collection_data(result))) is .Err(e) { fail vm.iter_close_throw(it, e) }
     }
     let mark = vm.roots.len()
+    let n = 0u64
     while vm.iter_next(it)? is .Some(k) {
+        vm.pay_key(k)?
+        vm.poll_chunk(n)?
+        n += 1
         let found = op != UNION && op != DIFFERENCE && vm.heap.collection_get(d, k).is_some()
         if (op == DISJOINT && found) || (op == SUPERSET && !found) {
             vm.iter_close(it)?
@@ -344,6 +357,15 @@ fn Heap.quick_collection(mut h: Heap, index: u8, this: Value, key: Value, value:
     let k = if key.is_num() { collection_key(key) } else { key }
     let hash = mixed(k.raw)
     h.quick_at(index, d, this, k, value, h.collections[d].find(k, hash), hash)
+}
+/// The same for a string of 64 units or more, which counts by its units. The general call pays for it, too.
+@inline(never)
+fn Vm.quick_long_key(mut vm: Vm, index: u8, this: Value, key: Value, value: Value) -> Value {
+    let steps = vm.heap.text_len(key) / 64
+    if steps >= vm.fuel & POLL_MASK { return HOLE }
+    let v = vm.heap.quick_collection(index, this, key, value)
+    if v != HOLE { vm.fuel -= steps }
+    v
 }
 /// The same for a key that is a string or BigInt. Text that was lent has to go before anything else is done.
 @inline(never)
@@ -397,6 +419,7 @@ pub fn collection_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host 
     if weak && (op == 1 || op == 12 || (op == 13 && vm.is_callable(arg))) && !vm.is_weak_key(key) {
         fail vm.error(.Type, "invalid value used as ${collection_name(set, weak)} key")
     }
+    if op <= 3 || op >= 11 && op <= 13 { vm.pay_key(key)? }
     match op {
         1 => { vm.collection_store(d, key, if set { UNDEF } else { arg })?; c.this }
         2 => Value.bool(vm.heap.collection_get(d, key).is_some())

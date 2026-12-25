@@ -805,9 +805,50 @@ fn Vm.poll_steps(mut vm: Vm, steps: u64) needs { hb.Host } fails { Stop } {
     vm.fuel -= steps
 }
 
-// Uncharged native loops keep their existing step accounting.
+/// Long work goes on for this many units before it asks the host again.
+const BULK: u64 = (POLL_MASK + 1) * 64
+/// Charge one step for each 64 units that a built-in is about to look at, or `each` steps if a unit takes it longer. Work
+/// on shorter texts is part of the call.
+@inline fn Vm.poll_bulk(mut vm: Vm, units: u64, each: u64 = 1) needs { hb.Host } fails { Stop } {
+    if units >= 64 { vm.poll_steps(units / 64 * each)? }
+}
+/// The same for work in small pieces. The caller charges what is still owed at the end.
+@inline fn Vm.owe(mut vm: Vm, mut owed: u64, units: u64) needs { hb.Host } fails { Stop } {
+    owed += units
+    if owed >= BULK { let all = owed; owed = 0; vm.poll_bulk(all)? }
+}
+/// Charge steps where there is no host to ask. False, with nothing charged, when it is time to ask.
+@inline fn Vm.charge_here(mut vm: Vm, steps: u64) -> bool {
+    if steps == 0 { return true }
+    if steps >= vm.fuel & POLL_MASK { return false }
+    vm.fuel -= steps
+    true
+}
+/// The steps of poll_chunk in a loop over n units.
+fn steps_behind(n: u64) -> u64 { n.saturating_sub(1) / 64 }
+/// poll_chunk for the units from..to at once. Precondition: from < to, and only the first can be a multiple of 1024.
+fn Vm.poll_block(mut vm: Vm, from: u64, to: u64) needs { hb.Host } fails { Stop } {
+    vm.poll_chunk(from)?
+    vm.poll_steps(steps_behind(to) - from / 64)?
+}
+/// The steps for n bytes that are moved or filled at once: 8 of them count as a unit.
+fn byte_steps(n: u64) -> u64 { n / 512 }
+/// Whether work whose steps are paid has to stop. Asks once in BULK units.
+@inline fn stops_at(i: u64, mut next: u64, cancelled: () -> bool) -> bool {
+    if i < next { return false }
+    next = i + BULK
+    cancelled()
+}
+
+/// For loops over single units, of which `done` are behind it: charge one step for each 64 and ask the host after each 1024.
 @inline fn Vm.poll_chunk(mut vm: Vm, done: u64) needs { hb.Host } fails { Stop } {
-    if done != 0 && done & POLL_MASK == 0 { vm.poll()? }
+    if done & 63 == 0 && done != 0 { vm.poll_units(done)? }
+}
+@inline(never)
+priv fn Vm.poll_units(mut vm: Vm, done: u64) needs { hb.Host } fails { Stop } {
+    if vm.fuel == 0 { fail Stop.Halt(.Steps) }
+    if done & POLL_MASK == 0 || vm.fuel & POLL_MASK == 0 { vm.poll()? }
+    vm.fuel -= 1
 }
 
 /// Charge one step, for work a script can repeat without calling or looping, such as running queued jobs.

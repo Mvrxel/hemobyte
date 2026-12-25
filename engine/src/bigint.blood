@@ -40,6 +40,43 @@ priv fn big_compact(move x: std.bigint.BigInt, limbs: u64) -> std.bigint.BigInt 
     if limbs > 4 && big_bytes(x) < limbs * 4 { x.clone() } else { x }
 }
 
+/// The size of a BigInt in words of 64 bits.
+priv fn Heap.big_words(h: Heap, v: Value) -> u64 {
+    if v.is_long() { (h.bigs[v.id().to_u64()].bit_len() + 63) / 64 } else if v.is_tiny() { 1 } else { 4 }
+}
+/// The steps of arithmetic on two BigInts beyond its instruction, about one for each 100 ns. Only operations whose time
+/// grows with both operands have any, from about 2,048 bits on.
+@inline fn Heap.big_steps(h: Heap, op: Op, x: Value, y: Value) -> u64 {
+    if op != .Pow && (x.is_tiny() || y.is_tiny() || !(op is .Mul | .Div | .Rem)) { return 0 }
+    h.long_steps(op, x, y)
+}
+@inline(never)
+priv fn Heap.long_steps(h: Heap, op: Op, x: Value, y: Value) -> u64 {
+    let (a, b) = (h.big_words(x), h.big_words(y))
+    if op == .Mul { return a * b / 1024 }
+    if op != .Pow { return if a > b { (a - b) * b / 128 } else { 0 } }
+    if !y.is_tiny() || y.tiny() <= 0 { return 0 }
+    let bits = a * 64
+    if x.is_tiny() {
+        let m = x.tiny().abs().to_u64()
+        // Of a power of two it is a shift.
+        if m & m.wrapping_sub(1) == 0 { return 0 }
+        bits = 64 - m.leading_zeros()
+    }
+    let words = std.num.min(bits * std.num.min(y.tiny().to_u64(), 1 << 21) / 64, BIG_MAX_LIMBS)
+    words * words / 1024
+}
+/// The steps of big_to_text. Digits of a power of two are read off the words, and others take a division for each word.
+fn Heap.big_text_steps(h: Heap, v: Value, radix: u32) -> u64 {
+    let n = h.big_words(v)
+    if radix & (radix - 1) == 0 { n / 4 } else { n * n / 32 }
+}
+/// The steps of big_parse, which multiplies for each word of decimal digits.
+fn big_parse_steps(t: Text) -> u64 {
+    let n = t.len()
+    if n > 2 && t.unit(0) == '0' && t.unit(1) > '9' { n / 64 } else { (n / 19) * (n / 19) / 256 }
+}
+
 /// StringToBigInt, also for a literal without its separators and `n`. Malformed is a SyntaxError in
 /// BigInt("x"), but only makes 1n == "x" false.
 pub fn big_parse(t: Text) -> std.bigint.BigInt fails { std.Malformed, BigError } {
@@ -250,21 +287,22 @@ fn Heap.long_result(h: Heap, op: Op, x: Value, y: Value) -> std.bigint.BigInt fa
     else if y.is_long() { big_apply(op, h.wide(x).to_big(), h.bigs[y.id().to_u64()])? }
     else { big_apply(op, h.wide(x).to_big(), h.wide(y).to_big())? }
 }
-/// big_result for an arithmetic instruction with this imm, or HOLE if an operand is no BigInt, a collection is due or
-/// something fails. An operand that dies stays in its register, which nobody reads. The result can have its slot.
+/// big_result for an arithmetic instruction with this imm, or HOLE if an operand is no BigInt, a collection is due,
+/// something fails or the work costs steps, which big_here charges. An operand that dies stays in its register, which
+/// nobody reads. The result can have its slot.
 @inline(never)
 fn Heap.big_step(mut h: Heap, op: Op, x: Value, y: Value, dies: i32) -> Value {
     let v = tiny_result(op, x, y)
     if v != HOLE { return v }
     if !x.is_big() || !y.is_big() || op == .Shr || h.wants_collect() { return HOLE }
-    if x.is_long() || y.is_long() { return h.long_step(op, x, y, dies) }
+    if x.is_long() || y.is_long() { return if h.big_steps(op, x, y) == 0 { h.long_step(op, x, y, dies) } else { HOLE } }
     let made = match op {
         .Add => h.wide(x).add(h.wide(y))
         .Sub => h.wide(x).sub(h.wide(y))
         .Mul => h.wide(x).mul(h.wide(y))
         _ => Wide.apply(op, h.wide(x), h.wide(y))
     }
-    let .Some(r) = made else { return h.long_step(op, x, y, dies) }
+    let .Some(r) = made else { return if h.big_steps(op, x, y) == 0 { h.long_step(op, x, y, dies) } else { HOLE } }
     let dying = if dies & LEFT_DIES != 0i32 && x.is_wide() { x } else if dies & RIGHT_DIES != 0i32 { y } else { HOLE }
     if !dying.is_wide() || r.is_i64() { return h.add_wide(r) catch { _ => HOLE } }
     h.wides[dying.id().to_u64()] = r
