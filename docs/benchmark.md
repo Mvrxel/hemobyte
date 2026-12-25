@@ -179,7 +179,7 @@ python3 tools/reuse.py 'qjs=build/reuse/qjs --prepared' 'qjs-ng=build/reuse/qjs-
 
 | Mode | Each run |
 | --- | --- |
-| `fresh` | builds a realm and compiles the task with `hb.AgentRun.start`. Works back to `77d0430`. |
+| `fresh` | copies the realm in the binary and compiles the task with `hb.AgentRun.start`. Works back to `77d0430`. |
 | `prepared` | starts from one `hb.AgentProgram` and frees its buffers. |
 | `reuse` | starts from one `hb.AgentProgram` and hands its buffers to the next run with `program.finish`. |
 
