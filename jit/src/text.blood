@@ -8,19 +8,22 @@ const STR_HIGH: i32 = -196608      // the upper half of a string's slot, 0xfffd0
 /// none, or that the string is a rope.
 /// same: rax and rcx are the ids of two strings. The zero flag says that they are equal, the carry flag that this could not
 /// be decided.
-/// join: rax and rcx are the ids of two strings. Leaves the string of both in rax. The carry flag says that drive must make it.
+/// add: rax and rcx are the operands of an Add. Leaves the string of both in rax. The carry flag says that drive must make it.
+/// join: see text_join.
 /// All keep every register but rax, rcx and rdx.
 @derive(Copy)
-struct TextCode { unit: u64 = 0, same: u64 = 0, join: u64 = 0 }
+struct TextCode { unit: u64 = 0, same: u64 = 0, add: u64 = 0, join: u64 = 0 }
 
 fn text_code(mut a: Asm, l: Layout, at: u64) -> TextCode {
     let unit = a.bytes.len()
     a.text_unit(l)
     let same = a.bytes.len()
     a.text_same(l)
+    let add = a.bytes.len()
+    a.text_add(l)
     let join = a.bytes.len()
     a.text_join(l)
-    TextCode { unit: at + unit, same: at + same, join: at + join }
+    TextCode { unit: at + unit, same: at + same, add: at + add, join: at + join }
 }
 
 /// d = the address of what is known about the string in d.
@@ -133,11 +136,27 @@ priv fn Asm.text_same(mut a: Asm, l: Layout) {
     a.ret()
 }
 
-/// As Heap.join does it, unless that has to collect first or needs memory for units: a short result, or a table that grows.
-priv fn Asm.text_join(mut a: Asm, l: Layout) {
-    let (other, first, second, done) = (a.label(), a.label(), a.label(), a.label())
-    let saved = [RSI, RDI, R8]
+/// x + y as drive does it for two strings, or for a string and an int32. Left to drive: what has to collect first, and what
+/// needs new memory, for a table that grows or for a short text whose slot kept no buffer that fits.
+priv fn Asm.text_add(mut a: Asm, l: Layout) {
+    let (other, first, second, short, flat, done) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    let (number, swapped, ordered) = (a.label(), a.label(), a.label())
+    let saved = [RSI, RDI, R8, R9, R10]
     for r in saved { a.push(r) }
+    a.alu_imm(true, SUB, .R(RSP), DIGITS)
+    a.mov(true, RSI, RAX)
+    a.shift_imm(true, SHR, RSI, 48u8)
+    a.mov(true, RDI, RCX)
+    a.shift_imm(true, SHR, RDI, 48u8)
+    a.mov(false, RAX, RAX)
+    a.mov(false, RCX, RCX)
+    a.imm(R10, 0u64)
+    a.alu_imm(false, CMP, .R(RSI), hb.TAG_STR.to_i32())
+    a.jcc(IF_NE, swapped)
+    a.alu_imm(false, CMP, .R(RDI), hb.TAG_INT.to_i32())
+    a.jcc(IF_E, number)
+    a.alu_imm(false, CMP, .R(RDI), hb.TAG_STR.to_i32())
+    a.jcc(IF_NE, other)
     a.mov(false, RSI, RAX)
     a.mov(false, RDI, RCX)
     a.str_at(l, RSI)
@@ -150,56 +169,334 @@ priv fn Asm.text_join(mut a: Asm, l: Layout) {
     a.jcc(IF_E, first)
     a.alu(false, ADD, RDX, .R(RDI))
     a.alu_imm(false, CMP, .R(RDX), hb.FLAT_JOIN.to_i32())
-    a.jcc(IF_BE, other)
+    a.jcc(IF_BE, short)
     a.alu_imm(false, CMP, .R(RDX), hb.MAX_TEXT.to_i32())
     a.jcc(IF_A, other)
+    // The text must fit even though only the node is charged. It is longer than FLAT_JOIN, so then the node fits too.
+    a.free_str(l, RDX, other)
+    a.alu_imm(true, CMP, .M(field(R8, l.text_units + l.vec_cap)), 0i32)
+    a.jcc(IF_NE, other)
+    a.take_str(l)
+    a.store(false, field(R8, l.str_len), RDX)
+    a.store(false, field(R8, l.str_left), RAX)
+    a.store(false, field(R8, l.str_right), RCX)
+    a.mov(false, RAX, RSI)
+    a.jmp(done)
+
+    // Strings this short are never ropes. Below, the text of rdx units at rsi comes before that of rdi units at r9.
+    a.bind(short)
+    a.alu(false, SUB, RDX, .R(RDI))
+    a.text_at(l, RAX)
+    a.cmp8(field(RAX, l.text_tag), l.latin1)
+    a.jcc(IF_NE, other)
+    a.load(true, RSI, field(RAX, l.text_units + l.vec_ptr))
+    a.text_at(l, RCX)
+    a.cmp8(field(RCX, l.text_tag), l.latin1)
+    a.jcc(IF_NE, other)
+    a.load(true, R9, field(RCX, l.text_units + l.vec_ptr))
+    a.jmp(flat)
+
+    a.bind(swapped)
+    a.alu_imm(false, CMP, .R(RSI), hb.TAG_INT.to_i32())
+    a.jcc(IF_NE, other)
+    a.alu_imm(false, CMP, .R(RDI), hb.TAG_STR.to_i32())
+    a.jcc(IF_NE, other)
+    a.mov(false, R10, RAX)
+    a.mov(false, RAX, RCX)
+    a.mov(false, RCX, R10)
+    a.imm(R10, 1u64)
+    // eax is the string, ecx the number, and r10 says whether the number comes first.
+    a.bind(number)
+    a.mov(false, RDI, RAX)
+    a.str_at(l, RDI)
+    a.load(false, R8, field(RDI, l.str_len))
+    a.alu_imm(false, CMP, .R(R8), hb.FLAT_JOIN.to_i32())
+    a.jcc(IF_A, other)
+    let some = a.label()
+    a.test(false, R8, R8)
+    a.jcc(IF_NE, some)
+    a.alu_imm(false, CMP, .R(RCX), 100i32)       // alone, those below are shared
+    a.jcc(IF_B, other)
+    a.bind(some)
+    a.text_at(l, RAX)
+    a.cmp8(field(RAX, l.text_tag), l.latin1)
+    a.jcc(IF_NE, other)
+    a.load(true, R9, field(RAX, l.text_units + l.vec_ptr))
+    a.lea(RSI, At { base: RSP, disp: DIGITS })
+    a.mov(false, RAX, RCX)
+    a.imm(RDI, 10u64)
+    a.write_digits(.R(RCX))
+    a.lea(RDI, At { base: RSP, disp: DIGITS })
+    a.alu(true, SUB, RDI, .R(RSI))
+    a.mov(true, RDX, RDI)
+    a.mov(true, RDI, R8)
+    a.test(false, R10, R10)
+    a.jcc(IF_NE, ordered)
+    a.mov(true, RAX, RSI)
+    a.mov(true, RSI, R9)
+    a.mov(true, R9, RAX)
+    a.mov(true, RDI, RDX)
+    a.mov(true, RDX, R8)
+    a.bind(ordered)
+
+    // As Heap.buffer and Heap.add_text, with the buffer that the slot of a dead string kept.
+    a.bind(flat)
+    a.lea(R10, At { base: RDX, index: RDI })
+    a.push(RSI)
+    a.push(RDX)
+    let full = a.label()
+    a.take_buffer(l, full)
+    a.pop(RDX)
+    a.pop(RSI)
+    a.copy_bytes()
+    a.mov(true, RSI, R9)
+    a.mov(true, RDX, RDI)
+    a.copy_bytes()
+    a.first_unit(l)
+    a.jmp(done)
+    a.bind(full)
+    a.alu_imm(true, ADD, .R(RSP), 16i32)
+    a.jmp(other)
+
+    a.bind(second)
+    a.mov(false, RAX, RCX)
+    a.bind(first)
+    a.bind(done)
+    a.alu_imm(true, ADD, .R(RSP), DIGITS)
+    a.imm(RCX, hb.TAG_STR << 48u64)
+    a.alu(true, OR, RAX, .R(RCX))      // leaves no carry
+    for i in 0u64..5u64 { a.pop(saved[4u64 - i]) }
+    a.ret()
+    a.bind(other)
+    a.alu_imm(true, ADD, .R(RSP), DIGITS)
+    for i in 0u64..5u64 { a.pop(saved[4u64 - i]) }
+    a.bytes.push(0xf9u8)
+    a.ret()
+}
+const DIGITS: i32 = 16i32       // room for an int32 in decimal
+
+/// Strings and int32s put together, as Heap.join_short does it, for at least two units that fit the buffer of a dead string.
+/// rax is the address of the first one's slot and rcx how many there are. The rest as for add.
+priv fn Asm.text_join(mut a: Asm, l: Layout) {
+    let (other, count, number, wide, next, full, write, digits, copy) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    let saved = [RSI, RDI, R8, R9, R10]
+    for r in saved { a.push(r) }
+    a.alu_imm(true, SUB, .R(RSP), DIGITS)
+    // r10 = how many units there are
+    a.mov(true, R9, RAX)
+    a.mov(false, RDI, RCX)
+    a.imm(R10, 0u64)
+    a.bind(count)
+    a.load(true, RAX, field(R9, 0u32))
+    a.mov(true, RSI, RAX)
+    a.shift_imm(true, SHR, RSI, 48u8)
+    a.alu_imm(false, CMP, .R(RSI), hb.TAG_STR.to_i32())
+    a.jcc(IF_NE, number)
+    a.mov(false, RAX, RAX)
+    a.mov(false, RSI, RAX)
+    a.str_at(l, RSI)
+    a.load(false, RSI, field(RSI, l.str_len))
+    a.alu(true, ADD, R10, .R(RSI))
+    a.alu_imm(true, CMP, .R(R10), hb.FLAT_JOIN.to_i32())      // strings this short are never ropes
+    a.jcc(IF_A, other)
+    a.text_at(l, RAX)
+    a.cmp8(field(RAX, l.text_tag), l.latin1)
+    a.jcc(IF_NE, other)
+    a.jmp(next)
+    a.bind(number)
+    a.alu_imm(false, CMP, .R(RSI), hb.TAG_INT.to_i32())
+    a.jcc(IF_NE, other)
+    a.mov(false, RAX, RAX)
+    let positive = a.label()
+    a.test(false, RAX, RAX)
+    a.jcc(IF_NS, positive)
+    a.unary(false, NEG, RAX)
+    a.alu_imm(true, ADD, .R(R10), 1i32)
+    a.bind(positive)
+    a.imm(RSI, 10u64)
+    a.bind(wide)
+    a.alu_imm(true, ADD, .R(R10), 1i32)
+    a.alu(true, CMP, RAX, .R(RSI))
+    a.jcc(IF_B, next)
+    a.imul_imm(true, RSI, RSI, 10i32)
+    a.jmp(wide)
+    a.bind(next)
+    a.alu_imm(true, ADD, .R(R9), 8i32)
+    a.alu_imm(false, SUB, .R(RDI), 1i32)
+    a.jcc(IF_NE, count)
+    a.alu_imm(true, CMP, .R(R10), 2i32)                       // others are shared
+    a.jcc(IF_B, other)
+
+    a.mov(false, RDI, RCX)
+    a.shift_imm(true, SHL, RCX, 3u8)
+    a.alu(true, SUB, R9, .R(RCX))
+    a.take_buffer(l, other)
+    a.bind(write)
+    a.load(true, RAX, field(R9, 0u32))
+    a.mov(true, RSI, RAX)
+    a.shift_imm(true, SHR, RSI, 48u8)
+    a.alu_imm(false, CMP, .R(RSI), hb.TAG_INT.to_i32())
+    a.jcc(IF_E, digits)
+    a.mov(false, RSI, RAX)
+    a.str_at(l, RSI)
+    a.load(false, RDX, field(RSI, l.str_len))
+    a.mov(false, RSI, RAX)
+    a.text_at(l, RSI)
+    a.load(true, RSI, field(RSI, l.text_units + l.vec_ptr))
+    a.bind(copy)
+    a.copy_bytes()
+    a.alu_imm(true, ADD, .R(R9), 8i32)
+    a.alu_imm(false, SUB, .R(RDI), 1i32)
+    a.jcc(IF_NE, write)
+    a.first_unit(l)
+    a.imm(RCX, hb.TAG_STR << 48u64)
+    a.alu(true, OR, RAX, .R(RCX))      // leaves no carry
+    a.lea(RSP, At { base: RSP, disp: DIGITS })
+    for i in 0u64..5u64 { a.pop(saved[4u64 - i]) }
+    a.ret()
+    a.bind(digits)
+    a.lea(RSI, At { base: RSP, disp: DIGITS })
+    a.mov(false, RAX, RAX)
+    a.push(RDI)
+    a.imm(RDI, 10u64)
+    a.write_digits(.M(field(R9, 0u32)))
+    a.pop(RDI)
+    a.lea(RDX, At { base: RSP, disp: DIGITS })
+    a.alu(true, SUB, RDX, .R(RSI))
+    a.jmp(copy)
+    a.bind(other)
+    a.alu_imm(true, ADD, .R(RSP), DIGITS)
+    for i in 0u64..5u64 { a.pop(saved[4u64 - i]) }
+    a.bytes.push(0xf9u8)
+    a.ret()
+}
+
+/// Write int32 eax in decimal up to rsi, which moves to its first character. `x` holds it too, and edi is 10. Changes rax
+/// and rdx.
+priv fn Asm.write_digits(mut a: Asm, x: Rm) {
+    let (digit, done) = (a.label(), a.label())
+    a.test(false, RAX, RAX)
+    a.jcc(IF_NS, digit)
+    a.unary(false, NEG, RAX)
+    a.bind(digit)
+    a.imm(RDX, 0u64)
+    a.unary(false, DIV, RDI)
+    a.alu_imm(false, ADD, .R(RDX), 48i32)
+    a.alu_imm(true, SUB, .R(RSI), 1i32)
+    a.op(0u8, false, false, 0x88u8, RDX, .M(field(RSI, 0u32)))                     // store one byte
+    a.test(false, RAX, RAX)
+    a.jcc(IF_NE, digit)
+    a.alu_imm(false, CMP, x, 0i32)
+    a.jcc(IF_GE, done)
+    a.alu_imm(true, SUB, .R(RSI), 1i32)
+    a.imm(RDX, 45u64)
+    a.op(0u8, false, false, 0x88u8, RDX, .M(field(RSI, 0u32)))
+    a.bind(done)
+}
+/// As Heap.buffer and Heap.add_text, for r10 units: a flat string in the buffer that the slot of a dead string kept.
+/// ecx = its id, r8 = the address of its buffer. Changes rax, rdx and rsi.
+priv fn Asm.take_buffer(mut a: Asm, l: Layout, full: u32) {
+    let fits = a.label()
+    a.imm(RDX, hb.STR_BYTES)
+    a.free_str(l, RDX, full)
+    a.cmp8(field(R8, l.text_tag), l.latin1)
+    a.jcc(IF_NE, full)
+    a.load(true, RAX, field(R8, l.text_units + l.vec_cap))
+    a.alu(true, CMP, RAX, .R(R10))
+    a.jcc(IF_B, full)
+    a.alu_imm(true, CMP, .R(R10), 24i32)
+    a.jcc(IF_A, fits)
+    a.alu_imm(true, CMP, .R(RAX), 24i32)
+    a.jcc(IF_A, full)
+    a.bind(fits)
+    a.mov(false, RCX, RSI)
+    a.op(0u8, true, false, 0x29u8, RAX, .M(field(VM, l.vm_spare)))                 // the buffer was charged already
+    a.alu_imm(true, ADD, .M(field(VM, l.vm_reused)), 1i32)
+    a.store(true, field(R8, l.text_units + l.vec_len), R10)
+    a.load(true, RAX, field(R8, l.text_units + l.vec_ptr))
+    a.take_str(l)
+    a.store(false, field(R8, l.str_len), R10)
+    a.store_imm(false, field(R8, l.str_left), NO_ID32)
+    a.mov(true, R8, RAX)
+}
+/// eax = the id ecx of a new flat string. r8 is the end of its r10 units. Some versions of the engine keep the first one
+/// beside the length, and others do not read what is there.
+priv fn Asm.first_unit(mut a: Asm, l: Layout) {
+    a.alu(true, SUB, R8, .R(R10))
+    a.load_byte(RDX, field(R8, 0u32))
+    a.mov(false, RAX, RCX)
+    a.str_at(l, RCX)
+    a.store(false, field(RCX, l.str_right), RDX)
+}
+/// rsi = the string slot that Slots.put would take, r8 = the address of its text. Goes to `other` if no slot is free, if a
+/// collection is due, or if n more bytes do not fit.
+priv fn Asm.free_str(mut a: Asm, l: Layout, n: u8, other: u32) {
     a.load(true, RSI, field(VM, l.vm_bytes))
     a.alu(true, CMP, RSI, .M(field(VM, l.vm_collect)))
     a.jcc(IF_AE, other)
     a.cmp8(field(VM, l.vm_stress), 0u8)
     a.jcc(IF_NE, other)
-    // The text must fit even though only the node is charged. It is longer than FLAT_JOIN, so then the node fits too.
-    a.load(true, RDI, field(VM, l.vm_limit))
-    a.alu(true, SUB, RDI, .R(RSI))
+    a.load(true, R8, field(VM, l.vm_limit))
+    a.alu(true, SUB, R8, .R(RSI))
     a.jcc(IF_B, other)
-    a.alu(true, CMP, RDI, .R(RDX))
+    a.alu(true, CMP, R8, .R(n))
     a.jcc(IF_B, other)
-    // As Slots.put, for a free slot whose text has no memory. Drive knows how to use or free it.
-    a.load(true, RDI, field(VM, l.vm_free_strs + l.vec_len))
-    a.alu_imm(true, SUB, .R(RDI), 1i32)
-    a.jcc(IF_B, other)
+    a.load(true, R8, field(VM, l.vm_free_strs + l.vec_len))
+    a.test(true, R8, R8)
+    a.jcc(IF_E, other)
     a.load(true, RSI, field(VM, l.vm_free_strs + l.vec_ptr))
-    a.load(false, RSI, At { base: RSI, index: RDI, scale: 2u8 })
+    a.load(false, RSI, At { base: RSI, index: R8, scale: 2u8, disp: -4i32 })
     a.mov(false, R8, RSI)
     a.text_at(l, R8)
-    a.alu_imm(true, CMP, .M(field(R8, l.text_units + l.vec_cap)), 0i32)
-    a.jcc(IF_NE, other)
-    a.store(true, field(VM, l.vm_free_strs + l.vec_len), RDI)
-    a.mov(false, RDI, RSI)
-    a.load(true, RSI, field(VM, l.vm_str_states + l.vec_ptr))
-    a.load_byte(R8, field(VM, l.vm_color))
-    a.op(0u8, false, false, 0x88u8, R8, .M(At { base: RSI, index: RDI }))      // store one byte
-    a.mov(false, R8, RDI)
+}
+/// Take slot rsi, as Slots.put does, and charge a string without units. r8 = the address of what is known about it, whose
+/// key is set. Changes no other register.
+priv fn Asm.take_str(mut a: Asm, l: Layout) {
+    a.alu_imm(true, SUB, .M(field(VM, l.vm_free_strs + l.vec_len)), 1i32)
+    a.push(RDX)
+    a.load(true, R8, field(VM, l.vm_str_states + l.vec_ptr))
+    a.load_byte(RDX, field(VM, l.vm_color))
+    a.op(0u8, false, false, 0x88u8, RDX, .M(At { base: R8, index: RSI }))          // store one byte
+    a.pop(RDX)
+    a.mov(false, R8, RSI)
     a.str_at(l, R8)
-    a.store(false, field(R8, l.str_len), RDX)
-    a.store(false, field(R8, l.str_left), RAX)
-    a.store(false, field(R8, l.str_right), RCX)
     a.store_imm(false, field(R8, l.str_key), 0i32)
     a.alu_imm(true, ADD, .M(field(VM, l.vm_bytes)), hb.STR_BYTES.to_i32())
-    a.mov(false, RAX, RDI)
-    a.jmp(done)
-    a.bind(second)
-    a.mov(false, RAX, RCX)
-    a.bind(first)
-    a.bind(done)
-    a.imm(RCX, hb.TAG_STR << 48u64)
-    a.alu(true, OR, RAX, .R(RCX))      // leaves no carry
-    for i in 0u64..3u64 { a.pop(saved[2u64 - i]) }
-    a.ret()
-    a.bind(other)
-    for i in 0u64..3u64 { a.pop(saved[2u64 - i]) }
-    a.bytes.push(0xf9u8)
-    a.ret()
+}
+/// Copy rdx bytes from rsi to r8, which ends up behind them. Changes rax, rdx and rsi.
+priv fn Asm.copy_bytes(mut a: Asm) {
+    let (eight, rest, two, one, none) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    let (from, to) = (field(RSI, 0u32), field(R8, 0u32))
+    a.bind(eight)
+    a.alu_imm(false, SUB, .R(RDX), 8i32)
+    a.jcc(IF_B, rest)
+    a.load(true, RAX, from)
+    a.store(true, to, RAX)
+    a.alu_imm(true, ADD, .R(RSI), 8i32)
+    a.alu_imm(true, ADD, .R(R8), 8i32)
+    a.jmp(eight)
+    // The lowest three bits of edx are still those of the length.
+    a.bind(rest)
+    a.test_low(RDX, 4u8)
+    a.jcc(IF_E, two)
+    a.load(false, RAX, from)
+    a.store(false, to, RAX)
+    a.alu_imm(true, ADD, .R(RSI), 4i32)
+    a.alu_imm(true, ADD, .R(R8), 4i32)
+    a.bind(two)
+    a.test_low(RDX, 2u8)
+    a.jcc(IF_E, one)
+    a.op(0u8, false, true, 0xb7u8, RAX, .M(from))
+    a.op(0x66u8, false, false, 0x89u8, RAX, .M(to))
+    a.alu_imm(true, ADD, .R(RSI), 2i32)
+    a.alu_imm(true, ADD, .R(R8), 2i32)
+    a.bind(one)
+    a.test_low(RDX, 1u8)
+    a.jcc(IF_E, none)
+    a.load_byte(RAX, from)
+    a.op(0u8, false, false, 0x88u8, RAX, .M(to))
+    a.alu_imm(true, ADD, .R(R8), 1i32)
+    a.bind(none)
 }
 
 /// Whether r is a constant string or holds a string while this is compiled.
@@ -289,12 +586,20 @@ fn Unit.unit_code(mut u: Unit, i: hb.Ins, pc: u32) {
     u.spend(pc)
     u.int_result(i.a)
 }
-/// r[a] = the string r[b] followed by the string r[c]
-fn Unit.join(mut u: Unit, i: hb.Ins, miss: u32) {
-    u.text(i.b, miss)
-    u.a.alu_imm(false, CMP, .M(slot_high(i.c)), STR_HIGH)
-    u.a.jcc(IF_NE, miss)
-    u.a.load(false, RCX, slot(i.c))
+/// r[a] = r[b] followed by r[c], where at least one is a string
+fn Unit.add_text(mut u: Unit, i: hb.Ins, miss: u32) {
+    u.a.load(true, RAX, slot(i.b))
+    u.a.load(true, RCX, slot(i.c))
+    let to = u.a.outside(u.s.text.add)
+    u.a.call(to)
+    u.a.jcc(IF_B, miss)
+    u.any_result(i.a)
+}
+/// r[a] = the string of the pieces from r[b] on
+fn Unit.join_pieces(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.a.lea(RAX, slot(i.b))
+    u.a.imm(RCX, i.c.to_u64())
     let to = u.a.outside(u.s.text.join)
     u.a.call(to)
     u.a.jcc(IF_B, miss)
