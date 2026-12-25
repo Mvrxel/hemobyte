@@ -933,7 +933,7 @@ static void checkpoints(void) {
     beside.answer = NULL;
     h = shopping(side, grant, &beside, 0);
     a = expect(h, hbc_Kind_Call, "later", "[1]"), b = expect(h, hbc_Kind_Call, "later", "[1]");
-    CHECK(hb_unsend(h, a) && hb_reply(h, b, false, BYTES("7")) && hb_reply(h, expect(h, hbc_Kind_Call, "later", "[3]"), false, BYTES("8")) && hb_cancel(h));
+    CHECK(hb_unsend(h, a) && !hb_reply(h, a, false, BYTES("6")) && hb_reply(h, b, false, BYTES("7")) && hb_reply(h, expect(h, hbc_Kind_Call, "later", "[3]"), false, BYTES("8")) && hb_cancel(h));
     expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
     keep(h, first, sizeof first);
     static const struct { const char *source, *result; bool skip; const char *sends; } later_runs[] = {

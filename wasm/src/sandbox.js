@@ -1,8 +1,6 @@
 // Runs scripts through the C API of hemobyte.wasm. The numbers below are the layouts of examples/c_host/src/abi.blood
 // in 32-bit memory. node.js and worker.js only load the module.
 import { start } from './late.js';
-import { buildOf, pack, SaveError, unpack } from './save.js';
-export { SaveError };
 
 const DONE = 2, FAILED = 3, WAITING = 4, PAUSED = 6;                    // hbc_Kind
 const LATER = 0, RESOLVE = 3, FAIL = 5, STARTED = 6;                    // hbc_AnswerKind
@@ -74,7 +72,6 @@ export class Engine {
     #data = 0;
 
     constructor(module, intl) {
-        this.modules = [module, intl];
         const on = (id, call) => call(this.runs.get(id));
         const { exports, second } = start(module, {
             answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
@@ -158,24 +155,6 @@ export class Engine {
         return [this.#data, this.#room];
     }
 
-    /** Where reserve() has its buffer, and how large it is. */
-    get buffer() { return [this.#data, this.#room]; }
-
-    /** Another instance of the same modules in which nothing ran, with as many of them loaded. */
-    fresh() {
-        const engine = new Engine(...this.modules);
-        if (this.second.loaded) engine.second.load();
-        return engine;
-    }
-
-    /** Take over the memory that an instance of the same modules had. */
-    load({ memory, pages }, buffer) {
-        if (memory > this.size) this.exports.memory.grow((memory - this.size) / 65536);
-        const bytes = new Uint8Array(this.exports.memory.buffer);
-        for (const [at, page] of pages) bytes.set(page, at);
-        [this.#data, this.#room] = buffer;
-    }
-
     /** The text that a function of the module writes. */
     copy(name, ...args) {
         for (;;) {
@@ -220,16 +199,15 @@ export class Run {
     #open = 0;
     #writes = new Set();        // The open calls whose outcome matters after the end of the script,
     #early = new Set();         // and the states of the ones whose tool has not started.
-    #paused = [];               // The open calls whose tool threw a Pause.
+    #paused = false;            // Whether a tool threw a Pause.
     #arrived = [];
     #wake = () => {};
     #stored;                    // A promise while the host's store works.
     #deadline;
     #record;                    // The text of the checkpoint, once the handle is gone.
     #plan;                      // Writes only go into the record, and no tool gets them.
-    #saveBytes;
 
-    constructor(engine, limits, flags, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, checkpoint = '', approve, answers, skip, store, before, after, pausable = false, ...unknown }, plan = false, saveBytes = 0) {
+    constructor(engine, limits, flags, { input, tools = {}, log, signal, timeoutMs = 5000, now, seed, checkpoint = '', approve, answers, skip, store, before, after, ...unknown }, plan = false) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
         this.#tools = toolList(tools);
         if (!(timeoutMs >= 0)) throw new RangeError('timeoutMs must be a positive number');
@@ -238,45 +216,18 @@ export class Run {
         for (const [name, hook] of Object.entries({ store, before, after })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
         if (plan && store) throw new TypeError('a plan comes back as a whole and takes no store');
         this.#plan = plan;
-        this.#saveBytes = saveBytes;
         const decisions = JSON.stringify({ approve, answers, skip });
         if (decisions !== '{}' && !checkpoint) throw new TypeError('approve, answers and skip need the checkpoint that they are about');
         this.#engine = engine;
         this.#limits = limits;
         this.#flags = flags;
-        this.#options = { input, log, signal, now, seed, checkpoint, decisions: decisions === '{}' ? '' : decisions, store, before, after, pausable };
+        this.#options = { input, log, signal, now, seed, checkpoint, decisions: decisions === '{}' ? '' : decisions, store, before, after };
         this.#deadline = performance.now() + timeoutMs;
         this.#id = engine.add(this);
     }
 
     async complete(script) {
         this.start(script);
-        return this.#end();
-    }
-
-    /** Instead of complete(): go on with a saved run. Its paused calls are made again. As before, it is number 1 of its instance. */
-    async resume({ handle, calls, paused, tools, store }) {
-        const engine = this.#engine;
-        this.#grants().forEach((grant, i) => {
-            if (JSON.stringify(grant) !== JSON.stringify(tools[i])) throw new TypeError(`the tool ${grant.name} needs the same read and approve as in the saved run`);
-        });
-        if (store !== !!this.#options.store) throw new TypeError(store ? 'the saved run needs its store' : 'the saved run had no store and cannot get one');
-        this.#handle = BigInt(handle);
-        this.#calls = calls;
-        for (const { call, tool, args, read } of paused) {
-            const state = { started: false };
-            engine.call('hb_resend', this.#handle, call);
-            const work = async () => {
-                await this.#stored;
-                if (this.#failure) throw this.#failure.error;       // The store has not got the call.
-                return this.#work(this.#tools[tool], JSON.parse(args), read, state, args);
-            };
-            this.#wait(work(), { tool, args, read, state }, call);
-        }
-        return this.#end();
-    }
-
-    async #end() {
         try {
             const value = await this.finish();
             // A script can forget to await a call. Its tool still starts before the run ends well.
@@ -299,7 +250,7 @@ export class Run {
 
     start(script) {
         const engine = this.#engine, { input, now = Date.now(), seed = Math.floor(Math.random() * 2 ** 53), checkpoint, decisions, store } = this.#options;
-        const spans = engine.lend(this.wrap(script), json(input), JSON.stringify(this.#grants()), checkpoint, decisions);
+        const spans = engine.lend(this.wrap(script), json(input), JSON.stringify(grants(this.#tools, this.#plan)), checkpoint, decisions);
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         if (spans[3] > this.#limits.jsonBytes) throw new RangeError('the input is longer than jsonBytes');
 
@@ -319,11 +270,6 @@ export class Run {
         view.setBigUint64(context + 72, BigInt(spans[9]), true);
         this.#handle = this.launch(...spans.slice(0, 6), profile, context);
         if (!this.#handle) throw new TypeError('the engine refused the names of the tools or the input');
-    }
-
-    /** What the engine has to know about the tools. */
-    #grants() {
-        return grants(this.#tools, this.#plan);
     }
 
     /** Only read the script, for the names in it. */
@@ -389,9 +335,9 @@ export class Run {
             const work = () => this.#work(this.#tools[tool], values, read, state, args);
             const value = this.#stored ? this.#stored.then(work) : work();
             if (typeof value?.then !== 'function') return reply(RESOLVE, ...this.#lend(value));
-            reply(STARTED, 0, this.#wait(value, { tool, args, read, state }));
+            reply(STARTED, 0, this.#wait(value, read, state));
         } catch (error) {
-            if (error instanceof Pause) return reply(STARTED, 0, this.#wait(Promise.reject(error), { tool, args, read, state }));
+            if (error instanceof Pause) return reply(STARTED, 0, this.#wait(Promise.reject(error), read, state));
             const text = this.#explain(error);
             // If the tool has started, nobody knows whether it did its work. Then the call stays open and nothing more arrives.
             if (text === undefined) state.started ? reply(STARTED, 0, this.#begin(true)) : reply(LATER, 0, 0);
@@ -426,11 +372,11 @@ export class Run {
     }
 
     /** Keep a call open until the promise settles. Returns its number. */
-    #wait(promise, facts, number) {
-        const { read, state } = facts, call = state.call = this.#begin(read || this.#plan, number);
+    #wait(promise, read, state) {
+        const call = state.call = this.#begin(read || this.#plan);
         if (!state.started) this.#early.add(state);
         const arrive = settled => {
-            this.#arrived.push({ call, ...facts, ...settled });
+            this.#arrived.push({ call, state, ...settled });
             this.#wake();
         };
         Promise.resolve(promise).then(value => arrive({ value }), error => arrive({ error, failed: true }));
@@ -438,7 +384,8 @@ export class Run {
     }
 
     /** The number of a call that the script waits for. */
-    #begin(read, call = FIRST_CALL + this.#calls++) {
+    #begin(read) {
+        const call = FIRST_CALL + this.#calls++;
         this.#open++;
         if (!read) this.#writes.add(call);
         return call;
@@ -517,7 +464,7 @@ export class Run {
             }
             if (kind !== WAITING) throw new Error('the engine lost the run');
             if (!this.#arrived.length) {
-                if (this.#paused.length && this.#paused.length === this.#open) throw await this.#pause();
+                if (this.#paused && !this.#open) throw await this.#pause();
                 await this.#arrival();
             }
             if (this.stopped()) {
@@ -531,22 +478,11 @@ export class Run {
         }
     }
 
-    /** Only the paused calls are left. Another run can make them, from the record or with a copy of the memory. */
+    /** Only paused calls are left. The next run makes them again, from the record. */
     async #pause() {
         await this.stored();
         if (this.#failure) this.#stop();
-        const error = new ScriptError('paused', 'a tool paused the run'), engine = this.#engine, { now, store, pausable } = this.#options;
-        if (pausable) try {
-            const save = await pack(buildOf(engine.modules[0]), engine, engine.fresh(), {
-                handle: String(this.#handle), calls: this.#calls, paused: this.#paused, tools: this.#grants(), limits: this.#limits, flags: this.#flags,
-                now, plan: this.#plan, store: !!store, buffer: engine.buffer, second: engine.second.loaded,
-            }, this.#saveBytes);
-            Object.defineProperty(error, 'save', { value: save });
-        } catch (problem) {
-            if (!(problem instanceof SaveError)) throw problem;
-            error.warning = problem.message;
-        }
-        if (error.save || this.#checkpoint() !== null) return error;
+        if (this.#checkpoint() !== null) return new ScriptError('paused', 'a tool paused the run');
         return new ScriptError('checkpoint_limit', 'a tool paused the run, but the record took more than checkpointBytes, so no run can go on from it');
     }
 
@@ -564,7 +500,7 @@ export class Run {
             Object.defineProperty(error, 'checkpoint', { value: checkpoint });
             error.pending = this.#engine.pending(checkpoint);
         } else if (checkpoint === null) {
-            error.warning = `${error.save ? 'Only the save can go on' : 'No run can go on from this one'}: its calls and answers took more than checkpointBytes.`;
+            error.warning = 'No run can go on from this one: its calls and answers took more than checkpointBytes.';
         }
     }
 
@@ -600,15 +536,15 @@ export class Run {
         }
     }
 
-    #reply({ call, tool, args, read, state, value, error, failed }) {
+    #reply({ call, state, value, error, failed }) {
+        this.#open--;
         this.#writes.delete(call);
         this.#early.delete(state);
         if (error instanceof Pause) {
-            this.#paused.push({ call, tool, args, read });
+            this.#paused = true;
             this.#engine.call('hb_unsend', this.#handle, call);
             return;
         }
-        this.#open--;
         try {
             if (!failed) {
                 const now = Math.trunc(this.#options.now ?? Date.now());
@@ -664,15 +600,12 @@ export class Sandbox {
     #intl;
     #limits = {};
     #flags = {};
-    #saveBytes;
     #keepBytes;
     #engine;
 
-    constructor({ module, intl, keepBytes = 64 * 2 ** 20, saveBytes = 16 * 2 ** 20, ...limits } = {}) {
-        if (!(saveBytes >= 0)) throw new RangeError('saveBytes must be a positive number');
+    constructor({ module, intl, keepBytes = 64 * 2 ** 20, ...limits } = {}) {
         this.#module = module;
         this.#intl = intl;
-        this.#saveBytes = saveBytes;
         this.#keepBytes = keepBytes;
         for (const name in FLAGS) {
             const { [name]: value = FLAGS[name][1] } = limits;
@@ -715,26 +648,7 @@ export class Sandbox {
     async #use(options, work, plan) {
         // A tool can start another run. That one waits until the module has left the stack.
         if (this.#engine?.busy) await null;
-        if (options.pausable) buildOf(this.#module);        // Refuses a module without a build before the script runs.
-        // The memory of a run that can be saved must not hold anything of another run.
-        const engine = options.pausable ? new Engine(this.#module, this.#intl) : this.#ready();
-        return this.#finish(new Run(engine, this.#limits, this.#flags, options, plan, this.#saveBytes), work);
-    }
-
-    /** Go on with the `save` of a run that a tool paused. */
-    async resume(save, { tools = {}, log, signal, timeoutMs, store, before, after, ...unknown } = {}) {
-        for (const name in unknown) throw new TypeError(`unknown option ${name}`);
-        const { state, ...image } = await unpack(buildOf(this.#module), save, this.#saveBytes);
-        for (const { name } of state.tools) if (!Object.hasOwn(tools, name)) throw new TypeError(`the saved run needs the tool ${name}`);
-        const engine = new Engine(this.#module, this.#intl);
-        // The save leaves out what loading the second module puts into the memory.
-        if (state.second) engine.second.load();
-        engine.load(image, state.buffer);
-        const options = { tools: Object.fromEntries(state.tools.map(({ name }) => [name, tools[name]])), log, signal, timeoutMs, store, before, after, now: state.now, pausable: true };
-        return this.#finish(new Run(engine, state.limits, state.flags, options, state.plan, this.#saveBytes), run => run.resume(state));
-    }
-
-    async #finish(run, work) {
+        const run = new Run(this.#ready(), this.#limits, this.#flags, options, plan);
         try {
             return await work(run);
         } finally {

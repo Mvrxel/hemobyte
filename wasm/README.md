@@ -121,38 +121,9 @@ return await sandbox.run(script, { input, tools, checkpoint: await db.get(runId)
 
 **The next run makes the paused calls again, with the same arguments. All others return their recorded answers.** The first run waits for its other calls before it ends, so none is lost or made twice. A run can pause any number of times. A script that returns without awaiting the paused call does not pause.
 
+**A paused script goes on through its checkpoint, which runs it from the top.** It computes everything again. That took our test scripts 1 to 5 ms up to their first new call.
+
 **Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. If you only wait until a person agrees, `approve: true` does that without code of yours. Such a run also ends with `paused`, but `error.pending` lists the call, and the next run needs your decision. After a `Pause`, `error.pending` is empty.
-
-### Go on without repeating the script
-
-A run from a checkpoint starts at the top, so it computes everything again. With `pausable: true` the error also has a `save`, which is the memory of the run. `resume` goes on where the script waits:
-
-```js
-const { save, checkpoint } = await sandbox.run(script, { input, tools, pausable: true }).catch(error => error);
-
-// Later:
-try {
-    return await sandbox.resume(save, { tools });
-} catch (error) {
-    if (error.code !== 'other_build') throw error;
-    return await sandbox.run(script, { input, tools, checkpoint });
-}
-```
-
-**Most scripts do not need a save.** Our test scripts reached their first new call after 1 to 5 ms from the checkpoint and after 2 to 10 ms from the save, because the memory has to be unpacked first. A save pays off if a script computes for longer than that before it pauses. After a million turns of a loop, the save took 2 ms and the checkpoint 15.
-
-| | `checkpoint` | `save` |
-|---|---|---|
-| Size for our test scripts | 0.1 to 230 KB of text | 20 to 210 KB, compressed |
-| After an update of this package | still works | `resume` rejects with a `SaveError` with the `code` `other_build` |
-| With a corrected script | works | not possible |
-| What it adds to a run | nothing | 1 ms and 1.2 MB for a WebAssembly instance of its own, and 9 to 40 ms when it pauses |
-
-**Keep both, and go on from one of them, once.** A second time makes all later calls again.
-
-**A save is a secret.** It can still hold a token that the script read and dropped long ago. Store it as you would store the token. Only resume saves that you stored yourself, because whoever writes one decides what the script does with your tools.
-
-`resume` needs every tool that the run had, with the same `read` and `approve`, and a `store` if the run had one. The limits, a fixed `now` and the random numbers stay as they were, but `timeoutMs` starts anew. It takes no `approve` or `answers`: if a call waits for a person, go on from the checkpoint. A save of more than `saveBytes` before compression, 16 MiB by default, is not made. `error.warning` then says so, and the checkpoint is there as always.
 
 ## See what a script uses before it runs
 
@@ -252,7 +223,7 @@ session.close();
 
 A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value.
 
-One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed`, `store` and `pausable`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
+One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed` and `store`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
 
 **A corrected cell sends no write twice.** The error of a cell has a `checkpoint` like that of a run, and the next cell can go on from it. So can one that a tool paused with a `Pause`:
 

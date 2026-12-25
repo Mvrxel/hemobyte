@@ -3,7 +3,7 @@ import standard from '../hemobyte.wasm';
 import second from '../intl.wasm';
 import { Sandbox as Base } from './session.js';
 
-export { Pause, SaveError, ScriptError, ToolError } from './sandbox.js';
+export { Pause, ScriptError, ToolError } from './sandbox.js';
 export { Opaque } from './session.js';
 
 export class Sandbox extends Base {

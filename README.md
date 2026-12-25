@@ -166,7 +166,7 @@ The journal cannot tell what happened inside your tool. If the process dies afte
 | --- | --- |
 | Errors for models | An error suggests a fix. For example, `fs.write is not a function` points to `fs.read` |
 | Hooks | Your code runs before and after each tool call, to ask for approval or to do a dry run: reads are real, and writes wait in a list until you approve them |
-| Saved runs | Saves the state of a paused run when you ask for it |
+| Paused runs | A tool that has no answer yet pauses the run. A later run goes on from the journal |
 | Sessions | Keeps state from one script to the next, in the C and WebAssembly APIs |
 | TypeScript in scripts | An option erases the types and runs the rest. It does not check them |
 

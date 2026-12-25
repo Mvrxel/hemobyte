@@ -153,12 +153,11 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         const tools = { note: text => { sent.push(text); return sent.length }, pay: id => { if (!ready) throw new Pause(); sent.push(id); return id } };
         const session = new Sandbox().session({ tools }), source = 'const first = await note("a"); const paid = await pay(7); [first, paid]';
         const waits = await rejected(session.run(source));
-        same([waits.code, waits.pending, waits.save, sent], ['paused', [], undefined, ['a']]);
+        same([waits.code, waits.pending, sent], ['paused', [], ['a']]);
         same(await session.run('typeof paid'), 'undefined');
         ready = true;
         same(await session.run(source, { checkpoint: waits.checkpoint }), [1, 7]);
         same([await session.run('paid + 1'), sent], [8, ['a', 7]]);
-        await fails(session.run('1', { pausable: true }), { name: 'TypeError', message: /unknown option pausable/ });
     },
 });
 
