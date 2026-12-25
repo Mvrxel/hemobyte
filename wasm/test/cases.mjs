@@ -142,7 +142,7 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         const box = new Sandbox({ steps: 1e5, maxCalls: 3, memoryBytes: 4 * 2 ** 20 }), tools = { tool: () => 1 };
         await fails(box.run('for (;;);'), { name: 'ScriptError', code: 'steps', message: /step limit/, line: 1 });
         await fails(box.run('for (;;) await tool()', { tools }), { name: 'ScriptError', code: 'call_limit' });
-        await fails(box.run('const all = []; for (;;) all.push(new Array(1000).fill(1))'), { name: 'ScriptError', message: /out of memory/ });
+        await fails(box.run('const all = []; for (;;) all.push(new Array(1000).fill(1))'), { name: 'ScriptError', code: 'memory', message: /out of memory/, line: 1 });
         await fails(box.run('await new Promise(() => {})'), { name: 'ScriptError', code: 'stalled' });
         const unlimited = new Sandbox({ steps: 1e12 });
         await fails(unlimited.run('for (;;);', { timeoutMs: 20 }), { name: 'ScriptError', code: 'timeout' });

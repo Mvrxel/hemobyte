@@ -24,6 +24,7 @@ const LIMITS = {
 const EXACT_INTEGERS = 72;                                              // The place of this flag, in bytes.
 const FAILURES = {
     steps: 'step limit reached',
+    memory: 'out of memory',
     call_limit: 'call limit reached',
     stalled: 'the script waits for a promise that nothing will settle',
     timeout: 'time limit reached',

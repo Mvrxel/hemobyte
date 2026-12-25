@@ -21,12 +21,12 @@ Call `blood_thread_enter()` first. Check `blood_last_trap_code()` immediately af
 1. `hb_start` takes UTF-8 module source, a JSON input and a JSON array of tool names. It calls the default export with the input. Zero means the host request failed, and no script ran. A guest error yields a handle with a `Failed` message.
 2. `hb_next` copies a UTF-8 name and a JSON payload into caller-owned buffers. Lengths count bytes, without terminators. If either buffer is too short, neither changes and the message stays queued. Pass `(NULL, 0)` for both buffers to query sizes.
 3. `Call` carries a tool name, an argument array and a session-local call ID. Authorize each request in the host. Use `hb_reply` once with that ID, a rejection flag and a JSON value. For a tool that failed, `hb_fail(run, id, text, len)` rejects with an `Error` that has your message, so `catch (e) { e.message }` works. Replies can arrive in any order. `Waiting` means a reply is needed before more work can run.
-4. `Done` carries the result, or `null` if there is none. `Failed` carries a failure code and a JSON string. The next read returns `Closed`. `hb_cancel` discards a waiting run and queues `Failed` with code `cancelled`. The host still owns any work it dispatched.
+4. `Done` carries the result, or `null` if there is none. `Failed` carries a failure code and a JSON string. The next read returns `Closed`. **The end of a run drops the calls that you have not read yet.** After `log(x); return 1` in a script, `hb_next` gives you `Done` and never the call. To see every call, [answer calls at once](#answer-a-call-at-once). `hb_cancel` discards a waiting run and queues `Failed` with code `cancelled`. The host still owns any work it dispatched.
 5. `hb_release` drops the session, even while waiting. Stale or wrong-thread handles return `Invalid` from `hb_next`, zeroed limits from `hb_effective_limits` and false from reply, cancellation and release. A process can hold 65,535 handles of runs and prepared programs, over all threads, and a WebAssembly instance 1,023. Then every start returns zero until you release one.
 
 Arguments and results are what `JSON.stringify` writes, and the input and replies are what `JSON.parse` returns. An `undefined` argument becomes `null`, and a `Date` its ISO string. No transfer calls guest code, so [a getter or a `toJSON` method raises a `TypeError`](../../docs/agents.md#data-crosses-as-json) in the script.
 
-On `Failed`, branch on the event name. The adapter maps typed run failures to `steps`, `call_limit`, `stalled`, `cancelled` or `script`. The first four carry `""`. `script` covers all other run failures, including unsupported features and data limits. Its JSON string is an untrusted diagnostic. A guest can throw `"step limit exceeded"` and still get `script`.
+On `Failed`, branch on the event name. The adapter maps typed run failures to `steps`, `memory`, `call_limit`, `stalled`, `cancelled` or `script`. The first five carry `""`. `script` covers all other run failures, including unsupported features and data limits. Its JSON string is an untrusted diagnostic. A guest can throw `"step limit exceeded"` and still get `script`. A script can also catch the error of a full heap, and then the run goes on.
 
 `event.line` and `event.column` say where the script threw, counting from one, also after an `await`. For a module map they refer to the module that threw. Both are zero if no place is known, as when the result is not plain data. To let a model repair its script, send back the message, the line and the text of that line.
 
@@ -74,7 +74,7 @@ For source and module maps, use `hb_start_with_context` or `hb_start_task_with_c
 
 `Date` and `Temporal.Now` see the supplied Unix milliseconds until the host changes them. Use `hb_reply_at(run, call, reject, json, len, epoch_ms)` to refresh time before resolving or rejecting a tool call. `hb_reply` keeps the last snapshot. Times outside ±8,640,000,000,000,000 return zero at start or false on reply. A refused reply leaves the clock unchanged and consumes no ticket.
 
-Legacy starts keep epoch 0 and seed 1. `Math.random()` accepts any unsigned 64-bit seed, treating zero as one. For deterministic replay, repeat the seed, timestamps and reply order. Replies never reseed the generator. These snapshots do not drive timers or deadlines.
+**Without `epoch_ms`, `Date` says 1 January 1970.** So do the starts without a context, with seed 1. `Math.random()` accepts any unsigned 64-bit seed, treating zero as one. For deterministic replay, repeat the seed, timestamps and reply order. Replies never reseed the generator. These snapshots do not drive timers or deadlines.
 
 ## Prepare once and run with different inputs
 
@@ -170,7 +170,7 @@ A prepared program copies the limits for every run. `hb_effective_limits` still 
 | `json_bytes` (encoded input or reply) | 64 KiB | 256 MiB |
 | `options.limits.data_bytes` | 8 KiB | 256 MiB |
 | `options.limits.data_nodes` | 1,024 | 16,777,216 |
-| `options.limits.data_depth` | 12 | 64 |
+| `options.limits.data_depth` | 64 | 64 |
 | `options.limits.max_calls` | 32 | 1,000,000 |
 | `options.limits.pending_calls` | 8 | 65,536 |
 | `options.limits.steps` | 100,000 | 1,000,000,000,000 |

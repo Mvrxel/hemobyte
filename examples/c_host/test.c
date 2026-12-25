@@ -154,6 +154,32 @@ static void failed_at(uint64_t h, const char *json, uint32_t line, uint32_t colu
     CHECK(hb_release(h));
 }
 
+/* The heap can be full in a run and while a program is prepared. A script cannot claim it. */
+static void out_of_memory(void) {
+    uint8_t name[6], data[2];
+    uint64_t h = start("export default () => {\n  const all = []; for (;;) all.push(new Array(1000).fill(1))\n}");
+    hbc_Event e = hb_next(h, name, sizeof name, data, sizeof data);
+    CHECK(e.kind == hbc_Kind_Failed && !memcmp(name, "memory", 6) && !memcmp(data, "\"\"", 2) && e.line == 2);
+    CHECK(hb_release(h));
+    h = start("export default () => { throw InternalError('out of memory') }");
+    expect(h, hbc_Kind_Failed, "script", "\"InternalError: out of memory\"");
+    CHECK(hb_release(h));
+    h = start("export default () => { try { const all = []; for (;;) all.push(new Array(1000).fill(1)) } catch { return 1 } }");
+    expect(h, hbc_Kind_Done, "", "1");
+    CHECK(hb_release(h));
+
+    static char task[1 << 16];
+    size_t n = sprintf(task, "{\"entry\":\"a\",\"export\":\"run\",\"modules\":{\"a\":\"export const run = () => [");
+    while (n < 30000) n += sprintf(task + n, "f(%zu),", n);
+    n += sprintf(task + n, "]\"}}");
+    hbc_Profile p = hb_default_profile();
+    p.options.limits.memory_bytes = 200000;
+    hbc_Preparation prep = hb_prepare_task_with_profile((const uint8_t *)task, n, BYTES("[]"), &p);
+    CHECK(!prep.program);
+    expect(prep.failure, hbc_Kind_Failed, "memory", "\"\"");
+    CHECK(hb_release(prep.failure));
+}
+
 /* Where a script failed, and how it sees the failure of a tool. */
 static void failures(void) {
     uint64_t h = start("export default async () => {\n  const rows = await ask();\n  return rows.missing.name\n}");
@@ -296,7 +322,7 @@ static void policy(void) {
     taskmap_RunPolicy p = hb_default_policy();
     CHECK(p.max_calls == 32 && p.pending_calls == 8 && p.steps == 100000);
     CHECK(p.memory_bytes == 16777216 && p.stack_slots == 8192 && p.native_depth == 64);
-    CHECK(p.data_nodes == 1024 && p.data_bytes == 8192 && p.data_depth == 12);
+    CHECK(p.data_nodes == 1024 && p.data_bytes == 8192 && p.data_depth == 64);
 
     /* An imported module would write before the entry function ever runs. */
     const char task[] = "{\"entry\":\"app\",\"export\":\"run\",\"requires\":{\"max_calls\":2},\"modules\":{"
@@ -474,6 +500,28 @@ static void profile_authority(void) {
         CHECK(!hb_start_with_profile(BYTES("export default x=>x"), BYTES("0"), BYTES("[]"), &p));
         --*fields[i];
     }
+}
+
+/* Data of 64 levels goes in, out and through a tool by default. */
+static void deep_data(void) {
+    char json[2][200];
+    for (int i = 0; i < 2; i++) sprintf(json[i], "%.*s0%.*s", 64 + i, "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[", 64 + i,
+                                        "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]");
+    const char src[] = "export default async x => ask(...x)";
+    hbc_Profile p = hb_default_profile();
+    for (int i = 0; i < 2; i++) {
+        uint64_t h = hb_start_with_profile(BYTES(src), (const uint8_t *)json[i], strlen(json[i]), BYTES("[\"ask\"]"), &p);
+        if (i) expect(h, hbc_Kind_Failed, "script", "\"RangeError: data too deep\"");
+        else {
+            CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", json[0]), false, (const uint8_t *)json[0], strlen(json[0])));
+            expect(h, hbc_Kind_Done, "", json[0]);
+        }
+        CHECK(hb_release(h));
+    }
+    taskmap_RunPolicy limits = hb_default_policy();
+    uint64_t h = hb_start_with_policy(BYTES(src), (const uint8_t *)json[0], strlen(json[0]), BYTES("[\"ask\"]"), &limits);
+    expect(h, hbc_Kind_Call, "ask", json[0]);
+    CHECK(hb_release(h));
 }
 
 /* What a host needs to run one script over many calls and one long list. */
@@ -1082,6 +1130,7 @@ int main(void) {
     cancelled_and_stale();
     guest_diagnostics();
     failures();
+    out_of_memory();
     modules();
     required_tools();
     policy();
@@ -1089,6 +1138,7 @@ int main(void) {
     profile_data();
     profile_authority();
     raised_limits();
+    deep_data();
     at_once();
     no_handle_left();
     started();

@@ -39,7 +39,7 @@ class ToolError(Exception):
 
 
 class ScriptError(Exception):
-    """`code` is script, steps, call_limit, stalled or timeout. `line` counts from 1 in the script, or is 0."""
+    """`code` is script, steps, memory, call_limit, stalled or timeout. `line` counts from 1 in the script, or is 0."""
 
     def __init__(self, code, message, line, column):
         super().__init__(f'{message or code} (line {line}, column {column})' if line else message or code)

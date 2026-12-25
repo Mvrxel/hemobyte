@@ -33,7 +33,7 @@ Complete programs: [Node](examples/node.mjs) and a [Worker](examples/worker/inde
 | The script throws, or its source has an error | rejects with a `ScriptError` with `code` `script`, `line` and `column` |
 | A tool throws a `ToolError` | goes on. The script's call rejects with an `Error` that has the same message |
 | A tool throws anything else | rejects with that exception, and the script cannot catch it |
-| The script reaches a limit | rejects with a `ScriptError` with `code` `steps`, `call_limit` or `timeout`, or `script` and `out of memory` |
+| The script reaches a limit | rejects with a `ScriptError` with `code` `steps`, `memory`, `call_limit` or `timeout` |
 | The script waits for a promise that nothing will settle | rejects with a `ScriptError` with `code` `stalled` |
 | `signal` is aborted | rejects with the signal's reason |
 

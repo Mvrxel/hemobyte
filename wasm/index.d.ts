@@ -62,7 +62,7 @@ export class ToolError extends Error {}
 
 /** The script failed or reached a limit. */
 export class ScriptError extends Error {
-    readonly code: 'script' | 'steps' | 'call_limit' | 'stalled' | 'timeout';
+    readonly code: 'script' | 'steps' | 'memory' | 'call_limit' | 'stalled' | 'timeout';
     /** Where, counted from 1, or 0 if that is unknown. */
     readonly line: number;
     readonly column: number;
