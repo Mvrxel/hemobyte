@@ -1,5 +1,5 @@
 /// Only a ticket and owned application data cross the asynchronous boundary.
-/// The VM keeps the promise and both resolving functions alive until completion.
+/// The VM keeps the promise alive until completion. No guest ever gets functions that settle it.
 namespace hb
 
 @derive(Copy, Eq)
@@ -13,8 +13,7 @@ pub enum HostReply { Resolve(Value), Reject(Value) }
 
 @derive(Copy)
 struct PendingCall {
-    promise: Value = UNDEF, resolve: Value = UNDEF, reject: Value = UNDEF
-    gen: u32 = 0, next: u32 = NO_ID
+    promise: Value = UNDEF, gen: u32 = 0, next: u32 = NO_ID
 }
 
 pub fn Vm.pending_count(vm: Vm) -> u32 { vm.heap.pending_count }
@@ -24,7 +23,6 @@ pub fn Vm.pending_count(vm: Vm) -> u32 { vm.heap.pending_count }
 pub fn Vm.host_pending(mut vm: Vm) -> (Value, HostTicket) fails { Stop } {
     if vm.pending_count() >= vm.limits.pending_calls { fail vm.limit_error(.Range, "too many pending host calls") }
     let promise = vm.promise_new()?
-    let (resolve, reject) = vm.promise_pair(promise)?
     let slot = vm.heap.free_pending
     if slot == NO_ID {
         if vm.heap.pending.len() >= NO_ID.to_u64() { fail vm.full() }
@@ -35,7 +33,7 @@ pub fn Vm.host_pending(mut vm: Vm) -> (Value, HostTicket) fails { Stop } {
         vm.heap.free_pending = vm.heap.pending[slot.to_u64()].next
     }
     let gen = vm.heap.pending[slot.to_u64()].gen
-    vm.heap.pending[slot.to_u64()] = PendingCall { promise, resolve, reject, gen }
+    vm.heap.pending[slot.to_u64()] = PendingCall { promise, gen }
     vm.heap.pending_count += 1
     (promise, HostTicket { vm: vm.heap.serial, slot, gen })
 }
@@ -70,11 +68,15 @@ fn Vm.pending_call(vm: Vm, ticket: HostTicket) -> PendingCall fails { TicketErro
 pub fn Vm.host_settle(mut vm: Vm, ticket: HostTicket, reply: HostReply) needs { hb.Host } fails { TicketError, Stop } {
     let s = vm.pending_call(ticket)?
     vm.poll()?
-    let (callback, value) = match reply { .Resolve(x) => (s.resolve, x), .Reject(x) => (s.reject, x) }
-    let mark = vm.roots.len()
-    vm.root(s.promise); vm.root(s.resolve); vm.root(s.reject); vm.root(value)
     vm.heap.release_pending(ticket.slot)
-    let result = try vm.call(callback, UNDEF, [value])
+    let .Resolve(x) = reply else {
+        if reply is .Reject(reason) { vm.promise_settle(s.promise, false, reason) }
+        return
+    }
+    let mark = vm.roots.len()
+    vm.root(s.promise)
+    vm.root(x)
+    let result = try vm.promise_resolve(s.promise, x)
     vm.roots.truncate(mark)
     if result is .Err(stop) {
         if stop is .Halt(_) { vm.cancel_pending() }

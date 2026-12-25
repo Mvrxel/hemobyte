@@ -35,7 +35,7 @@ test "Promise: the resolving pair is spent before a then getter re-enters reject
         assert vm.heap.put_accessor(obj.id(), key, no, UNDEF, PF_CONFIG)?
         let _ = vm.call(yes, UNDEF, [obj])?
         assert vm.promise_status(p) == TRUE && vm.promise_result(p) == obj
-        assert vm.jobs.head == UNDEF
+        assert vm.jobs.head == NO_ID
     }
 }
 
@@ -300,5 +300,121 @@ test "Promise: keyed resolve is read once and hostile synchronous callbacks shar
             reads === 1 && calls === 1 && result.a.reason + result.b.value === 42
         "#
         assert vm.eval(std.bytes.of_str(src), "latch.js", false)? == TRUE
+    }
+}
+
+test "runaway async recursion rejects within a turn, and one deeper than natives nest works" {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits {})
+        let source = r#"
+            globalThis.got = [];
+            async function wait() { await wait(); }
+            async function pass() { return pass(); }
+            async function down(n) { return n && 1 + await down(n - 1); }
+            (async () => {
+                for (const f of [wait, pass]) try { await f(); } catch (e) { got.push(e.name); }
+                got.push(await down(1000));
+            })();
+        "#
+        let _ = vm.eval(std.bytes.of_str(source), "deep", false)?
+        vm.run_jobs()?
+        let got = vm.eval(std.bytes.of_str("got.join() === 'InternalError,InternalError,1000'"), "deep", false)?
+        assert got == TRUE
+    }
+}
+
+/// Random async functions that await, settle and combine shared promises.
+priv const PROMISE_PATHS: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    // A program of async functions that share promises. fast: instructions push the functions' frames, otherwise natives start
+    // them. plain: nobody can tell whether the engine looks up a promise's constructor and then, otherwise it has to.
+    function promises(seed, fast, plain, log) {
+        const r = random(seed), Original = Promise, proto = Promise.prototype, then = proto.then;
+        const pool = [], open = [];
+        let budget = 150, calls = 0;
+        if (!plain) proto.then = function (yes, no) { return then.call(this, yes, no); };
+        const show = v => Array.isArray(v) ? '[' + v.map(show).join() + ']' : v instanceof Original ? 'promise' : v instanceof Error ? v.name + (v.errors ? show(v.errors) : '')
+            : typeof v == 'object' && v ? '{' + Object.entries(v).map(([k, x]) => k + show(x)).join() + '}' : String(v);
+        const call = (f, ...a) => fast ? f(...a) : Reflect.apply(f, undefined, a);
+        const add = p => { pool.push(p); return p; };
+        const some = () => pool.length ? pool[r(pool.length)] : 'none';
+        const value = () => {
+            const n = r(100);
+            switch (r(9)) {
+            case 0: case 1: case 2: return some();
+            case 3: return { then(yes) { log.push('t' + n); yes(n); } };
+            case 4: return { then(yes, no) { log.push('u' + n); if (n > 50) no('no' + n); else throw 'in' + n; } };
+            case 5: return { get then() { log.push('g' + n); if (n > 60) throw 'get' + n; return n; } };
+            case 6: return n > 80 ? Original.reject('r' + n) : Original.resolve(n);
+            default: return n;
+            }
+        };
+        const handler = name => v => {
+            log.push(name + show(v));
+            if (r(6) == 0) throw 'h' + r(100);
+            return value();
+        };
+        const task = async (depth, first = r(12) == 0 ? (() => { throw 'param'; })() : depth) => {
+            const id = calls++;
+            let local = first;
+            for (let i = 2 + r(8); i; i--) {
+                if (--budget < 0) return 'spent';
+                const what = r(16);
+                if (what < 4) { const v = await value(); log.push(id + 'a' + show(v)); local += typeof v == 'number' ? v : 1; }
+                else if (what == 4) { try { log.push(id + 'b' + show(await value())); } catch (e) { log.push(id + 'c' + show(e)); await 0; } finally { log.push(id + 'f' + local); } }
+                else if (what == 5) add(new Original((yes, no) => { open.push(yes, no); }));
+                else if (what < 8 && open.length) open[r(open.length)](value());
+                else if (what == 8) add(Original.resolve(some()).then(handler('y'), r(2) ? handler('n') : undefined));
+                else if (what == 9) add(Original.resolve(some()).finally(r(4) ? () => { log.push('z'); return value(); } : undefined));
+                else if (what == 10) add(Original[['all', 'allSettled', 'any', 'race'][r(4)]]([value(), some(), value()].slice(r(3))));
+                else if (what == 11 && depth < 3) add(call(task, depth + 1));
+                else if (what == 12 && depth < 3) { for (const v of [1, 2]) { try { log.push(id + 'l' + show(await call(task, depth + 1))); if (r(3) == 0) continue; } catch (e) { log.push(id + 'm' + show(e)); if (r(3) == 0) break; } } }
+                else if (what == 13 && r(3) == 0) throw r(2) ? 'thrown' : new RangeError();
+                else if (what == 14 && r(3) == 0) return value();
+                else log.push(id + '-' + local);
+            }
+            return local;
+        };
+        for (let i = 0; i < 6; i++) add(call(task, 0)).then(v => log.push('=' + i + show(v)), e => log.push('!' + i + show(e)));
+        log.push('started');
+        return () => { proto.then = then; };
+    }
+    let logs = [], end = () => {};
+    return (seed, way) => {
+        end();
+        if (way < 4) {
+            const log = [], restore = promises(seed, way % 2 == 1, way > 1, log);
+            end = () => { restore(); logs.push(log.join(' ')); };
+            return true;
+        }
+        const [want, ...got] = logs;
+        logs = [];
+        end = () => {};
+        return got.length === 3 && got.every(log => log === want);
+    };
+})()"#
+
+test "promises and async functions run the same jobs in the same order whether or not JS can observe the lookups" (seed: u64) {
+    provide { hb.JobTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let run = vm.eval(std.bytes.of_str(PROMISE_PATHS), "paths", false)?
+        vm.root(run)
+        for i in 0..4u64 {
+            let n = Value.num(((seed * 4 + i) % 0x1_0000_0000).to_f64())
+            // The last call only compares what the others logged.
+            for way in 0..5i32 {
+                assert vm.call(run, UNDEF, [n, Value.int(way)])? == TRUE
+                assert !vm.pump_jobs(100_000)?.more
+            }
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
     }
 }

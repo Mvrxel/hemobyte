@@ -28,6 +28,7 @@ pub fn promise_install(mut vm: Vm) fails { Stop } {
     vm.native(ctor, "resolve", 1, PROMISE | 1)?
     vm.native(ctor, "reject", 1, PROMISE | 2)?
     vm.native(proto, "then", 2, PROMISE | 3)?
+    if vm.heap.find_own(proto.id(), K_THEN) is .Some(p) { vm.protos.promise_then = p.value }
     vm.native(proto, "catch", 1, PROMISE | 4)?
     vm.native(proto, "finally", 1, PROMISE | 5)?
     vm.native(ctor, "all", 1, PROMISE | 6)?
@@ -41,6 +42,7 @@ pub fn promise_install(mut vm: Vm) fails { Stop } {
     vm.link(ctor, proto)?
     vm.tag(proto, "Promise")?
     let getter = vm.native_value("get [Symbol.species]", 0, PROMISE | 14)?
+    vm.protos.promise_species = getter
     let _ = vm.heap.put_accessor(ctor.id(), K_SPECIES, getter, UNDEF, PF_CONFIG) catch {
         Full {} => fail vm.limit_error(.Internal, "out of memory")
     }
@@ -56,60 +58,113 @@ pub fn promise_install(mut vm: Vm) fails { Stop } {
     vm.async_install(PROMISE | 22)?
 }
 
-/// Class.Promise owns a private vector, not guest-visible properties. Status is UNDEF
-/// while pending, TRUE on fulfillment, FALSE on rejection. After rejection the two
-/// reaction links double as prev/next in the unhandled list until the first handler.
-priv const STATUS: u64 = 0
-priv const RESULT: u64 = 1
-priv const FIRST: u64 = 2
-priv const LAST: u64 = 3
-priv const HANDLED: u64 = 4
+/// What a Class.Promise keeps outside the object, where no guest sees it.
+@derive(Copy, Eq)
+struct PromiseData {
+    status: Value = UNDEF          // TRUE once fulfilled, FALSE once rejected
+    result: Value = UNDEF
+    /// The list of its reactions while it is pending. After that NO_ID, unless it was rejected without a handler: then the
+    /// object ids of the promises before and after it in the list that starts at Jobs.rejected.
+    first: u32 = NO_ID, last: u32 = NO_ID
+    task: u32 = NO_ID              // the entry in Heap.generators of the async function that settles it, once that has waited
+    handled: bool = false
+}
+
+fn Heap.trace_promise(mut h: Heap, d: u64) -> u64 {
+    let p = h.promises[d]
+    h.marks.value(p.result)
+    if p.status == UNDEF { h.mark_reactions(p.first) }
+    else { for id in [p.first, p.last] { if id != NO_ID { h.marks.value(object_value(id)) } } }
+    std.mem.size_of<PromiseData>() + (if p.task == NO_ID { 0u64 } else { h.generators[p.task.to_u64()].heap_bytes() })
+}
+fn Heap.drop_promise(mut h: Heap, d: u64) {
+    if h.promises[d].status == UNDEF { h.drop_reactions(h.promises[d].first) }
+    h.end_task(d)
+    h.promises[d] = PromiseData {}
+}
+@inline priv fn object_value(id: u32) -> Value { Value { raw: (TAG_OBJ << 48u64) | id.to_u64() } }
 
 fn Vm.promise_new(mut vm: Vm) -> Value fails { Stop } {
     vm.promise_with_proto(vm.protos.promise)?
 }
 
 priv fn Vm.promise_with_proto(mut vm: Vm, proto: Value) -> Value fails { Stop } {
-    let p = try { vm.heap.add_array(proto, [UNDEF, UNDEF, UNDEF, UNDEF, FALSE])? }
-        catch { Full {} => fail vm.limit_error(.Internal, "out of memory") }
-    vm.heap.objs[p.id().to_u64()].class = .Promise
+    vm.heap.add_promise(proto) catch { Full {} => fail vm.limit_error(.Internal, "out of memory") }
+}
+fn Heap.add_promise(mut h: Heap, proto: Value) -> Value fails { Full } {
+    let p = h.place(.Promise, proto, next_data(h.promises, h.free_promises), 0u8, std.mem.size_of<PromiseData>())?
+    put_data(mut h.promises, mut h.free_promises, PromiseData {})
     p
 }
 
-fn Vm.promise_status(vm: Vm, p: Value) -> Value { vm.heap.arrays[vm.job_data(p)][STATUS] }
-fn Vm.promise_result(vm: Vm, p: Value) -> Value { vm.heap.arrays[vm.job_data(p)][RESULT] }
+fn Vm.promise_status(vm: Vm, p: Value) -> Value { vm.heap.promises[vm.job_data(p)].status }
+fn Vm.promise_result(vm: Vm, p: Value) -> Value { vm.heap.promises[vm.job_data(p)].result }
+
+/// Where Promise.prototype keeps constructor and then, valid while Heap.proto_epoch stays the same. So is that the
+/// constructor's species getter is the original.
+@derive(Copy)
+struct PromiseSlots { epoch: u32 = NO_ID, ctor: u32 = 0, then: u32 = 0 }
+
+/// Whether v is a promise of the running realm on which nobody can tell if the engine looks up constructor, then or the
+/// species: it has no properties, and those it inherits are the originals.
+fn Vm.plain_promise(mut vm: Vm, v: Value) -> bool {
+    if vm.class_of(v) != .Promise { return false }
+    let o = v.id().to_u64()
+    if !vm.heap.objs[o].slots.is_empty() || vm.heap.shapes[vm.heap.objs[o].shape.to_u64()].proto != vm.protos.promise { return false }
+    if vm.protos.promise_slots.epoch != vm.heap.proto_epoch && !vm.find_promise_slots() { return false }
+    let at = vm.protos.promise_slots
+    let proto = vm.protos.promise.id().to_u64()
+    // Assigning to one of these does not change the epoch.
+    vm.heap.objs[proto].slots[at.ctor.to_u64()] == vm.protos.promise_ctor && vm.heap.objs[proto].slots[at.then.to_u64()] == vm.protos.promise_then
+}
+@inline(never)
+priv fn Vm.find_promise_slots(mut vm: Vm) -> bool {
+    for o in [vm.protos.promise, vm.protos.promise_ctor] {
+        // Without this mark, a change would not show in the epoch.
+        let i = o.id().to_u64()
+        vm.heap.objs[i].flags = vm.heap.objs[i].flags | OF_PROTO
+    }
+    let .Some(ctor) = vm.heap.find_own(vm.protos.promise.id(), K_CONSTRUCTOR) else { return false }
+    let .Some(then) = vm.heap.find_own(vm.protos.promise.id(), K_THEN) else { return false }
+    let .Some(species) = vm.heap.find_own(vm.protos.promise_ctor.id(), K_SPECIES) else { return false }
+    if species.flags & PF_ACCESSOR == 0 || vm.heap.pairs[species.value.id().to_u64()].0 != vm.protos.promise_species { return false }
+    vm.protos.promise_slots = PromiseSlots { epoch: vm.heap.proto_epoch, ctor: ctor.slot, then: then.slot }
+    true
+}
 
 fn Vm.promise_handled(mut vm: Vm, p: Value) {
     let d = vm.job_data(p)
-    if vm.heap.arrays[d][HANDLED] == TRUE { return }
-    vm.heap.arrays[d][HANDLED] = TRUE
-    if vm.heap.arrays[d][STATUS] != FALSE { return }
-    let prev = vm.heap.arrays[d][FIRST]
-    let next = vm.heap.arrays[d][LAST]
-    if prev == UNDEF { vm.jobs.rejected = next }
-    else { let i = vm.job_data(prev); vm.heap.arrays[i][LAST] = next }
-    if next == UNDEF { vm.jobs.last_rejected = prev }
-    else { let i = vm.job_data(next); vm.heap.arrays[i][FIRST] = prev }
-    vm.heap.arrays[d][FIRST] = UNDEF
-    vm.heap.arrays[d][LAST] = UNDEF
+    if vm.heap.promises[d].handled { return }
+    vm.heap.promises[d].handled = true
+    if vm.heap.promises[d].status != FALSE { return }
+    let prev = vm.heap.promises[d].first
+    let next = vm.heap.promises[d].last
+    if prev == NO_ID { vm.jobs.rejected = if next == NO_ID { UNDEF } else { object_value(next) } }
+    else { let i = vm.job_data(object_value(prev)); vm.heap.promises[i].last = next }
+    if next == NO_ID { vm.jobs.last_rejected = if prev == NO_ID { UNDEF } else { object_value(prev) } }
+    else { let i = vm.job_data(object_value(next)); vm.heap.promises[i].first = prev }
+    vm.heap.promises[d].first = NO_ID
+    vm.heap.promises[d].last = NO_ID
 }
 
 fn Vm.promise_settle(mut vm: Vm, p: Value, ok: bool, v: Value) {
     let d = vm.job_data(p)
-    if vm.heap.arrays[d][STATUS] != UNDEF { return }
-    vm.heap.arrays[d][STATUS] = Value.bool(ok)
-    vm.heap.arrays[d][RESULT] = v
-    let first = vm.heap.arrays[d][FIRST]
-    if first != UNDEF {
-        let last = vm.heap.arrays[d][LAST]
-        vm.append_jobs(first, last)
-        vm.heap.arrays[d][FIRST] = UNDEF
-        vm.heap.arrays[d][LAST] = UNDEF
-    } else if !ok && vm.heap.arrays[d][HANDLED] == FALSE {
+    if vm.heap.promises[d].status != UNDEF { return }
+    vm.heap.promises[d].status = Value.bool(ok)
+    vm.heap.promises[d].result = v
+    let first = vm.heap.promises[d].first
+    if first != NO_ID {
+        vm.append_reactions(first, vm.heap.promises[d].last)
+        vm.heap.promises[d].first = NO_ID
+        vm.heap.promises[d].last = NO_ID
+    } else if !ok && !vm.heap.promises[d].handled {
         let prev = vm.jobs.last_rejected
         if prev == UNDEF { vm.jobs.rejected = p }
-        else { let i = vm.job_data(prev); vm.heap.arrays[i][LAST] = p }
-        vm.heap.arrays[d][FIRST] = prev
+        else {
+            let i = vm.job_data(prev)
+            vm.heap.promises[i].last = p.id()
+            vm.heap.promises[d].first = prev.id()
+        }
         vm.jobs.last_rejected = p
     }
 }
@@ -120,27 +175,37 @@ fn Vm.promise_failure(mut vm: Vm, p: Value, e: Stop) fails { Stop } {
 
 fn Vm.promise_then(mut vm: Vm, p: Value, yes: Value, no: Value) -> Value fails { Stop } {
     let child = vm.promise_new()?
-    let node = vm.job_node([UNDEF, vm.job_kind(JOB_REACTION), p, child, yes, no])?
-    vm.promise_attach(p, node)
+    vm.promise_attach(p, Reaction { realm: vm.realm, kind: ON_CALL, source: p, child, yes, no })
     child
 }
 
+/// Queue the job in node for when p settles.
+fn Vm.promise_attach_node(mut vm: Vm, p: Value, node: Value) { vm.promise_attach(p, Reaction { child: node }) }
+
+fn Vm.promise_attach(mut vm: Vm, p: Value, r: Reaction) {
+    let at = vm.heap.add_reaction(r)
+    vm.promise_link(p, at)
+}
 /// Append to the source's pending list or, for a settled source, to the runnable FIFO.
-fn Vm.promise_attach(mut vm: Vm, p: Value, node: Value) {
+priv fn Vm.promise_link(mut vm: Vm, p: Value, at: u32) {
     vm.promise_handled(p)
     let d = vm.job_data(p)
-    if vm.heap.arrays[d][STATUS] != UNDEF { vm.append_jobs(node, node) }
-    else {
-        let tail = vm.heap.arrays[d][LAST]
-        if tail == UNDEF { vm.heap.arrays[d][FIRST] = node }
-        else { let i = vm.job_data(tail); vm.heap.arrays[i][0] = node }
-        vm.heap.arrays[d][LAST] = node
-    }
+    if vm.heap.promises[d].status != UNDEF { vm.append_reactions(at, at); return }
+    let tail = vm.heap.promises[d].last
+    if tail == NO_ID { vm.heap.promises[d].first = at } else { vm.heap.reactions[tail.to_u64()].next = at }
+    vm.heap.promises[d].last = at
 }
 
 priv fn Vm.promise_get(mut vm: Vm, o: Value, name: str) -> Value needs { hb.Host } fails { Stop } {
     let k = vm.key_of_text(move Text.Latin1(std.bytes.of_str(name)))?
     vm.get(o, k)?
+}
+
+/// Read x.then of an object the caller keeps alive. UNDEF if it cannot be called.
+priv fn Vm.then_of(mut vm: Vm, x: Value) -> Value needs { hb.Host } fails { Stop } {
+    if vm.plain_promise(x) { return vm.protos.promise_then }
+    let then = vm.get_known(x, THEN_SITES)?
+    if vm.is_callable(then) { then } else { UNDEF }
 }
 
 /// Read `then` once, synchronously, but run a callable then in its own job.
@@ -152,19 +217,30 @@ fn Vm.promise_resolve(mut vm: Vm, p: Value, x: Value) needs { hb.Host } fails { 
     }
     if x.is_obj() {
         vm.root(x)
-        let then = match try vm.promise_get(x, "then") {
-            .Ok(f) => f
-            .Err(e) => { vm.promise_failure(p, e)?; return }
-        }
-        if vm.is_callable(then) {
-            match try vm.job_node([UNDEF, vm.job_kind(JOB_THENABLE), p, then, x]) {
-                .Ok(job) => vm.append_jobs(job, job)
-                .Err(e) => vm.promise_failure(p, e)?
-            }
-            return
-        }
+        let then = vm.then_of(x) catch { e => { vm.promise_failure(p, e)?; return } }
+        if then != UNDEF { vm.append_reaction(Reaction { realm: vm.realm, kind: ON_THENABLE, source: x, child: p, yes: then }); return }
     }
     vm.promise_settle(p, true, x)
+}
+
+/// What an await of value in the async function of outer has to wait for. A source of UNDEF is nothing.
+fn Vm.promise_await(mut vm: Vm, outer: Value, value: Value) -> Reaction needs { hb.Host } fails { Stop } {
+    let r = Reaction { realm: vm.realm, kind: ON_VALUE, child: outer, yes: value }
+    if !value.is_obj() { return r }
+    if !vm.plain_promise(value) && (vm.class_of(value) != .Promise || vm.get_known(value, CONSTRUCTOR_SITES)? != vm.protos.promise_ctor) {
+        let then = vm.then_of(value) catch { e => {
+            let .Throw(reason) = e else { fail e }
+            r.kind = ON_REASON
+            r.yes = reason
+            return r
+        } }
+        if then == UNDEF { return r }
+        r.source = vm.promise_new()?
+        vm.append_reaction(Reaction { realm: vm.realm, kind: ON_THENABLE, source: value, child: r.source, yes: then })
+    } else { r.source = value }
+    r.kind = ON_AWAIT
+    r.yes = UNDEF
+    r
 }
 
 @derive(Copy)
@@ -191,7 +267,8 @@ priv fn Vm.promise_capability(mut vm: Vm, ctor: Value) -> PromiseCap needs { hb.
 }
 
 fn Vm.promise_from(mut vm: Vm, ctor: Value, x: Value) -> Value needs { hb.Host } fails { Stop } {
-    if x.is_obj() && vm.class_of(x) == .Promise && vm.get(x, K_CONSTRUCTOR)? == ctor { return x }
+    if ctor == vm.protos.promise_ctor && vm.plain_promise(x) { return x }
+    if vm.class_of(x) == .Promise && vm.get_known(x, CONSTRUCTOR_SITES)? == ctor { return x }
     if ctor == vm.protos.promise_ctor {
         let p = vm.promise_new()?
         vm.root(p)
@@ -231,6 +308,7 @@ priv fn Vm.promise_with_resolvers(mut vm: Vm, ctor: Value) -> Value needs { hb.H
 }
 
 priv fn Vm.promise_species(mut vm: Vm, receiver: Value) -> Value needs { hb.Host } fails { Stop } {
+    if vm.plain_promise(receiver) { return vm.protos.promise_ctor }
     let ctor = vm.get(receiver, K_CONSTRUCTOR)?
     if ctor == UNDEF { return vm.protos.promise_ctor }
     if !ctor.is_obj() { fail vm.error(.Type, "not an object") }
@@ -251,13 +329,14 @@ priv fn Vm.promise_callback(mut vm: Vm, index: u8, move captures: Vec<Value>) ->
 /// A thenable job gets a fresh pair even though the original pair is already spent.
 fn Vm.promise_pair(mut vm: Vm, p: Value) -> (Value, Value) fails { Stop } {
     let cell = try { vm.heap.add_cell(p)? } catch { Full {} => fail vm.limit_error(.Internal, "out of memory") }
-    let yes = vm.promise_callback(RESOLVER, [cell])?
-    let no = vm.promise_callback(REJECTER, [cell])?
+    let yes = vm.promise_callback(RESOLVER, [])?
+    let no = vm.promise_callback(REJECTER, [])?
+    for f in [yes, no] { let d = vm.job_data(f); vm.heap.funcs[d].this = cell }
     (yes, no)
 }
 
 priv fn Vm.promise_complete(mut vm: Vm, f: Value, ok: bool, x: Value) needs { hb.Host } fails { Stop } {
-    let i = vm.heap.funcs[vm.job_data(f)].bound[0].id().to_u64()
+    let i = vm.heap.funcs[vm.job_data(f)].this.id().to_u64()
     let p = vm.heap.cells[i]
     if p == UNDEF { return }
     vm.root(p)
@@ -276,34 +355,37 @@ priv fn Vm.promise_executor(mut vm: Vm, p: Value, f: Value, receiver: Value) nee
     }
 }
 
-fn Vm.promise_job(mut vm: Vm, d: u64) needs { hb.Host } fails { Stop } {
-    let source = vm.heap.arrays[d][2]
-    if vm.heap.arrays[d][1] == vm.job_kind(JOB_THENABLE) {
-        let then = vm.heap.arrays[d][3]
-        let receiver = vm.heap.arrays[d][4]
-        vm.promise_executor(source, then, receiver)?
-        return
-    }
-    let child = vm.heap.arrays[d][3]
-    let ok = vm.promise_status(source) == TRUE
-    let v = vm.promise_result(source)
-    let handler = if ok { vm.heap.arrays[d][4] } else { vm.heap.arrays[d][5] }
+/// Run what then attached to the settled r.source.
+fn Vm.promise_react(mut vm: Vm, r: Reaction) needs { hb.Host } fails { Stop } {
+    let ok = vm.promise_status(r.source) == TRUE
+    let v = vm.promise_result(r.source)
+    let handler = if ok { r.yes } else { r.no }
     if vm.is_callable(handler) {
         match try vm.enter(handler, UNDEF, [v]) {
             .Ok(x) => { ok = true; v = x }
-            .Err(.Throw(x)) => { vm.agent_rejection(child); ok = false; v = x }
+            .Err(.Throw(x)) => { vm.agent_rejection(if r.kind == ON_CALL { r.child } else { UNDEF }); ok = false; v = x }
             .Err(.Halt(h)) => { fail Stop.Halt(h) }
         }
     }
-    if child == UNDEF {
-        let callback = if ok { vm.heap.arrays[d][6] } else { vm.heap.arrays[d][7] }
-        let _ = vm.enter(callback, UNDEF, [v])?
-    } else if ok { vm.promise_resolve(child, v)? }
-    else { vm.promise_settle(child, false, v) }
+    if r.kind == ON_CALL_OTHER {
+        let d = vm.job_data(r.child)
+        let _ = vm.enter(if ok { vm.heap.arrays[d][0] } else { vm.heap.arrays[d][1] }, UNDEF, [v])?
+    } else if ok { vm.promise_resolve(r.child, v)? }
+    else { vm.promise_settle(r.child, false, v) }
+}
+
+/// Resolve r.child with the thenable r.source, whose then is r.yes. at is the running reaction.
+fn Vm.promise_adopt(mut vm: Vm, at: u32, r: Reaction) needs { hb.Host } fails { Stop } {
+    if r.yes != vm.protos.promise_then || !vm.plain_promise(r.source) { return vm.promise_executor(r.child, r.yes, r.source)? }
+    // The original then would get two resolving functions and make a promise for their result. Nobody could get at those.
+    vm.jobs.current = NO_ID
+    vm.heap.reactions[at.to_u64()] = Reaction { realm: r.realm, kind: ON_CALL, source: r.source, child: r.child }
+    vm.promise_link(r.source, at)
 }
 
 fn Vm.invoke_then(mut vm: Vm, receiver: Value, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
-    let then = vm.promise_get(receiver, "then")?
+    if vm.plain_promise(receiver) { return vm.promise_then(receiver, args[0], if args.len() > 1 { args[1] } else { UNDEF })? }
+    let then = vm.get(receiver, K_THEN)?
     vm.call(then, receiver, args)?
 }
 
@@ -382,7 +464,12 @@ priv fn Vm.all_element(mut vm: Vm, f: Value, x: Value, rejected: bool) needs { h
     if state == UNDEF { return }
     vm.root(state)
     vm.heap.cells[cell] = UNDEF
-    let key = Key { raw: vm.heap.funcs[i].bound[1].as_int().to_u32() }
+    vm.all_store(state, vm.heap.funcs[i].bound[1], x, rejected)?
+}
+
+/// Store the outcome x of the element whose key slot holds.
+priv fn Vm.all_store(mut vm: Vm, state: Value, slot: Value, x: Value, rejected: bool) needs { hb.Host } fails { Stop } {
+    let key = Key { raw: slot.as_int().to_u32() }
     let d = vm.job_data(state)
     let values = vm.heap.arrays[d][1]
     let value = x
@@ -398,6 +485,17 @@ priv fn Vm.all_element(mut vm: Vm, f: Value, x: Value, rejected: bool) needs { h
     vm.all_done(state)?
 }
 
+/// What the functions of all_add would do with the settled r.source.
+fn Vm.all_settle(mut vm: Vm, r: Reaction) needs { hb.Host } fails { Stop } {
+    let rejected = vm.promise_status(r.source) == FALSE
+    let x = vm.promise_result(r.source)
+    let d = vm.job_data(r.child)
+    let kind = vm.heap.arrays[d][4].as_int().to_u8()
+    if kind == RACE || (kind != SETTLED && rejected != (kind == ANY)) {
+        let _ = vm.enter(vm.heap.arrays[d][if rejected { 3u64 } else { 2u64 }], UNDEF, [x])?
+    } else { vm.all_store(r.child, r.yes, x, rejected)? }
+}
+
 priv fn Vm.all_add(mut vm: Vm, state: Value, ctor: Value, resolve: Value, x: Value, key: Key) needs { hb.Host } fails { Stop } {
     vm.root(x)
     let p = vm.call(resolve, ctor, [x])?
@@ -406,10 +504,16 @@ priv fn Vm.all_add(mut vm: Vm, state: Value, ctor: Value, resolve: Value, x: Val
     let kind = vm.heap.arrays[d][4].as_int().to_u8()
     let yes = vm.heap.arrays[d][2]
     let no = vm.heap.arrays[d][3]
+    let slot = Value.int(key.raw.to_i32())     // values already has this key, which keeps its atom alive
+    if ctor == vm.protos.promise_ctor && vm.plain_promise(p) {
+        // No guest could reach the functions and the promise that the original then would get and make.
+        if kind != RACE { vm.heap.arrays[d][0] = Value.num(vm.heap.arrays[d][0].as_num() + 1.0) }
+        vm.promise_attach(p, Reaction { realm: vm.realm, kind: ON_ELEMENT, source: p, child: state, yes: slot })
+        return
+    }
     if kind != RACE {
         // allSettled's two callbacks must claim the same slot, even on a hostile thenable.
         let cell = vm.heap.add_cell(state) catch { Full {} => fail vm.full() }
-        let slot = Value.int(key.raw.to_i32())     // values already has this key, which keeps its atom alive
         let record = vm.promise_callback(ALL_ELEMENT, [cell, slot])?
         vm.root(record)
         if kind == ANY { no = record } else { yes = record }
@@ -501,8 +605,8 @@ pub fn promise_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } f
             let no = vm.arg(c, 1)
             if ctor == vm.protos.promise_ctor { return vm.promise_then(c.this, x, no)? }
             let cap = vm.promise_capability(ctor)?
-            let node = vm.job_node([UNDEF, vm.job_kind(JOB_REACTION), c.this, UNDEF, x, no, cap.resolve, cap.reject])?
-            vm.promise_attach(c.this, node)
+            let settlers = vm.job_node([cap.resolve, cap.reject])?
+            vm.promise_attach(c.this, Reaction { realm: vm.realm, kind: ON_CALL_OTHER, source: c.this, child: settlers, yes: x, no })
             cap.promise
         }
         4 => vm.invoke_then(c.this, [UNDEF, x])?

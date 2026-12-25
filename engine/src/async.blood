@@ -26,8 +26,8 @@ fn Vm.async_closure(mut vm: Vm, body: Value) -> Value fails { Stop } {
     wrapper
 }
 
-/// `this`, arguments and the public callee are already in place. The body starts
-/// synchronously and even a throw from a parameter initializer rejects the promise.
+/// The generic way in, for calls that enter_native does not take. `this`, arguments and the public callee are already in
+/// place. The body starts synchronously and even a throw from a parameter initializer rejects the promise.
 fn Vm.async_call(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
     let outer = vm.promise_new()?
     vm.root(outer)
@@ -38,52 +38,100 @@ fn Vm.async_call(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } 
     outer
 }
 
-/// Only the async entry frame can yield here. A nested async call owns its own
-/// entry, and synchronous callees have returned by the time we reach Await.
+/// Only the async entry frame can yield here. A nested async call settles its own promise, and synchronous callees have
+/// returned by the time we reach Await.
 priv fn Vm.async_run(mut vm: Vm, outer: Value, floor: u64, top: u64) needs { hb.Host } fails { Stop } {
     defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
     let value = vm.run(floor) catch { e => {
         if e is .Throw(_) { vm.agent_rejection(outer) }
-        vm.promise_failure(outer, e)?
+        vm.async_failure(outer, e)?
         return
     } }
-    if vm.frames.len() == floor { vm.promise_resolve(outer, value)?; return }
-    if (try vm.async_suspend(outer, value, floor)) is .Err(e) { vm.promise_failure(outer, e)? }
+    if vm.frames.len() == floor {
+        vm.heap.end_task(vm.job_data(outer))
+        vm.promise_resolve(outer, value)?
+        return
+    }
+    if (try vm.async_suspend(outer, value)) is .Err(e) { vm.async_failure(outer, e)? }
+}
+priv fn Vm.async_failure(mut vm: Vm, outer: Value, e: Stop) fails { Stop } {
+    vm.heap.end_task(vm.job_data(outer))
+    vm.promise_failure(outer, e)?
 }
 
-/// The suspension is the reaction itself. Heap.add_array charges and traces both
-/// the header and the saved registers, including cells and finally completions.
-priv const ASYNC_FRAME: u64 = 4
-
-priv fn Vm.async_suspend(mut vm: Vm, outer: Value, value: Value, floor: u64) needs { hb.Host } fails { Stop } {
+/// Set the running frame, which stopped at Await, aside until value settles. The caller drops the frame.
+priv fn Vm.async_suspend(mut vm: Vm, outer: Value, value: Value) needs { hb.Host } fails { Stop } {
     vm.poll_tick()?
     vm.safe_point()?
-    let ctor = vm.protos.promise_ctor
-    let source = vm.promise_from(ctor, value)?
-    let frame = vm.frames[floor]
-    let live = vm.codes[frame.code.to_u64()].ins[frame.pc.to_u64()].c.to_u64()
-    let items: Vec<Value> = Vec.with_capacity(ASYNC_FRAME + 2 + live)
-    items.append_copy([UNDEF, vm.job_kind(JOB_ASYNC), source, outer])
-    vm.save_frame(floor, live, mut items)
-    let node = vm.job_node(move items)?
-    vm.promise_attach(source, node)
+    let r = vm.promise_await(outer, value)?
+    let f = vm.frames[vm.frames.len() - 1]
+    let code = f.code.to_u64()
+    let p = vm.job_data(outer)
+    if vm.heap.promises[p].task == NO_ID {
+        let d = vm.heap.take_suspended(vm.codes[code].regs.to_u64()) catch { Full {} => fail vm.limit_error(.Internal, "out of memory") }
+        vm.heap.generators[d.to_u64()].own(f, vm.stack[f.base.to_u64() - 1])
+        vm.heap.promises[p].task = d
+    }
+    vm.heap.generators[vm.heap.promises[p].task.to_u64()].save(vm.stack, f, vm.codes[code].ins[f.pc.to_u64()].c.to_u64())
+    if r.source == UNDEF { vm.append_reaction(r) } else { vm.promise_attach(r.source, r) }
 }
 
-/// run_job roots the node throughout re-entry. Rebuild the frame above the current
-/// stack without replaying the prologue. Rejection is a throw at the Await PC.
-fn Vm.async_resume(mut vm: Vm, d: u64) needs { hb.Host } fails { Stop } {
-    let source = vm.heap.arrays[d][2]
-    let outer = vm.heap.arrays[d][3]
+/// Go on after the Await whose reaction this is. The running job keeps everything in it alive. Rejection is a throw at the
+/// Await.
+fn Vm.async_resume(mut vm: Vm, r: Reaction) needs { hb.Host } fails { Stop } {
+    let outer = r.child
     let floor = vm.frames.len()
     let top = vm.top
-    let ins = vm.restore_frame(d, ASYNC_FRAME) catch { e => { vm.promise_failure(outer, e)?; return } }
-    let value = vm.promise_result(source)
-    if vm.promise_status(source) == TRUE {
-        vm.stack[vm.frames[floor].base.to_u64() + ins.a.to_u64()] = value
+    let ok = r.kind == ON_VALUE || (r.kind == ON_AWAIT && vm.promise_status(r.source) == TRUE)
+    let value = if r.kind == ON_AWAIT { vm.promise_result(r.source) } else { r.yes }
+    let d = vm.heap.promises[vm.job_data(outer)].task.to_u64()
+    assert vm.heap.generators[d].state == .Yield
+    vm.wake(d, FF_ENTRY, UNDEF) catch { e => { vm.async_failure(outer, e)?; return } }
+    if ok {
+        let f = vm.frames[floor]
+        vm.stack[f.base.to_u64() + vm.codes[f.code.to_u64()].ins[f.pc.to_u64()].a.to_u64()] = value
     } else if !vm.unwind(Stop.Throw(value), floor) {
         vm.agent_rejection(outer)
-        vm.promise_settle(outer, false, value)
+        vm.async_failure(outer, Stop.Throw(value))?
         return
     }
     vm.async_run(outer, floor, top)?
+}
+
+/// Drop the frame of an async function that a call pushed. The call's result is the promise.
+priv fn Vm.return_promise(mut vm: Vm) -> Value {
+    let last = vm.frames.len() - 1
+    let f = vm.frames[last]
+    vm.frames.truncate(last)
+    vm.top = f.base.to_u64() - 1
+    let to = vm.frames[last - 1]
+    vm.stack[to.base.to_u64() + vm.codes[to.code.to_u64()].ins[to.pc.to_u64()].a.to_u64()] = f.new_target
+    f.new_target
+}
+
+/// The first Await in such a frame.
+@inline(never)
+fn Vm.leave_async(mut vm: Vm, value: Value) needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    let r = try vm.async_suspend(vm.frames[vm.frames.len() - 1].new_target, value)
+    vm.roots.truncate(mark)
+    let outer = vm.return_promise()
+    if r is .Err(e) { vm.async_failure(outer, e)? }
+}
+
+/// Return from such a frame.
+@inline(never)
+fn Vm.end_async(mut vm: Vm, value: Value) needs { hb.Host } fails { Stop } {
+    let outer = vm.return_promise()
+    let mark = vm.roots.len()
+    let r = try vm.promise_resolve(outer, value)
+    vm.roots.truncate(mark)
+    r?
+}
+
+/// Such a frame threw v. For the caller nothing failed.
+fn Vm.reject_async(mut vm: Vm, v: Value) {
+    let outer = vm.return_promise()
+    vm.agent_rejection(outer)
+    vm.promise_settle(outer, false, v)
 }

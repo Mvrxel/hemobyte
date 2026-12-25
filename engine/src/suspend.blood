@@ -40,11 +40,15 @@ fn Vm.restore_frame(mut vm: Vm, d: u64, offset: u64) -> Ins fails { Stop } {
     vm.codes[code.to_u64()].ins[pc.to_u64()]
 }
 
+/// With this many frames, async functions nest natively, which soon fails. Each one that waits for the next queues jobs
+/// when that ends, and a recursion only bounded by the stack would need more of them than a turn may run.
+priv const ASYNC_FRAMES: u64 = 10_000
+
 @derive(Copy, Eq)
 enum Phase { Start, Yield, Running, Done }
 
-/// A generator between two steps. regs has a place for each register, and the first `live` hold what the next step needs.
-/// While the generator runs or once it is done, none do. callee is the public function. It keeps func alive, whose entry
+/// A generator between two steps, or an async function that waits. regs has a place for each register, and the first `live`
+/// hold what comes next needs. While the function runs or once it is done, none do. callee is the public function. It keeps func alive, whose entry
 /// in Heap.funcs is data and whose code is code.
 struct Suspended {
     regs: Vec<Value> = [], callee: Value = UNDEF
@@ -60,10 +64,42 @@ fn Suspended.heap_bytes(s: Suspended) -> u64 { std.mem.size_of<Suspended>() + s.
     s.state = .Yield
 }
 fn Suspended.finish(mut s: Suspended) { s = Suspended {} }
+@inline fn Suspended.own(mut s: Suspended, f: Frame, callee: Value) {
+    s.callee = callee
+    s.code = f.code
+    s.func = f.func
+    s.data = f.data
+}
 
-/// Push the frame of the sleeping generator d above the running one.
+/// An entry for an async function with n registers, which its promise will own. end_task leaves regs behind for reuse.
+fn Heap.take_suspended(mut h: Heap, n: u64) -> u32 fails { Full } {
+    let free = h.free_generators.len()
+    let fits = free != 0 && h.generators[h.free_generators[free - 1].to_u64()].regs.len() >= n
+    if !fits { h.charge(std.mem.size_of<Suspended>() + n * 8)? }
+    let d = next_data(h.generators, h.free_generators)
+    if free == 0 { h.generators.push(Suspended {}) } else { h.free_generators.truncate(free - 1) }
+    if !fits { h.generators[d.to_u64()].regs = Vec.filled(n, UNDEF) }
+    d
+}
+/// The async function that settles promise p is over.
+fn Heap.end_task(mut h: Heap, p: u64) {
+    let d = h.promises[p].task
+    if d == NO_ID { return }
+    h.promises[p].task = NO_ID
+    h.generators[d.to_u64()].live = 0
+    h.generators[d.to_u64()].state = .Done
+    if h.stress { h.generators[d.to_u64()].finish() } else { h.free_generators.push(d) }
+}
+/// Registers left behind are not counted by a collection, so it frees them.
+fn Heap.drop_free_registers(mut h: Heap) { for d in h.free_generators { h.generators[d.to_u64()].finish() } }
+fn Heap.mark_suspended(mut h: Heap, d: u64) {
+    h.marks.value(h.generators[d].callee)
+    h.mark_all(h.generators[d].regs[0u64..h.generators[d].live.to_u64()])
+}
+
+/// Push the frame of the sleeping function d above the running one.
 @inline
-fn Vm.wake_generator(mut vm: Vm, d: u64, flags: u32, target: Value, sent: Value, kind: i32) fails { Stop } {
+fn Vm.wake(mut vm: Vm, d: u64, flags: u32, target: Value) fails { Stop } {
     let base = vm.top + 1
     if base + 2 * WINDOW > vm.stack.len() { vm.grow(base + 2 * WINDOW)? }
     let code = vm.heap.generators[d].code
@@ -71,11 +107,6 @@ fn Vm.wake_generator(mut vm: Vm, d: u64, flags: u32, target: Value, sent: Value,
     let pc = vm.heap.generators[d].pc
     vm.stack[base - 1] = vm.heap.generators[d].callee
     let _ = std.slice.copy_from(mut vm.stack.slice_mut(base, base + live), vm.heap.generators[d].regs[0u64..live])
-    if vm.heap.generators[d].state == .Yield {
-        let at = vm.codes[code.to_u64()].ins[pc.to_u64()]
-        vm.stack[base + at.b.to_u64()] = sent
-        vm.stack[base + at.c.to_u64()] = Value.int(kind)
-    }
     vm.frames.push(Frame { code, func: vm.heap.generators[d].func, data: vm.heap.generators[d].data, base: base.to_u32(), pc, flags, new_target: target })
     vm.heap.generators[d].live = 0
     vm.heap.generators[d].state = .Running
@@ -83,6 +114,18 @@ fn Vm.wake_generator(mut vm: Vm, d: u64, flags: u32, target: Value, sent: Value,
     vm.high = std.num.max(vm.high, vm.top)
     // Each step passes every level of a yield* chain, so one as deep as the stack allows would take minutes.
     if flags & FF_STEP != 0u32 { vm.depth += 1u32 }
+}
+
+/// The same for a generator that is sent a completion.
+@inline
+fn Vm.wake_generator(mut vm: Vm, d: u64, flags: u32, target: Value, sent: Value, kind: i32) fails { Stop } {
+    let waits = vm.heap.generators[d].state == .Yield
+    vm.wake(d, flags, target)?
+    if !waits { return }
+    let f = vm.frames[vm.frames.len() - 1]
+    let at = vm.codes[f.code.to_u64()].ins[f.pc.to_u64()]
+    vm.stack[f.base.to_u64() + at.b.to_u64()] = sent
+    vm.stack[f.base.to_u64() + at.c.to_u64()] = Value.int(kind)
 }
 
 /// The entry of generator g if its next step can run in a frame above the running one. Otherwise the generic path steps
@@ -110,21 +153,25 @@ fn Vm.step_generator(mut vm: Vm, b: u64, sent: Value) -> bool fails { Stop } {
 fn Vm.has_frame(vm: Vm, f: Value) -> bool {
     if vm.class_of(f) != .Function { return false }
     let native = vm.heap.funcs[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
-    native == GENERATOR_NEXT || native == GENERATOR_WRAPPER
+    native == GENERATOR_NEXT || native == GENERATOR_WRAPPER || native == ASYNC_CALL
 }
 
-/// The same for a call of a generator function or of a generator's next. Precondition: has_frame.
+/// The same for a call of a generator's next, or of a generator or async function. Precondition: has_frame.
 @inline(never)
 fn Vm.enter_native(mut vm: Vm, at: u64, argc: u32) -> bool fails { Stop } {
     let f = vm.stack[at]
     let data = vm.heap.objs[f.id().to_u64()].data.to_u64()
     let native = vm.heap.funcs[data].native
-    if native == GENERATOR_WRAPPER {
+    if native == GENERATOR_WRAPPER || native == ASYNC_CALL {
         let body = vm.heap.funcs[data].this
         let code = vm.closure_code(body)
         if !vm.runs_here(code) { return false }
         vm.safe_point()?
-        vm.push_frame(code, body.id(), at, argc, 0u32, UNDEF)?
+        if native == GENERATOR_WRAPPER { vm.push_frame(code, body.id(), at, argc, 0u32, UNDEF)?; return true }
+        // The generic way in rejects the promise when there is no room for the frame or calls nest too deep.
+        if at + 1 + argc.to_u64() + WINDOW * 2 > vm.limits.stack_slots || vm.frames.len() >= ASYNC_FRAMES { return false }
+        let outer = vm.promise_new()?
+        vm.push_frame(code, body.id(), at, argc, FF_ASYNC, outer)?
         return true
     }
     let g = vm.stack[at + 1]

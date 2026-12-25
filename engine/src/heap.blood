@@ -7,9 +7,9 @@ pub struct Full {}
 
 /// Field names and types of Obj and Shape are frozen: the interpreter reads them inline.
 /// data indexes one arena, chosen by class. NO_ID: the object wraps or owns nothing.
-///   arrays: Array, Arguments, and private values of Promise, AsyncGenerator and Intl. Use add_array then change the class.
+///   arrays: Array, Arguments, and private values of AsyncGenerator, Intl and Job. Use add_array then change the class.
 ///           A WeakRef holds just its weak target here. registries: FinalizationRegistry.
-///   funcs: Function. iters: Iterator. generators: Generator. collections: Map, Set, WeakMap and WeakSet. regexps: RegExp.
+///   funcs: Function. iters: Iterator. generators: Generator. promises: Promise. collections: Map, Set, WeakMap and WeakSet. regexps: RegExp.
 ///   buffers: ArrayBuffer. views: TypedArray and DataView.
 ///   temporals: Temporal. The payload kind distinguishes the eight brands.
 ///   pairs: Proxy (target, handler), both UNDEF after revocation.
@@ -63,6 +63,8 @@ pub struct Heap {
     matchers: Vec<Regexp>      // compiled patterns, immutable, shared by RegExp objects and the literals that make them
     registries: Vec<Registry> = [], free_registries: Vec<u32> = []
     generators: Vec<Suspended> = [], free_generators: Vec<u32> = []
+    promises: Vec<PromiseData> = [], free_promises: Vec<u32> = []
+    reactions: Vec<Reaction> = [], free_reaction: u32 = NO_ID    // linked through next
     buffers: Vec<Buffer>, views: Vec<View>
     temporals: Vec<TemporalData> = [], free_temporals: Vec<u32> = []
     strs: Vec<Str>             // parallel to texts
@@ -737,7 +739,7 @@ pub fn Heap.begin(mut h: Heap) {
     let keep = if h.key_holders > 0u32 { h.atoms.len() } else { h.pinned.to_u64() }
     for a in 1u64..keep { if h.marks.atoms.state[a] != 0u8 { h.marks.key(Key { raw: a.to_u32() }) } }
     for s in h.handles { h.marks.value(s.v) }
-    for s in h.pending { h.marks.value(s.promise); h.marks.value(s.resolve); h.marks.value(s.reject) }
+    for s in h.pending { h.marks.value(s.promise) }
     h.marks.value(h.waiters.ok)
     h.marks.value(h.waiters.timed_out)
     // A remote VM can still notify a backing whose local JS wrapper is unreachable.
@@ -794,8 +796,9 @@ fn Marks.key(mut m: Marks, k: Key) { if k.raw != 0u32 && k.raw < INDEX_BIT { Mar
 
 /// Traces from the marked roots, frees the rest and recomputes bytes from what is left. The tables are the Vm's.
 pub fn Heap.finish(mut h: Heap, codes: [Code], realms: [Realm], modules: [Module]) {
+    h.drop_free_registers()
     let bytes: u64 = h.code_bytes + (h.handles.len() * std.mem.size_of<Held>())
-    bytes += vec_bytes(h.pending) + vec_bytes(h.resources)
+    bytes += vec_bytes(h.pending) + vec_bytes(h.resources) + vec_bytes(h.reactions)
     let waits = Waits {}
     bytes += h.trace(waits, codes, realms, modules)
     // Weak entries come only now, when most live keys are known. Their values can reach more weak collections.
@@ -971,11 +974,11 @@ fn Heap.trace_data(mut h: Heap, class: Class, d: u64, modules: [Module]) -> u64 
         // A deferred module namespace can still have to evaluate its module.
         .Object => { h.mark_realm(modules[d].realm); 0u64 }
         .Generator => {
-            h.marks.value(h.generators[d].callee)
-            h.mark_all(h.generators[d].regs[0u64..h.generators[d].live.to_u64()])
+            h.mark_suspended(d)
             h.generators[d].heap_bytes()
         }
-        .Array | .Arguments | .Promise | .AsyncGenerator | .Intl => {
+        .Promise => h.trace_promise(d)
+        .Array | .Arguments | .AsyncGenerator | .Intl => {
             for v in h.arrays[d] { h.marks.value(v) }
             array_bytes(h.arrays[d])
         }
@@ -1043,7 +1046,11 @@ fn Heap.free_data(mut h: Heap, class: Class, d: u32) {
         .Object | .ShadowRealm => {}
         .Host => h.queue_resource(d)
         .Generator => { h.generators[d.to_u64()] = Suspended {}; if !h.stress { h.free_generators.push(d) } }
-        .Array | .Arguments | .Promise | .AsyncGenerator | .WeakRef | .Intl | .Job => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
+        .Promise => {
+            h.drop_promise(d.to_u64())
+            if !h.stress { h.free_promises.push(d) }
+        }
+        .Array | .Arguments | .AsyncGenerator | .WeakRef | .Intl | .Job => { h.arrays[d.to_u64()] = []; if !h.stress { h.free_arrays.push(d) } }
         .FinalizationRegistry => {
             h.registries[d.to_u64()] = Registry {}
             if !h.stress { h.free_registries.push(d) }

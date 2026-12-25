@@ -1,26 +1,50 @@
-/// One FIFO per VM. Jobs and pending reactions are private, heap-charged value vectors.
-/// A reaction is already a job node: settling a promise splices the list without allocating.
+/// One FIFO per VM. Its jobs are reactions, whether or not a promise held them first: settling a promise splices its list
+/// into the queue without allocating.
 namespace hb
 
 @derive(Copy)
 pub struct Jobs {
-    head: Value = UNDEF, tail: Value = UNDEF, running: bool = false
+    head: u32 = NO_ID, tail: u32 = NO_ID, running: bool = false
+    current: u32 = NO_ID           // the reaction of the running job, no longer in the queue
     rejected: Value = UNDEF, last_rejected: Value = UNDEF
 }
 
 pub fn Jobs.mark(j: Jobs, mut h: Heap) {
-    h.mark(j.head)
+    h.mark_reactions(j.head)
+    if j.current != NO_ID { h.mark_reaction(h.reactions[j.current.to_u64()]) }
     h.mark(j.rejected)
 }
 
 @derive(Copy, Eq, Show)
 pub struct JobSlice { ran: u32, more: bool }
 
-/// All nodes start with next, Vm.job_kind(kind). Values never escape as guest arrays.
+/// A job, or what is to become one when `source` settles. It is in the list of one pending promise, in the queue or
+/// running, and nothing else refers to it. So it is freed when its job ends or its promise dies.
+@derive(Copy)
+struct Reaction {
+    next: u32 = NO_ID, realm: u16 = 0, kind: u8 = ON_NODE
+    source: Value = UNDEF          // the settled promise. The last two kinds and ON_NODE have none
+    child: Value = UNDEF           // the promise that the outcome settles, see each kind
+    yes: Value = UNDEF, no: Value = UNDEF
+}
+/// child is a node: a private array that starts with an unused item and Vm.job_kind(kind) and says what to do.
+const ON_NODE: u8 = 0
+/// Settle child as calling yes or no ends or, where that is no function, as source was.
+const ON_CALL: u8 = 1
+/// The same, where child is a node with the functions that settle a promise of another constructor.
+const ON_CALL_OTHER: u8 = 2
+/// Call source.then, which is yes, with the functions that resolve child.
+const ON_THENABLE: u8 = 3
+/// Hand the outcome of source to a combinator, whose state child is, as the element that yes names.
+const ON_ELEMENT: u8 = 4
+/// Go on with the async function whose promise child is.
+const ON_AWAIT: u8 = 5
+/// The same for an operand that was no promise: go on with yes, or throw it.
+const ON_VALUE: u8 = 6
+const ON_REASON: u8 = 7
+
+/// All nodes start with an unused item and Vm.job_kind(kind). Values never escape as guest arrays.
 priv const JOB_CALL: i32 = 0
-const JOB_REACTION: i32 = 1
-const JOB_THENABLE: i32 = 2
-const JOB_ASYNC: i32 = 3
 const JOB_SYNC_STEP: i32 = 4
 const JOB_ASYNC_GENERATOR: i32 = 5
 const JOB_IMPORT: i32 = 6
@@ -43,61 +67,109 @@ fn Vm.job_node(mut vm: Vm, move items: Vec<Value>) -> Value fails { Stop } {
     node
 }
 
-fn Vm.append_jobs(mut vm: Vm, first: Value, last: Value) {
-    if vm.jobs.tail == UNDEF { vm.jobs.head = first }
-    else {
-        let d = vm.job_data(vm.jobs.tail)
-        vm.heap.arrays[d][0] = first
+/// Not checked against the memory limit: each reaction comes with an object that is, or takes over from one.
+fn Heap.add_reaction(mut h: Heap, r: Reaction) -> u32 {
+    let at = h.free_reaction
+    if at != NO_ID {
+        h.free_reaction = h.reactions[at.to_u64()].next
+        h.reactions[at.to_u64()] = r
+        return at
     }
+    let before = vec_bytes(h.reactions)
+    h.reactions.push(r)
+    h.bytes += vec_bytes(h.reactions) - before
+    (h.reactions.len() - 1).to_u32()
+}
+fn Heap.drop_reaction(mut h: Heap, at: u32) {
+    if h.stress { h.reactions[at.to_u64()] = Reaction {}; return }
+    h.reactions[at.to_u64()].next = h.free_reaction
+    h.free_reaction = at
+}
+fn Heap.drop_reactions(mut h: Heap, first: u32) {
+    let at = first
+    while at != NO_ID {
+        let next = h.reactions[at.to_u64()].next
+        h.drop_reaction(at)
+        at = next
+    }
+}
+fn Heap.mark_reactions(mut h: Heap, first: u32) {
+    let at = first
+    while at != NO_ID {
+        h.mark_reaction(h.reactions[at.to_u64()])
+        at = h.reactions[at.to_u64()].next
+    }
+}
+/// A suspended async function lives through what it waits for, not through its own promise.
+fn Heap.mark_reaction(mut h: Heap, r: Reaction) {
+    h.mark_all([r.source, r.child, r.yes, r.no])
+    if r.kind == ON_NODE { return }
+    h.mark_realm(r.realm)
+    if r.kind < ON_AWAIT { return }
+    let task = h.promises[h.objs[r.child.id().to_u64()].data.to_u64()].task
+    if task != NO_ID { h.mark_suspended(task.to_u64()) }
+}
+
+fn Vm.append_reactions(mut vm: Vm, first: u32, last: u32) {
+    if vm.jobs.tail == NO_ID { vm.jobs.head = first } else { vm.heap.reactions[vm.jobs.tail.to_u64()].next = first }
     vm.jobs.tail = last
 }
+fn Vm.append_reaction(mut vm: Vm, r: Reaction) {
+    let at = vm.heap.add_reaction(r)
+    vm.append_reactions(at, at)
+}
+fn Vm.append_job(mut vm: Vm, node: Value) { vm.append_reaction(Reaction { child: node }) }
 
 pub fn Vm.queue_job(mut vm: Vm, f: Value, move args: Vec<Value>) fails { Stop } {
     let items: Vec<Value> = [UNDEF, vm.job_kind(JOB_CALL), f]
     items.append_copy(args)
     let job = vm.job_node(move items)?
-    vm.append_jobs(job, job)
+    vm.append_job(job)
 }
 
 priv fn Vm.run_job(mut vm: Vm) needs { hb.Host } fails { Stop } {
     vm.poll()?
     vm.tick()?
-    let job = vm.jobs.head
-    vm.root(job)
+    let at = vm.jobs.head
+    let r = vm.heap.reactions[at.to_u64()]
+    vm.jobs.head = r.next
+    if r.next == NO_ID { vm.jobs.tail = NO_ID }
+    vm.jobs.current = at
+    if r.kind == ON_NODE { return vm.run_node(r.child)? }
+    let from = vm.switch_realm(r.realm)
+    defer { let _ = vm.switch_realm(from) }
+    if r.kind >= ON_AWAIT { return vm.async_resume(r)? }
+    if r.kind == ON_THENABLE { return vm.promise_adopt(at, r)? }
+    if r.kind == ON_ELEMENT { return vm.all_settle(r)? }
+    vm.promise_react(r)?
+}
+
+priv fn Vm.run_node(mut vm: Vm, job: Value) needs { hb.Host } fails { Stop } {
     let d = vm.job_data(job)
-    vm.jobs.head = vm.heap.arrays[d][0]
-    if vm.jobs.head == UNDEF { vm.jobs.tail = UNDEF }
-    vm.heap.arrays[d][0] = UNDEF
     let kind = vm.heap.arrays[d][1].as_int() & 255
     let from = vm.switch_realm(job_realm(vm.heap.arrays[d][1]))
     defer { let _ = vm.switch_realm(from) }
-    if kind == JOB_MODULE { return vm.module_job(d)? }
-    if kind == JOB_IMPORT { return vm.import_job(job)? }
-    if kind == JOB_DEFER { return vm.defer_job(d)? }
-    if kind == JOB_FINALIZE { return vm.finalize_job(job, d)? }
-    if kind == JOB_CALL {
-        let f = vm.heap.arrays[d][2]
-        let args = vm.heap.arrays[d][3u64..vm.heap.arrays[d].len()].to_vec()
-        let _ = vm.enter(f, UNDEF, args)?
-    } else if kind == JOB_ASYNC {
-        vm.async_resume(d)?
-    } else if kind == JOB_SYNC_STEP {
-        vm.sync_step_job(d)?
-    } else if kind == JOB_ASYNC_GENERATOR {
-        vm.generator_drain(vm.heap.arrays[d][3], vm.heap.arrays[d][2])?
-    } else if kind == JOB_DISPOSE {
-        vm.stack_resume(d)?
-    } else if kind == JOB_ARRAY_FROM_ASYNC {
-        vm.array_async_resume(job, d)?
-    } else {
-        vm.promise_job(d)?
+    match kind {
+        JOB_CALL => {
+            let f = vm.heap.arrays[d][2]
+            let args = vm.heap.arrays[d][3u64..vm.heap.arrays[d].len()].to_vec()
+            let _ = vm.enter(f, UNDEF, args)?
+        }
+        JOB_SYNC_STEP => vm.sync_step_job(d)?
+        JOB_ASYNC_GENERATOR => vm.generator_drain(vm.heap.arrays[d][3], vm.heap.arrays[d][2])?
+        JOB_IMPORT => vm.import_job(job)?
+        JOB_MODULE => vm.module_job(d)?
+        JOB_ARRAY_FROM_ASYNC => vm.array_async_resume(job, d)?
+        JOB_DISPOSE => vm.stack_resume(d)?
+        JOB_DEFER => vm.defer_job(d)?
+        _ => vm.finalize_job(job, d)?
     }
 }
 
 /// A slice boundary is not a rejection checkpoint. A later job can still attach a catch.
 pub fn Vm.pump_jobs(mut vm: Vm, max_jobs: u32) -> JobSlice needs { hb.Host } fails { EvalError } {
     if vm.jobs.running || !vm.frames.is_empty() { fail EvalError.Halted(.Internal) }
-    if vm.jobs.head == UNDEF && !vm.heap.waiters.entries.is_empty() {
+    if vm.jobs.head == NO_ID && !vm.heap.waiters.entries.is_empty() {
         vm.poll() catch { s => fail eval_stop(s) }
     }
     let mark = vm.roots.len()
@@ -107,10 +179,11 @@ pub fn Vm.pump_jobs(mut vm: Vm, max_jobs: u32) -> JobSlice needs { hb.Host } fai
     loop {
         // A deadline makes a timeout eligible. JS and already queued reactions
         // can still notify the waiter before the timeout runs, as in QuickJS.
-        if vm.jobs.head == UNDEF { vm.expire_waiters() }
-        if ran == max_jobs || vm.jobs.head == UNDEF { break }
+        if vm.jobs.head == NO_ID { vm.expire_waiters() }
+        if ran == max_jobs || vm.jobs.head == NO_ID { break }
         let result = try vm.run_job()
         vm.roots.truncate(mark)
+        if vm.jobs.current != NO_ID { vm.heap.drop_reaction(vm.jobs.current); vm.jobs.current = NO_ID }
         if result is .Err(stop) {
             match stop {
                 .Throw(v) => { fail EvalError.Thrown(v) }
@@ -119,7 +192,7 @@ pub fn Vm.pump_jobs(mut vm: Vm, max_jobs: u32) -> JobSlice needs { hb.Host } fai
         }
         ran += 1
     }
-    JobSlice { ran, more: vm.jobs.head != UNDEF }
+    JobSlice { ran, more: vm.jobs.head != NO_ID }
 }
 
 /// The CLI has no scheduler to yield to. Bound the entire turn even with unlimited VM steps.
@@ -131,7 +204,7 @@ pub fn Vm.run_module_jobs(mut vm: Vm, name: str) needs { hb.Host } fails { EvalE
     let .Some(index) = vm.module_ids.lookup((std.path.normalize(name), ModuleFormat.Script)) else { fail EvalError.Halted(.Internal) }
     let i = vm.modules[index.to_u64()].cycle.to_u64()
     let remaining = TURN_LIMIT
-    while vm.modules[i].state is .Waiting && remaining > 0 && vm.jobs.head != UNDEF {
+    while vm.modules[i].state is .Waiting && remaining > 0 && vm.jobs.head != NO_ID {
         let _ = vm.pump_jobs(1)?
         remaining -= 1
     }

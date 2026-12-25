@@ -383,7 +383,7 @@ fn window(mut vm: Vm, mask: u64) -> u32 {
 }
 
 /// Run until the frame above `floor` returns or suspends at Await, GeneratorStart or Yield. A generator that an instruction
-/// here steps suspends into that instruction's frame instead.
+/// here steps suspends into that instruction's frame instead, and so does an async function that one here calls.
 fn Vm.run(mut vm: Vm, floor: u64) -> Value needs { hb.Host } fails { Stop } {
     if vm.depth >= vm.limits.native_depth {
         vm.frames.truncate(floor)
@@ -431,6 +431,7 @@ fn Vm.unwind(mut vm: Vm, s: Stop, floor: u64) -> bool {
                 return true
             }
         }
+        if f.flags & FF_ASYNC != 0u32 && s is .Throw(v) { vm.reject_async(v); return true }
         vm.frames.truncate(last)
         vm.top = f.base.to_u64() - 1u64
         if f.flags & FF_STEP != 0u32 { vm.abandon_generator(f.new_target) }
@@ -473,12 +474,18 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
             .Return | .ReturnUndef => {
                 let v = if i.op == .Return { vm.stack[base + i.a.to_u64()] } else { UNDEF }
                 if vm.frames[last].flags & FF_STEP != 0u32 { vm.end_generator(v)?; continue }
+                if vm.frames[last].flags & FF_ASYNC != 0u32 { vm.end_async(v)?; continue }
                 if vm.frames[last].flags & FF_ENTRY == 0u32 { vm.end_construct(v)?; continue }
                 vm.frames.truncate(last)
                 vm.top = base - 1u64
                 return v
             }
-            .Await => { return vm.stack[base + i.b.to_u64()] }
+            .Await => {
+                let v = vm.stack[base + i.b.to_u64()]
+                if vm.frames[last].flags & FF_ASYNC == 0u32 { return v }
+                vm.leave_async(v)?
+                continue
+            }
             .GeneratorStart => {
                 vm.poll_tick()?
                 if vm.frames[last].flags & FF_ENTRY != 0u32 { return UNDEF }
