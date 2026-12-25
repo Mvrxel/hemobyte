@@ -269,13 +269,39 @@ fn shell_init(mut vm: hb.Vm, args: [str], test262: bool = false) -> bool needs {
     true
 }
 
+/// Holds a Vm and itself, so nothing ever drops it.
+priv struct Abandoned { vm: Option<hb.Vm>, itself: Option<std.sync.Shared<std.sync.Mutex<Abandoned>>> }
+
+/// Leave a heap to the system, which frees all of it at once when the process ends. Dropping a large one object at a time
+/// took a tenth of some scripts' time.
+priv fn abandon(move vm: hb.Vm) {
+    let last = std.sync.Shared.new_mutex(Abandoned { vm: .None, itself: .None })
+    let again = last.share()
+    // Neither release is the last one, so no block below runs.
+    last.with_mutex { mut a =>
+        a.vm = .Some(move vm)
+        if std.mem.replace(mut a.itself, .Some(move again)) is .Some(old) { std.sync.Shared.release_mutex_with(move old) { move x => assert false } }
+    }
+    std.sync.Shared.release_mutex_with(move last) { move x => assert false }
+}
+
 priv fn run(move source: Vec<u8>, name: str, module: bool, limits: hb.Limits, test262: bool, args: [str]) -> u8 needs { hb.Host, Tier, std.sys.Stdio, Shell, std.sys.Clock, Process, std.tasks.Tasks, std.sys.Random, std.sys.Fs } {
     // The shell uses tickets only for sleepAsync. Leave the embedding default intact.
     let vm = hb.Vm.from_image(SHELL_VM, hb.Limits { memory_bytes: limits.memory_bytes, pending_calls: std.u32.MAX })
+    if !test262 {
+        let status: u8 = 1
+        if shell_init(mut vm, args, false) {
+            vm.limits.steps = limits.steps
+            status = execute(mut vm, move source, name, module)
+        }
+        vm.heap.retire_resources()
+        drain_files(mut vm)
+        abandon(move vm)
+        return status
+    }
     defer { vm.heap.retire_resources(); drain_files(mut vm) }
-    if !shell_init(mut vm, args, test262) { return 1 }
+    if !shell_init(mut vm, args, true) { return 1 }
     vm.limits.steps = limits.steps
-    if !test262 { return execute(mut vm, move source, name, module) }
     vm.limits.interruptible = true
     scope {
         let pool = fork { serve_agents(limits) }
