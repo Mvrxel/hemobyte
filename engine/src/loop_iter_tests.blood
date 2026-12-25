@@ -426,3 +426,59 @@ test "loops, spreads and patterns over arrays that change match the protocol by 
         assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
     }
 }
+
+/// Random arrays that a for-in body changes. Names may share strings, up to index 1023.
+priv const FOR_IN_PATHS: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    // for-in over an array that its body changes. way 0 is the loop, 1 visits the indices by hand.
+    function names(seed, way) {
+        const r = random(seed), log = [], size = r(60) ? r(9) : 1020 + r(9), items = Array.from({ length: size }, (_, i) => i);
+        const start = size > 100 ? size - 8 : 0;
+        if (r(3) == 0) items.extra = 1;
+        if (r(9) == 0) Array.prototype.shared = 1;
+        const plain = Object.keys(items).length == size && !Array.prototype.shared;
+        let turns = 0, kept = '';
+        const body = name => {
+            if (size > 100 && +name < start) return false;
+            log.push(typeof name + name, String(items[name]));
+            // Names may be shared, so appending to one must leave the next one alone.
+            let longer = name; longer += '-' + turns; kept += longer;
+            const what = r(12), k = r(size + 2);
+            try {
+                if (what == 0) items.push(k); else if (what == 1) items.pop(); else if (what == 2) items.length = k;
+                else if (what == 3) delete items[k]; else if (what == 4) items[k] = 'new';
+                else if (what == 5) Object.defineProperty(items, k, { get() { log.push('get' + k); return k; }, enumerable: r(2) == 0, configurable: true });
+                else if (what == 6) items.shift();
+            } catch (e) { log.push(e.name); }
+            return ++turns == 12 || r(15) == 0;
+        };
+        try {
+            if (way == 0) { for (const name in items) if (body(name)) break; }
+            else if (plain) { for (let i = 0; i < size; i++) if (Object.hasOwn(items, i) && body(String(i))) break; }
+            else { for (const name of [...Array(size).keys()].map(String).concat(items.extra ? ['extra'] : [], Array.prototype.shared ? ['shared'] : [])) if ((name == 'shared' || Object.hasOwn(items, name)) && body(name)) break; }
+        } finally { delete Array.prototype.shared; }
+        return log.join(' ') + kept;
+    }
+    return seed => names(seed, 0) === names(seed, 1);
+})()"#
+
+test "for-in over an array that changes visits the indices that it still has" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let check = vm.eval(std.bytes.of_str(FOR_IN_PATHS), "paths", false)?
+        vm.root(check)
+        for i in 0..10u64 {
+            let n = Value.num(((seed * 10 + i) % 0x1_0000_0000).to_f64())
+            assert vm.call(check, UNDEF, [n])? == TRUE
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+    }
+}

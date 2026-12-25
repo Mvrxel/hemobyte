@@ -104,15 +104,34 @@ fn Vm.iter_step(mut vm: Vm, it: IterRecord, read_value: bool) -> Option<Value> n
     vm.read_step(result, read_value)?
 }
 
+/// Where objects of the shape that the last step returned keep done and value, if both are their own data properties.
+@derive(Copy)
+struct StepSlots { shape: u32 = NO_ID, done: u32 = 0, value: u32 = 0 }
+
 /// Take apart what a next method returned. None when it is done, without reading the value.
 fn Vm.read_step(mut vm: Vm, result: Value, read_value: bool) -> Option<Value> needs { hb.Host } fails { Stop } {
     if !result.is_obj() { fail vm.error(.Type, "iterator must return an object") }
+    let o = result.id().to_u64()
+    let at = vm.step_slots
+    let shape = vm.heap.objs[o].shape
+    if shape == at.shape {
+        let done = vm.heap.objs[o].slots[at.done.to_u64()]
+        if done == FALSE { return .Some(vm.heap.objs[o].slots[at.value.to_u64()]) }
+        if done == TRUE { return .None }
+    }
     let mark = vm.roots.len()
     defer vm.roots.truncate(mark)
     vm.root(result)
     let done = vm.get_known(result, DONE_SITES)?
     if vm.truthy(done) { return .None }
-    .Some(if read_value { vm.get_known(result, VALUE_SITES)? } else { UNDEF })
+    if !read_value { return .Some(UNDEF) }
+    let value = vm.get_known(result, VALUE_SITES)?
+    // Both sites were just used. They only name a slot of the object itself for a plain property.
+    let way = shape.to_u64() & (WAYS - 1)
+    let d = vm.sites[DONE_SITES + way]
+    let v = vm.sites[VALUE_SITES + way]
+    if d.shape == shape && v.shape == shape && d.holder == NO_ID && v.holder == NO_ID { vm.step_slots = StepSlots { shape, done: d.slot, value: v.slot } }
+    .Some(value)
 }
 
 /// QuickJS's Symbol.dispose returns the result unchanged, even if it isn't an object.
@@ -139,8 +158,11 @@ pub fn Vm.iter_close_throw(mut vm: Vm, it: IterRecord, e: Stop) -> Stop needs { 
 }
 
 pub fn Vm.iter_result(mut vm: Vm, value: Value, done: bool) -> Value fails { Stop } {
+    if vm.protos.result_shape != NO_ID { return vm.heap.place_as(.Object, vm.protos.result_shape, NO_ID, [value, Value.bool(done)], 0) catch { _ => fail vm.full() } }
     let result = vm.new_object(.Object, vm.protos.object)?
     vm.put(result, K_VALUE, value, PF_DATA)?
     vm.put(result, K_DONE, Value.bool(done), PF_DATA)?
+    let shape = vm.heap.objs[result.id().to_u64()].shape
+    if !vm.heap.shapes[shape.to_u64()].dictionary { vm.protos.result_shape = shape }
     result
 }
