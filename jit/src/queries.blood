@@ -1,0 +1,186 @@
+/// Operators that ask an object something: `instanceof`, `in`, `super.name` and `o.#name`.
+namespace jit
+
+/// Whether a value is an instance of a function, as hb.Vm.instance_here decides it. Takes the function's id in rcx and the
+/// value in rdx, and leaves 1 or 0 in rax. The carry flag says that drive has to decide. Keeps every other register.
+fn instance_code(mut a: Asm, l: Layout, at: u64) -> u64 {
+    let start = a.bytes.len()
+    let (none, no, done) = (a.label(), a.label(), a.label())
+    a.push(R8)
+    a.push(R9)
+    a.load(false, RAX, field(VM, l.vm_depth))
+    a.alu(false, CMP, RAX, .M(field(VM, l.vm_max_depth)))
+    a.jcc(IF_AE, none)
+    a.lea(RAX, At { base: RCX, index: RCX, scale: 2u8 })
+    a.lea(R8, part(0u32))
+    a.function(l, field(R8, l.obj_class), field(R8, l.obj_data), none)
+    // A bound function asks its target.
+    a.alu_imm(false, CMP, .M(field(RCX, l.func_target + 4u32)), OBJ_HIGH)
+    a.jcc(IF_E, none)
+    a.known(l, hb.INSTANCE_SITES, none)
+    a.id_of(RAX, none)
+    a.function(l, part(l.obj_class), part(l.obj_data), none)
+    // The method of another realm gives the same answer. It would only throw other errors.
+    a.cmp16(field(RCX, l.func_native), hb.FUNCTION_HAS_INSTANCE)
+    a.jcc(IF_NE, none)
+    a.mov(true, RAX, RDX)
+    a.id_of(RAX, no)
+    a.known(l, hb.PROTOTYPE_SITES, none)
+    a.mov(true, R9, RAX)
+    a.id_of(RAX, none)
+    let again = a.label()
+    a.bind(again)
+    a.mov(true, RAX, RDX)
+    a.id_of(RAX, no)
+    a.cmp8(part(l.obj_class), l.class_proxy)
+    a.jcc(IF_E, none)
+    a.load(false, RCX, part(l.obj_shape))
+    a.imul_imm(true, RCX, RCX, l.shape_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_shapes + l.vec_ptr)))
+    a.load(true, RDX, field(RCX, l.shape_proto))
+    a.alu(true, CMP, RDX, .R(R9))
+    a.jcc(IF_NE, again)
+    a.imm(RAX, 1u64)
+    a.jmp(done)
+    a.bind(no)
+    a.imm(RAX, 0u64)
+    a.bind(done)
+    a.pop(R9)
+    a.pop(R8)
+    a.test(false, RAX, RAX)      // clears the carry flag
+    a.ret()
+    a.bind(none)
+    a.pop(R9)
+    a.pop(R8)
+    a.carry()
+    a.ret()
+    at + start
+}
+/// Turn the object in r into what Unit.header leaves in rax. Anything else goes to `other`. Uses rcx.
+priv fn Asm.id_of(mut a: Asm, r: u8, other: u32) {
+    a.mov(true, RCX, r)
+    a.shift_imm(true, SHR, RCX, 32u8)
+    a.alu_imm(false, CMP, .R(RCX), OBJ_HIGH)
+    a.jcc(IF_NE, other)
+    a.mov(false, RCX, r)
+    a.lea(RAX, At { base: RCX, index: RCX, scale: 2u8 })
+}
+/// Point rcx at the function whose object has this class and data.
+priv fn Asm.function(mut a: Asm, l: Layout, class: At, data: At, other: u32) {
+    a.cmp8(class, l.class_function)
+    a.jcc(IF_NE, other)
+    a.load(false, RCX, data)
+    a.imul_imm(true, RCX, RCX, l.func_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_funcs + l.vec_ptr)))
+}
+/// The property of the object at r8 that the WAYS sites from `first` on are for, as in hb.Vm.peek_known. Uses rcx and r9.
+priv fn Asm.known(mut a: Asm, l: Layout, first: u64, none: u32) {
+    let (own, have) = (a.label(), a.label())
+    let site = (first * l.site_size.to_u64()).to_u32()
+    a.load(false, RAX, field(R8, l.obj_shape))
+    a.mov(false, RCX, RAX)
+    a.alu_imm(false, AND, .R(RCX), (hb.WAYS - 1u64).to_i32())
+    a.imul_imm(true, RCX, RCX, l.site_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_sites + l.vec_ptr)))
+    a.alu(false, CMP, RAX, .M(field(RCX, site + l.site_shape)))
+    a.jcc(IF_NE, none)
+    a.load(false, RAX, field(RCX, site + l.site_holder))
+    a.alu_imm(false, CMP, .R(RAX), NO_ID32)
+    a.jcc(IF_E, own)
+    a.load(false, R9, field(RCX, site + l.site_epoch))
+    a.alu(false, CMP, R9, .M(field(VM, l.vm_epoch)))
+    a.jcc(IF_NE, none)
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.load(true, RAX, part(l.obj_slots + l.vec_ptr))
+    a.jmp(have)
+    a.bind(own)
+    a.load(true, RAX, field(R8, l.obj_slots + l.vec_ptr))
+    a.bind(have)
+    a.load(false, RCX, field(RCX, site + l.site_slot))
+    a.load(true, RAX, At { base: RAX, index: RCX, scale: 3u8 })
+}
+
+/// r[a] = r[b] instanceof r[c]
+fn Unit.instance_of(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    let f = u.object(i.c, miss)
+    u.a.mov(false, RCX, f)
+    u.a.load(true, RDX, slot(i.b))
+    let to = u.a.outside(u.s.instance)
+    u.a.call(to)
+    u.a.jcc(IF_B, miss)
+    u.a.test(false, RAX, RAX)
+    u.bool_result(IF_NE, i.a)
+}
+/// r[a] = r[b] in r[c], for a string that names a property, as in hb.Vm.has_named.
+fn Unit.has(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    let own = u.a.label()
+    u.name(i.c, i.b, u.s.names.read, miss)
+    u.a.load(false, RAX, field(RCX, u.l.site_holder))
+    u.a.alu_imm(false, CMP, .R(RAX), NO_ID32)
+    u.a.jcc(IF_E, own)
+    u.a.load(false, RDX, field(RCX, u.l.site_epoch))
+    u.a.alu(false, CMP, RDX, .M(field(VM, u.l.vm_epoch)))
+    u.a.jcc(IF_NE, miss)
+    u.a.bind(own)
+    // What is absent has this object as its holder.
+    u.a.alu(false, CMP, RAX, .M(field(VM, u.l.vm_nothing)))
+    u.bool_result(IF_NE, i.a)
+}
+/// Read r[c] from the prototype r[b]. drive calls a getter, because that gets another object as its `this`.
+fn Unit.get_super(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.read_name(i, miss)
+    u.any_result(i.a)
+}
+
+const SYM_HIGH: i32 = -131072       // the upper half of a symbol's slot, 0xfffe0000
+const CELL_HIGH: i32 = -327680      // and of a pair's, 0xfffb0000
+/// GetPrivate and SetPrivate: r[b].#name, where r[c] is the symbol that stands for the name or the pair for a method.
+fn Unit.private_name(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    let back = u.a.label()
+    let other = if i.op == .GetPrivate { u.later(.PrivateMethod { pc, back }) } else { miss }
+    u.a.alu_imm(false, CMP, .M(slot_high(i.c)), SYM_HIGH)
+    u.a.jcc(IF_NE, other)
+    let m = u.object(i.b, miss)
+    u.a.load(false, RDX, slot(i.c))
+    u.private_site(m, miss)
+    if i.op == .SetPrivate { u.write_slot(0u32, i.a, miss); return }
+    u.read_slot(0u32, true, miss)
+    u.a.bind(back)
+    u.any_result(i.a)
+}
+/// Point rcx at the site for the object in m and the symbol in edx.
+priv fn Unit.private_site(mut u: Unit, m: u8, miss: u32) {
+    u.a.mov(false, RAX, m)
+    let find = u.a.outside(u.s.names.symbol)
+    u.a.call(find)
+    u.a.jcc(IF_B, miss)
+}
+/// rax = the method, if the object has the brand that comes with it in the pair.
+fn Unit.cold_method(mut u: Unit, pc: u32, back: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let miss = u.later(.Exit(STOP | pc))
+    u.a.alu_imm(false, CMP, .M(slot_high(i.c)), CELL_HIGH)
+    u.a.jcc(IF_NE, miss)
+    u.a.alu_imm(false, CMP, .M(slot_high(i.b)), OBJ_HIGH)
+    u.a.jcc(IF_NE, miss)
+    u.pair(i.c)
+    // For an accessor it is another pair.
+    u.a.alu_imm(false, CMP, .M(field(RDX, 12u32)), OBJ_HIGH)
+    u.a.jcc(IF_NE, miss)
+    u.a.load(false, RDX, field(RDX, 0u32))
+    u.a.load(false, RCX, slot(i.b))
+    u.private_site(RCX, miss)
+    u.pair(i.c)
+    u.a.load(true, RAX, field(RDX, 8u32))
+    u.a.jmp(back)
+}
+/// Point rdx at the pair in r.
+priv fn Unit.pair(mut u: Unit, r: u8) {
+    u.a.load(false, RDX, slot(r))
+    u.a.shift_imm(true, SHL, RDX, 4u8)
+    u.a.alu(true, ADD, RDX, .M(field(VM, u.l.vm_pairs + u.l.vec_ptr)))
+}

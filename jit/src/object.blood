@@ -54,9 +54,9 @@ fn Unit.write_slot(mut u: Unit, site: u32, r: u8, miss: u32) {
     u.a.load(true, RDX, slot(r))
     u.a.store(true, At { base: RAX, index: RCX, scale: 3u8 }, RDX)
 }
-/// Give the object the new property that the site names, with r as its value. drive makes room, which costs memory, and
-/// changes prototypes. `checked`: a store has to know that the prototype chain is as it was, a definition does not.
-fn Unit.add_slot(mut u: Unit, site: u32, r: u8, checked: bool, miss: u32) {
+/// Give the object the new property that the site names, with r as its value. drive changes prototypes. `checked`: a store
+/// has to know that the prototype chain is as it was, a definition does not.
+fn Unit.add_slot(mut u: Unit, site: u32, r: u8, checked: bool, pc: u32, miss: u32) {
     if checked {
         u.a.load(false, RDX, field(RCX, site + u.l.site_epoch))
         u.a.alu(false, CMP, RDX, .M(field(VM, u.l.vm_epoch)))
@@ -64,9 +64,12 @@ fn Unit.add_slot(mut u: Unit, site: u32, r: u8, checked: bool, miss: u32) {
     }
     u.a.test8(part(u.l.obj_flags), hb.OF_PROTO)
     u.a.jcc(IF_NE, miss)
+    let again = u.a.label()
+    let full = u.later(.Full { pc, elements: false, n: 1i32, back: again })
+    u.a.bind(again)
     u.a.load(true, RDX, part(u.l.obj_slots + u.l.vec_len))
     u.a.alu(true, CMP, RDX, .M(part(u.l.obj_slots + u.l.vec_cap)))
-    u.a.jcc(IF_AE, miss)
+    u.a.jcc(IF_AE, full)
     u.a.load(false, RCX, field(RCX, site + u.l.site_next))
     u.a.store(false, part(u.l.obj_shape), RCX)
     u.a.load(true, RCX, part(u.l.obj_slots + u.l.vec_ptr))
@@ -106,6 +109,7 @@ fn Unit.shape_check(mut u: Unit, i: hb.Ins, r: u8, other: u32, miss: u32) {
 fn Unit.get_field(mut u: Unit, i: hb.Ins, pc: u32) {
     let miss = u.later(.Exit(STOP | pc))
     if u.site(i).shape == hb.STRING_VALUE { u.text_field(i, miss); return }
+    if u.site(i).shape == hb.NUMBER_VALUE { u.number_field(i, miss); return }
     let back = u.a.label()
     let own = u.site(i).holder == hb.NO_ID
     let seen = u.later(.SeenRead { pc, back })
@@ -119,20 +123,74 @@ fn Unit.get_field(mut u: Unit, i: hb.Ins, pc: u32) {
     u.a.bind(back)
     u.any_result(i.a)
 }
+/// A method that the site found for numbers.
+priv fn Unit.number_field(mut u: Unit, i: hb.Ins, miss: u32) {
+    // No double is above the tag of an int32.
+    u.a.alu_imm(false, CMP, .M(slot_high(i.b)), INT_HIGH)
+    u.a.jcc(IF_A, miss)
+    u.table(RCX, u.l.vm_sites)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.site_at(i) + u.l.site_shape)), hb.NUMBER_VALUE.to_i32())
+    u.a.jcc(IF_NE, miss)
+    u.read_slot(u.site_at(i), false, miss)
+    u.any_result(i.a)
+}
 fn Unit.cold_seen_read(mut u: Unit, pc: u32, back: u32) {
     let i = u.f.ins[pc.to_u64()]
     let miss = u.later(.Exit(STOP | pc))
-    let own = u.a.label()
     u.seen(i, hb.SEEN_SITES, hb.SEEN, miss)
+    let getter = u.later(.Getter(pc))
     u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_next)), hb.GETTER.to_i32())
-    u.a.jcc(IF_E, miss)
+    u.a.jcc(IF_E, if i.op == .GetField { getter } else { miss })
+    u.read_seen(miss)
+    u.a.jmp(back)
+}
+/// Put the slot that the shared site at rcx names into rax.
+priv fn Unit.read_seen(mut u: Unit, miss: u32) {
+    let (own, done) = (u.a.label(), u.a.label())
     u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_holder)), NO_ID32)
     u.a.jcc(IF_E, own)
     u.read_slot(0u32, false, miss)
-    u.a.jmp(back)
+    u.a.jmp(done)
     u.a.bind(own)
     u.read_slot(0u32, true, miss)
-    u.a.jmp(back)
+    u.a.bind(done)
+}
+/// Put the getter that the shared site at rcx names into rax. The slot holds a pair of it and the setter.
+fn Unit.read_getter(mut u: Unit, miss: u32) {
+    u.read_seen(miss)
+    u.a.mov(false, RAX, RAX)
+    u.a.shift_imm(true, SHL, RAX, 4u8)
+    u.a.alu(true, ADD, RAX, .M(field(VM, u.l.vm_pairs + u.l.vec_ptr)))
+    u.a.load(true, RAX, field(RAX, 0u32))
+}
+/// Call the getter that the shared site at rcx names, as hb.Vm.getter_here does: from above this function's registers.
+fn Unit.cold_getter(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let miss = u.later(.Exit(STOP | pc))
+    let regs = u.slots.len()
+    if regs >= 255u64 { u.a.jmp(miss); return }
+    let at = regs.to_u8()
+    u.read_getter(miss)
+    u.a.lea(RDX, At { base: W, disp: at.to_i32() * 8i32 + 8i32 })
+    u.a.alu(true, CMP, RDX, .R(LIMIT))
+    u.a.jcc(IF_A, miss)
+    // The callee does this only if there is machine code for it, but what lies above vm.high has to be undefined.
+    let kept = u.a.label()
+    let raise = u.later(.Raise(kept))
+    u.a.lea(R8, field(RDX, 8u32))
+    u.a.alu(true, SUB, R8, .M(field(VM, u.l.vm_stack + u.l.vec_ptr)))
+    u.a.shift_imm(true, SHR, R8, 3u8)
+    u.a.alu(true, CMP, R8, .M(field(VM, u.l.vm_high)))
+    u.a.jcc(IF_A, raise)
+    u.a.bind(kept)
+    u.a.store(true, slot(at), RAX)
+    u.a.load(true, RAX, slot(i.b))
+    u.a.store(true, field(RDX, 0u32), RAX)
+    u.closure(at, pc)
+    u.a.imm(CALLEE_FLAGS, 0u64)
+    u.start(i, at, 0u8, pc, 1i32)
+    // A site that has never met a plain value probably meets nothing but getters.
+    u.leave(pc + 1u32, u.site(i).shape == hb.NO_ID)
 }
 /// Make rax, any value, the value of r.
 fn Unit.any_result(mut u: Unit, r: u8) { u.a.store(true, slot(r), RAX); u.learn(r, Fact {}) }
@@ -142,7 +200,7 @@ fn Unit.set_field(mut u: Unit, i: hb.Ins, pc: u32) {
     let miss = u.later(.Exit(STOP | pc))
     if i.op == .DefField {
         u.shape_check(i, i.a, miss, miss)
-        u.add_slot(u.site_at(i), i.b, false, miss)
+        u.add_slot(u.site_at(i), i.b, false, pc, miss)
         return
     }
     let back = u.a.label()
@@ -152,7 +210,7 @@ fn Unit.set_field(mut u: Unit, i: hb.Ins, pc: u32) {
     u.shape_check(i, i.a, seen, miss)
     u.a.alu_imm(false, CMP, .M(field(RCX, u.site_at(i) + u.l.site_next)), NO_ID32)
     u.a.jcc(if adds { IF_E } else { IF_NE }, other)
-    if adds { u.add_slot(u.site_at(i), i.b, true, miss) } else { u.write_slot(u.site_at(i), i.b, miss) }
+    if adds { u.add_slot(u.site_at(i), i.b, true, pc, miss) } else { u.write_slot(u.site_at(i), i.b, miss) }
     u.a.bind(back)
 }
 fn Unit.cold_seen_write(mut u: Unit, pc: u32, back: u32) {
@@ -165,7 +223,7 @@ fn Unit.cold_seen_write(mut u: Unit, pc: u32, back: u32) {
     u.write_slot(0u32, i.b, miss)
     u.a.jmp(back)
     u.a.bind(adds)
-    u.add_slot(0u32, i.b, true, miss)
+    u.add_slot(0u32, i.b, true, pc, miss)
     u.a.jmp(back)
 }
 
@@ -267,9 +325,9 @@ fn Unit.dense(mut u: Unit, miss: u32) {
 fn Unit.get_length(mut u: Unit, i: hb.Ins, pc: u32) {
     let other = u.later(.Length(pc))
     if u.expects(pc, i.b, TEXT) { u.text_length(i, other); return }
-    let miss = u.later(.Exit(STOP | pc))
+    let view = u.later(.ViewLength(pc))
     let m = u.object(i.b, other)
-    u.elements(m, miss)
+    u.elements(m, view)
     u.a.load(false, RAX, field(RCX, u.l.vec_len))
     u.int_result(i.a)
 }
@@ -324,7 +382,7 @@ fn Unit.get_element(mut u: Unit, i: hb.Ins, pc: u32) {
 }
 fn Unit.set_element(mut u: Unit, i: hb.Ins, pc: u32) {
     let miss = u.later(.Exit(STOP | pc))
-    if u.expects(pc, i.b, NAMED) { u.write_name(i, miss); return }
+    if u.expects(pc, i.b, NAMED) { u.write_name(i, pc, miss); return }
     let end = u.a.label()
     let back = u.a.label()
     let view = u.a.label()

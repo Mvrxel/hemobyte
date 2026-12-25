@@ -1,0 +1,124 @@
+/// Objects made ahead for a tier that generates native code, which cannot allocate. Nothing here is charged until the tier
+/// takes it, and then as much as the engine charges for the same object.
+namespace hb
+
+/// The list Heap.stock[STOCK_OBJECTS + n] is of objects whose slots have room for exactly n values, up to MOST_ROOM. From
+/// STOCK_ARRAYS on are arrays whose elements do, and from STOCK_FUNCS on closures with room for that many cells.
+/// STOCK_CELLS is no list, but asks for cells on their own free list. The list STOCK_NONE stays empty.
+pub const MOST_ROOM: u64 = 32
+pub const STOCK_OBJECTS: u32 = 0
+pub const STOCK_ARRAYS: u32 = 33
+pub const STOCK_FUNCS: u32 = 66
+pub const STOCK_CELLS: u32 = 99
+pub const STOCK_NONE: u32 = 100
+/// How many to make at a time, and how many a list keeps when the collector sweeps.
+const STOCKED: u64 = 64
+const STOCK_KEEPS: u32 = 16384
+
+/// Whether the lists are this heap's own. A clone has copies of them, but a cloned vector has room only for what it holds.
+/// So the objects in those lists have none, and neither has `stock`, which is how to tell.
+pub fn Heap.has_stock(h: Heap) -> bool { h.stock.cap() >= STOCK_ROOM }
+/// Twice as many as there are lists, so that no rounding gives a clone as much.
+pub const STOCK_ROOM: u64 = 202
+/// Until this there is no stock, and dead objects are not kept for it.
+pub fn Heap.open_stock(mut h: Heap) {
+    let n = STOCK_NONE.to_u64() + 1
+    for k in 0u64..h.stock.len() { while h.stock[k] != NO_ID { h.free_stocked(k) } }
+    h.stock = Vec.with_capacity(STOCK_ROOM)
+    while h.stock.len() < n { h.stock.push(NO_ID) }
+    h.stock_got = Vec.filled(n, 0u32)
+    h.stock_wants = Vec.filled(n, 0u32)
+}
+
+/// Add to list k. The objects in it look free to the collector and are linked through their shape, but no free list has
+/// their ids.
+pub fn Heap.restock(mut h: Heap, k: u32) {
+    // With stress, each allocation has to collect.
+    if h.stress || k == STOCK_NONE { return }
+    if k == STOCK_CELLS {
+        for _n in 0..STOCKED {
+            h.marks.cells.free.push(h.cells.len().to_u32())
+            h.cells.push(UNDEF)
+            h.marks.cells.state.push(0)
+        }
+        return
+    }
+    let room = (k % STOCK_ARRAYS).to_u64()
+    for _n in 0..STOCKED {
+        let o = Obj { shape: h.stock[k.to_u64()], data: NO_ID, class: .Object, flags: 0, slots: [] }
+        if k >= STOCK_FUNCS {
+            let cells: Vec<u32> = Vec.with_capacity(room)
+            if cells.cap() != room { return }
+            o.class = .Function
+            o.flags = OF_CALLABLE | OF_LAZY
+            o.data = next_data(h.funcs, h.free_funcs)
+            put_data(mut h.funcs, mut h.free_funcs, move Func { code: NO_ID, native: 0, realm: 0, cells: move cells, this: UNDEF, target: UNDEF, bound: [], home: UNDEF })
+        } else {
+            let items: Vec<Value> = Vec.with_capacity(room)
+            if items.cap() != room { return }
+            if k < STOCK_ARRAYS { o.slots = move items } else {
+                o.class = .Array
+                o.data = next_data(h.arrays, h.free_arrays)
+                put_data(mut h.arrays, mut h.free_arrays, move items)
+            }
+        }
+        h.stock[k.to_u64()] = h.marks.objs.put(mut h.objs, 0, move o)
+        h.stock_got[k.to_u64()] += 1
+    }
+}
+
+/// Before a sweep: a list wants as many objects as were taken from it since the last one. Free what it has beyond that.
+/// Returns how many all lists still want.
+fn Heap.plan_stock(mut h: Heap) -> u32 {
+    let all: u32 = 0
+    for k in 0..STOCK_CELLS.to_u64() {
+        let left: u32 = 0
+        let at = h.stock[k]
+        while at != NO_ID { left += 1; at = h.objs[at.to_u64()].shape }
+        // An object that gave its buffer away has moved to another list.
+        let keeps = std.num.min(h.stock_got[k].saturating_sub(left), STOCK_KEEPS)
+        while left > keeps { h.free_stocked(k); left -= 1 }
+        h.stock_wants[k] = keeps - left
+        h.stock_got[k] = left
+        all += keeps - left
+    }
+    all
+}
+/// Free the first object of list k.
+fn Heap.free_stocked(mut h: Heap, k: u64) {
+    let i = h.stock[k].to_u64()
+    h.stock[k] = h.objs[i].shape
+    if h.objs[i].data != NO_ID { h.free_data(h.objs[i].class, h.objs[i].data) }
+    h.objs[i] = move Obj { shape: NO_ID, data: NO_ID, class: .Object, flags: 0, slots: [] }
+    h.marks.objs.free.push(i.to_u32())
+}
+/// Put the dead object i into the list for the buffer it has, if that wants one.
+@inline
+fn Heap.recycle(mut h: Heap, i: u64) -> bool {
+    let d = h.objs[i].data.to_u64()
+    let class = h.objs[i].class
+    // Clear first: a vector that still shares the items of a constant says that it has room for them, but it has none.
+    let (first, room) = match class {
+        .Object if h.objs[i].data == NO_ID => { h.objs[i].slots.clear(); (STOCK_OBJECTS, h.objs[i].slots.cap()) }
+        .Array => { h.arrays[d].clear(); (STOCK_ARRAYS, h.arrays[d].cap()) }
+        .Function if h.funcs[d].code != NO_ID => { h.funcs[d].cells.clear(); (STOCK_FUNCS, h.funcs[d].cells.cap()) }
+        _ => { return false }
+    }
+    if room > MOST_ROOM { return false }
+    let k = first.to_u64() + room
+    if h.stock_wants[k] == 0 { return false }
+    h.stock_wants[k] -= 1
+    h.stock_got[k] += 1
+    if class != .Object && h.objs[i].slots.cap() != 0 { h.objs[i].slots = [] }
+    if class == .Function {
+        h.funcs[d].native = 0
+        h.funcs[d].this = UNDEF
+        h.funcs[d].target = UNDEF
+        h.funcs[d].home = UNDEF
+        if h.funcs[d].bound.cap() != 0 { h.funcs[d].bound = [] }
+    }
+    h.objs[i].flags = if class == .Function { OF_CALLABLE | OF_LAZY } else { 0 }
+    h.objs[i].shape = h.stock[k]
+    h.stock[k] = i.to_u32()
+    true
+}

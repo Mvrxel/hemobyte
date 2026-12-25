@@ -105,6 +105,9 @@ pub struct Heap {
     evicted: bool = false      // the last collection found no room for them
     lifted: u64 = std.u64.MAX  // the limit from before Vm.error lifted it, which text of ropes still has to respect
     stress: bool               // collect at every safe point and never reuse an id, so a missing root is caught
+    /// See Heap.restock: the first object of each list or NO_ID, and the list that was empty. Then how many objects each list
+    /// got since the last sweep, with those it had left, and how many dead ones it still wants.
+    stock: Vec<u32> = [], wanted: u32 = 0, stock_got: Vec<u32> = [], stock_wants: Vec<u32> = []
 }
 
 /// Which slots of one arena are in use. state[i]: 0 free, else the colour of the last collection that kept it.
@@ -643,7 +646,8 @@ fn shape_group(class: Class) -> u64 { match class { .Array => 1u64, .Function =>
 /// The shape of an object with this class, this prototype and no properties. Marks the prototype OF_PROTO.
 pub fn Heap.proto_shape(mut h: Heap, class: Class, proto: Value) -> u32 fails { Full } {
     let root = (shape_group(class) << 32u64) | proto.raw
-    let at = (shape_group(class) ^ proto.raw) & 15u64
+    // The first prototypes of a realm have the lowest ids. Every group must put them somewhere else.
+    let at = ((shape_group(class) << 2u64) ^ proto.raw) & 15u64
     if h.recent_roots[at] == root { return h.recent_shapes[at] }
     let s = h.root_shape(root, proto)?
     h.recent_roots[at] = root
@@ -1275,8 +1279,13 @@ fn Heap.sweep(mut h: Heap) {
     let color = h.marks.color
     let stress = h.stress
     h.spare = 0u64
+    let wanted = if !stress && h.has_stock() { h.plan_stock() } else { 0u32 }
     for i in 0u64..h.objs.len() {
-        if h.marks.objs.reap(i, color, stress) {
+        if h.marks.objs.reap(i, color, stress || wanted != 0u32) {
+            if wanted != 0u32 {
+                if h.recycle(i) { wanted -= 1u32; continue }
+                h.marks.objs.free.push(i.to_u32())
+            }
             if h.objs[i].data != NO_ID { h.free_data(h.objs[i].class, h.objs[i].data) }
             // The dead shape id makes any later inline use of this object trap.
             h.objs[i] = move Obj { shape: NO_ID, data: NO_ID, class: .Object, flags: 0u8, slots: [] }

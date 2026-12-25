@@ -1,0 +1,484 @@
+/// Objects, arrays, closures and captured cells made without leaving machine code. Blood keeps a stock of empty ones with
+/// their buffers, see hb.Heap.restock. Taking one charges what the interpreter would charge, and only while no collection
+/// is due.
+namespace jit
+
+const REFILL: u32 = 0xc000_0000u32      // Heap.wanted names a list of the stock that is empty. Fill it, then as for STOP
+/// Nothing that machine code makes costs more, so with this much below the limit it needs no other check.
+const SPARE: i32 = 1024
+
+/// These return with the carry flag set, and STOP or REFILL in rax, if Blood has to do it.
+/// take: rcx is a list of the stock and rdx what to charge besides the object and its slots. Leaves what u.header leaves in
+/// rax and the object's id in rcx.
+/// fresh: r10 is new.target. Leaves the object that is `this` for it in r8. Uses r9 and r10.
+/// grow: rdx is the address of a vector of values that is full. Gives it the room that hb.Heap.room would. Keeps rax.
+/// cell: rdx is the content of a new cell. Leaves the cell's id in rcx. Uses rax and rdx.
+/// All others keep every other register.
+@derive(Copy)
+struct MakeCode { take: u64 = 0, fresh: u64 = 0, grow: u64 = 0, cell: u64 = 0 }
+
+/// The list of the stock with the room that a new vector for n items gets, counted from the first of its kind. Blood
+/// rounds a capacity up as its allocator does, which differs between kinds of builds.
+fn room<T: std.Storable>(n: u64) -> Option<u32> {
+    let v: Vec<T> = Vec.with_capacity(n)
+    if v.cap() <= hb.MOST_ROOM { .Some(v.cap().to_u32()) } else { .None }
+}
+/// The same for the vector that hb.Heap.room makes of a full one with room for n values.
+fn room_after(n: u64) -> Option<u32> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    if v.cap() != n { return .None }
+    while v.len() < n { v.push(0u64) }
+    v.reserve(std.num.max(n, 4u64))
+    if v.cap() <= hb.MOST_ROOM { .Some(v.cap().to_u32()) } else { .None }
+}
+
+fn make_code(mut a: Asm, l: Layout, at: u64) -> MakeCode {
+    let of = at + a.bytes.len()
+    for n in 0u64..hb.MAKER_ROOM.to_u64() + 1u64 { a.bytes.push((room<u64>(n) ?? hb.STOCK_NONE).to_u8()) }
+    let next = at + a.bytes.len()
+    for n in 0u64..hb.MOST_ROOM + 1u64 { a.bytes.push((room_after(n) ?? hb.STOCK_NONE).to_u8()) }
+    let take = a.bytes.len()
+    a.make_take(l)
+    let fresh = a.bytes.len()
+    a.make_fresh(l, at + take, of)
+    let grow = a.bytes.len()
+    a.make_grow(l, next)
+    let cell = a.bytes.len()
+    a.make_cell(l)
+    MakeCode { take: at + take, fresh: at + fresh, grow: at + grow, cell: at + cell }
+}
+
+fn Asm.carry(mut a: Asm) { a.bytes.push(0xf9u8) }
+/// Load what is charged so far into d. Go to `stop` if a collection is due, or if less than SPARE is left. Uses rax.
+priv fn Asm.may_allocate(mut a: Asm, l: Layout, d: u8, stop: u32) {
+    a.load(true, d, field(VM, l.vm_bytes))
+    a.alu(true, CMP, d, .M(field(VM, l.vm_collect)))
+    a.jcc(IF_AE, stop)
+    a.lea(RAX, At { base: d, disp: SPARE })
+    a.alu(true, CMP, RAX, .M(field(VM, l.vm_limit)))
+    a.jcc(IF_A, stop)
+    a.cmp8(field(VM, l.vm_stress), 0u8)
+    a.jcc(IF_NE, stop)
+}
+/// Give the entry whose id is in rcx the color of what is alive. Uses rdx and `t`.
+priv fn Asm.color(mut a: Asm, l: Layout, states: u32, t: u8) {
+    a.load(true, RDX, field(VM, states + l.vec_ptr))
+    a.load_byte(t, field(VM, l.vm_color))
+    a.store_byte(At { base: RDX, index: RCX }, t)
+}
+
+priv fn Asm.make_take(mut a: Asm, l: Layout) {
+    let (stop, empty, fail) = (a.label(), a.label(), a.label())
+    a.push(R8)
+    a.push(R9)
+    a.may_allocate(l, R8, stop)
+    a.alu(true, ADD, R8, .R(RDX))
+    a.load(true, R9, field(VM, l.vm_stock + l.vec_ptr))
+    a.lea(R9, At { base: R9, index: RCX, scale: 2u8 })
+    a.mov(false, RDX, RCX)
+    a.load(false, RCX, field(R9, 0u32))
+    a.alu_imm(false, CMP, .R(RCX), NO_ID32)
+    a.jcc(IF_E, empty)
+    a.lea(RAX, At { base: RCX, index: RCX, scale: 2u8 })
+    a.load(false, RDX, part(l.obj_shape))
+    a.store(false, field(R9, 0u32), RDX)
+    a.load(true, RDX, part(l.obj_slots + l.vec_cap))
+    a.lea(R8, At { base: R8, index: RDX, scale: 3u8, disp: l.obj_size.to_i32() })
+    a.store(true, field(VM, l.vm_bytes), R8)
+    a.color(l, l.vm_live, R8)
+    a.pop(R9)
+    a.pop(R8)
+    a.test(false, RCX, RCX)      // clears the carry flag
+    a.ret()
+    a.bind(empty)
+    a.store(false, field(VM, l.vm_wanted), RDX)
+    a.imm(RAX, REFILL.to_u64())
+    a.jmp(fail)
+    a.bind(stop)
+    a.imm(RAX, STOP.to_u64())
+    a.bind(fail)
+    a.pop(R9)
+    a.pop(R8)
+    a.carry()
+    a.ret()
+}
+
+/// As hb.Vm.new_receiver does, for a callee whose site still holds.
+priv fn Asm.make_fresh(mut a: Asm, l: Layout, take: u64, of: u64) {
+    let (stop, fail) = (a.label(), a.label())
+    let site = (hb.MAKER_SITES * l.site_size.to_u64()).to_u32()
+    for r in [RCX, RDX, RAX] { a.push(r) }
+    a.mov(false, RAX, R10)
+    a.mov(false, R8, RAX)
+    a.alu_imm(false, AND, .R(R8), (hb.MAKERS - 1u64).to_i32())
+    a.imul_imm(true, R8, R8, l.site_size.to_i32())
+    a.alu(true, ADD, R8, .M(field(VM, l.vm_sites + l.vec_ptr)))
+    a.alu(false, CMP, RAX, .M(field(R8, site + l.site_holder)))
+    a.jcc(IF_NE, stop)
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.load(false, R9, part(l.obj_shape))
+    a.alu(false, CMP, R9, .M(field(R8, site + l.site_shape)))
+    a.jcc(IF_NE, stop)
+    // The shape that objects start with must still have the function's prototype.
+    a.load(true, R9, part(l.obj_slots + l.vec_ptr))
+    a.load(false, RCX, field(R8, site + l.site_slot))
+    a.load(true, R9, At { base: R9, index: RCX, scale: 3u8 })
+    a.load(false, R10, field(R8, site + l.site_next))
+    a.imul_imm(true, RCX, R10, l.shape_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_shapes + l.vec_ptr)))
+    a.alu(true, CMP, R9, .M(field(RCX, l.shape_proto)))
+    a.jcc(IF_NE, stop)
+    a.load(false, RCX, field(R8, site + l.site_epoch))
+    a.imm(RAX, of)
+    a.load_byte(RCX, At { base: RAX, index: RCX })
+    a.imm(RDX, 0u64)
+    let to = a.outside(take)
+    a.call(to)
+    a.jcc(IF_B, fail)
+    a.store(false, part(l.obj_shape), R10)
+    a.imm(R8, hb.TAG_OBJ << 48u64)
+    a.alu(true, OR, R8, .R(RCX))       // clears the carry flag
+    for r in [RAX, RDX, RCX] { a.pop(r) }
+    a.ret()
+    a.bind(stop)
+    a.imm(RAX, STOP.to_u64())
+    a.bind(fail)
+    for r in [RCX, RDX, RCX] { a.pop(r) }
+    a.carry()
+    a.ret()
+}
+
+/// Exchange the vector's buffer for the bigger one of an object in the stock, which then belongs in the list for the old one.
+priv fn Asm.make_grow(mut a: Asm, l: Layout, next: u64) {
+    let (stop, empty, fail) = (a.label(), a.label(), a.label())
+    let saved = [RAX, RCX, R8, R9, RSI, RDI]
+    for r in saved { a.push(r) }
+    let cap = field(RDX, l.vec_cap)
+    a.load(true, RDI, cap)
+    a.alu_imm(true, CMP, .R(RDI), hb.MOST_ROOM.to_i32())
+    a.jcc(IF_A, stop)
+    a.imm(RAX, next)
+    a.load_byte(RCX, At { base: RAX, index: RDI })
+    a.load(true, R8, field(VM, l.vm_bytes))
+    a.lea(RAX, At { base: R8, disp: SPARE })
+    a.alu(true, CMP, RAX, .M(field(VM, l.vm_limit)))
+    a.jcc(IF_A, stop)
+    a.load(true, R9, field(VM, l.vm_stock + l.vec_ptr))
+    a.load(false, RSI, At { base: R9, index: RCX, scale: 2u8 })
+    a.alu_imm(false, CMP, .R(RSI), NO_ID32)
+    a.jcc(IF_E, empty)
+    a.lea(RAX, At { base: RSI, index: RSI, scale: 2u8 })
+    // Unlink the object and link it into the other list.
+    let link = part(l.obj_shape)
+    a.push(RDX)
+    a.load(false, RDX, link)
+    a.store(false, At { base: R9, index: RCX, scale: 2u8 }, RDX)
+    a.load(false, RDX, At { base: R9, index: RDI, scale: 2u8 })
+    a.store(false, link, RDX)
+    a.store(false, At { base: R9, index: RDI, scale: 2u8 }, RSI)
+    a.pop(RDX)
+    // Charge the difference.
+    let room = part(l.obj_slots + l.vec_cap)
+    a.load(true, RCX, room)
+    a.store(true, cap, RCX)
+    a.store(true, room, RDI)
+    a.alu(true, SUB, RCX, .R(RDI))
+    a.lea(R8, At { base: R8, index: RCX, scale: 3u8 })
+    a.store(true, field(VM, l.vm_bytes), R8)
+    // Exchange the buffers and copy what the old one holds, from its end.
+    let buffer = part(l.obj_slots + l.vec_ptr)
+    a.load(true, RSI, field(RDX, l.vec_ptr))
+    a.load(true, RCX, buffer)
+    a.store(true, field(RDX, l.vec_ptr), RCX)
+    a.store(true, buffer, RSI)
+    let (again, done) = (a.label(), a.label())
+    a.bind(again)
+    a.alu_imm(true, SUB, .R(RDI), 1i32)
+    a.jcc(IF_S, done)
+    a.load(true, RAX, At { base: RSI, index: RDI, scale: 3u8 })
+    a.store(true, At { base: RCX, index: RDI, scale: 3u8 }, RAX)
+    a.jmp(again)
+    a.bind(done)
+    for k in 0u64..6u64 { a.pop(saved[5u64 - k]) }
+    a.test(false, RCX, RCX)
+    a.ret()
+    a.bind(empty)
+    a.store(false, field(VM, l.vm_wanted), RCX)
+    a.imm(RAX, REFILL.to_u64())
+    a.jmp(fail)
+    a.bind(stop)
+    a.imm(RAX, STOP.to_u64())
+    a.bind(fail)
+    for k in 0u64..5u64 { a.pop(saved[5u64 - k]) }
+    a.lea(RSP, field(RSP, 8u32))
+    a.carry()
+    a.ret()
+}
+
+priv fn Asm.make_cell(mut a: Asm, l: Layout) {
+    let (stop, empty, fail) = (a.label(), a.label(), a.label())
+    a.push(R8)
+    a.may_allocate(l, R8, stop)
+    a.load(true, RCX, field(VM, l.vm_free_cells + l.vec_len))
+    a.alu_imm(true, SUB, .R(RCX), 1i32)
+    a.jcc(IF_B, empty)
+    a.store(true, field(VM, l.vm_free_cells + l.vec_len), RCX)
+    a.alu_imm(true, ADD, .R(R8), 8i32)
+    a.store(true, field(VM, l.vm_bytes), R8)
+    a.load(true, RAX, field(VM, l.vm_free_cells + l.vec_ptr))
+    a.load(false, RCX, At { base: RAX, index: RCX, scale: 2u8 })
+    a.load(true, RAX, field(VM, l.vm_cells + l.vec_ptr))
+    a.store(true, At { base: RAX, index: RCX, scale: 3u8 }, RDX)
+    a.color(l, l.vm_live_cells, R8)
+    a.pop(R8)
+    a.test(false, RCX, RCX)
+    a.ret()
+    a.bind(empty)
+    a.store_imm(false, field(VM, l.vm_wanted), hb.STOCK_CELLS.to_i32())
+    a.imm(RAX, REFILL.to_u64())
+    a.jmp(fail)
+    a.bind(stop)
+    a.imm(RAX, STOP.to_u64())
+    a.bind(fail)
+    a.pop(R8)
+    a.carry()
+    a.ret()
+}
+
+// Instructions
+
+/// Whether this New or SuperCall probably calls a function that machine code can start.
+fn can_do(vm: hb.Vm, ins: [hb.Ins], pc: u64, slots: [hb.Value], closure: Option<u64>) -> bool {
+    let left = 64u64
+    let f = probable(vm, ins, pc, ins[pc].b, slots, closure, mut left)
+    if !f.is_obj() || f.id().to_u64() >= vm.heap.objs.len() { return true }
+    let o = f.id().to_u64()
+    if vm.heap.objs[o].class != .Function || vm.heap.objs[o].data == hb.NO_ID { return false }
+    let c = vm.heap.funcs[vm.heap.objs[o].data.to_u64()].code
+    c != hb.NO_ID && vm.codes[c.to_u64()].flags & hb.CF_NOT_NEW == 0u32 && callable(vm, c.to_u64())
+}
+
+fn Unit.construct(mut u: Unit, i: hb.Ins, pc: u32) {
+    u.forget_caches()
+    u.closure(i.b, pc, true)
+    u.start(i, i.b, i.c, pc, 1i32)
+}
+
+/// Leave with what a routine of MakeCode has in rax. `steps` were taken for the instruction.
+fn Unit.refused(mut u: Unit, pc: u32, steps: i32 = 0i32) -> u32 { u.later(.Refused { pc, steps }) }
+
+/// Take an object from list k. Returns the machine register that has its id, with u.header's rax for it.
+priv fn Unit.take(mut u: Unit, k: u32, extra: u32, pc: u32) -> u8 {
+    let refused = u.refused(pc)
+    let m = u.grab(false)
+    u.a.imm(RCX, k.to_u64())
+    u.a.imm(RDX, extra.to_u64())
+    let to = u.a.outside(u.s.make.take)
+    u.a.call(to)
+    u.a.jcc(IF_B, refused)
+    u.a.mov(false, m, RCX)
+    m
+}
+/// Make the object whose id is in m the value of r. Uses rax.
+priv fn Unit.object_result(mut u: Unit, r: u8, m: u8) {
+    u.a.imm(RAX, hb.TAG_OBJ << 48u64)
+    u.a.alu(true, OR, RAX, .R(m))
+    u.a.store(true, slot(r), RAX)
+    u.learn(r, Fact { kind: .Obj, at: m })
+}
+/// A machine register with the shape of an empty object with this prototype, a field of the Vm. `group` is hb.shape_group.
+priv fn Unit.empty_shape(mut u: Unit, proto: u32, group: u64, miss: u32) -> u8 {
+    let m = u.grab(false)
+    u.a.load(true, RDX, field(VM, proto))
+    if group != 0u64 { u.a.imm(RAX, group << 32u64); u.a.alu(true, OR, RDX, .R(RAX)) }
+    u.a.mov(false, RCX, RDX)
+    if group != 0u64 { u.a.alu_imm(false, XOR, .R(RCX), (group << 2u64).to_i32()) }
+    u.a.alu_imm(false, AND, .R(RCX), 15i32)
+    u.a.alu(true, CMP, RDX, .M(At { base: VM, index: RCX, scale: 3u8, disp: u.l.vm_roots.to_i32() }))
+    u.a.jcc(IF_NE, miss)
+    u.a.load(false, m, At { base: VM, index: RCX, scale: 2u8, disp: u.l.vm_root_shapes.to_i32() })
+    m
+}
+/// Copy n registers from r on to where rcx points.
+priv fn Unit.copy_out(mut u: Unit, r: u8, n: u64) {
+    for k in 0u64..n {
+        u.a.load(true, RDX, slot(r + k.to_u8()))
+        u.a.store(true, field(RCX, k.to_u32() * 8u32), RDX)
+    }
+}
+
+/// Returns false if this ends the unit's path.
+fn Unit.new_literal(mut u: Unit, i: hb.Ins, pc: u32) -> bool {
+    let n = i.c.to_u64()
+    let .Some(k) = room<u64>(n) else { return false }
+    let miss = u.later(.Exit(STOP | pc))
+    let shape = u.site_at(i) + u.l.site_shape
+    u.table(RCX, u.l.vm_sites)
+    u.a.alu_imm(false, CMP, .M(field(RCX, shape)), NO_ID32)
+    u.a.jcc(IF_E, miss)
+    let m = u.take(hb.STOCK_OBJECTS + k, 0u32, pc)
+    u.table(RCX, u.l.vm_sites)
+    u.a.load(false, RCX, field(RCX, shape))
+    u.a.store(false, part(u.l.obj_shape), RCX)
+    u.a.store_imm(true, part(u.l.obj_slots + u.l.vec_len), n.to_i32())
+    u.a.load(true, RCX, part(u.l.obj_slots + u.l.vec_ptr))
+    u.copy_out(i.b, n)
+    u.object_result(i.a, m)
+    true
+}
+fn Unit.new_object(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    let shape = u.empty_shape(u.l.vm_object, 0u64, miss)
+    let m = u.take(hb.STOCK_OBJECTS, 0u32, pc)
+    u.a.store(false, part(u.l.obj_shape), shape)
+    u.object_result(i.a, m)
+}
+/// The bytes of an array besides its object and its elements, as in hb.array_bytes.
+const ARRAY_EXTRA: u32 = 24
+fn Unit.new_array(mut u: Unit, i: hb.Ins, pc: u32) -> bool {
+    let n = i.c.to_u64()
+    let .Some(k) = room<u64>(n) else { return false }
+    let miss = u.later(.Exit(STOP | pc))
+    let shape = u.empty_shape(u.l.vm_array, 1u64, miss)
+    let m = u.take(hb.STOCK_ARRAYS + k, ARRAY_EXTRA + k * 8u32, pc)
+    u.a.store(false, part(u.l.obj_shape), shape)
+    if n != 0u64 {
+        u.vector()
+        u.a.store_imm(true, field(RCX, u.l.vec_len), n.to_i32())
+        u.a.load(true, RCX, field(RCX, u.l.vec_ptr))
+        u.copy_out(i.b, n)
+    }
+    u.object_result(i.a, m)
+    true
+}
+fn Unit.new_cell(mut u: Unit, i: hb.Ins, pc: u32) {
+    let refused = u.refused(pc)
+    u.a.load(true, RDX, slot(i.b))
+    let to = u.a.outside(u.s.make.cell)
+    u.a.call(to)
+    u.a.jcc(IF_B, refused)
+    u.a.imm(RAX, hb.TAG_CELL << 48u64)
+    u.a.alu(true, OR, RAX, .R(RCX))
+    u.any_result(i.a)
+}
+
+/// A closure that machine code can make: its code, what its cells are and the room for them.
+struct Closure { code: u32, room: u32, cells: Vec<hb.Capture> }
+fn closures(vm: hb.Vm, c: u64) -> Vec<Option<Closure>> {
+    let all: Vec<Option<Closure>> = []
+    for k in vm.codes[c].children {
+        let code = k.to_u64()
+        let list: Option<u32> = if vm.codes[code].flags & (hb.CF_GENERATOR | hb.CF_ASYNC) != 0u32 { .None } else { room<u32>(vm.codes[code].captures.len()) }
+        all.push(match list { .Some(n) => .Some(move Closure { code: k, room: n, cells: vm.codes[code].captures.clone() }), .None => .None })
+    }
+    all
+}
+fn Unit.new_function(mut u: Unit, i: hb.Ins, pc: u32) -> bool {
+    // With c it makes a getter or a setter.
+    if i.c != 0u8 { return false }
+    let at = i.imm.to_u32().to_u64()
+    if u.closures[at].is_none() { return false }
+    let l = u.l
+    let miss = u.later(.Exit(STOP | pc))
+    let made = u.closures[at].clone() ?? Closure { code: 0u32, room: 0u32, cells: [] }
+    let shape = u.empty_shape(l.vm_function, 2u64, miss)
+    let m = u.take(hb.STOCK_FUNCS + made.room, l.func_size + made.room * 4u32, pc)
+    u.a.store(false, part(l.obj_shape), shape)
+    u.a.load(false, RCX, part(l.obj_data))
+    u.a.imul_imm(true, RCX, RCX, l.func_size.to_i32())
+    u.a.alu(true, ADD, RCX, .M(field(VM, l.vm_funcs + l.vec_ptr)))
+    u.a.store_imm(false, field(RCX, l.func_code), made.code.to_i32())
+    u.a.imm(RDX, ((u.flags & hb.CF_REALM) >> 16u32).to_u64())
+    u.a.op(0x66u8, false, false, 0x89u8, RDX, .M(field(RCX, l.func_realm)))
+    let cells = made.cells.clone()
+    if cells.len() != 0u64 {
+        u.a.store_imm(true, field(RCX, l.func_cells + l.vec_len), cells.len().to_i32())
+        u.a.load(true, RCX, field(RCX, l.func_cells + l.vec_ptr))
+        // The running closure's own cells.
+        u.a.load(false, RAX, field(FRAME, l.frame_data))
+        u.a.imul_imm(true, RAX, RAX, l.func_size.to_i32())
+        u.a.alu(true, ADD, RAX, .M(field(VM, l.vm_funcs + l.vec_ptr)))
+        u.a.load(true, RAX, field(RAX, l.func_cells + l.vec_ptr))
+        for k in 0u64..cells.len() {
+            let c = cells[k]
+            if c.from_register { u.a.load(false, RDX, slot(c.index.to_u8())) } else { u.a.load(false, RDX, field(RAX, c.index * 4u32)) }
+            u.a.store(false, field(RCX, k.to_u32() * 4u32), RDX)
+        }
+    }
+    u.object_result(i.a, m)
+    true
+}
+
+/// ArrayPush of registers to an array that only the running code knows yet.
+fn Unit.append_all(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    let m = u.object(i.a, miss)
+    let n = i.c.to_i32()
+    let again = u.a.label()
+    let full = u.later(.Full { pc, elements: true, n, back: again })
+    u.header(m)
+    u.vector()
+    u.a.bind(again)
+    u.a.load(true, RDX, field(RCX, u.l.vec_len))
+    u.a.lea(RAX, At { base: RDX, disp: n })
+    u.a.alu(true, CMP, RAX, .M(field(RCX, u.l.vec_cap)))
+    u.a.jcc(IF_A, full)
+    u.a.store(true, field(RCX, u.l.vec_len), RAX)
+    u.a.load(true, RCX, field(RCX, u.l.vec_ptr))
+    u.a.lea(RCX, At { base: RCX, index: RDX, scale: 3u8 })
+    u.copy_out(i.b, n.to_u64())
+}
+/// Find room for n more values in a vector whose length is in rdx, then go back: the one that rcx points to or else the
+/// slots of the object that u.header was for.
+fn Unit.cold_full(mut u: Unit, pc: u32, elements: bool, n: i32, back: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    let refused = u.refused(pc)
+    let cap = if elements { field(RCX, u.l.vec_cap) } else { part(u.l.obj_slots + u.l.vec_cap) }
+    // Not equal: a vector that shares the items of a constant has no room. Or it needs more than twice as much.
+    u.a.alu(true, CMP, RDX, .M(cap))
+    u.a.jcc(IF_NE, miss)
+    if n > 4i32 { u.a.alu_imm(true, CMP, .R(RDX), n); u.a.jcc(IF_B, miss) }
+    if elements { u.a.mov(true, RDX, RCX) } else { u.a.lea(RDX, part(u.l.obj_slots)) }
+    let to = u.a.outside(u.s.make.grow)
+    u.a.call(to)
+    u.a.jcc(IF_B, refused)
+    u.a.jmp(back)
+}
+
+// Classes
+
+/// The prototype of the function in r[b], or of the object that is its home.
+fn Unit.super_base(mut u: Unit, i: hb.Ins, pc: u32) {
+    let l = u.l
+    let miss = u.later(.Exit(STOP | pc))
+    let m = u.object(i.b, miss)
+    u.header(m)
+    if i.imm == 0i32 {
+        u.class_is(l.class_function, miss)
+        u.a.load(false, RCX, part(l.obj_data))
+        u.a.imul_imm(true, RCX, RCX, l.func_size.to_i32())
+        u.a.alu(true, ADD, RCX, .M(field(VM, l.vm_funcs + l.vec_ptr)))
+        u.a.load(false, RCX, field(RCX, l.func_home))
+        u.header(RCX)
+    }
+    u.a.load(false, RCX, part(l.obj_shape))
+    u.a.imul_imm(true, RCX, RCX, l.shape_size.to_i32())
+    u.a.alu(true, ADD, RCX, .M(field(VM, l.vm_shapes + l.vec_ptr)))
+    u.a.load(true, RAX, field(RCX, l.shape_proto))
+    u.any_result(i.a)
+}
+/// Whether super() has been called.
+fn Unit.check_this(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.a.imm(RAX, hb.UNINIT.raw)
+    u.a.alu(true, CMP, RAX, .M(slot(i.a)))
+    u.a.jcc(if i.imm == 0i32 { IF_E } else { IF_NE }, miss)
+}
+fn Unit.new_target(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.a.load(false, RAX, field(FRAME, u.l.frame_flags))
+    u.a.alu_imm(false, AND, .R(RAX), (hb.FF_STEP | hb.FF_ASYNC).to_i32())
+    u.a.jcc(IF_NE, miss)
+    u.a.load(true, RAX, field(FRAME, u.l.frame_target))
+    u.any_result(i.a)
+}

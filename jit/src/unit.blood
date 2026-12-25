@@ -64,7 +64,10 @@ enum Arg { R(u8), K(u64) }
 enum Cold {
     Exit(u32)                                             // hand this result to Blood
     Unpoll { pc: u32, steps: i32 }                        // too few steps are left
-    Callee { pc: u32, r: u8, at: u32, back: u32 }         // not the closure that this call saw last
+    Callee { pc: u32, r: u8, at: u32, new: bool, back: u32 }   // not the closure that this call saw last
+    Refused { pc: u32, steps: i32 }                       // rax is what a routine of MakeCode returned
+    Full { pc: u32, elements: bool, n: i32, back: u32 }   // see Unit.cold_full
+    Later(u32)                                            // `this` is not initialized
     Numeric(u32)                                          // do this arithmetic in doubles, then go on in another unit
     Compare(u32)                                          // the same for a jump that compares
     Bits(u32), Divide(u32), Remainder(u32), Negate(u32)   // the same for these
@@ -74,10 +77,13 @@ enum Cold {
     Slot { pc: u32, own: bool, back: u32 }                // the other kind of GetField
     Write { pc: u32, adds: bool, back: u32 }              // the other kind of SetField
     SeenRead { pc: u32, back: u32 }, SeenWrite { pc: u32, back: u32 }   // edx is a shape that the site did not see last
+    PrivateMethod { pc: u32, back: u32 }                  // the name at pc is no field
+    Getter(u32)                                           // rcx is the shared site of an accessor
     Constructed(u32)                                      // return from a frame with flags
     Hole { pc: u32, back: u32 }                           // rax holds an element that is not a double
     Append { pc: u32, array: u8, n: u8, back: u32 }       // the array has no element n
     View { pc: u32, n: u8, back: u32 }                    // element n of an object that is no array, whose header is in rax
+    ViewLength(u32)                                       // the length of an object that is no array
     Length(u32), Field(u32)                               // a string where this read expected an object, or the other way around
     Name(u32)                                             // the index at pc is no int32
     Math { pc: u32, op: hb.MathOp }                       // this call of a Math function has other numbers than int32
@@ -96,6 +102,8 @@ struct Unit {
     id: u32, flags: u32, params: u32
     sites: Vec<hb.Site>, first_site: u32
     seen: Vec<u16>                // for each instruction, what to expect of its operands, see expected
+    fits: Vec<bool>               // and whether a New or SuperCall probably calls a function that machine code can start
+    closures: Vec<Option<Closure>>   // what NewFunc makes, by the number in the instruction
     slots: Vec<hb.Value>          // the frame's registers right now, as a guess at the types to expect
     known: Vec<u32>, base: u64    // the function's Native.resume, and what its offsets count from
     entries: Vec<(u32, u32)> = [] // instructions that this unit adds to it, and their labels
@@ -127,11 +135,17 @@ fn effects(i: hb.Ins) -> Option<(Regs, u8)> {
         .LoadInt | .LoadConst | .LoadMisc => .Some((none, i.a))
         .Move | .AddInt | .SubInt | .Inc | .Neg | .BitNot | .ToNumber | .ToNumeric | .ToKey => .Some((none.with(i.b), i.a))
         .Add | .Sub | .Mul | .Div | .Rem | .And | .Or | .Xor | .Shl | .Sar | .Shr => .Some((none.with(i.b).with(i.c), i.a))
-        .Lt | .Le | .Gt | .Ge | .SEq | .SNe | .GetElem => .Some((none.with(i.b).with(i.c), i.a))
+        .Lt | .Le | .Gt | .Ge | .SEq | .SNe | .InstanceOf | .In | .GetSuper | .GetPrivate | .GetElem => .Some((none.with(i.b).with(i.c), i.a))
         .Not | .CellGet | .GetField | .GetLength => .Some((none.with(i.b), i.a))
         .CapGet | .GlobalGet => .Some((none, i.a))
         // What these read is in the slots already.
-        .Call | .Join => .Some((none, i.a))
+        .Call | .Join | .New | .NewLiteral | .NewArray | .NewObject | .NewFunc => .Some((none, i.a))
+        .CallApply => if i.c == 2u8 { .Some((none, i.a)) } else { .None }
+        .SuperCall => if i.imm == 0i32 { .Some((none, i.a)) } else { .None }
+        .NewTarget | .Callee => .Some((none, i.a))
+        .NewCell | .SuperBase => .Some((none.with(i.b), i.a))
+        .CheckThis => .Some((none.with(i.a), NONE))
+        .ArrayPush => if i.imm == 0i32 { .Some((none.with(i.a), NONE)) } else { .None }
         .Jump | .Poll => .Some((none, NONE))
         .BindThis => .Some((none.with(0u8), NONE))
         .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined | .CapSet | .GlobalSet | .CheckInit | .CheckCoercible => .Some((none.with(i.a), NONE))
@@ -140,7 +154,7 @@ fn effects(i: hb.Ins) -> Option<(Regs, u8)> {
         .IterOpen => .Some((if i.c == 4u8 { none } else { none.with(i.b) }, i.a))
         .IterNext => .Some((none.with(i.b).with(i.b + 1u8), i.a))
         .IterClose => .Some((none.with(i.a).with(i.a + 1u8), NONE))
-        .SetElem => .Some((none.with(i.a).with(i.b).with(i.c), NONE))
+        .SetElem | .SetPrivate => .Some((none.with(i.a).with(i.b).with(i.c), NONE))
         _ => .None
     }
 }
@@ -184,15 +198,18 @@ fn compile(l: Layout, s: Stubs, vm: hb.Vm, c: u32, base: u64, start: u32, arena:
     let closure = if base == 0u64 { Option<u64>.None } else { function_data(vm, vm.stack[base - 1u64]) }
     if closure is .Some(data) && vm.heap.funcs[data].code != c { closure = .None }
     let seen = Vec.filled(f.ins.len(), 0u16)
-    for k in 0u64..f.ins.len() { if f.ins[k].op is .Call | .GetElem | .SetElem | .GetLength | .IterOpen | .IterNext | .IterClose { seen[k] = expected(vm, f.ins, k, slots, closure) } }
+    for k in 0u64..f.ins.len() { if f.ins[k].op is .Call | .GetElem | .SetElem | .GetLength | .IterOpen | .IterNext | .IterClose {
+        seen[k] = if f.ins[k].op == .Call && k != start.to_u64() && unread(f.ins, k, sites, first_site) { UNREAD } else { expected(vm, f.ins, k, slots, closure) }
+    } }
+    let fits = Vec.filled(f.ins.len(), true)
+    for k in 0u64..f.ins.len() { if f.ins[k].op is .New | .SuperCall { fits[k] = can_do(vm, f.ins, k, slots, closure) } }
     let n = slots.len()
     let heads = Vec.filled(f.ins.len(), NO_VERSION)
     let u = Unit {
         l, s, f: move f, consts: vm.codes[c.to_u64()].consts.clone(), id: c, flags, params: vm.codes[c.to_u64()].params, sites: move sites, first_site
-        seen: move seen, slots: move slots, heads: move heads, known: vm.natives[c.to_u64()].resume.clone(), base: arena.base, st: blank(n), calls: vm.calls.len() / SEEN_WORDS
+        seen: move seen, fits: move fits, closures: closures(vm, c.to_u64()), slots: move slots, heads: move heads, known: vm.natives[c.to_u64()].resume.clone(), base: arena.base, st: blank(n), calls: vm.calls.len() / SEEN_WORDS
     }
-    // drive starts a function that wants its arguments in an array, and a class constructor.
-    let enters = start == 0u32 && flags & (hb.CF_ARGS | hb.CF_CTOR) == 0u32
+    let enters = start == 0u32 && callable(vm, c.to_u64())
     if !enters && !u.pays(start) {
         let Unit { calls, f, .. } = move u
         return Made { bytes: [], entries: [], stops: [start], enters: false, calls, f: move f }
@@ -209,7 +226,7 @@ fn compile(l: Layout, s: Stubs, vm: hb.Vm, c: u32, base: u64, start: u32, arena:
     u.a.link(arena.next(u.a.bytes.len()))
     let entries: Vec<(u32, u32)> = []
     // Only a prologue can come before an instruction to stop at.
-    for (pc, label) in u.entries { if pc != start || u.pays(pc) { entries.push((pc, u.a.labels[label.to_u64()].to_u32())) } }
+    for (pc, label) in u.entries { if u.seen[pc.to_u64()] != UNREAD && (pc != start || u.pays(pc)) { entries.push((pc, u.a.labels[label.to_u64()].to_u32())) } }
     let Unit { a, calls, f, stops, .. } = move u
     let Asm { bytes, .. } = move a
     Made { bytes: move bytes, entries: move entries, stops: move stops, enters, calls, f: move f }
@@ -297,6 +314,7 @@ fn Unit.choose(mut u: Unit, pc: u32) -> (u32, u32, Vec<(u8, u8)>) {
     (u.versions[best.to_u64()].label, best, move loads)
 }
 const ANY_CLOSURE: u16 = 0u16      // the native field of functions that are written in JS or bound
+const UNREAD: u16 = 0xffffu16      // see unread
 const NO_VERSION: u32 = 0xffff_ffffu32
 
 fn Unit.fill(mut u: Unit, loads: [(u8, u8)]) {
@@ -362,18 +380,22 @@ fn Unit.leave(mut u: Unit, pc: u32, always: bool = false) {
 fn Unit.stop(mut u: Unit, result: u32, pc: u32) {
     u.exit(result)
     if u.f.ins[pc.to_u64()].op is .Throw | .ThrowError || pc.to_u64() + 1u64 == u.f.ins.len() { return }
+    if u.seen[pc.to_u64() + 1u64] == UNREAD { return }
     if u.pays(pc + 1u32) { let _ = u.entry(pc + 1u32) } else { u.stops.push(pc + 1u32) }
 }
 /// Whether machine code gets past the instruction at pc. Looking further ahead than one did not pay.
 fn Unit.pays(u: Unit, pc: u32) -> bool {
     let i = u.f.ins[pc.to_u64()]
     let native = u.seen[pc.to_u64()]
+    if u.on_bigs(i) { return false }
     match i.op {
         .Call => native == ANY_CLOSURE || inlines(native, i.c)
+        .CallApply => u.passes_on(i)
+        .New | .SuperCall => u.fits[pc.to_u64()] && i.imm == 0i32
         // 1 and 2 start for-in and yield*.
         .IterOpen => i.c != 1u8 && i.c != 2u8 && native is ARRAY_LOOP | SET_LOOP | LITERAL_LOOP | UNSEEN_LOOP && u.leaves_pattern(i, pc) is .None
         .IterNext | .IterClose => native != OTHER_LOOP
-        _ => starts(i) && !u.on_bigs(i)
+        _ => starts(i)
     }
 }
 /// Whether this is arithmetic on what are probably BigInts, all of which is for drive.
@@ -556,13 +578,31 @@ fn Unit.instruction(mut u: Unit, pc: u32) -> Option<u32> {
         .CheckCoercible => u.coercible(i, pc)
         .BindThis => { let other = u.later(.Exit(STOP | pc)); let _ = u.object(0u8, other) }
         .Call => { return u.call(i, pc) }
+        .CallApply => { if !u.passes_on(i) { u.stop(STOP | pc, pc); return .None }; u.pass_on(i, pc) }
+        .New | .SuperCall => { if !u.fits[pc.to_u64()] || i.imm != 0i32 { u.stop(STOP | pc, pc); return .None }; u.construct(i, pc) }
+        .SuperBase => u.super_base(i, pc)
+        .CheckThis => u.check_this(i, pc)
+        .NewTarget => u.new_target(i, pc)
+        .Callee => { u.a.load(true, RAX, At { base: W, disp: -8i32 }); u.any_result(i.a) }
+        .InstanceOf => u.instance_of(i, pc)
+        .In => u.has(i, pc)
+        .GetSuper => u.get_super(i, pc)
+        .GetPrivate | .SetPrivate => u.private_name(i, pc)
+        .NewLiteral => {
+            if u.hands_over(i, pc) { return .None }
+            if !u.new_literal(i, pc) { u.stop(STOP | pc, pc); return .None }
+        }
+        .NewArray => { if !u.new_array(i, pc) { u.stop(STOP | pc, pc); return .None } }
+        .NewFunc => { if !u.new_function(i, pc) { u.stop(STOP | pc, pc); return .None } }
+        .NewObject => u.new_object(i, pc)
+        .NewCell => u.new_cell(i, pc)
+        .ArrayPush => { if i.imm != 0i32 { u.stop(STOP | pc, pc); return .None }; u.append_all(i, pc) }
         .Poll => u.spend(pc)
         .IterOpen => { return u.loop_open(i, pc) }
         .IterNext => { return u.loop_next(i, pc) }
         .IterClose => u.loop_close(i, pc)
         .Yield => { u.yields(i, pc); return .None }
         .Delegate => { u.delegate(i, pc); return .None }
-        .NewLiteral => { if !u.hands_over(i, pc) { u.stop(STOP | pc, pc) }; return .None }
         .Return | .ReturnUndef => {
             u.give_back(i, pc)
             return .None
@@ -694,7 +734,14 @@ fn Unit.cold(mut u: Unit, move x: Late) {
     match move what {
         .Exit(result) => u.exit(result)
         .Unpoll { pc, steps } => { u.a.alu_imm(true, ADD, .R(FUEL), steps); u.exit(STOP | pc) }
-        .Callee { pc, r, at, back } => u.cold_callee(pc, r, at, back)
+        .Callee { pc, r, at, new, back } => u.cold_callee(pc, r, at, new, back)
+        .Refused { pc, steps } => {
+            if steps != 0i32 { u.a.alu_imm(true, ADD, .R(FUEL), steps) }
+            u.a.alu_imm(false, OR, .R(RAX), pc.to_i32())
+            u.a.jmp_far(u.s.out)
+        }
+        .Full { pc, elements, n, back } => u.cold_full(pc, elements, n, back)
+        .Later(back) => { u.a.imm(R8, hb.UNINIT.raw); u.a.jmp(back) }
         .Numeric(pc) => {
             let i = u.f.ins[pc.to_u64()]
             let (x, y) = operands(i)
@@ -736,11 +783,13 @@ fn Unit.cold(mut u: Unit, move x: Late) {
             let miss = u.later(.Exit(STOP | pc))
             let i = u.f.ins[pc.to_u64()]
             let site = u.site_at(i)
-            if adds { u.add_slot(site, i.b, true, miss) } else { u.write_slot(site, i.b, miss) }
+            if adds { u.add_slot(site, i.b, true, pc, miss) } else { u.write_slot(site, i.b, miss) }
             u.a.jmp(back)
         }
         .SeenRead { pc, back } => u.cold_seen_read(pc, back)
         .SeenWrite { pc, back } => u.cold_seen_write(pc, back)
+        .PrivateMethod { pc, back } => u.cold_method(pc, back)
+        .Getter(pc) => u.cold_getter(pc)
         .Constructed(pc) => u.cold_constructed(pc)
         .Hole { pc, back } => {
             let miss = u.later(.Exit(STOP | pc))
@@ -749,6 +798,7 @@ fn Unit.cold(mut u: Unit, move x: Late) {
         }
         .Append { pc, array, n, back } => u.cold_append(pc, array, n, back)
         .Length(pc) => u.cold_length(pc)
+        .ViewLength(pc) => u.cold_view_length(pc)
         .Field(pc) => u.cold_field(pc)
         .Name(pc) => u.cold_name(pc)
         .Math { pc, op } => u.cold_math(pc, op)

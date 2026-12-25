@@ -6,16 +6,18 @@ namespace jit
 
 // How a caller passes what the callee's frame needs.
 const CALLEE_ID: u8 = 0u8        // rax: the closure's object. Only the lower half counts
-const CALLEE_DATA: u8 = 1u8      // rcx: its entry in heap.funcs
+const CALLEE_DATA: u8 = 1u8      // rcx: its entry in heap.funcs, for `new` with DERIVED if it is a derived constructor
 const CALLEE_W: u8 = 6u8         // rsi: the address of the callee's r0
 const GIVEN: u8 = 7u8            // rdi: the number of arguments
 const CALLEE_FLAGS: u8 = 9u8     // r9: the frame's flags
+const CALLEE_TARGET: u8 = 10u8   // r10: its new_target
 
 // Vm.calls has these for each Call instruction, in bytes: the closure that it called last, and what goes with that.
 const SEEN_CALLEE: u32 = 0
 const SEEN_DATA: u32 = 8
 const SEEN_ENTRY: u32 = 16
 const SEEN_WORDS: u64 = 3
+const DERIVED: u64 = 0x1_0000_0000
 
 fn Unit.forget_caches(mut u: Unit) {
     for m in 0u64..u.st.own.len() {
@@ -101,6 +103,17 @@ fn expected(vm: hb.Vm, ins: [hb.Ins], pc: u64, slots: [hb.Value], f: Option<u64>
 const TEXT: u16 = 1
 const NAMED: u16 = 2
 const LISTED: u16 = 4
+/// Whether the callee of the Call at pc comes from a property that this function has never found. Then nothing tells which
+/// native it is, if any.
+fn unread(ins: [hb.Ins], pc: u64, sites: [hb.Site], first_site: u32) -> bool {
+    let k = pc
+    while k > 0u64 {
+        k -= 1u64
+        // No realm gets built without a change to prototypes. Unlike the shape, a collection leaves the epoch.
+        if ins[k].a == ins[pc].b { return ins[k].op == .GetField && sites[(ins[k].imm.to_u32() - first_site).to_u64()].epoch == 0u32 }
+    }
+    false
+}
 /// Whether machine code has this native function for this many arguments.
 fn inlines(native: u16, argc: u8) -> bool {
     native == hb.ARRAY_PUSH && argc == 1u8 || native == hb.ARRAY_POP && argc == 0u8 || native == hb.FUNCTION_CALL
@@ -139,6 +152,8 @@ fn Unit.native(mut u: Unit, r: u8, id: u16, allocates: bool, miss: u32) {
 /// Returns the next instruction, or None if this ends the unit's path.
 fn Unit.call(mut u: Unit, i: hb.Ins, pc: u32) -> Option<u32> {
     let native = u.seen[pc.to_u64()]
+    // Another unit starts here once this has run a few times.
+    if native == UNREAD { u.leave(pc); return .None }
     if native == hb.ARRAY_PUSH && i.c == 1u8 || native == hb.ARRAY_POP && i.c == 0u8 { u.push_or_pop(i, pc, native) }
     else if native == hb.FUNCTION_CALL { u.call_through(i, pc) }
     else if native == hb.CHAR_CODE_AT && i.c == 1u8 { u.unit_code(i, pc) }
@@ -173,12 +188,92 @@ fn Unit.call_through(mut u: Unit, i: hb.Ins, pc: u32) {
     u.a.imm(CALLEE_FLAGS, 0u64)
     u.start(i, i.b + 1u8, argc - 1u8, pc, 2i32)
 }
-/// Find what to call for the closure in r. The callee uses every machine register, so no fact is cached any more.
-fn Unit.closure(mut u: Unit, r: u8, pc: u32) {
+/// How many parameters of a function machine code copies or looks up one by one, for the sake of its arguments.
+const MOST_PARAMS: u32 = 8
+/// Whether machine code has this CallApply.
+fn Unit.passes_on(u: Unit, i: hb.Ins) -> bool { i.c == 2u8 && u.flags & hb.CF_ARGS != 0u32 && (u.flags & hb.CF_SHARES == 0u32 || u.params <= MOST_PARAMS) }
+/// f.apply(this, arguments) while nobody has needed the object: what hb.call_rest does. The running function's arguments
+/// are below its frame, see Unit.step_over.
+fn Unit.pass_on(mut u: Unit, i: hb.Ins, pc: u32) {
+    let l = u.l
+    let miss = u.later(.Exit(STOP | pc))
+    u.native(i.b, hb.FUNCTION_APPLY, false, miss)
+    u.forget_caches()
+    // The list must still be the placeholder. Its register has the object instead once one is made.
+    u.a.load(true, RDX, slot(i.b + 3u8))
+    u.a.mov(true, RAX, RDX)
+    u.a.shift_imm(true, SHR, RAX, 8u8)
+    u.a.imm(RCX, ((hb.TAG_MISC << 48u64) | hb.LATER_BIT) >> 8u64)
+    u.a.alu(true, CMP, RAX, .R(RCX))
+    u.a.jcc(IF_NE, miss)
+    u.a.mov(false, RCX, RDX)
+    u.a.alu_imm(false, AND, .R(RCX), 255i32)
+    u.a.alu(true, CMP, RDX, .M(At { base: W, index: RCX, scale: 3u8 }))
+    u.a.jcc(IF_NE, miss)
+    u.closure(i.b + 1u8, pc)
+    let up = (i.b.to_i32() + 2i32) * 8i32
+    u.a.lea(CALLEE_W, At { base: W, disp: up })
+    u.a.load(false, GIVEN, slot(u.params.to_u8() + 1u8))
+    u.a.lea(R8, At { base: CALLEE_W, index: GIVEN, scale: 3u8 })
+    u.a.alu(true, CMP, R8, .R(LIMIT))
+    u.a.jcc(IF_A, miss)
+    u.spend(pc, 2i32)
+    // The arguments can end above the registers of both functions.
+    let kept = u.a.label()
+    let raise = u.later(.Raise(kept))
+    u.a.alu(true, SUB, R8, .M(field(VM, l.vm_stack + l.vec_ptr)))
+    u.a.shift_imm(true, SHR, R8, 3u8)
+    u.a.alu_imm(true, ADD, .R(R8), 1i32)
+    u.a.alu(true, CMP, R8, .M(field(VM, l.vm_high)))
+    u.a.jcc(IF_A, raise)
+    u.a.bind(kept)
+    // Argument k is at W - 8 * (n + 1 - k). The last goes first.
+    u.a.mov(true, R8, GIVEN)
+    u.a.mov(true, R10, GIVEN)
+    u.a.shift_imm(true, SHL, R10, 3u8)
+    u.a.mov(true, R9, W)
+    u.a.alu(true, SUB, R9, .R(R10))
+    let (again, done) = (u.a.label(), u.a.label())
+    u.a.bind(again)
+    u.a.alu_imm(true, SUB, .R(R8), 1i32)
+    u.a.jcc(IF_S, done)
+    u.a.load(true, R10, At { base: R9, index: R8, scale: 3u8, disp: -8i32 })
+    u.a.store(true, At { base: CALLEE_W, index: R8, scale: 3u8, disp: 8i32 }, R10)
+    u.a.jmp(again)
+    u.a.bind(done)
+    // As hb.Vm.argument: a parameter that `arguments` shares can be in a cell.
+    let shared = if u.flags & hb.CF_SHARES != 0u32 { u.params } else { 0u32 }
+    let rest = u.a.label()
+    for k in 0u32..shared {
+        let next = u.a.label()
+        u.a.alu_imm(false, CMP, .R(GIVEN), k.to_i32())
+        u.a.jcc(IF_BE, rest)
+        u.a.load(true, R10, slot(k.to_u8() + 1u8))
+        u.a.mov(true, R8, R10)
+        u.a.shift_imm(true, SHR, R8, 48u8)
+        u.a.alu_imm(false, CMP, .R(R8), hb.TAG_CELL.to_i32())
+        u.a.jcc(IF_NE, next)
+        u.a.mov(false, R8, R10)
+        u.a.load(true, R9, field(VM, l.vm_cells + l.vec_ptr))
+        u.a.load(true, R10, At { base: R9, index: R8, scale: 3u8 })
+        u.a.store(true, At { base: CALLEE_W, disp: k.to_i32() * 8i32 + 8i32 }, R10)
+        u.a.bind(next)
+    }
+    u.a.bind(rest)
+    u.a.imm(CALLEE_FLAGS, 0u64)
+    u.a.imm(CALLEE_TARGET, hb.UNDEF.raw)
+    u.a.store_imm(false, field(FRAME, l.frame_pc), pc.to_i32())
+    u.a.call_to(.R(RDX))
+    u.a.alu_imm(true, SUB, .R(W), up)
+    u.any_result(i.a)
+}
+/// Find what to call for the closure in r, or for `new` of it. The callee uses every machine register, so no fact is
+/// cached any more.
+fn Unit.closure(mut u: Unit, r: u8, pc: u32, new: bool = false) {
     let at = (u.calls * SEEN_WORDS).to_u32() * 8u32
     u.calls += 1u64
     let back = u.a.label()
-    let other = u.later(.Callee { pc, r, at, back })
+    let other = u.later(.Callee { pc, r, at, new, back })
     u.a.load(true, CALLEE_ID, slot(r))
     u.table(R8, u.l.vm_calls)
     u.a.alu(true, CMP, CALLEE_ID, .M(field(R8, at + SEEN_CALLEE)))
@@ -188,9 +283,10 @@ fn Unit.closure(mut u: Unit, r: u8, pc: u32) {
     u.a.bind(back)
 }
 /// The same for any value, and remember it if it is a closure with machine code. r8 is the address of Vm.calls.
-fn Unit.cold_callee(mut u: Unit, pc: u32, r: u8, at: u32, back: u32) {
+fn Unit.cold_callee(mut u: Unit, pc: u32, r: u8, at: u32, new: bool, back: u32) {
     let other = u.later(.Exit(STOP | pc))
-    let cold = u.later(.Exit(CALLEE | pc))
+    // carry_on finds the closure through the instruction, but a getter is not in one of its registers.
+    let cold = u.later(.Exit((if u.f.ins[pc.to_u64()].op == .GetField { STOP } else { CALLEE }) | pc))
     let l = u.l
     u.a.alu_imm(false, CMP, .M(slot_high(r)), OBJ_HIGH)
     u.a.jcc(IF_NE, other)
@@ -210,6 +306,15 @@ fn Unit.cold_callee(mut u: Unit, pc: u32, r: u8, at: u32, back: u32) {
     u.a.alu_imm(false, XOR, .R(R9), (u.flags & hb.CF_REALM).to_i32())
     u.a.alu_imm(false, CMP, .R(R9), 0x10000i32)
     u.a.jcc(IF_AE, other)
+    // Only `new` can call a class constructor.
+    if new { u.a.mov(false, R10, R9) }
+    u.a.alu_imm(false, AND, .R(R9), (if new { hb.CF_NOT_NEW } else { hb.CF_CTOR }).to_i32())
+    u.a.jcc(IF_NE, other)
+    if new {
+        u.a.alu_imm(false, AND, .R(R10), hb.CF_DERIVED.to_i32())
+        u.a.imul_imm(true, R10, R10, (DERIVED / hb.CF_DERIVED.to_u64()).to_i32())
+        u.a.alu(true, OR, CALLEE_DATA, .R(R10))
+    }
     u.a.imul_imm(true, RDX, RDX, l.native_size.to_i32())
     u.a.alu(true, ADD, RDX, .M(field(VM, l.vm_natives + l.vec_ptr)))
     u.a.load(true, RDX, field(RDX, l.native_entry))
@@ -221,7 +326,8 @@ fn Unit.cold_callee(mut u: Unit, pc: u32, r: u8, at: u32, back: u32) {
     u.a.store(true, field(R8, at + SEEN_ENTRY), RDX)
     u.a.jmp(back)
 }
-/// Call the closure in r, which u.closure found, with argc arguments.
+/// Call the closure in r, which u.closure found, with argc arguments. New and SuperCall first make its `this`, and set r9.
+/// Otherwise that is up to the caller.
 fn Unit.start(mut u: Unit, i: hb.Ins, r: u8, argc: u8, pc: u32, steps: i32) {
     let other = u.later(.Exit(STOP | pc))
     let up = (r.to_i32() + 1i32) * 8i32
@@ -230,6 +336,23 @@ fn Unit.start(mut u: Unit, i: hb.Ins, r: u8, argc: u8, pc: u32, steps: i32) {
     u.a.alu(true, CMP, GIVEN, .R(LIMIT))
     u.a.jcc(IF_A, other)
     u.spend(pc, steps)
+    if i.op is .New | .SuperCall {
+        let refused = u.refused(pc, steps)
+        let made = u.a.label()
+        // A derived constructor gets its `this` from the one that it calls.
+        let derived = u.later(.Later(made))
+        u.a.mov(true, R8, CALLEE_DATA)
+        u.a.shift_imm(true, SHR, R8, 32u8)
+        u.a.jcc(IF_NE, derived)
+        if i.op == .New { u.a.mov(true, CALLEE_TARGET, CALLEE_ID) } else { u.a.load(true, CALLEE_TARGET, slot(r + 1u8)) }
+        let to = u.a.outside(u.s.make.fresh)
+        u.a.call(to)
+        u.a.jcc(IF_B, refused)
+        u.a.bind(made)
+        if i.op == .New { u.a.mov(true, CALLEE_TARGET, CALLEE_ID) } else { u.a.load(true, CALLEE_TARGET, slot(r + 1u8)) }
+        u.a.store(true, slot(r + 1u8), R8)
+        u.a.imm(CALLEE_FLAGS, hb.FF_NEW.to_u64())
+    } else { u.a.imm(CALLEE_TARGET, hb.UNDEF.raw) }
     u.a.store_imm(false, field(FRAME, u.l.frame_pc), pc.to_i32())
     u.a.imm(GIVEN, argc.to_u64())
     u.a.call_to(.R(RDX))
@@ -245,26 +368,31 @@ fn Unit.give_back(mut u: Unit, i: hb.Ins, pc: u32) {
     u.a.alu_imm(false, CMP, .M(field(FRAME, u.l.frame_flags)), 0i32)
     u.a.jcc(IF_NE, flagged)
     if i.op == .Return { u.a.load(true, RAX, slot(i.a)) } else { u.a.imm(RAX, hb.UNDEF.raw) }
+    u.step_back()
     u.a.alu_imm(true, SUB, .R(FRAME), 32i32)
     u.a.ret()
 }
-/// The same from a frame that `new` pushed, whose result is `this` unless it is an object. drive does the rest: frames
-/// with another flag, and derived classes, which have more rules.
+/// The same from a frame that `new` or super() pushed, whose result is `this` unless it is an object. drive does the rest:
+/// frames with another flag, and errors.
 fn Unit.cold_constructed(mut u: Unit, pc: u32) {
     let i = u.f.ins[pc.to_u64()]
-    if u.flags & hb.CF_DERIVED != 0u32 { u.exit(STOP | pc); return }
     let other = u.a.label()
     let done = u.a.label()
     u.a.alu_imm(false, CMP, .M(field(FRAME, u.l.frame_flags)), hb.FF_NEW.to_i32())
     u.a.jcc(IF_NE, other)
+    // It may not have called super().
+    if u.flags & hb.CF_DERIVED != 0u32 { u.a.alu_imm(false, CMP, .M(slot_high(0u8)), OBJ_HIGH); u.a.jcc(IF_NE, other) }
     u.note_made()
     if i.op == .Return {
         u.a.load(true, RAX, slot(i.a))
         u.a.alu_imm(false, CMP, .M(slot_high(i.a)), OBJ_HIGH)
         u.a.jcc(IF_E, done)
+        // For a derived constructor, any other result than undefined is an error.
+        if u.flags & hb.CF_DERIVED != 0u32 { u.a.imm(RCX, hb.UNDEF.raw); u.a.alu(true, CMP, RAX, .R(RCX)); u.a.jcc(IF_NE, other) }
     }
     u.a.load(true, RAX, slot(0u8))
     u.a.bind(done)
+    u.step_back()
     u.a.alu_imm(true, SUB, .R(FRAME), 32i32)
     u.a.ret()
     u.a.bind(other)
@@ -298,9 +426,35 @@ priv fn Unit.note_made(mut u: Unit) {
     u.a.bind(known)
 }
 
+/// Whether calls can enter machine code of this function. One with CF_ARGS copies an argument for each parameter.
+fn callable(vm: hb.Vm, c: u64) -> bool { vm.codes[c].flags & hb.CF_ARGS == 0u32 || vm.codes[c].params <= MOST_PARAMS }
+/// As hb.Vm.push_frame does for a function with CF_ARGS: leave the arguments where they are and start above them, with
+/// copies of those that have a parameter, and with their number.
+priv fn Unit.step_over(mut u: Unit) {
+    let params = u.params.to_i32()
+    u.a.lea(R8, At { base: CALLEE_W, index: GIVEN, scale: 3u8, disp: 16i32 })
+    // For a missing argument this copies anything, and the prologue clears it.
+    for k in -1i32..params + 1i32 {
+        u.a.load(true, RDX, At { base: CALLEE_W, disp: k * 8i32 })
+        u.a.store(true, At { base: R8, disp: k * 8i32 }, RDX)
+    }
+    u.a.lea(RDX, At { base: GIVEN, index: TAG })
+    u.a.store(true, At { base: R8, disp: (params + 1i32) * 8i32 }, RDX)
+    u.a.mov(true, CALLEE_W, R8)
+}
+/// Give the caller the W that it had set for the call. Keeps rax.
+priv fn Unit.step_back(mut u: Unit) {
+    if u.flags & hb.CF_ARGS == 0u32 { return }
+    u.a.load(false, RCX, slot(u.params.to_u8() + 1u8))
+    u.a.shift_imm(true, SHL, RCX, 3u8)
+    u.a.alu(true, SUB, W, .R(RCX))
+    u.a.alu_imm(true, SUB, .R(W), 16i32)
+}
+
 /// What a call enters: push the frame, clear the parameters that got no argument and run into instruction 0.
 fn Unit.prologue(mut u: Unit) {
     let l = u.l
+    if u.flags & hb.CF_ARGS != 0u32 { u.step_over() }
     u.a.mov(true, R8, CALLEE_W)
     u.a.alu(true, SUB, R8, .M(field(VM, l.vm_stack + l.vec_ptr)))
     u.a.shift_imm(true, SHR, R8, 3u8)
@@ -311,8 +465,7 @@ fn Unit.prologue(mut u: Unit) {
     u.a.store(false, field(FRAME, l.frame_base), R8)
     u.a.store_imm(false, field(FRAME, l.frame_pc), -1i32)
     u.a.store(false, field(FRAME, l.frame_flags), CALLEE_FLAGS)
-    u.a.imm(R9, hb.UNDEF.raw)
-    u.a.store(true, field(FRAME, l.frame_target), R9)
+    u.a.store(true, field(FRAME, l.frame_target), CALLEE_TARGET)
     u.a.mov(true, W, CALLEE_W)
     // The collector clears what is between the live stack and the highest slot used.
     let kept = u.a.label()
@@ -331,6 +484,7 @@ fn Unit.prologue(mut u: Unit) {
 }
 fn Unit.cold_fill(mut u: Unit, back: u32) {
     let again = u.a.label()
+    u.a.imm(R9, hb.UNDEF.raw)
     u.a.bind(again)
     u.a.store(true, At { base: W, index: GIVEN, scale: 3u8, disp: 8i32 }, R9)
     u.a.alu_imm(false, ADD, .R(GIVEN), 1i32)

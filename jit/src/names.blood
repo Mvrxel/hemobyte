@@ -2,27 +2,33 @@
 /// hb.load_named and hb.store_named. A dictionary, and a string whose key is not known yet, are left to drive.
 namespace jit
 
-/// Both take an object's id in rax and a string's in rdx, and leave the address of the site for them in rcx and what
-/// Unit.header leaves in rax. The carry flag says that there is none. They keep every register but rax, rcx and rdx.
+/// They take an object's id in rax and a string's in edx, or for `symbol` the id of a symbol, and leave the address of the
+/// site for them in rcx and what Unit.header leaves in rax. The carry flag says that there is none. They keep every
+/// register but rax, rcx and rdx.
 @derive(Copy)
-struct NameCode { read: u64 = 0, write: u64 = 0 }
+struct NameCode { read: u64 = 0, write: u64 = 0, symbol: u64 = 0 }
 
 fn name_code(mut a: Asm, l: Layout, at: u64) -> NameCode {
     let read = a.bytes.len()
-    a.name_site(l, hb.SEEN_SITES, hb.SEEN)
+    a.name_site(l, hb.SEEN_SITES, hb.SEEN, false)
     let write = a.bytes.len()
-    a.name_site(l, hb.STORED_SITES, hb.STORED)
-    NameCode { read: at + read, write: at + write }
+    a.name_site(l, hb.STORED_SITES, hb.STORED, false)
+    let symbol = a.bytes.len()
+    a.name_site(l, hb.SEEN_SITES, hb.SEEN, true)
+    NameCode { read: at + read, write: at + write, symbol: at + symbol }
 }
-priv fn Asm.name_site(mut a: Asm, l: Layout, first: u64, count: u64) {
+priv fn Asm.name_site(mut a: Asm, l: Layout, first: u64, count: u64, symbol: bool) {
     let none = a.label()
     a.push(RSI)
     a.mov(false, RSI, RDX)
-    a.str_at(l, RSI)
-    a.load(false, RSI, field(RSI, l.str_key))
-    // 0 is no key yet. With the highest bit it is an index.
-    a.test(false, RSI, RSI)
-    a.jcc(IF_LE, none)
+    // As hb.Value.sym_key: the key of a symbol is its id.
+    if !symbol {
+        a.str_at(l, RSI)
+        a.load(false, RSI, field(RSI, l.str_key))
+        // 0 is no key yet. With the highest bit it is an index.
+        a.test(false, RSI, RSI)
+        a.jcc(IF_LE, none)
+    }
     a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
     a.load(false, RDX, part(l.obj_shape))
     // As in hb.seen_site and hb.stored_site.
@@ -45,7 +51,7 @@ priv fn Asm.name_site(mut a: Asm, l: Layout, first: u64, count: u64) {
 }
 
 /// The site for the object in r[o] and the name in r[k].
-priv fn Unit.name(mut u: Unit, o: u8, k: u8, code: u64, miss: u32) {
+fn Unit.name(mut u: Unit, o: u8, k: u8, code: u64, miss: u32) {
     u.text(k, miss)
     u.a.mov(false, RDX, RAX)
     u.a.alu_imm(false, CMP, .M(slot_high(o)), OBJ_HIGH)
@@ -71,7 +77,7 @@ fn Unit.read_name(mut u: Unit, i: hb.Ins, miss: u32) {
     u.a.bind(done)
 }
 /// r[a][r[b]] = r[c]
-fn Unit.write_name(mut u: Unit, i: hb.Ins, miss: u32) {
+fn Unit.write_name(mut u: Unit, i: hb.Ins, pc: u32, miss: u32) {
     let adds = u.a.label()
     let done = u.a.label()
     u.name(i.a, i.b, u.s.names.write, miss)
@@ -80,7 +86,7 @@ fn Unit.write_name(mut u: Unit, i: hb.Ins, miss: u32) {
     u.write_slot(0u32, i.c, miss)
     u.a.jmp(done)
     u.a.bind(adds)
-    u.add_slot(0u32, i.c, true, miss)
+    u.add_slot(0u32, i.c, true, pc, miss)
     u.a.bind(done)
 }
 /// GetElem or SetElem with something else than the int32 it expected as index.
@@ -90,6 +96,6 @@ fn Unit.cold_name(mut u: Unit, pc: u32) {
     if i.op == .GetElem {
         u.read_name(i, miss)
         u.a.store(true, slot(i.a), RAX)
-    } else { u.write_name(i, miss) }
+    } else { u.write_name(i, pc, miss) }
     u.leave(pc + 1u32)
 }

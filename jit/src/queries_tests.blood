@@ -1,0 +1,69 @@
+namespace jit
+
+test "getters, instanceof, in, super, private names and methods of numbers match the interpreter while classes change" (seed: u64) {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let t = std.tape.fresh(seed)
+        let makes = ["{ a: 1 }", "{ get a() { return this.b + 1 }, b: 2 }", "new K(i)", "new L(i)", "new F(i)", "Object.create(new L(1))", "Object.create({ get a() { return this.n }, n: 3 })", "new B"
+            "[1, 2]", "function () {}", "new Proxy(new L(2), {})", "less(new K(i))", "less(new L(i))", "Object.freeze(new K(i))", "Object.create(null)", "new Map", "null", "5", "'a'"]
+        let functions = ["K", "L", "F", "G", "B", "Object", "S", "N", "Q", "P", "Map", "7"]
+        let names = ["'a'", "'b'", "'n'", "'a' + one", "'length'", "0", "'0'", "Symbol.iterator", "'toString'", "'none'", "1.5"]
+        let (list, asked, named) = ("", "", "")
+        for _k in 0u64..6u64 {
+            list.push(makes[t.pick(if t.bool() { 8u64 } else { makes.len() })]); list.push(", ")
+            asked.push(functions[t.pick(if t.bool() { 5u64 } else { functions.len() })]); asked.push(", ")
+            named.push(names[t.pick(names.len())]); named.push(", ")
+        }
+        // The change comes between two laps that reach machine code.
+        let change = ["", "F.prototype = { get a() { return 9 } }", "F.prototype = 5", "Object.setPrototypeOf(L.prototype, { get a() { return this.n + 'new' }, m() { return 1 } })"
+            "Object.defineProperty(F, Symbol.hasInstance, { value: () => true })", "Object.defineProperty(K.prototype, 'a', { get() { throw Error('no ' + this.n) } })"
+            "Object.defineProperty(K.prototype, 'a', { value: 'plain' })", "Object.prototype.none = 1", "K.prototype.b = i", "Object.defineProperty(Function.prototype, 'prototype', { get() { log += 'p'; return F.prototype } })", "Number.prototype.toFixed = function () { return typeof this }", "Object.setPrototypeOf(H, K)"][t.pick(12u64)]
+        let src = "var log = '', one = '', sum = 0;
+class K { constructor(n) { this.n = n } get a() { return this.n + kind(this) } get deep() { return this.n > 0 ? new K(this.n - 1).deep + 1 : 0 } m() { return this.n } static get s() { return this.name }
+  #p = 1; #q() { return this.#p } get #g() { return this.#p * 2 } set #g(v) { this.#p = v } static use(o) { o.#g = o.#p++ + o.#q() + o.#g; o.#p -= 3; return o.#p } static has(o) { return #p in o } }
+class L extends K { get a() { return super.a + 1 } m() { return super.m() + (super.none === undefined) } get own() { return super.a + super.b } get many() { return this.n + super.a } }
+function F(n) { this.n = n } F.prototype.b = 1;
+var B = F.bind(null, 1), S = { [Symbol.hasInstance](v) { log += 's'; return v === 5 } }, N = function () {}, P = new Proxy(K, {}); N.prototype = 3; function Q() {} Q.prototype = null;
+// The prototype that instanceof uses belongs to F, two steps up.
+var H = Object.setPrototypeOf(() => 1, F), G = Object.setPrototypeOf(() => 1, H);
+var fact = function self(n) { return n < 2 ? 1 : n * self(n - 1) };
+function kind(o) { return o instanceof L ? 10 : 0 }
+function add(x) { for (var k = 0; k < x.length; k++) sum = sum * 31 + x.charCodeAt(k) | 0 }
+function show(x) { return typeof x === 'function' ? 'f' : x + '' }
+function read(o) { try { return show(o.a) + show(o.b) + show(o.size) } catch (e) { return e.message } }
+function is(o, C) { try { return o instanceof C } catch (e) { return e.message } }
+function has(o, k) { try { return k in o } catch (e) { return e.message } }
+function hidden(o) { try { return K.has(o) + show(K.use(o)) + K.use(o) } catch (e) { return e.message } }
+function less(o) { delete o.n; return o }
+function digits(n) { try { return n.toString(7) + (n / 2).toFixed(1) } catch (e) { return e.message } }
+function up(o) { try { return o.m() + show(o.own) + show(o.many) } catch (e) { return e.message } }
+function run(n) { for (var i = 0; i < n; i++) { if (i == 90) { try { $change } catch (e) { log += e.message } } var v = [$list], c = [$asked], k = [$named]; for (var j = 0; j < 6; j++) { add(read(v[j])); add('' + is(v[j], c[(i + j) % 6])); add('' + has(v[j], k[(i + j) % 6])); add(up(v[j])); add(hidden(v[j])) } add(digits(i) + (i % 9 ? '' : digits('t'))); add(L.s + new K(i % 5).deep + fact(i % 7)) } }
+run(140); throw Error(sum + log.slice(-2000) + log.length)"
+        for limits in [hb.Limits {}, hb.Limits { steps: t.pick(30000u64) + 1u64 }, hb.Limits { memory_bytes: 1500000u64 + t.pick(900000u64) }, hb.Limits { steps: 400u64 + t.pick(400u64), gc_stress: true }] {
+            let (want, _) = provide { Quiet } { outcome(src, limits) }
+            let (got, _) = provide { Native } { outcome(src, limits) }
+            same(src, limits, want, got)
+            assert want.error.starts_with("Error: ") || limits.steps != 0u64 || limits.memory_bytes != 0u64
+        }
+    } }
+}
+
+const STALE: [(str, str); 5] = [
+    // The prototype that instanceof uses belongs to F, two steps up, while the steps lead there. Everything is a local and
+    // changes on every lap: reading a global again would refresh what is remembered before machine code asks.
+    ("var run = function () { function E() {} function F() {} var H = Object.setPrototypeOf(() => 1, F), G = Object.setPrototypeOf(() => 1, H), o = new F, s = 0, to = Object.setPrototypeOf; for (var i = 0; i < 900; i++) { to(H, i % 3 ? F : E); if (o instanceof G) s++ } throw s }; run()", "600")
+    ("var run = function () { function E() {} function F() {} var H = Object.setPrototypeOf(() => 1, F), G = Object.setPrototypeOf(() => 1, H), o = new F, s = 0; for (var i = 0; i < 900; i++) { if (i % 3) delete H.prototype; else H.prototype = E.prototype; if (o instanceof G) s++ } throw s }; run()", "600")
+    ("var run = function () { function F() {} var o = new F, p = F.prototype, s = 0; for (var i = 0; i < 900; i++) { F.prototype = i % 3 ? p : s; if (i % 3 && o instanceof F) s++ } throw s }; run()", "600")
+    // A name that is absent appears, and one that is inherited goes.
+    ("var run = function () { var o = { a: 1 }, k = ['none', 'a'], s = 0, p = Object.prototype; for (var i = 0; i < 900; i++) { if (i % 3) p.none = 1; else delete p.none; if (k[0] in o) s += 1000; if (k[1] in o) s++ } throw s }; run()", "600900")
+    ("var run = function () { var p = { b: 1 }, o = Object.create(p), k = ['b'], s = 0; for (var i = 0; i < 900; i++) { if (i % 3) p.b = 1; else delete p.b; if (k[0] in o) s++ } throw s }; run()", "600")
+]
+test "instanceof and in forget what they remember when a prototype changes" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        for (src, want) in STALE {
+            let (quiet, _) = provide { Quiet } { outcome(src, hb.Limits {}) }
+            let (got, units) = provide { Native } { outcome(src, hb.Limits {}) }
+            assert quiet.error == want && units != 0u64
+            same(src, hb.Limits {}, quiet, got)
+        }
+    } }
+}
