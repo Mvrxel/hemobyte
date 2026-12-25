@@ -44,6 +44,7 @@ The compiler looks at the values that a function's registers hold right now, and
 
 - All code of a process shares 64 MiB that are never reused. A unit takes at least one page of 4 KiB, so there is room for at most 16,384 units. When it is full, new functions stay in the interpreter. A process that keeps evaluating new source can get there.
 - It needs x86-64 and Linux. Without the right to map executable memory, it interprets.
+- The empty objects in the stock do not count toward the memory limit. There can be about as many of them as the program used up between two collections.
 - A collection can come earlier or later than in the interpreter, because the engine checks whether one is due only at the instructions that it finishes itself. Scripts can see that through `WeakRef` and `FinalizationRegistry`. Close to the memory limit, another allocation can be the one that fails.
 
 ## Tests

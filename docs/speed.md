@@ -6,19 +6,19 @@ The last phase made hemobyte correct. This phase makes it several times faster t
 
 The speedup of a workload is the reference time divided by hemobyte's time. The reference time is the faster of QuickJS and QuickJS-NG on that workload. The headline is the geometric mean of the speedups over the tuning set.
 
-All of these must hold on the benchmark machine:
+**Every workload has to run at least as fast as its reference, in the tuning set and in the held-out set, and everything has to stay compatible.** That goal replaced a headline of 3.0× on December 25 at 09:06 UTC, after the [first ten hours](../results/README.md) had reached 1.415× in the interpreter and 2.234× in the native tier. These must hold on the benchmark machine:
 
-- The headline is at least 3.0×.
-- The held-out geometric mean is within 15% of the headline.
-- No workload is slower than the reference.
+- No workload is slower than the reference in the native tier. The interpreter comes second, because most of its losses are in code that both programs share.
+- No workload takes over 5% longer than on the previous `main`.
+- The native tier passes everything that the interpreter passes: engine tests, smoke suite, test262, differential tests, CLI tests, agent tasks, and the C, Python and stream hosts. A difference between the two is fixed before any speed work.
+- Every test that passes at `4a4e3c1` still passes.
 - The geometric mean of peak memory is at most 1.5× the reference.
-- Every conformance, differential and agent-task test that passes at `4a4e3c1` still passes.
 
-**The phase ends at 10:00 UTC on December 25, 2026, with the best measured result by then.** 3.0× stays the direction. Work is chosen by expected gain per hour. An idea that takes long for a small gain, or that cannot land and be measured before the deadline, is not started. The last timing session starts by 08:45 UTC, and the final report goes into [Performance history](../results/README.md).
+The phase stops when all of that holds, when three measured rounds in a row gain nothing, or when its budget is used up. Work is chosen by expected gain per hour.
 
 ## The suite is frozen before any optimization lands
 
-`bench/workloads.json` marks each workload `tuning` or `held-out`. Nobody profiles, trains or tunes against the held-out set. It runs only at milestones: 1.0×, 1.5×, 2×, 3× and 5×. If it trails the headline by more than 15%, find out why before going on.
+`bench/workloads.json` marks each workload `tuning` or `held-out`. Nobody profiles, trains or tunes against the held-out set. It runs once at each checkpoint, and the results by workload go only to the coordinator. Where it loses, write new programs of the same kind, find the cause on those and fix that. If it trails the headline by more than 15%, find out why before going on.
 
 Workloads may be added after the freeze. None may be edited or removed. A timing counts only when hemobyte prints the same bytes as QuickJS.
 

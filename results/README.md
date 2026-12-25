@@ -1,5 +1,113 @@
 # Performance history
 
+## Speed phase checkpoint after ten hours: 2.234× with machine code, 1.415× without
+
+**hemobyte started this phase at 0.608× the speed of the faster of QuickJS and QuickJS-NG and is now at 1.415×** (95% interval 1.407–1.421) over the 84 tuning workloads. With the [native tier](../docs/native-tier.md), a separate build that compiles to machine code, it reaches **2.234×** (2.219–2.248). That is 2.33 and 3.67 times as fast as at the start. All of these were timed in one session. Earlier rounds put the start at 0.614×, against slightly slower builds of the references.
+
+**That misses the phase's first target of 3.0×.** These were its goals:
+
+| Goal | Interpreter, `shell.main` | Native tier, `native.main` |
+|---|---|---|
+| At least 3.0× | Missed: 1.415× | Missed: 2.234× |
+| Held-out mean within 15% of that | Just met: 1.204× (1.187–1.215), 14.9% below | Missed: 1.742× (1.723–1.754), 22.0% below |
+| No workload slower than the reference | Missed: 13 of 84 are, and 9 of the 28 held-out ones | Missed: 3 of 84 are, and 6 of the 28 held-out ones |
+| Peak memory at most 1.5× the reference's | Met: 1.28× | Just met: 1.49× |
+| No passing test lost | Met | Met |
+
+**The work goes on with a [new goal](../docs/speed.md#the-target): every workload of both sets has to beat the faster reference, and the native tier has to pass everything that the interpreter passes.** 3.0× is no longer required.
+
+**`shell.main` stays the standard build for now.** Our rule is that no workload may take over 5% longer in the native tier. `cleanup` takes 4.9% longer (4.1% to 5.8%), too close to call. The final session read 6.0%, with a wide interval. One held-out workload from the `code` group clearly breaks the rule: it takes 74% longer, 86.2 against 49.7 ms, and needs twice the memory. Nobody has looked for the cause. The native tier of round 9 has the same fault, so the last steps did not cause it.
+
+Both programs were built from `602855e` with the [release command](../docs/release.md). Two later fixes for rare cases are not in the numbers: `470cd8f` for async generators and `d1664a7` for functions that the native tier compiled again at every call.
+
+| Group | Workloads | Start, `4a4e3c1` | Interpreter | Native tier | Peak memory | Peak memory, native | Slower on | Slower on, native |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `load` | 4 | 0.729× | 1.474× (1.447–1.535) | 1.469× (1.434–1.547) | 1.41× | 1.53× | 0 | 0 |
+| `roots` | 3 | 0.550× | 5.145× (4.949–5.236) | 5.750× (5.563–5.843) | 1.32× | 1.55× | 0 | 0 |
+| `control` | 1 | 1.532× | 1.922× (1.825–1.957) | 8.933× (8.544–9.399) | 0.84× | 1.00× | 0 | 0 |
+| `micro` | 10 | 0.921× | 1.547× (1.525–1.563) | 4.425× (4.342–4.482) | 1.06× | 1.21× | 0 | 0 |
+| `real` | 10 | 0.634× | 1.286× (1.271–1.310) | 1.817× (1.790–1.840) | 1.37× | 1.54× | 2 | 2 |
+| `memory` | 1 | 0.359× | 0.799× (0.790–0.842) | 1.050× (1.005–1.130) | 1.69× | 1.94× | 1 | 0 |
+| `octane` | 8 | 0.941× | 1.572× (1.547–1.604) | 3.269× (3.198–3.310) | 1.23× | 1.51× | 0 | 0 |
+| `app` | 3 | 0.667× | 1.210× (1.177–1.224) | 1.392× (1.366–1.436) | 1.28× | 1.72× | 0 | 0 |
+| `quickjs` | 15 | 0.499× | 1.270× (1.255–1.277) | 2.124× (2.100–2.134) | 1.24× | 1.38× | 4 | 1 |
+| `everyday` | 23 | 0.438× | 1.216× (1.203–1.228) | 1.730× (1.713–1.757) | 1.32× | 1.54× | 6 | 0 |
+| `code` | 6 | 0.770× | 1.673× (1.638–1.710) | 1.728× (1.682–1.759) | 1.53× | 1.84× | 0 | 0 |
+| All | 84 | 0.608× | 1.415× (1.407–1.421) | 2.234× (2.219–2.248) | 1.28× | 1.49× | 13 | 3 |
+
+Three things to know when you read these numbers:
+
+- **Two workloads lift every mean.** `plain-add` and `throw-add` run 11 times as fast as the references. Without them, the headlines are 1.346× (1.339–1.352) and 2.150× (2.136–2.165).
+- **Our shell leaves its heap to the system when it ends**, and both references free theirs. On workers' orbs that was worth 1.1% to 1.2% over the set. A host that embeds the engine does not get it.
+- **The build of the start is an ordinary one**, because the release command came later. That command alone made two builds of this phase 1.14 and 1.18 times as fast.
+
+### The held-out set gains less
+
+Nobody profiled or tuned on these 28 workloads. They started at 0.612× and were last measured in round 3, at 0.957×.
+
+| Group | Held-out | Interpreter, held-out | Interpreter, tuning | Native tier, held-out | Native tier, tuning |
+|---|---:|---:|---:|---:|---:|
+| `quickjs` | 9 | 1.016× | 1.270× | 1.747× | 2.124× |
+| `everyday` | 15 | 1.216× | 1.216× | 1.821× | 1.730× |
+| `code` | 3 | 1.774× | 1.673× | 1.469× | 1.728× |
+| `load` | 1 | 1.496× | 1.474× | 1.452× | 1.469× |
+| All | 28 | 1.204× | 1.415× | 1.742× | 2.234× |
+
+**Most of the native tier's gap comes from which groups the sets hold.** The held-out set has nothing from `octane`, `micro` and `roots`, where machine code gains the most. If the tuning groups counted as often as they do in the held-out set, the headlines would be 1.285× and 1.837×. The held-out means are 6% and 5% below that, and the difference is mostly in `quickjs`. So part of the gain there is specific to the programs we tuned on.
+
+Peak memory is 1.26× the reference's in the interpreter and 1.49× in the native tier. Without the three workloads whose definitions a worker saw, the means are 1.208× and 1.734×.
+
+### What each change gave
+
+Each row is one step, timed on the benchmark machine as a speedup over the build before it across the 84 tuning workloads. The steps multiply only roughly, because they were timed in different sessions and some on ordinary builds. The [experiment log](experiments.md) has the intervals and the ideas that did not work.
+
+| Change | Speed | Largest gains |
+|---|---:|---|
+| **The native tier**, over the interpreter | 1.579 | `mb-loops` 4.70, `short-loop` 4.65 |
+| Two host layers in the command line in place of 19 | 1.071 | `throw-spread` 1.24, `async` 1.24 |
+| Remainders, mixed `==`, `arguments`, `JSON.stringify`, `instanceof` | 1.060 | `raytrace` 2.44, `json` 1.73 |
+| Callbacks that run without a nested interpreter | 1.058 | `array-edit` 3.80, `mb-array-fill` 2.40 |
+| Strings copied, compared and searched in bulk | 1.058 | `plain-add` 12.3, `throw-add` 12.2 |
+| Typed array elements after the main loop | 1.055 | `mb-typed` 3.81, `typed-array` 2.91 |
+| Generators, promises and required text in RegExp search | 1.046 | `async` 2.44, `generators` 1.54 |
+| Text joined in one go, and array loops inside the interpreter loop | 1.043 | `mb-string-join` 2.70, `mb-iterate` 1.47 |
+| Four LLVM options for the release build | 1.035 | `navier-stokes` 1.20, `mb-loops` 1.15 |
+| Typed array elements in the main loop | 1.033 | `mb-typed` 2.73, `typed-array` 2.32 |
+| `for-of` over literals, script names, `s[i]` and array patterns | 1.031 | `mb-destruct` 1.43, `recursion-search` 1.35 |
+| Array elements moved in runs, literals from their final shape | 1.030 | `mb-array-fill` 2.63, `array-edit` 2.21 |
+| The first realm built by the compiler | 1.026 | `context` 2.09, `startup` 1.35 |
+| Spread that copies slots | 1.024 | `object-state` 1.80, `throw-spread` 1.48 |
+| Shared tables of property sites | 1.022 | `object-shapes` 1.23, `mb-prop-shape` 1.20 |
+| Parser, scanner and emitter | 1.022 | `code-quotes` 1.27, `parse` 1.24 |
+| Deletes, integer keys, numbers to and from text | 1.021 | `mb-int-text` 1.60, `mb-prop-shape` 1.47 |
+| Joined ends of counting loops | 1.020 | `loop` 1.46, `float` 1.16 |
+| RegExp results with their final shape | about 1.02 | `regexp-tokens` about 1.75 |
+| Constructor sites, bound calls, accessor literals, `==` as jumps, string joins | 1.017 | `richards` 1.29, `throw-spread` 1.15 |
+| Sort by packed keys | 1.013 | `mb-sort` 1.67, `sort` 1.37 |
+| `Intl` tables in one text | 1.012 | peak memory 2.65 to 1.75, `startup` 1.30 |
+| Named elements, empty shapes, `for-in`, string reads | 1.012 | `string-case` 1.24, `regexp-validate` 1.14 |
+| The main loop's dispatch block kept in one cache line | 1.012 | `short-loop` 1.24, `crypto` 1.15 |
+| Leaving the heap to the system when the shell ends | about 1.012 | `splay` 1.12, `collections` 1.07 (worker's orb) |
+| `JSON.parse` in one pass | 1.010 | `json-parse` 1.86, `json` 1.40 |
+| `for...of` over strings and entries, callbacks without a frame, names | 1.009 | `date-calendar` 1.12, `iterators` 1.11 |
+| Loops over iterators written in JS | 1.008 | `mixed-iters` 1.21, `iterators` 1.20 |
+| Plain arrays searched and copied directly | 1.006 | `array-edit` 1.14, `sort` 1.08 |
+| One probe for a Map or Set key | 1.005 | `mb-weakmap` 1.16 |
+| Buffers of dead short strings used again | 1.003 | `mb-string-join` 1.18, `string-csv` 1.07 |
+
+The last stack of the native tier made `native.main` 1.109× (1.103–1.115) as fast as the one from round 9: `mb-iterate` 1.97×, `generators` 1.79×, `recursion-numbers` 1.75× and `raytrace` 1.58×. Timed again with 31 timings, no workload of the interpreter is slower than in round 9. In the native tier, `array-pipeline` takes 5.5% longer (2.4% to 8.6%), and that is still open.
+
+### Where it still loses
+
+| Build | Slower than the faster reference on |
+|---|---|
+| Interpreter | `mb-bigint` 0.34×, `collections` 0.71×, `object-shapes` 0.79×, `churn` 0.80×, `string-csv` 0.85×, `bigint` 0.87×, `string-codec` 0.88×, `mb-string-join` 0.93×, `mb-dates` 0.95×, `string-case` 0.96×, `set-algebra` 0.97×, `date-calendar` 0.97×, `mb-weakmap` 0.99× |
+| Native tier | `mb-bigint` 0.34×, `collections` 0.75×, `bigint` 0.85× |
+
+BigInts are the widest gap, mostly because each result allocates and frees a buffer. That and the other next steps are in the [experiment log](experiments.md#ideas-nobody-has-started).
+
+[Raw samples](speed-final.json.gz) of the tuning set have 15 interleaved timings and three memory readings per verified pair. The load average was 0.67 at the start, from our own `startup` timings that had just ended. In the file, `phase-start` is `4a4e3c1`, `m-shell31` the final interpreter and `m-native32` the final native tier. `m-shell27` and `m-native27` have the code of `5683200`. `m-native31` is the native tier without its last speed step, and `m-native33` has that step with a limit of 512 instructions in place of 256. `qjs` and `qjs-ng` are the references, the same builds as in rounds 6 to 9. The raw held-out samples stay out of the repository, so that nobody tunes on them.
+
 ## Speed phase round 9: 1.995× with machine code, 1.372× without
 
 **The native tier runs the 84 tuning workloads at 1.995× the speed of the faster reference** (95% interval 1.983–2.006), and the interpreter alone at 1.372× (1.367–1.381). Both are release builds of the engine at `ed01e83`. `c259ae6` from round 8 is at 1.360× in the same session, and the phase started at 0.614×. Two later commits are not in these numbers: `c7fb1b0` ends the shell faster, and `5683200` repairs the start of the native tier.

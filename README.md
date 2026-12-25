@@ -71,15 +71,17 @@ Start from the example closest to your host:
 
 ## Performance
 
-hemobyte runs at 0.88× the speed of QuickJS across ten workloads. It is faster on calls, integers and arrays, and slower on startup, strings and generators.
+hemobyte runs 84 workloads at 1.415× the speed of the faster of QuickJS and QuickJS-NG on each. With its [compiler to machine code](docs/native-tier.md), a separate build of the shell, it reaches 2.234×. Both numbers are geometric means.
 
-| Median | hemobyte | QuickJS | QuickJS-NG |
-| --- | ---: | ---: | ---: |
-| Relative speed | 0.88× | 1.00× | 0.92× |
-| Startup | 2.98 ms | 1.53 ms | 1.30 ms |
-| Peak memory | 31.3 MiB | 11.5 MiB | 18.3 MiB |
+| Relative to the faster reference | hemobyte | hemobyte with machine code |
+| --- | ---: | ---: |
+| Speed, 84 workloads we tuned on | 1.415× | 2.234× |
+| Speed, 28 workloads we held back | 1.204× | 1.742× |
+| Peak memory | 1.28× | 1.49× |
 
-hemobyte was built with `--lto full` for AVX2, and the C engines with their upstream release settings for baseline x86-64. See the [full results](results/README.md) and [how to reproduce them](docs/benchmark.md).
+Startup takes 1.19 ms, or 1.18 ms with machine code, against 1.58 ms for QuickJS and 1.20 ms for QuickJS-NG.
+
+All engines were built for `x86-64-v3` with profile-guided optimization. The two C engines free their heap before they exit and the hemobyte shell does not, which is worth about 1%. See the [full results](results/README.md), the [release build](docs/release.md) and [how to reproduce the numbers](docs/benchmark.md).
 
 ## Development
 
