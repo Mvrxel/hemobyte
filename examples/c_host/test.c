@@ -121,6 +121,34 @@ static void guest_diagnostics(void) {
     CHECK(hb_release(h));
 }
 
+static void failed_at(uint64_t h, const char *json, uint32_t line, uint32_t column) {
+    uint8_t n[16], d[256];
+    hbc_Event e = hb_next(h, n, sizeof n, d, sizeof d);
+    CHECK(e.kind == hbc_Kind_Failed && e.data_len == strlen(json) && !memcmp(d, json, e.data_len));
+    CHECK(e.line == line && e.column == column);
+    CHECK(hb_release(h));
+}
+
+/* Where a script failed, and how it sees the failure of a tool. */
+static void failures(void) {
+    uint64_t h = start("export default async () => {\n  const rows = await ask();\n  return rows.missing.name\n}");
+    CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "ask", "[]"), false, BYTES("{}")));
+    failed_at(h, "\"TypeError: cannot read property 'name' of undefined\"", 3, 22);
+    failed_at(start("export default () => {\n  const = 1\n}"), "\"SyntaxError: variable name expected\"", 2, 9);
+    failed_at(start("export default () => new Promise(() => {})"), "\"\"", 0, 0);
+
+    const char caught[] = "export default () => ask().catch(e => [e instanceof Error, String(e), typeof e.stack])";
+    h = start(caught);
+    uint32_t call = expect(h, hbc_Kind_Call, "ask", "[]");
+    CHECK(hb_fail(h, call, BYTES("no \"π\"")));
+    CHECK(!hb_fail(h, call, BYTES("twice")));
+    expect(h, hbc_Kind_Done, "", "[true,\"Error: no \\\"π\\\"\",\"string\"]");
+    CHECK(hb_release(h));
+    h = start("export default async () => {\n  await ask()\n}");
+    CHECK(hb_fail(h, expect(h, hbc_Kind_Call, "ask", "[]"), BYTES("HTTP 404")));
+    failed_at(h, "\"Error: HTTP 404\"", 2, 3);
+}
+
 static void modules(void) {
     /* The static dependency runs before dispatch; the dynamic one loads after a reply. */
     uint8_t task[] = "{\"entry\":\"app/main\",\"export\":\"quote\",\"modules\":{"
@@ -447,7 +475,7 @@ static void raised_limits(void) {
 
 typedef struct { char log[256]; size_t len; } Ledger;
 
-/* Tools by index: later, price, deny, find, refuse, broken, huge. Only `later` waits for hb_next. */
+/* Tools by index: later, price, deny, find, refuse, broken, huge, crash. Only `later` waits for hb_next. */
 static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
     static uint8_t json[40]; /* Overwritten by each answer, so the library must have read the last one. */
     static uint8_t huge[65537];
@@ -461,12 +489,13 @@ static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size
     case 4: return (hbc_Answer){hbc_AnswerKind_Reject, json, n};
     case 5: return (hbc_Answer){hbc_AnswerKind_Return, json, 1};
     case 6: memset(huge, ' ', sizeof huge); huge[0] = '1'; return (hbc_Answer){hbc_AnswerKind_Return, huge, sizeof huge};
+    case 7: return (hbc_Answer){hbc_AnswerKind_Fail, BYTES("out of \"stock\"")};
     default: return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
     }
 }
 
 static void at_once(void) {
-    const char tools[] = "[\"later\",\"price\",\"deny\",\"find\",\"refuse\",\"broken\",\"huge\"]";
+    const char tools[] = "[\"later\",\"price\",\"deny\",\"find\",\"refuse\",\"broken\",\"huge\",\"crash\"]";
     Ledger ledger = {0};
     hbc_Profile p = hb_default_profile();
     hbc_RunContext ctx = {.seed = 1, .answer = answer, .host = (uint8_t *)&ledger};
@@ -507,6 +536,10 @@ static void at_once(void) {
     const char bad[] = "export default () => [broken, huge].map(f => { try { return f() } catch (e) { return String(e) } })";
     h = hb_start_profile_with_context(BYTES(bad), BYTES("0"), BYTES(tools), &p, &ctx);
     expect(h, hbc_Kind_Done, "", "[\"TypeError: invalid tool answer\",\"TypeError: invalid tool answer\"]");
+    CHECK(hb_release(h));
+    h = hb_start_profile_with_context(BYTES("export default () => crash().catch(e => [e instanceof Error, e.message])"),
+                                      BYTES("0"), BYTES(tools), &p, &ctx);
+    expect(h, hbc_Kind_Done, "", "[true,\"out of \\\"stock\\\"\"]");
     CHECK(hb_release(h));
     p.json_bytes = 65537;
     h = hb_start_profile_with_context(BYTES("export default () => huge()"), BYTES("0"), BYTES(tools), &p, &ctx);
@@ -888,6 +921,7 @@ int main(void) {
     settle();
     cancelled_and_stale();
     guest_diagnostics();
+    failures();
     modules();
     required_tools();
     policy();

@@ -4,8 +4,9 @@ namespace hbc
 @repr(C, u32)
 @derive(Copy)
 pub enum Kind { Invalid, Call, Done, Failed, Waiting, Closed }
+/// A failure has the one-based line and column in the source where the script threw, or zeros if that is unknown.
 @repr(C)
-pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 = 0 }
+pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 = 0, line: u32 = 0, column: u32 = 0 }
 
 /// A link error is a normal run handle with one Failed event. Never own both.
 @repr(C)
@@ -234,7 +235,7 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
             return Event { kind: if run.session.active.is_some() { Kind.Waiting } else { Kind.Closed } }
         }
         let call = if msg.ticket.is_some() { run.session.delivered + 1 } else { 0u32 }
-        let e = Event { kind: msg.kind, call, name_len: msg.name.len(), data_len: msg.data.len() }
+        let e = Event { kind: msg.kind, call, name_len: msg.name.len(), data_len: msg.data.len(), line: msg.line, column: msg.column }
         if name.len() < e.name_len || data.len() < e.data_len { return move e }
         put(mut name, msg.name)
         put(mut data, msg.data)
@@ -255,30 +256,36 @@ priv fn put(mut to: [u8], text: str) {
 }
 
 @export("hb_reply") pub fn reply(handle: u64, call: u32, reject: bool, json: [u8]) -> bool {
-    provide { std.Unsafe } { provide { AtOnce } { deliver(handle, call, reject, json, .None) } }
+    provide { std.Unsafe } { provide { AtOnce } { deliver(handle, call, if reject { .Reject } else { .Resolve }, json, .None) } }
+}
+
+/// Rejects the call with an Error that has this message, as a failing function of the script's language would.
+@export("hb_fail") pub fn fail_call(handle: u64, call: u32, message: [u8]) -> bool {
+    provide { std.Unsafe } { provide { AtOnce } { deliver(handle, call, .Fail, message, .None) } }
 }
 
 @export("hb_reply_at") pub fn reply_at(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: i64) -> bool {
     if !valid_epoch(epoch_ms) { return false }
-    provide { std.Unsafe } { provide { AtOnce } { deliver(handle, call, reject, json, .Some(epoch_ms)) } }
+    provide { std.Unsafe } { provide { AtOnce } { deliver(handle, call, if reject { .Reject } else { .Resolve }, json, .Some(epoch_ms)) } }
 }
 
-priv fn deliver(handle: u64, call: u32, reject: bool, json: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
+priv fn deliver(handle: u64, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
     let accepted = borrow(handle, RUNS) { mut run =>
-        if json.len() > run.session.json_bytes { return false }
-        let value = std.json.Value.parse_bytes(json) ?? return false
+        if data.len() > run.session.json_bytes { return false }
+        let value = if kind is .Fail { std.json.Value.Str { value: std.text.from_utf8_lossy(data) } }
+            else { std.json.Value.parse_bytes(data) ?? return false }
         run.session.check_interrupt()
-        run.owner.reply(mut run.session, call, reject, value, epoch_ms)
+        run.owner.reply(mut run.session, call, kind, value, epoch_ms)
     }
     accepted ?? false
 }
 
-priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, reject: bool, value: std.json.Value, epoch_ms: Option<i64>) -> bool needs { Desk } {
+priv fn Owner.reply(owner: Owner, mut session: Session, call: u32, kind: AnswerKind, value: std.json.Value, epoch_ms: Option<i64>) -> bool needs { Desk } {
     match owner {
-        .Single(c) => session.reply(c, call, reject, value, epoch_ms, finish_once)
+        .Single(c) => session.reply(c, call, kind, value, epoch_ms, finish_once)
         .Prepared(id) => {
             let ok = borrow(id, PROGRAMS) { mut p =>
-                session.reply_prepared(p.config, mut p.image, call, reject, value, epoch_ms)
+                session.reply_prepared(p.config, mut p.image, call, kind, value, epoch_ms)
             }
             ok ?? false
         }

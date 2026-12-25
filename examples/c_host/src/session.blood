@@ -25,7 +25,7 @@ priv layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs {
     }
 }
 
-struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None }
+struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0 }
 struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, policy: taskmap.RunPolicy, data: hb.DataLimits, json_bytes: u64 }
 struct Session {
     json_bytes: u64 = 0
@@ -90,12 +90,12 @@ fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, input: std.json
     move s
 }
 
-fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, call: u32, reject: bool,
+fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, call: u32, kind: AnswerKind,
                           value: std.json.Value, epoch_ms: Option<i64>) -> bool needs { Desk } {
-    s.reply(c, call, reject, value, epoch_ms) { move run, limits => recycle(mut image, move run, limits) }
+    s.reply(c, call, kind, value, epoch_ms) { move run, limits => recycle(mut image, move run, limits) }
 }
 
-fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.json.Value, epoch_ms: Option<i64>,
+fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, value: std.json.Value, epoch_ms: Option<i64>,
                  complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) -> bool needs { Desk } {
     let .Some(ticket) = s.tickets.remove(call) else { return false }
     let .Some(task) = s.active.take() else { return false }
@@ -104,8 +104,9 @@ fn Session.reply(mut s: Session, c: Config, call: u32, reject: bool, value: std.
     let context = s.context
     provide { Capture(c, context) } {
         let delivered = try task.settle(ticket) { mut vm => try {
+            if kind is .Fail { return .Ok(hb.HostReply.Reject(tool_error(mut vm, value.as_str() ?? "")?)) }
             let v = vm.import_data(value, c.data)?
-            if reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
+            if kind is .Reject { hb.HostReply.Reject(v) } else { hb.HostReply.Resolve(v) }
         } }
         if delivered.is_err() {
             task.abort()
@@ -134,13 +135,15 @@ priv fn failure(name: str, text: str = "") -> Message {
 priv fn run_failure(task: hb.AgentRun) -> Message {
     let .Some(f) = task.failure() else { return failure("script", "missing failure record") }
     // Limit also covers data, heap and pending calls. Only the typed stop names a counter.
-    match f.kind {
+    let message = match f.kind {
         .Limit if task.state() is .Failed(.Steps) => failure("steps")
         .Limit if task.state() is .Failed(.CallLimit) => failure("call_limit")
         .Cancelled => failure("cancelled")
         .Stalled => failure("stalled")
         .Guest | .Syntax | .Unsupported | .Engine | .Limit => failure("script", f.message)
     }
+    if f.location is .Some(at) { message.line = at.line; message.column = at.column }
+    move message
 }
 
 // Completion invalidates both dispatched tickets and any calls not yet pulled.
