@@ -219,6 +219,12 @@ export function checkpointCases(hemobyte) {
         same(reads.length, 1);
         // A script that does not wait for its answer waits for the person all the same.
         same((await runtime.run('payOut({ id: 3 }); return 1')).status, 'paused');
+        // Of two equal calls the person approved the second. A script that makes the call once gets the answer of that one, and nobody is asked again.
+        const twice = 'await Promise.all([payOut({ id: 4 }), payOut({ id: 4 })])', both = await runtime.run(twice);
+        const later = await resume(twice, { approve: [both.pending[1].id] }, both.checkpoint);
+        same([later.status, later.pending, paid.length], ['paused', [both.pending[0]], 3]);
+        same(await resume('return await payOut({ id: 4 })', {}, later.checkpoint), { status: 'done', value: { receipt: 3 }, pending: [] });
+        same(paid.length, 3);
         // An id is good for its call, also if another checkpoint has a call in the same place.
         const [strange] = (await runtime.run('payOut({ id: 9 })')).pending;
         same(strange.id.split('-')[0], one.split('-')[0]);
