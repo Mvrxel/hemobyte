@@ -59,7 +59,22 @@ The two steps for evaluated code and number text were timed on the 84 tuning wor
 
 Three workloads got slower without running more instructions, which points to where the code lies in memory: `mb-array-rw` 4.0% and `mb-prop-rw` 2.9% in the interpreter, and `generators` 3.7% in the native tier.
 
-[Raw samples](codemode-round1.json.gz) have 2 warmups and 15 interleaved timings per script and engine, with no wrong answer. `before` is `2586bb7`, `now` is `4767035` and `cand` is `3853d12`, whose LTO build reuses the profile of `4767035`. An [earlier session](codemode-start.json.gz) timed `2586bb7` alone. [The samples of the 84 workloads](speed-round10.json.gz) have 15 timings each. There, `m-shell-2002` and `m-native-2002` are `2002009`, `r38-shell` and `r38-native` have the engine of `4767035`, and `r38-13a` is the native tier with only the step for evaluated code. The held-out samples stay out of the repository.
+### BigInts and Maps: 1.439× and 2.311×, but plain loops got slower
+
+`1d88bf7` adds the steps for host calls, BigInts and Maps to `4767035`. Both ran again in one session on the 84 tuning workloads.
+
+| Build | `4767035` | `1d88bf7` | Change | Slower on | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| Interpreter, `shell.main` | 1.415× (1.403–1.421) | 1.439× (1.429–1.446) | 1.017 (1.011–1.025) | 11 | 1.31× |
+| Native tier, `native.main` | 2.236× (2.214–2.248) | 2.311× (2.287–2.323) | 1.034 (1.026–1.040) | 1 | **1.52×** |
+
+`mb-bigint` went from 177 to 40 ms in the interpreter, `bigint` from 21.8 to 14.7 and `collections` from 54.8 to 43.7. The two BigInt workloads now beat the reference. `mb-string-join`, at 0.95×, is the only workload the native tier still loses.
+
+**Six workloads take over 5% longer in the interpreter, which breaks our rule**: `short-loop` 12.9%, `crypto` 9.3%, `typed-sha256` and `typed-array` 6.0%, `navier-stokes` 5.3% and `mb-iterate` 5.1%, each over six more reloads with 31 timings. They run no more instructions than before. In `short-loop` more than half of the extra time is in the block that dispatches every instruction, and the main loop now keeps its state in other registers. The cause is still open. In the native tier only `mb-string-join` is over, at 5.1%.
+
+**The native tier needs about 1 MiB more than the interpreter in every process**, where QuickJS takes 3 to 5 MiB in all. With 0.2 MiB less it would meet the limit of 1.5×.
+
+[Raw samples](codemode-round1.json.gz) have 2 warmups and 15 interleaved timings per script and engine, with no wrong answer. `before` is `2586bb7`, `now` is `4767035` and `cand` is `3853d12`, whose LTO build reuses the profile of `4767035`. An [earlier session](codemode-start.json.gz) timed `2586bb7` alone. [The samples of the 84 workloads](speed-round10.json.gz) have 15 timings each. There, `m-shell-2002` and `m-native-2002` are `2002009`, `r38-shell` and `r38-native` have the engine of `4767035`, and `r38-13a` is the native tier with only the step for evaluated code. [The session with `1d88bf7`](speed-round11.json.gz) names the engines by commit. The held-out samples stay out of the repository.
 
 ## Speed phase checkpoint after ten hours: 2.234× with machine code, 1.415× without
 
