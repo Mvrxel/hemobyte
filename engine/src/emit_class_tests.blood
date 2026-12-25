@@ -21,12 +21,12 @@ test "class definition orders heritage, computed keys, home objects and binding 
     let methods: Vec<i32> = []
     for i in fs[program].ins {
         if i.op == .DefMethod {
-            assert i.a == (if i.imm == 1 { defined.a } else { defined.c })
+            assert i.a == (if i.imm == 9 { defined.a } else { defined.c })
             methods.push(i.imm)
         }
         if i.op == .InitLex { assert methods.len() == 3 }
     }
-    assert methods.len() == 3 && methods[0] == 0 && methods[1] == 1 && methods[2] == 2
+    assert methods.len() == 3 && methods[0] == 0 && methods[1] == 9 && methods[2] == 10
 }
 
 test "derived arrow constructs before checking double super and synchronizes the captured receiver on return" {
@@ -77,4 +77,47 @@ test "class verifier checks implicit receiver and forwarded argument registers" 
     assert !code.verify(0)
     code.ins[0].imm = 0
     assert code.verify(0)
+}
+
+/// The parser names methods with a literal key, the running program those with a computed one.
+test "literal and computed keys give methods the same names" (seed: u64) {
+    provide { IterTestHost } {
+        let t = std.tape.fresh(seed)
+        // Collecting at every instruction is slow, so such a case tries fewer.
+        let stress = seed % 4u64 == 3u64
+        let vm = Vm.new(Limits { gc_stress: stress })
+        let setup = r#"
+            const about = f => f && [f.name, ...Reflect.ownKeys(f).map(k => { const d = Reflect.getOwnPropertyDescriptor(f, k); return `${String(k)} ${d.writable} ${d.enumerable} ${d.configurable}`; })];
+            const all = o => Reflect.ownKeys(o).map(k => { const d = Reflect.getOwnPropertyDescriptor(o, k); return [String(k), d.enumerable, about(d.get), about(d.set), typeof d.value === 'function' ? about(d.value) : typeof d.value].join(); }).join('|');
+            const trace = o => { try { o.fails; } catch (e) { return e.stack.includes('at get fails ('); } };
+        "#
+        let _ = vm.eval(std.bytes.of_str(setup), "setup.js", false)?
+        let keys = ["a", "b", "get", "set", "async", "static", "'x y'", "''", "1", "0x10", "1e3", ".5", "'7'", "name", "length", "'__proto__'", "'\\u{1F600}'", "'\\uD800'"]
+        for _i in 0u64..if stress { 5u64 } else { 40u64 } {
+            for class in [false, true] {
+                let plain = std.bytes.Bytes.new()
+                let computed = std.bytes.Bytes.new()
+                for _j in 0u64..1u64 + t.pick(8u64) {
+                    let k = keys[t.pick(keys.len())]
+                    let (before, after) = [("", "() {}"), ("get ", "() { return super.x; }"), ("get ", "() {}"), ("set ", "(v) {}"), ("set ", "(v) { super.x = v; }"), ("*", "(a, b) {}"), ("async ", "() {}"), ("async *", "() { super.y; }")][t.pick(8u64)]
+                    // A static method called name or length replaces the class's own, which is fine, but its order is not of interest here.
+                    let place = if class && t.bool() && k != "name" && k != "length" { "static " } else { "" }
+                    let end = if class { "" } else { "," }
+                    plain.push_str("$place$before$k$after$end ")
+                    let c = std.bytes.of_str(k)[0u64]
+                    computed.push_str(if c >= 'a' && c <= 'z' { "$place$before['$k']$after$end " } else { "$place$before[$k]$after$end " })
+                }
+                let a = std.text.from_utf8_lossy(plain.view_of())
+                let b = std.text.from_utf8_lossy(computed.view_of())
+                let src = if class { "(() => { class A { $a } const x = A; { class A { $b } return all(x) === all(A) && all(x.prototype) === all(A.prototype); } })()" }
+                    else { "all({ $a }) === all({ $b })" }
+                match try vm.eval(std.bytes.of_str(src), "names.js", false) {
+                    .Ok(v) if v == TRUE => {}
+                    .Ok(_) => std.test.fail_msg(src)
+                    .Err(e) => std.test.fail_msg("${vm.describe(e)} in $src")
+                }
+            }
+        }
+        assert vm.eval(std.bytes.of_str("trace({ get fails() { throw new Error(); } }) && trace(new class { get fails() { throw new Error(); } })"), "trace.js", false)? == TRUE
+    }
 }

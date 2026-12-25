@@ -325,3 +325,92 @@ test "arrays: the direct paths agree with the general ones" (seed: u64) {
         }
     }
 }
+
+/// Copying slots against a copy made with Reflect, one property at a time.
+test "object spread and rest copy what their definition says" (seed: u64) {
+    provide { IterTestHost } {
+        let t = std.tape.fresh(seed)
+        // Collecting at every instruction is slow, so such a case tries fewer.
+        let stress = seed % 4u64 == 3u64
+        let vm = Vm.new(Limits { gc_stress: stress })
+        let setup = r#"
+            const S = Symbol('s'), R = Symbol('r');
+            let log = [];
+            const show = o => Object(o) !== o ? String(o) : [Object.getPrototypeOf(o) === Object.prototype, ...Reflect.ownKeys(o).map(k => {
+                const d = Reflect.getOwnPropertyDescriptor(o, k);
+                return `${String(k)} ${d.writable} ${d.enumerable} ${d.configurable} ${d.get ? 'get' : typeof d.value === 'object' ? 'object' : String(d.value)}`;
+            })].join();
+            const data = (o, k, value, bits) => Object.defineProperty(o, k, { value, writable: !!(bits & 1), enumerable: !!(bits & 2), configurable: !!(bits & 4) });
+            const getter = (o, k, act) => Object.defineProperty(o, k, { get() { log.push(k); try { act(this); } catch {} return k; }, enumerable: true, configurable: true });
+            const copy = (to, from, skip = []) => {
+                if (from == null) return to;
+                for (const k of Reflect.ownKeys(Object(from))) {
+                    if (skip.includes(k)) continue;
+                    const d = Reflect.getOwnPropertyDescriptor(Object(from), k);
+                    if (d && d.enumerable) Object.defineProperty(to, k, { value: from[k], writable: true, enumerable: true, configurable: true });
+                }
+                return to;
+            };
+            class Hides { #h = 1; seen = 2; static has(o) { return #h in o; } }
+            // What happens to a copy must not show in its source, nor the other way round.
+            const apart = (from, to) => {
+                const a = show(from);
+                to.a = 'changed'; to.fresh = 1; delete to.b; Object.defineProperty(to, 'c', { value: 1, enumerable: false });
+                if (show(from) !== a) return false;
+                const b = show(to);
+                if (Object(from) === from && Object.isExtensible(from)) { from.b = 'other'; from.newer = 1; delete from.c; }
+                return show(to) === b;
+            };
+            const same = (make, fast, slow) => {
+                const from = make();
+                log = [];
+                const x = show(fast(from)) + log.map(String);
+                const other = make();
+                log = [];
+                const y = show(slow(other)) + log.map(String);
+                const last = make();
+                return x === y && show(from) === show(other) && apart(last, fast(last));
+            };
+        "#
+        let _ = vm.eval(std.bytes.of_str(setup), "setup.js", false)?
+        let keys = ["'a'", "'b'", "'c'", "'d'", "'x y'", "1", "0", "7", "'4294967294'", "S", "R", "'length'", "'constructor'"]
+        let starts = [
+            "{}", "{}", "{ a: 1 }", "{ b: 1, a: 2, 3: 4 }", "Object.create(null)", "Object.create({ up: 1 })", "[1, , 3]", "new Hides", "function f(a, b) {}", "'text'", "null"
+            "(function (a) { return arguments; })(1, 2)", "Object('box')", "new Error('e')", "{ ...{ a: 1, b: 2, c: 3 } }", "Object.fromEntries(Array.from({ length: 70 }, (_, i) => ['k' + i, i]))"
+        ]
+        let targets = [("", "{}"), ("a: 0, z: 1, ", "{ a: 0, z: 1 }"), ("[S]: 0, 5: 1, ", "{ [S]: 0, 5: 1 }"), ("get a() { return 1; }, ", "{ get a() { return 1; } }"), ("__proto__: null, ", "{ __proto__: null }")]
+        for _i in 0u64..if stress { 5u64 } else { 60u64 } {
+            let start = starts[t.pick(starts.len())]
+            let steps = std.bytes.Bytes.new()
+            if start != "'text'" && start != "null" {
+                for _j in 0u64..t.pick(7u64) {
+                    let k = keys[t.pick(keys.len())]
+                    let other = keys[t.pick(keys.len())]
+                    // A strict or frozen object may refuse, which is not of interest.
+                    steps.push_str(match t.pick(16u64) {
+                        0 | 1 => "data(o, $k, 'd', ${t.pick(8u64)});"
+                        2 | 3 => "getter(o, $k, x => { ${["", "", "delete x[$other];", "x[$other] = 'late';", "data(x, $other, 'hidden', 5);"][t.pick(5u64)]} });"
+                        4 | 5 => "delete o[$k];"
+                        6 => "Object.freeze(o);"
+                        _ => "o[$k] = ${t.pick(9u64)};"
+                    })
+                }
+            }
+            let s = std.text.from_utf8_lossy(steps.view_of())
+            let make = "() => { const o = $start; try { $s } catch {} return o; }"
+            let (literal, object) = targets[t.pick(targets.len())]
+            let src = "same($make, o => ({ $literal...o }), o => copy($object, o))"
+            if start != "null" && t.pick(3u64) == 0u64 {
+                let a = keys[t.pick(keys.len())]
+                let b = keys[t.pick(keys.len())]
+                src = "same($make, o => { const { [$a]: p, [$b]: q, ...rest } = o; return rest; }, o => { o[$a]; o[$b]; return copy({}, o, [String($a), String($b), $a, $b]); })"
+            }
+            match try vm.eval(std.bytes.of_str(src), "spread.js", false) {
+                .Ok(v) if v == TRUE => {}
+                .Ok(_) => std.test.fail_msg(src)
+                .Err(e) => std.test.fail_msg("${vm.describe(e)} in $src")
+            }
+        }
+        assert vm.eval(std.bytes.of_str("Hides.has(new Hides) && !Hides.has({ ...new Hides })"), "hides.js", false)? == TRUE
+    }
+}
