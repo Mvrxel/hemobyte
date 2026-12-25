@@ -61,7 +61,7 @@ The interpreter loop is one function with about a hundred cases, and LLVM's defa
 | `-enable-misched=false` | The scheduler moves instructions before registers are assigned, which costs calls and property accesses another 2% to 3% of their instructions |
 | `-disable-tail-duplicate` | Copied code made `int` 8% slower and `generators` 7% faster. Over all workloads it makes no difference |
 
-Together they take 3.0% off the tuning set (2.7% to 3.9%). `short-loop`, `crypto`, `navier-stokes` and `mb-loops` gain 12% to 18%, and no workload is reliably slower.
+On the benchmark machine they make the tuning set 1.019 times as fast (1.014 to 1.026). `mb-loops` gains most with 1.156, then `mb-prop-rw` with 1.145 and `navier-stokes` with 1.101. Both builds in that comparison had the dispatch block across two cache lines, since a lucky address in one of them made the options look like 1.035. The alignment described below adds another 1.012 (1.006 to 1.017).
 
 **Judge them together and by time.** With only the first two, `float` took 11% longer although it ran fewer instructions. They depend on the shape of the loop, so after a large change to it, compare with a build whose `CODEGEN` list in `tools/release.py` is empty. A profile stays valid when the list changes, because training does not use it.
 

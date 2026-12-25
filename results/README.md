@@ -1,5 +1,40 @@
 # Performance history
 
+## Speed phase round 7: 1.309× as a release build
+
+**Built with the [release command](../docs/release.md), `665fa9f` runs the 84 tuning workloads at 1.309× the speed of the faster reference** (95% interval 1.299–1.313), with peak memory at 1.27×. 17 of the 84 are still slower. `f62247b` from round 6 is at 1.276× in the same session, and the phase started at 0.614×.
+
+`plain-add` and `throw-add` lift these means. Without them, the headline is 1.242× (1.234–1.247).
+
+| Group | Workloads | `f62247b` | `665fa9f` | Peak memory of `665fa9f` | Slower on |
+|---|---:|---:|---:|---:|---:|
+| `load` | 4 | 1.298× | 1.292× (1.253–1.332) | 1.47× | 0 |
+| `roots` | 3 | 5.000× | 5.113× (4.946–5.198) | 1.16× | 0 |
+| `control` | 1 | 1.867× | 1.913× (1.847–1.980) | 0.88× | 0 |
+| `micro` | 10 | 1.404× | 1.416× (1.392–1.430) | 1.07× | 1 |
+| `real` | 10 | 1.233× | 1.253× (1.229–1.263) | 1.36× | 2 |
+| `memory` | 1 | 0.743× | 0.767× (0.736–0.797) | 1.69× | 1 |
+| `octane` | 8 | 1.480× | 1.530× (1.514–1.569) | 1.23× | 0 |
+| `app` | 3 | 1.075× | 1.160× (1.097–1.192) | 1.28× | 0 |
+| `quickjs` | 15 | 1.144× | 1.165× (1.150–1.174) | 1.26× | 5 |
+| `everyday` | 23 | 1.072× | 1.115× (1.103–1.121) | 1.30× | 8 |
+| `code` | 6 | 1.350× | 1.377× (1.359–1.396) | 1.47× | 0 |
+| All | 84 | 1.276× | 1.309× (1.299–1.313) | 1.27× | 17 |
+
+Each step against the one before it, all as release builds:
+
+| Step | Speed | Largest gains |
+|---|---:|---|
+| Constructor sites, bound calls, accessor literals, `==` as jumps and short string joins, to `dded6c9` | 1.017× (1.011–1.021) | `richards` 1.29×, `throw-spread` 1.15×, `code-fanout` 1.09× |
+| Search and copying of plain arrays, `1bd5368` | 1.006× (1.002–1.012) | `array-edit` 1.14×, `sort` 1.08×, `set-algebra` 1.07× |
+| Buffers of dead short strings used again, `665fa9f` | 1.003× (0.996–1.006) | `mb-string-join` 1.18×, `string-csv`, `number-text` and `regexp-log` 1.07× |
+
+**The first two steps make `mb-string-join` slower, and the third wins it back.** It ran at 0.90× of its earlier speed after the array step and runs at 1.06× now, which is why the three land together. Against `f62247b`, no workload takes reliably over 5% longer. With 31 timings, `regexp` takes 3.6% longer (1.1% to 5.5%), and `code-edit`, `mb-string-large` and `call` are level. The buffers alone cost `mb-string-large` 6.7% and `regexp` 4.4%.
+
+The widest gaps are `mb-bigint` at 0.34×, `mb-typed` at 0.54×, `collections` at 0.67×, `typed-matrix` at 0.76× and `churn` at 0.77×.
+
+[Raw samples](speed-round7.json.gz) have 15 interleaved timings and three memory readings per verified pair, and a load average of 0.50 at the start. In the file, `m-numbers-al` has the engine of `f62247b`, `m-steps-al` that of `dded6c9`, `m-arrays-al` that of `1bd5368` and `m-buffers-al` that of `665fa9f`. `qjs-16` and `qjs-ng` are the references. `qjs` is a slower QuickJS from a build script that is not finished, so do not use the summary in the file, which counts it as a reference.
+
 ## Speed phase round 6: 1.282× as a release build
 
 **Built with the [release command](../docs/release.md), `f62247b` runs the 84 tuning workloads at 1.282× the speed of the faster reference** (95% interval 1.270–1.286), with peak memory at 1.30×. 20 of the 84 are still slower. The build before it, `beb90ba` with the options and the aligned loop of `02f9b0b`, is at 1.256× in the same session, and the phase started at 0.614×.
