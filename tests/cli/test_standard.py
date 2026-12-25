@@ -43,6 +43,12 @@ class StandardModule(unittest.TestCase):
             (self.cwd / 'main.js').write_text(f'import {{ gc, printf, sprintf, puts }} from "{spec}";\n' + source)
             self.check('-m', 'main.js', out=out, engines=(exe,))
 
+    def test_cold_start_loads_only_libc(self):
+        # Each further library costs a tenth of a cold start. A % on doubles calls libm's fmod; num_rem doesn't.
+        binary = HB.read_bytes()
+        for library in (b'libm.so', b'libgcc_s.so'):
+            self.assertNotIn(library, binary)
+
     def test_ordinary_script_has_no_std_globals(self):
         (self.cwd / 'main.js').write_text('''
             print(typeof std, typeof gc, '__shellStd' in globalThis);

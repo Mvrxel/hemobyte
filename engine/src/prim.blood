@@ -129,12 +129,57 @@ pub fn text_parse_float(t: Text) -> f64 {
 pub fn to_int32(x: f64) -> i32 {
     if x.abs() < 9_223_372_036_854_775_808.0 { return x.to_i64().to_i32() }
     if !x.is_finite() { return 0 }
-    (x % 4_294_967_296.0).to_i64().to_i32()
+    num_rem(x, 4_294_967_296.0).to_i64().to_i32()
 }
 
 pub fn to_uint32(x: f64) -> u32 { to_int32(x).to_u32() }
 
-pub fn num_rem(a: f64, b: f64) -> f64 { a % b }
+/// a % b, exactly. The operator calls C's fmod, and loading libm for that one function takes a tenth of a cold start.
+@overflow(wrap)
+pub fn num_rem(a: f64, b: f64) -> f64 {
+    let sign = a.to_bits() & 0x8000_0000_0000_0000u64
+    // Without the sign bit, doubles order like whole numbers. The infinities follow the finite ones, and NaN comes last.
+    let inf = 0xffe0_0000_0000_0000u64
+    let x = a.to_bits() << 1
+    if x >= inf { return std.f64.NAN }
+    // Read b after that branch. LLVM would otherwise pair the operands in a vector, which is slower.
+    let y = b.to_bits() << 1
+    if x < y { return if y > inf { std.f64.NAN } else { a } }
+    if y == 0 { return std.f64.NAN }
+    // a is m * 2^(p - 1075) and b is n * 2^(q - 1075). Subnormals share the exponent of the smallest normal numbers.
+    let p = x >> 53
+    let q = y >> 53
+    let one = 0x8000_0000_0000_0000u64
+    let m = if p == 0 { p = 1; x >> 1 } else { ((x << 10) | one) >> 11 }
+    let n = if q == 0 { q = 1; y >> 1 } else { ((y << 10) | one) >> 11 }
+    // Zero bits at the end of b need no division. Then m can grow by 11 bits, and below n by as many as n has free.
+    let drop = std.num.min(p - q, n.trailing_zeros())
+    n = n >> drop
+    q += drop
+    let left = p - q
+    let step = std.num.min(left, 11u64)
+    loop {
+        m = (m << step) % n
+        left -= step
+        if left == 0 || m == 0 { break }
+        step = std.num.min(left, n.leading_zeros())
+    }
+    if m == 0 { return std.f64.from_bits(sign) }
+    // Move the top bit of m to bit 52, where it adds one to the exponent, or as far as a subnormal allows.
+    let up = m.leading_zeros() - 11
+    std.f64.from_bits(sign | (if up < q { ((q - up - 1) << 52) + (m << up) } else { m << (q - 1) }))
+}
+
+/// The nearest half-precision number, ties to even. x.to_f16() calls libgcc, a whole library to load. Going through f32
+/// rounds only once if the first step truncates and records what it lost in the last bit.
+@overflow(wrap)
+pub fn num_to_f16(x: f64) -> f16 {
+    let near = x.to_f32()
+    if near.to_f64() == x { return near.to_f16() }
+    let bits = near.to_bits()
+    if near.to_f64().abs() > x.abs() { bits -= 1 }
+    std.f32.from_bits(bits | 1).to_f16()
+}
 
 pub fn num_pow(a: f64, b: f64) -> f64 {
     // Unlike C pow, JS rejects ±1 raised to a nonfinite power.
