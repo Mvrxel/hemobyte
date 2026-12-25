@@ -209,29 +209,9 @@ priv fn math_sum_precise(mut vm: Vm, c: Call) -> f64 needs { hb.Host } fails { S
     if v.is_num() { v.as_num() } else { vm.to_number(v)? }
 }
 
-pub fn math_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
-    let .Some(op) = MathOp.at(index.to_u64()) else { fail vm.unsupported("Math") }
-    if c.argc == 0 {
-        if op is .Min { return Value.f64(std.f64.INFINITY) }
-        if op is .Max { return Value.f64(std.f64.NEG_INFINITY) }
-        if op is .Hypot { return Value.int(0) }
-    }
-    let x = match op {
-        .Random => math_random(mut vm)
-        .SumPrecise => math_sum_precise(mut vm, c)?
-        _ => math_arg(mut vm, c, 0)?
-    }
-    let result = match op {
-        .Random | .SumPrecise => x
-        .Min | .Max | .Hypot => {
-            let r = if op is .Hypot { x.abs() } else { x }
-            // Do not stop at NaN or infinity: later conversions may run JS or throw.
-            for i in 1..c.argc {
-                let y = math_arg(mut vm, c, i)?
-                r = if op is .Min { r.minimum(y) } else if op is .Max { r.maximum(y) } else { r.hypot(y) }
-            }
-            r
-        }
+/// What a method that takes one or two numbers gives for them. y counts only for the ones that take two.
+priv fn math_of(op: MathOp, x: f64, y: f64) -> Value {
+    Value.num(match op {
         .Abs => x.abs()
         .Floor => x.floor()
         .Ceil => x.ceil()
@@ -240,11 +220,11 @@ pub fn math_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
         .Acos => x.acos()
         .Asin => x.asin()
         .Atan => x.atan()
-        .Atan2 => x.atan2(math_arg(mut vm, c, 1)?)
+        .Atan2 => x.atan2(y)
         .Cos => x.cos()
         .Exp => x.exp()
         .Log => x.ln()
-        .Pow => num_pow(x, math_arg(mut vm, c, 1)?)
+        .Pow => num_pow(x, y)
         .Sin => x.sin()
         .Tan => x.tan()
         .Trunc => x.trunc()
@@ -262,11 +242,47 @@ pub fn math_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
         .Cbrt => math_cbrt(x)
         .F16round => num_to_f16(x).to_f64()
         .Fround => x.to_f32().to_f64()
-        .Imul => {
-            let y = math_arg(mut vm, c, 1)?
-            return Value.int(to_int32(x).wrapping_mul(to_int32(y)))
-        }
+        .Imul => return Value.int(to_int32(x).wrapping_mul(to_int32(y)))
         .Clz32 => return Value.int(to_uint32(x).leading_zeros().to_i32())
+        .Min => x.minimum(y)
+        .Max => x.maximum(y)
+        .Hypot => x.hypot(y)
+        .Random | .SumPrecise => std.f64.NAN
+    })
+}
+
+/// A call of a Math method that needs no argument converted, or HOLE. y is UNDEF when there is one argument.
+fn quick_math(index: u8, x: Value, y: Value, argc: u32) -> Value {
+    let .Some(op) = MathOp.at(index.to_u64()) else { return HOLE }
+    if op is .Imul && x.is_int() && y.is_int() { return Value.int(x.as_int().wrapping_mul(y.as_int())) }
+    if !x.is_num() { return HOLE }
+    let plain = match op {
+        .Random | .SumPrecise => false
+        .Atan2 | .Pow | .Imul => y.is_num()
+        .Min | .Max | .Hypot => argc == 2 && y.is_num()
+        _ => true
     }
-    Value.num(result)
+    if plain { math_of(op, x.as_num(), if y.is_num() { y.as_num() } else { 0.0 }) } else { HOLE }
+}
+
+pub fn math_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let .Some(op) = MathOp.at(index.to_u64()) else { fail vm.unsupported("Math") }
+    if c.argc == 0 {
+        if op is .Min { return Value.f64(std.f64.INFINITY) }
+        if op is .Max { return Value.f64(std.f64.NEG_INFINITY) }
+        if op is .Hypot { return Value.int(0) }
+    }
+    if op is .Random { return Value.num(math_random(mut vm)) }
+    if op is .SumPrecise { return Value.num(math_sum_precise(mut vm, c)?) }
+    let x = math_arg(mut vm, c, 0)?
+    if op is .Min || op is .Max || op is .Hypot {
+        let r = if op is .Hypot { x.abs() } else { x }
+        // Do not stop at NaN or infinity: later conversions may run JS or throw.
+        for i in 1..c.argc {
+            let y = math_arg(mut vm, c, i)?
+            r = if op is .Min { r.minimum(y) } else if op is .Max { r.maximum(y) } else { r.hypot(y) }
+        }
+        return Value.num(r)
+    }
+    math_of(op, x, if op is .Atan2 || op is .Pow || op is .Imul { math_arg(mut vm, c, 1)? } else { 0.0 })
 }

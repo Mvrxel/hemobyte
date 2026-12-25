@@ -462,8 +462,8 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
                 let target = vm.closure_code(vm.stack[at])
                 if target == NO_ID && vm.has_frame(vm.stack[at]) && vm.enter_native(at, argc)? { continue }
                 if !vm.runs_here(target) {
-                    let unit = if argc == 1u32 && vm.stack[at + 1u64].is_str() { vm.read_unit(at) } else { UNDEF }
-                    let v = if unit == UNDEF { vm.call_other(at, argc, UNDEF, true)? } else { unit }
+                    let quick = vm.quick_native(at, argc)
+                    let v = if quick == HOLE { vm.call_other(at, argc, UNDEF, true)? } else { quick }
                     vm.stack[base + i.a.to_u64()] = v
                 }
                 else { vm.push_frame(target, vm.stack[at].id(), at, argc, 0u32, UNDEF)? }
@@ -699,17 +699,29 @@ fn Vm.step_array(mut vm: Vm, i: Ins, base: u64) -> bool {
     true
 }
 
-/// The result of the call at stack[at] if it is the built-in charCodeAt for an index that a flat string has, or UNDEF.
-/// It runs no JS and allocates nothing, but at the nesting limit the call still throws.
+/// The result of the call at stack[at] if it is one of a few natives and converts nothing here, or HOLE when the general
+/// call has to run. Such a call runs no JS and creates no value, but at the nesting limit it still throws.
 @inline(never)
-fn Vm.read_unit(vm: Vm, at: u64) -> Value {
+fn Vm.quick_native(mut vm: Vm, at: u64, argc: u32) -> Value {
     let f = vm.stack[at]
-    let s = vm.stack[at + 1u64]
-    let k = vm.stack[at + 2u64]
-    if vm.class_of(f) != .Function || vm.heap.funcs[vm.heap.objs[f.id().to_u64()].data.to_u64()].native != CHAR_CODE_AT { return UNDEF }
-    if !k.is_int() || vm.heap.is_rope(s) || vm.depth >= vm.limits.native_depth { return UNDEF }
-    let n = k.as_int().to_u32().to_u64()
-    if n < vm.heap.text_len(s) { Value.int(vm.heap.flat(s).unit(n).to_i32()) } else { UNDEF }
+    if vm.class_of(f) != .Function || vm.depth >= vm.limits.native_depth { return HOLE }
+    let id = vm.heap.funcs[vm.heap.objs[f.id().to_u64()].data.to_u64()].native
+    let this = vm.stack[at + 1u64]
+    let x = if argc > 0u32 { vm.stack[at + 2u64] } else { UNDEF }
+    if id == CHAR_CODE_AT {
+        if !this.is_str() || !x.is_int() || vm.heap.is_rope(this) { return HOLE }
+        let n = x.as_int().to_u32().to_u64()
+        return if n < vm.heap.text_len(this) { Value.int(vm.heap.flat(this).unit(n).to_i32()) } else { HOLE }
+    }
+    let y = if argc > 1u32 { vm.stack[at + 3u64] } else { UNDEF }
+    let index = (id & 255u16).to_u8()
+    match id >> 8u16 {
+        3u16 => vm.quick_ends(index, this, x, argc)
+        6u16 => quick_math(index, x, y, argc)
+        // A new entry takes memory, so where a collection is due the general call makes it first.
+        11u16 => if vm.heap.wants_collect() { HOLE } else { vm.heap.quick_collection(index, this, x, y) }
+        _ => HOLE
+    }
 }
 
 /// The closure's entry in Heap.funcs. Entry 0 belongs to a function without captures and serves scripts.

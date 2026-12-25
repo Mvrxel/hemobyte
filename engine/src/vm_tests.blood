@@ -130,6 +130,78 @@ test "== and != agree with Vm.loose_eq and call the same user code" (seed: u64) 
     }
 }
 
+test "native calls that skip the general call agree with it" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { Recorder } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let src = r#"
+            const calls = [0], shared = {}, long = 'x'.repeat(50);
+            const pool = [undefined, null, true, NaN, -0, 0.5, -0.5, 2.5, 7, 31, 2147483647, -2147483648, 4294967295, 1e300, Infinity,
+                -Infinity, '', '1', 'ab', long + 'y', long + 'y', 1n, BigInt('1'), Symbol.iterator, shared, {}, [],
+                { valueOf() { calls[0]++; return 3 } }, { valueOf() { calls[0]++; throw 1 } }];
+            const math = Object.getOwnPropertyNames(Math).filter(n => typeof Math[n] == 'function' && n != 'random' && n != 'sumPrecise');
+            const map = ['get', 'set', 'set', 'has', 'delete'], set = ['add', 'add', 'has', 'delete'], ends = ['push', 'push', 'push', 'pop'];
+            const borrow = (from, names) => { const o = { length: 1, 0: 5 }; for (const n of names) o[n] = from[n]; return o };
+            // Each entry makes one receiver. The direct call gets one and the general call another.
+            const makers = [
+                [() => Math, math], [() => Math, math], [() => 'ab', ['charCodeAt']], [() => long + 'z', ['charCodeAt']],
+                [() => Object('ab'), ['charCodeAt']], [() => new Map, map], [() => new Map([[1, 2], [long + 'y', 3]]), map],
+                [() => new (class extends Map {}), map], [() => new WeakMap, map], [() => new Set, set], [() => new WeakSet, set],
+                [() => borrow(Map.prototype, map), map], [() => borrow(Set.prototype, set), set], [() => [], ends], [() => [1, , 3, , ], ends],
+                [() => Object.assign([1], { name: 1 }), ends], [() => Object.freeze([1]), ends], [() => Object.preventExtensions([1, 2]), ends],
+                [() => Object.defineProperty([1, 2], 'length', { writable: false }), ends], [() => new (class extends Array {}), ends],
+                [() => borrow(Array.prototype, ends), ends]];
+            const pairs = makers.map(([make, names]) => [make(), make(), names]);
+            function direct(o, name, a) {
+                switch (a.length) {
+                    case 0: return o[name]();
+                    case 1: return o[name](a[0]);
+                    case 2: return o[name](a[0], a[1]);
+                    default: return o[name](a[0], a[1], a[2]);
+                }
+            }
+            function run(f, self) {
+                const start = calls[0];
+                let kind, v;
+                try { v = f(); kind = v === self ? 'self' : 'value' } catch (e) { kind = 'throw'; v = String(e) }
+                return [kind, kind == 'self' ? 0 : v, calls[0] - start];
+            }
+            const same = (p, q) => p.length == q.length && p.every((v, i) => Object.is(v, q[i]));
+            function step(which, n, argc, x, y) {
+                // An accessor on the prototype can see a push, so it turns the short way off and on again.
+                if (which == pairs.length) {
+                    if (3 in Array.prototype) delete Array.prototype[3];
+                    else Object.defineProperty(Array.prototype, 3, { get() { calls[0]++; return 5 }, set(v) { calls[0]++ }, configurable: true });
+                    return true;
+                }
+                const [a, b, names] = pairs[which], name = names[n % names.length], args = [x, y, x].slice(0, argc);
+                return same(run(() => direct(a, name, args), a), run(() => Reflect.apply(b[name], b, args), b));
+            }
+            function contents(o) {
+                if (o instanceof Map) return [...o].flat();
+                if (o instanceof Set) return [...o];
+                if (typeof o != 'object' || o === Math) return [];
+                return Object.getOwnPropertyNames(o).flatMap(k => [k, o[k]]);
+            }
+            const alike = () => { delete Array.prototype[3]; return pairs.every(([a, b]) => same(contents(a), contents(b))) };
+            globalThis.all = [pool, step, alike, pairs.length]
+        "#
+        let all = vm.eval(std.bytes.of_str(src), "natives.js", false)?
+        let parts = vm.heap.arrays[vm.heap.objs[all.id().to_u64()].data.to_u64()].clone()
+        let pool = vm.heap.objs[parts[0].id().to_u64()].data.to_u64()
+        let kinds = parts[3].as_int().to_i64()
+        for _ in 0u64..160u64 {
+            let which = hb.Value.int(t.int_span(0i64, kinds).to_i32())
+            let name = hb.Value.int(t.int_span(0i64, 1000i64).to_i32())
+            let argc = hb.Value.int(t.int_span(0i64, 3i64).to_i32())
+            let x = loose_operand(mut t, vm.heap.arrays[pool])
+            let y = loose_operand(mut t, vm.heap.arrays[pool])
+            assert vm.call(parts[1], hb.UNDEF, [which, name, argc, x, y])? == hb.TRUE
+        }
+        assert vm.call(parts[2], hb.UNDEF, [])? == hb.TRUE
+    }
+}
+
 test "script completion distinguishes empty statements from undefined and honours finally exits" {
     provide { Recorder } {
         let vm = hb.Vm.new(hb.Limits { gc_stress: true })
