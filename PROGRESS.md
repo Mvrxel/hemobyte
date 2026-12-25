@@ -19,8 +19,9 @@ Since 09:15 UTC these workers go on, most of them on workloads that still lose:
 | 07 | `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6` | Dates, and doubles to and from text |
 | 12 | `T-01a2aa66-369a-7657-9c91-53aadc1612ee` | RegExp matching, then startup |
 | 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Arrays whose length changes, records in typed arrays, `arguments` |
+| 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Object shapes and objects used as dictionaries, in the interpreter |
 
-Next in line: 05a `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` for object shapes in the interpreter. These have stopped: 02 `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7`, 03 `T-01a2aa65-9e7b-75d9-a398-30016b6a8c96`, 04a `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1`, 04b `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4`, 05b `T-01a2aa65-cea9-7029-bd55-5c3fe3847044`, 06 `T-01a2aa65-d922-769c-b6d8-ebd65277b75e` and 13b `T-01a2aa66-5079-7434-ab53-1ce94f1e45a2`.
+These have stopped: 02 `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7`, 03 `T-01a2aa65-9e7b-75d9-a398-30016b6a8c96`, 04a `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1`, 04b `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4`, 05b `T-01a2aa65-cea9-7029-bd55-5c3fe3847044`, 06 `T-01a2aa65-d922-769c-b6d8-ebd65277b75e` and 13b `T-01a2aa66-5079-7434-ab53-1ce94f1e45a2`.
 
 An unofficial pass over the 38 existing workloads, five timings each on the coordinator's orb, put `4a4e3c1` at 0.96× QuickJS. The widest gaps were typed arrays 0.38×, name churn and mixed iterators 0.50×, startup 0.54×, raytrace 0.55×, collections 0.57×, and sorting and throwing 0.60×. These numbers chose the first assignments and are not results.
 

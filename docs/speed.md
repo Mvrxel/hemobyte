@@ -8,7 +8,7 @@ The speedup of a workload is the reference time divided by hemobyte's time. The 
 
 **Every workload has to run at least as fast as its reference, in the tuning set and in the held-out set, and everything has to stay compatible.** That goal replaced a headline of 3.0× on December 25 at 09:06 UTC, after the [first ten hours](../results/README.md) had reached 1.415× in the interpreter and 2.234× in the native tier. These must hold on the benchmark machine:
 
-- No workload is slower than the reference in the native tier. The interpreter comes second, because most of its losses are in code that both programs share.
+- No workload is slower than the reference in the interpreter. It stays the standard build and has to win on its own, because hemobyte should run the way QuickJS does. The native tier is an option on top, and no workload may be slower than the reference there either.
 - No workload takes over 5% longer than on the previous `main`.
 - The native tier passes everything that the interpreter passes: engine tests, smoke suite, test262, differential tests, CLI tests, agent tasks, and the C, Python and stream hosts. A difference between the two is fixed before any speed work.
 - Every test that passes at `4a4e3c1` still passes.
