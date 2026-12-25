@@ -50,7 +50,15 @@ The measurements are in [Performance history](README.md) under the same round nu
 | — | Heap tables passed to the loop as slices | Integers 0.86× | Rejected before a full round |
 | — | Direct path from built-ins into callbacks | Sort 0.2% | Too small |
 
+## How far each kind of change can go
+
+These are estimates from a time profile of the 84 tuning workloads at `b03fde4`.
+
+- If only the main loop and its exits get faster, the headline rises 1.38× at 3 times their speed, 1.54× at 5 times and 2.21× if they cost nothing. A native tier that calls today's runtime for everything else does not reach 3×.
+- If native calls and property lookups also run 5 times as fast, the headline rises 1.86×.
+- If every cause on the ranked list fell to its assumed floor, the headline would be about 1.6×.
+
 ## Open questions from the last phase
 
-- `5ee2352` made the interpreter workload 4.2% slower. Its five commits, `ae76a31`, `6b2b5f8`, `87c00ee`, `9a307fa` and `5ee2352`, were never timed one by one. `6b2b5f8` is the only one of the last four that changes the hot path: it added a safe point and a loan check after each instruction that leaves the main loop. On a worker's orb it is 1.9% slower than `ae76a31` (0.9% to 2.8%). `5ee2352` builds the same binary as `9a307fa`. The rest is unexplained.
+- `5ee2352` made the interpreter workload 4.2% slower. Its five commits have now been timed one by one on a worker's orb, with 20 fresh copies of each build. Against `ae76a31`, `6b2b5f8` takes 3.3% longer (1.7% to 4.9%), `87c00ee` the same, and `9a307fa` 5.4% (3.9% to 6.9%). `5ee2352` is the same binary as `9a307fa`. `6b2b5f8` added a safe point and a loan check after each instruction that `Vm.finish` handles, but its 0.4% more instructions do not explain all of it. `9a307fa` left the 12 hot functions compared unchanged, so its share may be code placement.
 - The round 25 build ran classes 6.4% and the interpreter workload 5.8% faster than `1523f9a`. The cause is unknown.
