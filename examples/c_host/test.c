@@ -1578,7 +1578,173 @@ static void sessions(void) {
     CHECK(!hb_run_cell(s, BYTES("1"), &context));
     uint64_t run = start("export default () => 1");
     CHECK(!hb_run_cell(run, BYTES("1"), &context));
+    CHECK(hb_save_session(run, NULL, 0).status == hbc_SaveStatus_Invalid);
     CHECK(hb_release(run));
+}
+
+static bool third_poll(uint8_t *host) { return ++*host == 3; }
+static void drop_line(uint8_t *host, const uint8_t *text, size_t len) { (void)host, (void)text, (void)len; }
+
+static hbc_Answer no_json(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+    (void)host, (void)tool, (void)args, (void)len;
+    return (hbc_Answer){.kind = hbc_AnswerKind_Resolve, .data = (const uint8_t *)"{", .data_len = 1};
+}
+
+static uint64_t restore(const uint8_t *text, size_t len, const char *tools, hbc_Profile p) {
+    uint64_t s = hb_restore_session(text, len, (const uint8_t *)tools, strlen(tools), &p);
+    CHECK(s != 0);
+    return s;
+}
+
+/* Save a session, and go on in another one. */
+static void saved_sessions(void) {
+    static uint8_t text[65536], again[65536], record[4096];
+    hbc_Profile p = hb_default_profile();
+    hbc_RunContext context = {.epoch_ms = 5, .seed = 1};
+    uint64_t s = hb_open_session(BYTES("[\"ask\"]"), &p);
+    CHECK(hb_save_session(s, text, sizeof text).status == hbc_SaveStatus_Saved);
+    cell(s, "let n = 1; const next = () => ++n; const random = [Math.random()]", hbc_Kind_Done, "undefined", "\"undefined\"");
+    CHECK(hb_run_cell(s, BYTES("const row = await ask(1); const lost = ask(2); row.id"), &context));
+    CHECK(hb_save_session(s, text, sizeof text).status == hbc_SaveStatus_Running);
+    CHECK(hb_reply(s, expect(s, hbc_Kind_Call, "ask", "[1]"), false, BYTES("{\"id\":7}")));
+    expect(s, hbc_Kind_Call, "ask", "[2]");
+    CHECK(hb_cancel(s));
+    expect(s, hbc_Kind_Done, "", "7");
+    /* The host's clock and the limit stop these two in the middle. */
+    uint8_t polls = 0;
+    context.stop = third_poll;
+    context.host = &polls;
+    CHECK(hb_run_cell(s, BYTES("for (;;) n++"), &context));
+    expect(s, hbc_Kind_Failed, "cancelled", "\"\"");
+    context.stop = NULL;
+    cell(s, "for (;;) n++", hbc_Kind_Failed, "steps", "\"\"");
+
+    CHECK(hb_run_cell(s, BYTES("const paid = await ask(3); paid.x.y"), &context));
+    CHECK(hb_reply(s, expect(s, hbc_Kind_Call, "ask", "[3]"), false, BYTES("30")));
+    expect(s, hbc_Kind_Failed, "script", NULL);
+    context.checkpoint = record;
+    context.checkpoint_len = hb_checkpoint(s, record, sizeof record);
+    CHECK(hb_run_cell(s, BYTES("const paid = await ask(3); paid"), &context));
+    expect(s, hbc_Kind_Done, "", "30");
+    context.checkpoint_len = 5;
+    CHECK(hb_run_cell(s, BYTES("n = 0"), &context));
+    expect(s, hbc_Kind_Failed, "checkpoint", NULL);
+    context.checkpoint_len = 0;
+
+    hbc_Saving saved = hb_save_session(s, NULL, 0);
+    CHECK(saved.status == hbc_SaveStatus_Saved && saved.len > 0 && saved.len <= sizeof text);
+    CHECK(hb_save_session(s, text, sizeof text).len == saved.len);
+    /* The limits of the new one are for its new cells only. */
+    p.options.limits.steps = 5000;
+    uint64_t t = restore(text, saved.len, "[\"other\",\"ask\"]", p);
+    expect(t, hbc_Kind_Closed, "", "");
+    CHECK(hb_save_session(t, again, sizeof again).len == saved.len && !memcmp(text, again, saved.len));
+    const char *look = "[n, next(), row, paid, random, Math.random()]";
+    static uint8_t name[8], one[1024], two[1024];
+    CHECK(hb_run_cell(s, (const uint8_t *)look, strlen(look), &context) && hb_run_cell(t, (const uint8_t *)look, strlen(look), &context));
+    hbc_Event a = hb_next(s, name, sizeof name, one, sizeof one), b = hb_next(t, name, sizeof name, two, sizeof two);
+    CHECK(a.kind == hbc_Kind_Done && b.kind == hbc_Kind_Done && a.data_len == b.data_len && !memcmp(one, two, a.data_len));
+    cell(t, "n > 1000", hbc_Kind_Done, "", "true");
+    cell(t, "for (let i = 0; i < 20000; i++);", hbc_Kind_Failed, "steps", "\"\"");
+    cell(t, "lost", hbc_Kind_Failed, "stalled", "\"\"");
+    CHECK(hb_release(t));
+
+    /* A cell that caught the error of a limit would go on where it did not. */
+    p = hb_default_profile();
+    t = hb_open_session(BYTES("[]"), &p);
+    cell(t, "let full = false; try { const all = []; for (;;) all.push(new Array(1000).fill(1)) } catch { full = true } 1", hbc_Kind_Done, "", "1");
+    size_t len = hb_save_session(t, again, sizeof again).len;
+    CHECK(hb_release(t));
+    t = restore(again, len, "[]", p);
+    cell(t, "full", hbc_Kind_Done, "", "true");
+    CHECK(hb_release(t));
+    p = hb_native_profile();
+    p.options.limits.memory_bytes = hb_default_profile().options.limits.memory_bytes / 4 * 5;
+    t = restore(again, len, "[]", p);
+    expect(t, hbc_Kind_Failed, "restore", "\"cell 1 does not do the same again: it reaches a limit in another place\"");
+    CHECK(hb_release(t));
+
+    /* So is what the script of the last cell may have meant. */
+    p = hb_default_profile();
+    t = hb_open_session(BYTES("[]"), &p);
+    cell(t, "const customers = 1", hbc_Kind_Done, "undefined", NULL);
+    cell(t, "customrs", hbc_Kind_Failed, "script", NULL);
+    len = hb_save_session(t, again, sizeof again).len;
+    CHECK(hb_release(t));
+    t = restore(again, len, "[]", p);
+    repair_is(t, "{\"kind\":\"ReferenceError\",\"suggestions\":[\"customers\"]}");
+    CHECK(hb_release(t));
+
+    /* Without the tool, the first cell that needs it ends in another way. */
+    p = hb_default_profile();
+    t = restore(text, saved.len, "[]", p);
+    expect(t, hbc_Kind_Failed, "restore", "\"cell 2 does not do the same again: it ends with \\\"script\\\" instead of \\\"done \\\"\"");
+    CHECK(!hb_run_cell(t, BYTES("1"), &context));
+    CHECK(hb_save_session(t, again, sizeof again).status == hbc_SaveStatus_Invalid);
+    CHECK(hb_release(t));
+    for (len = 0; len < saved.len; len += 1 + len / 7) {
+        t = restore(text, len, "[\"ask\"]", p);
+        hb_next(t, name, sizeof name, one, sizeof one);
+        CHECK(hb_release(t));
+    }
+    CHECK(hb_release(s));
+
+    p.checkpoint_bytes = 200;
+    s = hb_open_session(BYTES("[\"ask\"]"), &p);
+    CHECK(hb_save_session(s, text, sizeof text).status == hbc_SaveStatus_Saved);
+    for (int i = 0; i < 3; i++) cell(s, "1", hbc_Kind_Done, "", "1");
+    CHECK(hb_save_session(s, text, sizeof text).status == hbc_SaveStatus_TooLarge);
+    cell(s, "2", hbc_Kind_Done, "", "2");
+    CHECK(hb_release(s));
+    p = hb_default_profile();
+    s = hb_open_session(BYTES("[\"ask\"]"), &p);
+    context.store = drop_line;
+    CHECK(hb_run_cell(s, BYTES("ask(1); 5"), &context));
+    CHECK(hb_reply(s, expect(s, hbc_Kind_Call, "ask", "[1]"), false, BYTES("1")));
+    expect(s, hbc_Kind_Done, "", "5");
+    CHECK(hb_save_session(s, text, sizeof text).status == hbc_SaveStatus_Stored);
+    CHECK(hb_release(s));
+    /* The script saw an error that the record does not have. */
+    s = hb_open_session(BYTES("[\"ask\"]"), &p);
+    context.store = NULL;
+    context.answer = no_json;
+    CHECK(hb_run_cell(s, BYTES("try { ask(1) } catch { 5 }"), &context));
+    expect(s, hbc_Kind_Done, "", "5");
+    CHECK(hb_save_session(s, text, sizeof text).status == hbc_SaveStatus_Unrepeatable);
+    CHECK(hb_release(s));
+
+    /* A person approved a call, but no tool got it: the host cancelled the cell before it took the call. */
+    const char *pays = "[\"ask\",{\"name\":\"pay\",\"approve\":true}]", *bill = "let n = await ask(1); await pay(5); n = 'paid'";
+    static uint8_t other[4096], decisions[128];
+    s = hb_open_session((const uint8_t *)pays, strlen(pays), &p);
+    context.answer = NULL;
+    /* Nobody reads the value of a cell that stops for a person, not even that it is too long for JSON. */
+    cell(s, "pay(6); new Array(5000).fill(1)", hbc_Kind_Paused, "", "");
+    CHECK(hb_run_cell(s, (const uint8_t *)bill, strlen(bill), &context));
+    CHECK(hb_reply(s, expect(s, hbc_Kind_Call, "ask", "[1]"), false, BYTES("7")));
+    expect(s, hbc_Kind_Paused, "", "");
+    context.checkpoint = record;
+    context.checkpoint_len = hb_checkpoint(s, record, sizeof record);
+    len = hb_pending(record, context.checkpoint_len, other, sizeof other);
+    CHECK(len > 7 && len < sizeof other);
+    other[len] = 0;
+    context.decisions = decisions;
+    context.decisions_len = (size_t)snprintf((char *)decisions, sizeof decisions, "{\"approve\":[%.*s]}", (int)strcspn((char *)other + 7, ","), (char *)other + 7);
+    CHECK(hb_run_cell(s, (const uint8_t *)bill, strlen(bill), &context));
+    CHECK(hb_cancel(s));
+    expect(s, hbc_Kind_Failed, "cancelled", "\"\"");
+    context = (hbc_RunContext){.epoch_ms = 5, .seed = 1};
+    saved = hb_save_session(s, text, sizeof text);
+    CHECK(saved.status == hbc_SaveStatus_Saved && saved.len <= sizeof text);
+    t = restore(text, saved.len, pays, p);
+    expect(t, hbc_Kind_Closed, "", "");
+    CHECK(hb_save_session(t, again, sizeof again).len == saved.len && !memcmp(text, again, saved.len));
+    /* Both have the same record of it for a corrected cell, which gets the answer to `ask` from there. */
+    len = hb_checkpoint(s, record, sizeof record);
+    CHECK(len <= sizeof record && hb_checkpoint(t, other, sizeof other) == len && !memcmp(record, other, len));
+    cell(s, "n", hbc_Kind_Done, "", "7");
+    cell(t, "n", hbc_Kind_Done, "", "7");
+    CHECK(hb_release(s) && hb_release(t));
 }
 
 int main(void) {
@@ -1617,6 +1783,7 @@ int main(void) {
     run_context();
     interruption();
     sessions();
+    saved_sessions();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));

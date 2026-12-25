@@ -56,6 +56,9 @@ struct Record {
     waiting: u32 = 0                            // Calls that wait for a person.
     last_word: Option<Message> = .None          // Why the run ends, whatever the script says.
     ended: bool = false
+    polls: u64 = 0, stopped: u64 = 0            // Of a session's cell: how often the VM asked whether to stop, and at which time it had to.
+    stop_at: u64 = 0                            // For a cell that runs again: where to stop.
+    broken: bool = false                        // The script got an error that is not in the log, so this cell cannot run again.
 
     old: Vec<Entry> = [], places: Map<str, Vec<u32>> = Map.new()
     plain: Set<str> = Set.new()                 // Tools that gave the script a plain value.
@@ -104,22 +107,28 @@ fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, too
         if stored { if good { r.log.answer(call, way_of(a.kind), fate_of(a.kind), json); r.log.flush(c, context) } }
         else if good { r.log.both(tool, read, args, way_of(a.kind), fate_of(a.kind), json) }
         else { let _ = r.log.call(.Call, tool, read, args) }
-        return hand_over(mut vm, a.kind, reply? ?? fail vm.error(.Type, "invalid tool answer"))?
+        return hand_over(mut vm, a.kind, reply? ?? fail r.invalid(mut vm))?
     }
     if !stored { call = r.log.call(.Call, tool, read, args) }
     if answer is .Some((a, _)) {
-        if !a.own_call() { fail vm.error(.Type, "invalid tool answer") }
+        if !a.own_call() { fail r.invalid(mut vm) }
         return r.started(mut vm, tool, a.data_len.to_u32(), call, mut queue)?
     }
     if stored { r.log.mark(.Queued, call) }
     r.queue_up(mut vm, tool, move args, call, mut queue)?
 }
 
+/// The script gets an error that is not in the log, because nobody knows what became of the call.
+priv fn Record.invalid(mut r: Record, mut vm: hb.Vm) -> hb.Stop {
+    r.broken = true
+    vm.error(.Type, "invalid tool answer")
+}
+
 /// The host gets the call from hb_next.
 priv fn Record.queue_up(mut r: Record, mut vm: hb.Vm, tool: u32, move args: str, call: u32, mut queue: Vec<Pending>) -> hb.Value fails { hb.Stop } {
     if r.flying >= r.pending {
         r.log.answer(call, .Plain, .Error, std.bytes.of_str(TOO_MANY))
-        fail vm.error(.Range, TOO_MANY)
+        fail vm.too_many_pending()
     }
     r.flying += 1
     let (promise, ticket) = vm.host_pending()?
@@ -132,7 +141,7 @@ priv fn Record.started(mut r: Record, mut vm: hb.Vm, tool: u32, call: u32, entry
     r.flying += 1
     let (promise, ticket) = vm.host_pending()?
     queue.push(Pending { ticket, tool, args: "", call, entry })
-    if r.flying > r.pending { fail vm.error(.Range, TOO_MANY) }
+    if r.flying > r.pending { r.broken = true; fail vm.too_many_pending() }
     promise
 }
 
@@ -230,7 +239,7 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
             let way = r.old[i].way
             if way != .Later {
                 r.finish_write(i)
-                if way == .Plain && fate == .Error { fail vm.error(.Range, TOO_MANY) }
+                if way == .Plain && fate == .Error { fail vm.too_many_pending() }
                 let kind = kind_of(fate, way)
                 let reply = reply_of(mut vm, kind, std.bytes.of_str(r.old[i].data), c.data)? ?? fail vm.error(.Type, "invalid tool answer")
                 return hand_over(mut vm, kind, reply)?

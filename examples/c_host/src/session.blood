@@ -17,7 +17,11 @@ layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs { Desk
     let watch: Watch = Watch.open(context)
     let queue: std.sync.Mutex<Queue> = std.sync.Mutex.new(Queue {})
     defer Watch.close(move watch)
-    fn cancelled() -> bool { watch.poll() || Desk.stop(context) }
+    fn cancelled() -> bool {
+        let stop = watch.poll() || Desk.stop(context)
+        // A session repeats its cells, and has to stop them in the same place.
+        if config.session { queue.with { mut q => q.record[0].polled(stop) } } else { stop }
+    }
     fn take() -> Vec<Pending> { queue.with { mut q => std.mem.take(mut q.calls) } }
     fn swap_record(mut record: Vec<Record>) { queue.with { mut q => std.mem.swap(mut q.record, mut record) } }
     fn write(stream: u8, bytes: [u8]) { Desk.write(context, stream, bytes) }
@@ -35,7 +39,7 @@ layer Capture(config: Config, context: RunContext): hb.Host, Outbox needs { Desk
 struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0, entry: u32 = 0, repair: Option<std.Box<Repair>> = .None }
 /// `rules` has what the host says about each tool. `asks` is set if a call can wait for a person, and `plan` if no write goes out.
 struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, rules: Vec<u8> = [], asks: bool = false, plan: bool = false, policy: taskmap.RunPolicy
-                data: hb.DataLimits, json_bytes: u64, log_bytes: u64, code_from_strings: bool }
+                data: hb.DataLimits, json_bytes: u64, log_bytes: u64, code_from_strings: bool, session: bool = false }
 /// A call that the host has, with its number in the log.
 @derive(Copy)
 struct Open { ticket: hb.HostTicket, entry: u32 }
@@ -158,6 +162,8 @@ fn Session.follow(mut s: Session, c: Config) needs { Desk } {
         if task.state() is .Done(_) { s.active = .Some(move task); return }
         match s.record[0].next() {
             .Host => { s.active = .Some(move task); return }
+            // Whoever repeats a cell knows how it ended.
+            .Pause | .Differ if s.record[0].exact => { s.active = .Some(move task); return }
             .Pause => { task.abort(); s.finish(s.record[0].paused(c)); s.keep(move task) }
             .Differ => { task.abort(); s.finish(s.record[0].different()); s.keep(move task) }
             .Release => {
@@ -207,8 +213,8 @@ fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram,
 fn Session.reply(mut s: Session, c: Config, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
     let .Some(open) = s.tickets.remove(call) else { return false }
     let before = s.context.epoch_ms
-    // A store and the record of a run that has ended get nothing back.
-    if (s.record[0].log.stored || s.active.is_none()) && !readable(kind, data) {
+    // A store and the record of a run that has ended get nothing back, and a session has to repeat all that its VM did.
+    if (s.record[0].log.stored || s.active.is_none() || !s.book.is_empty()) && !readable(kind, data) {
         s.tickets.insert(call, open)
         return false
     }
@@ -309,6 +315,7 @@ fn Session.idle(s: Session) -> Vec<u32> {
 // Completion drops the calls that were not pulled. The record still takes the answers to the others.
 fn Session.finish(mut s: Session, move message: Message) {
     if !s.record.is_empty() && !s.record[0].follows_calls() { for call in s.idle() { s.record[0].log.mark(.Queued, call) } }
+    if !s.book.is_empty() { s.close_page(message) }
     s.messages.clear()
     let last = if end_attempt(s.context.attempt) { failure("cancelled") } else { move message }
     if last.kind is .Failed { s.repair = if last.repair is .Some(r) { std.json.encode(r.view()) } else { std.json.encode(Repair {}) } }

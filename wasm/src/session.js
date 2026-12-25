@@ -2,6 +2,9 @@
 // examples/c_host/src/cells.blood and engine/src/agent_cells.blood.
 import { Run, Sandbox as Base, grants, toolList } from './sandbox.js';
 
+const FAILED = 3;                                                       // hbc_Kind
+const SAVED = 1, TOO_LARGE = 3;                                         // hbc_SaveStatus
+
 /** The value of a cell that JSON cannot hold, such as a function: its `typeof`, and what `console.log` would show. */
 export class Opaque {
     constructor(type, text) {
@@ -44,14 +47,20 @@ export class Session {
     #handle;
     #running = false;
 
-    constructor([engine, limits, flags], { tools = {}, seed = Math.floor(Math.random() * 2 ** 53), ...unknown } = {}) {
+    constructor([engine, limits, flags], { tools = {}, seed = Math.floor(Math.random() * 2 ** 53), saved, ...unknown } = {}) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
+        if (saved !== undefined && typeof saved !== 'string') throw new TypeError('saved must be the string that save() gave');
         this.#engine = engine;
         this.#limits = limits;
         this.#flags = flags;
         this.#options = { tools: { ...tools }, seed };
-        this.#handle = engine.call('hb_open_session', ...engine.lend(JSON.stringify(grants(toolList(tools)))), engine.profile(limits, flags));
+        const names = JSON.stringify(grants(toolList(tools)));
+        this.#handle = saved === undefined
+            ? engine.call('hb_open_session', ...engine.lend(names), engine.profile(limits, flags))
+            : engine.call('hb_restore_session', ...engine.lend(saved, names), engine.profile(limits, flags));
         if (!this.#handle) throw new TypeError('the engine refused the names of the tools');
+        const { kind, data } = engine.next(this.#handle);
+        if (kind === FAILED) throw new Error(`cannot restore the session: ${JSON.parse(data)}`);
     }
 
     async run(source, { log, signal, timeoutMs, now, checkpoint, approve, answers, skip, before, after, ...unknown } = {}) {
@@ -66,6 +75,21 @@ export class Session {
         } finally {
             cell.release();
             this.#running = false;
+        }
+    }
+
+    save() {
+        if (!this.#handle) throw new Error('the session is closed');
+        if (this.#running) throw new Error('cannot save the session: it is still running a cell');
+        const engine = this.#engine;
+        for (;;) {
+            const [at, room] = engine.reserve(0);
+            engine.call('hb_save_session', engine.fixed, this.#handle, at, room);
+            const status = engine.view().getUint32(engine.fixed, true), length = Number(engine.view().getBigUint64(engine.fixed + 8, true));
+            if (status === TOO_LARGE) throw new Error('cannot save the session: its cells, calls and answers took more than checkpointBytes');
+            if (status !== SAVED) throw new Error('the engine lost the session');
+            if (length <= room) return engine.text(at, length);
+            engine.reserve(length);
         }
     }
 

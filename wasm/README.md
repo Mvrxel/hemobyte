@@ -231,6 +231,19 @@ One cell runs at a time. `run` rejects while another one does. It takes the opti
 await session.run(corrected, { checkpoint: error.checkpoint });
 ```
 
+### Save a session
+
+```js
+const saved = session.save();                                   // a string
+const later = sandbox.session({ tools: { search }, saved });    // in another process, or after an update of hemobyte
+```
+
+**The string has the source of all cells, with their calls and answers.** They run again in the new session, but no call goes out and nothing is printed. That takes the time of the cells without their waiting. A call that had no answer never gets one.
+
+`save` throws while a cell runs, and when all this takes more than `checkpointBytes`. `sandbox.session` throws if a cell does not do the same again, for example because a tool is missing or there is less memory. After an update of hemobyte, that can also happen to a cell that was stopped or met a limit. The new limits may be different. `steps` and `maxCalls` count for new cells only.
+
+Treat the string like a checkpoint. It holds all your data, and whoever edits it can forge answers.
+
 ## Limits
 
 `new Sandbox({ steps: 5e6 })` sets limits for all its runs.

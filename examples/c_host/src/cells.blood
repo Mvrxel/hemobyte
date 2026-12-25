@@ -3,24 +3,33 @@
 namespace hbc
 
 struct Book {
-    idle: Vec<hb.AgentRun>      // The VM while no cell runs.
+    idle: Vec<hb.AgentRun>      // The VM while no cell runs. Empty for good if restoring failed.
     data: hb.DataLimits, source_bytes: u64
+    source: str = "", items: u64 = 0, end: Ending = Ending {}, budget: Budget = Budget {}   // Of the latest cell, whose record the Session has.
     cells: u32 = 0
     seed: u64 = 0               // Of the first cell. Another one can be the first that asks for random numbers.
+    pages: Vec<Page> = []       // The ones before it.
+    room: u64                   // For what they take together.
+    refusal: Option<SaveStatus> = .None
 }
 
 /// `tools` is what hb_start takes. The first event is Closed. Returns zero if the tools or the profile are refused.
 @export("hb_open_session") pub fn open_session(tools: [u8], profile: Profile) -> u64 {
-    let profile = profile.checked() ?? return 0
-    let .Some(c) = Config.new(taskmap.Task.single([], CELL, "default"), tools, profile) else { return 0 }
-    let .Some(limits) = c.limits(true) else { return 0 }
-    let vm = hb.AgentRun.open(limits, c.tools)
-    if vm.state() is .Failed(_) { return 0 }
-    let book = Book { idle: one(move vm), data: c.data, source_bytes: profile.source_bytes }
+    let (c, book) = new_book(tools, profile) ?? return 0
     let session = Session { json_bytes: c.json_bytes, book: one(move book) }
     register(.Single(move c), move session)
 }
-priv const CELL: str = "cell"
+
+fn new_book(tools: [u8], profile: Profile) -> Option<(Config, Book)> {
+    let profile = profile.checked()?
+    let c = Config.new(taskmap.Task.single([], CELL, "default"), tools, profile)?
+    c.session = true
+    let vm = hb.AgentRun.open(c.limits(true)?, c.tools)
+    if vm.state() is .Failed(_) { return .None }
+    let book = Book { idle: one(move vm), data: c.data, source_bytes: profile.source_bytes, room: c.log_bytes }
+    .Some((move c, move book))
+}
+const CELL: str = "cell"
 
 /// Start a cell. Returns false while another one runs, and for source that is not UTF-8 or too long. Events of an earlier
 /// cell that nobody read are gone, and so are calls that it left without an answer.
@@ -37,8 +46,7 @@ priv const CELL: str = "cell"
 }
 
 priv fn Session.next_cell(mut s: Session, c: Config, move source: str, context: RunContext) needs { Desk } {
-    s.tickets.clear()
-    s.repair = ""
+    s.turn_page()
     let own = context
     if s.book[0].cells != 0 { own.seed = s.book[0].seed }
     let next = Session.begin(c, own)
@@ -46,19 +54,22 @@ priv fn Session.next_cell(mut s: Session, c: Config, move source: str, context: 
     s.context = next.context
     s.record = move next.record
     // Nothing runs if its checkpoint is refused or needs a decision first. Then the record is there for hb_checkpoint only.
-    if s.messages.is_empty() { s.launch(c, move source) }
+    if s.messages.is_empty() { s.launch(c, move source, Budget { steps: c.policy.steps, calls: c.policy.max_calls }) }
 }
 
 /// Precondition: the book has the VM, and the session the record and context of this cell.
-priv fn Session.launch(mut s: Session, c: Config, move source: str) needs { Desk } {
+fn Session.launch(mut s: Session, c: Config, move source: str, budget: Budget) needs { Desk } {
     let task = s.book[0].idle.pop() catch { _ => return }
     let context = s.context
     if s.book[0].cells == 0 { s.book[0].seed = context.seed }
     s.book[0].cells += 1
+    s.book[0].budget = budget
+    if !context.store.is_null() { s.book[0].refusal = .Some(.Stored) }
     provide { Capture(c, context) } {
         Outbox.swap_record(mut s.record)
         // The record counts the calls that a tool has.
-        task.run_cell(c.policy.max_calls.to_u32(), c.policy.max_calls.to_u32(), std.bytes.of_str(source), "$CELL ${s.book[0].cells}")
+        task.run_cell(budget.calls.to_u32(), budget.calls.to_u32(), std.bytes.of_str(source), "$CELL ${s.book[0].cells}", .Some(budget.steps))
+        s.book[0].source = move source
         s.advance(c, move task)
     }
     s.follow(c)
@@ -93,4 +104,9 @@ priv fn Session.cell_failure(s: Session, task: hb.AgentRun) -> Message {
     move message
 }
 
-fn Session.keep(mut s: Session, move task: hb.AgentRun) { if !s.book.is_empty() { s.book[0].idle.push(move task) } }
+fn Session.keep(mut s: Session, move task: hb.AgentRun) {
+    if s.book.is_empty() { return }
+    s.book[0].end.steps = task.steps_left()
+    s.book[0].end.met = task.limits_met() & EXACT
+    s.book[0].idle.push(move task)
+}

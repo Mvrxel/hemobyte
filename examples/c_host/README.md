@@ -79,6 +79,7 @@ A session keeps its VM for one cell of code after another. `hb_open_session` bel
 with box.session({'search': search}) as session:
     await session.run("const rows = await search({ team: 'east' })", seconds=2)
     await session.run('rows.length')     # 12
+    text = session.save()                # box.session({'search': search}, saved=text) goes on from here
 ```
 
 ## Run one cell after another
@@ -106,6 +107,28 @@ Steps, calls and the context count for each cell. The seed of the first cell cou
 `hb_cancel` ends the running cell and `hb_release` the session.
 
 **A corrected cell goes on like a corrected run.** After a failure, `hb_checkpoint(session)` has the record of that cell. Set it as `checkpoint` in the context of the next one. `hb_failure(session)` has what the script may have meant, also names of earlier cells, until the next cell starts.
+
+### Save a session
+
+```c
+hbc_Saving saved = hb_save_session(session, buffer, sizeof buffer);  /* larger than the buffer: nothing was copied */
+if (saved.status == hbc_SaveStatus_Saved) write_file(buffer, saved.len);
+uint64_t later = hb_restore_session(buffer, saved.len, tools, tools_len, &profile);
+```
+
+The text has one line for each cell: its source, how it ended and [the record](../../docs/checkpoint.md) of its calls. `hb_restore_session` runs the cells again in a new VM and returns when all have run. Every call gets its recorded answer, and `answer`, `write` and `store` are not used. That works in another build of the engine too, and with other limits for steps and calls: each old cell gets the ones that it had.
+
+**A cell that your clock or `hb_cancel` stopped stops again in the same place.** The VM asks at fixed steps whether it has to stop, and the text says which time it was.
+
+The first event of the new session is `Closed`, or `Failed` with the name `restore` and the reason if a cell ends in another way than the first time. Then no cell can run in it. A cell that got the error of a limit, such as `out of memory`, has to get it at the same step again, also if it caught the error. If all cells stayed below the limits, you may raise them. A build that counts steps in another way refuses a session with a cell that was stopped or met a limit.
+
+| `status` | Why there is no text |
+| --- | --- |
+| `Running` | A cell runs. Wait for its end or cancel it |
+| `TooLarge` | The cells and their records took more than `checkpoint_bytes`. This stays so |
+| `Stored` | A cell had a `store` in its context, so its record is not here. This stays so |
+| `Unrepeatable` | Your `answer` function gave something invalid, or started more than `pending_calls`, and the script got an error that is not in the record. Or a cell ended with `different_write`, `paused` or `tool_answer` within a call of a tool with plain answers. This stays so |
+| `Invalid` | This is no session, or restoring it failed |
 
 ## Interrupt active JavaScript from another thread
 

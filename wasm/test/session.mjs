@@ -90,7 +90,7 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         await a.run('say(2)', { log: line => lines.push(['b', line]) });
         await a.run('say(3)');
         same(lines, [['a', '1'], ['b', '2']]);
-        for (const wrong of [{ tool: {} }, { tools: { '': () => 1 } }, { tools: { a: 1 } }]) await fails((async () => new Sandbox().session(wrong))(), { name: 'TypeError' });
+        for (const wrong of [{ tool: {} }, { tools: { '': () => 1 } }, { tools: { a: 1 } }, { saved: {} }]) await fails((async () => new Sandbox().session(wrong))(), { name: 'TypeError' });
         for (const options of [{ seed: 1 }, { timeoutMs: NaN }, { checkpoint: '{}' }, { store: () => {} }]) await fails(a.run('1', options), { name: /TypeError|RangeError/ });
         await fails(new Sandbox({ sourceBytes: 5 }).session().run('123456'), { name: 'RangeError', message: /sourceBytes/ });
         same(await a.run('1'), 1);
@@ -142,8 +142,10 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         same(await session.run('pay(2); "value"', waits), 'value');
         const late = await rejected(session.run('const b = await pay(3); b', waits));
         same([late.code, late.pending, seen], ['timeout', [], []]);
+        const saved = session.save();
         same(await session.run('const b = await pay(3); b', { checkpoint: late.checkpoint }), 3);
-        same(seen, [3]);
+        const other = new Sandbox().session({ tools, saved });
+        same([other.save() === saved, await other.run('const b = await pay(4); [why, b]'), seen], [true, ['too much', 4], [3, 4]]);
         await fails(session.run('1', { before: 1 }), { name: 'TypeError' });
     },
 
@@ -155,9 +157,38 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         const waits = await rejected(session.run(source));
         same([waits.code, waits.pending, sent], ['paused', [], ['a']]);
         same(await session.run('typeof paid'), 'undefined');
+        const other = new Sandbox().session({ tools, saved: session.save() });
         ready = true;
         same(await session.run(source, { checkpoint: waits.checkpoint }), [1, 7]);
-        same([await session.run('paid + 1'), sent], [8, ['a', 7]]);
+        same([await session.run('paid + 1'), sent.splice(0)], [8, ['a', 7]]);
+        same([await other.run(source, { checkpoint: waits.checkpoint }), sent], [[1, 7], [7]]);
+    },
+
+    async 'a saved session goes on in another sandbox'() {
+        const sent = [], tools = { find: async id => (sent.push(id), await sleep(1), { id }) };
+        const session = new Sandbox().session({ tools, seed: 3 });
+        same(new Sandbox().session({ saved: session.save() }).save(), session.save());
+        await session.run('const user = await find(7); let n = 1; const next = () => ++n; const random = Math.random()', { log: () => {}, now: 5 });
+        await fails(session.run('let gone = null.x'), { code: 'script' });
+        await fails(session.run('for (;;) n++', { timeoutMs: 1 }), { code: 'timeout' });
+        await session.run('const late = find(8); "no await"');
+        const running = session.run('await find(9)');
+        let error;
+        try { session.save() } catch (e) { error = e }
+        same(error.message, 'cannot save the session: it is still running a cell');
+        await running;
+
+        const saved = session.save(), other = new Sandbox({ steps: 1e6 }).session({ tools: { other: () => 1, ...tools }, saved });
+        same([sent, other.save() === saved], [[7, 8, 9], true]);
+        for (const look of ['[user, n, random, typeof gone]', '[next(), Math.random()]', '(await late).id', '(await find(10)).id']) same(await other.run(look), await session.run(look), look);
+        same(sent, [7, 8, 9, 10, 10]);
+        await fails((async () => new Sandbox().session({ saved }))(), { message: /^cannot restore the session: cell 1 does not do the same again/ });
+        await fails((async () => new Sandbox().session({ saved: 'text' }))(), { message: 'cannot restore the session: this is not a saved session' });
+        await fails((async () => new Sandbox({ memoryBytes: 100000 }).session({ tools, saved }))(), { message: /cannot restore|refused/ });
+        const small = new Sandbox({ checkpointBytes: 200 }).session();
+        for (let i = 0; i < 3; i++) await small.run('1');
+        await fails((async () => small.save())(), { message: /checkpointBytes/ });
+        same(await small.run('2'), 2);
     },
 });
 

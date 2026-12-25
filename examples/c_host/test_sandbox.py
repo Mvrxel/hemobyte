@@ -276,8 +276,9 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await session.run('hang(); "value"', seconds=0.05), 'value')
             slow = asyncio.ensure_future(session.run('(await find(1)).id'))
             await asyncio.sleep(0)
-            with self.assertRaisesRegex(RuntimeError, 'still running'):
-                session.close()
+            for call in (session.close, session.save):
+                with self.assertRaisesRegex(RuntimeError, 'still running'):
+                    call()
             with self.assertRaisesRegex(RuntimeError, 'another cell'):
                 await session.run('1')
             self.assertEqual(await slow, 1)
@@ -328,6 +329,62 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((waits.code, waits.pending[0]['args']), ('paused', ['Eve']))
             self.assertEqual(await session.run('const third = await close("Eve"); third', checkpoint=waits.checkpoint, approve=[waits.pending[0]['id']]), 4)
             self.assertEqual((await session.run('[first, second, third]'), paid), ([1, 2, 4], ['Ann', 'Bob', 'Joe', 'Eve']))
+
+    async def test_the_hooks_of_the_host_see_the_calls_of_a_cell(self):
+        seen = []
+
+        def before(call):
+            if call['args'][0] > 5:
+                raise ToolError('too much')
+            seen.append('before')
+        with self.box.session({'pay': lambda n: seen.append(n) or n}) as session:
+            source = 'let why; try { await pay(9) } catch (e) { why = e.message } [await pay(1), why]'
+            self.assertEqual(await session.run(source, before=before, after=lambda call: seen.append(call.get('value'))), [1, 'too much'])
+            self.assertEqual(seen, ['before', 1, 1])
+            # Nobody has agreed when the time is over, so the tool never runs.
+            waits = {'before': lambda call: asyncio.sleep(60), 'seconds': 0.02}
+            self.assertEqual(await session.run('pay(2); "value"', **waits), 'value')
+            with self.assertRaises(ScriptError) as caught:
+                await session.run('const b = await pay(3); b', **waits)
+            self.assertEqual((caught.exception.code, caught.exception.pending, seen), ('timeout', [], ['before', 1, 1]))
+            self.assertEqual(await session.run('const b = await pay(3); b', checkpoint=caught.exception.checkpoint), 3)
+            self.assertEqual(seen, ['before', 1, 1, 3])
+
+    async def test_a_saved_session_goes_on_in_another_one(self):
+        paid = []
+
+        def pay(name):
+            paid.append(name)
+            return len(paid)
+        tools = {'pay': pay, 'close': Tool(pay, approve=True)}
+        session = self.box.session(tools)
+
+        async def error(source, **options):
+            with self.assertRaises(ScriptError) as caught:
+                await session.run(source, **options)
+            return caught.exception
+        await session.run('const first = await pay("Ann"); let n = 1; const next = () => ++n')
+        wrong = await error('const second = await pay("Bob"); second.x.y')
+        self.assertEqual(await session.run('const second = await pay("Bob"); second + next()', checkpoint=wrong.checkpoint), 4)
+        waits = await error('const third = await close("Eve"); third')
+        self.assertEqual((waits.code, waits.pending[0]['args']), ('paused', ['Eve']))
+        self.assertEqual(await session.run('const third = await close("Eve"); third', checkpoint=waits.checkpoint, approve=[waits.pending[0]['id']]), 3)
+        self.assertEqual((await error('for (;;) n++', seconds=0.001)).code, 'timeout')
+
+        text = session.save()
+        other = Sandbox(LIBRARY, steps=2_000_000).session(tools, saved=text)
+        self.assertEqual((paid, other.save()), (['Ann', 'Bob', 'Eve'], text))
+        for look in ('[first, second, third, n]', '[next(), Math.random()]', 'await pay("Joe") > 3'):
+            self.assertEqual(await session.run(look), await other.run(look), look)
+        with self.assertRaisesRegex(ValueError, 'cell 1 does not do the same again'):
+            self.box.session({'other': pay}, saved=text)
+        with self.assertRaisesRegex(ValueError, 'not a saved session'):
+            self.box.session(tools, saved='text')
+        with Sandbox(LIBRARY, checkpoint_bytes=100).session() as small:
+            await small.run('1')
+            await small.run('1')
+            with self.assertRaisesRegex(RuntimeError, 'checkpoint_bytes'):
+                small.save()
 
 
 if __name__ == '__main__':

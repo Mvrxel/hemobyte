@@ -138,6 +138,8 @@ export interface SessionOptions {
     tools?: Record<string, Tool>;
     /** Makes `Math.random` repeat its numbers. */
     seed?: number | bigint;
+    /** What `save` returned. Its cells run again, but no call goes out. Throws if a cell does not do the same again. */
+    saved?: string;
 }
 
 /** Cells run one after another and see what earlier ones declared, as in a notebook. */
@@ -148,6 +150,8 @@ export interface Session {
      * Rejects at once while another cell runs.
      */
     run(source: string, options?: Omit<RunOptions, 'input' | 'tools' | 'seed' | 'store'>): Promise<any>;
+    /** Everything that `Sandbox.session` needs to go on from here, also in another process. Throws while a cell runs. */
+    save(): string;
     /** Lets go of the memory. Throws while a cell runs. */
     close(): void;
 }

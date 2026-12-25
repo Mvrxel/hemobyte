@@ -1,0 +1,199 @@
+/// Saving a session (cells.blood) writes down its cells with their checkpoints. Restoring runs them again in a new VM, where
+/// every call gets its recorded answer and nothing goes out. That also works in another build of the engine. A cell that the
+/// host stopped while it ran stops again when the VM asks for the same time whether it has to.
+namespace hbc
+
+/// How a cell ended, for comparison. The text of an error can change from one build to the next, but not its place. `met` is
+/// AgentRun.limits_met.
+struct Ending { kind: str = "", hash: u64 = 0, line: u32 = 0, column: u32 = 0, steps: u64 = 0, polls: u64 = 0, met: u64 = 0 }
+/// What a cell may use. It gets the same when it runs again, whatever the profile says then, because it may have ended there.
+@derive(Copy)
+struct Budget { steps: u64 = 0, calls: u64 = 0 }
+/// A cell that has ended. The script never got the answers that came after the first `items` of its log.
+struct Page { source: str, log: Log, items: u64 = 0, end: Ending = Ending {}, budget: Budget }
+
+/// JSON keeps integers up to this one.
+const EXACT: u64 = 0x1f_ffff_ffff_ffff
+
+@repr(C, u32)
+@derive(Copy, Eq)
+pub enum SaveStatus { Invalid, Saved, Running, TooLarge, Stored, Unrepeatable }
+@repr(C)
+pub struct Saving { status: SaveStatus, len: u64 = 0 }
+
+fn Record.polled(mut r: Record, stop: bool) -> bool {
+    r.polls += 1
+    if !stop && r.polls != r.stop_at { return false }
+    r.stopped = r.polls
+    true
+}
+
+/// Before anything is added to the log of a cell that has ended. The event can say something else, if the host interrupted
+/// the cell too late.
+fn Session.close_page(mut s: Session, message: Message) {
+    let hash = 0u64
+    if message.kind is .Done && message.name.is_empty() {
+        hash = 0xcbf2_9ce4_8422_2325u64
+        for b in std.bytes.of_str(message.data) { hash = (hash ^ b.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    }
+    let kind = if message.kind is .Done { "done ${message.name}" } else if message.kind is .Paused { "paused" } else { message.name.clone() }
+    s.book[0].items = s.record[0].log.items.len()
+    // The script got an error that is not in the log, or the record stopped the VM within a call. No repeat does that.
+    if s.record[0].broken || s.record[0].ended && !s.record[0].exact { s.book[0].refusal = .Some(.Unrepeatable) }
+    s.book[0].end = Ending { kind, hash: hash & EXACT, line: message.line, column: message.column, polls: s.record[0].stopped }
+}
+
+/// Put the latest cell to the ones before it.
+fn Session.turn_page(mut s: Session) {
+    s.tickets.clear()
+    s.repair = ""
+    let record = s.record.pop() catch { _ => return }
+    let end = std.mem.replace(mut s.book[0].end, Ending {})
+    if end.kind.is_empty() { return }
+    let log = own_lines(move record)
+    let source = std.mem.take(mut s.book[0].source)
+    let size = source.len() + log.from.len() + log.data.len() + 64 * s.book[0].items
+    if log.lost || size > s.book[0].room { s.book[0].refusal = .Some(s.book[0].refusal ?? .TooLarge) }
+    if s.book[0].refusal is .Some(_) { s.book[0].pages = []; return }
+    s.book[0].room -= size
+    s.book[0].pages.push(Page { source: move source, log: move log, items: s.book[0].items, end: move end, budget: s.book[0].budget })
+}
+
+/// The log with the lines of its own cell. hb_checkpoint leaves them out if they do not matter to a corrected script. A cell
+/// that was repeated for a restored session has none.
+priv fn own_lines(move r: Record) -> Log {
+    let log = move r.log
+    log.news = !r.exact
+    move log
+}
+
+/// Everything that hb_restore_session needs, as text. Copies nothing if `data` is shorter than `len`. Any other status than
+/// Saved says why it is not possible: a cell runs, the checkpoints of all cells together take more than the profile's
+/// checkpoint_bytes, a cell gave its lines to the host's `store`, or a cell did what no repeat can do: see Session.close_page.
+@export("hb_save_session") pub fn save_session(session: u64, mut data: [u8]) -> Saving {
+    let result: Option<Result<str, SaveStatus>> = borrow(session, RUNS) { mut run =>
+        let .Single(c) = run.owner else { return .Err(.Invalid) }
+        if run.session.book.is_empty() { return .Err(.Invalid) }
+        if run.session.active.is_some() { return .Err(.Running) }
+        if run.session.book[0].idle.is_empty() { return .Err(.Invalid) }
+        run.session.saved(c)
+    }
+    match result ?? .Err(.Invalid) {
+        .Ok(text) => Saving { status: .Saved, len: give(mut data, text) }
+        .Err(status) => Saving { status }
+    }
+}
+
+priv fn Session.saved(mut s: Session, c: Config) -> Result<str, SaveStatus> {
+    // The latest cell stays where hb_checkpoint finds it.
+    let b = s.book[0]
+    let ran = !b.end.kind.is_empty()
+    let late = if ran { own_lines(s.record[0].clone()) } else { Log {} }
+    if b.refusal is .Some(status) { return .Err(status) }
+    if late.lost { return .Err(.TooLarge) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"session\":$VERSION}\n")
+    for p in b.pages { push_page(mut out, c, p.source, p.log.clone(), p.items, p.end, p.budget) }
+    if ran { push_page(mut out, c, b.source, move late, b.items, b.end, b.budget) }
+    if out.len() > c.log_bytes { return .Err(.TooLarge) }
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn push_page(mut out: std.bytes.Bytes, c: Config, source: str, move log: Log, items: u64, end: Ending, budget: Budget) {
+    log.items.truncate(items)
+    out.push_str("{\"source\":")
+    std.json.push_str(mut out, source)
+    out.push_str(",\"budget\":${budget.steps},\"calls\":${budget.calls},\"end\":")
+    std.json.push_str(mut out, end.kind)
+    for (name, n) in [("hash", end.hash), ("line", end.line.to_u64()), ("column", end.column.to_u64()), ("polls", end.polls), ("met", end.met)] {
+        if n != 0 { out.push_str(",\"$name\":$n") }
+    }
+    out.push_str(",\"steps\":\"${end.steps}\",\"checkpoint\":")
+    std.json.push_str(mut out, log.text(c, []))
+    out.push_str("}\n")
+}
+
+/// A session as it was when `saved` was written. It has to have the tools that the cells use. The next event is Closed, or
+/// Failed with the name `restore` if the text is not one of hb_save_session, or if a cell does something else than the first
+/// time. Then no cell can run in it.
+@export("hb_restore_session") pub fn restore_session(saved: [u8], tools: [u8], profile: Profile) -> u64 {
+    let (c, book) = new_book(tools, profile) ?? return 0
+    let s = Session { json_bytes: c.json_bytes, book: one(move book) }
+    provide { std.Unsafe } { provide { Callbacks } {
+        if (try s.repeat_cells(c, std.text.from_utf8_lossy(saved))) is .Err(Misuse { text }) {
+            s.book[0].idle.clear()
+            s.messages.clear()
+            s.messages.push_back(failure("restore", text))
+            s.repair = std.json.encode(Repair {})
+        }
+    } }
+    register(.Single(move c), move s)
+}
+
+priv fn Session.repeat_cells(mut s: Session, c: Config, saved: str) needs { Desk } fails { Misuse } {
+    let started = false
+    for line in saved.split("\n") {
+        if line.is_empty() { continue }
+        let doc = std.json.Doc.parse_bytes(std.bytes.of_str(line)) catch { _ => fail Misuse { text: "this is not a saved session" } }
+        let n = doc.root()
+        if !started {
+            let version = whole(n, "session", std.u64.MAX)?
+            if version != VERSION { fail Misuse { text: if version == 0 { "this is not a saved session" } else { "the session has version $version, but this library reads version $VERSION" } } }
+            started = true
+            continue
+        }
+        let end = Ending { kind: word(n, "end")?, hash: whole(n, "hash", std.u64.MAX)?, polls: whole(n, "polls", std.u64.MAX)?, met: whole(n, "met", std.u64.MAX)?
+                           line: whole(n, "line", U32)?.to_u32(), column: whole(n, "column", U32)?.to_u32()
+                           steps: std.json.decode<u64>(word(n, "steps")?) catch { _ => fail Misuse { text: DAMAGED } } }
+        let most = maximum().options.limits
+        let budget = Budget { steps: whole(n, "budget", most.steps)?, calls: whole(n, "calls", most.max_calls)? }
+        // Zero would mean that nothing stops it.
+        if budget.steps == 0 { fail Misuse { text: DAMAGED } }
+        s.repeat_cell(c, word(n, "source")?, word(n, "checkpoint")?, end, budget)?
+    }
+    if !started { fail Misuse { text: "this is not a saved session" } }
+}
+/// Zero for a number that is not there.
+priv fn whole(n: std.json.DocNode, name: str, most: u64) -> u64 fails { Misuse } {
+    let .Some(v) = n.get(name) else { return 0 }
+    let found = v.as_u64() ?? fail Misuse { text: DAMAGED }
+    if found > most { fail Misuse { text: DAMAGED } }
+    found
+}
+priv const U32: u64 = 0xffff_ffff
+priv const DAMAGED: str = "the saved session is damaged"
+priv fn word(n: std.json.DocNode, name: str) -> str fails { Misuse } {
+    if n.get(name) is .Some(v) && v.as_str() is .Some(text) { return text }
+    fail Misuse { text: DAMAGED }
+}
+
+priv fn Session.repeat_cell(mut s: Session, c: Config, move source: str, checkpoint: str, end: Ending, budget: Budget) needs { Desk } fails { Misuse } {
+    s.turn_page()
+    s.messages.clear()
+    s.context = RunContext {}
+    s.record = one(Record.new(c, s.context))
+    s.record[0].load(checkpoint, "", true)?
+    s.record[0].stop_at = end.polls
+    s.context.epoch_ms = s.record[0].log.start
+    s.context.seed = s.record[0].log.seed
+    s.launch(c, move source, budget)
+    // It waits for answers that the first one did not get either. Then its record ended that one, or the host cancelled it.
+    if (end.kind == "paused" || end.kind == "different_write") && s.active.take() is .Some(task) {
+        // Nobody read its value, which could meet a limit.
+        task.abort()
+        s.finish(if end.kind == "paused" { Message { kind: .Paused, data: "" } } else { failure(end.kind) })
+        s.keep(move task)
+        s.book[0].end = Ending { steps: s.book[0].end.steps, met: s.book[0].end.met, ..end.clone() }
+    } else { let _ = s.cancel() }
+    // hb_checkpoint gives the text from before, without the lines of this repeat.
+    s.record[0].log.news = false
+    let b = s.book[0]
+    let same = b.end.kind == end.kind && b.end.hash == end.hash && b.end.line == end.line && b.end.column == end.column
+    // Where the host stopped a cell only shows in its steps.
+    if !same || end.met != b.end.met || end.polls != 0 && b.end.steps != end.steps {
+        let found = if s.messages.front() is .Some(m) && m.name == "different_call" { "it makes the call ${m.data}, which is not in its record" }
+            else if !same && b.end.kind == end.kind { "it comes to another result" } else if same { "it reaches a limit in another place" } else { "it ends with \"${b.end.kind}\" instead of \"${end.kind}\"" }
+        fail Misuse { text: "cell ${b.cells} does not do the same again: $found" }
+    }
+    s.messages.clear()
+}

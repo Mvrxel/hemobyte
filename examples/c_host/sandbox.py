@@ -45,6 +45,14 @@ class Event(Structure):
     _fields_ = [('kind', c_uint32), ('call', c_uint32), ('name_len', c_uint64), ('data_len', c_uint64), ('line', c_uint32), ('column', c_uint32)]
 
 
+class Saving(Structure):
+    _fields_ = [('status', c_uint32), ('len', c_uint64)]
+
+
+SAVED, RUNNING, TOO_LARGE = 1, 2, 3
+REASONS = {RUNNING: 'it is still running a cell', TOO_LARGE: 'its cells, calls and answers took more than checkpoint_bytes'}
+
+
 @dataclasses.dataclass(frozen=True)
 class Tool:
     """A tool that is more than a function. Without `read` a call is a write, which no later run repeats.
@@ -133,6 +141,8 @@ class Sandbox:
         c.hb_pending.restype, c.hb_pending.argtypes = c_uint64, [c_char_p, c_size_t, c_char_p, c_size_t]
         c.hb_open_session.restype, c.hb_open_session.argtypes = c_uint64, [c_char_p, c_size_t, POINTER(Profile)]
         c.hb_run_cell.restype, c.hb_run_cell.argtypes = c_bool, [c_uint64, c_char_p, c_size_t, POINTER(Context)]
+        c.hb_save_session.restype, c.hb_save_session.argtypes = Saving, [c_uint64, c_char_p, c_size_t]
+        c.hb_restore_session.restype, c.hb_restore_session.argtypes = c_uint64, [c_char_p, c_size_t] * 2 + [POINTER(Profile)]
         c.hb_cancel.restype, c.hb_cancel.argtypes = c_bool, [c_uint64]
         c.hb_release.restype, c.hb_release.argtypes = c_bool, [c_uint64]
         c.blood_last_trap_code.restype = c_int32
@@ -202,9 +212,9 @@ class Sandbox:
             return self._c.hb_start_profile_with_context(source, len(source), arg, len(arg), grants, len(grants), byref(self._profile), byref(context))
         return await self._perform(start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store, before, after, _plan)
 
-    def session(self, tools=(), *, seed=None):
-        """A `Session` with these tools, for code that runs one cell after another."""
-        return Session(self, as_tools(tools), seed)
+    def session(self, tools=(), *, seed=None, saved=None):
+        """A `Session` with these tools, for code that runs one cell after another. `saved` is what `Session.save` returned."""
+        return Session(self, as_tools(tools), seed, saved)
 
     async def _perform(self, start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store=None,
                        before=None, after=None, _plan=False, cell=False):
@@ -433,24 +443,28 @@ class Session:
 
     Make it with `Sandbox.session`, use it on that thread, and close it, or use it in a `with` statement."""
 
-    def __init__(self, box, tools, seed):
+    def __init__(self, box, tools, seed, saved):
         box._enter()
         self._box, self._tools, self._running = box, tools, False
         self._seed = random.getrandbits(53) if seed is None else seed
-        grants = as_grants(tools)
-        self._handle = box._c.hb_open_session(grants, len(grants), byref(box._profile))
+        grants, text = as_grants(tools), None if saved is None else saved.encode()
+        if text is None:
+            self._handle = box._c.hb_open_session(grants, len(grants), byref(box._profile))
+        else:
+            self._handle = box._c.hb_restore_session(text, len(text), grants, len(grants), byref(box._profile))
         if not self._handle:
             raise ValueError('the tool names or the limits were refused')
+        event, _, data = box._next(self._handle)
+        if event.kind == FAILED:
+            self.close()
+            raise ValueError(f'cannot restore the session: {data}')
 
     async def run(self, source, *, seconds=5.0, log=None, epoch_ms=None, checkpoint='', approve=(), answers=None, skip=(), before=None, after=None):
         """Run a cell and return its last expression or what it returns.
 
         A value that JSON cannot hold comes as None for `undefined`, or as an `Opaque`. After an exception the session goes
         on, with the names that got a value. The other options are those of `Sandbox.run`."""
-        if not self._handle:
-            raise RuntimeError('the session is closed')
-        if self._running:
-            raise RuntimeError('the session is still running another cell')
+        self._check()
         box, code = self._box, source.encode()
 
         def start(context):
@@ -461,12 +475,30 @@ class Session:
         finally:
             self._running = False
 
+    def save(self):
+        """Text from which `Sandbox.session(tools, saved=text)` makes this session again, also in another process.
+
+        It holds the cells with their calls and answers. They run again there, but no call goes out."""
+        self._check()
+        size = self._box._c.hb_save_session(self._handle, None, 0)
+        if size.status != SAVED:
+            raise RuntimeError(f'cannot save the session: {REASONS.get(size.status, "the library lost it")}')
+        data = ctypes.create_string_buffer(size.len + 1)
+        self._box._c.hb_save_session(self._handle, data, size.len)
+        return data.raw[:size.len].decode()
+
     def close(self):
         if self._running:
             raise RuntimeError('the session is still running a cell')
         if self._handle:
             self._box._c.hb_release(self._handle)
         self._handle = 0
+
+    def _check(self):
+        if not self._handle:
+            raise RuntimeError('the session is closed')
+        if self._running:
+            raise RuntimeError('the session is still running another cell')
 
     def __enter__(self):
         return self
