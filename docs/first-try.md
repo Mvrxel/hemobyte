@@ -29,7 +29,7 @@ All rows but the last are the first run on the frozen files. The hemobyte in it 
 
 **Many failures are silent.** 8 of the 25 failures in QuickJS and 10 of the 13 with `--experimental` gave a wrong result and no sign of an error. With `--experimental`, one script offered [interview times](../bench/agents/tasks/187/task.json) that were an hour off. In QuickJS, another sent [emails](../bench/agents/tasks/235/task.json) that name the deadline as "04/22/2026, 04/22/2026".
 
-**The script that failed in hemobyte** ([259](../bench/agents/tasks/259/script.js)) looks for the invoices that add up to a payment. It shifts a BigInt by the amount in cents, which needs more bits than hemobyte allows. All three QuickJS rows fail there too.
+**The script that failed in hemobyte** ([259](../bench/agents/tasks/259/script.js)) looks for the invoices that add up to a payment. It shifts a BigInt by the amount in cents, which needs more bits than hemobyte allows. All three QuickJS rows fail there too, at the same limit of 1,048,575 bits. We keep the limit: no other script of the 300 uses a BigInt at all.
 
 **No script used a global or a built-in method that hemobyte lacks.** Nobody told the authors with the short prompt that there is no Node, and still none of the 300 scripts used `Buffer`, `fetch`, `URL`, `structuredClone` or `console`.
 
