@@ -221,7 +221,7 @@ p.code_from_strings = false;
 
 ## Build for WebAssembly
 
-The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 40 and an `hbc_Event` 32.
+The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. The package cuts it in two, and a host of your own can take the whole one, `build/linked.wasm`. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 40 and an `hbc_Event` 32.
 
 A WebAssembly table takes only functions of a module, so the module brings three of its own for the run context. `hb_callback(0)`, `(1)` and `(2)` give their addresses for `answer`, `write` and `stop`. They call the imports `host.answer`, `host.write` and `host.stop`, with `host` from the context as an integer first. [callbacks.c](../../wasm/callbacks.c) has their signatures, and [sandbox.js](../../wasm/src/sandbox.js) shows their use.
 

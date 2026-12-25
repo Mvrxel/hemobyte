@@ -95,47 +95,74 @@ await sandbox.run('return eval(input)', { input: '1 + 1' });
 
 Without the option a script can build more code while it runs. With it, `eval`, `Function`, the constructors of async and generator functions and `ShadowRealm.prototype.evaluate` throw an `EvalError`, however the script gets hold of them. Then the source that you logged or that somebody approved is all that runs. It protects nothing by itself: a script can still call every tool that you give it.
 
+## Languages, time zones and currencies
+
+**`Intl`, `Temporal` and the locale methods work in every language and time zone, and a script does nothing special for them.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`.
+
+**Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** The sandbox does not search the script for names. The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. `localeCompare` and `toLocaleString` need it even without arguments. It then serves all later runs of the instance.
+
+| | without it | with it |
+|---|---:|---:|
+| memory of one WebAssembly instance | 1.0 MB | 10.3 MB |
+| first run of a Node process, with loading | 28 ms | 55 ms |
+| download, with gzip | 1.2 MB | 4.2 MB |
+
+`npm install` always gets both modules, but Node reads `intl.wasm` only when a script needs it. V8 then keeps a copy of the module, which takes another 10 MB once per process. **The first use counts against the `timeoutMs` of its run.**
+
+**In Node, a missing `intl.wasm` throws from `new Sandbox`**, before any script runs. If the module cannot start later, for example because the process has no memory left, the run rejects with an `Error` whose `cause` says why. The script cannot catch it. Other runs in the same WebAssembly instance fail too, and the next run gets a new instance.
+
+With your own build, pass both modules: `new Sandbox({ module, intl: () => second })`. A `module` that is not split needs no `intl`.
+
 ## In a Worker
 
 **Set `steps`.** The clock of a deployed Worker stands still while code runs, so `timeoutMs` cannot end a loop there. It still ends a script that waits. The local runtime takes about 7 ms per million steps on our machine. Keep the limit well below the [CPU time](https://developers.cloudflare.com/workers/platform/limits/) of your plan, because Cloudflare ends the whole request there.
 
-An isolate has 128 MB for everything. The module takes about 6 MiB, and memory that a WebAssembly instance took never goes back to the system. The sandbox therefore starts a new instance when an idle one has more than `keepBytes`, by default 64 MiB. Lower that and `memoryBytes` if you need the room yourself.
+An isolate has 128 MB for everything. The engine takes about 1 MB of it, and with `Intl` 10 MB. V8 also keeps both modules from the start, 13 MB, whether a script uses `Intl` or not. Memory that a WebAssembly instance took never goes back to the system. The sandbox therefore starts a new instance when an idle one has more than `keepBytes`, by default 64 MiB. Lower that and `memoryBytes` if you need the room yourself.
 
-Create the `Sandbox` once, outside of `fetch`. The first run compiles the engine, and later ones take a fraction of a millisecond.
+**On the Free plan, warm the sandbox up outside of `fetch`.** A request has [10 ms of CPU time](https://developers.cloudflare.com/workers/platform/limits/#cpu-time) there, and Cloudflare only tolerates it if a Worker goes over that now and then. The first run of an isolate takes 20 ms, because V8 compiles the engine as it goes. The first use of `Intl` takes another 14 ms, although `intl.wasm` is compiled already. Code outside of `fetch` has one second instead:
+
+```js
+const sandbox = new Sandbox();
+await sandbox.run('return (1).toLocaleString()');       // 'return 1' if your scripts need no Intl
+```
+
+After this, the first run in a request took 2.5 ms, and the first price in German 5 ms. We measured all of this in Cloudflare's local runtime, not in a deployed Worker.
+
+Your upload contains both modules, 13.2 MB together. Cloudflare allows 64 MiB on every plan, measured before compression.
 
 ## What is missing
-
-**`Intl` and `Temporal` are not defined.** They would make the module almost three times as large. `toLocaleString`, `localeCompare` and the other locale methods work with all their options and time zones, but only in English: `(1234.5).toLocaleString('de')` gives `1,234.5`. [More](../docs/intl-subset.md#leave-out-intl-and-temporal).
 
 There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give the script a tool instead.
 
 ## Compared with quickjs-emscripten
 
-**Scripts take 0.29 to 0.51 of the time, but the module is eight times as large to download and a waiting run takes 1.7 times the memory.** Each row runs a script in a fresh sandbox with four tools, a time limit and a memory limit, and reads its result. Medians in Node 26 on one machine, with quickjs-emscripten 0.32.0:
+**Scripts take 0.3 to 0.6 of the time and get `Intl` and `Temporal`, which quickjs-emscripten lacks. The download is 18 times as large, and a waiting run takes 1.6 times the memory.** Each row runs a script in a fresh sandbox with four tools, a time limit and a memory limit, and reads its result. Medians in Node 26 on one machine, with quickjs-emscripten 0.32.0:
 
 | | hemobyte | quickjs-emscripten |
 |---|---:|---:|
-| no call | 169 µs | 388 µs |
-| one awaited call | 232 µs | 474 µs |
-| 30 awaited calls in turn | 583 µs | 1,137 µs |
-| 30 calls answered at once | 335 µs | 744 µs |
-| 8 pages of 100 rows, grouped | 0.8 ms | 2.4 ms |
-| 2,000 rows, filtered | 1.5 ms | 4.6 ms |
-| 300,000 turns of a loop | 5.1 ms | 17.9 ms |
-| first run of a process, with loading | 44 ms | 38 ms |
-| memory of a run that waits for a tool | 148 KiB | 89 KiB |
-| module, with gzip | 1.8 MB | 0.2 MB |
+| no call | 187 µs | 354 µs |
+| one awaited call | 288 µs | 464 µs |
+| 30 awaited calls in turn | 516 µs | 945 µs |
+| 30 calls answered at once | 335 µs | 659 µs |
+| 8 pages of 100 rows, grouped | 0.7 ms | 1.9 ms |
+| 2,000 rows, filtered | 1.0 ms | 3.3 ms |
+| 300,000 turns of a loop | 4.3 ms | 12.7 ms |
+| first run of a process, with loading | 31 ms | 26 ms |
+| memory of a run that waits for a tool | 148 KiB | 90 KiB |
+| engine, with gzip | 1.2 MB | 0.2 MB |
+| `intl.wasm`, with gzip | 2.9 MB | |
 
 ## Build and test
 
 ```sh
 npm install
-npm run build      # needs Blood, clang-19, wasm-ld-19 and Python 3
+npm run build      # needs Blood, clang-19, wasm-ld-19, binaryen and Python 3
 npm test           # the same cases in Node and in Cloudflare's local runtime
+npm run locales    # 29,000 lines of dates, numbers and names against ../build/hemobyte
 npm run compare    # the table above
 npm pack           # a tarball to install elsewhere
 ```
 
-`../tools/wasm.sh --full` builds a module with `Intl` and `Temporal` in `../build/hemobyte-full.wasm`. Pass it as `new Sandbox({ module: new WebAssembly.Module(bytes) })`.
+[wasm_split.py](../tools/wasm_split.py) cuts the linked engine in two. It moves each function and table that only `Intl`, `Temporal` and the locale methods reach, and leaves every address as it is.
 
 If the WebAssembly instance itself fails, the runs that share it reject with an `Error`, and the next run gets a new instance. The tests try to cause that with deep recursion, deeply nested source and full memory. They only manage it when your own code calls `run` with almost no stack left.

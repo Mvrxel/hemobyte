@@ -31,7 +31,7 @@ console.log(total)   // 42
 ```
 
 > [!NOTE]
-> The TypeScript package for Node and Cloudflare Workers is not on npm yet. You can [build it from this repository](wasm/README.md), where it still lacks `Intl` and `Temporal`. The hosts below work today.
+> The TypeScript package for Node and Cloudflare Workers is not on npm yet. You can [build it from this repository](wasm/README.md). The hosts below work today.
 
 <details>
 <summary><b>Python</b></summary>

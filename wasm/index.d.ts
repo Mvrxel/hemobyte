@@ -34,6 +34,8 @@ export interface SandboxOptions extends Limits {
     keepBytes?: number;
     /** Another build of the engine, as a WebAssembly.Module. */
     module?: object;
+    /** Returns the second WebAssembly.Module of that build. Called when a script first needs Intl, Temporal or a locale method. */
+    intl?: () => object;
 }
 
 /** Gets copies of the script's arguments. The script gets a promise of what it returns. */

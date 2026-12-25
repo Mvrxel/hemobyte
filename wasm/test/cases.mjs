@@ -237,12 +237,73 @@ export const cases = ({ Sandbox, ScriptError, ToolError }) => ({
         same([before >= start, after - before >= 25, after <= Date.now()], [true, true, true], `${start} ${before} ${after}`);
     },
 
-    async 'there is no Intl and no Temporal, and locale methods speak English'() {
+    async 'Intl, Temporal and the locale methods know every language'() {
         const box = new Sandbox();
-        for (const name of ['Intl', 'Temporal']) await fails(box.run(name), { code: 'script', message: `ReferenceError: '${name}' is not defined` });
-        same(await box.run(`return [(1234.5).toLocaleString(), (0.5).toLocaleString('en', { style: 'percent' }), (1234.5).toLocaleString('de'),
-            new Date(0).toLocaleDateString('en-US', { timeZone: 'America/New_York', dateStyle: 'long' }), ['b', 'ä', 'a'].sort((a, b) => a.localeCompare(b))]`),
-            ['1,234.5', '50%', '1,234.5', 'December 31, 1969', ['a', 'ä', 'b']]);
+        same(await box.run(`const date = new Date(0), sweden = new Intl.Collator('sv');
+            return [(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' }), (0.5).toLocaleString('en', { style: 'percent' }), date.toLocaleDateString('ja', { timeZone: 'Asia/Tokyo', dateStyle: 'full' }),
+                date.toLocaleString('en-US', { timeZone: 'America/New_York' }), ['z', 'ä', 'a'].sort(sweden.compare), ['z', 'ä', 'a'].sort((a, b) => a.localeCompare(b)), new Intl.PluralRules('pl').select(3),
+                Temporal.PlainDate.from('2026-01-31').add({ months: 1 }).toString(), date.toTemporalInstant().toZonedDateTimeISO('Asia/Kolkata').toString()]`),
+            ['1.234,50\xa0€', '50%', '1970年1月1日木曜日', '12/31/1969, 7:00:00\u202fPM', ['a', 'z', 'ä'], ['a', 'ä', 'z'], 'few', '2026-02-28', '1970-01-01T05:30:00+05:30[Asia/Kolkata]']);
+    },
+
+    async 'the second module starts when a script first needs it, however it asks'() {
+        const box = new Sandbox();
+        same(await instances(async () => {
+            same(await box.run(`return [new Date(0).toISOString(), (1.5).toFixed(2), 'b' < 'ä', 'x'.normalize('NFD'), /\\p{L}/u.test('ä')]`), ['1970-01-01T00:00:00.000Z', '1.50', true, 'x', true]);
+        }), 1);
+        for (const [script, value] of [
+            ["new Intl.NumberFormat('de').format(1.5)", '1,5'], ["new (eval('In' + 'tl').NumberFormat)('de').format(1.5)", '1,5'], ["new Function('return Intl')().getCanonicalLocales('DE')", ['de']],
+            ["String(globalThis[['Temp', 'oral'].join('')].PlainDate.from('2026-12-25'))", '2026-12-25'], ["Reflect.ownKeys(globalThis).includes('Intl') && new Intl.PluralRules('en').select(1)", 'one'],
+            ["new ShadowRealm().evaluate('new Intl.NumberFormat(`de`).format(1.5)')", '1,5'],
+            ["(1.5).toLocaleString('de')", '1,5'], ["(15n).toLocaleString('de')", '15'], ["[1.5].toLocaleString('de')", '1,5'], ["new Date(0).toLocaleDateString('de', { timeZone: 'UTC' })", '1.1.1970'],
+            ["'a'.localeCompare('b')", -1], ["'i'.toLocaleUpperCase('tr')", 'İ'], ["'I'.toLocaleLowerCase('tr')", 'ı'], ['String(new Date(0).toTemporalInstant())', '1970-01-01T00:00:00Z'],
+        ]) {
+            const fresh = new Sandbox(), made = await instances(async () => {
+                for (let i = 0; i < 3; i++) same(await fresh.run(`return ${script}`), value, script);
+            });
+            same(made, 2, script);
+        }
+    },
+
+    async 'runs that wait keep their values when another one starts the second module'() {
+        const box = new Sandbox(), gate = Promise.withResolvers(), script = `const rows = Array.from({ length: 500 }, (_, i) => ({ i, text: input.name + i }));
+            const before = JSON.stringify(rows); await wait(); return [before === JSON.stringify(rows), rows.length, (1.5).toLocaleString('de')]`;
+        const waiting = ['a', 'ä', '木'].map(name => box.run(script, { input: { name }, tools: { wait: () => gate.promise } }));
+        same(await box.run("return new Intl.NumberFormat('fr').format(1.5)"), '1,5');
+        gate.resolve();
+        same(await Promise.all(waiting), Array(3).fill([true, 500, '1,5']));
+    },
+
+    async 'the second module starts below deep recursion'() {
+        for (const nativeDepth of [64, 100]) for (let calls = 0; calls <= nativeDepth; calls += 3) {
+            const box = new Sandbox({ nativeDepth }), script = `const down = n => n ? [0].map(() => down(n - 1))[0] : (1.5).toLocaleString('de'); return down(input)`;
+            const said = await box.run(script, { input: calls }).catch(error => error.message);
+            same(/^1,5$|stack overflow$/.test(said), true, `${calls} calls of ${nativeDepth}: ${said}`);
+            if (calls < 20) same(said, '1,5', `${calls} calls`);
+            same(await box.run("return (1.5).toLocaleString('de')"), '1,5', `after ${calls} calls`);
+        }
+    },
+
+    async 'without the second module only the scripts that need it fail'() {
+        const box = new Sandbox(), { Instance } = WebAssembly;
+        WebAssembly.Instance = class extends Instance {
+            constructor(module, imports) {
+                if (imports.engine) throw new RangeError('no room');
+                super(module, imports);
+            }
+        };
+        try {
+            const waiting = box.run('return await tool()', { tools: { tool: () => sleep(20, 1) } });
+            await fails(box.run('try { return (1.5).toLocaleString() } catch { return 1 }'), { name: 'Error', message: 'the WebAssembly instance failed' });
+            await fails(waiting, { name: 'Error', message: 'the WebAssembly instance of this run failed' });
+            const { cause } = await box.run('return Intl.getCanonicalLocales()').catch(error => error);
+            same([cause.message, cause.cause.message], ['intl.wasm could not be loaded', 'no room']);
+            same(await box.run('return 1'), 1);
+        } finally {
+            WebAssembly.Instance = Instance;
+        }
+        same(await box.run("return (1.5).toLocaleString('de')"), '1,5');
+        await fails(new Sandbox({ intl: undefined }).run('return 1'), { name: 'TypeError', message: 'this module needs the option intl' });
     },
 
     async 'a wrong option is an error'() {

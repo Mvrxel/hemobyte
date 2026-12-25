@@ -6,7 +6,6 @@ import shutil
 from functools import cache
 from pathlib import Path
 
-from intl_collator import pack
 from intl_tags import ROOT, table
 from tzdata import table as array
 
@@ -209,12 +208,12 @@ def lists(out, keep):
         data.write(out)
 
 
-def collations(out, keep, slim):
+def collations(out, keep):
     data = Tables('collator')
     keys = keep | {'root'}
     if {'nb', 'nn'} & keep:
         keys.add('no')
-    selected = {k for k in data.index('COLL_LOCALES') if k.partition('-u-co-')[0] in keys and not (slim and '-u-co-' in k)}
+    selected = {k for k in data.index('COLL_LOCALES') if k.partition('-u-co-')[0] in keys}
     groups = Pool()
     groups(0)  # Direct ASCII lookup requires root to be first.
     data.filter('COLL_LOCALES', selected, groups)
@@ -238,20 +237,16 @@ def collations(out, keep, slim):
                            len(new_orders), len(new_orders) + end - start, flags])
         new_orders.extend(orders[start:end])
         for value in ranges[first:last]:
-            point = value >> 43
-            if slim and (0x3400 <= point < 0xa000 or 0x17000 <= point < 0x19000 or point >= 0x20000):
-                continue    # Han and Tangut. A code point without a cell sorts after all others, by its number.
             offset = value & 0x3fffff
-            length = ((value >> 22) & 0x1fffff) - point + 1
+            length = ((value >> 22) & 0x1fffff) - (value >> 43) + 1
             new_ranges.append(hex(value - offset + count))
             new_cells.append(cells[offset * 4:(offset + length) * 4])
             count += length
-        new_groups[-4] = len(new_ranges)
     data.array('COLL_GROUPS', digits, new_groups)
     data.array('COLL_RANGES', digits, new_ranges)
     data.array('COLL_REORDER', digits, new_orders or [0])
-    packed = shared(data, ''.join(new_cells))
-    data.raw('COLL_CELLS', wrapped(packed))
+    packed = ''.join(new_cells)
+    data.raw('COLL_CELLS', '\n'.join(packed[i:i + 120] for i in range(0, len(packed), 120)))
     data.write(out)
 
     data = Tables('locale')
@@ -259,48 +254,7 @@ def collations(out, keep, slim):
     data.write(out)
 
 
-def wrapped(text):
-    return '\n'.join(text[i:i + 120] for i in range(0, len(text), 120))
-
-
-def shared(data, cells):
-    """Keep only what the cells reference: expansions of 1 + 10n digits, and tries of [value, n, n * (code point, value)]."""
-    extra, trie = (data.raw(name).replace('\n', '') for name in ['COLL_EXTRA', 'COLL_TRIE'])
-    new_extra, new_trie, moved = [], [], {}
-    used = {'extra': 0}
-
-    def number(text, i):
-        value = 0
-        for char in text[4 * i:4 * i + 4]:
-            value = value * 90 + ord(char) - 36
-        return value
-
-    def move(value):
-        if value < 1 << 24 or value in moved:
-            return moved.get(value, value)
-        if value < 1 << 25:
-            row = extra[value - (1 << 24):]
-            row = row[:1 + 10 * (ord(row[0]) - 36)]
-            moved[value] = (1 << 24) + used['extra']
-            used['extra'] += len(row)
-            new_extra.append(row)
-            return moved[value]
-        at = value - (1 << 25)
-        size = number(trie, at + 1)
-        row = [move(number(trie, at)), size]
-        for i in range(size):
-            row += [number(trie, at + 2 + 2 * i), move(number(trie, at + 3 + 2 * i))]
-        moved[value] = (1 << 25) + len(new_trie)
-        new_trie.extend(row)
-        return moved[value]
-
-    out = ''.join(pack(move(number(cells, i))) for i in range(len(cells) // 4))
-    data.raw('COLL_EXTRA', wrapped(''.join(new_extra)))
-    data.raw('COLL_TRIE', wrapped(''.join(map(pack, new_trie))))
-    return out
-
-
-def export(destination, requested, slim):
+def export(destination, requested):
     available, keep = locales(requested)
     packages = ['engine', 'jit', 'cli', 'examples']
     if any(destination.is_relative_to(ROOT / name) for name in packages):
@@ -315,15 +269,14 @@ def export(destination, requested, slim):
         shutil.copytree(ROOT / name, destination / name, ignore=shutil.ignore_patterns('.blood', '__pycache__'))
     out = destination / 'engine/src'
     index = table('INTL_AVAILABLE', {tag: tag for tag in available})
-    globals = str(not slim).lower()
-    (out / 'intl_available_data.blood').write_text(f'namespace hb\n\n{index}\nconst INTL_GLOBALS: bool = {globals}\n')
+    (out / 'intl_available_data.blood').write_text('namespace hb\n\n' + index)
     dates(out, keep)
     numbers(out, keep)
     patterns(out, keep, 'relative', 'RELATIVE')
     if (out / 'intl_unit_data.blood').exists():
         patterns(out, keep, 'unit', 'NUMBER_UNIT')
     lists(out, keep)
-    collations(out, keep, slim)
+    collations(out, keep)
     print('Installed:', ' '.join(sorted(available)))
     for folder in [SOURCE, out]:
         size = sum(p.stat().st_size for p in folder.glob('intl_*_data.blood'))
@@ -333,10 +286,9 @@ def export(destination, requested, slim):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path, help='new directory for the reduced workspace')
-    parser.add_argument('--no-globals', action='store_true', help='leave out Intl and Temporal, but not toLocaleString and localeCompare')
     parser.add_argument('locales', nargs='+', help='CLDR base tags, e.g. fr-CA zh-TW')
     args = parser.parse_args()
     try:
-        export(args.output.resolve(), args.locales, args.no_globals)
+        export(args.output.resolve(), args.locales)
     except (ValueError, FileExistsError) as exc:
         parser.error(str(exc))

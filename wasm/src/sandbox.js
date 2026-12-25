@@ -1,5 +1,6 @@
 // Runs scripts through the C API of hemobyte.wasm. The numbers below are the layouts of examples/c_host/src/abi.blood
 // in 32-bit memory. node.js and worker.js only load the module.
+import { start } from './late.js';
 
 const DONE = 2, FAILED = 3, WAITING = 4;                                // hbc_Kind
 const LATER = 0, RESOLVE = 3, FAIL = 5, STARTED = 6;                    // hbc_AnswerKind
@@ -57,15 +58,15 @@ class Engine {
     #room = 0;
     #data = 0;
 
-    constructor(module) {
+    constructor(module, intl) {
         const on = (id, call) => call(this.runs.get(id));
-        this.exports = new WebAssembly.Instance(module, {
-            host: {
-                answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
-                write: (id, stream, at, length) => on(id, run => run.write(stream, this.text(at, length))),
-                stop: id => on(id, run => run.stopped()) ? 1 : 0,
-            },
-        }).exports;
+        const { exports, second } = start(module, {
+            answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
+            write: (id, stream, at, length) => on(id, run => run.write(stream, this.text(at, length))),
+            stop: id => on(id, run => run.stopped()) ? 1 : 0,
+        }, intl);
+        this.exports = exports;
+        this.second = second;           // What only Intl, Temporal and the locale methods need.
         this.call('__wasm_call_ctors');
         this.fixed = this.call('blood_alloc', EVENT_BYTES + PROFILE_BYTES + CONTEXT_BYTES + NAME_BYTES, 8) >>> 0;
         this.reserve(65536);
@@ -325,13 +326,15 @@ const json = value => JSON.stringify(value) ?? 'null';
 
 export class Sandbox {
     #module;
+    #intl;
     #limits = {};
     #flags = {};
     #keepBytes;
     #engine;
 
-    constructor({ module, keepBytes = 64 * 2 ** 20, ...limits } = {}) {
+    constructor({ module, intl, keepBytes = 64 * 2 ** 20, ...limits } = {}) {
         this.#module = module;
+        this.#intl = intl;
         this.#keepBytes = keepBytes;
         for (const name in FLAGS) {
             const { [name]: value = FLAGS[name][1] } = limits;
@@ -354,7 +357,7 @@ export class Sandbox {
         // The code of a cancelled request never goes on in a Worker, so other runs have to end what it left.
         if (grown || engine?.runs.size >= MOST_RUNS) for (const run of engine.runs.values()) if (run.expired) run.release();
         // Memory that a module took once never goes back, so an idle instance that has grown makes room for a new one.
-        if (!engine || engine.broken || engine.runs.size >= MOST_RUNS || grown && !engine.runs.size) this.#engine = new Engine(this.#module);
+        if (!engine || engine.broken || engine.runs.size >= MOST_RUNS || grown && !engine.runs.size) this.#engine = new Engine(this.#module, this.#intl);
         return this.#engine;
     }
 
