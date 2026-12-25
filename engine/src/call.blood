@@ -241,7 +241,7 @@ pub fn Vm.is_constructor(vm: Vm, f: Value) -> bool {
     let o = f.id().to_u64()
     let d = vm.heap.objs[o].data.to_u64()
     let code = vm.heap.funcs[d].code
-    if code != NO_ID { return vm.codes[code.to_u64()].flags & (CF_ARROW | CF_METHOD | CF_GETTER | CF_SETTER | CF_GENERATOR | CF_ASYNC) == 0u32 }
+    if code != NO_ID { return vm.codes[code.to_u64()].flags & CF_NOT_NEW == 0u32 }
     if vm.heap.funcs[d].target.is_obj() { return vm.is_constructor(vm.heap.funcs[d].target) }
     vm.heap.objs[o].flags & OF_CTOR != 0u8
 }
@@ -294,9 +294,32 @@ fn Vm.construct_at(mut vm: Vm, at: u64, argc: u32, new_target: Value) -> Value n
 /// What `this` is when a JS constructor starts.
 priv fn Vm.new_receiver(mut vm: Vm, code: u32, new_target: Value) -> Value needs { hb.Host } fails { Stop } {
     if vm.codes[code.to_u64()].flags & CF_DERIVED != 0u32 { return UNINIT }
+    let s = maker_site(new_target)
+    let site = vm.sites[s]
+    let i = new_target.id().to_u64()
+    if site.holder == new_target.id() && vm.heap.objs[i].shape == site.shape && vm.heap.shapes[site.next_shape.to_u64()].proto == vm.heap.objs[i].slots[site.slot.to_u64()] {
+        return vm.heap.place_as(.Object, site.next_shape, NO_ID, Vec.with_capacity(site.epoch.to_u64()), 0) catch { _ => fail vm.full() }
+    }
     let fallback = vm.protos.object
     let proto = vm.new_proto(new_target, fallback)?
-    vm.plain(.Object, proto)?
+    let o = vm.plain(.Object, proto)?
+    // A proxy, or a function whose prototype is a getter or no object, stays with the general path.
+    if vm.class_of(new_target) == .Function && vm.heap.find_own(new_target.id(), K_PROTOTYPE) is .Some(p) && p.slot != NO_ID && p.flags & PF_ACCESSOR == 0u8 && p.value == proto {
+        let room = if site.holder == new_target.id() { site.epoch } else { 0u32 }
+        vm.sites[s] = Site { key: K_PROTOTYPE, shape: vm.heap.seen_shape(new_target.id()), slot: p.slot, holder: new_target.id(), epoch: room, next_shape: vm.heap.objs[o.id().to_u64()].shape }
+    }
+    o
+}
+/// What is known about objects that the function f constructs. While f has the shape `shape`, slots[slot] is its
+/// `prototype`. An object with that prototype starts with next_shape, and epoch is how many properties one has had.
+@inline fn maker_site(f: Value) -> u64 { MAKER_SITES + (f.id().to_u64() & (MAKERS - 1u64)) }
+const MAKER_ROOM: u32 = 32u32
+/// Remember how many properties the object that new_target has just constructed has, so that the next one starts with room.
+@inline fn Vm.note_made(mut vm: Vm, made: Value, new_target: Value) {
+    let s = maker_site(new_target)
+    if vm.sites[s].holder != new_target.id() || !made.is_obj() { return }
+    let n = std.num.min(vm.heap.objs[made.id().to_u64()].slots.len().to_u32(), MAKER_ROOM)
+    if vm.sites[s].epoch < n { vm.sites[s].epoch = n }
 }
 
 /// Push the frame of the JS constructor that New, NewSpread or SuperCall names, so that it needs no nested run. False if
@@ -306,7 +329,7 @@ fn Vm.construct_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fa
     let at = base + i.b.to_u64()
     let f = vm.stack[at]
     let code = vm.closure_code(f)
-    if !vm.runs_here(code) || !vm.is_constructor(f) { return false }
+    if !vm.runs_here(code) || vm.codes[code.to_u64()].flags & CF_NOT_NEW != 0u32 { return false }
     vm.poll_tick()?
     if vm.heap.wants_collect() { vm.collect() }
     let target = if i.op == .SuperCall { vm.stack[at + 1u64] } else { f }

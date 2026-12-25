@@ -190,3 +190,75 @@ test "call, apply and arguments without their object agree with the natives and 
         }
     }
 }
+
+/// Objects that `new` starts from what it remembers of their constructor, against Object.create and a call of its body.
+test "new gives every object the prototype its constructor has now" (seed: u64) {
+    provide { Quiet } {
+        let t = std.tape.fresh(seed)
+        // Collecting at every instruction is slow, so such a case tries fewer.
+        let stress = seed % 4u64 == 3u64
+        let vm = hb.Vm.new(hb.Limits { gc_stress: stress })
+        let setup = r#"
+            const protos = [{ p: 0 }, { p: 1, set c(v) { this.d = v; } }, Object.create(null), [], () => {}, 5, null, undefined, new Proxy({ p: 2 }, {})];
+            let made = 0;
+            const body = function (n, r) { made++; if (n > 0) this.a = n; if (n > 1) this.b = 'b'; for (let i = 2; i < n; i++) this['x' + i] = i; if (n % 3 == 1) this.c = this.a; return r; };
+            // More functions than there are places to remember them, so some share one.
+            const makers = Array.from({ length: 80 }, (_, i) => i % 2 ? function (n, r) { return Reflect.apply(body, this, [n, r]); } : function (n, r) {
+                made++; if (n > 0) this.a = n; if (n > 1) this.b = 'b'; for (let i = 2; i < n; i++) this['x' + i] = i; if (n % 3 == 1) this.c = this.a; return r; });
+            const targets = F => [F, class extends F {}, class extends F { own = 1; constructor(...list) { super(...list); this.late = 2; } }, F.bind(null), new Proxy(F, {}),
+                Object.defineProperty(F.bind(null), 'prototype', { get() { return protos[made++ % 3]; }, configurable: true }), new Proxy(F, { get: (f, k) => k === 'prototype' ? protos[1] : f[k] })];
+            const known = makers.map(targets);
+            const start = nt => { const p = nt.prototype; return Object.create(Object(p) === p ? p : Object.prototype); };
+            const ids = new Map();
+            const show = o => {
+                const p = Object.getPrototypeOf(o);
+                if (!ids.has(p)) ids.set(p, ids.size);
+                return [ids.get(p), ...Reflect.ownKeys(o).map(k => {
+                    const d = Reflect.getOwnPropertyDescriptor(o, k); return `${String(k)}=${typeof d.value}${String(d.value)} ${d.writable} ${d.enumerable} ${d.configurable}`; })].join();
+            };
+            const outcome = f => { const before = made; try { const o = f(); return show(o) + (made - before); } catch (e) { return e.name; } finally { made = before; } };
+            const plain = (F, which, n, r) => {
+                const nt = known[F][which];
+                const a = outcome(() => which < 3 ? new nt(n, r) : Reflect.construct(makers[F], [n, r], nt));
+                const b = outcome(() => { const o = start(nt); if (which == 2) { const x = Reflect.apply(body, o, [n, r]); const y = Object(x) === x ? x : o; y.own = 1; y.late = 2; return y; }
+                    const x = Reflect.apply(body, o, [n, r]); return Object(x) === x ? x : o; });
+                return a === b || `${a}\n--- but\n${b}`;
+            };
+        "#
+        let _ = vm.eval(std.bytes.of_str(setup), "setup.js", false)?
+        // A few functions at a time, so that what one leaves behind is there for the next.
+        let first = t.pick(16u64)
+        for _i in 0u64..if stress { 25u64 } else { 250u64 } {
+            let f = first + 64u64 * t.pick(2u64) % 80u64
+            if f >= 80u64 { f = first }
+            if t.pick(4u64) == 0u64 { f = first + t.pick(3u64) }
+            let which = if t.bool() { 0u64 } else { t.pick(7u64) }
+            let act = match t.pick(12u64) {
+                0 | 1 => "makers[$f].prototype = protos[${t.pick(9u64)}];"
+                2 => "makers[$f].extra = 1;"
+                3 => "delete makers[$f].extra;"
+                4 => "Object.setPrototypeOf(Object(makers[$f].prototype), protos[${t.pick(2u64)}]);"
+                5 => "if (Object(makers[$f].prototype) === makers[$f].prototype) Object.defineProperty(makers[$f].prototype, 'b', { set(v) { this.e = v; }, get() { return 1; }, configurable: true });"
+                6 => "delete Object(makers[$f].prototype).b;"
+                7 => if t.pick(6u64) == 0u64 { "Object.freeze(makers[$f]);" } else { "" }
+                _ => ""
+            }
+            let r = one_of(mut t, ["undefined", "undefined", "undefined", "1", "{ given: 1 }", "null", "[1]"])
+            let src = "try { $act } catch {} plain($f, $which, ${t.pick(9u64)}, $r)"
+            match try vm.eval(std.bytes.of_str(src), "generated.js", false) {
+                .Ok(v) if v == hb.TRUE => {}
+                .Ok(v) => { let shown = std.bytes.Bytes.new(); vm.text(v).push_utf8(mut shown); std.test.fail_msg("${std.text.from_utf8_lossy(shown.view_of())}\n$src") }
+                .Err(e) => std.test.fail_msg("${vm.describe(e)}\n$src")
+            }
+        }
+    }
+}
+
+test "new finds the prototype of a constructor whose properties were deleted and moved" {
+    provide { Quiet } {
+        let vm = hb.Vm.new(hb.Limits {})
+        // The last deletes close the gaps. An older prototype then sits where `prototype` was.
+        let src = "(() => { function F() {} for (let i = 0; i < 6; i++) F['p' + i] = i; const make = () => new F; delete F.p0; F.a = F.b = F.c = F.prototype; make(); delete F.length; delete F.name; for (let i = 1; i < 6; i++) delete F['p' + i]; const next = F.prototype = {}; return Object.getPrototypeOf(make()) === next })()"
+        assert vm.eval(std.bytes.of_str(src), "moved.js", false)? == hb.TRUE
+    }
+}
