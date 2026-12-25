@@ -220,15 +220,20 @@ await session.run("const users = await search({ team: 'east' })")
 await session.run("users.length") // 12
 ```
 
-A cell awaits at its top level, and its value is its last expression. It may declare a name again. **An error does not end the session**, and the corrected cell can go on from `error.checkpoint` like a corrected script. Steps and calls count for each cell, memory for the session. [TypeScript](wasm/README.md#run-one-cell-after-another) · [Python and C](examples/c_host/README.md#run-one-cell-after-another)
+A cell awaits at its top level, and its value is its last expression. It may declare a name again. **An error does not end the session**, and the corrected cell can go on from `error.checkpoint` like a corrected script. Steps and calls count for each cell, memory for the session.
 
-## Coming soon
+`session.save()` gives a string from which another process goes on. The cells run again there, but their calls get the recorded answers and none goes out. [TypeScript](wasm/README.md#run-one-cell-after-another) · [Python and C](examples/c_host/README.md#run-one-cell-after-another)
 
-| Feature | What it does |
-| --- | --- |
-| TypeScript in scripts | An option erases the types and runs the rest. It does not check them |
+## Run TypeScript
 
-The names in these APIs are not settled.
+```ts
+const sandbox = new Sandbox({ typescript: true })
+await sandbox.run("const users: User[] = await search({ team: 'east' }); return users.length", { tools })
+```
+
+**The parser skips the types and runs the rest. It does not check them.** Errors keep the line and column of the source as written. `enum`, a `namespace` with values and parameter properties are refused with an error that says what to write instead. The option is off by default. [TypeScript](wasm/README.md#run-typescript) · [Python and C](examples/c_host/README.md#run-typescript)
+
+The names in the APIs for checkpoints, plans, sessions and TypeScript are not settled.
 
 ## How the engine works
 
