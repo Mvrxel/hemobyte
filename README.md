@@ -1,24 +1,216 @@
-# hemobyte
+<p align="center"><img src="docs/images/hemobyte.gif" width="100%" alt="hemobyte"></p>
 
-A JavaScript engine written in [Blood](https://blood-lang.org). Run scripts from the command line, or embed it in a Blood, C or Python program and decide which functions, files and resources each script gets.
+<h3 align="center">An embeddable JavaScript engine, written in <a href="https://blood-lang.org">Blood</a></h3>
 
-It follows QuickJS behavior and passes 103,956 of 103,970 [test262 runs](docs/conformance.md#full-test262-baseline), including modules, async generators, `Temporal`, `Intl` and `ShadowRealm`.
+<p align="center">It runs scripts with your functions as tools, inside step, memory and time budgets.<br>It has a bytecode interpreter and an optional compiler to x86-64 machine code.</p>
 
-## Quick start
+<p align="center">
+  <a href="#limits">Limits</a> &nbsp;·&nbsp;
+  <a href="#how-the-engine-works">Internals</a> &nbsp;·&nbsp;
+  <a href="#conformance">Conformance</a> &nbsp;·&nbsp;
+  <a href="#performance">Performance</a> &nbsp;·&nbsp;
+  <a href="#checkpoint-coming-soon">Checkpoint</a> &nbsp;·&nbsp;
+  <a href="#build">Build</a>
+</p>
 
-You need Debian 13 on x86-64 with AVX2. The setup script uses `sudo` to install pinned apt packages and puts Blood 0.0.22 in `~/.blood`.
+<br>
+
+```ts
+import { Sandbox } from "hemobyte"
+
+const prices: Record<string, number> = { bolt: 3.5, nut: 1.25 }
+const sandbox = new Sandbox()
+
+const total = await sandbox.run(`
+  return 12 * await price("bolt")
+`, {
+  tools: { price: async (item: string) => prices[item] },
+  timeoutMs: 2000,
+})
+console.log(total)   // 42
+```
+
+> [!NOTE]
+> The TypeScript package for Node and Cloudflare Workers is not on npm yet. The hosts below work today.
+
+<details>
+<summary><b>Python</b></summary>
+
+```python
+import asyncio
+from sandbox import Sandbox   # examples/c_host/sandbox.py
+
+prices = {"bolt": 3.5, "nut": 1.25}
+box = Sandbox("build/libhemobyte.so", steps=1_000_000)
+
+total = asyncio.run(box.run("""
+  return 12 * await price("bolt")
+""", {"price": prices.get}, seconds=2))
+print(total)   # 42
+```
+
+[Python guide](examples/c_host/README.md#run-a-script-from-python)
+
+</details>
+
+<details>
+<summary><b>C</b></summary>
+
+```c
+#include <stdio.h>
+#include "hemobyte.h"
+#define S(x) (const uint8_t *)x, sizeof x - 1
+
+int main(void) {
+    if (blood_thread_enter()) return 1;
+    uint64_t run = hb_start(
+        S("export default async () => 12 * await price('bolt')"),
+        S("null"), S("[\"price\"]"));   // input, tools
+
+    uint8_t name[64], data[1024];
+    hbc_Event e;
+    while ((e = hb_next(run, name, sizeof name, data, sizeof data)).kind == hbc_Kind_Call)
+        hb_reply(run, e.call, false, S("3.5"));
+
+    printf("%.*s\n", (int)e.data_len, data);   // 42
+    hb_release(run);
+    blood_thread_leave();
+}
+```
+
+[C guide](examples/c_host/README.md), also for the [WebAssembly module](examples/c_host/README.md#build-for-webassembly), which exports the same functions
+
+</details>
+
+<details>
+<summary><b>Blood</b></summary>
+
+```blood
+layer Shop: hb.Host {
+    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        hb.Value.num(3.5)
+    }
+    fn load(_name: str, _from: str) -> Option<Vec<u8>> { .None }   // no imports
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+}
+
+// Inside `provide { Shop } { ... }`:
+let vm = hb.Vm.new(hb.Limits { steps: 100_000 })
+vm.host_fn("price", 1, 1)?
+let total = vm.eval(b"12 * price('bolt')", "app.js", false)?   // 42
+```
+
+[Blood guide](examples/embed/README.md), with [async host functions](examples/async_host/README.md) and [prepared programs](docs/agents.md#start-many-runs-from-one-program)
+
+</details>
+
+## What a script can reach
+
+In the TypeScript and Python hosts, a script is the body of an async function. Every run gets a new VM with its own globals.
+
+- **The host supplies every effect.** The engine does no I/O of its own. Modules, the clock, the random seed, console output and tools all go through the host. `fetch`, `setTimeout`, `process` and `require` do not exist.
+- **A tool call returns a promise.** The host can settle calls in any order, and other runs go on while one waits.
+- **Data crosses as JSON.** The host gets what `JSON.stringify` writes, and the script gets what `JSON.parse` returns. A copy never runs script code, so a getter, a `toJSON` method, a cycle or a `BigInt` raises a `TypeError`. [Details](docs/agents.md#data-crosses-as-json)
+- **Runs can repeat exactly.** With the same seed, clock and order of replies, a script does the same thing again.
+
+A failed run raises a `ScriptError` with a `line`, a `column` and one of these codes:
+
+| `code` | Cause |
+| --- | --- |
+| `script` | A syntax error, an uncaught exception, a refused value or no memory left |
+| `steps` | The step budget ran out |
+| `call_limit` | Too many tool calls |
+| `timeout` | The time limit passed |
+| `stalled` | The script waits for a promise that nothing can settle |
+
+A script cannot catch `steps`, `call_limit` or `timeout`.
+
+## Limits
+
+| Limit | TypeScript | Python and C | What it counts |
+| --- | ---: | ---: | --- |
+| Steps | 20,000,000 | 100,000 | Mainly loop iterations, calls and regular expression backtracks |
+| Memory | 32 MiB | 16 MiB | The script's heap |
+| Tool calls | 1,000 | 32 | Per run |
+| Pending calls | 100 | 8 | Waiting at the same time |
+| Data | 4 MiB | 8 KiB | Per input, argument list, reply and result |
+| Source | 1 MiB | 32 KiB | All modules together |
+
+These are defaults, and a host can [raise or lower each one](examples/c_host/README.md#choose-your-own-budgets).
+
+The engine asks the host whether to stop at least every 1,024 steps. One built-in call on a large value can take longer than that, so a time limit is not a hard deadline.
+
+> [!IMPORTANT]
+> Limits do not isolate a script from your process. Run hostile code in [a process of its own](examples/supervised/README.md).
+
+## Checkpoint (coming soon)
+
+Nothing in this section is built yet. With `checkpoint` on, a run records each tool call with its arguments and reply, and the host stores that record.
+
+- **Fix and continue.** A script fails halfway, and the model corrects it. The corrected script runs from the top and gets the recorded replies, so it does not repeat the writes in the record. If it tries a different write than one already made, it stops, unless your app allows it to go on.
+- **Plan, then apply.** In a dry run, reads are real and writes are only collected in a list. Once you approve the list, the same writes run for real.
+
+If a process dies after a tool acted but before its reply was recorded, the host has to find out whether the write happened. Later, a paused session could also be saved as its difference from a fresh instance.
+
+## How the engine works
+
+| Part | Design |
+| --- | --- |
+| Parser | UTF-8 source to a flat syntax tree: 24-byte nodes that refer to each other by 32-bit index |
+| Bytecode | Register code with 8-byte instructions and up to 250 registers per function. Every operand is checked once, before the code runs |
+| Values | NaN-boxed in 64 bits. Doubles, 32-bit integers and small BigInts are stored in place, everything else as a 32-bit id |
+| Objects | Shared shapes with an inline cache at each property access. An object with more than 64 properties gets a dictionary |
+| Strings | One byte per unit when all fit, otherwise UTF-16. Concatenation builds ropes |
+| Memory | A mark-and-sweep collector that never moves objects |
+| RegExp | A backtracking matcher for all eight flags, including `v`. It spends the script's steps |
+| Startup | The Blood compiler builds the first realm into the binary. A new VM is a copy-on-write clone of it |
+| Machine code | A baseline compiler in a separate build, for x86-64 Linux. It compiles a function after about 500 steps and gives the interpreter whatever it cannot compile. No page is writable and executable at once |
+
+More about [machine code](docs/native-tier.md), the [release build](docs/release.md) and [what we tried for speed](results/experiments.md).
+
+## Conformance
+
+**103,956 of 103,970** test262 runs pass, and none crashes or times out. The suite covers modules, async generators, decorators, `using`, `Temporal`, `Intl`, `SharedArrayBuffer` and `ShadowRealm`. Of the 14 failures, 13 are in the suite's `staging` folder. [How we run it](docs/conformance.md)
+
+Models write code for the JavaScript they know, so an engine for agents has to run it unchanged. `Intl` and `Temporal` make dates, time zones and currency formats work. QuickJS-NG 0.19 defines neither. In the TypeScript package they will load on first use, which is coming soon. No build has a `WebAssembly` object.
+
+**Planned:** a benchmark of a few hundred agent scripts written by models, which counts how many run correctly on hemobyte, QuickJS and QuickJS-NG. There are no results yet.
+
+## Performance
+
+Speed is relative to the faster of QuickJS and QuickJS-NG on each program, as a geometric mean:
+
+| Programs | Build | Speed | Slower on | Peak memory |
+| --- | --- | ---: | ---: | ---: |
+| 84 benchmarks | Interpreter | 1.452× | 10 | 1.27× |
+| 84 benchmarks | Machine code | 2.313× | 2 | 1.48× |
+| 12 agent scripts | C library, release build | 1.69× | 0 | 1.66× |
+| 12 agent scripts | Blood API | 1.81× | 0 | 1.57× |
+
+The agent scripts take 0.04 to 2.4 ms each, while a model takes seconds to reply, so this difference hardly shows in an agent. It counts when you run many of them.
+
+We tune on the 84 benchmarks. On 28 others that we hold back, an earlier build reached 1.204× and was slower on 9, or 1.742× and 6 with machine code. All engines use `x86-64-v3` and profile-guided optimization. [Results and raw samples](results/README.md) · [Method](docs/benchmark.md)
+
+## Build
+
+You need Debian 13 on x86-64 with AVX2. The setup script installs pinned packages with `sudo` and puts Blood 0.0.22 in `~/.blood`.
 
 ```sh
-git clone https://github.com/Mvrxel/hemobyte.git
-cd hemobyte
+git clone https://github.com/Mvrxel/hemobyte.git && cd hemobyte
 .agents/setup
 export PATH="$HOME/.local/bin:$PATH"
 
+# The shell
 blood build --release shell.main -o build/hemobyte
-build/hemobyte -e 'print([1, 2, 3].map(x => x * 2))'   # [ 2, 4, 6 ]
-```
 
-**For the fastest binary, run `python3 tools/release.py` instead.** It takes about four minutes, because it first [trains on the benchmark programs](docs/release.md).
+# The shared library for C and Python
+blood build --release hemobyte-c --emit cdylib --emit-header build/hemobyte.h -o build/libhemobyte.so
+
+# The fastest shell, trained on the benchmarks, in about four minutes
+python3 tools/release.py
+```
 
 ## Command line
 
@@ -26,69 +218,15 @@ build/hemobyte -e 'print([1, 2, 3].map(x => x * 2))'   # [ 2, 4, 6 ]
 build/hemobyte                         # prompt, as in qjs; \h lists its commands
 build/hemobyte script.js one two       # script or module, with arguments in scriptArgs
 build/hemobyte -e 'print(6 * 7)'       # inline code
-echo 'print(6 * 7)' | build/hemobyte - # standard input
 build/hemobyte --steps 100000 --memory-limit 16M script.js
 ```
 
-It takes the options of `qjs` except the memory tracing and source stripping ones; `build/hemobyte --help` lists them. A file is a module if it starts with `import` or `export`, or if its name ends in `.mjs`. `-m` and `--script` override that. At the prompt, Ctrl-C stops the running script.
-
-Scripts can import a subset of QuickJS's `std` and `os` modules, including files, timers, pipes and workers. Writing or removing files needs `--allow-write`.
-
-## Embed it
-
-The engine has no access to files, the network or the clock. Your host supplies them, plus any functions you want JavaScript to call:
-
-```blood
-layer Host: hb.Host {
-    fn now_ms() -> f64 { 0.0 }
-    fn seed() -> u64 { 1 }
-    fn write(_stream: u8, _bytes: [u8]) {}
-    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
-
-    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
-        let units = vm.arg(c, 0)
-        if !units.is_num() { fail vm.error(.Type, "expected a number") }
-        hb.Value.num(units.as_num() * 7.0)
-    }
-}
-
-// Inside `provide { Host } { ... }`:
-let vm = hb.Vm.new(hb.Limits { steps: 100_000 })
-vm.host_fn("quote", 1, 1)?
-let total = vm.eval(b"quote(6)", "app.js", false)?   // 42
-```
-
-Start from the example closest to your host:
-
-| Example | Shows |
-| --- | --- |
-| [embed](examples/embed/README.md) | Host functions, errors, step limits and prepared scripts |
-| [async_host](examples/async_host/README.md) | Host functions that return promises |
-| [agent_host](docs/agents.md) | Tasks with a tool-call budget, binary data and reusable programs |
-| [supervised](examples/supervised/README.md) | One process per request, with hard deadlines |
-| [stream_host](examples/stream_host/README.md) | Python tools called from JavaScript |
-| [c_host](examples/c_host/README.md) | A shared library and header for C |
-
-**Step and memory limits are not a sandbox.** Run untrusted code in a separate, isolated process.
-
-## Performance
-
-hemobyte runs 84 workloads at 1.415× the speed of the faster of QuickJS and QuickJS-NG on each. With its [compiler to machine code](docs/native-tier.md), a separate build of the shell, it reaches 2.234×. Both numbers are geometric means.
-
-| Relative to the faster reference | hemobyte | hemobyte with machine code |
-| --- | ---: | ---: |
-| Speed, 84 workloads we tuned on | 1.415× | 2.234× |
-| Speed, 28 workloads we held back | 1.204× | 1.742× |
-| Peak memory | 1.28× | 1.49× |
-
-Startup takes 1.19 ms, or 1.18 ms with machine code, against 1.58 ms for QuickJS and 1.20 ms for QuickJS-NG.
-
-All engines were built for `x86-64-v3` with profile-guided optimization. The two C engines free their heap before they exit and the hemobyte shell does not, which is worth about 1%. See the [full results](results/README.md), the [release build](docs/release.md) and [how to reproduce the numbers](docs/benchmark.md).
+The shell takes the options of `qjs` except memory tracing and source stripping. Scripts can import a subset of QuickJS's `std` and `os`. Unlike an embedded script, one in the shell can read your files. Writing or removing them needs `--allow-write`.
 
 ## Development
 
 ```sh
-blood test --release                                    # Blood tests
+blood test --release                                    # engine and host tests
 tools/references.sh quickjs quickjs-ng test262          # fetch and build what the next two need
 python3 tools/conformance.py --engine build/hemobyte    # smoke suite; append test262 for the full run
 python3 tools/differential.py --engine build/hemobyte   # compare output with QuickJS
@@ -96,14 +234,14 @@ python3 tools/differential.py --engine build/hemobyte   # compare output with Qu
 
 | Path | Contents |
 | --- | --- |
-| `engine/` | Parser, compiler, VM and built-ins |
-| `cli/` | The `hemobyte` shell |
-| `jit/` | The compiler to x86-64 machine code, for a separate build of the shell |
-| `examples/` | Host programs |
-| `tests/`, `bench/`, `tasks/` | Test cases, benchmark programs and agent workflows |
-| `tools/` | Test runners and Unicode, CLDR and time zone table generators |
+| [`engine/`](engine/src) | Parser, compiler, VM and built-ins |
+| [`jit/`](jit/src) | The compiler to x86-64 machine code |
+| [`cli/`](cli/src) | The `hemobyte` shell |
+| [`examples/`](examples) | Host programs |
+| `tests/`, `bench/`, `tasks/` | Test cases, benchmarks and agent workflows |
+| `tools/` | Test runners and generators for Unicode, CLDR and time zone tables |
 
-More guides: [conformance](docs/conformance.md), [differential testing](docs/differential.md), [reference engines](docs/references.md), [profiling](docs/profiling.md), [release build](docs/release.md), [native tier](docs/native-tier.md) and [smaller builds with fewer `Intl` locales](docs/intl-subset.md).
+Guides: [differential testing](docs/differential.md), [reference engines](docs/references.md), [profiling](docs/profiling.md) and [builds with fewer `Intl` locales](docs/intl-subset.md).
 
 ## License
 
