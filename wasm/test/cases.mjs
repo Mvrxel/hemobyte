@@ -229,7 +229,7 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
             return [(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' }), (0.5).toLocaleString('en', { style: 'percent' }), date.toLocaleDateString('ja', { timeZone: 'Asia/Tokyo', dateStyle: 'full' }),
                 date.toLocaleString('en-US', { timeZone: 'America/New_York' }), ['z', 'ä', 'a'].sort(sweden.compare), ['z', 'ä', 'a'].sort((a, b) => a.localeCompare(b)), new Intl.PluralRules('pl').select(3),
                 Temporal.PlainDate.from('2026-01-31').add({ months: 1 }).toString(), date.toTemporalInstant().toZonedDateTimeISO('Asia/Kolkata').toString()]`),
-            ['1.234,50\xa0€', '50%', '1970年1月1日木曜日', '12/31/1969, 7:00:00\u202fPM', ['a', 'z', 'ä'], ['a', 'ä', 'z'], 'few', '2026-02-28', '1970-01-01T05:30:00+05:30[Asia/Kolkata]']);
+            ['1.234,50\xa0€', '50%', '1970年1月1日木曜日', '12/31/1969, 7:00:00 PM', ['a', 'z', 'ä'], ['a', 'ä', 'z'], 'few', '2026-02-28', '1970-01-01T05:30:00+05:30[Asia/Kolkata]']);
     },
 
     async 'the second module starts when a script first needs it, however it asks'() {

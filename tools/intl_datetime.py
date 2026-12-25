@@ -88,7 +88,8 @@ def data(locale, rules, keys):
             assert row[-1].count(';') in (0, count - 1), locale
     row = [v['_value'] if isinstance(v, dict) else v for v in row]
     assert all('|' not in value and '"#' not in value and '\n' not in value for value in row), locale
-    return '|'.join(row)
+    # Like V8, use an ordinary space for CLDR's narrow no-break one, which stands before AM and PM.
+    return '|'.join(row).replace('\u202f', ' ')
 
 
 def main():

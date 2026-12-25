@@ -44,7 +44,7 @@ def calendar_row(name, locale):
         row.extend(years[str(i)] for i in range(1, 61))
     row = [v['_value'] if isinstance(v, dict) else v for v in row]
     assert all('|' not in v and '"#' not in v and '\n' not in v for v in row), (name, locale)
-    return '|'.join(row)
+    return '|'.join(row).replace('\u202f', ' ')      # As in intl_datetime.py.
 
 
 def main():
