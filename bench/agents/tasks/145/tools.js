@@ -1,0 +1,127 @@
+(now) => {
+    const hotel = (id, name, city, agreementId, rate, breakfast) => ({ id, name, city, agreementId, rate, breakfast });
+    const hotels = {
+        thon: hotel("H-201", "Thon Hotel EU", "Brussels", "AGR-2023-14", 168, true),
+        reni: hotel("H-207", "Renaissance Brussels", "Brussels", "AGR-2023-15", 179, true),
+        marV: hotel("H-215", "Hotel Marivaux", "Brussels", "AGR-2024-03", 142, false),
+        first: hotel("H-222", "First Euroflat", "Brussels", null, 151, true),
+        aloft: hotel("H-226", "Aloft Brussels Schuman", "Brussels", null, 164, false),
+        silk: hotel("H-231", "Silken Berlaymont", "Brussels", null, 186, true),
+        ibis: hotel("H-238", "ibis Brussels City Centre", "Brussels", null, 119, false),
+        sofi: hotel("H-240", "Sofitel Le Louise", "Brussels", null, 238, false),
+        moto: hotel("H-244", "Motel One Brussels", "Brussels", null, 109, false),
+        cath: hotel("H-310", "Hôtel Cathédrale", "Strasbourg", "AGR-2023-19", 137, false),
+        hanno: hotel("H-318", "Hôtel Hannong", "Strasbourg", null, 146, true),
+    };
+    const people = [
+        ["V-1104", "Aino Laaksonen", "EU Affairs"],
+        ["V-1131", "Juhani Koskela", "EU Affairs"],
+        ["V-1178", "Riikka Salminen", "Environment"],
+        ["V-1206", "Petri Hautala", "Transport"],
+        ["V-1249", "Sanna Virtaniemi", "Legal"],
+        ["V-1283", "Mikael Öhman", "Fisheries"],
+        ["V-1310", "Outi Rantanen", "Transport"],
+        ["V-1355", "Ville Jokinen", "Climate"],
+        ["V-1402", "Kaisa Nurmi", "Budget"],
+    ].map(([id, name, department]) => ({ id, name, department }));
+
+    // year, month, day of check-in, nights, hotel, person, extra on the rate, status (c = cancelled, n = no-show)
+    const rows = [
+        [2024, 12, 9, 2, "thon", 0, 0],
+        [2024, 12, 16, 3, "aloft", 3, 0],
+        [2025, 1, 13, 2, "thon", 0, 0],
+        [2025, 1, 14, 1, "ibis", 6, 0],
+        [2025, 1, 20, 3, "aloft", 2, -8],
+        [2025, 1, 27, 2, "reni", 1, 0],
+        [2025, 1, 28, 2, "thon", 4, 0],
+        [2025, 2, 3, 4, "first", 5, 0],
+        [2025, 2, 5, 2, "thon", 0, 0],
+        [2025, 2, 10, 2, "marV", 8, 0],
+        [2025, 2, 11, 1, "cath", 1, 0],
+        [2025, 2, 17, 3, "aloft", 3, 12],
+        [2025, 2, 24, 2, "thon", 2, 0, "c"],
+        [2025, 2, 25, 2, "silk", 2, 0],
+        [2025, 3, 3, 1, "thon", 7, 0],
+        [2025, 3, 4, 3, "first", 5, 0],
+        [2025, 3, 10, 2, "reni", 0, 0],
+        [2025, 3, 11, 2, "cath", 4, 0],
+        [2025, 3, 17, 5, "marV", 6, 0],
+        [2025, 3, 19, 2, "silk", 1, 25],
+        [2025, 3, 24, 2, "thon", 0, 0],
+        [2025, 4, 1, 2, "aloft", 7, 0],
+        [2025, 4, 7, 3, "thon", 4, 0],
+        [2025, 4, 8, 1, "ibis", 8, 0],
+        [2025, 4, 14, 2, "marV", 1, 0],
+        [2025, 4, 28, 2, "first", 5, 0],
+        [2025, 5, 5, 2, "thon", 0, 0],
+        [2025, 5, 6, 3, "aloft", 2, 6],
+        [2025, 5, 12, 2, "reni", 3, 0],
+        [2025, 5, 13, 1, "sofi", 0, 0],
+        [2025, 5, 19, 4, "silk", 6, 0],
+        [2025, 5, 20, 2, "hanno", 1, 0],
+        [2025, 5, 26, 2, "marV", 8, 0, "n"],
+        [2025, 6, 2, 2, "thon", 7, 0],
+        [2025, 6, 3, 4, "aloft", 3, 18],
+        [2025, 6, 10, 2, "reni", 4, 0],
+        [2025, 6, 11, 2, "moto", 5, 0],
+        [2025, 6, 16, 3, "thon", 0, 0],
+        [2025, 6, 17, 2, "cath", 1, 0],
+        [2025, 6, 23, 3, "first", 5, 0],
+        [2025, 6, 24, 2, "marV", 2, 0],
+        [2025, 7, 1, 2, "thon", 1, 0],
+        [2025, 7, 7, 1, "ibis", 6, 0],
+        [2025, 7, 8, 3, "sofi", 0, 40, "c"],
+        [2025, 8, 26, 2, "marV", 3, 0],
+        [2025, 9, 1, 2, "thon", 0, 0],
+        [2025, 9, 2, 4, "aloft", 7, 0],
+        [2025, 9, 9, 2, "hanno", 4, 0],
+        [2025, 9, 15, 3, "reni", 2, 0],
+        [2025, 9, 16, 2, "silk", 8, 0],
+        [2025, 9, 22, 5, "first", 5, 0],
+        [2025, 9, 29, 1, "moto", 6, 0],
+        [2025, 10, 6, 2, "thon", 0, 0],
+        [2025, 10, 7, 2, "aloft", 1, 21],
+        [2025, 10, 13, 3, "marV", 4, 0],
+        [2025, 10, 14, 2, "sofi", 0, 0],
+        [2025, 10, 20, 2, "cath", 1, 0],
+        [2025, 10, 27, 3, "thon", 3, 0],
+        [2025, 11, 3, 2, "silk", 6, 0],
+        [2025, 11, 4, 2, "reni", 2, 0],
+        [2025, 11, 10, 4, "thon", 7, 0],
+        [2025, 11, 12, 2, "ibis", 8, 0],
+        [2025, 11, 17, 3, "first", 5, 0, "c"],
+        [2025, 11, 18, 2, "aloft", 5, 0],
+        [2025, 11, 24, 2, "hanno", 4, 0],
+        [2025, 12, 1, 2, "thon", 0, 0],
+        [2025, 12, 2, 3, "aloft", 3, 9],
+        [2025, 12, 8, 3, "marV", 2, 0],
+        [2025, 12, 15, 2, "reni", 1, 0],
+        [2025, 12, 16, 3, "first", 5, 0],
+        [2026, 1, 7, 2, "thon", 0, 0],
+        [2026, 1, 12, 3, "aloft", 7, 0],
+    ];
+    const two = n => (n < 10 ? "0" : "") + n;
+    const stays = rows.map(([year, month, day, nights, key, person, extra, status], i) => {
+        const h = hotels[key];
+        return {
+            id: "HB-" + (70211 + i * 13),
+            traveller: people[person],
+            hotel: { id: h.id, name: h.name, city: h.city, agreementId: h.agreementId },
+            checkIn: year + "-" + two(month) + "-" + two(day),
+            checkOut: year + "-" + two(month) + "-" + two(day + nights),
+            nights,
+            ratePerNight: h.rate + extra,
+            breakfastIncluded: h.breakfast,
+            status: status === "c" ? "cancelled" : status === "n" ? "no_show" : "completed",
+        };
+    });
+
+    return {
+        listHotelStays({ checkInFrom, checkInTo, city }) {
+            return {
+                stays: stays.filter(s => s.checkIn >= checkInFrom && s.checkIn <= checkInTo
+                    && (!city || s.hotel.city.toLowerCase() === city.trim().toLowerCase())),
+            };
+        },
+    };
+}

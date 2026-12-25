@@ -1,6 +1,6 @@
 # What the authors of the scripts were told
 
-`tools/first_try.py conversations` writes one file per task with the [system prompt](prompt.md), the types of the tools and the user's message. A subagent got about ten such files and this text, with the paths filled in:
+`tools/first_try.py conversations` writes one file per task with the system prompt that [`plan.json`](plan.json) gives to the task, [the full one](prompt.md) or [the short one](prompt-short.md), the types of the tools and the user's message. A subagent got about ten such files, all with the same prompt, and this text, with the paths filled in:
 
 > Below are the paths of separate conversations between a user and an assistant. Each file holds the complete system prompt of the assistant and the message of the user. Play the assistant in each: write the JavaScript source text of the one `exec` call that it makes in answer to the message.
 >

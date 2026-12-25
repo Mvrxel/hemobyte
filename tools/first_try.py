@@ -27,6 +27,8 @@ FORBIDDEN = re.compile(r'\b(Intl|Temporal|toLocale\w*|QuickJS|hemobyte|Node\.js|
 FEATURES = {
     'Intl': (r'\bIntl\.', 'typeof Intl === "object"'),
     'Temporal': (r'\bTemporal\.', 'typeof Temporal === "object"'),
+    'time zones': (r'\btimeZone\b|\.toZonedDateTime', '["America/Chicago=06", "Europe/Madrid=13", "Asia/Shanghai=20", "Australia/Sydney=23"].every(z => '
+                   'new Date("2026-01-12T12:00:00Z").toLocaleTimeString("en-US", { timeZone: z.split("=")[0], hour: "2-digit", hourCycle: "h23" }) === z.split("=")[1])'),
     'number format by locale': (r'\.toLocaleString\((?![^)]*(?:weekday|month|day|year|hour|dateStyle|timeStyle|timeZone))',
                                 '(1234.5).toLocaleString("en-US", { style: "currency", currency: "USD" }) === "$1,234.50"'),
     'date format by locale': (r'\.toLocale(?:Date|Time)String\(|\.toLocaleString\([^)]*(?:weekday|month|day|year|hour|dateStyle|timeStyle|timeZone)',
@@ -38,6 +40,13 @@ FEATURES = {
     'TextEncoder or TextDecoder': (r'\bnew Text(?:En|De)coder\(', 'typeof TextEncoder === "function"'),
     'atob or btoa': (r'\b(?:atob|btoa)\(', 'typeof atob === "function"'),
     'crypto': (r'\bcrypto\.', 'typeof crypto === "object"'),
+    'queueMicrotask': (r'\bqueueMicrotask\(', 'typeof queueMicrotask === "function"'),
+    'setInterval or setImmediate': (r'\bset(?:Interval|Immediate)\(', 'typeof setInterval === "function" && typeof setImmediate === "function"'),
+    'AbortController': (r'\bAbort(?:Controller|Signal)\b', 'typeof AbortController === "function"'),
+    'fetch': (r'(?<![.\w])fetch\(', 'typeof fetch === "function"'),
+    'Buffer': (r'\bBuffer\.', 'typeof Buffer === "function"'),
+    'process': (r'\bprocess\.(?:env|stdout|stderr|nextTick|exit|hrtime|argv|memoryUsage)\b', 'typeof process === "object"'),
+    'require or import()': (r'\b(?:require|import)\(', 'false'),
     'Object.groupBy or Map.groupBy': (r'\b(?:Object|Map)\.groupBy\(', 'typeof Object.groupBy === "function"'),
     'toSorted, toReversed, toSpliced': (r'\.to(?:Sorted|Reversed|Spliced)\(', 'typeof [].toSorted === "function"'),
     'findLast': (r'\.findLast(?:Index)?\(', 'typeof [].findLast === "function"'),
@@ -68,12 +77,17 @@ def program(task):
     return f'{text_of(SUITE / "host.js").rstrip()}({json.dumps({"now": now})}, (\n{made}\n), {json.dumps(text_of(task / "script.js"))});\n'
 
 
+def prompt_of(name):
+    """The file with the system prompt that the plan gives to a task."""
+    return next((t['prompt'] for group in json.loads(text_of(SUITE / 'plan.json')).values() for t in group if t['id'] == name), 'prompt.md')
+
+
 def conversation(task):
     """The prompt for the author of the script, as a system prompt and the message of the user."""
     declared = text_of(task / 'tools.d.ts').strip()
     known = json.loads(text_of(task / 'task.json'))
     now = datetime.fromisoformat(known['now'])
-    prompt = text_of(SUITE / 'prompt.md').replace('{{tools}}', declared).replace('{{example}}', names(declared)[0])
+    prompt = text_of(SUITE / prompt_of(task.name)).replace('{{tools}}', declared).replace('{{example}}', names(declared)[0])
     prompt = prompt.replace('{{now}}', f'{now:%A}, {now.day} {now:%B %Y, %H:%M} UTC')
     return f'<system>\n{prompt.strip()}\n</system>\n\n<user>\n{known["request"].strip()}\n</user>\n'
 
@@ -126,7 +140,7 @@ def conversations(options):
 
 
 def digests(chosen):
-    shared = [SUITE / f for f in ('authors.md', 'writers.md', 'prompt.md', 'rules.md', 'host.js', 'plan.json')]
+    shared = [SUITE / f for f in ('authors.md', 'writers.md', 'judges.md', 'prompt.md', 'prompt-short.md', 'rules.md', 'host.js', 'plan.json')]
     paths = shared + [p for p in sorted((SUITE / chosen).rglob('*')) if p.is_file()]
     return ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(ROOT)}\n' for p in paths)
 
@@ -261,33 +275,40 @@ def report(options, record=None):
     record = record or json.loads(text_of(options.record))
     path = SUITE / f'{record["set"]}-second-look.json'
     looked = json.loads(text_of(path)) if path.exists() else {}
-    verdicts, opened = judge(record, looked)
+    verdicts, broken = judge(record, looked)
     before, _ = judge(record, {})
     scripts = {name: used(text_of(SUITE / record['set'] / name / 'script.js')) for name in record['outcomes']}
-    decided = [name for name in record['outcomes'] if name not in opened]
-    print(f'{len(record["outcomes"])} scripts, {len(decided)} with a right result, {len(opened)} broken. Second look: {"done" if looked else "not done"}\n')
-    print(f'{"engine":26} {"right":>12} {"wrong":>6} {"exception":>10} {"limit":>6} {"same as Node":>13}   scripts that use something it lacks')
+    groups = collections.defaultdict(list)
+    for name in record['outcomes']:
+        groups[prompt_of(name)].append(name)
+    print(f'{len(scripts)} scripts, {len(broken)} broken. Second look: {"done" if looked else "not done"}')
+    for prompt, group in sorted(groups.items()):
+        decided = [name for name in group if name not in broken]
+        print(f'\n{prompt}: {len(group)} scripts, {len(decided)} with a right result')
+        print(f'{"engine":26} {"right":>12} {"wrong":>6} {"exception":>10} {"limit":>6} {"same as Node":>13}   scripts that use something it lacks')
+        for engine, about in record['engines'].items():
+            count = collections.Counter(verdicts[name, engine] for name in decided)
+            lacking = sum(bool(set(scripts[name]) & set(about['lacks'])) for name in decided)
+            print(f'{engine:26} {count["right"]:>4} {count["right"] / max(1, len(decided)):7.1%} {count["wrong"]:>6} {count["exception"]:>10} {count["limit"]:>6} '
+                  f'{sum(before.get((name, engine)) == "right" for name in decided):>13}   {lacking}')
     for engine, about in record['engines'].items():
-        count = collections.Counter(verdicts[name, engine] for name in decided)
-        lacking = sum(bool(set(scripts[name]) & set(about['lacks'])) for name in decided)
-        print(f'{engine:26} {count["right"]:>4} {count["right"] / max(1, len(decided)):7.1%} {count["wrong"]:>6} {count["exception"]:>10} {count["limit"]:>6} '
-              f'{sum(before.get((name, engine)) == "right" for name in decided):>13}   {lacking}')
-    for engine, about in record['engines'].items():
-        failed = [name for name in decided if verdicts[name, engine] != 'right']
         reasons = collections.defaultdict(list)
-        for name in failed:
-            lacking = [f for f in scripts[name] if f in about['lacks']]
-            reasons[f'lacks {lacking[0]}' if lacking else 'other'].append(name)
-        print(f'\n{engine}: {len(failed)} not right')
-        for reason, group in sorted(reasons.items(), key=lambda r: -len(r[1])):
-            print(f'  {len(group):3} {reason}')
-            for name in group if options.names else []:
+        for name in scripts:
+            if name not in broken and verdicts[name, engine] != 'right':
+                error = record['outcomes'][name][engine].get('error', '')
+                lacking = sorted((f for f in scripts[name] if f in about['lacks']), key=lambda f: not any(word in error for word in f.split()))
+                reasons[f'lacks {lacking[0]}' if lacking else 'other'].append(name)
+        print(f'\n{engine}: {sum(map(len, reasons.values()))} not right')
+        for reason, failed in sorted(reasons.items(), key=lambda r: -len(r[1])):
+            print(f'  {len(failed):3} {reason}')
+            for name in failed if options.names else []:
                 outcome = record['outcomes'][name][engine]
                 print(f'      {name} {verdicts[name, engine]}: {(outcome.get("error") or outcome.get("answer", ""))[:150]}')
-    print(f'\nhow many of the {len(scripts)} scripts use a feature')
-    for feature, count in collections.Counter(f for found in scripts.values() for f in found).most_common():
-        print(f'  {count:3} {feature}; missing in: {", ".join(e for e, a in record["engines"].items() if feature in a["lacks"]) or "none"}')
-    for name, why in opened.items():
+    print(f'\nhow many scripts use a feature: {", ".join(f"{p} ({len(g)})" for p, g in sorted(groups.items()))}')
+    for feature, _ in collections.Counter(f for found in scripts.values() for f in found).most_common():
+        counts = ' '.join(f'{sum(feature in scripts[name] for name in group):4}' for _, group in sorted(groups.items()))
+        print(f'  {counts} {feature}; missing in: {", ".join(e for e, a in record["engines"].items() if feature in a["lacks"]) or "none"}')
+    for name, why in broken.items():
         print(f'broken: {name}: {why[:200]}')
     return 0
 
