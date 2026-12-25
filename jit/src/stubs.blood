@@ -1,0 +1,216 @@
+/// The machine code that all units share: the way in from Blood, the way out, and the way from one unit to the next.
+/// Between instructions every VM register is in vm.stack, as the interpreter would leave it, so any instruction can be
+/// the last one that machine code runs. Machine code calls no Blood: a trap below it could not be caught.
+namespace jit
+
+/// Threads can share it: code never changes once it can run, and it writes only to the Vm it was given and its own stack.
+pub shareable extern service Enter {
+    @indirect fn go(fp: u64, mask: u64, cb: |std.ffi.Ctx| -> u64, ctx: std.ffi.Ctx) -> u64
+}
+
+// What these registers hold while machine code runs. rax, rcx, rdx, xmm0 and xmm1 are scratch, the rest cache values.
+const W: u8 = 3u8          // rbx: address of the frame's r0
+const FUEL: u8 = 5u8       // rbp: the steps borrowed from vm.fuel
+const TAG: u8 = 11u8       // r11: the tag of an int32, which is also the first value that is not a double
+const VM: u8 = 12u8        // r12
+const OBJS: u8 = 13u8      // r13: vm.heap.objs, which cannot grow meanwhile
+const FRAME: u8 = 14u8     // r14: the last frame. vm.frames.len() is stale until the way out
+const LIMIT: u8 = 15u8     // r15: a call whose arguments would end above it is left to drive
+
+// Machine code returns a pc with one of these added.
+const KIND: u32 = 0xe000_0000u32
+const STOP: u32 = 0u32                  // drive finishes this instruction, as after hb.window
+const RESUME: u32 = 0x2000_0000u32      // go on at this instruction, which has no machine code yet
+const COLD: u32 = 0x4000_0000u32        // nothing ran: nobody has asked for machine code of this function often enough
+const CALLEE: u32 = 0x6000_0000u32      // this Call's callee has no machine code
+const MISS: u32 = 0x8000_0000u32        // nothing ran: there is no machine code after the last frame's pc, or no room for frames
+
+/// How far one stay in machine code can go up vm.stack. A frame takes at least one slot, so this also bounds the frames
+/// it can push and the return addresses on the machine's stack.
+const CLIMB: u64 = 8192
+
+@derive(Copy)
+struct Stubs { enter: u64, out: u64, leave: u64, views: ViewCode = ViewCode {}, text: TextCode = TextCode {}, names: NameCode = NameCode {} }
+
+@inline fn field(base: u8, offset: u32) -> At { At { base, disp: offset.to_i32() } }
+
+/// `at` is where this code will be and `base` the start of the arena, which offsets in Native.resume count from.
+fn stubs(l: Layout, base: u64, at: u64) -> (Asm, Stubs) {
+    assert l.frame_size == 32u32
+    let saved = [RBX, RBP, R12, R13, R14, R15]
+    let a = Asm {}
+
+    // Go on at instruction eax of the running function, in whatever unit has it.
+    let out = a.label()
+    let cold = a.label()
+    a.load(false, RCX, field(FRAME, l.frame_code))
+    a.imul_imm(true, RCX, RCX, l.native_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_natives + l.vec_ptr)))
+    a.alu(true, CMP, RAX, .M(field(RCX, l.native_resume + l.vec_len)))        // a caller may never have had a table
+    a.jcc(IF_AE, cold)
+    a.load(true, RCX, field(RCX, l.native_resume + l.vec_ptr))
+    a.load(false, RCX, At { base: RCX, index: RAX, scale: 2u8 })
+    a.alu_imm(false, CMP, .R(RCX), PAGE.to_i32())       // below, it counts how often this was missing
+    a.jcc(IF_B, cold)
+    a.imm(RDX, base)
+    a.alu(true, ADD, RCX, .R(RDX))
+    a.jmp_to(.R(RCX))
+    a.bind(cold)
+    a.alu_imm(false, OR, .R(RAX), RESUME.to_i32())
+
+    // The way out, with the result in eax. Of the return addresses that calls left on the stack, use up the one that
+    // enter left if it is the only one: the processor predicts a return best where every call got one.
+    let deep = a.label()
+    let last = a.label()
+    a.bind(out)
+    a.load(true, RCX, field(VM, l.vm_fuel))
+    a.alu(true, ADD, RCX, .R(FUEL))
+    a.store(true, field(VM, l.vm_fuel), RCX)
+    a.mov(true, RCX, FRAME)
+    a.alu(true, SUB, RCX, .M(field(VM, l.vm_frames + l.vec_ptr)))
+    a.shift_imm(true, SHR, RCX, 5u8)
+    a.alu_imm(true, ADD, .R(RCX), 1i32)
+    a.store(true, field(VM, l.vm_frames + l.vec_len), RCX)
+    a.lea(RCX, field(RSP, 8u32))
+    a.alu(true, CMP, RCX, .M(field(VM, l.vm_native)))
+    a.jcc(IF_NE, deep)
+    a.imm(TAG, 0u64)
+    a.ret()
+    a.bind(deep)
+    a.load(true, RSP, field(VM, l.vm_native))
+    a.bind(last)
+    for i in 0u64..6u64 { a.pop(saved[5u64 - i]) }
+    a.ret()
+
+    // enter(mask, callback, context). The callback never runs. Its context starts with the Vm's address. This runs at each
+    // instruction that drive has finished, so it looks for the unit itself, before it saves anything.
+    let enter = at + a.bytes.len()
+    let miss = a.label()
+    let cold = a.label()
+    a.load(true, R8, field(RDX, 0u32))
+    a.load(true, RAX, field(R8, l.vm_frames + l.vec_len))
+    a.load(true, RCX, field(R8, l.vm_frames + l.vec_cap))
+    a.alu(true, SUB, RCX, .R(RAX))
+    a.alu_imm(true, CMP, .R(RCX), CLIMB.to_i32())
+    a.jcc(IF_LE, miss)
+    a.shift_imm(true, SHL, RAX, 5u8)
+    a.load(true, R10, field(R8, l.vm_frames + l.vec_ptr))
+    a.lea(R10, At { base: R10, index: RAX, disp: -32i32 })
+    // Machine code looks up what it calls in this table, so it must have every function.
+    a.load(true, RCX, field(R8, l.vm_codes + l.vec_len))
+    a.alu(true, CMP, RCX, .M(field(R8, l.vm_natives + l.vec_len)))
+    a.jcc(IF_A, miss)
+    a.load(false, RCX, field(R10, l.frame_code))
+    a.imul_imm(true, RCX, RCX, l.native_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(R8, l.vm_natives + l.vec_ptr)))
+    a.load(false, RAX, field(R10, l.frame_pc))
+    a.alu_imm(false, ADD, .R(RAX), 1i32)
+    a.alu(true, CMP, RAX, .M(field(RCX, l.native_resume + l.vec_len)))
+    a.jcc(IF_AE, cold)
+    a.load(true, RCX, field(RCX, l.native_resume + l.vec_ptr))
+    a.load(false, RCX, At { base: RCX, index: RAX, scale: 2u8 })
+    let none = a.label()
+    a.alu_imm(false, CMP, .R(RCX), PAGE.to_i32())
+    a.jcc(IF_B, none)
+    a.imm(R9, base)
+    a.alu(true, ADD, R9, .R(RCX))
+
+    for r in saved { a.push(r) }
+    a.mov(true, VM, R8)
+    a.mov(true, FRAME, R10)
+    a.store(true, field(VM, l.vm_native), RSP)
+    // Borrow the steps up to the next poll.
+    a.load(true, RAX, field(VM, l.vm_fuel))
+    a.mov(true, FUEL, RAX)
+    a.alu(true, AND, FUEL, .R(RDI))
+    a.alu(true, SUB, RAX, .R(FUEL))
+    a.store(true, field(VM, l.vm_fuel), RAX)
+    a.load(true, OBJS, field(VM, l.vm_objs + l.vec_ptr))
+    a.load(true, RDX, field(VM, l.vm_stack + l.vec_ptr))
+    a.load(false, RAX, field(FRAME, l.frame_base))
+    a.lea(W, At { base: RDX, index: RAX, scale: 3u8 })
+    a.load(true, RAX, field(VM, l.vm_stack + l.vec_len))
+    a.lea(LIMIT, At { base: RDX, index: RAX, scale: 3u8, disp: -(hb.WINDOW.to_i32() * 16i32) })
+    limit(mut a)
+    a.imm(TAG, hb.TAG_INT << 48u64)
+    a.call_to(.R(R9))
+
+    // A frame returns here to one that this stay did not call it from. The value is in rax and the frame is popped. Give
+    // the value to the Call that the caller's pc names and go on after it. Or `out` returned here, which clears r11.
+    let bottom = a.label()
+    a.bind(bottom)
+    a.test(true, TAG, TAG)
+    a.jcc(IF_E, last)
+    a.load(false, RCX, field(FRAME, l.frame_code))
+    a.imul_imm(true, RCX, RCX, l.code_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_codes + l.vec_ptr)))
+    a.load(true, RCX, field(RCX, l.code_ins + l.vec_ptr))
+    a.load(false, RDX, field(FRAME, l.frame_pc))
+    a.load_byte(RCX, At { base: RCX, index: RDX, scale: 3u8, disp: l.ins_a.to_i32() })
+    a.load(false, W, field(FRAME, l.frame_base))
+    a.shift_imm(true, SHL, W, 3u8)
+    a.alu(true, ADD, W, .M(field(VM, l.vm_stack + l.vec_ptr)))
+    a.store(true, At { base: W, index: RCX, scale: 3u8 }, RAX)
+    limit(mut a)
+    a.lea(RAX, At { base: RDX, disp: 1i32 })
+    let leave = a.outside(at)
+    a.call(leave)
+    a.jmp(bottom)
+    // Here rax is still the instruction to go on at.
+    a.bind(none)
+    a.alu_imm(false, CMP, .R(RCX), ALWAYS.to_i32())
+    a.jcc(IF_NE, miss)
+    a.ret()
+    a.bind(cold)
+    a.alu_imm(false, CMP, .M(field(RCX, l.native_heat)), 1i32)
+    a.jcc(IF_BE, miss)
+    a.alu_imm(false, SUB, .M(field(RCX, l.native_heat)), 1i32)
+    a.imm(RAX, COLD.to_u64())
+    a.ret()
+    a.bind(miss)
+    a.imm(RAX, MISS.to_u64())
+    a.ret()
+
+    let views = view_code(mut a, l, at)
+    let text = text_code(mut a, l, at)
+    let names = name_code(mut a, l, at)
+
+    // They fill whole pages, so that they are where `at` says.
+    while a.bytes.len() % PAGE != 0u64 { a.bytes.push(0xccu8) }
+    a.link(at)
+    let out = at + a.labels[out.to_u64()]
+    (move a, Stubs { enter, out, leave: at, views, text, names })
+}
+
+/// Lower LIMIT to CLIMB slots above W if it is higher. A stay that returned far down its stack must not climb back all
+/// the way, since every step up takes 8 bytes of the machine's stack. Uses rax.
+fn limit(mut a: Asm) {
+    let near = a.label()
+    a.lea(RAX, At { base: W, disp: CLIMB.to_i32() * 8i32 })
+    a.alu(true, CMP, LIMIT, .R(RAX))
+    a.jcc(IF_BE, near)
+    a.mov(true, LIMIT, RAX)
+    a.bind(near)
+}
+
+/// A Vm that was built at compile time shares its tables with a constant until Blood first writes to each. Machine code
+/// writes to these without asking, so make Blood copy them first. Once copied, a table stays the Vm's own.
+@inline(never)
+fn own_tables(mut vm: hb.Vm) {
+    own(mut vm.stack)
+    own(mut vm.heap.cells)
+    own(mut vm.sites)
+    own(mut vm.heap.strs)
+    own(mut vm.heap.marks.strs.state)
+    if vm.heap.objs.len() != 0u64 { vm.heap.objs[0u64].flags = vm.heap.objs[0u64].flags }
+    if vm.heap.arrays.len() != 0u64 { vm.heap.arrays[0u64].reserve(0u64) }
+}
+@inline(never)
+fn own<T: Copy>(mut v: Vec<T>) { if v.len() != 0u64 { let x = v[0u64]; v[0u64] = x } }
+
+/// Run machine code from the instruction after the last frame's pc, for as many steps as vm.fuel & mask.
+@inline
+fn go(mut vm: hb.Vm, enter: u64, mask: u64) -> u32 needs { Enter } {
+    // Capturing the Vm by mut both passes its address and says that the call can change all of it.
+    Enter.go(enter, mask, |_c: std.ffi.Ctx| -> u64 { vm.fuel = 0u64; 0u64 }, std.ffi.Ctx.null()).to_u32()
+}

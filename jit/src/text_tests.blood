@@ -1,0 +1,61 @@
+namespace jit
+
+test "strings match the interpreter in every way that machine code reads them" (seed: u64) {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let t = std.tape.fresh(seed)
+        // Few different strings, so that many are equal, made in ways that give flat ones, ropes, wide ones and shared ones.
+        let list = ""
+        for _k in 0u64..14u64 {
+            let part = ["a", "ab", "\\u0100", "\\xff", "length", "0", ""][t.pick(7u64)]
+            let n = [0u64, 1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 40u64, 400u64][t.pick(9u64)]
+            let end = ["", "a", "b", "\\u0100", "\\u0200"][t.pick(5u64)]
+            let front = ["", "a", "\\u0100"][t.pick(3u64)]
+            list.push(["'$front' + '$part'.repeat($n) + '$end'", "('$front' + '$part'.repeat($n)).concat('$end')", "'$part$end'", "Object.keys({ '$front$part$end': 1 })[0]", "('$end' + '$part'.repeat($n)).slice(1)"][t.pick(5u64)])
+            list.push(", ")
+        }
+        let src = "var v = [$list 5, 0.5, undefined, null, {}, 10n], n = 0, s = '';
+let last = 0;
+function same(a, b) { var r = 0; if (a === b) r += 1; if (a !== b) r += 2; if (a == b) r += 4; if (!(a == b)) r += 8; r += (a === b ? 16 : 0) + (a != b) * 32 + (a === 'a') * 64; var q = a == b; return q ? r + 128 : r }
+function read(a, k) { last = k; var r = a.length; try { r += ',' + a.charCodeAt(k) + a[k] + a.at + a.charAt(k) } catch (e) { r += e.message } last += r.length; return r + (a[k] === 'a') }
+function run(m) { for (var i = 0; i < v.length; i++) for (var j = 0; j < v.length; j++) { n = (n * 31 + same(v[i], v[j])) % 1000003; if (v[i] == null) continue; s += read(v[i], [j, 6, v[i].length - 1, -1, 0.5, 'a'][(j + m) % 6]) } }
+run(0); ${["", "String.prototype.charCodeAt = function (k) { return k };", "String.prototype.at = 5;", "Object.defineProperty(String.prototype, 'at', { get: function () { return last } });"][t.pick(4u64)]} run(1); throw Error(n + s.slice(-3000) + s.length + last)"
+        for limits in [hb.Limits {}, hb.Limits { steps: t.pick(9000u64) + 1u64 }, hb.Limits { native_depth: t.pick(3u64).to_u32() + 1u32 }] {
+            let (want, _) = provide { Quiet } { outcome(src, limits) }
+            let (got, _) = provide { Native } { outcome(src, limits) }
+            same(src, limits, want, got)
+            assert !want.error.starts_with("SyntaxError")
+        }
+    } }
+}
+
+/// Which of the doublings in `twice` runs out of memory depends on how much garbage there is, and the two do not collect at
+/// the same instructions. With little memory the answer leaves that out, and `twice` takes as many steps either way.
+test "joined strings match the interpreter, also when memory runs out" (seed: u64) {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let t = std.tape.fresh(seed)
+        // Lengths around the longest result that is copied, and strings that are ropes themselves.
+        let list = ""
+        for _k in 0u64..12u64 { list.push("'${["a", "0", "\\u0100", "\\xff"][t.pick(4u64)]}'.repeat(${[0u64, 0u64, 1u64, 2u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64, 400u64][t.pick(11u64)]})${["", " + 'end'", " + 'x'.repeat(70)"][t.pick(3u64)]}, ") }
+        let most = [200u64, 3000u64, 100000u64][t.pick(3u64)]
+        let (step, every, laps) = (t.pick(15u64) + 1u64, t.pick(200u64) + 30u64, t.pick(3u64) * 12000u64 + 900u64)
+        for (others, size, limits) in [("7, undefined", "n + ' ' + s.length", hb.Limits {}), ("7, undefined", "n + ' ' + s.length", hb.Limits { steps: t.pick(60000u64) + 1u64 }), ("'q', 'rs'", "s.length / 2 ** n", hb.Limits { memory_bytes: 1500000u64 + t.pick(1500000u64) })] {
+            let src = "var log = '', n = 0, v = [$list 'z', $others, 'last'], w = v.slice();
+function join(a, b) { return a + b }
+function grow(s, t, n) { for (var i = 0; i < n; i++) s = s + t; return s }
+function first(a, b) { return a }
+function twice(s) { var n = 0; try { for (; n < 99; n++) s = join(s, s) } catch (e) { var size = $size; for (; n < 99; n++) first(s, s); return e.message + size } return s.length }
+function run(m) {
+    for (var i = 0; i < m; i++) {
+        var a = i * $step % 16, b = (i >> 2) * 7 % 16, s = join(w[a], w[b]);
+        w[b] = s.length < $most ? s : v[b];
+        if (i % $every == 0) { var q = n * 31 + s.length + s.charCodeAt(s.length - 1) + s.charCodeAt(9) + (s === join(w[a], v[b])) + (s in { a: 1 }); n = q === q ? q % 1000003 : 0 }
+    }
+}
+try { run($laps); log += n; log += twice('a' + v[1]) + twice(''); log += grow('', 'ab', 90) + grow('x', v[2], 40).length } catch (e) { log += e.message } throw Error(log + n)"
+            let (want, _) = provide { Quiet } { outcome(src, limits) }
+            let (got, _) = provide { Native } { outcome(src, limits) }
+            same(src, limits, want, got)
+            assert want.error.starts_with("Error: ") || limits.steps != 0u64 || limits.memory_bytes != 0u64
+        }
+    } }
+}

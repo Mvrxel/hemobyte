@@ -1,0 +1,72 @@
+/// What the tier relies on in the pinned compiler, tested with the real Vm.
+namespace jit
+
+priv extern service Callback {
+    @indirect fn go(fp: u64, arg: u64, cb: |u64, std.ffi.Ctx| -> u64, ctx: std.ffi.Ctx) -> u64
+}
+priv layer Quiet: hb.Host {
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+}
+
+priv fn install(code: [u8]) -> u64 needs { Memory } {
+    let at = Memory.map(0u64, 4096u64, 3i32, 0x22i32, -1i32, 0i64)
+    assert at != std.u64.MAX
+    let _ = Memory.copy(at, code)
+    assert Memory.protect(at, 4096u64, 5i32) == 0i32
+    at
+}
+
+/// x = cb(arg); while x != 0 { x = cb(x) }; return the last nonzero x. Keeps state in callee-saved registers.
+const CALL_UNTIL_ZERO: [u8; 42] = [
+    0x53u8, 0x55u8, 0x41u8, 0x54u8, 0x48u8, 0x83u8, 0xecu8, 0x10u8   // push rbx; push rbp; push r12; sub rsp, 16
+    0x48u8, 0x89u8, 0xf3u8                                              // mov rbx, rsi
+    0x49u8, 0x89u8, 0xd4u8                                              // mov r12, rdx
+    0x48u8, 0x89u8, 0xfdu8                                              // again: mov rbp, rdi
+    0x4cu8, 0x89u8, 0xe6u8                                              // mov rsi, r12
+    0xffu8, 0xd3u8                                                      // call rbx
+    0x48u8, 0x89u8, 0xc7u8                                              // mov rdi, rax
+    0x48u8, 0x85u8, 0xc0u8                                              // test rax, rax
+    0x75u8, 0xf0u8                                                      // jnz again
+    0x48u8, 0x89u8, 0xe8u8                                              // mov rax, rbp
+    0x48u8, 0x83u8, 0xc4u8, 0x10u8, 0x41u8, 0x5cu8, 0x5du8, 0x5bu8, 0xc3u8   // add rsp, 16; pop r12; pop rbp; pop rbx; ret
+]
+
+priv fn source(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn run(gc_stress: bool) needs { hb.Host, Callback, Memory } {
+    let vm = hb.Vm.new(hb.Limits { memory_bytes: 4194304u64, steps: 100000u64, gc_stress })
+    let _ = vm.eval(source("var log = ''; function step(n) { log += n; if (n === 3) { [1].map(function deep() { throw new RangeError('at ' + n) }) } if (n === 5) for (;;) ; return n + 1 }"), "a.js", false) ?? hb.UNDEF
+    let fp = install(CALL_UNTIL_ZERO)
+    for start in [1u64, 4u64, 1u64] {
+        let stop: Option<hb.EvalError> = .None
+        let frames = vm.frames.len()
+        let roots = vm.roots.len()
+        let last = Callback.go(fp, start, |n: u64, _c: std.ffi.Ctx| -> u64 {
+            match try vm.eval(source("step($n)"), "b.js", false) {
+                .Ok(v) => v.as_int().to_u64()
+                .Err(e) => { stop = .Some(move e); 0u64 }
+            }
+        }, std.ffi.Ctx.null())
+        // The machine code saw the 0 and returned; every table of the Vm is back where it was.
+        assert vm.frames.len() == frames && vm.roots.len() == roots && vm.depth == 0u32 && vm.top == 0u64
+        let .Some(e) = stop else { assert false; return }
+        if start == 1u64 {
+            assert last == 3u64
+            let shown = vm.describe(e)
+            for place in ["RangeError: at 3", "deep (a.js:1:105)", "step (a.js:1:66)", "<eval> (b.js:1:5)"] { assert shown.contains(place) }
+        } else { assert last == 5u64 && e is .Halted(.Steps) }
+    }
+    let v = vm.eval(source("log.length * 100 + step(7)"), "c.js", false) ?? hb.UNDEF
+    assert v.as_int() == 808i32
+}
+
+test "a throw or a halt inside a callback from machine code leaves the Vm usable" {
+    provide { std.Unsafe } { provide { Callback, Memory, Quiet } {
+        run(false)
+        run(true)
+    } }
+}

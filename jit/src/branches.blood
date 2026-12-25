@@ -1,0 +1,336 @@
+/// Truth, equality and the comparisons that give a value. Each looks at what the registers hold while it is compiled to
+/// decide which types come first, and leaves the rest to a cold path that starts from the slots.
+namespace jit
+
+const MISC_HIGH: i32 = -393216     // the upper half of undefined, null and the booleans, 0xfffa0000
+
+@derive(Copy, Eq)
+enum Guess { Int, Double, Obj, Misc, Other }
+/// What r probably holds, or surely when it is known.
+fn Unit.guess(u: Unit, r: u8) -> Guess {
+    let f = u.fact(r)
+    match f.kind { .Int => { return .Int }, .Double => { return .Double }, .Obj => { return .Obj }, _ => {} }
+    let raw = if f.kind == .Known { f.raw } else { u.slots[r.to_u64()].raw }
+    if is_int(raw) { return .Int }
+    if is_double(raw) { return .Double }
+    if raw >> 48u64 == hb.TAG_OBJ { return .Obj }
+    if raw >> 48u64 == hb.TAG_MISC { .Misc } else { .Other }
+}
+/// Where a jump goes when its condition is known.
+fn way(jump: bool, i: hb.Ins, pc: u32) -> u32 { if jump { i.imm.to_u32() } else { pc + 1u32 } }
+
+/// JumpTrue and JumpFalse. Returns the next instruction, None if the cold path takes over.
+fn Unit.truth(mut u: Unit, i: hb.Ins, pc: u32) -> Option<u32> {
+    let want = i.op == .JumpTrue
+    let f = u.fact(i.a)
+    if f.kind == .Known && (f.raw == hb.TRUE.raw || f.raw == hb.FALSE.raw) { return .Some(way((f.raw == hb.TRUE.raw) == want, i, pc)) }
+    let guess = u.guess(i.a)
+    let other = u.later(.Truth { pc, always: !(guess is .Int | .Obj | .Misc) })
+    match guess {
+        .Int => {
+            let m = u.int(.R(i.a), NONE, other)
+            u.a.test(false, m, m)
+            u.branch(if want { IF_NE } else { IF_E }, i.imm.to_u32())
+        }
+        .Obj => {
+            // Of all objects, only one that is callable can be false.
+            let odd = u.later(.Exit(STOP | pc))
+            let m = u.object(i.a, other)
+            u.header(m)
+            u.a.cmp8(part(u.l.obj_class), u.l.class_function)
+            u.a.jcc(IF_E, odd)
+            return .Some(way(want, i, pc))
+        }
+        .Misc => {
+            u.a.alu_imm(false, CMP, .M(slot_high(i.a)), MISC_HIGH)
+            u.a.jcc(IF_NE, other)
+            u.a.alu_imm(false, CMP, .M(slot(i.a)), hb.TRUE.id().to_i32())
+            u.branch(if want { IF_E } else { IF_NE }, i.imm.to_u32())
+        }
+        _ => { u.a.jmp(other); return .None }
+    }
+    .Some(pc + 1u32)
+}
+fn Unit.cold_truth(mut u: Unit, pc: u32, always: bool) {
+    let i = u.f.ins[pc.to_u64()]
+    let want = i.op == .JumpTrue
+    let odd = u.later(.Exit(STOP | pc))
+    let yes = u.a.label()
+    let no = u.a.label()
+    let misc = u.a.label()
+    let number = u.a.label()
+    let double = u.a.label()
+    let text = u.a.label()
+    u.a.load(true, RAX, slot(i.a))
+    u.a.mov(true, RCX, RAX)
+    u.a.shift_imm(true, SHR, RCX, 48u8)
+    u.a.alu_imm(false, CMP, .R(RCX), hb.TAG_MISC.to_i32())
+    u.a.jcc(IF_E, misc)
+    u.a.jcc(IF_B, number)
+    u.a.alu_imm(false, CMP, .R(RCX), hb.TAG_STR.to_i32())
+    u.a.jcc(IF_E, text)
+    u.a.alu_imm(false, CMP, .R(RCX), hb.TAG_BIG.to_i32())
+    u.a.jcc(IF_E, odd)
+    u.a.alu_imm(false, CMP, .R(RCX), hb.TAG_OBJ.to_i32())
+    u.a.jcc(IF_NE, yes)
+    u.a.mov(false, RDX, RAX)
+    u.header(RDX)
+    u.a.cmp8(part(u.l.obj_class), u.l.class_function)
+    u.a.jcc(IF_E, odd)
+    u.a.bind(yes)
+    u.leave(way(want, i, pc), always)
+    u.a.bind(misc)
+    u.a.alu_imm(false, CMP, .R(RAX), hb.TRUE.id().to_i32())
+    u.a.jcc(IF_E, yes)
+    u.a.bind(no)
+    u.leave(way(!want, i, pc), always)
+    u.a.bind(text)
+    u.a.mov(false, RDX, RAX)
+    u.a.str_at(u.l, RDX)
+    u.a.alu_imm(false, CMP, .M(field(RDX, u.l.str_len)), 0i32)
+    u.a.jcc(IF_NE, yes)
+    u.a.jmp(no)
+    u.a.bind(number)
+    u.a.alu_imm(false, CMP, .R(RCX), hb.TAG_INT.to_i32())
+    u.a.jcc(IF_NE, double)
+    u.a.test(false, RAX, RAX)
+    u.a.jcc(IF_NE, yes)
+    u.a.jmp(no)
+    u.a.bind(double)
+    u.a.to_x(0u8, RAX)
+    u.a.imm(RAX, 0u64)
+    u.a.int_to_x(false, 1u8, RAX)
+    u.a.ucomisd(0u8, .R(1u8))
+    u.a.jcc(IF_P, no)
+    u.a.jcc(IF_NE, yes)
+    u.a.jmp(no)
+}
+
+/// Compare so that IF_BE holds if r is undefined or null.
+fn Unit.empty(mut u: Unit, r: u8) {
+    u.a.load(true, RAX, slot(r))
+    u.a.imm(RCX, hb.UNDEF.raw)
+    u.a.alu(true, SUB, RAX, .R(RCX))
+    u.a.alu_imm(true, CMP, .R(RAX), 1i32)
+}
+fn Unit.nullish(mut u: Unit, i: hb.Ins, pc: u32) {
+    if u.fact(i.a).kind is .Int | .Double | .Obj { return }
+    u.empty(i.a)
+    u.branch(IF_BE, i.imm.to_u32())
+}
+fn Unit.coercible(mut u: Unit, i: hb.Ins, pc: u32) {
+    if u.fact(i.a).kind is .Int | .Double | .Obj { return }
+    let early = u.later(.Exit(STOP | pc))
+    u.empty(i.a)
+    u.a.jcc(IF_BE, early)
+}
+fn Unit.defined(mut u: Unit, i: hb.Ins, pc: u32) {
+    u.a.imm(RAX, hb.UNDEF.raw)
+    u.a.alu(true, CMP, RAX, .M(slot(i.a)))
+    u.branch(IF_NE, i.imm.to_u32())
+}
+
+/// Go to `empty` if r is undefined or null, and on if r == null is false. A callable can be loosely equal to null, so
+/// drive decides about one.
+fn Unit.is_nullish(mut u: Unit, r: u8, empty: u32, pc: u32) {
+    let odd = u.later(.Exit(STOP | pc))
+    let no = u.a.label()
+    u.empty(r)
+    u.a.jcc(IF_BE, empty)
+    u.a.alu_imm(false, CMP, .M(slot_high(r)), OBJ_HIGH)
+    u.a.jcc(IF_NE, no)
+    u.a.load(false, RDX, slot(r))
+    u.header(RDX)
+    u.a.cmp8(part(u.l.obj_class), u.l.class_function)
+    u.a.jcc(IF_E, odd)
+    u.a.bind(no)
+}
+/// SEq and SNe. Returns false if it could not go on.
+fn Unit.equal_value(mut u: Unit, i: hb.Ins, pc: u32) -> bool {
+    let sense = i.op == .SEq
+    let equal = if sense { IF_E } else { IF_NE }
+    let other = u.later(.Exit(STOP | pc))
+    for (k, r) in [(i.c, i.b), (i.b, i.c)] {
+        let f = u.fact(k)
+        if f.kind != .Known || !(f.raw == hb.UNDEF.raw || f.raw == hb.NULL.raw) { continue }
+        u.a.imm(RAX, f.raw)
+        u.a.alu(true, CMP, RAX, .M(slot(r)))
+        u.bool_result(equal, i.a)
+        return true
+    }
+    match (u.guess(i.b), u.guess(i.c)) {
+        (.Int, .Int) => {
+            let p = u.int(u.arg(i.b), RCX, other)
+            let q = u.int(u.arg(i.c), RDX, other)
+            u.a.alu(false, CMP, p, .R(q))
+        }
+        (.Obj, .Obj) => {
+            let p = u.object(i.b, other)
+            let q = u.object(i.c, other)
+            u.a.alu(false, CMP, p, .R(q))
+        }
+        _ => {
+            if !u.is_text(i.b) && !u.is_text(i.c) { u.stop(STOP | pc, pc); return false }
+            let yes = u.a.label()
+            let done = u.a.label()
+            u.same_text(i.b, i.c, yes, other)
+            u.a.imm(RAX, hb.Value.bool(!sense).raw)
+            u.a.jmp(done)
+            u.a.bind(yes)
+            u.a.imm(RAX, hb.Value.bool(sense).raw)
+            u.a.bind(done)
+            u.any_result(i.a)
+            return true
+        }
+    }
+    u.bool_result(equal, i.a)
+    true
+}
+
+/// JumpEq and JumpSEq.
+fn Unit.equality(mut u: Unit, i: hb.Ins, pc: u32) -> Option<u32> {
+    let sense = i.c != 0u8
+    let equal = if sense { IF_E } else { IF_NE }
+    for (k, r) in [(i.b, i.a), (i.a, i.b)] {
+        let f = u.fact(k)
+        if f.kind != .Known || !(f.raw == hb.UNDEF.raw || f.raw == hb.NULL.raw) { continue }
+        if i.op == .JumpSEq {
+            u.a.imm(RAX, f.raw)
+            u.a.alu(true, CMP, RAX, .M(slot(r)))
+            u.branch(equal, i.imm.to_u32())
+            return .Some(pc + 1u32)
+        }
+        let empty = u.a.label()
+        u.is_nullish(r, empty, pc)
+        if sense { u.go(pc + 1u32); u.a.bind(empty); return .Some(i.imm.to_u32()) }
+        u.go(i.imm.to_u32())
+        u.a.bind(empty)
+        return .Some(pc + 1u32)
+    }
+    let (x, y) = (u.guess(i.a), u.guess(i.b))
+    let texts = u.is_text(i.a) && u.is_text(i.b)
+    let expected = x is .Int | .Double && y is .Int | .Double || x == .Obj && y == .Obj || texts
+    let other = u.later(.Equal { pc, always: !expected })
+    match (x, y) {
+        (.Int, .Int) => {
+            let p = u.int(u.arg(i.a), RCX, other)
+            let q = u.int(u.arg(i.b), RDX, other)
+            u.a.alu(false, CMP, p, .R(q))
+            u.branch(equal, i.imm.to_u32())
+        }
+        (.Obj, .Obj) => {
+            let p = u.object(i.a, other)
+            let q = u.object(i.b, other)
+            u.a.alu(false, CMP, p, .R(q))
+            u.branch(equal, i.imm.to_u32())
+        }
+        (.Int | .Double, .Int | .Double) => {
+            let p = u.double(u.arg(i.a), 0u8, pc)
+            let q = u.double(u.arg(i.b), 1u8, pc)
+            u.a.ucomisd(p, .R(q))
+            // NaN sets the parity flag, and the zero flag too.
+            if sense {
+                let not = u.a.label()
+                u.a.jcc(IF_P, not)
+                u.branch(IF_E, i.imm.to_u32())
+                u.a.bind(not)
+            } else { u.branch(IF_NE, i.imm.to_u32()); u.branch(IF_P, i.imm.to_u32()) }
+        }
+        _ => {
+            if !texts { u.a.jmp(other); return .None }
+            let yes = u.a.label()
+            u.same_text(i.a, i.b, yes, other)
+            u.go(way(!sense, i, pc))
+            u.a.bind(yes)
+            return .Some(way(sense, i, pc))
+        }
+    }
+    .Some(pc + 1u32)
+}
+fn Unit.cold_equal(mut u: Unit, pc: u32, always: bool) {
+    let i = u.f.ins[pc.to_u64()]
+    let sense = i.c != 0u8
+    let odd = u.later(.Exit(STOP | pc))
+    let yes = u.a.label()
+    let no = u.a.label()
+    let mixed = u.a.label()
+    let texts = u.a.label()
+    u.a.load(true, RAX, slot(i.a))
+    u.a.load(true, RCX, slot(i.b))
+    u.a.imm(RDX, hb.TAG_MISC << 48u64)
+    u.a.alu(true, CMP, RAX, .R(RDX))
+    u.a.jcc(IF_AE, mixed)
+    u.a.alu(true, CMP, RCX, .R(RDX))
+    u.a.jcc(IF_AE, mixed)
+    u.slot_double(.R(i.a), 0u8, pc)
+    u.slot_double(.R(i.b), 1u8, pc)
+    u.a.ucomisd(0u8, .R(1u8))
+    u.a.jcc(IF_P, no)
+    u.a.jcc(IF_NE, no)
+    u.a.bind(yes)
+    u.leave(way(sense, i, pc), always)
+    u.a.bind(mixed)
+    u.a.alu(true, CMP, RAX, .R(RCX))
+    u.a.jcc(IF_E, yes)
+    u.a.shift_imm(true, SHR, RAX, 48u8)
+    u.a.shift_imm(true, SHR, RCX, 48u8)
+    if i.op == .JumpSEq {
+        // Values of different types differ, and so do two of a type whose bits are all there is to it.
+        u.a.alu(false, CMP, RAX, .R(RCX))
+        u.a.jcc(IF_NE, no)
+        u.a.alu_imm(false, CMP, .R(RAX), hb.TAG_STR.to_i32())
+        u.a.jcc(IF_E, texts)
+        u.a.alu_imm(false, CMP, .R(RAX), hb.TAG_BIG.to_i32())
+        u.a.jcc(IF_E, odd)
+    } else {
+        let others = u.a.label()
+        for m in [RAX, RCX] { u.a.alu_imm(false, CMP, .R(m), hb.TAG_STR.to_i32()); u.a.jcc(IF_NE, others) }
+        u.a.jmp(texts)
+        u.a.bind(others)
+        // Two objects. Anything else can convert, or can be the callable that equals null.
+        for m in [RAX, RCX] { u.a.alu_imm(false, CMP, .R(m), hb.TAG_OBJ.to_i32()); u.a.jcc(IF_NE, odd) }
+    }
+    u.a.bind(no)
+    u.leave(way(!sense, i, pc), always)
+    u.a.bind(texts)
+    u.same_text(i.a, i.b, yes, odd)
+    u.a.jmp(no)
+}
+
+/// Make the condition the value of r.
+fn Unit.bool_result(mut u: Unit, cond: u8, r: u8) {
+    u.a.set(cond, RAX)
+    u.a.imm(RCX, hb.FALSE.raw)
+    u.a.alu(true, ADD, RAX, .R(RCX))       // TRUE is the next one
+    u.any_result(r)
+}
+/// Lt, Le, Gt and Ge of numbers.
+fn Unit.order(mut u: Unit, i: hb.Ins, pc: u32) {
+    let (int, double, swap) = match i.op {
+        .Lt => (IF_L, IF_A, true)
+        .Le => (IF_LE, IF_AE, true)
+        .Gt => (IF_G, IF_A, false)
+        _ => (IF_GE, IF_AE, false)
+    }
+    let (x, y) = u.resolved(i)
+    if u.expect_int(x) && u.expect_int(y) {
+        let other = u.later(.Exit(STOP | pc))
+        let p = u.int(x, RCX, other)
+        let q = u.int(y, RDX, other)
+        u.a.alu(false, CMP, p, .R(q))
+        u.bool_result(int, i.a)
+        return
+    }
+    let p = u.double(x, 0u8, pc)
+    let q = u.double(y, 1u8, pc)
+    if swap { u.a.ucomisd(q, .R(p)) } else { u.a.ucomisd(p, .R(q)) }
+    u.bool_result(double, i.a)
+}
+/// Not of a boolean, null or undefined.
+fn Unit.not(mut u: Unit, i: hb.Ins, pc: u32) {
+    let other = u.later(.Exit(STOP | pc))
+    u.a.alu_imm(false, CMP, .M(slot_high(i.b)), MISC_HIGH)
+    u.a.jcc(IF_NE, other)
+    u.a.alu_imm(false, CMP, .M(slot(i.b)), hb.TRUE.id().to_i32())
+    u.bool_result(IF_NE, i.a)
+}

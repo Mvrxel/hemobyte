@@ -1,0 +1,220 @@
+/// Elements of typed arrays, as hb.quick_element and hb.quick_store have them. All units share this code, since a site
+/// does not say which kind of array it sees. What those two leave to the general path goes to drive.
+namespace jit
+
+/// Going in, rax is the array's u.header, rdx the index and, for a store, rcx the value. A load leaves the value in rax.
+/// The carry flag says that nothing was done. Keeps every other register but rcx, rdx, xmm0 and xmm1.
+/// number: rax = the double in xmm0 as hb.Value.num has it. Uses rcx and xmm1.
+@derive(Copy)
+struct ViewCode { get: u64 = 0, set: u64 = 0, number: u64 = 0 }
+
+fn view_code(mut a: Asm, l: Layout, at: u64) -> ViewCode {
+    let number = a.label()
+    let get = a.bytes.len()
+    a.view_load(l, number)
+    let set = a.bytes.len()
+    a.view_store(l)
+    let last = a.bytes.len()
+    a.bind(number)
+    a.number()
+    ViewCode { get: at + get, set: at + set, number: at + last }
+}
+
+/// rcx = the address of the view with rax's header, rax that of its buffer. Goes to `other` unless the index in rdx is in
+/// the view and the buffer still has all bytes of the view.
+priv fn Asm.view(mut a: Asm, l: Layout, other: u32) {
+    a.load(false, RCX, part(l.obj_data))
+    a.imul_imm(true, RCX, RCX, l.view_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_views + l.vec_ptr)))
+    a.alu(true, CMP, RDX, .M(field(RCX, l.view_length)))
+    a.jcc(IF_AE, other)
+    a.load(false, RAX, field(RCX, l.view_data))
+    a.imul_imm(true, RAX, RAX, l.buffer_size.to_i32())
+    a.alu(true, ADD, RAX, .M(field(VM, l.vm_buffers + l.vec_ptr)))
+    a.load(true, R8, field(RCX, l.view_end))
+    a.alu(true, CMP, R8, .M(field(RAX, l.buffer_bytes + l.vec_len)))
+    a.jcc(IF_A, other)
+}
+/// Leave with the carry flag as `failed` says.
+priv fn Asm.finish(mut a: Asm, failed: bool, saved: [u8]) {
+    for i in 0u64..saved.len() { a.pop(saved[saved.len() - 1u64 - i]) }
+    a.bytes.push(if failed { 0xf9u8 } else { 0xf8u8 })      // stc, clc
+    a.ret()
+}
+priv fn Asm.kind_is(mut a: Asm, k: hb.ViewKind) -> u32 { let next = a.label(); a.alu_imm(false, CMP, .R(RCX), k.tag().to_i32()); a.jcc(IF_NE, next); next }
+
+priv fn Asm.view_load(mut a: Asm, l: Layout, number: u32) {
+    let other = a.label()
+    let int = a.label()
+    let double = a.label()
+    a.push(R8)
+    a.view(l, other)
+    a.load(true, RAX, field(RAX, l.buffer_bytes + l.vec_ptr))
+    a.alu(true, ADD, RAX, .M(field(RCX, l.view_offset)))
+    a.load_byte(RCX, field(RCX, l.view_kind))
+    let (one, two, four, eight) = (At { base: RAX, index: RDX }, At { base: RAX, index: RDX, scale: 1u8 }, At { base: RAX, index: RDX, scale: 2u8 }, At { base: RAX, index: RDX, scale: 3u8 })
+
+    let next = a.kind_is(.Float64)
+    a.loadx(0u8, eight)
+    a.jmp(double)
+    a.bind(next)
+    let next = a.kind_is(.Int32)
+    a.load(false, RAX, four)
+    a.jmp(int)
+    a.bind(next)
+    for k in [hb.ViewKind.Uint8, hb.ViewKind.Uint8C] {
+        let next = a.kind_is(k)
+        a.op(0u8, false, true, 0xb6u8, RAX, .M(one))      // movzx
+        a.jmp(int)
+        a.bind(next)
+    }
+    let next = a.kind_is(.Float32)
+    a.op(0xf3u8, false, true, 0x5au8, 0u8, .M(four))      // cvtss2sd
+    a.jmp(double)
+    a.bind(next)
+    let next = a.kind_is(.Uint32)
+    a.load(false, RAX, four)
+    a.test(false, RAX, RAX)
+    a.jcc(IF_NS, int)
+    a.int_to_x(true, 0u8, RAX)
+    a.jmp(double)
+    a.bind(next)
+    for (k, op, m) in [(hb.ViewKind.Uint16, 0xb7u8, two), (hb.ViewKind.Int16, 0xbfu8, two), (hb.ViewKind.Int8, 0xbeu8, one)] {
+        let next = a.kind_is(k)
+        a.op(0u8, false, true, op, RAX, .M(m))
+        a.jmp(int)
+        a.bind(next)
+    }
+    a.bind(other)
+    a.finish(true, [R8])
+
+    a.bind(int)
+    a.alu(true, ADD, RAX, .R(TAG))
+    a.finish(false, [R8])
+
+    a.bind(double)
+    a.call(number)
+    a.finish(false, [R8])
+}
+/// An int32 where that has the same value, and one NaN for all.
+priv fn Asm.number(mut a: Asm) {
+    let fraction = a.label()
+    let nan = a.label()
+    a.x_to_int(false, RCX, 0u8)
+    a.int_to_x(false, 1u8, RCX)
+    a.from_x(RAX, 0u8)
+    a.ucomisd(0u8, .R(1u8))
+    a.jcc(IF_P, nan)
+    a.jcc(IF_NE, fraction)
+    let zero = a.label()
+    a.test(true, RAX, RAX)
+    a.jcc(IF_E, zero)
+    a.test(false, RCX, RCX)
+    a.jcc(IF_E, fraction)      // -0
+    a.bind(zero)
+    a.lea(RAX, At { base: RCX, index: TAG })
+    a.bind(fraction)
+    a.ret()
+    a.bind(nan)
+    a.imm(RAX, 0xfff8_0000_0000_0000u64)
+    a.ret()
+}
+
+priv fn Asm.view_store(mut a: Asm, l: Layout) {
+    let saved = [R8, R9]
+    let other = a.label()
+    for r in saved { a.push(r) }
+    a.mov(true, R9, RCX)
+    // Numbers are below every other tag.
+    a.mov(true, RCX, R9)
+    a.shift_imm(true, SHR, RCX, 48u8)
+    a.alu_imm(false, CMP, .R(RCX), hb.TAG_MISC.to_i32())
+    a.jcc(IF_AE, other)
+    a.view(l, other)
+    a.cmp8(field(RAX, l.buffer_immutable), 0u8)
+    a.jcc(IF_NE, other)
+    a.alu_imm(true, CMP, .M(field(RAX, l.buffer_bytes + l.vec_cap)), 0i32)      // the bytes of a constant, see Unit.owned
+    a.jcc(IF_E, other)
+    a.load(true, RAX, field(RAX, l.buffer_bytes + l.vec_ptr))
+    a.alu(true, ADD, RAX, .M(field(RCX, l.view_offset)))
+    a.load_byte(RCX, field(RCX, l.view_kind))
+    let (one, two, four, eight) = (At { base: RAX, index: RDX }, At { base: RAX, index: RDX, scale: 1u8 }, At { base: RAX, index: RDX, scale: 2u8 }, At { base: RAX, index: RDX, scale: 3u8 })
+
+    // The value is in r9: as a double in xmm0 for the kinds that hold doubles, else as an int32.
+    let int = a.label()
+    let double = a.label()
+    a.alu(true, CMP, R9, .R(TAG))
+    a.jcc(IF_AE, int)
+    a.to_x(0u8, R9)
+    a.bind(double)
+    let next = a.kind_is(.Float64)
+    let nan = a.label()
+    a.ucomisd(0u8, .R(0u8))
+    a.jcc(IF_P, nan)
+    a.storex(eight, 0u8)
+    a.finish(false, saved)
+    a.bind(nan)
+    a.imm(RCX, 0xfff8_0000_0000_0000u64)
+    a.store(true, eight, RCX)
+    a.finish(false, saved)
+    a.bind(next)
+    let next = a.kind_is(.Float32)
+    let nan = a.label()
+    a.ucomisd(0u8, .R(0u8))
+    a.jcc(IF_P, nan)
+    a.op(0xf2u8, false, true, 0x5au8, 0u8, .R(0u8))       // cvtsd2ss
+    a.op(0xf3u8, false, true, 0x11u8, 0u8, .M(four))      // movss
+    a.finish(false, saved)
+    a.bind(nan)
+    a.store_imm(false, four, 0xffc0_0000u32.to_i32())
+    a.finish(false, saved)
+    a.bind(next)
+    // ToUint32 is the low half of the integer part, if that fits in 64 bits. Clamping rounds, which drive does.
+    a.alu_imm(false, CMP, .R(RCX), hb.ViewKind.Uint8C.tag().to_i32())
+    a.jcc(IF_E, other)
+    a.x_to_int(true, R9, 0u8)
+    a.imm(R8, 1u64 << 63u64)
+    a.alu(true, CMP, R9, .R(R8))
+    a.jcc(IF_E, other)
+
+    let whole = a.label()
+    a.bind(whole)
+    for (k, wide) in [(hb.ViewKind.Int32, true), (hb.ViewKind.Uint32, true), (hb.ViewKind.Uint16, false), (hb.ViewKind.Int16, false)] {
+        let next = a.kind_is(k)
+        if wide { a.store(false, four, R9) } else { a.op(0x66u8, false, false, 0x89u8, R9, .M(two)) }
+        a.finish(false, saved)
+        a.bind(next)
+    }
+    for k in [hb.ViewKind.Uint8, hb.ViewKind.Int8] {
+        let next = a.kind_is(k)
+        a.op(0u8, false, false, 0x88u8, R9, .M(one), true)
+        a.finish(false, saved)
+        a.bind(next)
+    }
+    a.bind(other)
+    a.finish(true, saved)
+
+    a.bind(int)
+    // The kinds that hold doubles want one.
+    a.int_to_x(false, 0u8, R9)
+    a.alu_imm(false, CMP, .R(RCX), hb.ViewKind.Float64.tag().to_i32())
+    a.jcc(IF_E, double)
+    a.alu_imm(false, CMP, .R(RCX), hb.ViewKind.Float32.tag().to_i32())
+    a.jcc(IF_E, double)
+    let next = a.kind_is(.Uint8C)
+    // 0 below 0 and 255 above that.
+    let top = a.label()
+    a.alu_imm(false, CMP, .R(R9), 255i32)
+    let fits = a.label()
+    a.jcc(IF_BE, fits)
+    a.jcc(IF_G, top)
+    a.imm(R9, 0u64)
+    a.jmp(fits)
+    a.bind(top)
+    a.imm(R9, 255u64)
+    a.bind(fits)
+    a.op(0u8, false, false, 0x88u8, R9, .M(one), true)
+    a.finish(false, saved)
+    a.bind(next)
+    a.jmp(whole)
+}

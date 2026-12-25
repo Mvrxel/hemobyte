@@ -1,0 +1,315 @@
+/// Strings: their length, their units, the methods read from them, and whether two are equal. What needs a new string or
+/// first has to build the text of a rope is left to drive.
+namespace jit
+
+const STR_HIGH: i32 = -196608      // the upper half of a string's slot, 0xfffd0000
+
+/// unit: rax is a string's id and rdx an index, below 2^32. Leaves the unit there in rax. The carry flag says that there is
+/// none, or that the string is a rope.
+/// same: rax and rcx are the ids of two strings. The zero flag says that they are equal, the carry flag that this could not
+/// be decided.
+/// join: rax and rcx are the ids of two strings. Leaves the string of both in rax. The carry flag says that drive must make it.
+/// All keep every register but rax, rcx and rdx.
+@derive(Copy)
+struct TextCode { unit: u64 = 0, same: u64 = 0, join: u64 = 0 }
+
+fn text_code(mut a: Asm, l: Layout, at: u64) -> TextCode {
+    let unit = a.bytes.len()
+    a.text_unit(l)
+    let same = a.bytes.len()
+    a.text_same(l)
+    let join = a.bytes.len()
+    a.text_join(l)
+    TextCode { unit: at + unit, same: at + same, join: at + join }
+}
+
+/// d = the address of what is known about the string in d.
+fn Asm.str_at(mut a: Asm, l: Layout, d: u8) {
+    a.imul_imm(true, d, d, l.str_size.to_i32())
+    a.alu(true, ADD, d, .M(field(VM, l.vm_strs + l.vec_ptr)))
+}
+/// d = the address of the units of the string in d.
+priv fn Asm.text_at(mut a: Asm, l: Layout, d: u8) {
+    a.imul_imm(true, d, d, l.text_size.to_i32())
+    a.alu(true, ADD, d, .M(field(VM, l.vm_texts + l.vec_ptr)))
+}
+
+priv fn Asm.text_unit(mut a: Asm, l: Layout) {
+    let other = a.label()
+    let wide = a.label()
+    a.mov(false, RCX, RAX)
+    a.str_at(l, RCX)
+    a.alu(false, CMP, RDX, .M(field(RCX, l.str_len)))
+    a.jcc(IF_AE, other)
+    a.alu_imm(false, CMP, .M(field(RCX, l.str_left)), NO_ID32)
+    a.jcc(IF_NE, other)
+    a.text_at(l, RAX)
+    a.load(true, RCX, field(RAX, l.text_units + l.vec_ptr))
+    a.cmp8(field(RAX, l.text_tag), l.latin1)
+    a.jcc(IF_NE, wide)
+    a.op(0u8, false, true, 0xb6u8, RAX, .M(At { base: RCX, index: RDX }))                   // movzx, one byte
+    a.test(false, RAX, RAX)                                                                  // clears the carry flag
+    a.ret()
+    a.bind(wide)
+    a.op(0u8, false, true, 0xb7u8, RAX, .M(At { base: RCX, index: RDX, scale: 1u8 }))       // two bytes
+    a.test(false, RAX, RAX)
+    a.ret()
+    a.bind(other)
+    a.bytes.push(0xf9u8)      // stc
+    a.ret()
+}
+
+priv fn Asm.text_same(mut a: Asm, l: Layout) {
+    let (other, yes, no, narrow) = (a.label(), a.label(), a.label(), a.label())
+    let saved = [RSI, RDI]
+    for r in saved { a.push(r) }
+    a.mov(false, RSI, RAX)
+    a.mov(false, RDI, RCX)
+    a.str_at(l, RSI)
+    a.str_at(l, RDI)
+    a.load(false, RDX, field(RSI, l.str_len))
+    a.alu(false, CMP, RDX, .M(field(RDI, l.str_len)))
+    a.jcc(IF_NE, no)
+    // Strings with a key are equal if it is the same.
+    let unknown = a.label()
+    a.load(false, RSI, field(RSI, l.str_key))
+    a.test(false, RSI, RSI)
+    a.jcc(IF_E, unknown)
+    a.alu(false, CMP, RSI, .M(field(RDI, l.str_key)))
+    a.jcc(IF_E, yes)
+    a.alu_imm(false, CMP, .M(field(RDI, l.str_key)), 0i32)
+    a.jcc(IF_NE, no)
+    a.bind(unknown)
+    for r in [RAX, RCX] {
+        a.mov(false, RSI, r)
+        a.str_at(l, RSI)
+        a.alu_imm(false, CMP, .M(field(RSI, l.str_left)), NO_ID32)
+        a.jcc(IF_NE, other)
+        a.text_at(l, r)
+    }
+    a.load(true, RSI, field(RAX, l.text_units + l.vec_ptr))
+    a.load(true, RDI, field(RCX, l.text_units + l.vec_ptr))
+    a.load_byte(RAX, field(RAX, l.text_tag))
+    a.load_byte(RCX, field(RCX, l.text_tag))
+    a.alu(false, CMP, RAX, .R(RCX))
+    a.jcc(IF_NE, other)
+    a.alu_imm(false, CMP, .R(RAX), l.latin1.to_i32())
+    a.jcc(IF_E, narrow)
+    a.alu(true, ADD, RDX, .R(RDX))
+    a.bind(narrow)
+    // rdx bytes are left, compared from the end.
+    let (words, bytes) = (a.label(), a.label())
+    a.bind(words)
+    a.alu_imm(true, CMP, .R(RDX), 8i32)
+    a.jcc(IF_B, bytes)
+    a.load(true, RAX, At { base: RSI, index: RDX, disp: -8i32 })
+    a.alu(true, CMP, RAX, .M(At { base: RDI, index: RDX, disp: -8i32 }))
+    a.jcc(IF_NE, no)
+    a.alu_imm(true, SUB, .R(RDX), 8i32)
+    a.jmp(words)
+    a.bind(bytes)
+    a.test(false, RDX, RDX)
+    a.jcc(IF_E, yes)
+    a.load_byte(RAX, At { base: RSI, index: RDX, disp: -1i32 })
+    a.load_byte(RCX, At { base: RDI, index: RDX, disp: -1i32 })
+    a.alu(false, CMP, RAX, .R(RCX))
+    a.jcc(IF_NE, no)
+    a.alu_imm(false, SUB, .R(RDX), 1i32)
+    a.jmp(bytes)
+    a.bind(yes)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.alu(false, CMP, RAX, .R(RAX))
+    a.ret()
+    a.bind(no)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.test(true, RSP, RSP)      // never 0
+    a.ret()
+    a.bind(other)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.bytes.push(0xf9u8)
+    a.ret()
+}
+
+/// As Heap.join does it, unless that has to collect first or needs memory for units: a short result, or a table that grows.
+priv fn Asm.text_join(mut a: Asm, l: Layout) {
+    let (other, first, second, done) = (a.label(), a.label(), a.label(), a.label())
+    let saved = [RSI, RDI, R8]
+    for r in saved { a.push(r) }
+    a.mov(false, RSI, RAX)
+    a.mov(false, RDI, RCX)
+    a.str_at(l, RSI)
+    a.str_at(l, RDI)
+    a.load(false, RDX, field(RSI, l.str_len))
+    a.load(false, RDI, field(RDI, l.str_len))
+    a.test(false, RDX, RDX)
+    a.jcc(IF_E, second)
+    a.test(false, RDI, RDI)
+    a.jcc(IF_E, first)
+    a.alu(false, ADD, RDX, .R(RDI))
+    a.alu_imm(false, CMP, .R(RDX), hb.FLAT_JOIN.to_i32())
+    a.jcc(IF_BE, other)
+    a.alu_imm(false, CMP, .R(RDX), hb.MAX_TEXT.to_i32())
+    a.jcc(IF_A, other)
+    a.load(true, RSI, field(VM, l.vm_bytes))
+    a.alu(true, CMP, RSI, .M(field(VM, l.vm_collect)))
+    a.jcc(IF_AE, other)
+    a.cmp8(field(VM, l.vm_stress), 0u8)
+    a.jcc(IF_NE, other)
+    // The text must fit even though only the node is charged. It is longer than FLAT_JOIN, so then the node fits too.
+    a.load(true, RDI, field(VM, l.vm_limit))
+    a.alu(true, SUB, RDI, .R(RSI))
+    a.jcc(IF_B, other)
+    a.alu(true, CMP, RDI, .R(RDX))
+    a.jcc(IF_B, other)
+    // As Slots.put, for a free slot whose text has no memory. Drive knows how to use or free it.
+    a.load(true, RDI, field(VM, l.vm_free_strs + l.vec_len))
+    a.alu_imm(true, SUB, .R(RDI), 1i32)
+    a.jcc(IF_B, other)
+    a.load(true, RSI, field(VM, l.vm_free_strs + l.vec_ptr))
+    a.load(false, RSI, At { base: RSI, index: RDI, scale: 2u8 })
+    a.mov(false, R8, RSI)
+    a.text_at(l, R8)
+    a.alu_imm(true, CMP, .M(field(R8, l.text_units + l.vec_cap)), 0i32)
+    a.jcc(IF_NE, other)
+    a.store(true, field(VM, l.vm_free_strs + l.vec_len), RDI)
+    a.mov(false, RDI, RSI)
+    a.load(true, RSI, field(VM, l.vm_str_states + l.vec_ptr))
+    a.load_byte(R8, field(VM, l.vm_color))
+    a.op(0u8, false, false, 0x88u8, R8, .M(At { base: RSI, index: RDI }))      // store one byte
+    a.mov(false, R8, RDI)
+    a.str_at(l, R8)
+    a.store(false, field(R8, l.str_len), RDX)
+    a.store(false, field(R8, l.str_left), RAX)
+    a.store(false, field(R8, l.str_right), RCX)
+    a.store_imm(false, field(R8, l.str_key), 0i32)
+    a.alu_imm(true, ADD, .M(field(VM, l.vm_bytes)), hb.STR_BYTES.to_i32())
+    a.mov(false, RAX, RDI)
+    a.jmp(done)
+    a.bind(second)
+    a.mov(false, RAX, RCX)
+    a.bind(first)
+    a.bind(done)
+    a.imm(RCX, hb.TAG_STR << 48u64)
+    a.alu(true, OR, RAX, .R(RCX))      // leaves no carry
+    for i in 0u64..3u64 { a.pop(saved[2u64 - i]) }
+    a.ret()
+    a.bind(other)
+    for i in 0u64..3u64 { a.pop(saved[2u64 - i]) }
+    a.bytes.push(0xf9u8)
+    a.ret()
+}
+
+/// Whether r is a constant string or holds a string while this is compiled.
+fn Unit.is_text(u: Unit, r: u8) -> bool {
+    match u.fact(r).kind { .Known => u.fact(r).raw >> 48u64 == hb.TAG_STR, .Any => u.slots[r.to_u64()].is_str(), _ => false }
+}
+/// Whether to expect a string in r, an operand of the instruction at pc. `bit` is TEXT or NAMED.
+fn Unit.expects(u: Unit, pc: u32, r: u8, bit: u16) -> bool {
+    match u.fact(r).kind { .Known => u.is_text(r), .Any => u.seen[pc.to_u64()] & bit != 0u16, _ => false }
+}
+/// eax = the id of the string in r. Anything else goes to `other`.
+fn Unit.text(mut u: Unit, r: u8, other: u32) {
+    u.a.alu_imm(false, CMP, .M(slot_high(r)), STR_HIGH)
+    u.a.jcc(IF_NE, other)
+    u.a.load(false, RAX, slot(r))
+}
+
+fn Unit.text_length(mut u: Unit, i: hb.Ins, miss: u32) {
+    u.text(i.b, miss)
+    u.a.str_at(u.l, RAX)
+    u.a.load(false, RAX, field(RAX, u.l.str_len))
+    u.int_result(i.a)
+}
+/// The length of a string or a dense array, where the other was expected.
+fn Unit.cold_length(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let miss = u.later(.Exit(STOP | pc))
+    let object = u.a.label()
+    u.text(i.b, object)
+    u.a.str_at(u.l, RAX)
+    u.a.load(false, RAX, field(RAX, u.l.str_len))
+    u.cold_int(i.a, pc)
+    u.a.bind(object)
+    u.a.alu_imm(false, CMP, .M(slot_high(i.b)), OBJ_HIGH)
+    u.a.jcc(IF_NE, miss)
+    u.a.load(false, RDX, slot(i.b))
+    u.elements(RDX, miss)
+    u.a.load(false, RAX, field(RCX, u.l.vec_len))
+    u.cold_int(i.a, pc)
+}
+/// The same for a method, where the site knew an object.
+fn Unit.cold_field(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let miss = u.later(.Exit(STOP | pc))
+    u.text_slot(i, miss)
+    u.a.store(true, slot(i.a), RAX)
+    u.leave(pc + 1u32)
+}
+/// A method that the site found for strings.
+fn Unit.text_field(mut u: Unit, i: hb.Ins, miss: u32) {
+    u.text_slot(i, miss)
+    u.any_result(i.a)
+}
+fn Unit.text_slot(mut u: Unit, i: hb.Ins, miss: u32) {
+    u.text(i.b, miss)
+    u.table(RCX, u.l.vm_sites)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.site_at(i) + u.l.site_shape)), hb.STRING_VALUE.to_i32())
+    u.a.jcc(IF_NE, miss)
+    u.read_slot(u.site_at(i), false, miss)
+}
+/// eax = unit r[k] of the string in r[s].
+fn Unit.text_unit(mut u: Unit, s: u8, k: u8, miss: u32) {
+    let n = u.int(.R(k), NONE, miss)
+    u.text(s, miss)
+    u.a.mov(false, RDX, n)
+    let to = u.a.outside(u.s.text.unit)
+    u.a.call(to)
+    u.a.jcc(IF_B, miss)
+}
+/// s[k], if there is a string of that unit already.
+fn Unit.text_element(mut u: Unit, i: hb.Ins, miss: u32) {
+    u.text_unit(i.b, i.c, miss)
+    u.a.alu_imm(false, CMP, .R(RAX), 255i32)
+    u.a.jcc(IF_A, miss)
+    u.table(RCX, u.l.vm_units)
+    u.a.load(true, RAX, At { base: RCX, index: RAX, scale: 3u8 })
+    u.a.imm(RCX, hb.UNDEF.raw)
+    u.a.alu(true, CMP, RAX, .R(RCX))
+    u.a.jcc(IF_E, miss)
+    u.any_result(i.a)
+}
+/// s.charCodeAt(k)
+fn Unit.unit_code(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.native(i.b, hb.CHAR_CODE_AT, false, miss)
+    u.text_unit(i.b + 1u8, i.b + 2u8, miss)
+    u.spend(pc)
+    u.int_result(i.a)
+}
+/// r[a] = the string r[b] followed by the string r[c]
+fn Unit.join(mut u: Unit, i: hb.Ins, miss: u32) {
+    u.text(i.b, miss)
+    u.a.alu_imm(false, CMP, .M(slot_high(i.c)), STR_HIGH)
+    u.a.jcc(IF_NE, miss)
+    u.a.load(false, RCX, slot(i.c))
+    let to = u.a.outside(u.s.text.join)
+    u.a.call(to)
+    u.a.jcc(IF_B, miss)
+    u.any_result(i.a)
+}
+/// Compare the strings in x and y: `yes` if they are equal, else the next instruction. No strings go to `other`.
+fn Unit.same_text(mut u: Unit, x: u8, y: u8, yes: u32, other: u32) {
+    u.text(x, other)
+    u.a.alu_imm(false, CMP, .M(slot_high(y)), STR_HIGH)
+    u.a.jcc(IF_NE, other)
+    u.a.load(false, RCX, slot(y))
+    u.a.alu(false, CMP, RAX, .R(RCX))
+    u.a.jcc(IF_E, yes)
+    let to = u.a.outside(u.s.text.same)
+    u.a.call(to)
+    u.a.jcc(IF_B, other)
+    u.a.jcc(IF_E, yes)
+}

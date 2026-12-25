@@ -1,0 +1,328 @@
+/// Calls between functions that have machine code.
+///
+/// The caller checks what hb.window checks before a Call, spends its step and saves its pc. The callee pushes its own
+/// frame, whose size and code it knows. Then rbx is the callee's W, so the caller only subtracts to get its own back.
+namespace jit
+
+// How a caller passes what the callee's frame needs.
+const CALLEE_ID: u8 = 0u8        // rax: the closure's object. Only the lower half counts
+const CALLEE_DATA: u8 = 1u8      // rcx: its entry in heap.funcs
+const CALLEE_W: u8 = 6u8         // rsi: the address of the callee's r0
+const GIVEN: u8 = 7u8            // rdi: the number of arguments
+const CALLEE_FLAGS: u8 = 9u8     // r9: the frame's flags
+
+// Vm.calls has these for each Call instruction, in bytes: the closure that it called last, and what goes with that.
+const SEEN_CALLEE: u32 = 0
+const SEEN_DATA: u32 = 8
+const SEEN_ENTRY: u32 = 16
+const SEEN_WORDS: u64 = 3
+
+fn Unit.forget_caches(mut u: Unit) {
+    for m in 0u64..u.st.own.len() {
+        let r = u.st.own[m]
+        if r != NONE { u.st.facts[r.to_u64()].at = NONE; u.st.own[m] = NONE }
+    }
+}
+
+/// Take the steps that an instruction costs, or leave it to drive to find that there are too few.
+fn Unit.spend(mut u: Unit, pc: u32, steps: i32 = 1i32) {
+    let empty = u.later(.Unpoll { pc, steps })
+    u.a.alu_imm(true, SUB, .R(FUEL), steps)
+    u.a.jcc(IF_B, empty)
+}
+/// What r probably holds when instruction pc runs: what the read before it that writes r would find now, or else what r
+/// holds. `f` is the running closure's entry in heap.funcs, if that is known. `left` is how many more instructions to look
+/// at. Without a limit, reads that use each other's results twice would take twice as long for each one.
+fn probable(vm: hb.Vm, ins: [hb.Ins], pc: u64, r: u8, slots: [hb.Value], f: Option<u64>, mut left: u64) -> hb.Value {
+    let k = pc
+    while k > 0u64 && left > 0u64 {
+        k -= 1u64
+        left -= 1u64
+        let i = ins[k]
+        if i.a != r { continue }
+        if i.op == .LoadInt { return hb.Value.int(i.imm) }
+        if i.op == .CapGet && f is .Some(data) { return vm.heap.cells[vm.heap.funcs[data].cells[i.imm.to_u32().to_u64()].to_u64()] }
+        if i.op == .GetElem {
+            // That element of the array, or its first.
+            let v = probable(vm, ins, k, i.b, slots, f, mut left)
+            if !v.is_obj() || v.id().to_u64() >= vm.heap.objs.len() { break }
+            let o = v.id().to_u64()
+            if vm.heap.objs[o].class != .Array || vm.heap.objs[o].flags & hb.OF_SLOW != 0u8 { break }
+            let data = vm.heap.objs[o].data.to_u64()
+            let n = probable(vm, ins, k, i.c, slots, f, mut left)
+            let at = if n.is_int() && n.as_int().to_u32().to_u64() < vm.heap.arrays[data].len() { n.as_int().to_u32().to_u64() } else { 0u64 }
+            if vm.heap.arrays[data].is_empty() || vm.heap.arrays[data][at] == hb.HOLE { break }
+            return vm.heap.arrays[data][at]
+        }
+        if !(i.op is .GetField | .GlobalGet) { break }
+        let site = vm.sites[i.imm.to_u32().to_u64()]
+        // A collection takes the shape away from every site, since the holder may have died.
+        if site.shape == hb.NO_ID { break }
+        if site.shape == hb.SCRIPT_CELL { return vm.heap.cells[site.slot.to_u64()] }
+        let o = site.holder.to_u64()
+        if site.holder == hb.NO_ID {
+            // It is a property of the object itself.
+            let own = if i.op == .GlobalGet { vm.global_object } else { probable(vm, ins, k, i.b, slots, f, mut left) }
+            if !own.is_obj() { break }
+            o = own.id().to_u64()
+            if o >= vm.heap.objs.len() || vm.heap.objs[o].shape != site.shape { break }
+        } else if site.epoch != vm.heap.proto_epoch { break }
+        if site.slot.to_u64() >= vm.heap.objs[o].slots.len() { break }
+        return vm.heap.objs[o].slots[site.slot.to_u64()]
+    }
+    slots[r.to_u64()]
+}
+/// The entry in heap.funcs of the function v. A register can still hold the id of an object that died.
+fn function_data(vm: hb.Vm, v: hb.Value) -> Option<u64> {
+    if !v.is_obj() || v.id().to_u64() >= vm.heap.objs.len() || vm.heap.objs[v.id().to_u64()].class != .Function { return .None }
+    .Some(vm.heap.objs[v.id().to_u64()].data.to_u64())
+}
+/// What to expect of the operands of instruction pc. For a Call it is the native function that it will probably find, or
+/// ANY_CLOSURE. For an element or a length it is TEXT if the thing read is probably a string, and NAMED if the index is.
+fn expected(vm: hb.Vm, ins: [hb.Ins], pc: u64, slots: [hb.Value], f: Option<u64>) -> u16 {
+    let i = ins[pc]
+    let left = 64u64
+    match i.op {
+        .Call => {
+            let .Some(data) = function_data(vm, probable(vm, ins, pc, i.b, slots, f, mut left)) else { return ANY_CLOSURE }
+            if vm.heap.funcs[data].code == hb.NO_ID { vm.heap.funcs[data].native } else { ANY_CLOSURE }
+        }
+        .GetElem => (if probable(vm, ins, pc, i.b, slots, f, mut left).is_str() { TEXT } else { 0u16 }) | (if probable(vm, ins, pc, i.c, slots, f, mut left).is_str() { NAMED } else { 0u16 })
+        .GetLength => if probable(vm, ins, pc, i.b, slots, f, mut left).is_str() { TEXT } else { 0u16 }
+        .SetElem => if probable(vm, ins, pc, i.b, slots, f, mut left).is_str() { NAMED } else { 0u16 }
+        _ => 0u16
+    }
+}
+const TEXT: u16 = 1
+const NAMED: u16 = 2
+/// Whether machine code has this native function for this many arguments.
+fn inlines(native: u16, argc: u8) -> bool {
+    native == hb.ARRAY_PUSH && argc == 1u8 || native == hb.ARRAY_POP && argc == 0u8 || native == hb.FUNCTION_CALL
+        || native == hb.CHAR_CODE_AT && argc == 1u8 || math_op(native, argc) is .Some(_)
+}
+/// Check that r holds this native function of the running realm, and that drive would do nothing else before it runs:
+/// fail for calls nested too deeply or, if the call `allocates`, collect. It stays in r while the call runs, so the
+/// collector sees it.
+fn Unit.native(mut u: Unit, r: u8, id: u16, allocates: bool, miss: u32) {
+    let l = u.l
+    let m = u.object(r, miss)
+    u.header(m)
+    u.class_is(l.class_function, miss)
+    u.a.load(false, RCX, part(l.obj_data))
+    u.a.imul_imm(true, RCX, RCX, l.func_size.to_i32())
+    u.a.alu(true, ADD, RCX, .M(field(VM, l.vm_funcs + l.vec_ptr)))
+    u.a.cmp16(field(RCX, l.func_native), id)
+    u.a.jcc(IF_NE, miss)
+    u.a.cmp16(field(RCX, l.func_realm), ((u.flags & hb.CF_REALM) >> 16u32).to_u16())
+    u.a.jcc(IF_NE, miss)
+    if allocates {
+        u.a.load(true, RAX, field(VM, l.vm_bytes))
+        u.a.alu(true, CMP, RAX, .M(field(VM, l.vm_collect)))
+        u.a.jcc(IF_AE, miss)
+        u.a.cmp8(field(VM, l.vm_stress), 0u8)
+        u.a.jcc(IF_NE, miss)
+    }
+    u.a.load(false, RAX, field(VM, l.vm_depth))
+    u.a.alu(false, CMP, RAX, .M(field(VM, l.vm_max_depth)))
+    u.a.jcc(IF_AE, miss)
+}
+
+/// Returns the next instruction, or None if this ends the unit's path.
+fn Unit.call(mut u: Unit, i: hb.Ins, pc: u32) -> Option<u32> {
+    let native = u.seen[pc.to_u64()]
+    if native == hb.ARRAY_PUSH && i.c == 1u8 || native == hb.ARRAY_POP && i.c == 0u8 { u.push_or_pop(i, pc, native) }
+    else if native == hb.FUNCTION_CALL { u.call_through(i, pc) }
+    else if native == hb.CHAR_CODE_AT && i.c == 1u8 { u.unit_code(i, pc) }
+    else if math_op(native, i.c) is .Some(op) { u.math(i, pc, op) }
+    else {
+        u.forget_caches()
+        u.closure(i.b, pc)
+        u.a.imm(CALLEE_FLAGS, 0u64)
+        u.start(i, i.b, i.c, pc, 1i32)
+        if native != ANY_CLOSURE {
+            // drive will come back after most of these calls.
+            let next = u.entry(pc + 1u32)
+            u.a.jmp(next)
+            return .None
+        }
+    }
+    .Some(pc + 1u32)
+}
+/// f.call(this, ...): what hb.call_rest does. The registers from r[b + 1] on are laid out as for a call of f.
+fn Unit.call_through(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.native(i.b, hb.FUNCTION_CALL, false, miss)
+    u.forget_caches()
+    let argc = i.c
+    u.closure(i.b + 1u8, pc)
+    if argc == 0u8 {
+        // Not before it is certain that a frame starts: until then drive leaves the slot alone, and what it holds alive.
+        u.a.imm(CALLEE_FLAGS, hb.UNDEF.raw)
+        u.a.store(true, slot(i.b + 2u8), CALLEE_FLAGS)
+        argc = 1u8
+    }
+    u.a.imm(CALLEE_FLAGS, 0u64)
+    u.start(i, i.b + 1u8, argc - 1u8, pc, 2i32)
+}
+/// Find what to call for the closure in r. The callee uses every machine register, so no fact is cached any more.
+fn Unit.closure(mut u: Unit, r: u8, pc: u32) {
+    let at = (u.calls * SEEN_WORDS).to_u32() * 8u32
+    u.calls += 1u64
+    let back = u.a.label()
+    let other = u.later(.Callee { pc, r, at, back })
+    u.a.load(true, CALLEE_ID, slot(r))
+    u.table(R8, u.l.vm_calls)
+    u.a.alu(true, CMP, CALLEE_ID, .M(field(R8, at + SEEN_CALLEE)))
+    u.a.jcc(IF_NE, other)
+    u.a.load(true, CALLEE_DATA, field(R8, at + SEEN_DATA))
+    u.a.load(true, RDX, field(R8, at + SEEN_ENTRY))
+    u.a.bind(back)
+}
+/// The same for any value, and remember it if it is a closure with machine code. r8 is the address of Vm.calls.
+fn Unit.cold_callee(mut u: Unit, pc: u32, r: u8, at: u32, back: u32) {
+    let other = u.later(.Exit(STOP | pc))
+    let cold = u.later(.Exit(CALLEE | pc))
+    let l = u.l
+    u.a.alu_imm(false, CMP, .M(slot_high(r)), OBJ_HIGH)
+    u.a.jcc(IF_NE, other)
+    u.a.load(false, R9, slot(r))
+    u.header(R9)
+    u.class_is(l.class_function, other)
+    u.a.load(false, CALLEE_DATA, part(l.obj_data))
+    u.a.imul_imm(true, RDX, CALLEE_DATA, l.func_size.to_i32())
+    u.a.alu(true, ADD, RDX, .M(field(VM, l.vm_funcs + l.vec_ptr)))
+    u.a.load(false, RDX, field(RDX, l.func_code))
+    u.a.alu_imm(false, CMP, .R(RDX), NO_ID32)
+    u.a.jcc(IF_E, other)
+    // A closure of another realm needs a switch.
+    u.a.imul_imm(true, R9, RDX, l.code_size.to_i32())
+    u.a.alu(true, ADD, R9, .M(field(VM, l.vm_codes + l.vec_ptr)))
+    u.a.load(false, R9, field(R9, l.code_flags))
+    u.a.alu_imm(false, XOR, .R(R9), (u.flags & hb.CF_REALM).to_i32())
+    u.a.alu_imm(false, CMP, .R(R9), 0x10000i32)
+    u.a.jcc(IF_AE, other)
+    u.a.imul_imm(true, RDX, RDX, l.native_size.to_i32())
+    u.a.alu(true, ADD, RDX, .M(field(VM, l.vm_natives + l.vec_ptr)))
+    u.a.load(true, RDX, field(RDX, l.native_entry))
+    u.a.test(true, RDX, RDX)
+    u.a.jcc(IF_E, cold)
+    u.a.load(true, CALLEE_ID, slot(r))
+    u.a.store(true, field(R8, at + SEEN_CALLEE), CALLEE_ID)
+    u.a.store(true, field(R8, at + SEEN_DATA), CALLEE_DATA)
+    u.a.store(true, field(R8, at + SEEN_ENTRY), RDX)
+    u.a.jmp(back)
+}
+/// Call the closure in r, which u.closure found, with argc arguments.
+fn Unit.start(mut u: Unit, i: hb.Ins, r: u8, argc: u8, pc: u32, steps: i32) {
+    let other = u.later(.Exit(STOP | pc))
+    let up = (r.to_i32() + 1i32) * 8i32
+    u.a.lea(CALLEE_W, At { base: W, disp: up })
+    u.a.lea(GIVEN, At { base: CALLEE_W, disp: argc.to_i32() * 8i32 })
+    u.a.alu(true, CMP, GIVEN, .R(LIMIT))
+    u.a.jcc(IF_A, other)
+    u.spend(pc, steps)
+    u.a.store_imm(false, field(FRAME, u.l.frame_pc), pc.to_i32())
+    u.a.imm(GIVEN, argc.to_u64())
+    u.a.call_to(.R(RDX))
+    u.a.alu_imm(true, SUB, .R(W), up)
+    // The callee overwrote the registers from r + 1 on. No instruction reads one of them before it is written again.
+    u.any_result(i.a)
+}
+
+/// Return and ReturnUndef: to the machine code that called, or through the bottom of the stay to a caller that did not.
+fn Unit.give_back(mut u: Unit, i: hb.Ins, pc: u32) {
+    let flagged = u.later(.Constructed(pc))
+    u.a.alu_imm(false, CMP, .M(field(FRAME, u.l.frame_flags)), 0i32)
+    u.a.jcc(IF_NE, flagged)
+    if i.op == .Return { u.a.load(true, RAX, slot(i.a)) } else { u.a.imm(RAX, hb.UNDEF.raw) }
+    u.a.alu_imm(true, SUB, .R(FRAME), 32i32)
+    u.a.ret()
+}
+/// The same from a frame that `new` pushed, whose result is `this` unless it is an object. drive does the rest: frames
+/// with another flag, and derived classes, which have more rules.
+fn Unit.cold_constructed(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    if u.flags & hb.CF_DERIVED != 0u32 { u.exit(STOP | pc); return }
+    let other = u.later(.Exit(STOP | pc))
+    let done = u.a.label()
+    u.a.alu_imm(false, CMP, .M(field(FRAME, u.l.frame_flags)), hb.FF_NEW.to_i32())
+    u.a.jcc(IF_NE, other)
+    u.note_made()
+    if i.op == .Return {
+        u.a.load(true, RAX, slot(i.a))
+        u.a.alu_imm(false, CMP, .M(slot_high(i.a)), OBJ_HIGH)
+        u.a.jcc(IF_E, done)
+    }
+    u.a.load(true, RAX, slot(0u8))
+    u.a.bind(done)
+    u.a.alu_imm(true, SUB, .R(FRAME), 32i32)
+    u.a.ret()
+}
+/// hb.note_made: remember at the constructor how many properties the object in r[0] got, for the size of the next one.
+priv fn Unit.note_made(mut u: Unit) {
+    let l = u.l
+    let known = u.a.label()
+    let few = u.a.label()
+    u.a.load(false, RCX, field(FRAME, l.frame_target))
+    u.a.mov(false, RDX, RCX)
+    u.a.alu_imm(false, AND, .R(RDX), (hb.MAKERS - 1u64).to_i32())
+    u.a.imul_imm(true, RDX, RDX, l.site_size.to_i32())
+    u.a.alu(true, ADD, RDX, .M(field(VM, l.vm_sites + l.vec_ptr)))
+    u.a.alu_imm(true, ADD, .R(RDX), (hb.MAKER_SITES * l.site_size.to_u64()).to_i32())
+    u.a.alu(false, CMP, RCX, .M(field(RDX, l.site_holder)))
+    u.a.jcc(IF_NE, known)
+    u.a.alu_imm(false, CMP, .M(slot_high(0u8)), OBJ_HIGH)
+    u.a.jcc(IF_NE, known)
+    u.a.load(false, RCX, slot(0u8))
+    u.header(RCX)
+    u.a.load(false, RCX, part(l.obj_slots + l.vec_len))
+    u.a.alu_imm(false, CMP, .R(RCX), hb.MAKER_ROOM.to_i32())
+    u.a.jcc(IF_BE, few)
+    u.a.imm(RCX, hb.MAKER_ROOM.to_u64())
+    u.a.bind(few)
+    u.a.alu(false, CMP, RCX, .M(field(RDX, l.site_epoch)))
+    u.a.jcc(IF_BE, known)
+    u.a.store(false, field(RDX, l.site_epoch), RCX)
+    u.a.bind(known)
+}
+
+/// What a call enters: push the frame, clear the parameters that got no argument and run into instruction 0.
+fn Unit.prologue(mut u: Unit) {
+    let l = u.l
+    u.a.mov(true, R8, CALLEE_W)
+    u.a.alu(true, SUB, R8, .M(field(VM, l.vm_stack + l.vec_ptr)))
+    u.a.shift_imm(true, SHR, R8, 3u8)
+    u.a.alu_imm(true, ADD, .R(FRAME), 32i32)
+    u.a.store_imm(false, field(FRAME, l.frame_code), u.id.to_i32())
+    u.a.store(false, field(FRAME, l.frame_func), CALLEE_ID)
+    u.a.store(false, field(FRAME, l.frame_data), CALLEE_DATA)
+    u.a.store(false, field(FRAME, l.frame_base), R8)
+    u.a.store_imm(false, field(FRAME, l.frame_pc), -1i32)
+    u.a.store(false, field(FRAME, l.frame_flags), CALLEE_FLAGS)
+    u.a.imm(R9, hb.UNDEF.raw)
+    u.a.store(true, field(FRAME, l.frame_target), R9)
+    u.a.mov(true, W, CALLEE_W)
+    // The collector clears what is between the live stack and the highest slot used.
+    let kept = u.a.label()
+    let raise = u.later(.Raise(kept))
+    u.a.alu_imm(true, ADD, .R(R8), u.st.facts.len().to_i32())
+    u.a.alu(true, CMP, R8, .M(field(VM, l.vm_high)))
+    u.a.jcc(IF_A, raise)
+    u.a.bind(kept)
+    if u.params > 0u32 {
+        let filled = u.a.label()
+        let fill = u.later(.Fill(filled))
+        u.a.alu_imm(false, CMP, .R(GIVEN), u.params.to_i32())
+        u.a.jcc(IF_B, fill)
+        u.a.bind(filled)
+    }
+}
+fn Unit.cold_fill(mut u: Unit, back: u32) {
+    let again = u.a.label()
+    u.a.bind(again)
+    u.a.store(true, At { base: W, index: GIVEN, scale: 3u8, disp: 8i32 }, R9)
+    u.a.alu_imm(false, ADD, .R(GIVEN), 1i32)
+    u.a.alu_imm(false, CMP, .R(GIVEN), u.params.to_i32())
+    u.a.jcc(IF_B, again)
+    u.a.jmp(back)
+}

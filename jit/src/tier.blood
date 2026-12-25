@@ -1,0 +1,189 @@
+/// Decides what becomes machine code, and moves between it, hb.window and Blood.
+namespace jit
+
+/// How much has to run before it is compiled. A unit takes about 20,000 cycles to compile, so what it saves has to come
+/// to about that before.
+@derive(Copy)
+pub struct Patience {
+    sample: u64      // a power of 2: after half as many steps in the interpreter without a stop, the function it is in gets compiled
+    warm: u32        // how often Blood starts or resumes a function before that is counted for each instruction
+    called: u32      // how often machine code calls a function before that gets compiled
+    hot: u32         // how often an instruction must be resumed before a unit starts there
+}
+const PATIENCE: Patience = Patience { sample: 1024, warm: 64, called: 16, hot: 64 }
+const NEVER: u64 = 1
+const BRIEF: u64 = 255         // where there is no machine code, the interpreter takes at most this many steps: what it calls may have some
+
+// What Native.resume holds for an instruction that no unit has an entry for. Offsets start at PAGE, counts stay below these.
+const ALWAYS: u32 = 4094       // drive finishes this instruction in every case
+const REFUSED: u32 = 4095      // there will be no unit: the function is too large, or memory for code has run out
+fn no_units(ins: [hb.Ins]) -> Vec<u32> {
+    let v = Vec.filled(ins.len(), 0u32)
+    for k in 0u64..ins.len() { if !starts(ins[k]) { v[k] = ALWAYS } }
+    v
+}
+
+/// What all Vms of a process share. It is one value, because each value of a layer is one more argument of every call that
+/// reaches the layer. ready is what Compiler.enter returns.
+struct Tables { ready: std.sync.Atomic<u64>, machine: std.sync.Mutex<Machine> }
+struct Machine { arena: Arena, l: Layout, s: Stubs, last: Whole = Whole {}, marks: u64 = 0 }
+
+pub shareable service Compiler {
+    fn patience() -> Patience
+    /// The address to enter machine code through, NEVER if this process cannot run any, 0 before the first set_up.
+    fn enter() -> u64
+    fn set_up(mut vm: hb.Vm)
+    /// Compile function c from instruction pc on. Its registers start at `base`. Records the result in its Native.
+    fn compile(mut vm: hb.Vm, c: u32, base: u64, pc: u32)
+}
+
+pub layer Machines: Compiler needs { Memory, Probe } {
+    let t: Tables = Tables {
+        ready: std.sync.Atomic.new(0u64)
+        machine: std.sync.Mutex.new(Machine { arena: Arena {}, l: Layout {}, s: Stubs { enter: NEVER, out: 0u64, leave: 0u64 } })
+    }
+    defer end(move t)
+    fn patience() -> Patience { PATIENCE }
+    fn enter() -> u64 { t.ready.load(.Acquire) }
+    fn set_up(mut vm: hb.Vm) { t.set_up(mut vm) }
+    fn compile(mut vm: hb.Vm, c: u32, base: u64, pc: u32) { t.compile(mut vm, c, base, pc) }
+}
+
+// window is part of every stop. If these were inlined there, it would pay for their frames.
+@inline(never)
+fn Tables.set_up(t: Tables, mut vm: hb.Vm) needs { Memory, Probe } {
+    t.machine.with { mut m =>
+        // Another thread may have been first.
+        if t.ready.load(.Acquire) == 0u64 {
+            if (try set_up(mut vm)) is .Ok(made) { m = move made }
+            t.ready.store(m.s.enter, .Release)
+        }
+    }
+}
+@inline(never)
+fn Tables.compile(t: Tables, mut vm: hb.Vm, c: u32, base: u64, pc: u32) needs { Memory } {
+    let k = c.to_u64()
+    let n = vm.codes[k].ins.len()
+    if vm.natives[k].resume.len() == 0u64 { vm.natives[k].resume = no_units(vm.codes[k].ins) }
+    let now = vm.natives[k].resume[pc.to_u64()]
+    // Calls can enter a function whose first instruction is one for drive.
+    if now >= REFUSED || now == ALWAYS && (pc != 0u32 || vm.natives[k].entry != 0u64) { return }
+    if n > MAX_INS { vm.natives[k].resume[pc.to_u64()] = REFUSED; return }
+    let entries: Vec<(u32, u32)> = []
+    let entry = 0u64
+    t.machine.with { mut m =>
+        let f = std.mem.replace(mut m.last, Whole {})
+        if vm.natives[k].mark == 0u64 || vm.natives[k].mark != f.mark {
+            m.marks += 1u64
+            vm.natives[k].mark = m.marks
+            f = whole(vm, c, m.marks)
+        }
+        let made = compile(m.l, m.s, vm, c, base, pc, m.arena, move f)
+        for k2 in made.stops { entries.push((k2, ALWAYS)) }
+        if made.bytes.len() == 0u64 {} else if (try m.arena.install(made.bytes)) is .Ok(address) {
+            for (k, offset) in made.entries { entries.push((k, (address - m.arena.base).to_u32() + offset)) }
+            if made.enters { entry = address }
+            while vm.calls.len() < made.calls * SEEN_WORDS { vm.calls.push(std.u64.MAX) }
+        } else { entries.push((pc, REFUSED)) }
+        let Made { f, .. } = move made
+        m.last = move f
+    }
+    // Another way through the function may have found that an entry pays after all.
+    for (k2, at) in entries { if at > vm.natives[k].resume[k2.to_u64()] { vm.natives[k].resume[k2.to_u64()] = at } }
+    if entry != 0u64 { vm.natives[k].entry = entry }
+}
+
+fn end(move t: Tables) { let Tables { machine, .. } = move t; let _ = std.sync.Mutex.into_inner(move machine) }
+@derive(Copy, Eq, Show)
+struct Unavailable {}
+fn set_up(mut vm: hb.Vm) -> Machine needs { Memory, Probe } fails { Unavailable } {
+    let arena = Arena.reserve() catch { _ => fail Unavailable {} }
+    let probe = arena.install(PROBES) catch { _ => fail Unavailable {} }
+    let l = measure(mut vm, probe) catch { _ => fail Unavailable {} }
+    let (a, s) = stubs(l, arena.base, arena.next(PAGE))
+    let _ = arena.install(a.bytes) catch { _ => fail Unavailable {} }
+    Machine { arena, l, s }
+}
+
+/// hb.window with machine code where it pays: the same steps, state and result.
+pub fn window(mut vm: hb.Vm, mask: u64) -> u32 needs { Compiler, Enter } {
+    // Most often there is a unit, and it runs up to an instruction for drive.
+    let result = if vm.native != 0u64 { go(mut vm, Compiler.enter(), mask) } else { MISS }
+    if result & KIND == STOP { return result }
+    if result == COLD { return sampled(mut vm, mask) }
+    carry_on(mut vm, mask, result)
+}
+
+/// hb.window for a place that has no unit yet. If the interpreter runs on and on, it is in a loop that should have one.
+@inline(never)
+fn sampled(mut vm: hb.Vm, mask: u64) -> u32 needs { Compiler } {
+    let most = Compiler.patience().sample - 1u64
+    let before = vm.fuel
+    let pc = hb.window(mut vm, mask & most)
+    if before - vm.fuel > most / 2u64 { hot(mut vm, pc) }
+    pc
+}
+/// The interpreter stopped at pc. drive finishes this instruction, so a unit starts at the next.
+fn hot(mut vm: hb.Vm, pc: u32) needs { Compiler } {
+    let f = vm.frames[vm.frames.len() - 1u64]
+    if vm.codes[f.code.to_u64()].ins[pc.to_u64()].op is .Poll | .Call { Compiler.compile(mut vm, f.code, f.base.to_u64(), pc + 1u32) }
+}
+
+/// The rest of window: compile and enter machine code again until there is an instruction for drive.
+@inline(never)
+fn carry_on(mut vm: hb.Vm, mask: u64, first: u32) -> u32 needs { Compiler, Enter } {
+    if Compiler.enter() == 0u64 { Compiler.set_up(mut vm) }
+    let enter = Compiler.enter()
+    if enter == NEVER { return hb.window(mut vm, mask) }
+    // Only drive's slow instructions load functions.
+    while vm.natives.len() < vm.codes.len() { vm.natives.push(move hb.Native {}) }
+    if vm.native == 0u64 { own_tables(mut vm) }
+    let result = first
+    loop {
+        let kind = result & KIND
+        let pc = result & ~KIND
+        if kind == STOP { return pc }
+        if kind == COLD { return sampled(mut vm, mask) }
+        let last = vm.frames.len() - 1u64
+        if kind != MISS { vm.frames[last].pc = pc.wrapping_sub(1u32) }
+        if kind == CALLEE {
+            let to = vm.frames[last]
+            let at = to.base.to_u64() + vm.codes[to.code.to_u64()].ins[pc.to_u64()].b.to_u64()
+            // Machine code saw that this is a closure.
+            let c = vm.heap.funcs[vm.heap.objs[vm.stack[at].id().to_u64()].data.to_u64()].code
+            // Of the others, only Function.prototype.call gets here. Its `this` is the closure.
+            if c == hb.NO_ID { at += 1u64; c = vm.heap.funcs[vm.heap.objs[vm.stack[at].id().to_u64()].data.to_u64()].code }
+            if vm.codes[c.to_u64()].flags & (hb.CF_ARGS | hb.CF_CTOR) != 0u32 { return pc }
+            vm.natives[c.to_u64()].called += 1u32
+            // Its arguments are in place, so their types are known.
+            if vm.natives[c.to_u64()].called == Compiler.patience().called { Compiler.compile(mut vm, c, at + 1u64, 0u32) }
+            if vm.natives[c.to_u64()].entry == 0u64 { return hb.window(mut vm, mask & BRIEF) }
+        } else {
+            let at = seek(mut vm)
+            if at == ALWAYS { return vm.frames[last].pc.wrapping_add(1u32) }
+            if at < ALWAYS && kind == MISS { return sampled(mut vm, mask) }
+            if at <= REFUSED { return hb.window(mut vm, mask & BRIEF) }
+        }
+        if vm.frames.cap() - vm.frames.len() <= CLIMB { vm.frames.reserve(CLIMB + 1u64) }
+        result = go(mut vm, enter, mask)
+    }
+}
+
+/// What Native.resume holds for the instruction after the last frame's pc. Asking often enough compiles a unit.
+fn seek(mut vm: hb.Vm) -> u32 needs { Compiler } {
+    let f = vm.frames[vm.frames.len() - 1u64]
+    let pc = f.pc.wrapping_add(1u32)
+    let code = f.code.to_u64()
+    if vm.natives[code].resume.len() == 0u64 {
+        // Count from warm down to 1. `enter` does most of it.
+        let heat = vm.natives[code].heat
+        if heat != 1u32 { vm.natives[code].heat = if heat == 0u32 { Compiler.patience().warm } else { heat - 1u32 }; return 0u32 }
+        vm.natives[code].resume = no_units(vm.codes[code].ins)
+    }
+    let at = vm.natives[code].resume[pc.to_u64()]
+    if at >= ALWAYS { return at }
+    vm.natives[code].resume[pc.to_u64()] = at + 1u32
+    if at + 1u32 < Compiler.patience().hot { return 0u32 }
+    Compiler.compile(mut vm, f.code, f.base.to_u64(), pc)
+    vm.natives[code].resume[pc.to_u64()]
+}

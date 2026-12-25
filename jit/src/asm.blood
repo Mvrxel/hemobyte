@@ -1,0 +1,186 @@
+/// Just the x86-64 instructions that the compiler uses. The destination comes first, as in Intel's manuals.
+namespace jit
+
+const RAX: u8 = 0u8
+const RCX: u8 = 1u8
+const RDX: u8 = 2u8
+const RBX: u8 = 3u8
+const RSP: u8 = 4u8
+const RBP: u8 = 5u8
+const RSI: u8 = 6u8
+const RDI: u8 = 7u8
+const R8: u8 = 8u8
+const R9: u8 = 9u8
+const R10: u8 = 10u8
+const R11: u8 = 11u8
+const R12: u8 = 12u8
+const R13: u8 = 13u8
+const R14: u8 = 14u8
+const R15: u8 = 15u8
+const NONE: u8 = 255u8
+
+/// The memory at base + index * 2^scale + disp.
+@derive(Copy)
+struct At { base: u8, disp: i32 = 0i32, index: u8 = NONE, scale: u8 = 0u8 }
+/// The operand that can be a register or memory.
+@derive(Copy)
+enum Rm { R(u8), M(At) }
+
+// The numbers that instructions encode.
+const ADD: u8 = 0u8
+const OR: u8 = 1u8
+const AND: u8 = 4u8
+const SUB: u8 = 5u8
+const XOR: u8 = 6u8
+const CMP: u8 = 7u8
+const SHL: u8 = 4u8
+const SHR: u8 = 5u8
+const SAR: u8 = 7u8
+const NOT: u8 = 2u8
+const NEG: u8 = 3u8
+const DIV: u8 = 6u8
+const IDIV: u8 = 7u8
+const ADDSD: u8 = 0x58u8
+const MULSD: u8 = 0x59u8
+const SUBSD: u8 = 0x5cu8
+const DIVSD: u8 = 0x5eu8
+const SQRTSD: u8 = 0x51u8
+const IF_O: u8 = 0u8
+const IF_NO: u8 = 1u8
+const IF_B: u8 = 2u8
+const IF_AE: u8 = 3u8
+const IF_E: u8 = 4u8
+const IF_NE: u8 = 5u8
+const IF_BE: u8 = 6u8
+const IF_A: u8 = 7u8
+const IF_S: u8 = 8u8
+const IF_NS: u8 = 9u8
+const IF_P: u8 = 10u8
+const IF_NP: u8 = 11u8
+const IF_L: u8 = 12u8
+const IF_GE: u8 = 13u8
+const IF_LE: u8 = 14u8
+const IF_G: u8 = 15u8
+
+const UNBOUND: u64 = 0xffff_ffff_ffff_ffff
+const OUTSIDE: u64 = 0x8000_0000_0000_0000
+/// labels[l] is where label l is in this code, or OUTSIDE plus an address. A jump is where its 32-bit distance goes, and
+/// its label.
+struct Asm { bytes: Vec<u8> = [], labels: Vec<u64> = [], jumps: Vec<(u64, u32)> = [] }
+
+fn Asm.put32(mut a: Asm, x: u32) { for i in 0u32..4u32 { a.bytes.push((x >> (i * 8u32)).to_u8()) } }
+fn Asm.put64(mut a: Asm, x: u64) { a.put32(x.to_u32()); a.put32((x >> 32u64).to_u32()) }
+
+/// Prefixes, opcode and operands. A low byte register from rsp to rdi needs a REX prefix, or it would mean ah to bh.
+fn Asm.op(mut a: Asm, prefix: u8, wide: bool, escape: bool, op: u8, reg: u8, rm: Rm, low: bool = false) {
+    if prefix != 0u8 { a.bytes.push(prefix) }
+    let (base, index) = match rm { .R(r) => (r, 0u8), .M(m) => (m.base, if m.index == NONE { 0u8 } else { m.index }) }
+    let rex = 0x40u8 | (if wide { 8u8 } else { 0u8 }) | ((reg >> 3u8) << 2u8) | ((index >> 3u8) << 1u8) | (base >> 3u8)
+    if rex != 0x40u8 || low { a.bytes.push(rex) }
+    if escape { a.bytes.push(0x0fu8) }
+    a.bytes.push(op)
+    let r = (reg & 7u8) << 3u8
+    match rm {
+        .R(b) => { a.bytes.push(0xc0u8 | r | (b & 7u8)) }
+        .M(m) => {
+            let b = m.base & 7u8
+            // With rbp or r13, no displacement would mean another addressing mode.
+            let mode: u8 = if m.disp == 0i32 && b != RBP { 0u8 } else if m.disp >= -128i32 && m.disp <= 127i32 { 0x40u8 } else { 0x80u8 }
+            if m.index == NONE && b != RSP { a.bytes.push(mode | r | b) }
+            else {
+                assert m.index != RSP
+                a.bytes.push(mode | r | 4u8)
+                a.bytes.push((m.scale << 6u8) | ((if m.index == NONE { 4u8 } else { m.index & 7u8 }) << 3u8) | b)
+            }
+            if mode == 0x40u8 { a.bytes.push(m.disp.to_u32().to_u8()) }
+            if mode == 0x80u8 { a.put32(m.disp.to_u32()) }
+        }
+    }
+}
+
+// Labels
+
+fn Asm.label(mut a: Asm) -> u32 { a.labels.push(UNBOUND); (a.labels.len() - 1u64).to_u32() }
+fn Asm.bind(mut a: Asm, l: u32) { assert a.labels[l.to_u64()] == UNBOUND; a.labels[l.to_u64()] = a.bytes.len() }
+/// A label for an address outside this code.
+fn Asm.outside(mut a: Asm, to: u64) -> u32 { a.labels.push(OUTSIDE | to); (a.labels.len() - 1u64).to_u32() }
+fn Asm.distance(mut a: Asm, l: u32) { a.jumps.push((a.bytes.len(), l)); a.put32(0u32) }
+fn Asm.jmp(mut a: Asm, l: u32) { a.bytes.push(0xe9u8); a.distance(l) }
+fn Asm.call(mut a: Asm, l: u32) { a.bytes.push(0xe8u8); a.distance(l) }
+fn Asm.jcc(mut a: Asm, cond: u8, l: u32) { a.bytes.push(0x0fu8); a.bytes.push(0x80u8 | cond); a.distance(l) }
+fn Asm.jmp_far(mut a: Asm, to: u64) { let l = a.outside(to); a.jmp(l) }
+/// Fill in every distance, once all labels are bound. `at` is the address that the code will have.
+fn Asm.link(mut a: Asm, at: u64) {
+    for (place, l) in a.jumps {
+        let to = a.labels[l.to_u64()]
+        assert to != UNBOUND
+        let there = if to & OUTSIDE != 0u64 { to ^ OUTSIDE } else { at + to }
+        let d = (there.to_i64() - (at + place).to_i64() - 4i64).to_i32().to_u32()
+        for i in 0u64..4u64 { a.bytes[place + i] = (d >> (i.to_u32() * 8u32)).to_u8() }
+    }
+    a.jumps.clear()
+}
+
+// Integers. `wide` is 64 bits, otherwise 32, which clears the upper half of a destination register.
+
+fn Asm.mov(mut a: Asm, wide: bool, d: u8, s: u8) { a.op(0u8, wide, false, 0x8bu8, d, .R(s)) }
+fn Asm.load(mut a: Asm, wide: bool, d: u8, m: At) { a.op(0u8, wide, false, 0x8bu8, d, .M(m)) }
+fn Asm.store(mut a: Asm, wide: bool, m: At, s: u8) { a.op(0u8, wide, false, 0x89u8, s, .M(m)) }
+/// Any 64-bit constant, in the shortest form. Leaves the flags alone.
+fn Asm.imm(mut a: Asm, d: u8, x: u64) {
+    if x >> 32u64 != 0u64 && x.to_u32().to_i32().to_i64().to_u64() == x { a.op(0u8, true, false, 0xc7u8, 0u8, .R(d)); a.put32(x.to_u32()); return }
+    let wide = x >> 32u64 != 0u64
+    if wide || d >= 8u8 { a.bytes.push(0x40u8 | (if wide { 8u8 } else { 0u8 }) | (d >> 3u8)) }
+    a.bytes.push(0xb8u8 | (d & 7u8))
+    if wide { a.put64(x) } else { a.put32(x.to_u32()) }
+}
+/// Store x, sign-extended when wide.
+fn Asm.store_imm(mut a: Asm, wide: bool, m: At, x: i32) { a.op(0u8, wide, false, 0xc7u8, 0u8, .M(m)); a.put32(x.to_u32()) }
+fn Asm.lea(mut a: Asm, d: u8, m: At) { a.op(0u8, true, false, 0x8du8, d, .M(m)) }
+/// ADD to CMP.
+fn Asm.alu(mut a: Asm, wide: bool, op: u8, d: u8, s: Rm) { a.op(0u8, wide, false, (op << 3u8) | 3u8, d, s) }
+fn Asm.alu_imm(mut a: Asm, wide: bool, op: u8, d: Rm, x: i32) {
+    if x >= -128i32 && x <= 127i32 { a.op(0u8, wide, false, 0x83u8, op, d); a.bytes.push(x.to_u32().to_u8()) }
+    else { a.op(0u8, wide, false, 0x81u8, op, d); a.put32(x.to_u32()) }
+}
+fn Asm.test(mut a: Asm, wide: bool, x: u8, y: u8) { a.op(0u8, wide, false, 0x85u8, y, .R(x)) }
+/// Compare or test a byte in memory.
+fn Asm.cmp8(mut a: Asm, m: At, x: u8) { a.op(0u8, false, false, 0x80u8, CMP, .M(m)); a.bytes.push(x) }
+fn Asm.cmp16(mut a: Asm, m: At, x: u16) { a.op(0x66u8, false, false, 0x81u8, CMP, .M(m)); a.bytes.push(x.to_u8()); a.bytes.push((x >> 8u16).to_u8()) }
+fn Asm.test8(mut a: Asm, m: At, x: u8) { a.op(0u8, false, false, 0xf6u8, 0u8, .M(m)); a.bytes.push(x) }
+fn Asm.imul(mut a: Asm, wide: bool, d: u8, s: Rm) { a.op(0u8, wide, true, 0xafu8, d, s) }
+/// SHL, SHR or SAR by cl.
+fn Asm.shift(mut a: Asm, wide: bool, op: u8, d: u8) { a.op(0u8, wide, false, 0xd3u8, op, .R(d)) }
+fn Asm.shift_imm(mut a: Asm, wide: bool, op: u8, d: u8, n: u8) { a.op(0u8, wide, false, 0xc1u8, op, .R(d)); a.bytes.push(n) }
+/// NOT, NEG, or DIV: edx:eax by d into eax, remainder edx.
+fn Asm.unary(mut a: Asm, wide: bool, op: u8, d: u8) { a.op(0u8, wide, false, 0xf7u8, op, .R(d)) }
+/// d = 1 if cond holds, else 0.
+fn Asm.set(mut a: Asm, cond: u8, d: u8) {
+    a.op(0u8, false, true, 0x90u8 | cond, 0u8, .R(d), d >= 4u8 && d < 8u8)
+    a.op(0u8, false, true, 0xb6u8, d, .R(d), d >= 4u8 && d < 8u8)
+}
+fn Asm.push(mut a: Asm, r: u8) { if r >= 8u8 { a.bytes.push(0x41u8) }; a.bytes.push(0x50u8 | (r & 7u8)) }
+fn Asm.pop(mut a: Asm, r: u8) { if r >= 8u8 { a.bytes.push(0x41u8) }; a.bytes.push(0x58u8 | (r & 7u8)) }
+fn Asm.jmp_to(mut a: Asm, to: Rm) { a.op(0u8, false, false, 0xffu8, 4u8, to) }
+fn Asm.call_to(mut a: Asm, to: Rm) { a.op(0u8, false, false, 0xffu8, 2u8, to) }
+/// d = s * x
+fn Asm.imul_imm(mut a: Asm, wide: bool, d: u8, s: u8, x: i32) { a.op(0u8, wide, false, 0x69u8, d, .R(s)); a.put32(x.to_u32()) }
+/// Load a byte, zero-extended.
+fn Asm.load_byte(mut a: Asm, d: u8, m: At) { a.op(0u8, false, true, 0xb6u8, d, .M(m)) }
+fn Asm.ret(mut a: Asm) { a.bytes.push(0xc3u8) }
+
+// Doubles, in xmm registers
+
+fn Asm.movx(mut a: Asm, d: u8, s: u8) { a.op(0u8, false, true, 0x28u8, d, .R(s)) }
+fn Asm.loadx(mut a: Asm, d: u8, m: At) { a.op(0xf2u8, false, true, 0x10u8, d, .M(m)) }
+fn Asm.storex(mut a: Asm, m: At, s: u8) { a.op(0xf2u8, false, true, 0x11u8, s, .M(m)) }
+/// The bits of an integer register as a double, and back.
+fn Asm.to_x(mut a: Asm, d: u8, s: u8) { a.op(0x66u8, true, true, 0x6eu8, d, .R(s)) }
+fn Asm.from_x(mut a: Asm, d: u8, s: u8) { a.op(0x66u8, true, true, 0x7eu8, s, .R(d)) }
+/// ADDSD to DIVSD.
+fn Asm.sse(mut a: Asm, op: u8, d: u8, s: Rm) { a.op(0xf2u8, false, true, op, d, s) }
+fn Asm.ucomisd(mut a: Asm, x: u8, y: Rm) { a.op(0x66u8, false, true, 0x2eu8, x, y) }
+/// Convert a signed integer. Clearing d first cuts the dependency on what it held.
+fn Asm.int_to_x(mut a: Asm, wide: bool, d: u8, s: u8) { a.op(0u8, false, true, 0x57u8, d, .R(d)); a.op(0xf2u8, wide, true, 0x2au8, d, .R(s)) }
+/// Truncate. What does not fit gives the smallest integer.
+fn Asm.x_to_int(mut a: Asm, wide: bool, d: u8, s: u8) { a.op(0xf2u8, wide, true, 0x2cu8, d, .R(s)) }

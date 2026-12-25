@@ -1,0 +1,94 @@
+namespace jit
+
+/// Each ends by throwing what it computed, so that the outcome holds the text and the stack trace.
+const PROGRAMS: [str; 24] = [
+    "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2) } throw Error(fib(17))"
+    // Missing and extra arguments, and undefined results.
+    "function f(a, b, c) { return c === undefined ? a : b } function g() {} var s = 0; for (var i = 0; i < 900; i++) { s += f(i) + f(1, i, 3, 4, 5); if (g(i) !== undefined) s = -1 } throw Error(s)"
+    // The stack overflows deep inside machine code and is caught, twice.
+    "function down(n) { return down(n + 1) + 1 } var r = []; for (var i = 0; i < 2; i++) { try { down(0) } catch (e) { r.push(e.name + e.message) } } function deep(n) { return n ? deep(n - 1) + 1 : 0 } r.push(deep(20000), deep(30000)); throw Error(r.join())"
+    // An error from a callee several frames down has every frame's position.
+    "function a(n) { if (n > 700) { return null.x } return n } function b(n) {\n return a(n) + 1 } function c() { var s = 0; for (var i = 0; i < 1000; i++) {\n s += b(i) } return s } c()"
+    "function a(n) { if (n % 5 == 0) throw n; return n } var s = 0; function run() { for (var i = 0; i < 1000; i++) { try { s += a(i) } catch (e) { s -= e } finally { s++ } } } run(); throw Error(s)"
+    // Own, inherited, accessor and missing properties at the same site.
+    "function P(x) { this.x = x } P.prototype.get = function () { return this.x }; P.prototype.y = 5; var q = { get x() { return 7 }, y: 1 }; q.get = P.prototype.get; var o = [new P(1), new P(2.5), q, { z: 1, x: 3, get: P.prototype.get }]; var s = 0; for (var i = 0; i < 2000; i++) { var k = o[i & 3]; s += k.get() + (k.y || 0) } throw Error(s)"
+    // The prototype changes while its reads are cached.
+    "function P() {} P.prototype.v = 1; var p = new P, s = 0; for (var i = 0; i < 3000; i++) { s += p.v; if (i == 1000) P.prototype.v = 10; if (i == 1500) p.v = 100; if (i == 2000) delete p.v; if (i == 2500) Object.setPrototypeOf(p, { v: 1000 }) } throw Error(s)"
+    "var s = 0; function run(a) { for (var i = 0; i < a.length; i++) { s += a[i]; a[i] = i * 0.5 } } var a = []; for (var i = 0; i < 500; i++) a[i] = i; run(a); run(a); a.length = 300; delete a[7]; a[9] = 'x'; run(a); throw Error(s + a.length)"
+    // An element that arrays inherit gets a setter when an array is about to append there. The change is made by a call in
+    // each lap, so that machine code goes on right after it.
+    "var g = 0, a = [], d = { set: function (x) { g += x }, configurable: true }; function run(n) { for (var i = 0; i < n; i++) { Object.defineProperty(i == 700 ? Array.prototype : {}, i, d); a[i] = i } } run(720); throw Error(g + ',' + a.length + Object.keys(a).length)"
+    "var g = 0, a = [], d = { set: function (x) { g += x }, configurable: true }; function run(n) { for (var i = 0; i < n; i++) { Object.defineProperty(i == 700 ? Array.prototype : {}, i, d); a.push(i) } } run(720); throw Error(g + ',' + a.length + Object.keys(a).length)"
+    // Arrays that other objects inherit from: each change to them has to end what caches rely on.
+    "function change(a, x) { a.push(x); a[a.length] = x; a.pop(); return a.pop() } var a = [1, 2, 3], s = 0; for (var i = 0; i < 900; i++) { if (i == 700) var o = Object.create(a); s += change(a, i) } throw Error(s + ',' + o.length)"
+    // Indexes that are negative, too large, doubles and strings, and arrays that are not dense.
+    "function at(a, i) { return a[i] } var a = [1, 2, 3], b = []; b[5000] = 1; var r = 0; for (var i = 0; i < 1500; i++) { r += (at(a, i % 5 - 1) || 0) + (at(b, i) || 0) + at(a, 1.0) + (at(a, 0.5) || 0) + at(a, '2') } throw Error(r)"
+    "function make() { var n = 0, f = 0.5; return { up: function () { n++; f += n; return f }, get: function () { return n } } } var a = make(), b = make(); for (var i = 0; i < 1500; i++) { a.up(); if (i & 1) b.up() } throw Error(a.get() + ',' + b.get() + ',' + a.up())"
+    // Script variables that are read too early, assigned and constant.
+    "let n = 0; const k = 3; function step() { n += k; return late } var r = 0; try { step() } catch (e) { r = e.message } let late = 2; for (let i = 0; i < 1000; i++) r += step(); try { (function () { k = 1 })() } catch (e) { r += e.message } throw Error(r.length + r.slice(0, 60) + n)"
+    "var g = 1; function run() { for (var i = 0; i < 1000; i++) { g = g + 1; h = g; if (i == 500) { globalThis.fresh = 1; delete globalThis.h } } return h } throw Error(run() + g)"
+    // Truth and equality of every kind of value, at sites that see them all.
+    "var v = [0, 1, -0, 0.5, NaN, '', 'a', null, undefined, true, false, {}, [], run, 10n, 0n, Symbol.iterator, 'a' + '', 1.0], s = 0; function run(a, b) { var n = 0; if (a) n += 1; if (!a) n += 2; if (a == b) n += 4; if (a === b) n += 8; if (a != null) n += 16; if (a !== undefined) n += 32; if (a == undefined) n += 64; while (a) { n += 128; break } return n } for (var k = 0; k < 3; k++) for (var i = 0; i < v.length; i++) for (var j = 0; j < v.length; j++) s = (s * 31 + run(v[i], v[j])) % 1000003; throw Error(s)"
+    "function cmp(a, b) { return (a < b) + 2 * (a <= b) + 4 * (a > b) + 8 * (a >= b) } var v = [0, 1, -1, 0.5, NaN, '1', null, undefined, true, 1e300], s = 0; for (var k = 0; k < 9; k++) for (var i = 0; i < v.length; i++) for (var j = 0; j < v.length; j++) s = (s * 31 + cmp(v[i], v[j])) % 1000003; throw Error(s)"
+    // Objects and strings die all the time, and ids and shapes are used again.
+    "function N(v, n) { this.v = v; this.n = n } var s = 0; for (var i = 0; i < 1500; i++) { var l = null; for (var j = 0; j < 4; j++) l = new N(j + '' + i, l); while (l) { s += l.v.length; l = l.n } } throw Error(s)"
+    // Functions die too, with their machine code, and their ids are used again.
+    "var s = 0; for (var i = 0; i < 60; i++) { var f = Function('n', 'var t = ' + i + '; for (var i = 0; i < n; i++) t += i % 3; return t'); s += f(300) } throw Error(s)"
+    "function f() { return arguments.length } class C { constructor(x) { this.x = x } get() { return this.x } static s(a) { return a + 1 } } class D extends C { constructor(x) { super(x + 1) } get() { return super.get() * 2 } } var s = 0; for (var i = 0; i < 600; i++) { s += f(i, i) + new D(i).get() + C.s(i); if (i == 500) try { C() } catch (e) { s += e.message.length } } throw Error(s)"
+    "function* g(n) { for (var i = 0; i < n; i++) yield i } var s = 0; for (var x of g(600)) s += x; var [a, b = 3] = [1]; for (var k in { p: 1, q: 2 }) s += k; switch (a + b) { case 4: s += '!' } throw Error(s)"
+    "function sloppy() { return typeof this } function strict() { 'use strict'; return typeof this } var r = {}; for (var i = 0; i < 700; i++) { var k = sloppy() + sloppy.call(5) + strict() + strict.call(5); r[k] = (r[k] || 0) + 1 } throw Error(JSON.stringify(r))"
+    "var s = 0; [3, 1, 2].concat(Array.from({ length: 300 }, function (_, i) { return i })).sort(function (a, b) { return b - a }).forEach(function (x, i) { s = (s * 7 + x * i) % 1000003 }); throw Error(s)"
+    // Patterns take apart every kind of value, and null and undefined throw.
+    "var v = [{ a: 1, b: 2 }, [5], 'text', 7, 0.5, true, null, undefined], r = 0; function take({ a, length: n }) { return (a || 0) + (n || 1) } for (var i = 0; i < 1600; i++) { try { r += take(v[i % 8]); let { b = 3, ...rest } = v[i % 7]; r += b + Object.keys(rest).length } catch (e) { r += e.message.length } } throw Error(r)"
+]
+
+test "whole programs match the interpreter under every limit" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        for src in PROGRAMS {
+            for limits in [
+                hb.Limits {}, hb.Limits { interruptible: true }, hb.Limits { memory_bytes: 3000000u64 }
+                hb.Limits { steps: 257u64 }, hb.Limits { steps: 700u64 }, hb.Limits { steps: 1024u64 }, hb.Limits { steps: 1025u64 }, hb.Limits { steps: 1999u64 }, hb.Limits { steps: 3001u64, interruptible: true }
+            ] {
+                let (want, _) = provide { Quiet } { outcome(src, limits) }
+                let (got, _) = provide { Native } { outcome(src, limits) }
+                same(src, limits, want, got)
+            }
+        }
+    } }
+}
+
+test "whole programs match the interpreter while every allocation collects" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        for k in [4u64, 5u64, 9u64, 15u64] {
+            let limits = hb.Limits { gc_stress: true, steps: 1200u64 }
+            let (want, _) = provide { Quiet } { outcome(PROGRAMS[k], limits) }
+            let (got, _) = provide { Native } { outcome(PROGRAMS[k], limits) }
+            same(PROGRAMS[k], limits, want, got)
+        }
+    } }
+}
+
+/// A call leaves the facts about the registers that its callee overwrites as they are. That is right as long as the
+/// emitter never keeps a value in one of them across a call.
+test "nothing reads a register that a call overwrites before it is written again" {
+    let calls = 0u64
+    let sources: Vec<str> = []
+    for src in PROGRAMS { sources.push(src.clone()) }
+    for seed in 0u64..40u64 { sources.push(program(seed)) }
+    for src in sources {
+        provide { Quiet } {
+            let vm = hb.Vm.new(hb.Limits { steps: 3000u64 })
+            let _ = vm.eval(std.bytes.of_str(src), "a.js", false) catch { _ => hb.UNDEF }
+            for c in vm.codes {
+                let live = liveness(c.ins)
+                for k in 0u64..c.ins.len() {
+                    let i = c.ins[k]
+                    if i.op != .Call || k + 1u64 == c.ins.len() || i.b == std.u8.MAX { continue }
+                    calls += 1u64
+                    assert live[k + 1u64].without(i.a).both(Regs.above(i.b + 1u8)) == (Regs {})
+                }
+            }
+        }
+    }
+    assert calls > 1000u64
+}

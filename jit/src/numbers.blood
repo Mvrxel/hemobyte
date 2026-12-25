@@ -1,0 +1,309 @@
+/// Arithmetic beyond add, subtract and multiply: bit operations, division, remainder and negation.
+namespace jit
+
+/// The int32 that a bit operation sees in the double x. Beyond 64 bits, drive does it. Truncating is enough below that,
+/// since ToInt32 keeps the low 32 bits.
+fn Unit.truncate(mut u: Unit, d: u8, x: u8, pc: u32) {
+    let far = u.later(.Exit(STOP | pc))
+    u.a.x_to_int(true, d, x)
+    // What does not fit gives the smallest integer, the only one from which 1 cannot be subtracted.
+    u.a.alu_imm(true, CMP, .R(d), 1i32)
+    u.a.jcc(IF_O, far)
+    u.a.mov(false, d, d)
+}
+/// The machine register with x as an int32 for a bit operation. A type other than the expected one goes to `other`.
+fn Unit.bits(mut u: Unit, x: Arg, scratch: u8, pc: u32, other: u32) -> u8 {
+    if u.expect_int(x) { return u.int(x, scratch, other) }
+    if !u.surely_double(x) { if x is .R(r) { u.only_double(r, other) } }
+    let m = u.double(x, 0u8, pc)
+    u.truncate(scratch, m, pc)
+    scratch
+}
+/// eax = p op q. A result of Shr that is no int32 goes to `big`, as a zero-extended rax.
+fn Unit.bit_op(mut u: Unit, op: hb.Op, p: u8, q: u8, y: Arg, big: u32) {
+    u.a.mov(false, RAX, p)
+    let known: Option<i32> = .None
+    if y is .K(raw) { if is_int(raw) { known = .Some(raw.to_u32().to_i32()) } }
+    let logic = match op { .And => AND, .Or => OR, _ => XOR }
+    let shift = match op { .Shl => SHL, .Sar => SAR, _ => SHR }
+    if op is .Shl | .Sar | .Shr {
+        if known is .Some(n) { if n & 31i32 != 0i32 { u.a.shift_imm(false, shift, RAX, (n & 31i32).to_u32().to_u8()) } }
+        else { if q != RCX { u.a.mov(false, RCX, q) }; u.a.shift(false, shift, RAX) }
+        let positive = false
+        if known is .Some(n) { positive = n & 31i32 != 0i32 }
+        if op == .Shr && !positive { u.a.test(false, RAX, RAX); u.a.jcc(IF_S, big) }
+    }
+    else if known is .Some(n) { u.a.alu_imm(false, logic, .R(RAX), n) }
+    else { u.a.alu(false, logic, RAX, .R(q)) }
+}
+fn Unit.resolved(u: Unit, i: hb.Ins) -> (Arg, Arg) {
+    let (x, y) = operands(i)
+    if x is .R(r) { x = u.arg(r) }
+    if y is .R(r) { y = u.arg(r) }
+    (x, y)
+}
+
+fn Unit.bitwise(mut u: Unit, i: hb.Ins, pc: u32) {
+    let (x, y) = u.resolved(i)
+    let other = u.later(.Bits(pc))
+    let big = u.later(.StoreUnsigned(pc))
+    let p = u.bits(x, RCX, pc, other)
+    // A known int32 is part of the instruction.
+    let q = NONE
+    if y is .K(raw) { if !is_int(raw) { q = u.bits(y, RDX, pc, other) } } else { q = u.bits(y, RDX, pc, other) }
+    u.bit_op(i.op, p, q, y, big)
+    u.int_result(i.a)
+}
+/// Make the int32 in eax the value of r.
+fn Unit.int_result(mut u: Unit, r: u8) {
+    let m = u.home(r, false)
+    u.a.mov(false, m, RAX)
+    u.store_int(r, m)
+}
+fn Unit.double_result(mut u: Unit, r: u8) {
+    let m = u.home(r, true)
+    u.a.movx(m - XMM, 0u8)
+    u.a.storex(slot(r), 0u8)
+    u.learn(r, Fact { kind: .Double, at: m })
+}
+
+/// Put the double in xmm0 into eax if it is an int32 and not -0. Otherwise go to `other` with it.
+fn Unit.whole(mut u: Unit, other: u32) {
+    let fine = u.a.label()
+    u.a.x_to_int(false, RAX, 0u8)
+    u.a.int_to_x(false, 1u8, RAX)
+    u.a.ucomisd(0u8, .R(1u8))
+    u.a.jcc(IF_NE, other)
+    u.a.jcc(IF_P, other)
+    u.a.test(false, RAX, RAX)
+    u.a.jcc(IF_NE, fine)
+    u.a.from_x(RCX, 0u8)
+    u.a.test(true, RCX, RCX)
+    u.a.jcc(IF_NE, other)
+    u.a.bind(fine)
+}
+
+/// A quotient of two int32 is stored as one when it is one. Any other stays a double, whatever its value.
+fn Unit.divide(mut u: Unit, i: hb.Ins, pc: u32) {
+    let (x, y) = u.resolved(i)
+    let other = u.later(.Divide(pc))
+    let ints = u.expect_int(x) && u.expect_int(y)
+    if ints {
+        let p = u.int(x, RCX, other)
+        let q = u.int(y, RDX, other)
+        u.a.int_to_x(false, 0u8, p)
+        u.a.int_to_x(false, 1u8, q)
+    } else {
+        if !u.surely_double(x) && !u.surely_double(y) { if (if !u.expect_int(x) { x } else { y }) is .R(k) { u.only_double(k, other) } }
+        let p = u.double(x, 0u8, pc)
+        let q = u.double(y, 1u8, pc)
+        if p != 0u8 { u.a.movx(0u8, p) }
+        u.a.sse(DIVSD, 0u8, .R(q))
+        u.double_result(i.a)
+        return
+    }
+    u.a.sse(DIVSD, 0u8, .R(1u8))
+    if is_int(u.slots[i.a.to_u64()].raw) {
+        let broken = u.later(.StoreDouble(pc))
+        u.whole(broken)
+        u.int_result(i.a)
+    } else {
+        let broken = u.a.label()
+        u.whole(broken)
+        let whole = u.later(.StoreInt(pc))
+        u.a.jmp(whole)
+        u.a.bind(broken)
+        u.double_result(i.a)
+    }
+}
+
+/// The fast path is for int32 operands, a dividend that is not negative and a positive divisor.
+fn Unit.remainder(mut u: Unit, i: hb.Ins, pc: u32) {
+    let (x, y) = u.resolved(i)
+    if !u.expect_int(x) || !u.expect_int(y) {
+        let p = u.double(x, 0u8, pc)
+        let q = u.double(y, 1u8, pc)
+        let t = u.grab(true) - XMM
+        let slow = u.later(.Exit(STOP | pc))
+        if p != 0u8 { u.a.movx(0u8, p) }
+        if q != 1u8 { u.a.movx(1u8, q) }
+        u.whole_remainder(t, slow)
+        u.int_result(i.a)
+        return
+    }
+    let other = u.later(.Remainder(pc))
+    if y is .K(raw) {
+        let d = raw.to_u32()
+        if d.to_i32() > 0i32 {
+            let p = u.int(x, RCX, other)
+            u.a.mov(false, RAX, p)
+            u.a.test(false, RAX, RAX)
+            u.a.jcc(IF_S, other)
+            if d & (d - 1u32) == 0u32 { u.a.alu_imm(false, AND, .R(RAX), (d - 1u32).to_i32()) }
+            else {
+                // The quotient is x * ceil(2^s / d) >> s. With d <= 2^(s - 32), the rounding adds less than x / 2^31 / d.
+                let s = 32u64
+                while (1u64 << (s - 32u64)) < d.to_u64() { s += 1u64 }
+                u.a.imm(RDX, ((1u64 << s) + d.to_u64() - 1u64) / d.to_u64())
+                u.a.imul(true, RDX, .R(RAX))
+                u.a.shift_imm(true, SHR, RDX, s.to_u8())
+                u.a.imm(RCX, d.to_u64())
+                u.a.imul(false, RDX, .R(RCX))
+                u.a.alu(false, SUB, RAX, .R(RDX))
+            }
+            u.int_result(i.a)
+            return
+        }
+    }
+    let p = u.int(x, RAX, other)
+    let q = u.int(y, RCX, other)
+    if p != RAX { u.a.mov(false, RAX, p) }
+    u.a.test(false, RAX, RAX)
+    u.a.jcc(IF_S, other)
+    u.a.test(false, q, q)
+    u.a.jcc(IF_LE, other)
+    u.a.imm(RDX, 0u64)
+    u.a.unary(false, DIV, q)
+    u.a.mov(false, RAX, RDX)
+    u.int_result(i.a)
+}
+/// eax = the remainder of xmm0 by xmm1, if both are whole, the divisor is positive and the result is an int32. Anything
+/// else goes to `slow`, also a dividend of 0. Uses rcx, rdx and the xmm register t.
+fn Unit.whole_remainder(mut u: Unit, t: u8, slow: u32) {
+    for (d, x) in [(RAX, 0u8), (RCX, 1u8)] {
+        u.a.x_to_int(true, d, x)
+        u.a.int_to_x(true, t, d)
+        u.a.ucomisd(t, .R(x))
+        u.a.jcc(IF_NE, slow)
+        u.a.jcc(IF_P, slow)
+        u.a.test(true, d, d)
+        u.a.jcc(if d == RCX { IF_LE } else { IF_E }, slow)
+    }
+    let fine = u.a.label()
+    u.a.bytes.push(0x48u8)      // cqo: rdx = the sign of rax
+    u.a.bytes.push(0x99u8)
+    u.a.unary(true, IDIV, RCX)
+    u.a.test(true, RDX, RDX)
+    u.a.jcc(IF_NE, fine)
+    // With a negative dividend this is -0. The quotient is not 0 and has the dividend's sign.
+    u.a.test(true, RAX, RAX)
+    u.a.jcc(IF_S, slow)
+    u.a.bind(fine)
+    u.a.op(0u8, true, false, 0x63u8, RAX, .R(RDX))      // movsxd: rax = edx with its sign
+    u.a.alu(true, CMP, RAX, .R(RDX))
+    u.a.jcc(IF_NE, slow)
+}
+fn Unit.cold_remainder(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let (x, y) = operands(i)
+    let slow = u.later(.Exit(STOP | pc))
+    u.slot_double(x, 0u8, pc)
+    u.slot_double(y, 1u8, pc)
+    u.whole_remainder(2u8, slow)
+    u.a.mov(false, RAX, RAX)
+    u.cold_int(i.a, pc)
+}
+
+/// -0 and 2147483648 are doubles, so 0 and the smallest int32 leave the fast path.
+fn Unit.negate(mut u: Unit, i: hb.Ins, pc: u32) {
+    let x = u.arg(i.b)
+    let other = u.later(.Negate(pc))
+    if u.expect_int(x) {
+        let p = u.int(x, RCX, other)
+        u.a.mov(false, RAX, p)
+        u.a.unary(false, NEG, RAX)
+        u.a.jcc(IF_O, other)
+        u.a.jcc(IF_E, other)
+        u.int_result(i.a)
+        return
+    }
+    if !u.surely_double(x) { u.only_double(i.b, other) }
+    let p = u.double(x, 0u8, pc)
+    u.flip(p)
+    u.double_result(i.a)
+}
+/// xmm0 = -x
+fn Unit.flip(mut u: Unit, x: u8) {
+    u.a.from_x(RAX, x)
+    u.a.imm(RCX, 1u64 << 63u64)
+    u.a.alu(true, XOR, RAX, .R(RCX))
+    u.a.to_x(0u8, RAX)
+}
+
+/// r[a] = r[b] if that is a number.
+fn Unit.number(mut u: Unit, i: hb.Ins, pc: u32) {
+    let f = u.fact(i.b)
+    let known = f.kind is .Int | .Double || (f.kind == .Known && f.raw < hb.TAG_MISC << 48u64)
+    if !known {
+        let other = u.later(.Exit(STOP | pc))
+        u.a.load(true, RAX, slot(i.b))
+        u.a.imm(RCX, hb.TAG_MISC << 48u64)
+        u.a.alu(true, CMP, RAX, .R(RCX))
+        u.a.jcc(IF_AE, other)
+    }
+    u.duplicate(i.a, i.b)
+}
+
+/// An int32 or a string is a key already.
+fn Unit.key(mut u: Unit, i: hb.Ins, pc: u32) {
+    let f = u.fact(i.b)
+    if f.kind != .Int && !(f.kind == .Known && is_int(f.raw)) {
+        let miss = u.later(.Exit(STOP | pc))
+        let fine = u.a.label()
+        u.a.alu_imm(false, CMP, .M(slot_high(i.b)), INT_HIGH)
+        u.a.jcc(IF_E, fine)
+        u.a.alu_imm(false, CMP, .M(slot_high(i.b)), STR_HIGH)
+        u.a.jcc(IF_NE, miss)
+        u.a.bind(fine)
+    }
+    u.duplicate(i.a, i.b)
+}
+
+// Cold paths
+
+/// Finish the bit operation at pc for any two numbers.
+fn Unit.cold_bits(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let (x, y) = operands(i)
+    u.slot_double(x, 0u8, pc)
+    u.truncate(RDX, 0u8, pc)
+    u.slot_double(y, 0u8, pc)
+    // slot_double uses rax and, on its way to an int32, rcx.
+    u.truncate(RCX, 0u8, pc)
+    let big = u.later(.StoreUnsigned(pc))
+    u.bit_op(i.op, RDX, RCX, y, big)
+    u.cold_int(i.a, pc)
+}
+fn Unit.cold_divide(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let double = u.later(.StoreDouble(pc))
+    u.slot_double(.R(i.b), 0u8, pc)
+    u.slot_double(.R(i.c), 1u8, pc)
+    u.a.sse(DIVSD, 0u8, .R(1u8))
+    for r in [i.b, i.c] { u.a.alu_imm(false, CMP, .M(slot_high(r)), INT_HIGH); u.a.jcc(IF_NE, double) }
+    u.whole(double)
+    u.cold_int(i.a, pc)
+}
+fn Unit.cold_negate(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let double = u.a.label()
+    u.slot_int(.R(i.b), RAX, double)
+    u.a.unary(false, NEG, RAX)
+    u.a.jcc(IF_O, double)
+    u.a.jcc(IF_E, double)
+    u.cold_int(i.a, pc)
+    u.a.bind(double)
+    u.slot_double(.R(i.b), 0u8, pc)
+    u.flip(0u8)
+    u.cold_double(i.a, pc)
+}
+/// Store eax or xmm0 and go on in another unit, since this one expected the other type.
+fn Unit.cold_int(mut u: Unit, r: u8, pc: u32) {
+    u.a.lea(RAX, At { base: RAX, index: TAG })
+    u.a.store(true, slot(r), RAX)
+    u.leave(pc + 1u32)
+}
+fn Unit.cold_double(mut u: Unit, r: u8, pc: u32) {
+    u.a.storex(slot(r), 0u8)
+    u.leave(pc + 1u32)
+}

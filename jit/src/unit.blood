@@ -1,0 +1,770 @@
+/// Compiles one unit: the code reachable from one instruction of one function, until something ends it.
+///
+/// Each result goes to its slot in vm.stack at once. Machine registers only cache what the slots hold, unboxed, so any
+/// path can drop them, and a cold path starts from the slots. A block is compiled once for each different set of facts
+/// it is entered with, up to VERSIONS. That moves the type checks of a loop into its first lap.
+namespace jit
+
+/// What a unit knows about a VM register. Known: the slot holds exactly `raw`.
+@derive(Copy, Eq)
+enum Kind { Any, Int, Double, Obj, Known }
+/// `at` caches an int32 or an object's id, zero-extended, in an integer register, or a double in xmm register at - XMM.
+@derive(Copy, Eq)
+struct Fact { kind: Kind = .Any, at: u8 = NONE, raw: u64 = 0 }
+
+const XMM: u8 = 16u8
+const GPRS: [u8; 5] = [8u8, 9u8, 10u8, 6u8, 7u8]     // r8, r9, r10, rsi, rdi
+const VERSIONS: u32 = 4
+const MAX_BYTES: u64 = 262144
+const MAX_INS: u64 = 20000
+const INT_HIGH: i32 = -458752      // the upper half of an int32's slot, 0xfff90000
+
+/// A set of VM registers.
+@derive(Copy, Eq)
+struct Regs { w: [u64; 4] = [0u64, 0u64, 0u64, 0u64] }
+fn Regs.has(s: Regs, r: u8) -> bool { (s.w[(r >> 6u8).to_u64()] >> (r & 63u8).to_u64()) & 1u64 != 0u64 }
+fn Regs.with(s: Regs, r: u8) -> Regs { let t = s; let i = (r >> 6u8).to_u64(); t.w[i] = t.w[i] | (1u64 << (r & 63u8).to_u64()); t }
+fn Regs.without(s: Regs, r: u8) -> Regs { let t = s; let i = (r >> 6u8).to_u64(); t.w[i] = t.w[i] & ~(1u64 << (r & 63u8).to_u64()); t }
+fn Regs.union(s: Regs, x: Regs) -> Regs { let t = s; for i in 0u64..4u64 { t.w[i] = t.w[i] | x.w[i] }; t }
+
+/// own[m] is the VM register that machine register m caches, or NONE.
+struct State { facts: Vec<Fact>, own: Vec<u8> }
+struct Version { pc: u32, state: State, label: u32, done: bool = false, next: u32 }
+
+/// What compiling has to know about a whole function. It is kept for the function's next unit: a long function can have
+/// hundreds, and each may be short.
+struct Whole {
+    mark: u64 = 0                 // in the function's Native, to find this again
+    ins: Vec<hb.Ins> = []
+    live: Vec<Regs> = []          // for each instruction, the registers whose facts still matter at it
+    joins: Vec<bool> = []         // whether a compiled jump goes there
+    fixed: Regs = Regs {}         // registers that can only ever be one constant, once written
+    values: Vec<(u8, u64)> = []   // and which
+    sure: Vec<Regs> = []          // for each instruction, those of them that surely were, or empty
+}
+fn whole(vm: hb.Vm, c: u32, mark: u64) -> Whole {
+    let ins = vm.codes[c.to_u64()].ins.clone()
+    // The Poll and JumpLt that go with an IncLoop follow it.
+    for k in 0u64..ins.len() { if ins[k].op == .IncLoop { ins[k].op = .Inc } }
+    let joins = Vec.filled(ins.len(), false)
+    for i in ins { if target_of(i) is .Some(t) { joins[t.to_u64()] = true } }
+    let live = liveness(ins)
+    let fixed = fixed(ins, vm.codes[c.to_u64()].consts, vm.codes[c.to_u64()].handlers)
+    let sure = written(ins, vm.codes[c.to_u64()].handlers, fixed)
+    let values: Vec<(u8, u64)> = []
+    for i in ins { if fixed.has(i.a) { if constant_of(i, vm.codes[c.to_u64()].consts) is .Some(raw) { values.push((i.a, raw)) } } }
+    Whole { mark, ins: move ins, live: move live, joins: move joins, fixed, values: move values, sure: move sure }
+}
+
+/// An operand: a VM register, or a value known here.
+@derive(Copy)
+enum Arg { R(u8), K(u64) }
+
+/// Code for a path that is rarely taken, emitted after the rest.
+enum Cold {
+    Exit(u32)                                             // hand this result to Blood
+    Unpoll { pc: u32, steps: i32 }                        // too few steps are left
+    Callee { pc: u32, r: u8, at: u32, back: u32 }         // not the closure that this call saw last
+    Numeric(u32)                                          // do this arithmetic in doubles, then go on in another unit
+    Compare(u32)                                          // the same for a jump that compares
+    Bits(u32), Divide(u32), Remainder(u32), Negate(u32)   // the same for these
+    StoreInt(u32), StoreDouble(u32), StoreUnsigned(u32)   // the result is in eax, xmm0 or, from 2^31 on, rax
+    Truth { pc: u32, always: bool }, Equal { pc: u32, always: bool }   // decide this jump for any types
+    // With the object's header and the sites at hand:
+    Slot { pc: u32, own: bool, back: u32 }                // the other kind of GetField
+    Write { pc: u32, adds: bool, back: u32 }              // the other kind of SetField
+    SeenRead { pc: u32, back: u32 }, SeenWrite { pc: u32, back: u32 }   // edx is a shape that the site did not see last
+    Constructed(u32)                                      // return from a frame with flags
+    Hole { pc: u32, back: u32 }                           // rax holds an element that is not a double
+    Append { pc: u32, array: u8, n: u8, back: u32 }       // the array has no element n
+    View { pc: u32, n: u8, back: u32 }                    // element n of an object that is no array, whose header is in rax
+    Length(u32), Field(u32)                               // a string where this read expected an object, or the other way around
+    Name(u32)                                             // the index at pc is no int32
+    Math { pc: u32, op: hb.MathOp }                       // this call of a Math function has other numbers than int32
+    Raise(u32)                                            // r8 is the new vm.high. Go back there
+    Fill(u32)                                             // clear parameters from GIVEN on
+    ToDouble { x: u8, pc: u32, back: u32 }                // rax holds what is not a double. An int32 goes to x
+    Edge { loads: Vec<(u8, u8)>, to: u32 }                // fill machine registers for a version, then enter it
+}
+struct Late { label: u32, what: Cold }
+
+struct Unit {
+    a: Asm = Asm {}
+    l: Layout, s: Stubs
+    f: Whole, consts: Vec<hb.Value>
+    id: u32, flags: u32, params: u32
+    sites: Vec<hb.Site>, first_site: u32
+    seen: Vec<u16>                // for each instruction, what to expect of its operands, see expected
+    slots: Vec<hb.Value>          // the frame's registers right now, as a guess at the types to expect
+    known: Vec<u32>, base: u64    // the function's Native.resume, and what its offsets count from
+    entries: Vec<(u32, u32)> = [] // instructions that this unit adds to it, and their labels
+    stops: Vec<u32> = []          // and those that it adds as ALWAYS
+    versions: Vec<Version> = [], late: Vec<Late> = []
+    heads: Vec<u32>               // for each instruction, its last version. The others follow by Version.next
+    st: State
+    calls: u64                    // how many call instructions of this Vm have a place in Vm.calls
+    pins: u32 = 0                 // machine registers that the current instruction uses
+    turn: u64 = 0                 // which register to give up next
+}
+
+@inline fn slot(r: u8) -> At { At { base: W, disp: r.to_i32() * 8i32 } }
+@inline fn slot_high(r: u8) -> At { At { base: W, disp: r.to_i32() * 8i32 + 4i32 } }
+fn is_int(raw: u64) -> bool { raw >> 48u64 == hb.TAG_INT }
+fn is_double(raw: u64) -> bool { raw < hb.TAG_INT << 48u64 }
+
+fn target_of(i: hb.Ins) -> Option<u32> {
+    match i.op {
+        .Jump | .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined => .Some(i.imm.to_u32())
+        .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq => .Some(i.imm.to_u32())
+        _ => .None
+    }
+}
+/// The registers an instruction reads and the one it writes, or None if it ends the unit. No facts outlive that.
+fn effects(i: hb.Ins) -> Option<(Regs, u8)> {
+    let none = Regs {}
+    match i.op {
+        .LoadInt | .LoadConst | .LoadMisc => .Some((none, i.a))
+        .Move | .AddInt | .SubInt | .Inc | .Neg | .BitNot | .ToNumber | .ToNumeric | .ToKey => .Some((none.with(i.b), i.a))
+        .Add | .Sub | .Mul | .Div | .Rem | .And | .Or | .Xor | .Shl | .Sar | .Shr => .Some((none.with(i.b).with(i.c), i.a))
+        .Lt | .Le | .Gt | .Ge | .SEq | .SNe | .GetElem => .Some((none.with(i.b).with(i.c), i.a))
+        .Not | .CellGet | .GetField | .GetLength => .Some((none.with(i.b), i.a))
+        .CapGet | .GlobalGet => .Some((none, i.a))
+        // What a call reads is in the slots already.
+        .Call => .Some((none, i.a))
+        .Jump | .Poll => .Some((none, NONE))
+        .BindThis => .Some((none.with(0u8), NONE))
+        .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined | .CapSet | .GlobalSet | .CheckInit | .CheckCoercible => .Some((none.with(i.a), NONE))
+        .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq | .CellSet | .SetField | .DefField => .Some((none.with(i.a).with(i.b), NONE))
+        .SetElem => .Some((none.with(i.a).with(i.b).with(i.c), NONE))
+        _ => .None
+    }
+}
+
+/// Whether it is worth entering machine code at this instruction.
+fn starts(i: hb.Ins) -> bool { i.op is .Return | .ReturnUndef | .IncLoop || effects(i) is .Some(_) }
+
+fn liveness(ins: [hb.Ins]) -> Vec<Regs> {
+    let live: Vec<Regs> = Vec.filled(ins.len(), Regs {})
+    loop {
+        let changed = false
+        let k = ins.len()
+        while k > 0u64 {
+            k -= 1u64
+            let .Some((reads, write)) = effects(ins[k]) else { continue }
+            let after = if ins[k].op == .Jump || k + 1u64 == ins.len() { Regs {} } else { live[k + 1u64] }
+            if target_of(ins[k]) is .Some(t) { after = after.union(live[t.to_u64()]) }
+            if write != NONE { after = after.without(write) }
+            let now = after.union(reads)
+            if now != live[k] { live[k] = now; changed = true }
+        }
+        if !changed { return live }
+    }
+}
+
+/// The code of a unit, the instructions that it can be entered at with their offsets, and whether calls can enter it at
+/// offset 0. `calls`: how many places Vm.calls needs now.
+/// `stops`: the instructions to leave to drive whenever Blood comes to them.
+struct Made { bytes: Vec<u8>, entries: Vec<(u32, u32)>, stops: Vec<u32>, enters: bool, calls: u64, f: Whole }
+
+/// Compile function c from instruction `start` on, for the next place in the arena. Its registers are at `base` of the
+/// stack, or were or will be: they are only a guess at types.
+fn compile(l: Layout, s: Stubs, vm: hb.Vm, c: u32, base: u64, start: u32, arena: Arena, move f: Whole) -> Made {
+    let slots = vm.stack[base..base + vm.codes[c.to_u64()].regs.to_u64()].to_vec()
+    let flags = vm.codes[c.to_u64()].flags
+    let first_site = vm.codes[c.to_u64()].first_site
+    let site_count = vm.codes[c.to_u64()].site_count.to_u64()
+    // Without sites, the first can lie behind the end of the table since a collection made that shorter.
+    let sites = if site_count == 0u64 { [] } else { vm.sites[first_site.to_u64()..first_site.to_u64() + site_count].to_vec() }
+    let closure = if base == 0u64 { Option<u64>.None } else { function_data(vm, vm.stack[base - 1u64]) }
+    if closure is .Some(data) && vm.heap.funcs[data].code != c { closure = .None }
+    let seen = Vec.filled(f.ins.len(), 0u16)
+    for k in 0u64..f.ins.len() { if f.ins[k].op is .Call | .GetElem | .SetElem | .GetLength { seen[k] = expected(vm, f.ins, k, slots, closure) } }
+    let n = slots.len()
+    let heads = Vec.filled(f.ins.len(), NO_VERSION)
+    let u = Unit {
+        l, s, f: move f, consts: vm.codes[c.to_u64()].consts.clone(), id: c, flags, params: vm.codes[c.to_u64()].params, sites: move sites, first_site
+        seen: move seen, slots: move slots, heads: move heads, known: vm.natives[c.to_u64()].resume.clone(), base: arena.base, st: blank(n), calls: vm.calls.len() / SEEN_WORDS
+    }
+    // drive starts a function that wants its arguments in an array, and a class constructor.
+    let enters = start == 0u32 && flags & (hb.CF_ARGS | hb.CF_CTOR) == 0u32
+    if !enters && !u.pays(start) {
+        let Unit { calls, f, .. } = move u
+        return Made { bytes: [], entries: [], stops: [start], enters: false, calls, f: move f }
+    }
+    if enters { u.prologue() }
+    let _ = u.entry(start)
+    // The first is what the prologue runs into. Cold code goes after the rest, but it can need more blocks.
+    let next = 0u64
+    loop {
+        while next < u.versions.len() { if !u.versions[next].done { u.blocks(next.to_u32()) }; next += 1u64 }
+        let .Ok(x) = try u.late.pop() else { break }
+        u.cold(move x)
+    }
+    u.a.link(arena.next(u.a.bytes.len()))
+    let entries: Vec<(u32, u32)> = []
+    // Only a prologue can come before an instruction to stop at.
+    for (pc, label) in u.entries { if pc != start || u.pays(pc) { entries.push((pc, u.a.labels[label.to_u64()].to_u32())) } }
+    let Unit { a, calls, f, stops, .. } = move u
+    let Asm { bytes, .. } = move a
+    Made { bytes: move bytes, entries: move entries, stops: move stops, enters, calls, f: move f }
+}
+
+/// Let Blood and other units enter this one at pc, with nothing known but the constants. Returns the label to go there
+/// from here.
+fn Unit.entry(mut u: Unit, pc: u32) -> u32 {
+    if u.elsewhere(pc) is .Some(to) { return u.a.outside(to) }
+    for (k, label) in u.entries { if k == pc { return label } }
+    let begin = blank(u.slots.len())
+    if u.f.sure.len() != 0u64 {
+        let sure = u.f.sure[pc.to_u64()].both(u.f.live[pc.to_u64()])
+        for (r, raw) in u.f.values { if sure.has(r) { begin.facts[r.to_u64()] = Fact { kind: .Known, raw } } }
+    }
+    let v = u.version(pc, move begin)
+    let label = u.versions[v.to_u64()].label
+    u.entries.push((pc, label))
+    label
+}
+
+fn blank(n: u64) -> State { State { facts: Vec.filled(n, Fact {}), own: Vec.filled(32u64, NONE) } }
+
+// Versions
+
+fn Unit.version(mut u: Unit, pc: u32, move state: State) -> u32 {
+    let label = u.a.label()
+    let v = u.versions.len().to_u32()
+    u.versions.push(move Version { pc, state: move state, label, next: u.heads[pc.to_u64()] })
+    u.heads[pc.to_u64()] = v
+    v
+}
+/// The code that another unit has for pc.
+fn Unit.elsewhere(u: Unit, pc: u32) -> Option<u64> {
+    let at = u.known[pc.to_u64()]
+    if at > REFUSED { .Some(u.base + at.to_u64()) } else { .None }
+}
+
+/// The facts that a block at pc could use: those about live registers. A constant becomes its type, or each lap of a
+/// loop that counts would be a version of its own.
+fn Unit.useful(u: Unit, pc: u32) -> State {
+    let s = blank(u.st.facts.len())
+    for r in 0u64..s.facts.len() {
+        if !u.f.live[pc.to_u64()].has(r.to_u8()) { continue }
+        let f = u.st.facts[r]
+        if f.kind == .Known && !u.f.fixed.has(r.to_u8()) { f = Fact { kind: if is_int(f.raw) { .Int } else if is_double(f.raw) { .Double } else { .Any } } }
+        s.facts[r] = f
+        if f.at != NONE { s.own[f.at.to_u64()] = r.to_u8() }
+    }
+    s
+}
+/// Whether code compiled for `want` is right after `have`, once its machine registers are filled.
+fn accepts(want: State, have: State) -> bool {
+    for r in 0u64..want.facts.len() { if want.facts[r].kind != .Any && want.facts[r].kind != have.facts[r].kind { return false } }
+    true
+}
+fn worth(s: State) -> u32 {
+    let n = 0u32
+    for f in s.facts { if f.kind != .Any { n += 2u32 }; if f.at != NONE { n += 1u32 } }
+    n
+}
+
+/// The label to enter pc at from here, its version, and the machine registers to fill from their slots first.
+fn Unit.choose(mut u: Unit, pc: u32) -> (u32, u32, Vec<(u8, u8)>) {
+    // Compile nothing twice for what could be known here: the other unit finds it out again.
+    if u.elsewhere(pc) is .Some(to) { return (u.a.outside(to), NO_VERSION, []) }
+    let have = u.useful(pc)
+    let best = NO_VERSION
+    let count = 0u32
+    let v = u.heads[pc.to_u64()]
+    while v != NO_VERSION {
+        count += 1u32
+        let at = v.to_u64()
+        // Of equal ones, take the first.
+        if accepts(u.versions[at].state, have) && (best == NO_VERSION || worth(u.versions[at].state) >= worth(u.versions[best.to_u64()].state)) { best = v }
+        v = u.versions[at].next
+    }
+    let loads: Vec<(u8, u8)> = []
+    if count < VERSIONS && (best == NO_VERSION || worth(have) > worth(u.versions[best.to_u64()].state)) { best = u.version(pc, move have) }
+    else if best == NO_VERSION { best = u.version(pc, blank(u.st.facts.len())) }
+    else {
+        let want = u.versions[best.to_u64()].state.facts.clone()
+        for r in 0u64..want.len() { if want[r].at != NONE && u.st.facts[r].at != want[r].at { loads.push((r.to_u8(), want[r].at)) } }
+    }
+    (u.versions[best.to_u64()].label, best, move loads)
+}
+const ANY_CLOSURE: u16 = 0u16      // the native field of functions that are written in JS or bound
+const NO_VERSION: u32 = 0xffff_ffffu32
+
+fn Unit.fill(mut u: Unit, loads: [(u8, u8)]) {
+    for (r, m) in loads { if m < XMM { u.a.load(false, m, slot(r)) } else { u.a.loadx(m - XMM, slot(r)) } }
+}
+
+/// Jump to pc if cond holds.
+fn Unit.branch(mut u: Unit, cond: u8, pc: u32) {
+    let (to, _, loads) = u.choose(pc)
+    if loads.len() == 0u64 { u.a.jcc(cond, to) }
+    else { let edge = u.later(.Edge { loads: move loads, to }); u.a.jcc(cond, edge) }
+}
+
+/// Jump to pc.
+fn Unit.go(mut u: Unit, pc: u32) {
+    let (to, _, loads) = u.choose(pc)
+    u.fill(loads)
+    u.a.jmp(to)
+}
+
+/// Emit version v and the code it runs into.
+fn Unit.blocks(mut u: Unit, first: u32) {
+    let v = first
+    loop {
+        u.versions[v.to_u64()].done = true
+        u.a.bind(u.versions[v.to_u64()].label)
+        u.st = u.versions[v.to_u64()].state.clone()
+        let pc = u.versions[v.to_u64()].pc
+        if u.a.bytes.len() > MAX_BYTES {
+            // This unit has no code for pc after all, or `leave` would find that and come back here forever.
+            let label = u.versions[v.to_u64()].label
+            u.entries.retain { e => e.1 != label }
+            u.leave(pc)
+            return
+        }
+        // The next pc, or None after an instruction that does not run into another.
+        loop {
+            u.pins = 0u32
+            let .Some(next) = u.instruction(pc) else { return }
+            let jumped = next != pc + 1u32
+            pc = next
+            if jumped || u.f.joins[pc.to_u64()] || u.known[pc.to_u64()] > REFUSED { break }
+        }
+        let (to, w, loads) = u.choose(pc)
+        u.fill(loads)
+        if w == NO_VERSION || u.versions[w.to_u64()].done { u.a.jmp(to); return }
+        v = w
+    }
+}
+
+// Machine registers
+
+fn Unit.later(mut u: Unit, move what: Cold) -> u32 { let label = u.a.label(); u.late.push(move Late { label, what: move what }); label }
+fn Unit.exit(mut u: Unit, result: u32) { u.a.imm(RAX, result.to_u64()); u.a.jmp_far(u.s.out) }
+/// Go on at pc without facts. `always`: every path that comes here does, so the code belongs in this unit.
+fn Unit.leave(mut u: Unit, pc: u32, always: bool = false) {
+    if always { let to = u.entry(pc); u.a.jmp(to); return }
+    if u.elsewhere(pc) is .Some(to) { u.a.jmp_far(to); return }
+    u.a.imm(RAX, pc.to_u64())
+    u.a.jmp_far(u.s.leave)
+}
+/// drive always finishes the instruction at pc. Let it come back to this unit.
+fn Unit.stop(mut u: Unit, result: u32, pc: u32) {
+    u.exit(result)
+    if u.f.ins[pc.to_u64()].op is .Throw | .ThrowError || pc.to_u64() + 1u64 == u.f.ins.len() { return }
+    if u.pays(pc + 1u32) { let _ = u.entry(pc + 1u32) } else { u.stops.push(pc + 1u32) }
+}
+/// Whether machine code gets past the instruction at pc. Looking further ahead than one did not pay.
+fn Unit.pays(u: Unit, pc: u32) -> bool {
+    let i = u.f.ins[pc.to_u64()]
+    let native = u.seen[pc.to_u64()]
+    starts(i) && (i.op != .Call || native == ANY_CLOSURE || inlines(native, i.c)) && !u.on_bigs(i)
+}
+/// Whether this is arithmetic on what are probably BigInts, all of which is for drive.
+fn Unit.on_bigs(u: Unit, i: hb.Ins) -> bool { i.op is .Add | .Sub | .Mul | .Div | .Rem && (u.is_big(i.b) || u.is_big(i.c)) }
+fn Unit.is_big(u: Unit, r: u8) -> bool {
+    match u.fact(r).kind { .Known => u.fact(r).raw >> 48u64 == hb.TAG_BIG, .Any => u.slots[r.to_u64()].is_big(), _ => false }
+}
+
+fn Unit.fact(u: Unit, r: u8) -> Fact { u.st.facts[r.to_u64()] }
+fn Unit.pin(mut u: Unit, m: u8) { u.pins = u.pins | (1u32 << m.to_u32()) }
+/// Record what r's slot holds now, and which machine register caches it.
+fn Unit.learn(mut u: Unit, r: u8, f: Fact) {
+    let old = u.fact(r).at
+    if old != NONE { u.st.own[old.to_u64()] = NONE }
+    u.st.facts[r.to_u64()] = f
+    if f.at != NONE { u.st.own[f.at.to_u64()] = r }
+}
+/// A machine register that this instruction does not use yet.
+fn Unit.grab(mut u: Unit, double: bool) -> u8 {
+    let n: u64 = if double { 14u64 } else { 5u64 }
+    let pick = NONE
+    for i in 0u64..n {
+        let m = if double { XMM + 2u8 + i.to_u8() } else { GPRS[i] }
+        if u.st.own[m.to_u64()] == NONE && (u.pins >> m.to_u32()) & 1u32 == 0u32 { pick = m; break }
+    }
+    while pick == NONE {
+        u.turn += 1u64
+        let m = if double { XMM + 2u8 + (u.turn % n).to_u8() } else { GPRS[u.turn % n] }
+        if (u.pins >> m.to_u32()) & 1u32 == 0u32 { pick = m }
+    }
+    let owner = u.st.own[pick.to_u64()]
+    if owner != NONE { u.st.facts[owner.to_u64()].at = NONE; u.st.own[pick.to_u64()] = NONE }
+    u.pin(pick)
+    pick
+}
+/// The machine register for a new value of r: the one that r has already, so that a loop variable stays where it is.
+fn Unit.home(mut u: Unit, r: u8, double: bool) -> u8 {
+    let m = u.fact(r).at
+    if m != NONE && (m >= XMM) == double { m } else { u.grab(double) }
+}
+
+// Operands
+
+/// r as an operand of arithmetic. A constant that is no number stays a register, whose checks then fail as they should.
+fn Unit.arg(u: Unit, r: u8) -> Arg { let f = u.fact(r); if f.kind == .Known && f.raw < hb.TAG_MISC << 48u64 { .K(f.raw) } else { .R(r) } }
+fn Unit.surely_double(u: Unit, x: Arg) -> bool { match x { .K(raw) => is_double(raw), .R(r) => u.fact(r).kind == .Double } }
+/// Whether to expect an int32. Where nothing is known, go by what the register holds while this is compiled.
+fn Unit.expect_int(u: Unit, x: Arg) -> bool {
+    match x {
+        .K(raw) => is_int(raw)
+        .R(r) => match u.fact(r).kind { .Int => true, .Double => false, _ => !is_double(u.slots[r.to_u64()].raw) }
+    }
+}
+/// The machine register that holds x as an int32. A constant goes to `scratch`. Anything else than an int32 goes to `other`.
+fn Unit.int(mut u: Unit, x: Arg, scratch: u8, other: u32) -> u8 {
+    match x {
+        .K(raw) => { u.a.imm(scratch, raw & 0xffff_ffffu64); scratch }
+        .R(r) => {
+            let f = u.fact(r)
+            if f.at != NONE && f.kind == .Int { u.pin(f.at); return f.at }
+            if f.kind != .Int { u.a.alu_imm(false, CMP, .M(slot_high(r)), INT_HIGH); u.a.jcc(IF_NE, other) }
+            let m = u.grab(false)
+            u.a.load(false, m, slot(r))
+            u.learn(r, Fact { kind: .Int, at: m })
+            m
+        }
+    }
+}
+/// Check that r holds a double, not an int32, and cache it.
+fn Unit.only_double(mut u: Unit, r: u8, other: u32) {
+    u.a.load(true, RAX, slot(r))
+    u.a.alu(true, CMP, RAX, .R(TAG))
+    u.a.jcc(IF_AE, other)
+    let m = u.grab(true)
+    u.a.to_x(m - XMM, RAX)
+    u.learn(r, Fact { kind: .Double, at: m })
+}
+/// The xmm register that holds the number x as a double: a cache, or `scratch`. Anything else stops at pc.
+fn Unit.double(mut u: Unit, x: Arg, scratch: u8, pc: u32) -> u8 {
+    match x {
+        .K(raw) => {
+            let bits = if is_int(raw) { raw.to_u32().to_i32().to_f64().to_bits() } else { raw }
+            u.a.imm(RAX, bits)
+            u.a.to_x(scratch, RAX)
+            scratch
+        }
+        .R(r) => {
+            let f = u.fact(r)
+            if f.kind == .Double {
+                if f.at != NONE { u.pin(f.at); return f.at - XMM }
+                let m = u.grab(true)
+                u.a.loadx(m - XMM, slot(r))
+                u.learn(r, Fact { kind: .Double, at: m })
+                return m - XMM
+            }
+            if f.kind == .Int {
+                if f.at != NONE { u.a.int_to_x(false, scratch, f.at) } else { u.a.load(false, RAX, slot(r)); u.a.int_to_x(false, scratch, RAX) }
+                return scratch
+            }
+            u.boxed_double(r, scratch, pc)
+            scratch
+        }
+    }
+}
+/// The same from the slot alone, for a register with no facts.
+fn Unit.boxed_double(mut u: Unit, r: u8, x: u8, pc: u32) {
+    let back = u.a.label()
+    let other = u.later(.ToDouble { x, pc, back })
+    u.a.load(true, RAX, slot(r))
+    u.a.alu(true, CMP, RAX, .R(TAG))
+    u.a.jcc(IF_AE, other)
+    u.a.to_x(x, RAX)
+    u.a.bind(back)
+}
+
+fn Unit.store_int(mut u: Unit, r: u8, m: u8) {
+    u.a.lea(RAX, At { base: m, index: TAG })
+    u.a.store(true, slot(r), RAX)
+    u.learn(r, Fact { kind: .Int, at: m })
+}
+
+// Instructions
+
+/// The operands of an arithmetic instruction or a comparing jump, as the slots have them.
+fn operands(i: hb.Ins) -> (Arg, Arg) {
+    match i.op {
+        .AddInt | .SubInt | .Inc => (.R(i.b), .K(hb.Value.int(i.imm).raw))
+        .BitNot => (.R(i.b), .K(hb.Value.int(-1i32).raw))      // x ^ -1
+        .JumpLt | .JumpLe | .JumpGt | .JumpGe => (.R(i.a), .R(i.b))
+        _ => (.R(i.b), .R(i.c))
+    }
+}
+fn sse_of(op: hb.Op) -> u8 { match op { .Sub | .SubInt => SUBSD, .Mul => MULSD, _ => ADDSD } }
+/// The conditions for a comparing jump: after cmp a, b on int32, and after ucomisd on doubles. NaN makes every
+/// comparison false, which the unsigned conditions for "above" do, so Lt and Le compare the other way around.
+fn conditions(i: hb.Ins) -> (u8, u8, bool) {
+    let (int, double, swap) = match i.op {
+        .JumpLt => (IF_L, IF_A, true)
+        .JumpLe => (IF_LE, IF_AE, true)
+        .JumpGt => (IF_G, IF_A, false)
+        _ => (IF_GE, IF_AE, false)
+    }
+    // The lowest bit of a condition negates it.
+    if i.c != 0u8 { (int, double, swap) } else { (int ^ 1u8, double ^ 1u8, swap) }
+}
+
+/// Emit one instruction. Returns the one that runs next, or None if this ends the unit's path.
+fn Unit.instruction(mut u: Unit, pc: u32) -> Option<u32> {
+    let i = u.f.ins[pc.to_u64()]
+    if u.on_bigs(i) { u.stop(STOP | pc, pc); return .None }
+    match i.op {
+        .LoadInt => u.constant(i.a, hb.Value.int(i.imm).raw)
+        .LoadConst => u.constant(i.a, u.consts[i.imm.to_u32().to_u64()].raw)
+        .LoadMisc => u.constant(i.a, (hb.TAG_MISC << 48u64) | i.imm.to_u32().to_u64())
+        .Move => u.duplicate(i.a, i.b)
+        .Add if u.is_text(i.b) && u.fact(i.c).kind is .Any | .Known || u.is_text(i.c) && u.fact(i.b).kind is .Any | .Known => { let miss = u.later(.Exit(STOP | pc)); u.join(i, miss) }
+        .Add | .Sub | .Mul | .AddInt | .SubInt | .Inc => u.arithmetic(i, pc)
+        .And | .Or | .Xor | .Shl | .Sar | .Shr | .BitNot => u.bitwise(i, pc)
+        .Div => u.divide(i, pc)
+        .Rem => u.remainder(i, pc)
+        .Neg => u.negate(i, pc)
+        .ToNumber | .ToNumeric => u.number(i, pc)
+        .Jump => { return .Some(i.imm.to_u32()) }
+        .JumpLt | .JumpLe | .JumpGt | .JumpGe => u.compare(i, pc)
+        .JumpTrue | .JumpFalse => { return u.truth(i, pc) }
+        .JumpEq | .JumpSEq => { return u.equality(i, pc) }
+        .JumpNullish => u.nullish(i, pc)
+        .JumpDefined => u.defined(i, pc)
+        .Lt | .Le | .Gt | .Ge => u.order(i, pc)
+        .Not => u.not(i, pc)
+        .GetField => u.get_field(i, pc)
+        .SetField | .DefField => u.set_field(i, pc)
+        .GetLength => u.get_length(i, pc)
+        .GetElem => u.get_element(i, pc)
+        .SetElem => u.set_element(i, pc)
+        .GlobalGet => u.get_global(i, pc)
+        .GlobalSet => u.set_global(i, pc)
+        .CapGet | .CapSet | .CellGet | .CellSet => u.cells(i)
+        .CheckInit => u.check_init(i, pc)
+        .CheckCoercible => u.coercible(i, pc)
+        .BindThis => { let other = u.later(.Exit(STOP | pc)); let _ = u.object(0u8, other) }
+        .Call => { return u.call(i, pc) }
+        .Poll => u.spend(pc)
+        .Return | .ReturnUndef => {
+            u.give_back(i, pc)
+            return .None
+        }
+        .SEq | .SNe => { if !u.equal_value(i, pc) { return .None } }
+        .ToKey => u.key(i, pc)
+        _ => { u.stop(STOP | pc, pc); return .None }
+    }
+    .Some(pc + 1u32)
+}
+
+fn Unit.constant(mut u: Unit, r: u8, raw: u64) {
+    u.a.imm(RAX, raw)
+    u.a.store(true, slot(r), RAX)
+    u.learn(r, Fact { kind: .Known, raw })
+}
+
+fn Unit.duplicate(mut u: Unit, to: u8, from: u8) {
+    if to == from { return }
+    let f = u.fact(from)
+    if f.kind == .Known { u.constant(to, f.raw); return }
+    if f.at == NONE || f.kind == .Obj {
+        u.a.load(true, RAX, slot(from))
+        u.a.store(true, slot(to), RAX)
+        u.learn(to, Fact { kind: f.kind })
+        return
+    }
+    u.pin(f.at)
+    let m = u.home(to, f.kind == .Double)
+    if f.kind == .Double { u.a.movx(m - XMM, f.at - XMM); u.a.storex(slot(to), m - XMM); u.learn(to, Fact { kind: .Double, at: m }) }
+    else { u.a.mov(false, m, f.at); u.store_int(to, m) }
+}
+
+fn Unit.arithmetic(mut u: Unit, i: hb.Ins, pc: u32) {
+    let (x, y) = operands(i)
+    if x is .R(r) { x = u.arg(r) }
+    if y is .R(r) { y = u.arg(r) }
+    if u.expect_int(x) && u.expect_int(y) {
+        let other = u.later(.Numeric(pc))
+        let p = u.int(x, RCX, other)
+        // An int32 product of 0 is -0 when a factor is negative. It cannot be with a positive constant.
+        let positive = false
+        if y is .K(raw) { positive = raw.to_u32().to_i32() > 0i32 }
+        if y is .K(raw) && i.op != .Mul {
+            u.a.mov(false, RAX, p)
+            u.a.alu_imm(false, if i.op is .Sub | .SubInt { SUB } else { ADD }, .R(RAX), raw.to_u32().to_i32())
+        } else {
+            let q = u.int(y, RDX, other)
+            u.a.mov(false, RAX, p)
+            match i.op {
+                .Mul => u.a.imul(false, RAX, .R(q))
+                .Sub => u.a.alu(false, SUB, RAX, .R(q))
+                _ => u.a.alu(false, ADD, RAX, .R(q))
+            }
+            if i.op == .Mul && !positive {
+                // Leave a zero from a negative factor to the cold path. RCX may hold a constant that p still needs.
+                let fine = u.a.label()
+                u.a.jcc(IF_O, other)
+                u.a.test(false, RAX, RAX)
+                u.a.jcc(IF_NE, fine)
+                u.a.mov(false, RDX, q)
+                u.a.alu(false, OR, RDX, .R(p))
+                u.a.jcc(IF_S, other)
+                u.a.bind(fine)
+            }
+        }
+        if i.op != .Mul || positive { u.a.jcc(IF_O, other) }
+        let m = u.home(i.a, false)
+        u.a.mov(false, m, RAX)
+        u.store_int(i.a, m)
+        return
+    }
+    // One operand must be a double for certain, or the result could be an int32.
+    if !u.surely_double(x) && !u.surely_double(y) {
+        let other = u.later(.Numeric(pc))
+        let r = if !u.expect_int(x) { x } else { y }
+        if r is .R(k) { u.only_double(k, other) }
+    }
+    let p = u.double(x, 0u8, pc)
+    let q = u.double(y, 1u8, pc)
+    if p != 0u8 { u.a.movx(0u8, p) }
+    u.a.sse(sse_of(i.op), 0u8, .R(q))
+    let m = u.home(i.a, true)
+    u.a.movx(m - XMM, 0u8)
+    u.a.storex(slot(i.a), 0u8)
+    u.learn(i.a, Fact { kind: .Double, at: m })
+}
+
+fn Unit.compare(mut u: Unit, i: hb.Ins, pc: u32) {
+    let x = u.arg(i.a)
+    let y = u.arg(i.b)
+    let (int, double, swap) = conditions(i)
+    if u.expect_int(x) && u.expect_int(y) {
+        let other = u.later(.Compare(pc))
+        let p = u.int(x, RCX, other)
+        let q = u.int(y, RDX, other)
+        u.a.alu(false, CMP, p, .R(q))
+        u.branch(int, i.imm.to_u32())
+        return
+    }
+    // Whether an operand is an int32 or the equal double makes no difference here.
+    let p = u.double(x, 0u8, pc)
+    let q = u.double(y, 1u8, pc)
+    if swap { u.a.ucomisd(q, .R(p)) } else { u.a.ucomisd(p, .R(q)) }
+    u.branch(double, i.imm.to_u32())
+}
+
+// Cold paths. They know only what the slots hold.
+
+/// Load x into d if it is an int32, otherwise go to `other`.
+fn Unit.slot_int(mut u: Unit, x: Arg, d: u8, other: u32) {
+    match x {
+        .K(raw) => { if is_int(raw) { u.a.imm(d, raw & 0xffff_ffffu64) } else { u.a.jmp(other) } }
+        .R(r) => {
+            u.a.alu_imm(false, CMP, .M(slot_high(r)), INT_HIGH)
+            u.a.jcc(IF_NE, other)
+            u.a.load(false, d, slot(r))
+        }
+    }
+}
+fn Unit.slot_double(mut u: Unit, x: Arg, d: u8, pc: u32) {
+    match x { .R(r) => u.boxed_double(r, d, pc), .K(_) => { let _ = u.double(x, d, pc) } }
+}
+
+fn Unit.cold(mut u: Unit, move x: Late) {
+    let Late { label, what } = move x
+    u.a.bind(label)
+    match move what {
+        .Exit(result) => u.exit(result)
+        .Unpoll { pc, steps } => { u.a.alu_imm(true, ADD, .R(FUEL), steps); u.exit(STOP | pc) }
+        .Callee { pc, r, at, back } => u.cold_callee(pc, r, at, back)
+        .Numeric(pc) => {
+            let i = u.f.ins[pc.to_u64()]
+            let (x, y) = operands(i)
+            // A unit that expected a double can meet two int32 here.
+            let doubles = u.a.label()
+            u.slot_int(x, RCX, doubles)
+            u.slot_int(y, RDX, doubles)
+            u.a.mov(false, RAX, RCX)
+            match i.op {
+                .Mul => u.a.imul(false, RAX, .R(RDX))
+                .Sub | .SubInt => u.a.alu(false, SUB, RAX, .R(RDX))
+                _ => u.a.alu(false, ADD, RAX, .R(RDX))
+            }
+            u.a.jcc(IF_O, doubles)
+            if i.op == .Mul {
+                let fine = u.a.label()
+                u.a.test(false, RAX, RAX)
+                u.a.jcc(IF_NE, fine)
+                u.a.alu(false, OR, RCX, .R(RDX))
+                u.a.jcc(IF_S, doubles)
+                u.a.bind(fine)
+            }
+            u.cold_int(i.a, pc)
+            u.a.bind(doubles)
+            u.slot_double(x, 0u8, pc)
+            u.slot_double(y, 1u8, pc)
+            u.a.sse(sse_of(i.op), 0u8, .R(1u8))
+            u.cold_double(i.a, pc)
+        }
+        .Truth { pc, always } => u.cold_truth(pc, always)
+        .Equal { pc, always } => u.cold_equal(pc, always)
+        .Slot { pc, own, back } => {
+            let miss = u.later(.Exit(STOP | pc))
+            let site = u.site_at(u.f.ins[pc.to_u64()])
+            u.read_slot(site, own, miss)
+            u.a.jmp(back)
+        }
+        .Write { pc, adds, back } => {
+            let miss = u.later(.Exit(STOP | pc))
+            let i = u.f.ins[pc.to_u64()]
+            let site = u.site_at(i)
+            if adds { u.add_slot(site, i.b, true, miss) } else { u.write_slot(site, i.b, miss) }
+            u.a.jmp(back)
+        }
+        .SeenRead { pc, back } => u.cold_seen_read(pc, back)
+        .SeenWrite { pc, back } => u.cold_seen_write(pc, back)
+        .Constructed(pc) => u.cold_constructed(pc)
+        .Hole { pc, back } => {
+            let miss = u.later(.Exit(STOP | pc))
+            u.not_hole(miss)
+            u.a.jmp(back)
+        }
+        .Append { pc, array, n, back } => u.cold_append(pc, array, n, back)
+        .Length(pc) => u.cold_length(pc)
+        .Field(pc) => u.cold_field(pc)
+        .Name(pc) => u.cold_name(pc)
+        .Math { pc, op } => u.cold_math(pc, op)
+        .View { pc, n, back } => u.cold_view(pc, n, back)
+        .Raise(back) => { u.a.store(true, field(VM, u.l.vm_high), R8); u.a.jmp(back) }
+        .Fill(back) => u.cold_fill(back)
+        .Bits(pc) => u.cold_bits(pc)
+        .Divide(pc) => u.cold_divide(pc)
+        .Remainder(pc) => u.cold_remainder(pc)
+        .Negate(pc) => u.cold_negate(pc)
+        .StoreInt(pc) => { let i = u.f.ins[pc.to_u64()]; u.cold_int(i.a, pc) }
+        .StoreDouble(pc) => { let i = u.f.ins[pc.to_u64()]; u.cold_double(i.a, pc) }
+        .StoreUnsigned(pc) => { let i = u.f.ins[pc.to_u64()]; u.a.int_to_x(true, 0u8, RAX); u.cold_double(i.a, pc) }
+        .Compare(pc) => {
+            let i = u.f.ins[pc.to_u64()]
+            let (x, y) = operands(i)
+            let (_, double, swap) = conditions(i)
+            u.slot_double(x, 0u8, pc)
+            u.slot_double(y, 1u8, pc)
+            if swap { u.a.ucomisd(1u8, .R(0u8)) } else { u.a.ucomisd(0u8, .R(1u8)) }
+            let taken = u.a.label()
+            u.a.jcc(double, taken)
+            u.leave(pc + 1u32)
+            u.a.bind(taken)
+            u.leave(i.imm.to_u32())
+        }
+        .ToDouble { x, pc, back } => {
+            let other = u.later(.Exit(STOP | pc))
+            u.a.mov(true, RCX, RAX)
+            u.a.shift_imm(true, SHR, RCX, 32u8)
+            u.a.alu_imm(false, CMP, .R(RCX), INT_HIGH)
+            u.a.jcc(IF_NE, other)
+            u.a.int_to_x(false, x, RAX)
+            u.a.jmp(back)
+        }
+        .Edge { loads, to } => { u.fill(loads); u.a.jmp(to) }
+    }
+}

@@ -1,0 +1,95 @@
+/// Elements whose index is a string that names a property, where a shared site remembers it for the object's shape, as in
+/// hb.load_named and hb.store_named. A dictionary, and a string whose key is not known yet, are left to drive.
+namespace jit
+
+/// Both take an object's id in rax and a string's in rdx, and leave the address of the site for them in rcx and what
+/// Unit.header leaves in rax. The carry flag says that there is none. They keep every register but rax, rcx and rdx.
+@derive(Copy)
+struct NameCode { read: u64 = 0, write: u64 = 0 }
+
+fn name_code(mut a: Asm, l: Layout, at: u64) -> NameCode {
+    let read = a.bytes.len()
+    a.name_site(l, hb.SEEN_SITES, hb.SEEN)
+    let write = a.bytes.len()
+    a.name_site(l, hb.STORED_SITES, hb.STORED)
+    NameCode { read: at + read, write: at + write }
+}
+priv fn Asm.name_site(mut a: Asm, l: Layout, first: u64, count: u64) {
+    let none = a.label()
+    a.push(RSI)
+    a.mov(false, RSI, RDX)
+    a.str_at(l, RSI)
+    a.load(false, RSI, field(RSI, l.str_key))
+    // 0 is no key yet. With the highest bit it is an index.
+    a.test(false, RSI, RSI)
+    a.jcc(IF_LE, none)
+    a.lea(RAX, At { base: RAX, index: RAX, scale: 2u8 })
+    a.load(false, RDX, part(l.obj_shape))
+    // As in hb.seen_site and hb.stored_site.
+    a.imul_imm(false, RCX, RDX, 37i32)
+    a.alu(false, XOR, RCX, .R(RSI))
+    a.alu_imm(false, AND, .R(RCX), (count - 1u64).to_i32())
+    a.imul_imm(true, RCX, RCX, l.site_size.to_i32())
+    a.alu(true, ADD, RCX, .M(field(VM, l.vm_sites + l.vec_ptr)))
+    a.alu_imm(true, ADD, .R(RCX), (first * l.site_size.to_u64()).to_i32())
+    a.alu(false, CMP, RDX, .M(field(RCX, l.site_shape)))
+    a.jcc(IF_NE, none)
+    a.alu(false, CMP, RSI, .M(field(RCX, l.site_key)))
+    a.jcc(IF_NE, none)
+    a.pop(RSI)
+    a.ret()                  // two equal numbers leave no carry
+    a.bind(none)
+    a.pop(RSI)
+    a.bytes.push(0xf9u8)     // stc
+    a.ret()
+}
+
+/// The site for the object in r[o] and the name in r[k].
+priv fn Unit.name(mut u: Unit, o: u8, k: u8, code: u64, miss: u32) {
+    u.text(k, miss)
+    u.a.mov(false, RDX, RAX)
+    u.a.alu_imm(false, CMP, .M(slot_high(o)), OBJ_HIGH)
+    u.a.jcc(IF_NE, miss)
+    u.a.load(false, RAX, slot(o))
+    let find = u.a.outside(code)
+    u.a.call(find)
+    u.a.jcc(IF_B, miss)
+}
+/// rax = r[b][r[c]]
+fn Unit.read_name(mut u: Unit, i: hb.Ins, miss: u32) {
+    let own = u.a.label()
+    let done = u.a.label()
+    u.name(i.b, i.c, u.s.names.read, miss)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_next)), hb.GETTER.to_i32())
+    u.a.jcc(IF_E, miss)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_holder)), NO_ID32)
+    u.a.jcc(IF_E, own)
+    u.read_slot(0u32, false, miss)
+    u.a.jmp(done)
+    u.a.bind(own)
+    u.read_slot(0u32, true, miss)
+    u.a.bind(done)
+}
+/// r[a][r[b]] = r[c]
+fn Unit.write_name(mut u: Unit, i: hb.Ins, miss: u32) {
+    let adds = u.a.label()
+    let done = u.a.label()
+    u.name(i.a, i.b, u.s.names.write, miss)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_next)), NO_ID32)
+    u.a.jcc(IF_NE, adds)
+    u.write_slot(0u32, i.c, miss)
+    u.a.jmp(done)
+    u.a.bind(adds)
+    u.add_slot(0u32, i.c, true, miss)
+    u.a.bind(done)
+}
+/// GetElem or SetElem with something else than the int32 it expected as index.
+fn Unit.cold_name(mut u: Unit, pc: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let miss = u.later(.Exit(STOP | pc))
+    if i.op == .GetElem {
+        u.read_name(i, miss)
+        u.a.store(true, slot(i.a), RAX)
+    } else { u.write_name(i, miss) }
+    u.leave(pc + 1u32)
+}

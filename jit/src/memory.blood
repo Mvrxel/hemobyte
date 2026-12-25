@@ -1,0 +1,58 @@
+/// Memory for machine code. A page is writable until its code is complete and executable from then on, never both. It
+/// never becomes writable again, because another thread may be running what it holds.
+namespace jit
+
+pub shareable extern service Memory {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn protect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect"
+    fn copy(dst: u64, bytes: [u8]) -> u64 = "memmove"
+}
+
+const PAGE: u64 = 4096
+const ROOM: u64 = 67108864
+const LINE: u64 = 64
+const AHEAD: u64 = 65536         // how much becomes writable at a time, since each change of a page's rights is a system call
+const READ_WRITE: i32 = 3
+const READ_EXECUTE: i32 = 5
+const RESERVED: i32 = 0x4022      // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+
+/// There is no room for more code, or the system refuses to make memory executable. The interpreter goes on alone.
+@derive(Copy, Eq, Show)
+pub struct NoRoom {}
+
+/// One range of addresses for all code of the process, so a u32 can say where code is. It is filled from the front and
+/// never reused: an address names the same code for as long as the process lives, also in a copy of a Vm.
+@derive(Copy)
+struct Arena { base: u64 = 0, used: u64 = 0, writable: u64 = 0 }
+
+fn Arena.reserve() -> Arena needs { Memory } fails { NoRoom } {
+    let base = Memory.map(0u64, ROOM, 0i32, RESERVED, -1i32, 0i64)
+    if base == std.u64.MAX { fail NoRoom {} }
+    Arena { base }
+}
+
+fn pages(len: u64) -> u64 { (len + PAGE - 1u64) / PAGE * PAGE }
+/// Where the next code will be if it has this length, for code that names its own address. It starts anywhere in its first
+/// page, since the instruction cache goes by the place in the page: from the start, a few units would push out all others.
+fn Arena.next(a: Arena, len: u64) -> u64 {
+    let lines = (pages(len) - len) / LINE
+    a.base + a.used + a.used / PAGE * 23u64 % (lines + 1u64) * LINE
+}
+
+/// Returns the address of the code, which is a.next(code.len()) from before the call.
+fn Arena.install(mut a: Arena, code: [u8]) -> u64 needs { Memory } fails { NoRoom } {
+    let size = pages(code.len())
+    if size > ROOM - a.used { fail NoRoom {} }
+    let at = a.next(code.len())
+    let start = a.base + a.used
+    // Take the pages first. If a call below fails, nothing can reach them.
+    a.used += size
+    if a.used > a.writable {
+        let more = std.num.min(std.num.max(a.used - a.writable, AHEAD), ROOM - a.writable)
+        if Memory.protect(a.base + a.writable, more, READ_WRITE) != 0i32 { fail NoRoom {} }
+        a.writable += more
+    }
+    let _ = Memory.copy(at, code)
+    if Memory.protect(start, size, READ_EXECUTE) != 0i32 { fail NoRoom {} }
+    at
+}

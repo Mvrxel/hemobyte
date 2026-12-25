@@ -1,0 +1,425 @@
+/// Cached property access, globals, captured variables and array elements. Apart from layout.blood, only this file and
+/// calls.blood know how the heap is laid out. They read every table's address, shape and slot again on each access: a
+/// dictionary grows in place without a new shape, and a collection empties the sites.
+namespace jit
+
+const OBJ_HIGH: i32 = -262144      // the upper half of an object's slot, 0xfffc0000
+const NO_ID32: i32 = -1
+
+/// The machine register with the id of the object in r. Anything else goes to `other`.
+fn Unit.object(mut u: Unit, r: u8, other: u32) -> u8 {
+    let f = u.fact(r)
+    if f.kind == .Obj && f.at != NONE { u.pin(f.at); return f.at }
+    if f.kind != .Obj { u.a.alu_imm(false, CMP, .M(slot_high(r)), OBJ_HIGH); u.a.jcc(IF_NE, other) }
+    let m = u.grab(false)
+    u.a.load(false, m, slot(r))
+    u.learn(r, Fact { kind: .Obj, at: m })
+    m
+}
+/// Make u.part name parts of the object whose id is in m. Uses rax until the last of them.
+fn Unit.header(mut u: Unit, m: u8) { assert u.l.obj_size == 40u32; u.a.lea(RAX, At { base: m, index: m, scale: 2u8 }) }
+@inline fn part(offset: u32) -> At { At { base: OBJS, index: RAX, scale: 3u8, disp: offset.to_i32() } }
+/// Go to `other` unless the object is of a class.
+fn Unit.class_is(mut u: Unit, class: u8, other: u32) { u.a.cmp8(part(u.l.obj_class), class); u.a.jcc(IF_NE, other) }
+fn Unit.table(mut u: Unit, d: u8, vec: u32) { u.a.load(true, d, field(VM, vec + u.l.vec_ptr)) }
+
+/// The site of an instruction, as it was when compiling began, and how far it is into the table.
+fn Unit.site(u: Unit, i: hb.Ins) -> hb.Site { u.sites[(i.imm.to_u32() - u.first_site).to_u64()] }
+fn Unit.site_at(u: Unit, i: hb.Ins) -> u32 { i.imm.to_u32() * u.l.site_size }
+
+/// A Blood vector without capacity can hold items: those of a constant, which it copies at the first write. drive does
+/// that. `cap` is the vector's capacity.
+fn Unit.owned(mut u: Unit, cap: At, miss: u32) { u.a.alu_imm(true, CMP, .M(cap), 0i32); u.a.jcc(IF_E, miss) }
+
+// Below, the site is `site` bytes from rcx, and rax is what u.header left.
+
+/// Put the slot that the site names into rax: of the object itself, or else of the site's holder.
+fn Unit.read_slot(mut u: Unit, site: u32, own: bool, miss: u32) {
+    if !own {
+        u.a.load(false, RDX, field(RCX, site + u.l.site_epoch))
+        u.a.alu(false, CMP, RDX, .M(field(VM, u.l.vm_epoch)))
+        u.a.jcc(IF_NE, miss)
+        u.a.load(false, RDX, field(RCX, site + u.l.site_holder))
+        u.header(RDX)
+    }
+    u.a.load(true, RAX, part(u.l.obj_slots + u.l.vec_ptr))
+    u.a.load(false, RDX, field(RCX, site + u.l.site_slot))
+    u.a.load(true, RAX, At { base: RAX, index: RDX, scale: 3u8 })
+}
+/// Store r in the object's slot that the site names.
+fn Unit.write_slot(mut u: Unit, site: u32, r: u8, miss: u32) {
+    u.owned(part(u.l.obj_slots + u.l.vec_cap), miss)
+    u.a.load(true, RAX, part(u.l.obj_slots + u.l.vec_ptr))
+    u.a.load(false, RCX, field(RCX, site + u.l.site_slot))
+    u.a.load(true, RDX, slot(r))
+    u.a.store(true, At { base: RAX, index: RCX, scale: 3u8 }, RDX)
+}
+/// Give the object the new property that the site names, with r as its value. drive makes room, which costs memory, and
+/// changes prototypes. `checked`: a store has to know that the prototype chain is as it was, a definition does not.
+fn Unit.add_slot(mut u: Unit, site: u32, r: u8, checked: bool, miss: u32) {
+    if checked {
+        u.a.load(false, RDX, field(RCX, site + u.l.site_epoch))
+        u.a.alu(false, CMP, RDX, .M(field(VM, u.l.vm_epoch)))
+        u.a.jcc(IF_NE, miss)
+    }
+    u.a.test8(part(u.l.obj_flags), hb.OF_PROTO)
+    u.a.jcc(IF_NE, miss)
+    u.a.load(true, RDX, part(u.l.obj_slots + u.l.vec_len))
+    u.a.alu(true, CMP, RDX, .M(part(u.l.obj_slots + u.l.vec_cap)))
+    u.a.jcc(IF_AE, miss)
+    u.a.load(false, RCX, field(RCX, site + u.l.site_next))
+    u.a.store(false, part(u.l.obj_shape), RCX)
+    u.a.load(true, RCX, part(u.l.obj_slots + u.l.vec_ptr))
+    u.a.lea(RCX, At { base: RCX, index: RDX, scale: 3u8 })
+    u.a.alu_imm(true, ADD, .R(RDX), 1i32)
+    u.a.store(true, part(u.l.obj_slots + u.l.vec_len), RDX)
+    u.a.load(true, RDX, slot(r))
+    u.a.store(true, field(RCX, 0u32), RDX)
+}
+/// Point rcx at the shared site for the shape in edx and the name of instruction i, which saw another shape last. It is
+/// one of the `count` from `first` on.
+fn Unit.seen(mut u: Unit, i: hb.Ins, first: u64, count: u64, miss: u32) {
+    let key = u.site(i).key.raw.to_i32()
+    u.a.push(RAX)
+    // As in hb.seen_site and hb.stored_site.
+    u.a.imul_imm(false, RAX, RDX, 37i32)
+    u.a.alu_imm(false, XOR, .R(RAX), key)
+    u.a.alu_imm(false, AND, .R(RAX), (count - 1u64).to_i32())
+    u.a.imul_imm(true, RAX, RAX, u.l.site_size.to_i32())
+    u.a.lea(RCX, At { base: RCX, index: RAX, disp: (first * u.l.site_size.to_u64()).to_i32() })
+    u.a.pop(RAX)
+    u.a.alu(false, CMP, RDX, .M(field(RCX, u.l.site_shape)))
+    u.a.jcc(IF_NE, miss)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_key)), key)
+    u.a.jcc(IF_NE, miss)
+}
+
+/// Compare the shape of the object in r with the site's. Any other object goes to `other` with its shape in edx.
+fn Unit.shape_check(mut u: Unit, i: hb.Ins, r: u8, other: u32, miss: u32) {
+    let m = u.object(r, miss)
+    u.header(m)
+    u.table(RCX, u.l.vm_sites)
+    u.a.load(false, RDX, part(u.l.obj_shape))
+    u.a.alu(false, CMP, RDX, .M(field(RCX, u.site_at(i) + u.l.site_shape)))
+    u.a.jcc(IF_NE, other)
+}
+fn Unit.get_field(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    if u.site(i).shape == hb.STRING_VALUE { u.text_field(i, miss); return }
+    let back = u.a.label()
+    let own = u.site(i).holder == hb.NO_ID
+    let seen = u.later(.SeenRead { pc, back })
+    let text = u.later(.Field(pc))
+    u.shape_check(i, i.b, seen, text)
+    // Whichever this site is now is next. The other one is out of the way.
+    let other = u.later(.Slot { pc, own: !own, back })
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.site_at(i) + u.l.site_holder)), NO_ID32)
+    u.a.jcc(if own { IF_NE } else { IF_E }, other)
+    u.read_slot(u.site_at(i), own, miss)
+    u.a.bind(back)
+    u.any_result(i.a)
+}
+fn Unit.cold_seen_read(mut u: Unit, pc: u32, back: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let miss = u.later(.Exit(STOP | pc))
+    let own = u.a.label()
+    u.seen(i, hb.SEEN_SITES, hb.SEEN, miss)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_next)), hb.GETTER.to_i32())
+    u.a.jcc(IF_E, miss)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_holder)), NO_ID32)
+    u.a.jcc(IF_E, own)
+    u.read_slot(0u32, false, miss)
+    u.a.jmp(back)
+    u.a.bind(own)
+    u.read_slot(0u32, true, miss)
+    u.a.jmp(back)
+}
+/// Make rax, any value, the value of r.
+fn Unit.any_result(mut u: Unit, r: u8) { u.a.store(true, slot(r), RAX); u.learn(r, Fact {}) }
+
+/// SetField, and DefField, whose sites always name a new property.
+fn Unit.set_field(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    if i.op == .DefField {
+        u.shape_check(i, i.a, miss, miss)
+        u.add_slot(u.site_at(i), i.b, false, miss)
+        return
+    }
+    let back = u.a.label()
+    let adds = u.site(i).next_shape != hb.NO_ID
+    let seen = u.later(.SeenWrite { pc, back })
+    let other = u.later(.Write { pc, adds: !adds, back })
+    u.shape_check(i, i.a, seen, miss)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.site_at(i) + u.l.site_next)), NO_ID32)
+    u.a.jcc(if adds { IF_E } else { IF_NE }, other)
+    if adds { u.add_slot(u.site_at(i), i.b, true, miss) } else { u.write_slot(u.site_at(i), i.b, miss) }
+    u.a.bind(back)
+}
+fn Unit.cold_seen_write(mut u: Unit, pc: u32, back: u32) {
+    let i = u.f.ins[pc.to_u64()]
+    let miss = u.later(.Exit(STOP | pc))
+    let adds = u.a.label()
+    u.seen(i, hb.STORED_SITES, hb.STORED, miss)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.l.site_next)), NO_ID32)
+    u.a.jcc(IF_NE, adds)
+    u.write_slot(0u32, i.b, miss)
+    u.a.jmp(back)
+    u.a.bind(adds)
+    u.add_slot(0u32, i.b, true, miss)
+    u.a.jmp(back)
+}
+
+/// A name of the global object, whose shape is compared each time, or of a script's let, const or class.
+fn Unit.get_global(mut u: Unit, i: hb.Ins, pc: u32) {
+    let other = u.later(.Exit(STOP | pc))
+    if u.site(i).shape == hb.SCRIPT_CELL {
+        let early = u.later(.Exit(STOP | pc))
+        u.table(RCX, u.l.vm_sites)
+        u.a.alu_imm(false, CMP, .M(field(RCX, u.site_at(i) + u.l.site_shape)), hb.SCRIPT_CELL.to_i32())
+        u.a.jcc(IF_NE, other)
+        u.a.load(false, RDX, field(RCX, u.site_at(i) + u.l.site_slot))
+        u.table(RCX, u.l.vm_cells)
+        u.a.load(true, RAX, At { base: RCX, index: RDX, scale: 3u8 })
+        u.a.imm(RDX, hb.UNINIT.raw)
+        u.a.alu(true, CMP, RAX, .R(RDX))
+        u.a.jcc(IF_E, early)
+    } else {
+        u.global_shape(i, other)
+        u.read_slot(u.site_at(i), true, other)
+    }
+    u.any_result(i.a)
+}
+fn Unit.global_shape(mut u: Unit, i: hb.Ins, other: u32) {
+    u.a.load(false, RDX, field(VM, u.l.vm_global))
+    u.header(RDX)
+    u.table(RCX, u.l.vm_sites)
+    u.a.load(false, RDX, part(u.l.obj_shape))
+    u.a.alu(false, CMP, RDX, .M(field(RCX, u.site_at(i) + u.l.site_shape)))
+    u.a.jcc(IF_NE, other)
+}
+fn Unit.set_global(mut u: Unit, i: hb.Ins, pc: u32) {
+    let other = u.later(.Exit(STOP | pc))
+    if u.site(i).shape != hb.SCRIPT_CELL {
+        u.global_shape(i, other)
+        u.write_slot(u.site_at(i), i.a, other)
+        return
+    }
+    u.table(RCX, u.l.vm_sites)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.site_at(i) + u.l.site_shape)), hb.SCRIPT_CELL.to_i32())
+    u.a.jcc(IF_NE, other)
+    u.a.alu_imm(false, CMP, .M(field(RCX, u.site_at(i) + u.l.site_next)), NO_ID32)      // else it is a const
+    u.a.jcc(IF_NE, other)
+    u.a.load(false, RDX, field(RCX, u.site_at(i) + u.l.site_slot))
+    u.table(RCX, u.l.vm_cells)
+    u.a.imm(RAX, hb.UNINIT.raw)
+    u.a.alu(true, CMP, RAX, .M(At { base: RCX, index: RDX, scale: 3u8 }))
+    u.a.jcc(IF_E, other)
+    u.a.load(true, RAX, slot(i.a))
+    u.a.store(true, At { base: RCX, index: RDX, scale: 3u8 }, RAX)
+}
+
+// Captured variables
+
+/// The address of the running closure's captured cell.
+fn Unit.capture(mut u: Unit, index: u32) -> At {
+    u.a.load(false, RAX, field(FRAME, u.l.frame_data))
+    u.a.imul_imm(true, RAX, RAX, u.l.func_size.to_i32())
+    u.a.alu(true, ADD, RAX, .M(field(VM, u.l.vm_funcs + u.l.vec_ptr)))
+    u.a.load(true, RAX, field(RAX, u.l.func_cells + u.l.vec_ptr))
+    u.a.load(false, RAX, field(RAX, index * 4u32))
+    u.table(RCX, u.l.vm_cells)
+    At { base: RCX, index: RAX, scale: 3u8 }
+}
+/// The address of the cell in r.
+fn Unit.cell(mut u: Unit, r: u8) -> At {
+    u.a.load(false, RAX, slot(r))
+    u.table(RCX, u.l.vm_cells)
+    At { base: RCX, index: RAX, scale: 3u8 }
+}
+fn Unit.cells(mut u: Unit, i: hb.Ins) {
+    let at = match i.op { .CapGet | .CapSet => u.capture(i.imm.to_u32()), .CellGet => u.cell(i.b), _ => u.cell(i.a) }
+    if i.op is .CapGet | .CellGet { u.a.load(true, RAX, at); u.any_result(i.a); return }
+    u.a.load(true, RDX, slot(if i.op == .CapSet { i.a } else { i.b }))
+    u.a.store(true, at, RDX)
+}
+fn Unit.check_init(mut u: Unit, i: hb.Ins, pc: u32) {
+    if !(u.fact(i.a).kind is .Any | .Known) { return }
+    let early = u.later(.Exit(STOP | pc))
+    u.a.imm(RAX, hb.UNINIT.raw)
+    u.a.alu(true, CMP, RAX, .M(slot(i.a)))
+    u.a.jcc(IF_E, early)
+}
+
+// Arrays
+
+/// rcx = the address of the elements' vector of the dense array whose id is in m.
+fn Unit.elements(mut u: Unit, m: u8, miss: u32) {
+    u.header(m)
+    u.class_is(u.l.class_array, miss)
+    u.dense(miss)
+}
+/// The same for the array that u.header was for.
+fn Unit.dense(mut u: Unit, miss: u32) {
+    u.a.test8(part(u.l.obj_flags), hb.OF_SLOW)
+    u.a.jcc(IF_NE, miss)
+    u.vector()
+}
+fn Unit.get_length(mut u: Unit, i: hb.Ins, pc: u32) {
+    let other = u.later(.Length(pc))
+    if u.expects(pc, i.b, TEXT) { u.text_length(i, other); return }
+    let miss = u.later(.Exit(STOP | pc))
+    let m = u.object(i.b, other)
+    u.elements(m, miss)
+    u.a.load(false, RAX, field(RCX, u.l.vec_len))
+    u.int_result(i.a)
+}
+/// Point rcx at the elements and return the register that indexes them. `end`: not below the length, as no negative index is.
+/// `other`: the object is no array. `named`: the index is no int32. `writes`: the elements must belong to the array.
+fn Unit.element(mut u: Unit, o: u8, k: u8, miss: u32, end: u32, other: u32, named: u32, writes: bool = false) -> u8 {
+    let m = u.object(o, miss)
+    let n = NONE
+    if u.arg(k) is .K(raw) {
+        if !is_int(raw) { u.a.jmp(miss) }
+        n = u.grab(false)
+        u.a.imm(n, raw & 0xffff_ffffu64)
+    } else { n = u.int(.R(k), NONE, named) }
+    u.header(m)
+    u.class_is(u.l.class_array, other)
+    u.dense(miss)
+    u.a.alu(true, CMP, n, .M(field(RCX, u.l.vec_len)))
+    u.a.jcc(IF_AE, end)
+    if writes { u.owned(field(RCX, u.l.vec_cap), miss) }
+    u.a.load(true, RCX, field(RCX, u.l.vec_ptr))
+    n
+}
+fn Unit.not_hole(mut u: Unit, miss: u32) {
+    u.a.imm(RDX, hb.HOLE.raw)
+    u.a.alu(true, CMP, RAX, .R(RDX))
+    u.a.jcc(IF_E, miss)
+}
+fn Unit.get_element(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    if u.expects(pc, i.b, TEXT) { u.text_element(i, miss); return }
+    if u.expects(pc, i.c, NAMED) { u.read_name(i, miss); u.any_result(i.a); return }
+    let view = u.a.label()
+    let done = u.a.label()
+    let named = u.later(.Name(pc))
+    let n = u.element(i.b, i.c, miss, miss, view, named)
+    u.late.push(move Late { label: view, what: .View { pc, n, back: done } })
+    u.a.load(true, RAX, At { base: RCX, index: n, scale: 3u8 })
+    if is_double(u.slots[i.a.to_u64()].raw) {
+        // A double is no hole.
+        let back = u.a.label()
+        let other = u.later(.Hole { pc, back })
+        u.a.alu(true, CMP, RAX, .R(TAG))
+        u.a.jcc(IF_AE, other)
+        u.a.bind(back)
+    } else { u.not_hole(miss) }
+    u.a.bind(done)
+    u.any_result(i.a)
+}
+fn Unit.set_element(mut u: Unit, i: hb.Ins, pc: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    if u.expects(pc, i.b, NAMED) { u.write_name(i, miss); return }
+    let end = u.a.label()
+    let back = u.a.label()
+    let view = u.a.label()
+    let named = u.later(.Name(pc))
+    let n = u.element(i.a, i.b, miss, end, view, named, true)
+    u.late.push(move Late { label: view, what: .View { pc, n, back } })
+    u.late.push(move Late { label: end, what: .Append { pc, array: u.fact(i.a).at, n, back } })
+    u.a.load(true, RAX, At { base: RCX, index: n, scale: 3u8 })
+    u.not_hole(end)
+    u.a.load(true, RDX, slot(i.c))
+    u.a.store(true, At { base: RCX, index: n, scale: 3u8 }, RDX)
+    u.a.bind(back)
+}
+fn Unit.cold_view(mut u: Unit, pc: u32, n: u8, back: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    let i = u.f.ins[pc.to_u64()]
+    u.class_is(u.l.class_typed, miss)
+    u.a.mov(false, RDX, n)
+    if i.op == .SetElem { u.a.load(true, RCX, slot(i.c)) }
+    let to = u.a.outside(if i.op == .SetElem { u.s.views.set } else { u.s.views.get })
+    u.a.call(to)
+    u.a.jcc(IF_B, miss)
+    u.a.jmp(back)
+}
+/// The element after the last, where the array has room for it, or one that the array lacks.
+fn Unit.cold_append(mut u: Unit, pc: u32, array: u8, n: u8, back: u32) {
+    let miss = u.later(.Exit(STOP | pc))
+    let within = u.a.label()
+    u.plain_elements(array, miss)
+    u.owned(field(RCX, u.l.vec_cap), miss)
+    u.a.alu(true, CMP, n, .M(field(RCX, u.l.vec_len)))
+    u.a.jcc(IF_B, within)
+    u.a.jcc(IF_NE, miss)
+    u.a.alu(true, CMP, n, .M(field(RCX, u.l.vec_cap)))
+    u.a.jcc(IF_AE, miss)
+    u.a.lea(RDX, At { base: n, disp: 1i32 })
+    u.a.store(true, field(RCX, u.l.vec_len), RDX)
+    u.a.bind(within)
+    u.a.load(true, RCX, field(RCX, u.l.vec_ptr))
+    u.a.load(true, RDX, slot(u.f.ins[pc.to_u64()].c))
+    u.a.store(true, At { base: RCX, index: n, scale: 3u8 }, RDX)
+    u.a.jmp(back)
+}
+
+/// rcx = the address of the elements' vector of the array whose id is in m, if nothing it inherits from has a say in its
+/// elements, as in hb.plain_elements.
+fn Unit.plain_elements(mut u: Unit, m: u8, miss: u32) {
+    let site = hb.PLAIN_ARRAY.to_u32() * u.l.site_size
+    u.header(m)
+    u.table(RCX, u.l.vm_sites)
+    u.a.load(false, RDX, field(RCX, site + u.l.site_shape))
+    u.a.alu(false, CMP, RDX, .M(part(u.l.obj_shape)))
+    u.a.jcc(IF_NE, miss)
+    u.a.load(false, RDX, field(RCX, site + u.l.site_epoch))
+    u.a.alu(false, CMP, RDX, .M(field(VM, u.l.vm_epoch)))
+    u.a.jcc(IF_NE, miss)
+    u.a.test8(part(u.l.obj_flags), hb.OF_PROTO)
+    u.a.jcc(IF_NE, miss)
+    u.vector()
+}
+/// rcx = the address of the elements' vector of the array that u.header was for.
+fn Unit.vector(mut u: Unit) {
+    u.a.load(false, RAX, part(u.l.obj_data))
+    u.a.lea(RAX, At { base: RAX, index: RAX, scale: 1u8 })
+    u.table(RCX, u.l.vm_arrays)
+    u.a.lea(RCX, At { base: RCX, index: RAX, scale: 3u8 })
+}
+
+/// push with one argument and pop without any, on an array that inherits no elements.
+fn Unit.push_or_pop(mut u: Unit, i: hb.Ins, pc: u32, id: u16) {
+    let miss = u.later(.Exit(STOP | pc))
+    u.native(i.b, id, true, miss)
+    let m = u.object(i.b + 1u8, miss)
+    u.plain_elements(m, miss)
+    u.a.load(true, RDX, field(RCX, u.l.vec_len))
+    if id == hb.ARRAY_PUSH {
+        u.a.alu(true, CMP, RDX, .M(field(RCX, u.l.vec_cap)))
+        u.a.jcc(IF_AE, miss)
+        // The new length must be an int32.
+        u.a.alu_imm(true, CMP, .R(RDX), std.i32.MAX)
+        u.a.jcc(IF_AE, miss)
+        u.spend(pc)
+        u.a.load(true, RAX, slot(i.b + 2u8))
+        u.a.alu_imm(true, ADD, .R(RDX), 1i32)
+        u.a.store(true, field(RCX, u.l.vec_len), RDX)
+        u.a.load(true, RCX, field(RCX, u.l.vec_ptr))
+        u.a.store(true, At { base: RCX, index: RDX, scale: 3u8, disp: -8i32 }, RAX)
+        u.a.mov(false, RAX, RDX)
+        u.int_result(i.a)
+        return
+    }
+    let last = u.grab(false)
+    u.a.lea(last, At { base: RDX, disp: -1i32 })
+    u.a.test(true, RDX, RDX)
+    u.a.jcc(IF_E, miss)
+    u.a.load(true, RAX, field(RCX, u.l.vec_ptr))
+    u.a.load(true, RAX, At { base: RAX, index: last, scale: 3u8 })
+    u.not_hole(miss)
+    u.spend(pc)
+    u.a.store(true, field(RCX, u.l.vec_len), last)
+    u.any_result(i.a)
+}

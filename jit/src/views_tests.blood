@@ -1,0 +1,48 @@
+namespace jit
+
+/// Stores numbers in an array of every kind and reads them back, in one loop that sees all kinds and in one for each.
+priv const KINDS: str = "
+var K = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, Float16Array], out = '';
+function text(x) { return x === 0 && 1 / x < 0 ? '-0,' : x + ',' }
+function each(a, v) { for (var i = 0; i < v.length; i++) { a[i & 7] = v[i]; out += text(a[i & 7]) } a[8] = 1; a[-1] = 1; out += a[8] + a[-1] + a.length }
+function all(v) {
+    for (var k = 0; k < K.length; k++) each(new K[k](8), v)
+    for (var k = 0; k < K.length; k++) { each = Function('a', 'v', 'text', 'out', each.toString().replace(/^[^{]*./, '').replace(/}$/, '; return out')); out = each(new K[k](8), v, text, out) }
+}"
+
+test "elements of typed arrays match the interpreter on random numbers" (seed: u64) {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let t = std.tape.fresh(seed)
+        let v = ""
+        for _k in 0u64..40u64 {
+            // Around the limits of each kind, whole and not, or any 64 bits, of which many are NaN or subnormal in half the cases.
+            if t.pick(3u64) != 0u64 {
+                let limit = 1u64 << t.pick(64u64)
+                v.push("${if t.pick(2u64) == 0u64 { "-" } else { "" }}(${limit} + ${t.pick(5u64)} - 2) ${["", "+ 0.5", "- 0.5", "* 1.0000001", "/ 3"][t.pick(5u64)]},")
+            } else { v.push("bits(${t.pick(4294967296u64)}, ${if t.pick(2u64) == 0u64 { t.pick(4294967296u64) } else { 2146435072u64 + t.pick(1048576u64) }}),") }
+        }
+        let src = "$KINDS\nfunction bits(a, b) { return new Float64Array(new Uint32Array([a, b]).buffer)[0] }\nall([$v NaN, -0, 0, Infinity, -Infinity, undefined, null, true, '7', 'x']); throw Error(out)"
+        for limits in [hb.Limits {}, hb.Limits { steps: t.pick(6000u64) + 1u64 }] {
+            let (want, _) = provide { Quiet } { outcome(src, limits) }
+            let (got, units) = provide { Native } { outcome(src, limits) }
+            same(src, limits, want, got)
+            assert want.error.starts_with("Error: ") || limits.steps != 0u64
+            assert units > 0u64 || limits.steps != 0u64
+        }
+    } }
+}
+
+test "typed arrays whose buffer changes match the interpreter" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        // The change comes from a call in the loop, right before machine code goes on.
+        for change in [
+            "b.resize(20)", "b.resize(0)", "b.resize(64)", "b.transfer()", "a = new Int32Array(b.transferToImmutable())", "a = new Int32Array(new SharedArrayBuffer(48))"
+            "a = new Int32Array(b, 8, 2)", "a = new Int32Array(b, 8)", "a = new BigInt64Array(6)", "a = new DataView(b)", "a = [5, 6]", "a = 'text'", "Object.setPrototypeOf(a, { 9: 5 })", "a = new Proxy(a, {})"
+        ] {
+            let src = "var b = new ArrayBuffer(48, { maxByteLength: 64 }), a = new Int32Array(b), s = ''; function change(i) { if (i == 300) $change } function run(n) { for (var i = 0; i < n; i++) { change(i); try { a[i % 13] = i; s += a[i % 13] + ',' + a[i % 7] + ';' } catch (e) { s += e.message } } } run(500); throw Error(s.slice(-4000))"
+            let (want, _) = provide { Quiet } { outcome(src, hb.Limits {}) }
+            let (got, _) = provide { Native } { outcome(src, hb.Limits {}) }
+            same(src, hb.Limits {}, want, got)
+        }
+    } }
+}

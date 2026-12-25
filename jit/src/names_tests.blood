@@ -1,0 +1,53 @@
+namespace jit
+
+test "elements by name match the interpreter for every kind of object and name" (seed: u64) {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let t = std.tape.fresh(seed)
+        // Objects with few different names, so that names that are missing here are on a prototype, or added later.
+        let list = ""
+        for _k in 0u64..t.pick(5u64) + 3u64 {
+            let fields = ""
+            for _f in 0u64..t.pick(5u64) { let n = ["a", "b", "c", "length", "7", "x"][t.pick(6u64)]; fields.push("'$n': ${t.pick(100u64)}, ") }
+            let made = ["{ $fields }", "Object.create({ $fields })", "{ $fields get b() { return this.a + 1 }, set b(v) { this.a = v } }", "{ __proto__: { $fields set x(v) { log += v } }, c: 1 }"
+                "Object.freeze({ $fields })", "Object.defineProperty({ $fields }, 'a', { value: 5, writable: false, configurable: true })", "Object.preventExtensions({ $fields a: 1 })"
+                "less({ $fields c: 2, x: 0.5 })", "[1, 2, 3]", "Object.assign([], { $fields })", "new Proxy({ $fields }, {})", "'text'", "function f(a, b) {}", "new Int8Array(9)", "null", "5"]
+            list.push(made[if t.pick(2u64) == 0u64 { t.pick(4u64) } else { t.pick(made.len()) }])
+            list.push(", ")
+        }
+        let names = ""
+        for _k in 0u64..6u64 { names.push(["'a'", "'b'", "'c'", "'x'", "'length'", "'7'", "one + 'a'", "('b' + one + one).slice(0, 1)", "'x' + one", "7", "Symbol.iterator", "'a' + i % 9", "undefined", "'toString'"][t.pick(14u64)]); names.push(", ") }
+        // The change comes between two laps that reach machine code.
+        let change = ["", "delete v[i % v.length].a", "Object.prototype.x = i", "Object.defineProperty(Object.prototype, 'c', { get: function () { return log.length }, set: function (v) { log += v }, configurable: true })", "Object.freeze(v[1])", "v[0] = { b: 1 }", "Object.setPrototypeOf(v[0], { a: 1, b: i })"][t.pick(7u64)]
+        let strict = ["", "'use strict';"][t.pick(2u64)]
+        let src = "var log = '', one = '', v = [$list], out = '';
+function less(o) { delete o.c; delete o.x; return o }
+function show(x) { return typeof x === 'function' ? 'f' : typeof x === 'symbol' ? 's' : x + '' }
+function read(o, k) { try { return show(o[k]) } catch (e) { return e.message } }
+function write(o, k, x) { $strict try { o[k] = x } catch (e) { log += e.message } }
+function add(k, x) { var o = { c: 3 }; o[k] = x; o[k] = x; o.z = 1; return Object.keys(o) + show(o[k]) }
+function run(n) { for (var i = 0; i < n; i++) { if (i == 90) { try { $change } catch (e) { log += e.message } } var names = [$names], o = v[i % v.length], k = names[i % 5], q = names[(i >> 3) % 6]; out += read(o, k); if (i % 3 == 0) write(o, q, i); out += read(o, q) + add(k, i) + ' ' } }
+run(200); throw Error(out.slice(-3000) + out.length + log.slice(-2000) + log.length)"
+        for limits in [hb.Limits {}, hb.Limits { steps: t.pick(9000u64) + 1u64 }, hb.Limits { memory_bytes: 1500000u64 + t.pick(600000u64) }] {
+            let (want, _) = provide { Quiet } { outcome(src, limits) }
+            let (got, _) = provide { Native } { outcome(src, limits) }
+            same(src, limits, want, got)
+            assert want.error.starts_with("Error: ") || limits.steps != 0u64 || limits.memory_bytes != 0u64
+        }
+    } }
+}
+
+test "a shared site is only used for its own shape and name" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        // Names and shapes are numbered in the order they are made, and the site for both together repeats after 512 of either.
+        let src = "var log = '', o = {}, names = [], list = [];
+for (var i = 0; i < 1100; i++) { var k = 'p' + i; k in o; names.push(k); var q = i & 512 ? { b: 0, a: i } : { a: i }; q[k] = -i; list.push(q) }
+for (var i = 0; i < 1100; i += 128) o[names[i]] = i;
+function name(n) { var s = 0; for (var i = 0; i < n; i++) { var k = names[i % 9 * 128]; s = (s * 3 + o[k]) % 1000003; o[k] = i; s = (s * 3 + o[k]) % 1000003 } return s }
+function shape(n, k) { var s = 0; for (var i = 0; i < n; i++) { var x = list[i % 9 * 128]; s = (s * 3 + x[k]) % 1000003; x[k] = i; s = (s * 3 + x[k]) % 1000003 } return s }
+throw Error(name(2100) + ' ' + shape(2100, names[0].slice(0, 0) + 'a'))"
+        let (want, _) = provide { Quiet } { outcome(src, hb.Limits {}) }
+        let (got, units) = provide { Native } { outcome(src, hb.Limits {}) }
+        same(src, hb.Limits {}, want, got)
+        assert want.error.starts_with("Error: ") && !want.error.contains("NaN") && units > 0u64
+    } }
+}

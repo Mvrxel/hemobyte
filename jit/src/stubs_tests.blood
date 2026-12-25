@@ -1,0 +1,78 @@
+namespace jit
+
+test "machine code hands back steps, frames and results on every way out" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Quiet } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str("function f() { return 1 } f()"), "a.js", false)?
+        let arena = Arena.reserve()?
+        let l = measure(mut vm, arena.install(PROBES)?)?
+        let (shared, s) = stubs(l, arena.base, arena.next(PAGE))
+        let _ = arena.install(shared.bytes)?
+
+        // Spends 3 steps, pushes a copy of nothing but a frame's place, and stops at instruction 7.
+        let a = Asm {}
+        a.alu_imm(true, SUB, .R(FUEL), 3i32)
+        a.alu_imm(true, ADD, .R(FRAME), 32i32)
+        a.push(RAX)
+        a.imm(RAX, 7u64)
+        a.jmp_far(s.out)
+        a.link(arena.next(a.bytes.len()))
+        let stops = arena.install(a.bytes)?
+        // Returns its r[1] from the last frame.
+        let a = Asm {}
+        a.load(true, RAX, field(W, 8u32))
+        a.alu_imm(true, SUB, .R(FRAME), 32i32)
+        a.ret()
+        let returns = arena.install(a.bytes)?
+        // Goes on at instruction 2.
+        let a = Asm {}
+        a.imm(RAX, 2u64)
+        a.jmp_far(s.leave)
+        a.link(arena.next(a.bytes.len()))
+        let leaves = arena.install(a.bytes)?
+
+        while vm.natives.len() < vm.codes.len() { vm.natives.push(move hb.Native {}) }
+        let frame = hb.Frame { code: 0u32, func: hb.NO_ID, data: 0u32, base: 5u32, pc: 0u32, flags: 0u32, new_target: hb.UNDEF }
+        vm.frames.push(frame)
+        vm.frames.push(frame)
+        vm.stack[6u64] = hb.Value.int(42i32)
+        vm.fuel = 1000u64
+        // The frame goes on at instruction 1. Its function counts down, then has no code there, then never gets any, then has
+        // no room for more frames.
+        vm.frames.reserve(CLIMB + 1u64)
+        assert go(mut vm, s.enter, std.u64.MAX) == MISS
+        vm.natives[0u64].heat = 2u32
+        assert go(mut vm, s.enter, std.u64.MAX) == COLD && vm.natives[0u64].heat == 1u32
+        assert go(mut vm, s.enter, std.u64.MAX) == MISS && vm.natives[0u64].heat == 1u32
+        vm.natives[0u64].resume = Vec.filled(4u64, 0u32)
+        assert go(mut vm, s.enter, std.u64.MAX) == MISS
+        vm.natives[0u64].resume[1u64] = ALWAYS
+        assert go(mut vm, s.enter, std.u64.MAX) == STOP + 1u32
+        vm.natives[0u64].resume[1u64] = REFUSED
+        assert go(mut vm, s.enter, std.u64.MAX) == MISS
+        vm.natives[0u64].resume[1u64] = (stops - arena.base).to_u32()
+        vm.frames = vm.frames[0u64..2u64].to_vec()
+        assert go(mut vm, s.enter, std.u64.MAX) == MISS && vm.fuel == 1000u64
+        vm.frames.reserve(CLIMB + 1u64)
+        assert go(mut vm, s.enter, std.u64.MAX) == STOP + 7u32
+        assert vm.fuel == 997u64 && vm.frames.len() == 3u64
+        vm.frames.truncate(2u64)
+
+        vm.natives[0u64].resume[1u64] = (leaves - arena.base).to_u32()
+        assert go(mut vm, s.enter, 0u64) == RESUME + 2u32
+        assert vm.fuel == 997u64 && vm.frames.len() == 2u64
+        // It borrows 5 of these steps and gives 2 back.
+        vm.natives[0u64].resume[2u64] = (stops - arena.base).to_u32()
+        assert go(mut vm, s.enter, 7u64) == STOP + 7u32 && vm.fuel == 994u64
+        vm.frames.truncate(2u64)
+
+        // The caller's pc names instruction 0, whose r[a] gets the result, and it goes on at instruction 1.
+        vm.frames[1u64].pc = 2u32
+        vm.natives[0u64].resume = [0u32, 0u32, 0u32, (returns - arena.base).to_u32()]
+        let r = vm.codes[0u64].ins[0u64].a.to_u64()
+        assert go(mut vm, s.enter, std.u64.MAX) == RESUME + 1u32
+        assert vm.stack[5u64 + r] == hb.Value.int(42i32) && vm.frames.len() == 1u64 && vm.fuel == 994u64
+        vm.frames.clear()
+        vm.natives.clear()
+    } }
+}

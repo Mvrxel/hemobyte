@@ -1,0 +1,129 @@
+/// Calls of the Math functions that take a few instructions, as hb.quick_math has them. A result that machine code finds
+/// hard, such as -0 or NaN, is left to drive.
+namespace jit
+
+/// Which of them the native function `id` is, if machine code has it for this many arguments.
+fn math_op(id: u16, argc: u8) -> Option<hb.MathOp> {
+    if id < hb.MATH_FAMILY { return .None }
+    let .Some(op) = hb.MathOp.at((id - hb.MATH_FAMILY).to_u64()) else { return .None }
+    let known = match op {
+        .Min | .Max | .Imul => argc == 2u8
+        .Abs | .Floor | .Ceil | .Round | .Trunc | .Sqrt => argc == 1u8
+        _ => false
+    }
+    if known { .Some(op) } else { .None }
+}
+
+/// i probably calls the Math function `op`.
+fn Unit.math(mut u: Unit, i: hb.Ins, pc: u32, op: hb.MathOp) {
+    let miss = u.later(.Exit(STOP | pc))
+    let (x, y) = (i.b + 2u8, i.b + 3u8)
+    u.native(i.b, hb.MATH_FAMILY + op.tag().to_u16(), false, miss)
+    if op != .Sqrt && u.expect_int(.R(x)) && (i.c == 1u8 || u.expect_int(.R(y))) {
+        let other = if op == .Imul { miss } else { u.later(.Math { pc, op }) }
+        let p = u.int(.R(x), NONE, other)
+        let q = if i.c == 2u8 { u.int(.R(y), NONE, other) } else { NONE }
+        let done = u.a.label()
+        u.a.mov(false, RAX, p)
+        match op {
+            .Imul => u.a.imul(false, RAX, .R(q))
+            .Min | .Max => {
+                u.a.alu(false, CMP, RAX, .R(q))
+                u.a.jcc(if op == .Min { IF_LE } else { IF_GE }, done)
+                u.a.mov(false, RAX, q)
+            }
+            .Abs => {
+                u.a.test(false, RAX, RAX)
+                u.a.jcc(IF_NS, done)
+                u.a.unary(false, NEG, RAX)
+                u.a.jcc(IF_O, miss)
+            }
+            _ => {}
+        }
+        u.a.bind(done)
+        u.spend(pc)
+        u.int_result(i.a)
+        return
+    }
+    if op == .Imul { u.a.jmp(miss); return }
+    u.math_double(i, pc, op, miss)
+    u.any_result(i.a)
+}
+/// The same for any numbers, whose types the call did not expect.
+fn Unit.cold_math(mut u: Unit, pc: u32, op: hb.MathOp) {
+    let miss = u.later(.Exit(STOP | pc))
+    let i = u.f.ins[pc.to_u64()]
+    u.math_double(i, pc, op, miss)
+    u.a.store(true, slot(i.a), RAX)
+    u.leave(pc + 1u32)
+}
+/// rax = the result, any value. Reads the arguments from their slots and takes the step.
+fn Unit.math_double(mut u: Unit, i: hb.Ins, pc: u32, op: hb.MathOp, miss: u32) {
+    let done = u.a.label()
+    u.boxed_double(i.b + 2u8, 0u8, pc)
+    if i.c == 2u8 { u.boxed_double(i.b + 3u8, 1u8, pc) }
+    match op {
+        .Min | .Max => {
+            let differ = u.a.label()
+            u.a.ucomisd(0u8, .R(1u8))
+            u.a.jcc(IF_P, miss)
+            u.a.jcc(IF_NE, differ)
+            // Equal ones have the same bits, or they are the two zeros.
+            u.a.from_x(RAX, 0u8)
+            u.a.from_x(RCX, 1u8)
+            u.a.alu(true, if op == .Min { OR } else { AND }, RAX, .R(RCX))
+            u.a.to_x(0u8, RAX)
+            u.a.jmp(done)
+            u.a.bind(differ)
+            u.a.jcc(if op == .Min { IF_B } else { IF_A }, done)
+            u.a.movx(0u8, 1u8)
+        }
+        .Abs => {
+            u.a.from_x(RAX, 0u8)
+            u.a.shift_imm(true, SHL, RAX, 1u8)
+            u.a.shift_imm(true, SHR, RAX, 1u8)
+            u.a.to_x(0u8, RAX)
+        }
+        .Sqrt => u.a.sse(SQRTSD, 0u8, .R(0u8))
+        _ => u.round(op, miss)
+    }
+    u.a.bind(done)
+    u.spend(pc)
+    let number = u.a.outside(u.s.views.number)
+    u.a.call(number)
+}
+/// Round xmm0 to an integer. All doubles that do not fit in 64 bits, and a result of -0, go to `miss`.
+fn Unit.round(mut u: Unit, op: hb.MathOp, miss: u32) {
+    u.a.from_x(RDX, 0u8)
+    u.a.x_to_int(true, RAX, 0u8)
+    // Only the smallest integer, which stands for all that do not fit, overflows here.
+    u.a.alu_imm(true, CMP, .R(RAX), 1i32)
+    u.a.jcc(IF_O, miss)
+    if op != .Trunc {
+        let whole = u.a.label()
+        u.a.int_to_x(true, 1u8, RAX)
+        if op == .Ceil { u.a.ucomisd(0u8, .R(1u8)) } else { u.a.ucomisd(1u8, .R(0u8)) }
+        u.a.jcc(IF_BE, whole)
+        u.a.alu_imm(true, if op == .Ceil { ADD } else { SUB }, .R(RAX), 1i32)
+        u.a.bind(whole)
+    }
+    if op == .Round {
+        // rax is the floor of x. Their difference is exact, or x is so close below 0 that it rounds to 0 either way.
+        let down = u.a.label()
+        u.a.int_to_x(true, 1u8, RAX)
+        u.a.sse(SUBSD, 0u8, .R(1u8))
+        u.a.imm(RCX, (0.5f64).to_bits())
+        u.a.to_x(1u8, RCX)
+        u.a.ucomisd(0u8, .R(1u8))
+        u.a.jcc(IF_B, down)
+        u.a.alu_imm(true, ADD, .R(RAX), 1i32)
+        u.a.bind(down)
+    }
+    let fine = u.a.label()
+    u.a.test(true, RAX, RAX)
+    u.a.jcc(IF_NE, fine)
+    u.a.test(true, RDX, RDX)
+    u.a.jcc(IF_S, miss)
+    u.a.bind(fine)
+    u.a.int_to_x(true, 0u8, RAX)
+}

@@ -1,0 +1,47 @@
+/// Blood keeps the items of a constant vector in the program, where every copy reads them until the first write.
+namespace jit
+
+const SHARED_ITEMS: Vec<hb.Value> = [hb.TRUE, hb.FALSE]
+const SHARED_SITES: Vec<hb.Site> = [hb.Site { key: hb.K_LENGTH, shape: 1u32, slot: 2u32, holder: 3u32, epoch: 4u32, next_shape: 5u32 }]
+const SHARED_OBJECTS: Vec<hb.Obj> = [hb.Obj { shape: 0u32, data: 0u32, class: .Object, flags: 0u8, slots: [] }]
+const SHARED_ARRAYS: Vec<Vec<hb.Value>> = [[hb.TRUE, hb.FALSE]]
+/// The capacity as the vector's own words have it. Vec.cap() gives the length for one that shares a constant's items.
+priv fn capacity<T>(mut v: Vec<T>, probe: u64, l: Layout) -> u64 needs { Probe } { load64(probe, table_at(mut v, probe) + l.vec_cap.to_u64()) }
+
+test "a store leaves a constant alone that an object or an array shares its items with" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager, Native } {
+        let probe = install(PROBES)
+        let vm = hb.Vm.new(hb.Limits {})
+        let l = measure(mut vm, probe)?
+        // The five tables that machine code writes to.
+        vm.stack = SHARED_ITEMS
+        vm.heap.cells = SHARED_ITEMS
+        vm.sites = SHARED_SITES
+        vm.heap.objs = SHARED_OBJECTS
+        vm.heap.arrays = SHARED_ARRAYS
+        assert capacity(mut vm.stack, probe, l) == 0u64 && capacity(mut vm.heap.cells, probe, l) == 0u64
+        assert capacity(mut vm.heap.objs, probe, l) == 0u64 && capacity(mut vm.heap.arrays, probe, l) == 0u64
+        assert capacity(mut vm.sites, probe, l) == 0u64
+        own_tables(mut vm)
+        assert capacity(mut vm.stack, probe, l) != 0u64 && capacity(mut vm.heap.cells, probe, l) != 0u64
+        assert capacity(mut vm.heap.objs, probe, l) != 0u64 && capacity(mut vm.heap.arrays, probe, l) != 0u64
+        assert capacity(mut vm.sites, probe, l) != 0u64 && vm.sites[0u64].next_shape == 5u32
+        assert vm.stack[1u64] == hb.FALSE && vm.heap.arrays[0u64][1u64] == hb.FALSE
+
+        let vm = hb.Vm.new(hb.Limits {})
+        // `in` always stops for drive. After it machine code goes on, so no other store comes first.
+        let _ = vm.eval(std.bytes.of_str("var o = { x: 1, y: 2 }, a = [1, 2], b; function set(n) { for (var i = 0; i < n; i++) { 1 in o; o.x = i } } function put(n) { for (var i = 0; i < n; i++) { 1 in o; a[1] = i } } function pop(n) { for (var i = 0; i < n; i++) { 1 in o; b = a.pop(); if (i > 9) a[1] = i } } set(900); put(900); pop(900)"), "a.js", false)?
+        let o = vm.eval(std.bytes.of_str("o"), "b.js", false)?.id().to_u64()
+        let d = vm.heap.objs[vm.eval(std.bytes.of_str("a"), "b.js", false)?.id().to_u64()].data.to_u64()
+        for call in ["set(1)", "put(1)", "pop(1)"] {
+            vm.heap.objs[o].slots = SHARED_ITEMS
+            vm.heap.arrays[d] = SHARED_ITEMS
+            assert capacity(mut vm.heap.objs[o].slots, probe, l) == 0u64 && capacity(mut vm.heap.arrays[d], probe, l) == 0u64
+            let _ = vm.eval(std.bytes.of_str(call), "c.js", false)?
+            assert SHARED_ITEMS.len() == 2u64 && SHARED_ITEMS[0u64] == hb.TRUE && SHARED_ITEMS[1u64] == hb.FALSE
+            assert vm.heap.objs[o].slots[1u64] == hb.FALSE && vm.heap.arrays[d][0u64] == hb.TRUE
+            assert vm.heap.objs[o].slots[0u64] == (if call == "set(1)" { hb.Value.int(0i32) } else { hb.TRUE })
+            assert vm.heap.arrays[d].len() == (if call == "pop(1)" { 1u64 } else { 2u64 })
+        }
+    } }
+}

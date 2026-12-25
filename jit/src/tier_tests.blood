@@ -1,0 +1,161 @@
+/// Machine code against the interpreter: the same value to the bit, and the same steps left.
+namespace jit
+
+priv layer Native: hb.Host needs { Compiler, Enter } {
+    fn window(mut vm: hb.Vm, mask: u64) -> u32 { jit.window(mut vm, mask) }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+}
+
+/// The compiler with less patience, so that short programs get machine code too.
+priv layer Eager: Compiler needs { Compiler } {
+    fn patience() -> Patience { Patience { sample: 256, warm: 16, called: 2, hot: 3 } }
+    fn enter() -> u64 { Compiler.enter() }
+    fn set_up(mut vm: hb.Vm) { Compiler.set_up(mut vm) }
+    fn compile(mut vm: hb.Vm, c: u32, base: u64, pc: u32) { Compiler.compile(mut vm, c, base, pc) }
+}
+
+/// `bytes` is what is alive after a collection, without the buffers that dead strings keep. When the last one ran can
+/// differ: drive checks whether one is due only at the instructions that it finishes, and those are not the same ones.
+/// `epoch` counts the changes to prototypes that end what caches rely on.
+/// `again` is what another script gives in the same Vm afterwards. It shows what the first had in `log` when it was stopped.
+@derive(Eq, Show)
+struct Outcome { value: u64, error: str, fuel: u64, bytes: u64, epoch: u32, depth: u32, frames: u64, again: str }
+
+/// Also returns how many units there are.
+priv fn outcome(src: str, limits: hb.Limits) -> (Outcome, u64) needs { hb.Host } {
+    let vm = hb.Vm.new(limits)
+    let value = 0u64
+    let error = ""
+    match try vm.eval(std.bytes.of_str(src), "a.js", false) {
+        .Ok(v) => { value = v.raw }
+        .Err(e) => { error = vm.describe(e) }
+    }
+    let (fuel, depth, epoch) = (vm.fuel, vm.depth, vm.heap.proto_epoch)
+    vm.collect()
+    let o = Outcome { value, error: move error, fuel, bytes: vm.heap.bytes - vm.heap.spare, epoch, depth, frames: vm.frames.len(), again: "" }
+    match try vm.eval(std.bytes.of_str("function last(n) { return n ? last(n - 1) + 1 : 0 } throw Error(last(40) + (typeof log === 'string' ? log.slice(-9000) : ''))"), "b.js", false) {
+        .Ok(_) => {}
+        .Err(e) => { o.again = vm.describe(e) }
+    }
+    let units = 0u64
+    for n in vm.natives { for at in n.resume { if at > REFUSED { units += 1u64 } } }
+    (move o, units)
+}
+
+priv fn same(src: str, limits: hb.Limits, want: Outcome, got: Outcome) {
+    if got != want { let _ = dbg("$src\nsteps ${limits.steps} memory ${limits.memory_bytes} depth ${limits.native_depth} stack ${limits.stack_slots} stress ${limits.gc_stress} interruptible ${limits.interruptible}\nwant $want\ngot  $got") }
+    assert got == want
+}
+
+const LOOPS: [str; 9] = [
+    "function run(n) { var i; for (i = 0; i < n; i++) { } return i } run(3000)"
+    "function run(n) { var s = 0, i; for (i = 0; i <= n; i++) { s = s + i * 3 - 1 } return s } run(3000)"
+    // The counter and the sum leave int32 while machine code runs.
+    "function run(n) { var s = 0, i; for (i = n - 3000; i < n; i++) { s += i } return s + i } run(2147483650)"
+    "function run(n) { var i, k = 0; for (i = n + 3000; i >= n; i--) { k++ } return i * k } run(-2147483650)"
+    "function run(n) { var x = 0.5, i; for (i = 0; i < n; i++) { x = x * 1.25 - i; x = x - x * 0.75 } return x } run(3000)"
+    // A zero from a negative factor is -0, and one from zeros is an int32.
+    "function run(n) { var z = 1, i, k = 0; for (i = -n; i < n; i++) { z = i * k; k = k * i } return z } run(1500)"
+    "function run(n) { var z = 1, i, k = 0; for (i = 0; i < n; i++) { z = k * -7 } return z } run(3000)"
+    // NaN ends a loop in either sense of the comparison.
+    "function run(n) { var x = 1e300, i = 0; while (x > 1) { x = x * x; x = x - x; i++ } while (!(i > 3000)) i++; return x + i } run(1)"
+    // Strings and undefined go to the slow path, one operand at a time.
+    "function run(n) { var s, t = '', i, u; for (i = 0; i < n; i++) { u = s + i; if (i > 2990) t += i } return t.length + u } run(3000)"
+]
+
+test "loops in machine code match the interpreter, also when the steps run out" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        // 0 is no limit.
+        for src in LOOPS { for interruptible in [false, true] {
+            for steps in [0u64, 1u64, 2u64, 255u64, 256u64, 257u64, 258u64, 259u64, 300u64, 1023u64, 1024u64, 1025u64, 2999u64, 3001u64, 3002u64, 3003u64] {
+                let limits = hb.Limits { steps, interruptible }
+                let (want, _) = provide { Quiet } { outcome(src, limits) }
+                let (got, units) = provide { Native } { outcome(src, limits) }
+                same(src, limits, want, got)
+                assert steps != 0u64 || units > 0u64
+            }
+        } }
+    } }
+}
+
+test "a function that names no property compiles after a collection freed the names behind it" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager, Native } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str("var big = Function('o', 'return ' + 'o.x + '.repeat(900) + 1); big({}); var sum = Function('n', 'var s = 0; for (var i = 0; i < n; i++) s = s + i; return s'); big = null"), "a.js", false)?
+        vm.collect()
+        assert vm.eval(std.bytes.of_str("sum(5000)"), "b.js", false)? == hb.Value.int(12497500i32)
+    } }
+}
+
+test "a function compiles after the prototype that one of its calls last found a method on has died" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager, Native } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval(std.bytes.of_str("function visit(o, x) { if (o) return o.d(x); var s = 0; for (var i = 0; i < 40; i++) s += i * x; return s } (function () { class Gone { a() {} b() {} c() {} d(x) { return x } } visit(new Gone, 1) })()"), "a.js", false)?
+        vm.collect()
+        assert vm.eval(std.bytes.of_str("var t = 0; for (var i = 0; i < 100; i++) t += visit(null, i); t"), "b.js", false)? == hb.Value.int(3861000i32)
+    } }
+}
+
+test "reads that use each other's results compile in no time" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager, Native } {
+        let vm = hb.Vm.new(hb.Limits {})
+        // Following both operands of each read to the read before would take 2^60 steps.
+        let body = "a = a[a]; ".repeat(60u64)
+        let src = "var a = []; a[0] = a; function run(a, x) { var s = 0; for (var i = 0; i < 900; i++) { s += i; if (x) { $body } } return s } run(a, false)"
+        assert vm.eval(std.bytes.of_str(src), "a.js", false)? == hb.Value.int(404550i32)
+    } }
+}
+
+test "a function whose machine code takes several units ends, and matches the interpreter" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        let body = "s = s + o.x; o.y in o; ".repeat(1200u64)
+        for steps in [0u64, 900u64] {
+            let src = "var o = { x: 1, y: 'x' }; function run(n) { var s = 0; for (var i = 0; i < n; i++) { $body } return s } run(40)"
+            let limits = hb.Limits { steps }
+            let (want, _) = provide { Quiet } { outcome(src, limits) }
+            let (got, units) = provide { Native } { outcome(src, limits) }
+            same("steps", limits, want, got)
+            assert units > 2u64
+        }
+    } }
+}
+
+test "a store to an object of a new shape finds only what stores remember" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        // The sites of `read` are the first that instructions have, right behind those that stores share.
+        let src = std.bytes.Bytes.new()
+        src.push_str("function read(o) { var s = 0; for (var i = 0; i < 2; i++) {")
+        for n in 0u64..500u64 { src.push_str(" s += o.a"); src.push_u64(n); src.push_str(";") }
+        src.push_str(" } return s } var names = [], proto = {}, log = ''; for (var i = 0; i < 500; i++) { names.push('a' + i); proto['a' + i] = i } var write = names.map(function (n) { return Function('o', 'v', 'for (var i = 0; i < 2; i++) o.' + n + ' = v') }); function child(p, n) { var o = Object.create(proto); for (var i = 0; i < n; i++) o[p + i] = i; return o } for (var i = 0; i < 500; i++) for (var j = 0; j < 40; j++) write[i](child('x', 1 + j % 2), j); for (var n = 1; n < 9; n++) { read(child('y', n)); for (var i = 0; i < 500; i++) { var o = child('y', n); write[i](o, -1); var k = Object.keys(o); if (k.length !== n + 1 || k[n] !== names[i] || o[names[i]] !== -1) log += n + ' ' + names[i] + ' ' + k + ' ' + o[names[i]] + '; ' } } log.length")
+        let limits = hb.Limits {}
+        let text = std.text.from_utf8_lossy(src.view_of())
+        let (want, _) = provide { Quiet } { outcome(text, limits) }
+        let (got, units) = provide { Native } { outcome(text, limits) }
+        assert want.value == hb.Value.int(0i32).raw && units > 100u64
+        assert got.again == want.again
+        assert got == want
+    } }
+}
+
+test "objects from a constructor get the same room as in the interpreter" {
+    provide { std.Unsafe } { provide { Probe, Memory, Enter, Machines, Eager } {
+        // The room counts as memory. More functions than there are places to remember it, and one that adds more each time.
+        let src = "var log = '', all = [], makers = [];
+function Five(i) { this.a = i; this.b = 1; this.c = 2; this.d = 3; this.e = 4 }
+function Many(n) { for (var i = 0; i < n; i++) this['k' + i] = i }
+function Other(i) { this.a = i; return i % 3 ? { x: i } : undefined }
+for (var i = 0; i < 70; i++) makers.push(Function('i', 'this.a = i; this.b = 1; this.c = 2; if (i & 1) { this.d = 3; this.e = 4; this.f = 5 }'));
+function run(n) { for (var i = 0; i < n; i++) { all.push(new Five(i), new Other(i), new makers[i * 7 % 70](i)); if (i % 9 == 0) all.push(new Many(i % 50)) } }
+run(400); throw Error(all.length)"
+        for limits in [hb.Limits {}, hb.Limits { gc_stress: true, steps: 900 }] {
+            let (want, _) = provide { Quiet } { outcome(src, limits) }
+            let (got, units) = provide { Native } { outcome(src, limits) }
+            same(src, limits, want, got)
+            assert units > 0u64 || limits.steps != 0u64
+        }
+    } }
+}

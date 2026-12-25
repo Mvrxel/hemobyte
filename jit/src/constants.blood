@@ -1,0 +1,94 @@
+/// Finds the registers that hold one constant wherever a unit can start. The emitter loads the literals of a loop before
+/// it, so a unit that starts inside the loop would not see them.
+namespace jit
+
+fn Regs.both(s: Regs, x: Regs) -> Regs { let t = s; for i in 0u64..4u64 { t.w[i] = t.w[i] & x.w[i] }; t }
+/// r and every register after it.
+fn Regs.above(r: u8) -> Regs {
+    let t = Regs {}
+    let i = (r >> 6u8).to_u64()
+    t.w[i] = std.u64.MAX << (r & 63u8).to_u64()
+    for k in i + 1u64..4u64 { t.w[k] = std.u64.MAX }
+    t
+}
+fn Regs.minus(s: Regs, x: Regs) -> Regs { let t = s; for i in 0u64..4u64 { t.w[i] = t.w[i] & ~x.w[i] }; t }
+
+fn constant_of(i: hb.Ins, consts: [hb.Value]) -> Option<u64> {
+    match i.op {
+        .LoadInt => .Some(hb.Value.int(i.imm).raw)
+        .LoadConst => .Some(consts[i.imm.to_u32().to_u64()].raw)
+        // From LATER_BIT on it stands for an arguments object, which takes its place in the register once one is made.
+        .LoadMisc => if i.imm < hb.LATER_BIT.to_i32() { .Some((hb.TAG_MISC << 48u64) | i.imm.to_u32().to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// The registers that an instruction can write, whoever runs it. None for the rare ones whose effects are not listed
+/// here: a function with one of those gets no constants, since a missing entry would mean a wrong answer.
+fn writes(i: hb.Ins) -> Option<Regs> {
+    let none = Regs {}
+    match i.op {
+        .CellSet | .CapSet | .CheckInit | .GlobalSet | .DeclareVar | .DeclareFunc | .DeclareLex | .InitLex => .Some(none)
+        .Jump | .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined => .Some(none)
+        .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq | .Poll => .Some(none)
+        .SetField | .DefField | .SetElem | .DefElem | .DefAccessor | .CheckCoercible => .Some(none)
+        // With imm 1 it moves the loop at r[b] on.
+        .ArrayPush => .Some(if i.imm == 1i32 { none.with(i.b + 1u8) } else { none })
+        .Return | .ReturnUndef | .Throw | .ThrowError => .Some(none)
+        .Move | .LoadInt | .LoadConst | .LoadMisc | .NewCell | .CellGet | .CapGet | .GlobalGet | .GlobalTypeof => .Some(none.with(i.a))
+        .Add | .Sub | .Mul | .Div | .Rem | .Pow | .And | .Or | .Xor | .Shl | .Sar | .Shr | .AddInt | .SubInt | .Inc => .Some(none.with(i.a))
+        .Neg | .BitNot | .Not | .TypeOf | .ToNumber | .ToNumeric | .ToKey | .Join => .Some(none.with(i.a))
+        .Lt | .Le | .Gt | .Ge | .SEq | .SNe | .InstanceOf | .In => .Some(none.with(i.a))
+        .GetField | .GetLength | .GetElem | .NewObject | .NewArray | .NewFunc | .NewRegExp => .Some(none.with(i.a))
+        .Fill => { let s = none; for k in 0u8..i.b { s = s.with(i.a + k) }; .Some(s) }
+        .BindThis => .Some(none.with(0u8))
+        .IterOpen => .Some(if i.c == 3u8 { none.with(i.a).with(i.a + 1u8).with(i.a + 2u8) } else { none.with(i.a).with(i.a + 1u8) })
+        .IterNext => .Some(none.with(i.a).with(i.b).with(i.b + 1u8).with(i.c))
+        .IterClose => .Some(none.with(i.a))
+        // The callee's registers start above r[b], where its frame overlaps this one.
+        .Call | .New | .CallSpread | .NewSpread => { .Some(Regs.above(i.b).with(i.a)) }
+        _ => .None
+    }
+}
+
+/// The registers with one write in the whole function, which loads a constant.
+fn fixed(ins: [hb.Ins], consts: [hb.Value], handlers: [hb.Handler]) -> Regs {
+    let once = Regs {}
+    let other = Regs {}
+    for i in ins {
+        let .Some(w) = writes(i) else { return Regs {} }
+        other = other.union(if constant_of(i, consts) is .Some(_) { w.both(once) } else { w })
+        once = once.union(w)
+    }
+    for h in handlers { other = other.with(h.reg) }
+    once.minus(other)
+}
+
+/// For each instruction, the registers that have been written on every path to it. Empty if none of them is fixed.
+fn written(ins: [hb.Ins], handlers: [hb.Handler], fixed: Regs) -> Vec<Regs> {
+    if fixed == (Regs {}) { return [] }
+    let all = Regs { w: [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX] }
+    let sure: Vec<Regs> = Vec.filled(ins.len(), all)
+    sure[0u64] = Regs {}
+    // Unwinding clears registers.
+    for h in handlers { sure[h.target.to_u64()] = Regs {} }
+    loop {
+        let changed = false
+        for k in 0u64..ins.len() {
+            let i = ins[k]
+            let out = if i.op is .LoadInt | .LoadConst | .LoadMisc && fixed.has(i.a) { sure[k].with(i.a) } else { sure[k] }
+            let falls = !(i.op is .Jump | .Return | .ReturnUndef | .Throw | .ThrowError)
+            if falls && k + 1u64 < ins.len() { changed = meet(mut sure, k + 1u64, out) || changed }
+            if i.op is .Jump | .JumpTrue | .JumpFalse | .JumpNullish | .JumpDefined | .JumpLt | .JumpLe | .JumpGt | .JumpGe | .JumpEq | .JumpSEq {
+                changed = meet(mut sure, i.imm.to_u32().to_u64(), out) || changed
+            }
+        }
+        if !changed { return sure }
+    }
+}
+fn meet(mut sure: Vec<Regs>, k: u64, out: Regs) -> bool {
+    let now = sure[k].both(out)
+    if now == sure[k] { return false }
+    sure[k] = now
+    true
+}

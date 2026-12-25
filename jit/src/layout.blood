@@ -1,0 +1,265 @@
+/// Where machine code finds the Vm's tables. Blood has no offsetof, so each number is measured on real values, once per
+/// process. Only this file and the emitters in object.blood know how the engine lays out what a script allocates.
+namespace jit
+
+/// Byte offsets. A name before the underscore is the struct, after it the field. Sizes are strides of the tables.
+@derive(Copy, Show)
+pub struct Layout {
+    vec_ptr: u32 = 0, vec_len: u32 = 0, vec_cap: u32 = 0
+    vm_stack: u32 = 0, vm_frames: u32 = 0, vm_sites: u32 = 0, vm_codes: u32 = 0
+    vm_objs: u32 = 0, vm_cells: u32 = 0, vm_arrays: u32 = 0, vm_funcs: u32 = 0
+    vm_fuel: u32 = 0, vm_high: u32 = 0, vm_epoch: u32 = 0, vm_depth: u32 = 0, vm_max_depth: u32 = 0
+    vm_bytes: u32 = 0, vm_limit: u32 = 0, vm_collect: u32 = 0, vm_stress: u32 = 0
+    frame_code: u32 = 0, frame_func: u32 = 0, frame_data: u32 = 0, frame_base: u32 = 0, frame_pc: u32 = 0, frame_flags: u32 = 0, frame_target: u32 = 0, frame_size: u32 = 0
+    site_key: u32 = 0, site_shape: u32 = 0, site_slot: u32 = 0, site_holder: u32 = 0, site_epoch: u32 = 0, site_next: u32 = 0, site_size: u32 = 0
+    obj_shape: u32 = 0, obj_data: u32 = 0, obj_class: u32 = 0, obj_flags: u32 = 0, obj_slots: u32 = 0, obj_size: u32 = 0
+    class_array: u8 = 0, class_function: u8 = 0, class_typed: u8 = 0      // what the class byte holds
+    vm_views: u32 = 0, view_data: u32 = 0, view_offset: u32 = 0, view_length: u32 = 0, view_end: u32 = 0, view_kind: u32 = 0, view_size: u32 = 0
+    vm_buffers: u32 = 0, buffer_bytes: u32 = 0, buffer_immutable: u32 = 0, buffer_size: u32 = 0
+    func_code: u32 = 0, func_native: u32 = 0, func_realm: u32 = 0, func_cells: u32 = 0, func_size: u32 = 0
+    vm_strs: u32 = 0, str_len: u32 = 0, str_left: u32 = 0, str_right: u32 = 0, str_key: u32 = 0, str_size: u32 = 0
+    vm_texts: u32 = 0, text_units: u32 = 0, text_tag: u32 = 0, text_size: u32 = 0, latin1: u8 = 0, vm_units: u32 = 0
+    vm_str_states: u32 = 0, vm_free_strs: u32 = 0, vm_color: u32 = 0
+    code_flags: u32 = 0, code_size: u32 = 0, native_entry: u32 = 0, native_resume: u32 = 0, native_heat: u32 = 0, native_size: u32 = 0
+    code_ins: u32 = 0, ins_a: u32 = 0, ins_size: u32 = 0
+    vm_native: u32 = 0, vm_natives: u32 = 0, vm_global: u32 = 0, vm_calls: u32 = 0
+}
+
+/// A field that could not be found, or was found twice.
+@derive(Copy, Eq, Show)
+pub struct Unknown {}
+
+pub shareable extern service Probe {
+    @indirect fn first(fp: u64, cb: |std.ffi.Ctx| -> u64, ctx: std.ffi.Ctx) -> u64
+    @indirect fn byte(fp: u64, at: u64) -> u64
+}
+/// Two functions. mov rax, [rsi]; ret: a closure's context starts with the address of the first variable it captures.
+/// Then movzx eax, byte ptr [rdi]; ret: std.ffi.Ptr needs std.Unsafe, which a layer that threads share cannot have.
+const PROBES: [u8; 8] = [0x48u8, 0x8bu8, 0x06u8, 0xc3u8, 0x0fu8, 0xb6u8, 0x07u8, 0xc3u8]
+fn load8(probe: u64, at: u64) -> u8 needs { Probe } { Probe.byte(probe + 4u64, at).to_u8() }
+fn load64(probe: u64, at: u64) -> u64 needs { Probe } {
+    let x = 0u64
+    for i in 0u64..8u64 { x = x | (load8(probe, at + i).to_u64() << (i * 8u64)) }
+    x
+}
+
+// The closures never run. Each captures its parameter by mut, so its context holds that parameter's address.
+fn table_at<T>(mut x: Vec<T>, fp: u64) -> u64 needs { Probe } { Probe.first(fp, |_c: std.ffi.Ctx| -> u64 { x.clear(); 0u64 }, std.ffi.Ctx.null()) }
+fn word_at(mut x: u64, fp: u64) -> u64 needs { Probe } { Probe.first(fp, |_c: std.ffi.Ctx| -> u64 { x += 1u64; 0u64 }, std.ffi.Ctx.null()) }
+fn half_at(mut x: u32, fp: u64) -> u64 needs { Probe } { Probe.first(fp, |_c: std.ffi.Ctx| -> u64 { x += 1u32; 0u64 }, std.ffi.Ctx.null()) }
+fn flag_at(mut x: bool, fp: u64) -> u64 needs { Probe } { Probe.first(fp, |_c: std.ffi.Ctx| -> u64 { x = !x; 0u64 }, std.ffi.Ctx.null()) }
+fn byte_at(mut x: u8, fp: u64) -> u64 needs { Probe } { Probe.first(fp, |_c: std.ffi.Ctx| -> u64 { x += 1u8; 0u64 }, std.ffi.Ctx.null()) }
+fn vm_at(mut vm: hb.Vm, fp: u64) -> u64 needs { Probe } { Probe.first(fp, |_c: std.ffi.Ctx| -> u64 { vm.fuel = 0u64; 0u64 }, std.ffi.Ctx.null()) }
+
+/// The only offset below size where `width` bytes at `at` spell `want`.
+fn find(probe: u64, at: u64, size: u64, width: u64, want: u64) -> u32 needs { Probe } fails { Unknown } {
+    let found: Option<u32> = .None
+    let i = 0u64
+    while i + width <= size {
+        let got: u64 = 0u64
+        for k in 0u64..width { got = got | load8(probe, at + i + k).to_u64() << (k * 8u64) }
+        if got == want {
+            if found is .Some(_) { fail Unknown {} }
+            found = .Some(i.to_u32())
+        }
+        i += width
+    }
+    found ?? fail Unknown {}
+}
+
+/// Whether an address lies inside the Vm, and where.
+fn inside(at: u64, vm: u64) -> u32 fails { Unknown } {
+    if at < vm || at - vm >= std.mem.size_of<hb.Vm>() { fail Unknown {} }
+    (at - vm).to_u32()
+}
+
+/// `probe` is PROBES in executable memory. Leaves the Vm as it was.
+pub fn measure(mut vm: hb.Vm, probe: u64) -> Layout needs { Probe } fails { Unknown } {
+    let l = Layout {}
+    let v: Vec<u64> = Vec.with_capacity(11u64)
+    for i in 0u64..5u64 { v.push(i) }
+    let head = table_at(mut v, probe)
+    let size = std.mem.size_of<Vec<u64>>()
+    l.vec_len = find(probe, head, size, 8u64, 5u64)?
+    l.vec_cap = find(probe, head, size, 8u64, v.cap())?
+    if size != 24u64 || l.vec_len == l.vec_cap || v.cap() == 5u64 { fail Unknown {} }
+    l.vec_ptr = 24u32 - l.vec_len - l.vec_cap      // the third of 0, 8 and 16
+    let items = load64(probe, head + l.vec_ptr.to_u64())
+    for i in 0u64..5u64 { if load64(probe, items + (i * 8u64)) != i { fail Unknown {} } }
+    keep(v)
+
+    let at = vm_at(mut vm, probe)
+    l.vm_stack = inside(table_at(mut vm.stack, probe), at)?
+    l.vm_frames = inside(table_at(mut vm.frames, probe), at)?
+    l.vm_sites = inside(table_at(mut vm.sites, probe), at)?
+    l.vm_codes = inside(table_at(mut vm.codes, probe), at)?
+    l.vm_objs = inside(table_at(mut vm.heap.objs, probe), at)?
+    l.vm_cells = inside(table_at(mut vm.heap.cells, probe), at)?
+    l.vm_arrays = inside(table_at(mut vm.heap.arrays, probe), at)?
+    l.vm_strs = inside(table_at(mut vm.heap.strs, probe), at)?
+    l.vm_texts = inside(table_at(mut vm.heap.texts, probe), at)?
+    l.vm_units = inside(table_at(mut vm.heap.units, probe), at)?
+    l.vm_str_states = inside(table_at(mut vm.heap.marks.strs.state, probe), at)?
+    l.vm_free_strs = inside(table_at(mut vm.heap.marks.strs.free, probe), at)?
+    l.vm_color = inside(byte_at(mut vm.heap.marks.color, probe), at)?
+    l.vm_views = inside(table_at(mut vm.heap.views, probe), at)?
+    l.vm_buffers = inside(table_at(mut vm.heap.buffers, probe), at)?
+    l.vm_funcs = inside(table_at(mut vm.heap.funcs, probe), at)?
+    l.vm_natives = inside(table_at(mut vm.natives, probe), at)?
+    l.vm_calls = inside(table_at(mut vm.calls, probe), at)?
+    l.vm_fuel = inside(word_at(mut vm.fuel, probe), at)?
+    l.vm_high = inside(word_at(mut vm.high, probe), at)?
+    l.vm_epoch = inside(half_at(mut vm.heap.proto_epoch, probe), at)?
+    l.vm_depth = inside(half_at(mut vm.depth, probe), at)?
+    l.vm_max_depth = inside(half_at(mut vm.limits.native_depth, probe), at)?
+    l.vm_bytes = inside(word_at(mut vm.heap.bytes, probe), at)?
+    l.vm_limit = inside(word_at(mut vm.heap.limit, probe), at)?
+    l.vm_collect = inside(word_at(mut vm.heap.next_collect, probe), at)?
+    l.vm_stress = inside(flag_at(mut vm.heap.stress, probe), at)?
+    l.vm_native = inside(word_at(mut vm.native, probe), at)?
+    l.vm_global = inside(word_at(mut vm.global_object.raw, probe), at)?
+
+    let frames: Vec<hb.Frame> = [hb.Frame { code: 0x5a01_0001u32, func: 0x5a02_0002u32, data: 0x5a03_0003u32, base: 0x5a04_0004u32, pc: 0x5a05_0005u32, flags: 0x5a06_0006u32, new_target: hb.Value { raw: 0x5a07_0007_5a08_0008u64 } }]
+    let f = first(probe, table_at(mut frames, probe), l)
+    let n = std.mem.size_of<hb.Frame>()
+    l.frame_size = n.to_u32()
+    l.frame_code = find(probe, f, n, 4u64, 0x5a01_0001u64)?
+    l.frame_func = find(probe, f, n, 4u64, 0x5a02_0002u64)?
+    l.frame_data = find(probe, f, n, 4u64, 0x5a03_0003u64)?
+    l.frame_base = find(probe, f, n, 4u64, 0x5a04_0004u64)?
+    l.frame_pc = find(probe, f, n, 4u64, 0x5a05_0005u64)?
+    l.frame_flags = find(probe, f, n, 4u64, 0x5a06_0006u64)?
+    l.frame_target = find(probe, f, n, 8u64, 0x5a07_0007_5a08_0008u64)?
+    keep(frames)
+
+    let sites: Vec<hb.Site> = [hb.Site { key: hb.Key { raw: 0x5b01_0001u32 }, shape: 0x5b02_0002u32, slot: 0x5b03_0003u32, holder: 0x5b04_0004u32, epoch: 0x5b05_0005u32, next_shape: 0x5b06_0006u32 }]
+    let s = first(probe, table_at(mut sites, probe), l)
+    let n = std.mem.size_of<hb.Site>()
+    l.site_size = n.to_u32()
+    l.site_key = find(probe, s, n, 4u64, 0x5b01_0001u64)?
+    l.site_shape = find(probe, s, n, 4u64, 0x5b02_0002u64)?
+    l.site_slot = find(probe, s, n, 4u64, 0x5b03_0003u64)?
+    l.site_holder = find(probe, s, n, 4u64, 0x5b04_0004u64)?
+    l.site_epoch = find(probe, s, n, 4u64, 0x5b05_0005u64)?
+    l.site_next = find(probe, s, n, 4u64, 0x5b06_0006u64)?
+    keep(sites)
+
+    let slots: Vec<hb.Value> = Vec.with_capacity(13u64)
+    slots.push(hb.UNDEF)
+    let objs: Vec<hb.Obj> = [move hb.Obj { shape: 0x5c01_0001u32, data: 0x5c02_0002u32, class: .Array, flags: 0xa7u8, slots: move slots }]
+    let o = first(probe, table_at(mut objs, probe), l)
+    let n = std.mem.size_of<hb.Obj>()
+    l.obj_size = n.to_u32()
+    l.obj_shape = find(probe, o, n, 4u64, 0x5c01_0001u64)?
+    l.obj_data = find(probe, o, n, 4u64, 0x5c02_0002u64)?
+    l.obj_slots = (table_at(mut objs[0u64].slots, probe) - o).to_u32()
+    // The vector's words can hold any byte, and padding too, so tell the two byte fields apart by changing them.
+    l.obj_flags = changed(probe, mut objs, o, n) { mut x => x.flags = 0x58u8 }?
+    l.obj_class = changed(probe, mut objs, o, n) { mut x => x.class = .Function }?
+    l.class_function = load8(probe, o + l.obj_class.to_u64())
+    objs[0u64].class = .Array
+    l.class_array = load8(probe, o + l.obj_class.to_u64())
+    objs[0u64].class = .TypedArray
+    l.class_typed = load8(probe, o + l.obj_class.to_u64())
+    keep(objs)
+
+    let funcs: Vec<hb.Func> = [move hb.Func { code: 0x5d01_0001u32, native: 0x5d02u16, realm: 0x5d03u16, cells: [1u32, 2u32, 3u32], this: hb.UNDEF, target: hb.UNDEF, bound: [], home: hb.UNDEF }]
+    let u = first(probe, table_at(mut funcs, probe), l)
+    l.func_size = std.mem.size_of<hb.Func>().to_u32()
+    l.func_code = find(probe, u, std.mem.size_of<hb.Func>(), 4u64, 0x5d01_0001u64)?
+    l.func_native = find(probe, u, std.mem.size_of<hb.Func>(), 2u64, 0x5d02u64)?
+    l.func_realm = find(probe, u, std.mem.size_of<hb.Func>(), 2u64, 0x5d03u64)?
+    l.func_cells = (table_at(mut funcs[0u64].cells, probe) - u).to_u32()
+
+    let views: Vec<hb.View> = [hb.View { buffer: hb.UNDEF, offset: 0x5f01_0001u64, length: 0x5f02_0002u64, kind: .Bytes, data: 0x5f03_0003u32, end: 0x5f04_0004u64 }]
+    let w = first(probe, table_at(mut views, probe), l)
+    let n = std.mem.size_of<hb.View>()
+    l.view_size = n.to_u32()
+    l.view_offset = find(probe, w, n, 8u64, 0x5f01_0001u64)?
+    l.view_length = find(probe, w, n, 8u64, 0x5f02_0002u64)?
+    l.view_data = find(probe, w, n, 4u64, 0x5f03_0003u64)?
+    l.view_end = find(probe, w, n, 8u64, 0x5f04_0004u64)?
+    l.view_kind = changed(probe, mut views, w, n) { mut x => x.kind = .Float64 }?
+    // The machine code compares with tags.
+    for k in [hb.ViewKind.Int8, .Uint8, .Uint8C, .Int16, .Uint16, .Int32, .Uint32, .BigInt64, .BigUint64, .Float16, .Float32, .Float64] {
+        views[0u64].kind = k
+        if load8(probe, w + l.view_kind.to_u64()).to_u64() != k.tag() { fail Unknown {} }
+    }
+    keep(views)
+    let buffers: Vec<hb.Buffer> = [move hb.Buffer { bytes: [1u8, 2u8], max: 0u64, detached: false }]
+    let b = first(probe, table_at(mut buffers, probe), l)
+    l.buffer_size = std.mem.size_of<hb.Buffer>().to_u32()
+    l.buffer_bytes = (table_at(mut buffers[0u64].bytes, probe) - b).to_u32()
+    l.buffer_immutable = (flag_at(mut buffers[0u64].immutable, probe) - b).to_u32()
+    keep(buffers)
+
+    let strs: Vec<hb.Str> = [hb.Str { len: 0x6a01_0001u32, left: 0x6a02_0002u32, right: 0x6a03_0003u32, key: 0x6a04_0004u32 }]
+    let s = first(probe, table_at(mut strs, probe), l)
+    let n = std.mem.size_of<hb.Str>()
+    l.str_size = n.to_u32()
+    l.str_len = find(probe, s, n, 4u64, 0x6a01_0001u64)?
+    l.str_left = find(probe, s, n, 4u64, 0x6a02_0002u64)?
+    l.str_right = find(probe, s, n, 4u64, 0x6a03_0003u64)?
+    l.str_key = find(probe, s, n, 4u64, 0x6a04_0004u64)?
+    keep(strs)
+    let narrow: Vec<u8> = Vec.with_capacity(11u64)
+    let wide: Vec<u16> = Vec.with_capacity(11u64)
+    for i in 1u8..6u8 { narrow.push(i); wide.push(i.to_u16()) }
+    let texts: Vec<hb.Text> = [move hb.Text.Latin1(move narrow), move hb.Text.Utf16(move wide)]
+    let n = std.mem.size_of<hb.Text>()
+    let t = first(probe, table_at(mut texts, probe), l)
+    l.text_size = n.to_u32()
+    l.text_units = find(probe, t, n, 8u64, 5u64)? - l.vec_len
+    if load64(probe, load64(probe, t + (l.text_units + l.vec_ptr).to_u64())) & 0xff_ffffu64 != 0x03_0201u64 { fail Unknown {} }
+    if load64(probe, load64(probe, t + n + (l.text_units + l.vec_ptr).to_u64())) != 0x4_0003_0002_0001u64 { fail Unknown {} }
+    // The tag comes first. What pads it can hold anything, so look at strings the Vm has instead of searching for a difference.
+    l.latin1 = load8(probe, t)
+    let strings = first(probe, table_at(mut vm.heap.texts, probe), l)
+    for i in 0u64..std.num.min(vm.heap.texts.len(), 99u64) {
+        if (load8(probe, strings + i * n) == l.latin1) != (vm.heap.texts[i] is .Latin1(_)) { fail Unknown {} }
+    }
+    if load8(probe, t + n) == l.latin1 { fail Unknown {} }
+    keep(texts)
+
+    let codes: Vec<hb.Code> = [move hb.Code { ins: [], consts: [], children: [], captures: [], handlers: [], lines: [], name: hb.UNDEF, script: 0u32, regs: 0u32, params: 0u32, length: 0u32, flags: 0u32 }]
+    let c = first(probe, table_at(mut codes, probe), l)
+    l.code_size = std.mem.size_of<hb.Code>().to_u32()
+    l.code_flags = (half_at(mut codes[0u64].flags, probe) - c).to_u32()
+    l.code_ins = (table_at(mut codes[0u64].ins, probe) - c).to_u32()
+    keep(codes)
+    let natives: Vec<hb.Native> = [move hb.Native {}]
+    let e = first(probe, table_at(mut natives, probe), l)
+    l.native_size = std.mem.size_of<hb.Native>().to_u32()
+    l.native_entry = (word_at(mut natives[0u64].entry, probe) - e).to_u32()
+    l.native_heat = (half_at(mut natives[0u64].heat, probe) - e).to_u32()
+    l.native_resume = (table_at(mut natives[0u64].resume, probe) - e).to_u32()
+    keep(natives)
+    let ins: Vec<hb.Ins> = [hb.Ins { op: .Move, a: 0xd1u8, b: 0xd2u8, c: 0xd3u8, imm: 0x5e01_0001i32 }]
+    let i = first(probe, table_at(mut ins, probe), l)
+    l.ins_size = std.mem.size_of<hb.Ins>().to_u32()
+    l.ins_a = find(probe, i, std.mem.size_of<hb.Ins>(), 1u64, 0xd1u64)?
+    keep(ins)
+    if l.code_flags >= l.code_size || l.native_entry >= l.native_size || l.obj_slots >= l.obj_size || l.func_cells >= l.func_size { fail Unknown {} }
+    l
+}
+
+/// Blood frees a vector after its last use and does not see reads through an address as uses. Call this after them.
+@inline(never)
+fn keep<T>(v: Vec<T>) { let _ = v.len() }
+
+/// The address of a vector's first item, from the vector's own.
+fn first(probe: u64, head: u64, l: Layout) -> u64 needs { Probe } { load64(probe, head + l.vec_ptr.to_u64()) }
+
+/// The only byte of the first item that `change` changes.
+fn changed<T>(probe: u64, mut items: Vec<T>, at: u64, size: u64, change: |mut T| -> ()) -> u32 needs { Probe } fails { Unknown } {
+    let old: Vec<u8> = []
+    for i in 0u64..size { old.push(load8(probe, at + i)) }
+    change(mut items[0u64])
+    let found: Option<u32> = .None
+    for i in 0u64..size {
+        if load8(probe, at + i) == old[i] { continue }
+        if found is .Some(_) { fail Unknown {} }
+        found = .Some(i.to_u32())
+    }
+    found ?? fail Unknown {}
+}

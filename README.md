@@ -94,11 +94,12 @@ python3 tools/differential.py --engine build/hemobyte   # compare output with Qu
 | --- | --- |
 | `engine/` | Parser, compiler, VM and built-ins |
 | `cli/` | The `hemobyte` shell |
+| `jit/` | The compiler to x86-64 machine code, for a separate build of the shell |
 | `examples/` | Host programs |
 | `tests/`, `bench/`, `tasks/` | Test cases, benchmark programs and agent workflows |
 | `tools/` | Test runners and Unicode, CLDR and time zone table generators |
 
-More guides: [conformance](docs/conformance.md), [differential testing](docs/differential.md), [reference engines](docs/references.md), [profiling](docs/profiling.md), [release build](docs/release.md) and [smaller builds with fewer `Intl` locales](docs/intl-subset.md).
+More guides: [conformance](docs/conformance.md), [differential testing](docs/differential.md), [reference engines](docs/references.md), [profiling](docs/profiling.md), [release build](docs/release.md), [native tier](docs/native-tier.md) and [smaller builds with fewer `Intl` locales](docs/intl-subset.md).
 
 ## License
 
