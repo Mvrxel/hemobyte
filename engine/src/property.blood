@@ -185,12 +185,16 @@ fn Vm.array_length(mut vm: Vm, v: Value) -> Value needs { hb.Host } fails { Stop
 
 /// Assignment. strict: a refused write throws TypeError.
 pub fn Vm.set(mut vm: Vm, o: Value, k: Key, v: Value, strict: bool) needs { hb.Host } fails { Stop } {
-    let from = o
     if !o.is_obj() {
         if o == UNDEF || o == NULL { fail vm.no_property("set", k, o) }
-        from = vm.primitive_proto(o)
+        let _ = vm.set_from(vm.primitive_proto(o), k, v, o, strict)?
+        return
     }
-    let _ = vm.set_from(from, k, v, o, strict)?
+    let i = o.id().to_u64()
+    let shape = vm.heap.objs[i].shape
+    // A module's namespace is a dictionary, too, and one with many names seldom gets a value for the same one twice in a row.
+    if k.raw >= INDEX_BIT || vm.heap.objs[i].class == .Proxy || vm.heap.shapes[shape.to_u64()].dictionary { let _ = vm.set_from(o, k, v, o, strict)?; return }
+    vm.store(o, k, v, strict, stored_site(shape, k))?
 }
 /// Look for setters from object `from` on, and assign to o.
 fn Vm.set_from(mut vm: Vm, from: Value, k: Key, v: Value, o: Value, strict: bool) -> Refusal needs { hb.Host } fails { Stop } {
@@ -456,29 +460,36 @@ fn Vm.peek_known(vm: Vm, o: Value, first: u64) -> Option<Value> {
 
 /// r[a].S = v
 fn Vm.store_field(mut vm: Vm, o: Value, s: u64, v: Value, strict: bool) needs { hb.Host } fails { Stop } {
+    let k = vm.sites[s].key
+    if !o.is_obj() || vm.class_of(o) == .Proxy || vm.heap.objs[o.id().to_u64()].flags & OF_MODULE != 0 { return vm.set(o, k, v, strict)? }
+    vm.store(o, k, v, strict, s)?
+}
+/// Assign to a name of an ordinary object as site s remembers, or remember there how it was done.
+fn Vm.store(mut vm: Vm, o: Value, k: Key, v: Value, strict: bool, s: u64) needs { hb.Host } fails { Stop } {
     let site = vm.sites[s]
-    if !o.is_obj() || vm.class_of(o) == .Proxy { return vm.set(o, site.key, v, strict)? }
     let i = o.id().to_u64()
-    if vm.heap.objs[i].flags & OF_MODULE != 0 { return vm.set(o, site.key, v, strict)? }
     let before = vm.heap.objs[i].shape
-    if site.shape == before && site.next_shape != NO_ID && site.epoch == vm.heap.proto_epoch {
-        // The property is new, as it was last time, and nothing on the prototype chain has changed since.
-        if !vm.add_known(o.id(), site, v) { fail vm.full() }
-        return
+    if site.shape == before && site.key == k {
+        if site.next_shape == NO_ID { vm.heap.objs[i].slots[site.slot.to_u64()] = v; return }
+        if site.epoch == vm.heap.proto_epoch {
+            // The property is new, as it was last time, and nothing on the prototype chain has changed since.
+            if !vm.add_known(o.id(), site, v) { fail vm.full() }
+            return
+        }
     }
     let count = vm.heap.objs[i].slots.len()
     let shared = !vm.heap.shapes[before.to_u64()].dictionary
-    if vm.set_from(o, site.key, v, o, strict)? != .None { return }
+    if vm.set_from(o, k, v, o, strict)? != .None { return }
     let after = vm.heap.objs[i].shape
-    let slot = vm.heap.shapes[after.to_u64()].slot(site.key)
+    let slot = vm.heap.shapes[after.to_u64()].slot(k)
     if slot == NO_ID || vm.heap.shapes[after.to_u64()].flags[slot.to_u64()] & (PF_WRITE | PF_ACCESSOR) != PF_WRITE { return }
-    if vm.heap.objs[i].class == .Array && site.key == K_LENGTH { return }
-    let now = Site { key: site.key, shape: before, slot, holder: NO_ID, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
+    if vm.heap.objs[i].class == .Array && k == K_LENGTH { return }
+    let now = Site { key: k, shape: before, slot, holder: NO_ID, epoch: vm.heap.proto_epoch, next_shape: NO_ID }
     if after != before || vm.heap.objs[i].slots.len() != count {
         if !shared || vm.heap.shapes[after.to_u64()].dictionary || vm.heap.objs[i].slots.len() != count + 1u64 || slot.to_u64() != count { return }
         now.next_shape = after
     }
-    if vm.sites[s].shape != NO_ID { vm.sites[stored_site(before, site.key)] = now }
+    if vm.sites[s].shape != NO_ID { vm.sites[stored_site(before, k)] = now }
     vm.sites[s] = now
 }
 

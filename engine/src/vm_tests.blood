@@ -1651,3 +1651,59 @@ test "reads that remember a property, a getter or an absence agree with a plain 
         assert std.text.from_utf8_lossy(Captured.take()) == "\n"
     }
 }
+
+/// Make the same random changes in two worlds of objects. One stores through instructions that remember where a store went,
+/// the other through Reflect.set, which remembers nothing. The answer is the first difference, or the empty string.
+priv const WRITES: str = r#"(seed, steps) => {
+    'use strict';
+    let x = seed | 1;
+    const pick = n => { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; return (x >>> 0) % n; };
+    const names = ['a', 'b', 'c', 'length', 'name', 'prototype', 'lastIndex'];
+    const write = names.map(n => [0, 1].map(() => eval('((o, v) => { o.' + n + ' = v; })')));
+    const kinds = [p => Object.create(p), p => ({ __proto__: p }), p => ({ __proto__: p, a: 1 }), p => ({ __proto__: p, c: 1, a: 2 }), () => [1, 2], () => () => 1, () => function () {},
+        () => /x/g, () => new Error('e'), () => new Uint8Array(2), p => new Proxy({ __proto__: p }, {}), p => Object.preventExtensions({ __proto__: p, b: 1 })];
+    const worlds = [0, 1].map(() => {
+        const protos = [{}, { b: 'b0' }, {}, function () {}];
+        for (let i = 1; i < 4; i++) Object.setPrototypeOf(protos[i], protos[i - 1]);
+        return { protos, objects: Array.from({ length: 6 }, () => ({ __proto__: protos[2] })), log: [] };
+    });
+    const show = o => Reflect.ownKeys(o).map(k => {
+        const d = Reflect.getOwnPropertyDescriptor(o, k);
+        return [String(k), 'value' in d ? Object(d.value) === d.value ? 'object' : String(d.value) : 'accessor', d.writable, d.enumerable, d.configurable].join(' ');
+    }).join();
+    const attempt = f => { try { f(); return 'done'; } catch (e) { return e.constructor.name; } };
+    for (let step = 0; step < steps; step++) {
+        const n = names[pick(7)], i = pick(6), j = pick(4), up = pick(3) === 0, what = pick(12), kind = kinds[pick(kinds.length)], some = pick(2) > 0, v = pick(4);
+        for (const w of worlds) {
+            const o = up ? w.protos[j] : w.objects[i];
+            switch (what) {
+            case 0: Reflect.deleteProperty(o, n); break;
+            case 1: Reflect.defineProperty(o, n, { get: () => v, set: some ? to => { w.log.push(step, to); } : undefined, configurable: true }); break;
+            case 2: Reflect.defineProperty(o, n, { value: v, writable: some, enumerable: up, configurable: true }); break;
+            case 3: if (step % 4 === 0) Reflect.preventExtensions(o); break;
+            case 4: Reflect.setPrototypeOf(w.objects[i], w.protos[j]); break;
+            default: w.objects[i] = kind(w.protos[j]);
+            }
+        }
+        for (let turn = 0; turn < 8; turn++) {
+            const at = pick(7), n = names[at], i = pick(10), how = pick(3), v = pick(4), [o, plain] = worlds.map(w => i < 6 ? w.objects[i] : w.protos[i - 6]);
+            const got = attempt(() => { if (how < 2) write[at][how](o, v); else o[n] = v; }), want = attempt(() => { if (!Reflect.set(plain, n, v)) throw new TypeError; });
+            if (got !== want || show(o) !== show(plain)) return [step, n, how, got, want, show(o), show(plain)].join('|');
+        }
+        if (worlds[0].log.join() !== worlds[1].log.join()) return step + ' setters';
+    }
+    return '';
+}"#
+
+test "stores that remember where they went agree with a plain store" (seed: u64) {
+    provide { Recorder } {
+        let gc_stress = seed % 16 == 0
+        let steps: u32 = if gc_stress { 4 } else { 150 }
+        let vm = hb.Vm.new(hb.Limits { gc_stress })
+        let src = std.bytes.of_str("print((")
+        src.push_str(WRITES)
+        src.push_str(")(${(seed * 2654435761) % 4294967296}, $steps))")
+        let _ = vm.eval(src, "writes.js", false)?
+        assert std.text.from_utf8_lossy(Captured.take()) == "\n"
+    }
+}
