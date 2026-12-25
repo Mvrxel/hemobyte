@@ -64,11 +64,104 @@ pub fn Vm.loop_next(mut vm: Vm, mut l: Loop) -> Option<Value> needs { hb.Host } 
 }
 
 /// What the default iterator of the Map or Set in l gives next.
+@inline
 priv fn Vm.entry_after(mut vm: Vm, mut l: Loop) -> Option<Value> fails { Stop } {
     let d = vm.heap.objs[l.it.id().to_u64()].data.to_u64()
-    let .Some(e) = vm.heap.collections[d].after(l.next.as_num().to_u64()) else { return .None }
-    l.next = Value.num(e.serial.to_f64())
-    .Some(if vm.class_of(l.it) == .Set { e.key } else { vm.new_array([e.key, e.value])? })
+    let at = vm.heap.collections[d].after(l.next.as_num().to_u64())
+    if at == vm.heap.collections[d].entries.len() { return .None }
+    l.next = Value.num(vm.heap.collections[d].entries[at].serial.to_f64())
+    let key = vm.heap.collections[d].entries[at].key
+    .Some(if vm.class_of(l.it) == .Set { key } else { vm.new_array([key, vm.heap.collections[d].entries[at].value])? })
+}
+
+// The three instructions as drive runs them, without finish. Each says false, having done nothing, when that is needed.
+// Like append, they are not arms of window.
+
+/// IterOpen of an array, Map or Set, or with an iterator method written in JS, which gets a frame.
+@inline(never)
+fn Vm.open_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
+    let source = vm.stack[base + i.b.to_u64()]
+    if i.c != 0 || !source.is_obj() { return false }
+    let .Some(method) = vm.peek_known(source, OPEN_SITES) else { return false }
+    if vm.steps_itself(source, method) {
+        vm.stack[base + i.a.to_u64()] = source
+        vm.stack[base + i.a.to_u64() + 1] = Value.int(0)
+        return true
+    }
+    vm.call_method_here(method, source)?
+}
+/// Such a method returned an iterator.
+fn Vm.opened(mut vm: Vm, i: Ins, base: u64, iterator: Value) needs { hb.Host } fails { Stop } {
+    if !iterator.is_obj() { fail vm.error(.Type, "not an object") }
+    let mark = vm.roots.len()
+    vm.root(iterator)
+    let next = vm.get_known(iterator, NEXT_SITES)?
+    vm.roots.truncate(mark)
+    vm.stack[base + i.a.to_u64()] = iterator
+    vm.stack[base + i.a.to_u64() + 1] = if next.is_obj() { next } else { UNDEF }
+}
+/// Push the frame of a method that an instruction calls without arguments. False if it needs none or cannot have one.
+@inline
+priv fn Vm.call_method_here(mut vm: Vm, method: Value, this: Value) -> bool needs { hb.Host } fails { Stop } {
+    let code = vm.closure_code(method)
+    if !vm.runs_here(code) { return false }
+    vm.tick()?
+    vm.safe_point()?
+    let at = vm.lay_out(method, this, [])?
+    vm.push_frame(code, method.id(), at, 0, FF_STEP, UNDEF)?
+    true
+}
+
+@inline(never)
+fn Vm.step_here(mut vm: Vm, i: Ins, base: u64) -> bool needs { hb.Host } fails { Stop } {
+    let b = base + i.b.to_u64()
+    let l = Loop { it: vm.stack[b], next: vm.stack[b + 1] }
+    if !l.it.is_obj() { return false }
+    // A loop whose step fails is over.
+    errdefer { vm.stack[b] = UNDEF }
+    if l.next == vm.protos.generator_next { return vm.push_step(l.it, UNDEF)? }
+    if !l.next.is_int() { return l.next.is_obj() && vm.call_method_here(l.next, l.it)? }
+    let o = l.it.id().to_u64()
+    let v = UNDEF
+    let over = false
+    if vm.heap.objs[o].class == .Array {
+        if vm.heap.objs[o].flags & OF_SLOW != 0 { return false }
+        let items = vm.heap.objs[o].data.to_u64()
+        let n = l.next.as_int().to_u32().to_u64()
+        over = n >= vm.heap.arrays[items].len()
+        if !over {
+            v = vm.heap.arrays[items][n]
+            if v == HOLE { return false }
+            vm.stack[b + 1] = Value.int(n.to_i32() + 1)
+        }
+    } else {
+        vm.safe_point()?
+        let step = vm.entry_after(mut l)?
+        over = step.is_none()
+        v = step ?? UNDEF
+        vm.stack[b + 1] = l.next
+    }
+    if over { vm.stack[b] = UNDEF }
+    vm.stack[base + i.a.to_u64()] = v
+    vm.stack[base + i.c.to_u64()] = Value.bool(over)
+    true
+}
+/// The step of the loop at i made this result object. A loop whose step fails is over.
+fn Vm.stepped(mut vm: Vm, i: Ins, base: u64, result: Value) needs { hb.Host } fails { Stop } {
+    let step = vm.read_step(result, true) catch { e => { vm.stack[base + i.b.to_u64()] = UNDEF; fail e } }
+    if step is .None { vm.stack[base + i.b.to_u64()] = UNDEF }
+    vm.stack[base + i.a.to_u64()] = step ?? UNDEF
+    vm.stack[base + i.c.to_u64()] = Value.bool(step.is_none())
+}
+
+/// IterClose of a loop that is over or whose iterator nobody can see.
+@inline(never)
+fn Vm.close_here(mut vm: Vm, i: Ins, base: u64) -> bool {
+    let a = base + i.a.to_u64()
+    let next = vm.stack[a + 1]
+    if vm.stack[a] != UNDEF && next != TRUE && !(next.is_int() && vm.closes_silently()) { return false }
+    vm.stack[a] = UNDEF
+    true
 }
 
 /// The pending exception itself stays in a register.

@@ -177,3 +177,134 @@ test "a loop that steps its source itself matches one over an iterator and the p
         assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
     }
 }
+
+/// Random iterators whose methods are missing, throw, return odd results or have getters.
+priv const CUSTOM_PATHS: str = r#"(function () {
+    function random(seed) {
+        let a = seed >>> 0;
+        return n => {
+            a = a + 0x6D2B79F5 | 0;
+            let t = Math.imul(a ^ a >>> 15, 1 | a);
+            t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+            return ((t ^ t >>> 14) >>> 0) % n;
+        };
+    }
+    // A loop and patterns over an iterator written in JS, three ways: 0 has methods whose frames the loop pushes, 1 the same
+    // behind bind, which natives call, and 2 follows the protocol by hand. The methods misbehave in every way they can.
+    function customs(seed, way) {
+        const r = random(seed), log = [], shape = r(6), n = r(5), odd = r(18), at = r(n + 1);
+        const wrap = f => way == 1 ? f.bind(undefined) : f;
+        const says = (name, v) => { log.push(name); return v; };
+        const result = i => {
+            const done = i >= n, value = 'v' + i;
+            if (i == at) switch (odd) {
+            case 0: return i;
+            case 1: throw 'next' + i;
+            case 2: return { get done() { throw 'done' + i; } };
+            case 3: return { done: false, get value() { throw 'value' + i; } };
+            case 4: return { done: 'yes', get value() { return says('unread', 1); } };
+            case 5: return new Proxy({ done, value }, { get: (o, k) => says('get ' + String(k), o[k]) });
+            case 6: return () => 1;
+            case 7: { const deep = k => k ? deep(k - 1) : i; deep(40); break; }
+            }
+            switch (shape) {
+            case 0: return { done, value };
+            case 1: return { value, done };
+            case 2: return done ? { done } : { value };
+            case 3: return Object.create({ done, value });
+            case 4: return { get done() { return says('d', done); }, get value() { return says('v', value); } };
+            default: { const o = { value }; o['k' + i] = i; o.done = done ? 1 : 0; return o; }
+            }
+        };
+        let i = 0;
+        const iterator = { next: wrap(function (...a) { return says('n' + a.length, result(i++)); }) };
+        if (odd == 8) iterator.next = undefined;
+        if (odd == 9) iterator.next = class { };
+        if (odd == 10) Object.defineProperty(iterator, 'next', { get() { return says('next read', () => result(i++)); } });
+        if (odd == 11) iterator.next = wrap((a, b = says('default', 2)) => result(i++));
+        const close = r(6);
+        if (close < 4) iterator.return = wrap(function () { log.push('return' + arguments.length); if (close == 1) throw 'close'; return close == 2 ? 1 : {}; });
+        if (close == 4) iterator.return = null;
+        const source = { [Symbol.iterator]: wrap(function () { log.push('open'); if (odd == 12) throw 'open'; return odd == 13 ? 5 : iterator; }) };
+        if (odd == 14) source[Symbol.iterator] = class { };
+        if (odd == 15) source[Symbol.iterator] = {};
+        if (odd == 16) source[Symbol.iterator] = function* () { try { yield 1; yield 2; } finally { log.push('closed'); } };
+        if (odd == 17) source[Symbol.iterator] = async () => iterator;
+
+        function byHand(body) {
+            const it = Reflect.apply(source[Symbol.iterator], source, []);
+            if (Object(it) !== it) throw new TypeError();
+            const next = it.next;
+            for (;;) {
+                const step = Reflect.apply(next, it, []);
+                if (Object(step) !== step) throw new TypeError();
+                if (step.done) return;
+                let stop;
+                const v = step.value;
+                try { stop = body(v); } catch (e) { try { const f = it.return; if (f != null) Reflect.apply(f, it, []); } catch { } throw e; }
+                if (stop) {
+                    const f = it.return;
+                    if (f != null) { const x = Reflect.apply(f, it, []); if (Object(x) !== x) throw new TypeError(); }
+                    return;
+                }
+            }
+        }
+        const kind = r(4), stop = r(6), fail = r(8);
+        let turns = 0;
+        const body = v => {
+            log.push(String(v));
+            if (turns++ == stop) return true;
+            if (turns == fail) throw 'body';
+        };
+        try {
+            if (kind < 2) { if (way == 2) byHand(body); else for (const v of source) if (body(v)) break; }
+            else if (kind == 2) {
+                // Setters run between the steps, so the pattern has a handler.
+                const into = { set a(v) { log.push('a' + v); if (stop == 1) throw 'set'; }, set b(v) { log.push('b' + v); } };
+                if (way == 2) patternByHand(into); else [into.a, , into.b = 'none'] = source;
+            }
+            else if (way == 2) log.push('all' + collect(byHand)); else { const [...all] = source; log.push('all' + all); }
+            log.push('end');
+        } catch (e) { log.push('caught ' + (e.name ?? e)); }
+        return log.join(' ');
+
+        function collect(each) { const all = []; each(v => { all.push(v); }); return all; }
+        function patternByHand(into) {
+            const it = Reflect.apply(source[Symbol.iterator], source, []);
+            if (Object(it) !== it) throw new TypeError();
+            const next = it.next;
+            let over = false;
+            const step = () => {
+                if (over) return undefined;
+                over = true;
+                const s = Reflect.apply(next, it, []);
+                if (Object(s) !== s) throw new TypeError();
+                if (s.done) return undefined;
+                const v = s.value;
+                over = false;
+                return v;
+            };
+            try {
+                into.a = step();
+                step();
+                const b = step();
+                into.b = b === undefined ? 'none' : b;
+            } catch (e) { if (!over) { try { const f = it.return; if (f != null) Reflect.apply(f, it, []); } catch { } } throw e; }
+            if (!over) { const f = it.return; if (f != null) { const x = Reflect.apply(f, it, []); if (Object(x) !== x) throw new TypeError(); } }
+        }
+    }
+    return seed => { const a = customs(seed, 0); return a === customs(seed, 1) && a === customs(seed, 2); };
+})()"#
+
+test "loops and patterns over iterators written in JS follow the protocol" (seed: u64) {
+    provide { IterTestHost } {
+        let vm = Vm.new(Limits { gc_stress: seed % 2 == 1 })
+        let check = vm.eval(std.bytes.of_str(CUSTOM_PATHS), "paths", false)?
+        vm.root(check)
+        for i in 0..10u64 {
+            let n = Value.num(((seed * 10 + i) % 0x1_0000_0000).to_f64())
+            assert vm.call(check, UNDEF, [n])? == TRUE
+        }
+        assert vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+    }
+}

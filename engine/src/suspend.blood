@@ -48,24 +48,30 @@ priv const ASYNC_FRAMES: u64 = 10_000
 enum Phase { Start, Yield, Running, Done }
 
 /// A generator between two steps, or an async function that waits. regs has a place for each register, and the first `live`
-/// hold what comes next needs. While the function runs or once it is done, none do. callee is the public function. It keeps func alive, whose entry
-/// in Heap.funcs is data and whose code is code.
+/// hold what the next step needs. While the function runs or once it is done, none do.
+/// callee is the public function. It keeps func alive, whose entry in Heap.funcs is data. code has `size` registers and
+/// belongs to realm. The next step gets what it is sent in register `to` and, for a generator, its kind in `kind`.
 struct Suspended {
     regs: Vec<Value> = [], callee: Value = UNDEF
-    code: u32 = NO_ID, func: u32 = NO_ID, data: u32 = 0, pc: u32 = 0, live: u32 = 0, state: Phase = .Done
+    code: u32 = NO_ID, func: u32 = NO_ID, data: u32 = 0, pc: u32 = 0, live: u32 = 0, size: u32 = 0
+    realm: u16 = 0, to: u8 = 0, kind: u8 = 0, state: Phase = .Done
 }
 fn Suspended.heap_bytes(s: Suspended) -> u64 { std.mem.size_of<Suspended>() + s.regs.cap() * 8 }
 @inline fn Suspended.sleeps(s: Suspended) -> bool { s.state is .Start | .Yield }
-@inline fn Suspended.save(mut s: Suspended, stack: [Value], f: Frame, live: u64) {
-    let base = f.base.to_u64()
-    let _ = std.slice.copy_from(mut s.regs.slice_mut(0u64, live), stack[base..base + live])
+@inline fn Suspended.save(mut s: Suspended, stack: [Value], base: u64, pc: u32, live: u8, to: u8, kind: u8) {
+    let n = live.to_u64()
+    let _ = std.slice.copy_from(mut s.regs.slice_mut(0u64, n), stack[base..base + n])
     s.live = live.to_u32()
-    s.pc = f.pc
+    s.pc = pc
+    s.to = to
+    s.kind = kind
     s.state = .Yield
 }
 fn Suspended.finish(mut s: Suspended) { s = Suspended {} }
-@inline fn Suspended.own(mut s: Suspended, f: Frame, callee: Value) {
+@inline fn Suspended.own(mut s: Suspended, f: Frame, callee: Value, code: Code) {
     s.callee = callee
+    s.size = code.regs
+    s.realm = ((code.flags & CF_REALM) >> 16u32).to_u16()
     s.code = f.code
     s.func = f.func
     s.data = f.data
@@ -97,55 +103,48 @@ fn Heap.mark_suspended(mut h: Heap, d: u64) {
     h.mark_all(h.generators[d].regs[0u64..h.generators[d].live.to_u64()])
 }
 
+/// Continue s in a new frame at base, which gets its registers. Returns how many that frame has.
+@inline
+fn Suspended.enter(mut s: Suspended, mut stack: Vec<Value>, mut frames: Vec<Frame>, base: u64, flags: u32, target: Value, sent: Value, kind: i32) -> u64 {
+    let live = s.live.to_u64()
+    stack[base - 1] = s.callee
+    let _ = std.slice.copy_from(mut stack.slice_mut(base, base + live), s.regs[0u64..live])
+    if s.state == .Yield {
+        stack[base + s.kind.to_u64()] = Value.int(kind)
+        stack[base + s.to.to_u64()] = sent
+    }
+    frames.push(Frame { code: s.code, func: s.func, data: s.data, base: base.to_u32(), pc: s.pc, flags, new_target: target })
+    s.live = 0
+    s.state = .Running
+    s.size.to_u64()
+}
+
 /// Push the frame of the sleeping function d above the running one.
 @inline
-fn Vm.wake(mut vm: Vm, d: u64, flags: u32, target: Value) fails { Stop } {
+fn Vm.wake(mut vm: Vm, d: u64, flags: u32, target: Value, sent: Value, kind: i32) fails { Stop } {
     let base = vm.top + 1
     if base + 2 * WINDOW > vm.stack.len() { vm.grow(base + 2 * WINDOW)? }
-    let code = vm.heap.generators[d].code
-    let live = vm.heap.generators[d].live.to_u64()
-    let pc = vm.heap.generators[d].pc
-    vm.stack[base - 1] = vm.heap.generators[d].callee
-    let _ = std.slice.copy_from(mut vm.stack.slice_mut(base, base + live), vm.heap.generators[d].regs[0u64..live])
-    vm.frames.push(Frame { code, func: vm.heap.generators[d].func, data: vm.heap.generators[d].data, base: base.to_u32(), pc, flags, new_target: target })
-    vm.heap.generators[d].live = 0
-    vm.heap.generators[d].state = .Running
-    vm.top = base + vm.codes[code.to_u64()].regs.to_u64()
+    vm.top = base + vm.heap.generators[d].enter(mut vm.stack, mut vm.frames, base, flags, target, sent, kind)
     vm.high = std.num.max(vm.high, vm.top)
-    // Each step passes every level of a yield* chain, so one as deep as the stack allows would take minutes.
-    if flags & FF_STEP != 0u32 { vm.depth += 1u32 }
 }
 
-/// The same for a generator that is sent a completion.
+/// Push the frame of generator g, which an instruction of the running frame steps. False if the generic path has to step
+/// it or report why that fails. Where g yields, returns or throws, that instruction gets the outcome.
 @inline
-fn Vm.wake_generator(mut vm: Vm, d: u64, flags: u32, target: Value, sent: Value, kind: i32) fails { Stop } {
-    let waits = vm.heap.generators[d].state == .Yield
-    vm.wake(d, flags, target)?
-    if !waits { return }
-    let f = vm.frames[vm.frames.len() - 1]
-    let at = vm.codes[f.code.to_u64()].ins[f.pc.to_u64()]
-    vm.stack[f.base.to_u64() + at.b.to_u64()] = sent
-    vm.stack[f.base.to_u64() + at.c.to_u64()] = Value.int(kind)
-}
-
-/// The entry of generator g if its next step can run in a frame above the running one. Otherwise the generic path steps
-/// it or reports why that fails.
-@inline
-fn Vm.steppable(vm: Vm, g: Value) -> Option<u64> {
-    if vm.class_of(g) != .Generator || vm.depth >= vm.limits.native_depth || vm.top + 1 + 2 * WINDOW > vm.limits.stack_slots { return .None }
+fn Vm.push_step(mut vm: Vm, g: Value, sent: Value) -> bool fails { Stop } {
+    if vm.class_of(g) != .Generator || vm.depth >= vm.limits.native_depth || vm.top + 1 + 2 * WINDOW > vm.limits.stack_slots { return false }
     let d = vm.heap.objs[g.id().to_u64()].data.to_u64()
-    if vm.heap.generators[d].sleeps() && vm.runs_here(vm.heap.generators[d].code) { .Some(d) } else { .None }
+    if !vm.heap.generators[d].sleeps() || vm.heap.generators[d].realm != vm.realm { return false }
+    // Each step passes every level of a yield* chain, so one as deep as the stack allows would take minutes.
+    vm.depth += 1u32
+    vm.wake(d, FF_STEP, g, sent, C_NORMAL)?
+    true
 }
 
-/// If the iterator at stack[b] is a generator that can simply go on, and its next method at stack[b + 1] is the original,
-/// push its frame. Where it yields, returns or throws, the running instruction gets the outcome.
+/// Delegate at stack[b], the iterator and its next method, which was sent a value.
 @inline(never)
 fn Vm.step_generator(mut vm: Vm, b: u64, sent: Value) -> bool fails { Stop } {
-    if vm.stack[b + 1] != vm.protos.generator_next { return false }
-    let g = vm.stack[b]
-    let .Some(d) = vm.steppable(g) else { return false }
-    vm.wake_generator(d, FF_STEP, g, sent, C_NORMAL)?
-    true
+    vm.stack[b + 1] == vm.protos.generator_next && vm.push_step(vm.stack[b], sent)?
 }
 
 /// Whether enter_native may take a call of f. Asked for every call of a native, so it must stay cheap.
@@ -174,12 +173,9 @@ fn Vm.enter_native(mut vm: Vm, at: u64, argc: u32) -> bool fails { Stop } {
         vm.push_frame(code, body.id(), at, argc, FF_ASYNC, outer)?
         return true
     }
-    let g = vm.stack[at + 1]
-    let .Some(d) = vm.steppable(g) else { return false }
     // The step makes a result object without passing drive's own safe point.
     vm.safe_point()?
-    vm.wake_generator(d, FF_STEP, g, if argc == 0 { UNDEF } else { vm.stack[at + 2] }, C_NORMAL)?
-    true
+    vm.push_step(vm.stack[at + 1], if argc == 0 { UNDEF } else { vm.stack[at + 2] })?
 }
 
 /// GeneratorStart in a frame that a call pushed: the call's result is the generator.
@@ -190,7 +186,9 @@ fn Vm.start_generator(mut vm: Vm) needs { hb.Host } fails { Stop } {
     vm.top = vm.frames[last].base.to_u64() - 1
     vm.frames.truncate(last)
     let to = vm.frames[last - 1]
-    vm.stack[to.base.to_u64() + vm.codes[to.code.to_u64()].ins[to.pc.to_u64()].a.to_u64()] = g
+    let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
+    if into.op == .IterOpen { return vm.opened(into, to.base.to_u64(), g)? }
+    vm.stack[to.base.to_u64() + into.a.to_u64()] = g
 }
 
 /// Yield i in a frame that an instruction pushed.
@@ -203,7 +201,7 @@ fn Vm.leave_generator(mut vm: Vm, i: Ins) needs { hb.Host } fails { Stop } {
     // The iterator that this one delegates to made the result object.
     let made = i.imm != 0 && vm.stack[base + i.c.to_u64()] == UNDEF
     let d = vm.heap.objs[f.new_target.id().to_u64()].data.to_u64()
-    vm.heap.generators[d].save(vm.stack, f, i.b.to_u64())
+    vm.heap.generators[d].save(vm.stack, base, f.pc, i.b, i.b, i.c)
     vm.frames.truncate(last)
     vm.depth -= 1u32
     vm.top = base - 1
@@ -211,10 +209,9 @@ fn Vm.leave_generator(mut vm: Vm, i: Ins) needs { hb.Host } fails { Stop } {
     let at = to.base.to_u64()
     let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
     if into.op == .IterNext {
-        let step = if made { vm.read_step(value, true) catch { e => { vm.stack[at + into.b.to_u64()] = UNDEF; fail e } } } else { Option.Some(value) }
-        if step is .None { vm.stack[at + into.b.to_u64()] = UNDEF }
-        vm.stack[at + into.a.to_u64()] = step ?? UNDEF
-        vm.stack[at + into.c.to_u64()] = Value.bool(step.is_none())
+        if made { return vm.stepped(into, at, value)? }
+        vm.stack[at + into.a.to_u64()] = value
+        vm.stack[at + into.c.to_u64()] = FALSE
     } else if into.op == .Delegate {
         vm.stack[at + into.a.to_u64()] = value
         vm.stack[at + into.c.to_u64()] = if made { UNDEF } else { NULL }
@@ -224,18 +221,22 @@ fn Vm.leave_generator(mut vm: Vm, i: Ins) needs { hb.Host } fails { Stop } {
     }
 }
 
-/// Return from such a frame.
+/// Return from such a frame, or from that of a method that a loop called.
 @inline(never)
-fn Vm.end_generator(mut vm: Vm, value: Value) fails { Stop } {
+fn Vm.end_step(mut vm: Vm, value: Value) needs { hb.Host } fails { Stop } {
     let last = vm.frames.len() - 1
     let f = vm.frames[last]
     vm.frames.truncate(last)
-    vm.depth -= 1u32
     vm.top = f.base.to_u64() - 1
-    vm.heap.generators[vm.heap.objs[f.new_target.id().to_u64()].data.to_u64()].finish()
     let to = vm.frames[last - 1]
     let at = to.base.to_u64()
     let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
+    if f.new_target == UNDEF {
+        if into.op == .IterOpen { return vm.opened(into, at, value)? }
+        return vm.stepped(into, at, value)?
+    }
+    vm.depth -= 1u32
+    vm.heap.generators[vm.heap.objs[f.new_target.id().to_u64()].data.to_u64()].finish()
     if into.op == .IterNext {
         vm.stack[at + into.b.to_u64()] = UNDEF
         vm.stack[at + into.a.to_u64()] = UNDEF
@@ -250,9 +251,11 @@ fn Vm.end_generator(mut vm: Vm, value: Value) fails { Stop } {
 }
 
 /// Unwinding has dropped such a frame. A loop whose step fails is over.
-fn Vm.abandon_generator(mut vm: Vm, g: Value) {
-    vm.depth -= 1u32
-    vm.heap.generators[vm.heap.objs[g.id().to_u64()].data.to_u64()].finish()
+fn Vm.abandon_step(mut vm: Vm, g: Value) {
+    if g != UNDEF {
+        vm.depth -= 1u32
+        vm.heap.generators[vm.heap.objs[g.id().to_u64()].data.to_u64()].finish()
+    }
     let to = vm.frames[vm.frames.len() - 1]
     let into = vm.codes[to.code.to_u64()].ins[to.pc.to_u64()]
     if into.op == .IterNext { vm.stack[to.base.to_u64() + into.b.to_u64()] = UNDEF }
