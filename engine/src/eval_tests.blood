@@ -149,6 +149,34 @@ test "nested evals stop at the depth limit and leave the context usable" {
     }
 }
 
+test "source may nest less deeply when fewer native calls are left" {
+    provide { EvalTestHost } {
+        let src = r#"
+            const parens = n => "(".repeat(n) + "0" + ")".repeat(n), chain = n => "Object" + ".constructor".repeat(n);
+            const groups = n => "(?:".repeat(n) + ")".repeat(n);
+            const fails = f => { try { f(); return false } catch (e) { return /^(stack overflow|regular expression nested too deeply)$/.test(e.message) } };
+            const below = (n, f) => { if (!n) return f(); let result; ({ set x(_) { result = below(n - 1, f) } }).x = 0; return result };
+            const probe = (n, levels, links) => below(n, () => [() => eval(parens(levels)), () => eval(chain(links)),
+                () => RegExp(groups(levels)), () => eval("0 && /" + groups(levels) + "/")].map(fails).join());
+        "#
+        // A host that allows few native calls has a small stack, so its scripts may nest less from the start.
+        for (depth, expected) in [
+            (200u32, "[probe(0, 490, 1900), probe(190, 100, 500), probe(190, 20, 100)]")
+            (64u32, "[probe(0, 200, 700), probe(0, 490, 1000), probe(54, 100, 500), probe(54, 20, 100)]")
+        ] {
+            let vm = Vm.new(Limits { native_depth: depth })
+            let _ = vm.eval(std.bytes.of_str(src), "nest.js", false)?
+            let got = vm.eval(std.bytes.of_str("${expected}.join(' ')"), "ask.js", false)?
+            let shown = std.bytes.Bytes.new()
+            vm.heap.text(got).push_utf8(mut shown)
+            let (fits, not) = ("false,false,false,false", "true,true,true,true")
+            let want = if depth == 200u32 { "$fits $not $fits" } else { "$fits $not $not $fits" }
+            assert shown.view_of() == std.bytes.of_str(want)
+            assert vm.depth == 0u32 && vm.frames.is_empty()
+        }
+    }
+}
+
 test "chains of prefix updates and of ** stop at the nesting limit and leave the context usable" {
     provide { EvalTestHost } {
         let vm = Vm.new(Limits {})

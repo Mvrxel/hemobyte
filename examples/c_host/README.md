@@ -177,7 +177,7 @@ The input, each argument list, each reply and the result each have a fresh data 
 
 `memory_bytes` covers the script's heap. The arguments of calls that wait in the queue come on top, up to `pending_calls` times `data_bytes`.
 
-Run scripts on a thread with a stack of at least 2 MiB. The deepest recursion we found needs 1.7 MiB, at any `native_depth`. Threads get 8 MiB on most Linux systems, but 512 KiB on macOS and 128 KiB with musl.
+Run scripts on a thread with a stack of at least 2 MiB, or 6 MiB if you raise `native_depth` to 200. The worst scripts we found need 1.7 MiB and 4.5 MiB. `native_depth` also limits how deeply source may nest: at 64 about 275 brackets, or 740 links in a chain such as `a.b.c`. Threads get 8 MiB on most Linux systems, but 512 KiB on macOS and 128 KiB with musl.
 
 Values above the highest settings reject the host request. A task's `requires` only checks minima before linking. A manifest cannot supply a profile. The policy and options entry points keep the defaults as their ceilings. Every entry point takes up to 1,024 tools with names of up to 64 bytes.
 

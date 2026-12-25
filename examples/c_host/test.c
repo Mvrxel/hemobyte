@@ -241,6 +241,32 @@ static void required_tools(void) {
     }
 }
 
+/* The deepest recursion, with the longest chain that still compiles at each depth. */
+static void *deep_source(void *unused) {
+    (void)unused;
+    CHECK(blood_thread_enter() == 0);
+    static const char source[] = "export default () => { let ran = 0;"
+        "const chain = () => { for (let n = 1000; n > 50; n -= 50) try { return eval('() => Object' + '(0)'.repeat(n)), ran++ } catch {} };"
+        "const down = n => { if (n) ({ set x(v) { down(n - 1) } }).x = 0; else chain() };"
+        "for (const n of [0, 20, 40, 50, 60]) down(n); return ran }";
+    hbc_Profile p = hb_default_profile();
+    p.options.limits.steps = 10000000;
+    uint64_t h = hb_start_with_profile(BYTES(source), BYTES("null"), BYTES("[]"), &p);
+    expect(h, hbc_Kind_Done, "", "5");
+    CHECK(hb_release(h));
+    blood_thread_leave();
+    return NULL;
+}
+
+/* The README promises that a run with the default native_depth fits on this stack. */
+static void small_stack(void) {
+    pthread_attr_t attributes;
+    pthread_t t;
+    CHECK(!pthread_attr_init(&attributes) && !pthread_attr_setstacksize(&attributes, 2 * 1024 * 1024));
+    CHECK(!pthread_create(&t, &attributes, deep_source, NULL));
+    CHECK(!pthread_join(t, NULL) && !pthread_attr_destroy(&attributes));
+}
+
 static void policy(void) {
     taskmap_RunPolicy p = hb_default_policy();
     CHECK(p.max_calls == 32 && p.pending_calls == 8 && p.steps == 100000);
@@ -955,6 +981,7 @@ static void interruption(void) {
 }
 
 int main(void) {
+    small_stack(); /* First, because a new thread can get the larger stack of one that ended. */
     CHECK(blood_thread_enter() == 0);
     CHECK(!hb_start(BYTES(""), BYTES("x"), BYTES("[]")));
     CHECK(!hb_start(BYTES(""), BYTES("0"), BYTES("[\"ask\",\"ask\"]")));
