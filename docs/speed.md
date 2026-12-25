@@ -14,7 +14,7 @@ All of these must hold on the benchmark machine:
 - The geometric mean of peak memory is at most 1.5× the reference.
 - Every conformance, differential and agent-task test that passes at `4a4e3c1` still passes.
 
-After that the work continues toward 5×. It stops when the target is met, three rounds in a row each gain under 2%, and the experiment log holds no untried idea with an expected gain.
+**The phase ends at 10:00 UTC on December 25, 2026, with the best measured result by then.** 3.0× stays the direction. Work is chosen by expected gain per hour. An idea that takes long for a small gain, or that cannot land and be measured before the deadline, is not started. The last timing session starts by 08:45 UTC, and the final report goes into [Performance history](../results/README.md).
 
 ## The suite is frozen before any optimization lands
 
@@ -45,7 +45,7 @@ One orb is the benchmark machine. It runs one measurement at a time and nothing 
 
 A change with no speed gain lands only if it deletes code or a named next experiment needs it. Every other candidate is dropped and gets a line in the experiment log.
 
-When two rounds in a row gain under 2% and the target is not met, stop tuning. Replace the largest structural limit in the profile: value representation, bytecode format, object model, call convention, memory management, or a native code tier. Build the replacement beside the current part as a build variant. When it wins, make it the default and delete the old part in the same round.
+The native code tier is a baseline JIT. It starts as a build variant that covers loops, numbers, properties and calls, and the interpreter runs everything else. It grows one measured step at a time.
 
 ## Rules for every change
 

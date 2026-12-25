@@ -2,26 +2,31 @@
 
 ## Speed phase
 
-Started 2026-12-24 23:16 UTC from `4a4e3c1`. [Speed phase](docs/speed.md) has the target, the gate and the stop rule, and the [experiment log](results/experiments.md) has every idea tried. The coordinator is `T-01a2aa57-07c7-76a4-bcdc-f3497a1f94ff`. Everyone runs Claude Opus 5.6 at xhigh effort. Workers started at `b03fde4`. The suite is frozen with 84 tuning and 28 held-out workloads, so engine changes can land through the gate.
+Started 2026-12-24 23:16 UTC from `4a4e3c1`. **It ends at 10:00 UTC on December 25.** [Speed phase](docs/speed.md) has the target, the gate and the deadline, and the [experiment log](results/experiments.md) has every idea tried. The coordinator is `T-01a2aa57-07c7-76a4-bcdc-f3497a1f94ff`. Everyone runs Claude Opus 5.6 at xhigh effort. The suite is frozen with 84 tuning and 28 held-out workloads.
+
+Since 01:36 UTC eight workers go on, each on one of the largest measured gaps. Patches must arrive by 08:30 UTC.
 
 | # | Thread | Assignment |
 |---|---|---|
-| 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Suite, fastest reference builds, benchmark machine and its queue |
-| 02 | `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7` | Causes ranked over the tuning set, the five commits in `5ee2352`, then array methods that move elements in blocks |
-| 04a | `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1` | Operations that leave the main loop: equality, native calls, iteration, string operands |
-| 04b | `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4` | Joined instructions, then JS calls and returns, in the current main loop |
-| 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Objects by address with inline slots, then lookups that miss the caches |
-| 05b | `T-01a2aa65-cea9-7029-bd55-5c3fe3847044` | Competing layout that keeps object ids |
-| 06 | `T-01a2aa65-d922-769c-b6d8-ebd65277b75e` | Collector cost and peak memory |
-| 07 | `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6` | Startup and the compile-time realm |
-| 08 | `T-01a2aa65-effd-7689-8fd3-daefe0e76ab0` | Strings and property keys |
-| 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | Generators, async, iteration, agent workload |
-| 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Calls, constructors, `arguments`, `instanceof`, object literals, exceptions |
-| 10b | `T-01a2aa66-1ed0-7289-80d8-2608719ad54a` | Arrays, typed arrays, sort, Map and Set |
-| 11 | `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047` | JSON, numbers, RegExp, BigInt |
-| 12 | `T-01a2aa66-369a-7657-9c91-53aadc1612ee` | Optimization level, LTO, PGO, CPU target, compiler version |
+| 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Benchmark machine and its queue |
+| 12 | `T-01a2aa66-369a-7657-9c91-53aadc1612ee` | Release build with PGO, constant hoisting, then peak memory through function order |
 | 13a | `T-01a2aa66-429e-7467-bbb1-23ae123234b8` | Native tier: baseline JIT |
-| 13b | `T-01a2aa66-5079-7434-ab53-1ce94f1e45a2` | Native tier: JavaScript to Blood source |
+| 05a | `T-01a2aa65-bf8e-71ae-8b27-ea3a8b4bf67d` | Property lookups and inline caches |
+| 08 | `T-01a2aa65-effd-7689-8fd3-daefe0e76ab0` | Strings, and numbers to and from text |
+| 09 | `T-01a2aa66-0705-7275-bcf5-8af22903b53d` | Generators, async, iteration, agent workload |
+| 10a | `T-01a2aa66-1451-7326-ba84-752089ea45b7` | Calls, constructors, spread, object literals, exceptions |
+| 10b | `T-01a2aa66-1ed0-7289-80d8-2608719ad54a` | Arrays, sort, Map and Set |
+
+These four finish the patches they have open and then stop:
+
+| # | Thread | Open patches |
+|---|---|---|
+| 04a | `T-01a2aa65-a8a2-7134-a24f-387e0f3230b1` | Native functions called without leaving `drive` |
+| 06 | `T-01a2aa65-d922-769c-b6d8-ebd65277b75e` | Kept buffers and heap growth |
+| 07 | `T-01a2aa65-e3d2-7252-9aa4-adfd6c736aa6` | Compile-time realm and the CLI modules |
+| 11 | `T-01a2aa66-2cc5-7758-a9bc-444f5f81a047` | BigInt and RegExp search |
+
+These stopped at 01:36 UTC: 02 `T-01a2aa65-89ed-704c-bcbc-13a9e802bfb7`, 03 `T-01a2aa65-9e7b-75d9-a398-30016b6a8c96`, 04b `T-01a2aa65-b496-70f1-9671-cfcbbf9af4f4`, 05b `T-01a2aa65-cea9-7029-bd55-5c3fe3847044` and 13b `T-01a2aa66-5079-7434-ab53-1ce94f1e45a2`.
 
 An unofficial pass over the 38 existing workloads, five timings each on the coordinator's orb, put `4a4e3c1` at 0.96× QuickJS. The widest gaps were typed arrays 0.38×, name churn and mixed iterators 0.50×, startup 0.54×, raytrace 0.55×, collections 0.57×, and sorting and throwing 0.60×. These numbers chose the first assignments and are not results.
 
