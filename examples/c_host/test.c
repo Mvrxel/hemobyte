@@ -1769,6 +1769,96 @@ static void saved_sessions(void) {
     CHECK(hb_release(s) && hb_release(t));
 }
 
+/* One list of values as wire.blood has them. */
+typedef struct { uint8_t bytes[512]; size_t len; } Values;
+typedef struct { Values reply; uint32_t calls; } Desk;
+
+static void put_text(Values *v, bool tag, const char *text) {
+    uint32_t n = (uint32_t)strlen(text);
+    if (tag) v->bytes[v->len++] = 5;
+    for (int i = 0; i < 4; i++) v->bytes[v->len++] = (uint8_t)(n >> 8 * i);
+    memcpy(v->bytes + v->len, text, n);
+    v->len += n;
+}
+
+static void put_number(Values *v, double n) {
+    v->bytes[v->len++] = 4;
+    memcpy(v->bytes + v->len, &n, 8);
+    v->len += 8;
+}
+
+static double number(const uint8_t *data, size_t len) {
+    double n;
+    CHECK(len >= 9 && data[0] == 4);
+    memcpy(&n, data + 1, 8);
+    return n;
+}
+
+static void vm_write(uint8_t *host, uint32_t stream, const uint8_t *data, size_t len) {
+    Desk *desk = (Desk *)host;
+    if (stream) return;
+    CHECK(len <= sizeof desk->reply.bytes);
+    memcpy(desk->reply.bytes, data, len);
+    desk->reply.len = len;
+}
+
+/* Function 7 doubles a number, and has the VM add one to it before it returns. */
+static hbc_Answer vm_call(uint8_t *host, uint32_t id, const uint8_t *args, size_t len,
+                          uint32_t (*again)(uint8_t *, uint32_t, uint64_t, const uint8_t *, uint64_t), uint8_t *vm) {
+    static Values out;
+    Desk *desk = (Desk *)host;
+    CHECK(id == 7);
+    desk->calls++;
+    double n = number(args, len);
+    char source[64];
+    Values program = {.len = 0};
+    snprintf(source, sizeof source, "%g + 1", 2 * n);
+    put_text(&program, false, source);
+    put_text(&program, false, "again.js");
+    CHECK(again(vm, 0, 0, program.bytes, program.len) == hbc_VmStatus_Value);
+    out.len = 0;
+    if (n < 0) { put_text(&out, true, "negative"); return (hbc_Answer){hbc_AnswerKind_Throw, out.bytes, out.len}; }
+    put_number(&out, number(desk->reply.bytes, desk->reply.len));
+    return (hbc_Answer){hbc_AnswerKind_Return, out.bytes, out.len};
+}
+
+static hbc_VmStatus vm_eval(uint64_t vm, const char *source) {
+    Values program = {.len = 0};
+    put_text(&program, false, source);
+    put_text(&program, false, "vm.js");
+    return hb_vm_do(vm, 0, 0, program.bytes, program.len);
+}
+
+static void bare_vm(void) {
+    Desk desk = {.calls = 0};
+    hbc_Profile p = hb_default_profile();
+    hbc_VmHost host = {.call = vm_call, .write = vm_write, .host = (uint8_t *)&desk, .seed = 1};
+    uint64_t vm = hb_vm_new(&p, &host);
+    CHECK(vm != 0);
+    Values name = {.len = 0};
+    put_text(&name, false, "twice");
+    CHECK(hb_vm_do(vm, 5, 7, name.bytes, name.len) == hbc_VmStatus_Value && desk.reply.bytes[0] == 10);
+    uint64_t twice, global;
+    memcpy(&twice, desk.reply.bytes + 1, 8);
+    CHECK(hb_vm_do(vm, 12, 0, NULL, 0) == hbc_VmStatus_Value);
+    memcpy(&global, desk.reply.bytes + 1, 8);
+    Values set = {.len = 0};
+    put_text(&set, true, "twice");
+    set.bytes[set.len++] = 10;
+    memcpy(set.bytes + set.len, &twice, 8);
+    CHECK(hb_vm_do(vm, 2, global, set.bytes, set.len + 8) == hbc_VmStatus_Value);
+    CHECK(vm_eval(vm, "twice(20)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 41);
+    CHECK(vm_eval(vm, "try { twice(-1) } catch (e) { e === 'negative' ? 5 : 6 }") == hbc_VmStatus_Value);
+    CHECK(number(desk.reply.bytes, desk.reply.len) == 5 && desk.calls == 2);
+    CHECK(vm_eval(vm, "null.x") == hbc_VmStatus_Thrown && vm_eval(vm, "for (;;);") == hbc_VmStatus_Stopped);
+    CHECK(hb_vm_do(vm, 7, twice, NULL, 0) == hbc_VmStatus_Value);
+    CHECK(hb_vm_do(vm, 1, twice, set.bytes, set.len + 8) == hbc_VmStatus_Thrown);
+    CHECK(vm_eval(vm, "1 + 1") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 2);
+    CHECK(hb_vm_free(vm) && !hb_vm_free(vm) && vm_eval(vm, "1") == hbc_VmStatus_Busy);
+    p.options.limits.steps = UINT64_MAX;
+    CHECK(!hb_vm_new(&p, &host));
+}
+
 int main(void) {
     small_stack(); /* First, because a new thread can get the larger stack of one that ended. */
     CHECK(blood_thread_enter() == 0);
@@ -1807,6 +1897,7 @@ int main(void) {
     interruption();
     sessions();
     saved_sessions();
+    bare_vm();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));

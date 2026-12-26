@@ -24,7 +24,7 @@ const LIMITS = {
     checkpointBytes: [14, 8 * 2 ** 20, 2 ** 30],
 };
 // The place of each flag, in bytes, with its default.
-const FLAGS = { exactIntegers: [72, false], codeFromStrings: [104, true], typescript: [105, false] };
+const FLAGS = { exactIntegers: [72, false], codeFromStrings: [104, true], typescript: [105, false], webGlobals: [106, false] };
 const FAILURES = {
     steps: 'step limit reached',
     memory: 'out of memory',
@@ -70,15 +70,19 @@ export class Engine {
     #count = 0;
     #room = 0;
     #data = 0;
+    #seen;
 
     constructor(module, intl) {
         const on = (id, call) => call(this.runs.get(id));
         const { exports, second } = start(module, {
             answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
-            write: (id, stream, at, length) => on(id, run => run.write(stream, this.text(at, length))),
+            write: (id, stream, at, length) => on(id, run => stream ? run.write(stream, this.text(at, length)) : run.replied(at >>> 0, length)),
             stop: id => on(id, run => run.stopped()) ? 1 : 0,
             mark: (id, tool, at, length) => on(id, run => run.mark(tool, this.text(at, length))),
             store: (id, at, length) => on(id, run => run.store(this.text(at, length))),
+            call: (out, id, which, at, length, again, vm) => on(id, run => run.called(out, which, at >>> 0, length, again, vm)),
+            now: id => on(id, run => run.now()),
+            zoneOffset: (id, ms) => on(id, run => run.zoneOffset(ms)),
         }, intl);
         this.exports = exports;
         this.second = second;           // What only Intl, Temporal and the locale methods need.
@@ -140,8 +144,18 @@ export class Engine {
     }
 
     get size() { return this.exports.memory.buffer.byteLength; }
-    view() { return new DataView(this.exports.memory.buffer); }
-    text(at, length) { return decoder.decode(new Uint8Array(this.exports.memory.buffer, at >>> 0, length)); }
+    /** Where the module reads an hbc_RunContext or an hbc_VmHost. */
+    get rest() { return this.fixed + EVENT_BYTES + PROFILE_BYTES; }
+    view() { return this.#look().view; }
+    /** The whole memory, until the next call. */
+    memory() { return this.#look().bytes; }
+    text(at, length) { return decoder.decode(this.memory().subarray(at >>> 0, (at >>> 0) + length)); }
+
+    /** The buffer of a memory is another one after it has grown. */
+    #look() {
+        const { buffer } = this.exports.memory;
+        return this.#seen?.buffer === buffer ? this.#seen : this.#seen = { buffer, view: new DataView(buffer), bytes: new Uint8Array(buffer) };
+    }
 
     /** The buffer for one text in either direction. Whatever is in there is only good until the next call. */
     reserve(bytes) {
@@ -166,18 +180,26 @@ export class Engine {
 
     pending(checkpoint) {
         const bytes = encoder.encode(checkpoint), at = this.call('blood_alloc', bytes.length + 1, 8) >>> 0;
-        new Uint8Array(this.exports.memory.buffer).set(bytes, at);
+        this.memory().set(bytes, at);
         const calls = this.copy('hb_pending', at, bytes.length);
         this.call('blood_free', at, bytes.length + 1);
         if (!calls) throw new TypeError('this is not a checkpoint that a run can start from');
         return JSON.parse(calls);
     }
 
+    /** Write an hbc_Answer. */
+    answer(out, kind, at = 0, length = 0) {
+        const view = this.view();
+        view.setUint32(out, kind, true);
+        view.setUint32(out + 4, at, true);
+        view.setBigUint64(out + 8, BigInt(length), true);
+    }
+
     /** Copy strings next to each other. Returns the address and length of each. */
     lend(...strings) {
         const parts = strings.map(string => encoder.encode(string));
         let [at] = this.reserve(parts.reduce((sum, part) => sum + part.length, 0));
-        const memory = new Uint8Array(this.exports.memory.buffer);
+        const memory = this.memory();
         return parts.flatMap(part => {
             memory.set(part, at);
             at += part.length;
@@ -254,7 +276,7 @@ export class Run {
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         if (spans[3] > this.#limits.jsonBytes) throw new RangeError('the input is longer than jsonBytes');
 
-        const profile = engine.profile(this.#limits, this.#flags), context = profile + PROFILE_BYTES;
+        const profile = engine.profile(this.#limits, this.#flags), context = engine.rest;
         const callbacks = [0, 1, 2, 3, 4].map(which => engine.call('hb_callback', which));
         const view = engine.view();
         view.setBigInt64(context, BigInt(Math.trunc(now)), true);
@@ -319,14 +341,9 @@ export class Run {
     // The module calls these while it runs, so nothing may escape from them.
 
     answer(out, tool, args) {
-        const reply = (kind, at, length) => {
-            const view = this.#engine.view();
-            view.setUint32(out, kind, true);
-            view.setUint32(out + 4, at, true);
-            view.setBigUint64(out + 8, BigInt(length), true);
-        };
+        const reply = (...answer) => this.#engine.answer(out, ...answer);
         // Without room for another promise the engine throws into the script, and the tool must not run.
-        if (this.#failure || this.#open >= this.#limits.pendingCalls) return reply(LATER, 0, 0);
+        if (this.#failure || this.#open >= this.#limits.pendingCalls) return reply(LATER);
         const state = { started: false };
         let read = false;
         try {
@@ -340,7 +357,7 @@ export class Run {
             if (error instanceof Pause) return reply(STARTED, 0, this.#wait(Promise.reject(error), read, state));
             const text = this.#explain(error);
             // If the tool has started, nobody knows whether it did its work. Then the call stays open and nothing more arrives.
-            if (text === undefined) state.started ? reply(STARTED, 0, this.#begin(true)) : reply(LATER, 0, 0);
+            if (text === undefined) state.started ? reply(STARTED, 0, this.#begin(true)) : reply(LATER);
             else reply(FAIL, ...this.#engine.lend(text));
         }
     }
@@ -595,11 +612,25 @@ export const grants = (tools, plan = false) => tools.map(({ name, marks }) => ({
     name, read: marks.read === true, approve: marks.approve === true, plan, ask: Object.values(marks).some(mark => typeof mark === 'function'),
 }));
 
+/** The limits and flags of these names, from the options or by default. */
+export function settings(options, limits = Object.keys(LIMITS), flags = Object.keys(FLAGS)) {
+    for (const name in options) if (!limits.includes(name) && !flags.includes(name)) throw new TypeError(`unknown option ${name}`);
+    return [Object.fromEntries(limits.map(name => {
+        const [, standard, most] = LIMITS[name], value = options[name] ?? standard;
+        if (!Number.isSafeInteger(value) || value < 0 || value > most) throw new RangeError(`${name} must be an integer from 0 to ${most}`);
+        return [name, value];
+    })), Object.fromEntries(flags.map(name => {
+        const { [name]: value = FLAGS[name][1] } = options;
+        if (typeof value !== 'boolean') throw new TypeError(`${name} must be true or false`);
+        return [name, value];
+    }))];
+}
+
 export class Sandbox {
     #module;
     #intl;
-    #limits = {};
-    #flags = {};
+    #limits;
+    #flags;
     #keepBytes;
     #engine;
 
@@ -607,19 +638,7 @@ export class Sandbox {
         this.#module = module;
         this.#intl = intl;
         this.#keepBytes = keepBytes;
-        for (const name in FLAGS) {
-            const { [name]: value = FLAGS[name][1] } = limits;
-            if (typeof value !== 'boolean') throw new TypeError(`${name} must be true or false`);
-            this.#flags[name] = value;
-            delete limits[name];
-        }
-        for (const name in LIMITS) {
-            const [, standard, most] = LIMITS[name], value = limits[name] ?? standard;
-            if (!Number.isSafeInteger(value) || value < 0 || value > most) throw new RangeError(`${name} must be an integer from 0 to ${most}`);
-            this.#limits[name] = value;
-            delete limits[name];
-        }
-        for (const name in limits) throw new TypeError(`unknown option ${name}`);
+        [this.#limits, this.#flags] = settings(limits);
     }
 
     /** The instance for the next run. The runs in an older one keep it until they end. */

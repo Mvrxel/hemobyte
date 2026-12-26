@@ -242,6 +242,11 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.box.run(script, {}), [2, 3])
         self.assertEqual(await Sandbox(LIBRARY, code_from_strings=False).run(script, {}), 'EvalError: code from strings is not allowed')
 
+    async def test_web_globals_are_an_option(self):
+        script = "return typeof btoa === 'function' ? btoa('a') : 'none'"
+        self.assertEqual(await Sandbox(LIBRARY).run(script, {}), 'none')
+        self.assertEqual(await Sandbox(LIBRARY, web_globals=True).run(script, {}), 'YQ==')
+
     async def test_typescript_is_an_option(self):
         script = 'type Row = { id: number };\nconst rows: Row[] = input as Row[];\nreturn rows.map((r): number => r.id!)'
         box = Sandbox(LIBRARY, typescript=True)

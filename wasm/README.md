@@ -324,6 +324,65 @@ Some of TypeScript is code and not a type. The sandbox refuses it with a `Syntax
 
 Decorators on parameters and JSX do not work either. Text that a script passes to `eval` or `Function` has to be JavaScript.
 
+## Build your own sandbox with Vm
+
+`Sandbox` makes choices for you: one async function for each run, tools that answer with promises, limits, records. **`Vm` is the layer below, for a program that has its own.** It is one JavaScript context that you evaluate code in, call functions of, and give functions to:
+
+```js
+import { Vm } from 'hemobyte';
+
+const vm = new Vm({ memoryBytes: 64 * 2 ** 20, interrupt: () => performance.now() > deadline });
+vm.global.set('readFile', vm.hostFunction('readFile', path => files.get(path)));   // runs while the script waits
+const summary = vm.eval('(path, most) => ({ path, start: readFile(path).slice(0, most) })', 'summary.js');
+summary.call(undefined, 'a.txt', 80).json();                                       // { path: 'a.txt', start: '…' }
+```
+
+**Everything runs at once and returns when it is done.** Nothing in `Vm` waits, so promises move only when you say so. `deferred()` makes a promise that you settle later, and `runJobs(most)` runs the queued jobs in slices, so that you can look at the clock in between:
+
+```js
+const answer = vm.deferred();
+vm.global.set('answer', answer.promise);
+const result = vm.eval('answer.then(n => n + 1)');
+answer.resolve(41);
+while (vm.runJobs(1000)) if (stopped()) break;
+result.outcome();                                               // { state: 'fulfilled', value: 42 }
+```
+
+**Primitive values cross as they are, and everything else stays inside behind a `Ref`.** A `Ref` has `get`, `set`, `call` and `construct`. `json()` copies plain data and `bytes()` a typed array. An object that you pass in is copied as JSON, a `Uint8Array` as bytes.
+
+**Free each `Ref` that you do not keep.** Every result and every argument of your functions is a new one, and it keeps its object alive until `free()` or until the VM is gone. `using` works too.
+
+An exception of the script arrives as a `GuestError` with its `name`, `message`, `stack` and `value`. What your function throws, the script can catch, and a `GuestError` that passes through your code is the same object again on the other side. When `interrupt` returns `true` or the `steps` run out, you get a `StopError`. No script can catch it, and a function of yours that does cannot keep the script around it alive.
+
+**Your functions answer at once.** They cannot be `async`: return the `promise` of a `deferred()` instead, and settle it later.
+
+| Option of `Vm` | |
+|---|---|
+| `steps`, `memoryBytes`, `stackSlots`, `nativeDepth` | As for `Sandbox`. Each call from your code gets all `steps`, 10¹² by default |
+| `interrupt` | Asked at least every 1,024 steps. `true` stops the script |
+| `now`, `seed`, `timeZone` | The clock, the numbers of `Math.random` and the zone of `Date`, `Intl` and `Temporal`. `Date.now`, a new seed and `'UTC'` by default |
+| `log` | Gets what the script prints. Without it there is no `console` |
+| `codeFromStrings`, `typescript`, `webGlobals` | As for `Sandbox` |
+
+A `Vm` has a WebAssembly instance of its own, 1.2 MB of memory. It has no time limit, tools, checkpoints or repair hints.
+
+**To load the modules yourself**, import `hemobyte/core`. It has the same classes and reads no files. The package exports `hemobyte/hemobyte.wasm` and `hemobyte/intl.wasm`. In a single-file executable of Bun, for example:
+
+```js
+import { readFileSync } from 'node:fs';
+import engine from 'hemobyte/hemobyte.wasm' with { type: 'file' };
+import tables from 'hemobyte/intl.wasm' with { type: 'file' };
+import { Vm } from 'hemobyte/core';
+
+const load = file => new WebAssembly.Module(readFileSync(file));
+let second;
+const vm = new Vm({ module: load(engine), intl: () => second ??= load(tables) });
+```
+
+## Names from browsers and Node
+
+`webGlobals: true` adds `queueMicrotask`, `atob`, `btoa`, `performance.now()` and `DOMException` without its old constants such as `ABORT_ERR`, for `Sandbox` and `Vm`. `performance.now()` follows the clock of the script, which stands still in a `Sandbox` between answers of tools. They are off by default, because they are not part of ECMAScript.
+
 ## Languages, time zones and currencies
 
 **`Intl`, `Temporal` and the locale methods load automatically.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`. Coverage varies by API: `Intl.DisplayNames` has English and French names. For example, a region lookup for `DE` in Polish can return the code `DE` instead of `Niemcy`.
@@ -363,7 +422,7 @@ Your upload contains both modules, 13.4 MB together. Cloudflare allows 64 MiB on
 
 ## What is missing
 
-There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give the script a tool instead.
+There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give the script a tool instead, or a function of the host in a `Vm`.
 
 ## Compared with quickjs-emscripten
 

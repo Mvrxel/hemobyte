@@ -1,3 +1,5 @@
+/// <reference lib="esnext.disposable" />
+
 /** Highest values for one run. See the README for the defaults. */
 export interface Limits {
     /** Calls of tools. */
@@ -40,6 +42,8 @@ export interface SandboxOptions extends Limits {
      * that says what to write instead: `enum`, `namespace` with values, parameter properties and `<T>value`. False by default.
      */
     typescript?: boolean;
+    /** Adds `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`. False by default. */
+    webGlobals?: boolean;
     /** An idle WebAssembly instance whose memory is larger than this is replaced. 64 MiB by default. */
     keepBytes?: number;
     /** Another build of the engine, as a WebAssembly.Module. */
@@ -211,3 +215,90 @@ export class ScriptError extends Error {
     /** For `different_write`: how your code can allow it. The message for the model does not say this. */
     readonly hint?: string;
 }
+
+/**
+ * Limits and flags as for `Sandbox`. Each call from your code into the VM gets all `steps`, 1e12 by default. What a host
+ * function runs in the VM shares those of the script that waits for it. The memory is for the VM as a whole.
+ */
+export interface VmOptions extends Pick<SandboxOptions, 'steps' | 'memoryBytes' | 'stackSlots' | 'nativeDepth' | 'codeFromStrings' | 'typescript' | 'webGlobals' | 'module' | 'intl'> {
+    /** Makes `Math.random` repeat its numbers. */
+    seed?: number | bigint;
+    /** The clock of the script, in milliseconds since 1970. `Date.now` by default. */
+    now?: () => number;
+    /** The zone of `Date`, `Intl` and `Temporal.Now`, such as `'Europe/Berlin'`. `'UTC'` by default. */
+    timeZone?: string;
+    /** Asked at least every 1,024 steps. The script ends with a `StopError` once it returns `true`. */
+    interrupt?: () => boolean;
+    /** Gets every line that the script prints with `console`. Without it, scripts have neither `console` nor `print`. */
+    log?: (line: string, stream: 'stdout' | 'stderr') => void;
+}
+
+/**
+ * What comes out of a VM: primitive values as they are, and a `Ref` to anything else. A symbol is also a `Ref`.
+ * What goes in can also be a `Uint8Array`, an `Error`, or an object that is copied as JSON.
+ */
+export type VmValue = undefined | null | boolean | number | bigint | string | Ref;
+
+/**
+ * One JavaScript context in a WebAssembly instance of its own, for programs that build their own sandbox. Everything runs
+ * at once and returns when it is done. It has no tools, runs, time limit or checkpoints: those are in `Sandbox`.
+ */
+export class Vm {
+    constructor(options?: VmOptions);
+    readonly global: Ref;
+    /** Runs a script and returns its completion value, as an indirect `eval` would. Does not run the jobs of promises. */
+    eval(source: string, name?: string): VmValue;
+    /**
+     * A function that runs `call` while the script waits. It can call back into the VM. What it throws, the script can catch.
+     * It stays with the VM until the VM is gone. `call` owns each `Ref` that it gets, and has no `this`. It cannot be async:
+     * return the `promise` of `deferred` for an answer that comes later.
+     */
+    hostFunction(name: string, call: (...args: any[]) => unknown): Ref;
+    /** A promise for the script, and the two functions that settle it. What waits for it runs with the next jobs. */
+    deferred(): { promise: Ref; resolve(value?: unknown): void; reject(reason?: unknown): void };
+    /**
+     * Runs up to `most` jobs of promises. Returns whether there are more. What a job throws goes nowhere. Throws in a host
+     * function, because no job may run before the script that waits.
+     */
+    runJobs(most?: number): boolean;
+    /** Collects garbage and returns how many bytes the values of the VM take. */
+    collect(): number;
+    /** Lets go of the VM with its memory. Throws while a script runs. */
+    free(): void;
+    /** `free`, for `using`. */
+    [Symbol.dispose](): void;
+}
+
+/**
+ * An object, function or symbol that stays in the VM until `free`, or until the VM is gone. Everything that gives you a `Ref`
+ * makes a new one, also for an object that you have already, so free those that you do not keep.
+ */
+export class Ref {
+    private constructor();
+    readonly type: 'object' | 'function' | 'array' | 'promise' | 'symbol';
+    get(key: string | number | Ref): VmValue;
+    set(key: string | number | Ref, value: unknown): void;
+    call(self?: unknown, ...args: unknown[]): VmValue;
+    construct(...args: unknown[]): VmValue;
+    /** A copy as JSON has it. Runs no code of the script, so a getter or a `toJSON` makes it fail. */
+    json(): any;
+    /** A copy of the bytes in an ArrayBuffer, a typed array or a DataView. */
+    bytes(): Uint8Array;
+    /** What became of a promise. Nothing for any other value. */
+    outcome(): { state: 'pending' | 'fulfilled' | 'rejected'; value: VmValue } | undefined;
+    free(): void;
+    /** `free`, for `using`. */
+    [Symbol.dispose](): void;
+}
+
+/** The script threw. `name` and `message` are what the script sees, and `stack` also starts with them. */
+export class GuestError extends Error {
+    /** What it threw. Yours to free if it is a `Ref`. */
+    readonly value: VmValue;
+}
+
+/**
+ * The script had to stop: `interrupt` said so, its steps ran out, or it used a feature that the engine lacks. A host
+ * function that catches it does not save the scripts that wait for that function.
+ */
+export class StopError extends Error {}

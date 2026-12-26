@@ -1,0 +1,344 @@
+// One VM in an instance of its own: evaluate, call, and functions of the host. examples/c_host/src/vm.blood is its other
+// side, and wire.blood next to it has the format of all values.
+import { Engine, settings } from './sandbox.js';
+
+const LATER = 0, RETURN = 1, THROW = 2;                                 // hbc_AnswerKind
+const THROWN = 1, STOPPED = 2, BUSY = 3;                                // hbc_VmStatus
+const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE] = Array(15).keys();
+const [W_UNDEFINED, W_NULL, W_FALSE, W_TRUE, W_NUMBER, W_TEXT, W_UNITS, W_BIGINT, W_BYTES, W_JSON, W_REF, W_ERROR] = Array(12).keys();
+const TYPES = ['object', 'symbol', 'function', 'array', 'promise'];
+const STATES = [undefined, 'pending', 'fulfilled', 'rejected'];
+const LIMITS = ['steps', 'memoryBytes', 'stackSlots', 'nativeDepth'], FLAGS = ['codeFromStrings', 'typescript', 'webGlobals'];
+const MOST_JOBS = 2 ** 32 - 1;
+
+const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+
+/** The script threw. `name`, `message` and `stack` are what the script sees, and `value` is what it threw. */
+export class GuestError extends Error {
+    constructor(value, name, message, stack) {
+        super(message ?? (value instanceof Ref ? 'the script threw an object' : String(value)));
+        this.name = name ?? 'Error';
+        this.stack = `${this.name}${this.message && `: ${this.message}`}\n${stack ?? ''}`.trimEnd();
+        Object.defineProperty(this, 'value', { value });
+    }
+}
+
+/** The script had to stop: `interrupt` said so, its steps ran out, or it used a feature that the engine lacks. */
+export class StopError extends Error {
+    name = 'StopError';
+}
+
+let perform, handleOf;
+
+/** An object, function or symbol that stays in the VM until `free`, or until the VM is gone. */
+export class Ref {
+    #vm;
+    #handle;
+
+    constructor(vm, handle, type) {
+        this.#vm = vm;
+        this.#handle = handle;
+        this.type = type;
+    }
+
+    static {
+        handleOf = (ref, vm) => {
+            if (ref.#vm !== vm) throw new TypeError('this value belongs to another VM');
+            return ref.#handle;
+        };
+    }
+
+    get(key) { return perform(this.#vm, GET, this.#handle, [key])[0]; }
+    set(key, value) { perform(this.#vm, SET, this.#handle, [key, value]); }
+    call(self, ...args) { return perform(this.#vm, CALL, this.#handle, [self, ...args])[0]; }
+    construct(...args) { return perform(this.#vm, NEW, this.#handle, args)[0]; }
+    /** A copy as JSON has it. Runs no code of the script. */
+    json() { return JSON.parse(perform(this.#vm, JSON_TEXT, this.#handle)[0]); }
+    /** A copy of the bytes in an ArrayBuffer, a typed array or a DataView. */
+    bytes() { return perform(this.#vm, BYTES, this.#handle)[0]; }
+    /** What became of a promise. Nothing for any other value. */
+    outcome() {
+        const [state, value] = perform(this.#vm, PROMISE, this.#handle);
+        return state ? { state: STATES[state], value } : undefined;
+    }
+    free() { perform(this.#vm, FREE, this.#handle); }
+    [Symbol.dispose ?? Symbol('dispose')]() { this.free(); }
+}
+
+export class Vm {
+    #engine;
+    #id;
+    #handle;
+    #again;                     // During a function of the host, what does the work of hb_vm_do.
+    #reply;
+    #functions = [];
+    #host;
+    #end;                       // What ends every script that runs now: a StopError, or an exception of the host's code.
+
+    constructor({ module, intl, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, log, ...options } = {}) {
+        for (const [name, hook] of Object.entries({ now, interrupt, log })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
+        const [limits, flags] = settings({ steps: 1e12, ...options }, LIMITS, FLAGS);
+        const engine = this.#engine = new Engine(module, intl);
+        this.#host = { now, zoneOffset: offsets(timeZone) };
+        this.#id = engine.add(this);
+        const profile = engine.profile(limits, flags), host = engine.rest;
+        const [write, stop, call, clock, offset] = [1, 2, 5, 6, 7].map(which => engine.call('hb_callback', which));
+        const zone = engine.call('blood_alloc', timeZone.length, 1) >>> 0, view = engine.view();
+        encoder.encodeInto(timeZone, engine.memory().subarray(zone));
+        [call, write, stop, clock, offset, this.#id].forEach((word, i) => view.setUint32(host + 4 * i, word, true));
+        view.setBigUint64(host + 24, BigInt.asUintN(64, BigInt(seed)), true);
+        view.setUint32(host + 32, zone, true);
+        view.setBigUint64(host + 40, BigInt(timeZone.length), true);
+        this.#handle = engine.call('hb_vm_new', profile, host);
+        if (!this.#handle) throw new Error('the engine could not start a VM');
+        this.global = this.#do(GLOBAL)[0];
+        // Without a listener a script should not find that it can print. In any case, performance.now() counts from here.
+        this.eval(log ? '' : 'delete globalThis.console; delete globalThis.print');
+        Object.assign(this.#host, { interrupt, log });
+    }
+
+    static { perform = (vm, ...args) => vm.#do(...args); }
+
+    /** Runs a script and returns its completion value, as an indirect `eval` would. */
+    eval(source, name = 'script.js') { return this.#do(EVAL, 0n, [String(source), String(name)], true)[0]; }
+
+    /**
+     * A function that runs `call` while the script waits. It can call back into the VM. What it throws, the script can catch.
+     * It stays with the VM until the VM is gone.
+     */
+    hostFunction(name, call) {
+        if (typeof call !== 'function') throw new TypeError('call must be a function');
+        return this.#do(FUNCTION, BigInt(this.#functions.push(call) - 1), [String(name)], true)[0];
+    }
+
+    /** A promise for the script, and the two functions that settle it. What waits for it runs with the next jobs. */
+    deferred() {
+        const [promise, own] = this.#do(DEFER), handle = handleOf(own, this);
+        let open = true;
+        const settle = ok => value => {
+            if (!open) return;
+            open = false;               // A `then` that the engine looks up can already come back here.
+            try {
+                this.#do(SETTLE, handle, [ok, value]);
+            } catch (error) {
+                open = !(error instanceof StopError);       // The value cannot go into the VM.
+                throw error;
+            }
+            own.free();
+        };
+        return { promise, resolve: settle(true), reject: settle(false) };
+    }
+
+    /** Runs up to `most` jobs of promises. Returns whether there are more. What a job throws goes nowhere. */
+    runJobs(most = MOST_JOBS) {
+        if (this.#again) throw new Error('jobs cannot run while a script waits for the host');
+        return this.#do(JOBS, BigInt(Math.min(most, MOST_JOBS)))[0];
+    }
+
+    /** Collects garbage and returns how many bytes the values of the VM take. */
+    collect() { return this.#do(COLLECT)[0]; }
+
+    /** Lets go of the VM with its memory. */
+    free() {
+        if (this.#engine?.busy) throw new Error('the VM is still running a script');
+        this.#engine = undefined;
+    }
+    [Symbol.dispose ?? Symbol('dispose')]() { this.free(); }
+
+    #do(op, id = 0n, values = [], texts = false) {
+        const engine = this.#engine;
+        if (!engine) throw new Error('the VM is closed');
+        const again = this.#again;
+        // A function of the host cannot hide from the script around it that it has to stop.
+        if (again && this.#end) throw this.#end.error;
+        const [at, length] = this.#write(values, texts);
+        const status = again ? engine.call('hb_again', ...again, op, id, at, BigInt(length)) : engine.call('hb_vm_do', this.#handle, op, id, at, length);
+        const result = this.#reply;
+        if (status === STOPPED) this.#end ??= { error: new StopError(result[0]) };
+        const end = this.#end;
+        if (!again) this.#end = undefined;
+        if (end) throw end.error;
+        if (status === BUSY) throw new Error('the VM is busy');
+        if (status === THROWN) throw new GuestError(...result);
+        return result;
+    }
+
+    // The module calls these while it runs, so nothing may escape from them.
+
+    replied(at, length) { this.#reply = this.#read(at, length); }
+
+    called(out, which, at, length, again, vm) {
+        const engine = this.#engine, outer = this.#again, call = this.#functions[which];
+        this.#again = [again, vm];
+        let kind = RETURN, value;
+        try {
+            value = this.#write([call(...this.#read(at, length))]);
+        } catch (error) {
+            if (engine.broken) this.#end ??= { error };
+            kind = THROW;
+            if (!this.#end) value = this.#thrown(error);
+        } finally {
+            this.#again = outer;
+        }
+        if (this.#end) engine.answer(out, LATER);
+        else engine.answer(out, kind, ...value);
+    }
+
+    #thrown(error) {
+        try {
+            return this.#write([error instanceof GuestError ? error.value : error]);
+        } catch {
+            return this.#write([new TypeError('the host threw a value that cannot go into the VM')]);
+        }
+    }
+
+    write(stream, text) { this.#try(() => this.#host.log?.(text.replace(/\n$/, ''), stream === 2 ? 'stderr' : 'stdout')); }
+    stopped() { return this.#try(() => this.#host.interrupt?.() === true) ?? true; }
+    zoneOffset(ms) { return this.#try(() => this.#host.zoneOffset(ms)) ?? 0; }
+    now() { return this.#try(() => +this.#host.now()) ?? 0; }
+
+    #try(work) {
+        if (this.#end) return;
+        try {
+            return work();
+        } catch (error) {
+            this.#end = { error };
+        }
+    }
+
+    /** Write values where the module reads them. `texts` stand without a tag. Returns the address and the length. */
+    #write(values, texts = false) {
+        // This can run code of the host, which may use the VM. The rest cannot.
+        let most = 0;
+        const parts = values.map(value => {
+            const part = texts ? new Text(value.isWellFormed() ? value : wtf8(value)) : this.#part(value);
+            most += part instanceof Text ? 5 + part.most : 16;
+            return part;
+        });
+        const [start] = this.#engine.reserve(most), memory = this.#engine.memory(), view = this.#engine.view();
+        let at = start;
+        for (const part of parts) {
+            if (part instanceof Text) {
+                if (!texts) memory[at++] = part.tag;
+                const size = part.write(memory, at + 4);
+                view.setUint32(at, part.tag === W_UNITS ? size / 2 : size, true);
+                at += 4 + size;
+            } else if (typeof part === 'number') {
+                memory[at] = W_NUMBER;
+                view.setFloat64(at + 1, part, true);
+                at += 9;
+            } else if (typeof part === 'bigint') {
+                memory[at] = W_REF;
+                view.setBigUint64(at + 1, part, true);
+                at += 9;
+            } else memory[at++] = part === undefined ? W_UNDEFINED : part === null ? W_NULL : part ? W_TRUE : W_FALSE;
+        }
+        return [start, at - start];
+    }
+
+    /** A value as #write takes it. The handle of a Ref is a BigInt. */
+    #part(value) {
+        switch (typeof value) {
+            case 'undefined': case 'boolean': case 'number': return value;
+            case 'string': return value.isWellFormed() ? new Text(value) : new Text(Uint16Array.from({ length: value.length }, (_, i) => value.charCodeAt(i)), W_UNITS);
+            case 'bigint': return new Text(String(value), W_BIGINT);
+            case 'object':
+                if (value === null) return value;
+                if (value instanceof Ref) return handleOf(value, this);
+                if (value instanceof Uint8Array) return new Text(value, W_BYTES);
+                if (isPromise(value)) throw new TypeError('a promise of the host cannot go into the VM: use deferred');
+                if (value instanceof Error) return new Text(JSON.stringify([String(value.name), String(value.message)]), W_ERROR);
+                return new Text(JSON.stringify(value) ?? 'null', W_JSON);
+        }
+        throw new TypeError(`a ${typeof value} cannot go into the VM${typeof value === 'function' ? ': make one with hostFunction' : ''}`);
+    }
+
+    #read(at, length) {
+        const memory = this.#engine.memory(), view = this.#engine.view(), values = [], end = at + length;
+        const block = (width = 1) => {
+            const start = at + 4;
+            at = start + width * view.getUint32(at, true);
+            return memory.subarray(start, at);
+        };
+        while (at < end) {
+            switch (memory[at++]) {
+                case W_UNDEFINED: values.push(undefined); break;
+                case W_NULL: values.push(null); break;
+                case W_FALSE: values.push(false); break;
+                case W_TRUE: values.push(true); break;
+                case W_NUMBER: values.push(view.getFloat64(at, true)); at += 8; break;
+                case W_TEXT: values.push(decoder.decode(block())); break;
+                case W_UNITS: values.push(units(block(2))); break;
+                case W_BIGINT: values.push(BigInt(decoder.decode(block()))); break;
+                case W_BYTES: values.push(block().slice()); break;
+                case W_REF: values.push(new Ref(this, view.getBigUint64(at, true), TYPES[memory[at + 8]])); at += 9; break;
+                default: throw new Error('the engine sent a value of an unknown kind');
+            }
+        }
+        return values;
+    }
+}
+
+const { then } = Promise.prototype;
+
+/** Also for one of a subclass or another realm. It gets a handler, because nobody waits for it and a rejection without one can end the process. */
+function isPromise(value) {
+    if ([Object.prototype, Array.prototype, null].includes(Object.getPrototypeOf(value))) return false;
+    try {
+        then.call(value, undefined, () => {});
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** How many milliseconds the clocks of a zone are ahead of UTC at a time, by the rules that the host has. */
+function offsets(timeZone) {
+    if (timeZone === 'UTC') return () => 0;
+    const format = new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' });
+    const read = ms => {
+        // Such as GMT, GMT+05:30 or GMT-00:01:15.
+        const [, sign, ...parts] = /GMT(?:([+-])(\d+):(\d+)(?::(\d+))?)?/.exec(format.format(ms));
+        return sign ? (sign === '-' ? -1000 : 1000) * parts.reduce((sum, part) => 60 * sum + Number(part ?? 0), 0) : 0;
+    };
+    let start = NaN, known;
+    return ms => {
+        if (ms >= start && ms < start + 9e5) return known;
+        // Clocks can change at any second, but not twice in a quarter of an hour.
+        const quarter = Math.floor(ms / 9e5) * 9e5, offset = read(quarter);
+        if (offset !== read(Math.min(quarter + 9e5 - 1, 8.64e15))) return read(ms);
+        start = quarter;
+        return known = offset;
+    };
+}
+
+/** Text or bytes that go into the VM after their length. */
+class Text {
+    constructor(data, tag = W_TEXT) {
+        // A long string would reserve three times the room that it most often needs.
+        this.data = typeof data === 'string' && data.length > 1e5 ? encoder.encode(data) : data;
+        this.tag = tag;
+    }
+    get most() { return typeof this.data === 'string' ? 3 * this.data.length : this.data.byteLength; }
+    write(memory, at) {
+        if (typeof this.data === 'string') return encoder.encodeInto(this.data, memory.subarray(at, at + this.most)).written;
+        memory.set(this.data instanceof Uint16Array ? new Uint8Array(this.data.buffer) : this.data, at);
+        return this.data.byteLength;
+    }
+}
+
+/** Source as the lexer takes it: UTF-8, in which half a surrogate pair has three bytes. */
+function wtf8(text) {
+    return Uint8Array.from([...text].flatMap(character => {
+        const point = character.codePointAt(0);
+        return character.isWellFormed() ? [...encoder.encode(character)] : [0xed, 0x80 | point >> 6 & 63, 0x80 | point & 63];
+    }));
+}
+
+/** A string with half a surrogate pair, from its UTF-16 code units. */
+function units(bytes) {
+    const units = new Uint16Array(bytes.slice().buffer);
+    let text = '';
+    for (let i = 0; i < units.length; i += 4096) text += String.fromCharCode(...units.subarray(i, i + 4096));
+    return text;
+}

@@ -18,10 +18,14 @@ layer Capture(config: Config, context: RunContext, watch: Watch): hb.Host, Outbo
     fn swap_record(mut other: Vec<Record>) { record.with { mut r => std.mem.swap(mut r, mut other) } }
     fn write(stream: u8, bytes: [u8]) { Desk.write(context, stream, bytes) }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { config.files.load(specifier, referrer) }
-    fn now_ms() -> f64 { context.epoch_ms.to_f64() }
+    fn calls_are_checkpoints() -> bool { config.vm is .None }
+    fn now_ms() -> f64 { if config.vm is .Some(host) { Desk.now(host) } else { context.epoch_ms.to_f64() } }
+    fn time_zone() -> str { if config.vm is .Some(host) && host.time_zone_len != 0 { Desk.text(host.time_zone, host.time_zone_len) } else { "UTC" } }
+    fn zone_offset(epoch_ms: f64) -> f64 { if config.vm is .Some(host) { Desk.zone_offset(host, epoch_ms) } else { 0.0 } }
     fn monotonic_ms() -> u64 { 0 } // Wall time may run backwards. The adapter has no timer driver.
     fn seed() -> u64 { context.seed }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if config.vm is .Some(host) { return call_out(mut vm, host, id, c)? }
         let args = vm.snapshot_args_json(c, config.data)?
         let result: Result<hb.Value, hb.Stop> = record.with { mut r => try r[0].call(mut vm, config, context, id, move args) }
         result?
@@ -30,8 +34,10 @@ layer Capture(config: Config, context: RunContext, watch: Watch): hb.Host, Outbo
 
 struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0, entry: u32 = 0, repair: Option<std.Box<Repair>> = .None }
 /// `rules` has what the host says about each tool. `asks` is set if a call can wait for a person, and `plan` if no write goes out.
+/// `vm` is for a VM of hb_vm_new, which has no run and no record.
 struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, rules: Vec<u8> = [], asks: bool = false, plan: bool = false, policy: taskmap.RunPolicy
-                data: hb.DataLimits, json_bytes: u64, log_bytes: u64, code_from_strings: bool, typescript: bool, session: bool = false }
+                data: hb.DataLimits, json_bytes: u64, log_bytes: u64, code_from_strings: bool, typescript: bool, web_globals: bool = false, session: bool = false
+                vm: Option<VmHost> = .None }
 /// A call that the host has, with its number in the log.
 @derive(Copy)
 struct Open { ticket: hb.HostTicket, entry: u32 }
@@ -94,7 +100,7 @@ priv fn Config.with_tools(move files: taskmap.Task, move tools: Vec<str>, profil
         bindings.push(hb.AgentTool { name: name.clone(), id: i.to_u32() })
     }
     .Some(Config { files: move files, tools: move bindings, policy: limits.clone(), data, json_bytes: profile.json_bytes
-                   log_bytes: profile.checkpoint_bytes, code_from_strings: profile.code_from_strings, typescript: profile.typescript })
+                   log_bytes: profile.checkpoint_bytes, code_from_strings: profile.code_from_strings, typescript: profile.typescript, web_globals: profile.web_globals })
 }
 
 fn Config.limits(c: Config, interruptible: bool) -> Option<hb.Limits> {
@@ -102,6 +108,7 @@ fn Config.limits(c: Config, interruptible: bool) -> Option<hb.Limits> {
     limits.interruptible = interruptible
     limits.code_from_strings = c.code_from_strings
     limits.typescript = c.typescript
+    limits.web_globals = c.web_globals
     // A run from a checkpoint has promises for calls that no tool has, so the record counts the others itself.
     limits.pending_calls = c.policy.max_calls.to_u32()
     .Some(limits)

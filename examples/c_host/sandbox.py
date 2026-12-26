@@ -33,7 +33,8 @@ class Options(Structure):
 
 class Profile(Structure):
     _fields_ = [('options', Options), ('source_bytes', c_uint64), ('manifest_bytes', c_uint64), ('json_bytes', c_uint64),
-                ('code_from_strings', c_bool), ('typescript', c_bool), ('checkpoint_bytes', c_uint64)]
+                ('code_from_strings', c_bool), ('typescript', c_bool), ('web_globals', c_bool),
+                ('checkpoint_bytes', c_uint64)]
 
 
 class Context(Structure):
@@ -127,7 +128,8 @@ class Sandbox:
     """Each run gets a VM of its own. Runs on several threads execute in parallel."""
 
     def __init__(self, library=Path(__file__).with_name('libhemobyte.so'), **limits):
-        """`limits` are fields of the C profile, such as steps=10_000_000, code_from_strings=False or typescript=True."""
+        """`limits` are fields of the C profile, such as steps=10_000_000, code_from_strings=False, typescript=True or
+        web_globals=True for queueMicrotask, atob, btoa, performance.now and DOMException."""
         c = self._c = ctypes.CDLL(library)
         c.hb_default_profile.restype = c.hb_native_profile.restype = Profile
         c.hb_start_profile_with_context.restype = c_uint64

@@ -18,6 +18,9 @@ pub shareable extern service HostCode {
     @indirect fn stop(fp: u64, host: Option<std.ffi.MutPtr<u8>>) -> bool
     @indirect fn mark(fp: u64, host: Option<std.ffi.MutPtr<u8>>, tool: u32, args: [u8]) -> u32
     @indirect fn store(fp: u64, host: Option<std.ffi.MutPtr<u8>>, text: [u8])
+    @indirect fn call(fp: u64, host: Option<std.ffi.MutPtr<u8>>, id: u32, args: [u8], again: |std.ffi.Ctx, u32, u64, std.ffi.Ptr<u8>, u64| -> u32, vm: std.ffi.Ctx) -> Answer
+    @indirect fn now(fp: u64, host: Option<std.ffi.MutPtr<u8>>) -> f64
+    @indirect fn zone_offset(fp: u64, host: Option<std.ffi.MutPtr<u8>>, epoch_ms: f64) -> f64
     fn copy(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memmove"
 }
 
@@ -29,11 +32,17 @@ service Desk {
     fn stop(context: RunContext) -> bool
     fn mark(context: RunContext, tool: u32, args: str) -> u8
     fn store(context: RunContext, text: str)
+    /// Runs function `id` of a VM of hb_vm_new. Meanwhile the host can call `again`, which is hb_vm_do for this VM. The data of
+    /// the answer goes into `out`.
+    fn call(host: VmHost, id: u32, args: [u8], mut out: Vec<u8>, again: (u32, u64, [u8]) -> VmStatus) -> AnswerKind
+    fn now(host: VmHost) -> f64
+    fn zone_offset(host: VmHost, epoch_ms: f64) -> f64
     /// A copy of a text of the host.
     fn text(from: std.ffi.Ptr<u8>, len: u64) -> str
 }
 
-priv fn RunContext.pointer(c: RunContext) -> Option<std.ffi.MutPtr<u8>> { if c.host.is_null() { .None } else { .Some(c.host) } }
+priv fn RunContext.pointer(c: RunContext) -> Option<std.ffi.MutPtr<u8>> { given(c.host) }
+priv fn given(host: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> { if host.is_null() { .None } else { .Some(host) } }
 
 layer CallHost: Desk needs { HostCode, std.Unsafe } {
     fn answer(context: RunContext, tool: u32, args: str, limit: u64, mut out: std.bytes.Bytes) -> Option<Answer> {
@@ -61,6 +70,21 @@ layer CallHost: Desk needs { HostCode, std.Unsafe } {
         let _ = HostCode.copy(mut copy, from, len)
         std.text.from_utf8_lossy(copy)
     }
+    fn call(host: VmHost, id: u32, args: [u8], mut out: Vec<u8>, again: (u32, u64, [u8]) -> VmStatus) -> AnswerKind {
+        if host.call.is_null() { return .Later }
+        let a = HostCode.call(host.call.raw(), given(host.host), id, args, |_vm, op, id, data, len| -> u32 {
+            let copy = Vec.zeroed_u8(len)
+            if len != 0 { let _ = HostCode.copy(mut copy, data, len) }
+            match again(op, id, copy) { .Value => 0u32, .Thrown => 1u32, .Stopped => 2u32, .Busy => 3u32 }
+        }, std.ffi.Ctx.null())
+        out = Vec.zeroed_u8(a.data_len)
+        if a.data_len != 0 { let _ = HostCode.copy(mut out, a.data, a.data_len) }
+        a.kind
+    }
+    fn zone_offset(host: VmHost, epoch_ms: f64) -> f64 {
+        if host.zone_offset.is_null() { 0.0 } else { HostCode.zone_offset(host.zone_offset.raw(), given(host.host), epoch_ms) }
+    }
+    fn now(host: VmHost) -> f64 { if host.now.is_null() { 0.0 } else { HostCode.now(host.now.raw(), given(host.host)) } }
     fn store(context: RunContext, text: str) { HostCode.store(context.store.raw(), context.pointer(), std.bytes.of_str(text)) }
 }
 

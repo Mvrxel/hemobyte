@@ -1,0 +1,215 @@
+// What a Vm has to do. Nothing here may need Node.
+import { fails, same } from './check.mjs';
+
+const broken = (work, expected, what) => fails((async () => work())(), expected, what);
+
+export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
+    async 'vm: values cross in both directions'() {
+        const vm = new Vm(), same2 = vm.hostFunction('same', value => value);
+        const values = [undefined, null, true, false, 0, -0, 1.5, NaN, -Infinity, '', 'é🩸\u0000', '\ud800x', '😀\ud800', '\ud800😀x', 'a😀\udc00'.repeat(9e3), 2n ** 70n, -1n, 'x'.repeat(3e5)];
+        for (const value of values) for (const got of [vm.eval('x => x').call(undefined, value), same2.call(undefined, value)]) {
+            if (!Object.is(got, value)) throw new Error(`${String(value).slice(0, 20)} came back as ${String(got).slice(0, 20)}`);
+        }
+        const kinds = vm.eval('(...all) => all.map(x => Object.prototype.toString.call(x) + (x.name ?? x.length ?? "")).join()');
+        same(kinds.call(undefined, { a: 1 }, [1, 2], new Uint8Array(3), new RangeError('no')), '[object Object],[object Array]2,[object Uint8Array]3,[object Error]RangeError');
+        same(vm.eval('(...all) => all.every(e => e.constructor.name === e.name)').call(undefined, ...[TypeError, SyntaxError, ReferenceError, EvalError, URIError].map(Kind => new Kind('no'))), true);
+        for (const text of ['\ud800', 'é😀\udfff']) same(vm.eval(`'${text}'`), text);
+        same(['({})', '[]', '(() => {})', 'Promise.resolve()', 'Symbol()'].map(source => vm.eval(source).type), ['object', 'array', 'function', 'promise', 'symbol']);
+        same(vm.eval('({ a: [1, { b: "é" }], c: undefined })').json(), { a: [1, { b: 'é' }] });
+        same([...vm.eval('new Uint16Array([1, 258]).subarray(1)').bytes()], [2, 1]);
+        await broken(() => vm.eval('x => x').call(undefined, () => {}), { name: 'TypeError', message: /hostFunction/ });
+        await broken(() => new Vm().global.set('x', vm.eval('({})')), { name: 'TypeError', message: /another VM/ });
+        await broken(() => vm.eval('({ get x() { return 1 } })').json(), { name: 'TypeError' });
+    },
+
+    async 'vm: scripts share one global scope, and objects stay until they are freed'() {
+        const vm = new Vm();
+        vm.eval('let count = 1; const add = n => count += n; var seen = [];');
+        same(vm.eval('add(2); count'), 3);
+        const Point = vm.eval('(class Point { constructor(x) { this.x = x } get twice() { return 2 * this.x } })'), point = Point.construct(21);
+        same([point.get('x'), point.get('twice'), vm.global.get('Math').get('max').call(undefined, 1, 5)], [21, 42, 5]);
+        point.set('x', { deep: true });
+        vm.global.set('point', point);
+        same(vm.eval('point.x.deep && point instanceof Object'), true);
+        const symbol = vm.eval('Symbol("key")');
+        point.set(symbol, 7);
+        same(point.get(symbol), 7);
+        point.free();
+        await broken(() => point.get('x'), { name: 'TypeError', message: /already freed/ });
+        same(vm.eval('point.x.deep'), true);
+        const before = vm.collect(), large = vm.eval('new Uint8Array(1e6)');
+        same(vm.collect() > before + 9e5, true);
+        large.free();
+        same(vm.collect() < before + 1e5, true);
+        vm.free();
+        await broken(() => vm.eval('1'), { message: 'the VM is closed' });
+    },
+
+    async 'vm: exceptions keep their identity on the way through the host'() {
+        const vm = new Vm();
+        await broken(() => vm.eval('null.x', 'cell.js'), { name: 'TypeError', message: /null/, stack: /cell\.js:1/ });
+        await broken(() => vm.eval('let x = ;', 'bad.js'), { name: 'SyntaxError', stack: /bad\.js/ });
+        await broken(() => vm.eval('throw 5'), { name: 'Error', message: '5', value: 5 });
+        await broken(() => vm.eval('throw { get name() { throw 1 }, message: 2 }'), { message: 'the script threw an object' });
+        vm.global.set('bad', vm.hostFunction('bad', () => { throw new RangeError('host says no') }));
+        same(vm.eval('try { bad() } catch (e) { [e instanceof RangeError, e.message, bad.name].join() }'), 'true,host says no,bad');
+        vm.global.set('through', vm.hostFunction('through', f => f.call()));
+        same(vm.eval('const thrown = {}; try { through(() => { throw thrown }) } catch (e) { e === thrown }'), true);
+        await broken(() => vm.eval('through(() => { throw new TypeError("inner") })'), { name: 'TypeError', message: 'inner' });
+        const error = await (async () => vm.eval('throw new Error("x")'))().catch(error => error);
+        same([error instanceof GuestError, error.value instanceof Ref, error.value.get('message')], [true, true, 'x']);
+        class Task extends Promise { get [Symbol.toStringTag]() { return 'Task'; } }
+        for (const odd of [() => () => {}, async () => 1, async () => { throw new Error('nobody waits for this') }, () => Task.reject(new Error('nor for this'))]) {
+            vm.global.set('odd', vm.hostFunction('odd', odd));
+            same(vm.eval('try { odd() } catch (e) { e.name }'), 'TypeError');
+        }
+        same(vm.hostFunction('tagged', () => ({ [Symbol.toStringTag]: 'Promise', a: 1 })).call().json(), { a: 1 });
+        vm.global.set('nothing', vm.hostFunction('nothing', function () { throw this }));
+        same(vm.eval('try { nothing() } catch (e) { typeof e }'), 'undefined');
+    },
+
+    async 'vm: functions of the host can use the VM while a script waits'() {
+        const vm = new Vm(), order = [];
+        vm.global.set('visit', vm.hostFunction('visit', (n, f) => {
+            order.push(n);
+            if (n) vm.global.get('visit').call(undefined, n - 1, f);
+            return f.call(undefined, n) + vm.eval('typeof visit').length;
+        }));
+        same(vm.eval('let sum = 0; Promise.resolve().then(() => sum += 100); [visit(3, n => sum += n), sum].join()'), '14,6');
+        same(order, [3, 2, 1, 0]);
+        vm.runJobs();
+        same(vm.eval('sum'), 106);
+        vm.global.set('jobs', vm.hostFunction('jobs', () => vm.runJobs()));
+        await broken(() => vm.eval('jobs()'), { name: 'Error', message: /while a script waits/ });
+        await broken(() => { vm.global.set('close', vm.hostFunction('close', () => vm.free())); vm.eval('close()'); }, { message: /still running/ });
+        // Neither stack may overflow.
+        let deep;
+        for (const back of [f => f.call(), () => deep.eval('down()'), () => deep.global.get('down').call()]) {
+            deep = new Vm();
+            deep.global.set('again', deep.hostFunction('again', back));
+            same(deep.eval('let depth = 0; var down = () => { depth++; again(down) }; try { down() } catch (e) { e.name + e.message }'), 'RangeErrorMaximum call stack size exceeded');
+            same([deep.eval('depth >= 90'), deep.eval('1 + 1')], [true, 2]);
+        }
+    },
+
+    async 'vm: jobs run in slices, and the host settles promises'() {
+        const vm = new Vm();
+        vm.eval('const log = []; (async () => { for (let i = 0; i < 5; i++) { log.push(i); await 0 } })(); const show = () => log.join()');
+        const steps = [];
+        while (vm.runJobs(1)) steps.push(vm.eval('show()'));
+        same(steps.at(0), '0,1');
+        same(vm.eval('show()'), '0,1,2,3,4');
+        same(vm.runJobs(), false);
+        const [good, bad] = [vm.deferred(), vm.deferred()];
+        vm.global.set('good', good.promise), vm.global.set('bad', bad.promise);
+        const result = vm.eval('Promise.allSettled([good, bad])');
+        same([good.promise.outcome().state, vm.eval('1n') === 1n, vm.eval('({})').outcome()], ['pending', true, undefined]);
+        good.resolve({ rows: [1] }), good.resolve(2), bad.reject(new TypeError('no'));
+        vm.runJobs();
+        const { state, value } = result.outcome();
+        same([state, value.json()[0], value.get(1).get('reason').get('name')], ['fulfilled', { status: 'fulfilled', value: { rows: [1] } }, 'TypeError']);
+        same(bad.promise.outcome().value.get('message'), 'no');
+        vm.eval('Promise.resolve().then(() => { throw 1 }); Promise.resolve().then(() => log.push("next"))');
+        vm.runJobs();
+        same(vm.eval('log.at(-1)'), 'next');
+        vm.eval('for (let i = 0; i < 3; i++) Promise.resolve().then(() => { log.push(i); throw 1 })');
+        same([vm.runJobs(2), vm.eval('log.slice(-2).join()'), vm.runJobs(1), vm.runJobs(0), vm.eval('log.at(-1)')], [true, '0,1', false, false, 2]);
+        // Resolving looks up `then`, which can settle the promise again, and the host may let go of its own handle before.
+        const twice = vm.deferred();
+        vm.global.set('twice', twice.promise), twice.promise.free();
+        vm.global.set('again', vm.hostFunction('again', () => twice.reject(2)));
+        await broken(() => twice.resolve(() => {}), { name: 'TypeError' });
+        twice.resolve(vm.eval('({ get then() { again() }, first: true })'));
+        const settled = vm.eval('twice.then(x => x.first, () => "rejected")');
+        vm.runJobs();
+        same(settled.outcome().value, true);
+    },
+
+    async 'vm: a script stops when the host says so or its limits end'() {
+        let asked = 0;
+        const vm = new Vm({ interrupt: () => ++asked > 50 });
+        const error = await (async () => vm.eval('try { for (;;); } finally { globalThis.after = 1 }'))().catch(error => error);
+        same([error instanceof StopError, error.name], [true, 'StopError']);
+        asked = -1e9;
+        same(vm.eval('typeof after'), 'undefined');
+        // Calls of the host do not use up the turns of `interrupt`.
+        asked = 0;
+        vm.global.set('one', vm.hostFunction('one', () => 1));
+        same(vm.eval('let sum = 0; for (let i = 0; i < 500; i++) sum += one(); sum'), 500);
+        same(asked < 40, true, `asked ${asked} times`);
+        await broken(() => new Vm({ interrupt: () => { throw new Error('a bug') } }).eval('for (;;);'), { name: 'Error', message: 'a bug' });
+        await broken(() => new Vm({ steps: 1e5 }).eval('for (;;);'), { name: 'StopError' });
+        // A function of the host that catches the stop of what it ran does not save the script around it.
+        for (const [source, expected] of [['for (;;);', { name: 'StopError' }], ['late()', { name: 'Error', message: 'a bug' }]]) {
+            let late = false;
+            const vm = new Vm({ steps: 1e5, now: () => { if (late) throw new Error('a bug'); return 0 } });
+            vm.global.set('late', vm.hostFunction('late', () => { late = true; vm.eval('Date.now()') }));
+            vm.global.set('hide', vm.hostFunction('hide', () => { try { vm.eval(source) } catch {} return 5 }));
+            await broken(() => vm.eval('hide(); globalThis.after = 1'), expected, source);
+            late = false;
+            same(vm.eval('typeof after'), 'undefined', source);
+        }
+        const stopped = new Vm({ steps: 1e5 }), loop = stopped.eval('n => { while (n--); return 1 }');
+        for (let i = 0; i < 5; i++) same(loop.call(undefined, 6e4), 1, 'each call has all steps');
+        let evals = 0;
+        stopped.global.set('one', stopped.hostFunction('one', () => (evals++ < 1e5 ? stopped.eval('1') : 'never stops')));
+        await broken(() => stopped.eval('while (one() === 1);'), { name: 'StopError' }, 'a loop that lets the host evaluate');
+        stopped.global.set('inner', stopped.hostFunction('inner', () => stopped.eval('for (;;);')));
+        await broken(() => stopped.eval('try { inner() } catch { 1 }'), { name: 'StopError' }, 'a stop below a function of the host');
+        await broken(() => new Vm({ memoryBytes: 1e6 }).eval('const all = []; for (;;) all.push("x".repeat(1000) + all.length)'), { name: 'InternalError', message: 'out of memory' });
+        same(new Vm().eval('const f = n => f(n + 1); try { f(0) } catch (e) { e instanceof RangeError && e.message }'), 'Maximum call stack size exceeded');
+        same(new Vm().eval('let depth = 0; const g = () => { depth++; [1].map(g) }; try { g() } catch {} depth >= 250'), true);
+        await broken(() => new Vm({ codeFromStrings: false }).eval('eval("1")'), { name: 'EvalError' });
+        same(new Vm({ typescript: true }).eval('const n: number = 1; n'), 1);
+        for (const options of [{ step: 1 }, { nativeDepth: 601 }, { interrupt: 1 }, { timeZone: 'Nowhere/Else' }, { maxCalls: 1 }]) await broken(() => new Vm(options), { name: /TypeError|RangeError/ }, Object.keys(options)[0]);
+    },
+
+    async 'vm: the host has the clock, the zone, the seed and the console'() {
+        const lines = [], zoned = new Vm({ timeZone: 'Europe/Berlin', now: () => 1719835200123, log: (line, stream) => lines.push([stream, line]) });
+        same(zoned.eval('const d = new Date(); [d.getHours(), d.getUTCHours(), d.getTimezoneOffset(), new Date(2024, 0, 1).toISOString(), Temporal.Now.timeZoneId(), Intl.DateTimeFormat().resolvedOptions().timeZone].join()'),
+            '14,12,-120,2023-12-31T23:00:00.000Z,Europe/Berlin,Europe/Berlin');
+        zoned.eval('console.log("a", { b: 1 }); console.error("c")');
+        same(lines, [['stdout', 'a { b: 1 }'], ['stderr', 'c']]);
+        same(new Vm({ now: () => 0 }).eval('[String(new Date()), typeof console, typeof print].join()'), 'Thu Jan 01 1970 00:00:00 GMT+0000,undefined,undefined');
+        // What V8 says with this zone. Its clocks changed at 23:50:39 in 1911, and its last day ends after that of UTC.
+        const minutes = new Vm({ timeZone: 'America/St_Johns' });
+        same(minutes.eval(`['30:59', '31:00', '30:59'].map(time => new Date('2007-03-11T03:' + time + 'Z').getHours()).join()`), '0,1,0', 'clocks that change at 00:01');
+        const paris = new Vm({ timeZone: 'Europe/Paris', now: () => 0 });
+        for (const [source, expected] of Object.entries({
+            '[38, 39].map(s => new Date(`1911-03-10T23:50:${s}Z`).getSeconds()).join()': '59,39', 'new Date(275760, 8, 13).getTime()': 8639999992800000,
+            'new Date(8.64e15).getHours()': 2, 'String(new Date(8.64e15))': 'Sat Sep 13 275760 02:00:00 GMT+0200', 'new Date("+275760-09-13T02:00").getTime()': 8.64e15,
+            'Date.parse("+275760-09-13T02:01")': NaN, 'new Date(0).setHours(1e10)': NaN, 'new Date(8.64e15 + 1).getHours()': NaN, 'new Date(8.64e15).setHours(2, 0, 0, 1)': NaN,
+            'new Date(-8.64e15).toISOString()': '-271821-04-20T00:00:00.000Z', 'new Date(-8.64e15).getDate()': 20, '[new Date(2024, 2, 31, 2, 30), new Date(2024, 9, 27, 2, 30)].map(d => d.toISOString()).join()': '2024-03-31T01:30:00.000Z,2024-10-27T00:30:00.000Z',
+        })) same(paris.eval(source), expected, source);
+        const draw = seed => new Vm({ seed }).eval('[Math.random(), Math.random()].join()');
+        same([draw(7) === draw(7), draw(0) === draw(1), draw(0) === draw(0)], [true, false, true]);
+    },
+
+    async 'vm: the web globals are there on request'() {
+        const plain = new Vm().eval('[typeof queueMicrotask, typeof atob, typeof btoa, typeof performance, typeof DOMException].join()');
+        same(plain, 'undefined,undefined,undefined,undefined,undefined');
+        let now = 1000;
+        for (const log of [undefined, () => {}]) {
+            now = 1000;
+            const late = new Vm({ webGlobals: true, now: () => now, log });
+            now = 1001;
+            same(late.eval('performance.now()'), 1);
+        }
+        now = 1000;
+        const vm = new Vm({ webGlobals: true, now: () => now });
+        same(vm.eval('[btoa("a\\xff"), atob(" YWI = "), atob("YWI").length, performance.now()].join("|")'), 'Yf8=|ab|2|0');
+        now = 1010.5;
+        same(vm.eval('performance.now()'), 10.5);
+        now = 5;
+        same(vm.eval('performance.now()'), 10.5, 'a clock that runs backwards');
+        same(vm.eval(`const tell = f => { try { f() } catch (e) { return [e instanceof DOMException, e instanceof Error, e.name, e.code].join() } };
+            [tell(() => btoa("木")), tell(() => atob("a"))].join(";")`), 'true,true,InvalidCharacterError,5;true,true,InvalidCharacterError,5');
+        same(vm.eval('const e = new DOMException("late", "AbortError"); [e.name, e.message, e.code, String(e)].join()'), 'AbortError,late,20,AbortError: late');
+        same(vm.eval('e.code = 1; [e.code, Object.prototype.toString.call(e), Object.keys(e).length].join()'), '20,[object DOMException],0');
+        same(vm.eval('[atob, btoa, queueMicrotask].map(f => { try { f() } catch (e) { return e.name } }).join() + btoa(undefined)'), 'TypeError,TypeError,TypeErrordW5kZWZpbmVk');
+        vm.eval('const order = []; Promise.resolve().then(() => order.push(1)); queueMicrotask(() => order.push(2)); order.push(0)');
+        vm.runJobs();
+        same(vm.eval('order.join()'), '0,1,2');
+        same(vm.eval('try { queueMicrotask(1) } catch (e) { e.name }'), 'TypeError');
+    },
+});

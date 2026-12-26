@@ -1,0 +1,105 @@
+/// How a value crosses: one byte that says what follows, then its content, little-endian. wasm/src/vm.js reads and writes the same.
+namespace hbc
+
+const W_UNDEFINED: u8 = 0
+const W_NULL: u8 = 1
+const W_FALSE: u8 = 2
+const W_TRUE: u8 = 3
+const W_NUMBER: u8 = 4
+const W_TEXT: u8 = 5      // UTF-8
+const W_UNITS: u8 = 6     // UTF-16, for a string with half a surrogate pair
+const W_BIGINT: u8 = 7    // as decimal digits
+const W_BYTES: u8 = 8     // a Uint8Array
+const W_JSON: u8 = 9      // to the VM only: the value of a JSON text
+const W_REF: u8 = 10      // everything else stays in the VM: a handle, and to the host also its type
+const W_ERROR: u8 = 11    // to the VM only: its name and message as a JSON array
+
+const NO_LIMIT: hb.DataLimits = hb.DataLimits { nodes: 0xffff_ffff, bytes: 0xffff_ffff, depth: 64 }
+
+@derive(Copy)
+struct Cursor { at: u64 = 0 }
+fn Cursor.u32(mut r: Cursor, b: [u8]) -> u32 {
+    r.at += 4
+    b[r.at - 4].to_u32() | b[r.at - 3].to_u32() << 8 | b[r.at - 2].to_u32() << 16 | b[r.at - 1].to_u32() << 24
+}
+priv fn Cursor.u64(mut r: Cursor, b: [u8]) -> u64 { let low = r.u32(b).to_u64(); low | r.u32(b).to_u64() << 32 }
+/// The bytes that follow their length.
+fn Cursor.block(mut r: Cursor, b: [u8]) -> Vec<u8> {
+    let n = r.u32(b).to_u64()
+    r.at += n
+    b[r.at - n..r.at].to_vec()
+}
+
+/// Nothing here runs a script or collects, so the caller can root the result.
+fn read_value(mut vm: hb.Vm, b: [u8], mut r: Cursor) -> hb.Value fails { hb.Stop } {
+    r.at += 1
+    match b[r.at - 1] {
+        W_UNDEFINED => hb.UNDEF
+        W_NULL => hb.NULL
+        W_FALSE => hb.FALSE
+        W_TRUE => hb.TRUE
+        W_NUMBER => hb.Value.num(std.f64.from_bits(r.u64(b)))
+        W_TEXT => vm.new_text(hb.Text.from_utf8(r.block(b)) catch { _ => fail vm.error(.Type, "invalid text") })?
+        W_UNITS => {
+            let units: Vec<u16> = []
+            for _ in 0u32..r.u32(b) { units.push(b[r.at].to_u16() | b[r.at + 1].to_u16() << 8); r.at += 2 }
+            vm.new_text(.Utf16(move units))?
+        }
+        W_BIGINT => vm.new_big(std.bigint.BigInt.parse(std.text.from_utf8_lossy(r.block(b))) catch { _ => fail vm.error(.Type, "invalid bigint") })?
+        W_BYTES => vm.import_bytes(r.block(b))?
+        W_JSON => vm.import_json(r.block(b), NO_LIMIT)? ?? fail vm.error(.Type, "invalid JSON")
+        W_ERROR => {
+            let text = r.block(b)
+            let names = match try std.json.decode_bytes<Vec<str>>(text) { .Ok(names) => names, .Err(_) => [] }
+            if names.len() != 2 { fail vm.error(.Type, "invalid error") }
+            let (name, message) = (names[0].clone(), names[1].clone())
+            let kind = match name { "TypeError" => hb.ErrKind.Type, "RangeError" => hb.ErrKind.Range, "SyntaxError" => hb.ErrKind.Syntax, "ReferenceError" => hb.ErrKind.Reference
+                                    "EvalError" => hb.ErrKind.Eval, "URIError" => hb.ErrKind.URI, _ => hb.ErrKind.Error }
+            let e = match vm.error(kind, message) { .Throw(e) => e, stop => fail stop }
+            if kind == .Error && name != "Error" {
+                vm.root(e)
+                let text = vm.new_text(hb.Text.from_utf8(std.bytes.of_str(name)) catch { _ => .Latin1([]) })?
+                vm.constant(e, "name", text, hb.PF_METHOD)?
+            }
+            e
+        }
+        W_REF => vm.heap.held(vm.heap.handle(r.u64(b))) catch { _ => fail vm.error(.Type, "a value of the host was already freed") }
+        _ => fail vm.error(.Type, "invalid value")
+    }
+}
+
+fn put_block(mut out: std.bytes.Bytes, tag: u8, bytes: [u8]) {
+    out.push_byte(tag)
+    out.push_u32_le(bytes.len.to_u32())
+    out.push_bytes(bytes)
+}
+
+/// Never runs a script.
+fn write_value(mut vm: hb.Vm, v: hb.Value, mut out: std.bytes.Bytes) fails { hb.Stop } {
+    if v == hb.UNDEF { out.push_byte(W_UNDEFINED) }
+    else if v == hb.NULL { out.push_byte(W_NULL) }
+    else if v == hb.FALSE { out.push_byte(W_FALSE) }
+    else if v == hb.TRUE { out.push_byte(W_TRUE) }
+    else if v.is_num() { out.push_byte(W_NUMBER); out.push_u64_le(v.as_num().to_bits()) }
+    else if v.is_str() { write_text(vm.text(v), mut out) }
+    else if v.is_big() { put_block(mut out, W_BIGINT, std.bytes.of_str(vm.heap.big(v).to_str_radix(10))) }
+    else {
+        let bits = (vm.heap.retain(v) catch { _ => fail vm.error(.Internal, "out of memory") }).to_bits()
+        out.push_byte(W_REF)
+        out.push_u64_le(bits)
+        out.push_byte(if v.is_sym() { 1u8 } else if vm.is_callable(v) { 2u8 } else {
+            match vm.class_of(v) { .Array => 3u8, .Promise => 4u8, _ => 0u8 }
+        })
+    }
+}
+priv fn write_text(t: hb.Text, mut out: std.bytes.Bytes) {
+    if t is .Utf16(units) && !t.is_well_formed() {
+        out.push_byte(W_UNITS)
+        out.push_u32_le(units.len().to_u32())
+        for u in units { out.push_byte((u & 255).to_u8()); out.push_byte((u >> 8).to_u8()) }
+        return
+    }
+    let text = std.bytes.Bytes.new()
+    t.push_utf8(mut text)
+    put_block(mut out, W_TEXT, text.view_of())
+}

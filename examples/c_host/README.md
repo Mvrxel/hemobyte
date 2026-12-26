@@ -345,10 +345,26 @@ p.typescript = true;
 
 The parser then skips types in every source that you pass, also in those for `hb_names`, and runs the rest. It does not check them. Errors keep the line and column of the source as you passed it. The flag is false by default, and a prepared program keeps it for every run. `Sandbox('build/libhemobyte.so', typescript=True)` sets it in Python. Hosts that embed the engine in Blood set `typescript` in `hb.Limits`. The [npm package](../../wasm/README.md#run-typescript) lists what is refused, such as `enum`.
 
+## Evaluate and call without a run
+
+A run has one entry function, tools and a record. A program that builds its own sandbox can take a bare VM instead:
+
+```c
+hbc_Profile p = hb_default_profile();
+hbc_VmHost host = {.call = call, .write = write, .stop = stop, .host = (uint8_t *)&desk, .seed = 42};
+uint64_t vm = hb_vm_new(&p, &host);
+hbc_VmStatus status = hb_vm_do(vm, op, id, data, len);          // the reply goes to `write` with stream 0
+hb_vm_free(vm);
+```
+
+`hb_vm_do` performs one operation: evaluate a script, get or set a property, call or construct, make a function of the host, run queued jobs, settle a promise. [vm.blood](src/vm.blood) lists them, and [wire.blood](src/wire.blood) has the format of their values. A function of the host runs while the script waits. It gets `again`, which does what `hb_vm_do` does at other times. Each `hb_vm_do` gets all the `steps` of the profile. [vm.js](../../wasm/src/vm.js) wraps all this for JavaScript, and `bare_vm` in [test.c](test.c) shows it in C.
+
+Set `web_globals` in the profile to add `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`, also for runs.
+
 ## Build for WebAssembly
 
 The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. The package cuts it in two, and a host of your own can take the whole one, `build/linked.wasm`. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 40 and an `hbc_Event` 32.
 
-A WebAssembly table takes only functions of a module, so the module brings three of its own for the run context. `hb_callback(0)`, `(1)` and `(2)` give their addresses for `answer`, `write` and `stop`. They call the imports `host.answer`, `host.write` and `host.stop`, with `host` from the context as an integer first. [callbacks.c](../../wasm/callbacks.c) has their signatures, and [sandbox.js](../../wasm/src/sandbox.js) shows their use.
+A WebAssembly table takes only functions of a module, so the module brings its own. `hb_callback(0)`, `(1)` and `(2)` give their addresses for `answer`, `write` and `stop`, and higher numbers those for an `hbc_VmHost`. They call the imports `host.answer`, `host.write` and `host.stop`, with `host` from the context as an integer first. [callbacks.c](../../wasm/callbacks.c) has their signatures, and [sandbox.js](../../wasm/src/sandbox.js) shows their use.
 
 **If a call into the module throws, drop the instance.** The script that caused it can leave memory in any state. No script we tried does that with `native_depth` up to 600. Higher values can overflow the stack of the JavaScript engine around the module, which is about 1 MB in V8, also in Node.

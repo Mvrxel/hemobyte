@@ -1,15 +1,17 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
-import { Sandbox as Base } from './session.js';
+import * as core from './core.js';
 
-export { Pause, ScriptError, ToolError } from './sandbox.js';
-export { Opaque } from './session.js';
+export { GuestError, Opaque, Pause, Ref, ScriptError, StopError, ToolError } from './core.js';
 
 let standard, file, second;
 
-function module() {
+/** The two modules of the package, unless the caller brings its own. */
+function modules(options) {
+    if (options?.module) return options;
     // Without this file the engine must not start, because a script could need it at any time.
     file ??= openSync(new URL('../intl.wasm', import.meta.url));
-    return standard ??= new WebAssembly.Module(readFileSync(new URL('../hemobyte.wasm', import.meta.url)));
+    standard ??= new WebAssembly.Module(readFileSync(new URL('../hemobyte.wasm', import.meta.url)));
+    return { module: standard, intl, ...options };
 }
 
 /** Read on first use, from the file that was there with the engine, even if an update has replaced it since. */
@@ -23,8 +25,10 @@ function intl() {
     return second;
 }
 
-export class Sandbox extends Base {
-    constructor(options) {
-        super({ module: module(), intl, ...options });
-    }
+export class Sandbox extends core.Sandbox {
+    constructor(options) { super(modules(options)); }
+}
+
+export class Vm extends core.Vm {
+    constructor(options) { super(modules(options)); }
 }

@@ -4,6 +4,7 @@ import { fails, same, sleep } from './check.mjs';
 import { checkpointCases } from './checkpoint.mjs';
 import { pauseCases } from './pause.mjs';
 import { sessionCases } from './session.mjs';
+import { vmCases } from './vm.mjs';
 
 const never = () => new Promise(() => {});
 /** How many instances of the module the runs in f make. */
@@ -25,7 +26,7 @@ async function instances(f) {
 }
 const block = ms => { for (const end = performance.now() + ms; performance.now() < end;); };
 
-export const cases = hemobyte => ({ ...sandboxCases(hemobyte), ...checkpointCases(hemobyte), ...pauseCases(hemobyte), ...sessionCases(hemobyte) });
+export const cases = hemobyte => ({ ...sandboxCases(hemobyte), ...checkpointCases(hemobyte), ...pauseCases(hemobyte), ...sessionCases(hemobyte), ...vmCases(hemobyte) });
 
 const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
     async 'a script awaits its tools and returns a value'() {
@@ -327,6 +328,15 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         }
         same(await box.run("return (1.5).toLocaleString('de')"), '1,5');
         await fails(new Sandbox({ intl: undefined }).run('return 1'), { name: 'TypeError', message: 'this module needs the option intl' });
+    },
+
+    async 'the web globals are there on request'() {
+        same(await new Sandbox().run('return [typeof queueMicrotask, typeof btoa, typeof performance, typeof DOMException]'), Array(4).fill('undefined'));
+        const script = "return [atob(btoa('a')), performance.now(), new DOMException('', 'AbortError').code, await new Promise(done => queueMicrotask(() => done('later')))]";
+        same(await new Sandbox({ webGlobals: true }).run(script), ['a', 0, 20, 'later']);
+        const session = new Sandbox({ webGlobals: true }).session();
+        same(await session.run("btoa('b')"), 'Yg==');
+        session.close();
     },
 
     async 'a wrong option is an error'() {
