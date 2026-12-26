@@ -400,11 +400,32 @@ fn Heap.end_text(mut h: Heap, move t: NewText) -> Value fails { Full } {
     h.texts[at] = Text.Latin1(move t.bytes)
     Value { raw: (TAG_STR << 48u64) | at }
 }
-/// The string of these Latin1 units.
+/// The string of these Latin1 units. It does what begin_text and end_text do, but in one function: where the compiler puts
+/// those into different modules, it copies the buffer through the stack, and the processor waits for that.
 fn Heap.short_text(mut h: Heap, units: [u8]) -> Value fails { Full } {
-    let t = h.begin_text(units.len())
-    t.bytes.push_bytes(units)
-    h.end_text(move t)?
+    let n = units.len()
+    let free = h.marks.strs.free.len()
+    if free > 0u64 && n > 0u64 && n <= KEPT_TEXT && h.fits(STR_BYTES) {
+        let slot = h.marks.strs.free[free - 1u64]
+        let at = slot.to_u64()
+        if h.texts[at] is .Latin1(old) && old.cap() >= n && (n > 24u64 || old.cap() <= 24u64) {
+            h.bytes += STR_BYTES
+            h.spare -= old.cap()
+            h.reused += 1u64
+            h.marks.strs.free.truncate(free - 1u64)
+            h.marks.strs.state[at] = h.marks.color
+            if std.mem.replace(mut h.texts[at], Text.Latin1([])) is .Latin1(kept) {
+                kept.clear()
+                kept.push_bytes(units)
+                h.texts[at] = Text.Latin1(move kept)
+            }
+            h.strs[at] = Str { len: n.to_u32(), left: NO_ID, right: 0u32, key: 0u32 }
+            return Value { raw: (TAG_STR << 48u64) | at }
+        }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(n)
+    bytes.push_bytes(units)
+    h.add_text(.Latin1(move bytes))?
 }
 /// The units from..to of string s. Precondition: s is flat and to is not past its end.
 fn Heap.part(mut h: Heap, s: Value, from: u64, to: u64) -> Value fails { Full } {
@@ -500,9 +521,9 @@ fn Heap.int_text(mut h: Heap, n: i32) -> Value fails { Full } {
     if n >= 0i32 && n < 10i32 { return h.unit_text(48u16 + n.to_u16())? }
     let i = if n >= 0i32 && n < 100i32 { SMALL_INTS + n.to_u64() } else { 0u64 }
     if i != 0u64 && h.units[i] != UNDEF { return h.units[i] }
-    let t = h.begin_text(int_width(n))
-    push_int(mut t.bytes, n)
-    let v = h.end_text(move t)?
+    let digits: [u8; 11] = [0u8; 11]
+    let at = int_digits(mut digits, n)
+    let v = h.short_text(digits[at..11u64])?
     if i != 0u64 { h.units[i] = v }
     v
 }
@@ -526,9 +547,8 @@ fn int_width(n: i32) -> u64 {
     while rest >= 10u32 { rest /= 10u32; w += 1u64 }
     w
 }
-/// Append n in decimal.
-fn push_int(mut to: Vec<u8>, n: i32) {
-    let digits: [u8; 11] = [0u8; 11]
+/// Write n in decimal to the end of digits, and return where it starts.
+@inline fn int_digits(mut digits: [u8; 11], n: i32) -> u64 {
     let rest = n.unsigned_abs()
     let at: u64 = 11
     loop {
@@ -538,6 +558,12 @@ fn push_int(mut to: Vec<u8>, n: i32) {
         if rest == 0u32 { break }
     }
     if n < 0i32 { at -= 1u64; digits[at] = '-' }
+    at
+}
+/// Append n in decimal.
+fn push_int(mut to: Vec<u8>, n: i32) {
+    let digits: [u8; 11] = [0u8; 11]
+    let at = int_digits(mut digits, n)
     to.push_bytes(digits[at..11u64])
 }
 
