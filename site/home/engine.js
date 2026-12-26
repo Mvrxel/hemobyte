@@ -90,13 +90,21 @@ const api = {
         if (record) {
             const receipt = await box.run(pay + 'return result.receipt.toString()', { tools, checkpoint: record });
             record = null;
-            return { text: `Receipt #${receipt} came from the checkpoint. No new payment.`, payments, next: 'Plan again' };
+            return {
+                text: `The fixed script ran from line 1. The checkpoint supplied receipt #${receipt}, so the bank saw no second refund.`,
+                payments,
+                next: 'Plan again',
+            };
         }
         if (!plan) {
             payments = 0;
             plan = await box.plan(pay, { tools });
             const [{ id, cents }] = plan.writes[0].args;
-            return { text: `Refund $${cents / 100} for order ${id}? Nothing has been sent.`, payments, next: 'Approve refund' };
+            return {
+                text: `Refund $${cents / 100} for order ${id}? The mock bank hasn’t received a call yet.`,
+                payments,
+                next: 'Approve refund',
+            };
         }
         const { checkpoint, writes } = plan;
         plan = null;
@@ -105,7 +113,11 @@ const api = {
         } catch (error) {
             if (!(error instanceof ScriptError) || error.code !== 'script' || !error.checkpoint) throw error;
             record = error.checkpoint;
-            return { text: `Paid. ${error.kind} on line ${error.line}: “reciept” should be “receipt”.`, payments, next: 'Fix and resume' };
+            return {
+                text: `Refund issued. Then a typo caused a ${error.kind} on line ${error.line}: “reciept” instead of “receipt”.`,
+                payments,
+                next: 'Fix and resume',
+            };
         }
     },
 };

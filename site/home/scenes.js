@@ -66,8 +66,6 @@ export const scenes = (TH, calm) => {
         7: '711222',
         8: '757557',
         9: '757117',
-        A: '255755',
-        P: '757444',
         O: '755557',
         K: '556655',
         '!': '222202',
@@ -333,8 +331,8 @@ export const scenes = (TH, calm) => {
             hop(9.3, x, 'mail');
         }
         say(
-            t < 2.35 ? '' : t < 8.05 ? 'paid' : 'already paid',
-            t < 3.95 ? '' : t < 8.45 ? 'paid' : 'already paid',
+            t < 2.35 ? '' : t < 8.05 ? 'paid' : 'reused',
+            t < 3.95 ? '' : t < 8.45 ? 'paid' : 'reused',
             t < 4.95 ? '' : t < 7 ? 'typo' : t < 9.75 ? 'fixed' : 'sent'
         );
         return t > 4.95 && t < 5.1 ? 2 : 0;
@@ -408,10 +406,16 @@ export const scenes = (TH, calm) => {
             p.rect(q - 14, z - 12, 29, 7, 'm');
             p.rect(q - 14, z - 5, 29, 5, 'r');
         }
-        say(t < 4.2 ? 'Dry run: nothing changes yet' : t < 5.7 ? 'You approve the list' : 'The same three, for real');
+        say(
+            t < 4.2
+                ? 'Dry run: no writes yet'
+                : t < 5.7
+                  ? 'Approve all three writes'
+                  : 'Two refunds issued, one email sent'
+        );
         return t > 4.95 && t < 5.1 ? 2 : 0;
     };
-    // A long ID loses its last digit, and the gate falls before the tool reaches the wrong person.
+    // The labels show the last three digits of each record ID.
     const ids = (p, t, say) => {
         const { W, H } = p,
             F = H - 12,
@@ -424,13 +428,13 @@ export const scenes = (TH, calm) => {
             safe = t > 6;
         const folk = (x, l, o, k) => {
             p.cell(x, F - 9 - (o.shut ? Math.abs(Math.sin(t * 6)) * 4 : 0), 9, { ramp: PALE, ...o });
-            p.text(l, x - 4, F - 40, k, 2);
+            p.text(l, x - 11, F - 40, k, 2);
         };
         p.rect(M - 20, F - 66, 3, 66, 'm');
         p.rect(M + 18, F - 66, 3, 66, 'm');
-        folk(A, 'A', { look: -1 }, 'w');
+        folk(A, '993', { look: -1 }, 'w');
         const fear = t > 4 && !safe;
-        folk(P + (fear ? Math.round(Math.sin(t * 45)) : 0), 'P', { look: -1, shut: safe }, 'w');
+        folk(P + (fear ? Math.round(Math.sin(t * 45)) : 0), '992', { look: -1, shut: safe }, 'w');
         const near = P - 34,
             x = path(t, [
                 [0.4, 12],
@@ -469,10 +473,10 @@ export const scenes = (TH, calm) => {
         }
         say(
             t < 2.2
-                ? 'The agent deletes Anna, …993'
+                ? 'Delete the record ending in 993'
                 : t < 5.1
-                  ? 'JavaScript rounds it to …992. That is Piotr!'
-                  : 'hemobyte stops the script. Piotr is safe.'
+                  ? 'Rounding changes 993 to 992'
+                  : 'Delete blocked. Both records are intact.'
         );
         return t > 5.3 && t < 5.45 ? 2 : 0;
     };

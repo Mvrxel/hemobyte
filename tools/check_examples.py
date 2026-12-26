@@ -17,6 +17,8 @@ def check(command, expected, **kwargs):
 for path in ['README.md', 'docs/quickstart.md']:
     check(['python3', '-'], '42', input=blocks(path, 'python')[0])
 check(['node', '--input-type=module-typescript'], '42', cwd='wasm', input=blocks('README.md', 'ts')[0])
+check(['node', '--input-type=module'], blocks('README.md', 'text')[0].strip(),
+      cwd='wasm', input=blocks('README.md', 'js')[0])
 check(['node', '--input-type=module'], '42', cwd='wasm', input=blocks('docs/quickstart.md', 'js')[0])
 check(['node', '--input-type=module'], '[ { id: 17, cents: 500 } ] 0\nTypeError 1\n1 1',
       cwd='wasm', input='\n'.join(blocks('docs/refunds.md', 'js')))

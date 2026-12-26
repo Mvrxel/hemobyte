@@ -1,13 +1,13 @@
 <p align="center"><img src="docs/images/hemobyte.gif" width="440" alt="hemobyte"></p>
 
-<h3 align="center">An embeddable JavaScript engine, written in <a href="https://blood-lang.org">Blood</a></h3>
+<h3 align="center">A JavaScript engine for agents</h3>
 
-<p align="center">Give an agent a few tools and a budget. Inspect its proposed writes before they run.<br>If its script fails, a checkpoint lets the fix reuse completed writes.</p>
+<p align="center">Run agent scripts inside your app. Choose their tools, set limits and approve writes.<br>Use a checkpoint to retry a failed script without repeating a payment.<br>Written in <a href="https://blood-lang.org">Blood</a>.</p>
 
 <p align="center">
   <a href="docs/README.md">Documentation</a> &nbsp;·&nbsp;
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#fix-and-resume">Fix and resume</a> &nbsp;·&nbsp;
+  <a href="#quick-start">Quick&nbsp;start</a> &nbsp;·&nbsp;
+  <a href="#fix-and-resume">Fix&nbsp;and&nbsp;resume</a> &nbsp;·&nbsp;
   <a href="#limits">Limits</a> &nbsp;·&nbsp;
   <a href="#performance">Performance</a> &nbsp;·&nbsp;
   <a href="#build">Build</a>
@@ -15,17 +15,18 @@
 
 ## Quick start
 
-**0.1 preview, from source.** After [setting up the build tools](#build), run this from the repository root with Node 22+:
+**0.1 preview, from source.** [Set up the toolchain](#build) and install Node.js 22 or later. Then run these commands from the repository root:
 
 ```sh
-cd wasm && npm run build && node examples/resume.mjs
+npm --prefix wasm run build
+node wasm/examples/resume.mjs
 ```
 
-Watch a script refund two mock orders and fail on its last line. The corrected script sends only the third refund. A separate dry run shows how to approve one refund and leave the other waiting. [Walk through the code](docs/refunds.md).
+The script refunds orders 17 and 18 at a mock bank, then fails on its last line. The corrected script starts at line 1 and issues only the new refund for order 19. A second example shows how to approve one refund and leave another pending. [Step through a single refund in your browser](https://hemobyte.dev/#oops).
 
 ## Embed the engine
 
-The TypeScript package runs in Node and Cloudflare Workers. Until it is on npm, run this example inside the built `wasm/` package or [install a local tarball](docs/quickstart.md#use-the-package-in-another-project).
+Your app provides `price`. The script calls it once and returns the cost of 12 bolts. Run this TypeScript example inside the `wasm/` directory you just built, or [install a local tarball](docs/quickstart.md#use-the-package-in-another-project) in a Node.js or Cloudflare Workers project.
 
 ```ts
 import { Sandbox } from "hemobyte"
@@ -124,12 +125,12 @@ let total = vm.eval(b"12 * price('bolt')", "app.js", false)?   // 42
 
 In the TypeScript and Python hosts, a script is the body of an async function. Every run gets a new VM with its own globals.
 
-- **The host supplies every effect.** The engine does no I/O of its own. Modules, the clock, the random seed, console output and tools all go through the host. `fetch`, `setTimeout`, `process` and `require` do not exist.
-- **A tool call returns a promise.** The host can settle calls in any order, and other runs go on while one waits.
-- **Data crosses as JSON.** The host gets what `JSON.stringify` writes, and the script gets what `JSON.parse` returns. A copy never runs script code, so a getter, a `toJSON` method, a cycle or a `BigInt` raises a `TypeError`. [Details](docs/agents.md#data-crosses-as-json)
-- **Runs can repeat exactly.** With the same seed, clock and order of replies, a script does the same thing again.
-- **You can see what a script uses before it runs.** `await sandbox.names(script, { tools })` lists the tools and the globals that it names, to show to a person or to send back to the model. It is a hint, because `eval` and `globalThis[x]` can reach more. [Details](wasm/README.md#see-what-a-script-uses-before-it-runs)
-- **You can refuse code from strings.** With `codeFromStrings: false`, `eval` and `Function` throw an `EvalError`, so the source that you passed is all that runs. [Details](wasm/README.md#run-only-the-code-that-you-were-given)
+- **Your app controls I/O.** The host supplies modules, the clock, the random seed, console output and tools. Scripts have no built-in `fetch`, `setTimeout`, `process` or `require`.
+- **Tool calls return promises.** The host can resolve them in any order. Other scripts keep running while one waits.
+- **Tools exchange JSON.** Copying a value never runs script code. A getter, a `toJSON` method, a cycle or a `BigInt` raises a `TypeError`. [Conversion rules](docs/agents.md#data-crosses-as-json)
+- **Runs are reproducible.** Give the same script the same inputs, clock, seed and tool replies in the same order to repeat a run.
+- **Inspect names before running a script.** `await sandbox.names(script, { tools })` lists the tools and globals the script names directly. This is a hint: `eval` and `globalThis[x]` can reach other names. [Inspect a script](wasm/README.md#see-what-a-script-uses-before-it-runs)
+- **Disable code generation from strings.** Set `codeFromStrings: false` to make `eval` and `Function` throw an `EvalError`. [Run only the code you received](wasm/README.md#run-only-the-code-that-you-were-given)
 
 A failed run raises a `ScriptError` with a `line`, a `column` and one of these codes:
 
@@ -148,7 +149,7 @@ A failed run raises a `ScriptError` with a `line`, a `column` and one of these c
 
 A script cannot catch `steps`, `call_limit` or `timeout`.
 
-**An error also says what the script may have meant.** `error.kind` is the class, such as `TypeError`, and `error.suggestions` lists what exists where the script used something that does not:
+`error.kind` gives the error class, such as `TypeError`. For a misspelled name or a missing property, `error.suggestions` can give the model a fix:
 
 | The script wrote | `suggestions` |
 | --- | --- |
@@ -157,13 +158,13 @@ A script cannot catch `steps`, `call_limit` or `timeout`.
 | `orders.map(f)`, where `orders` is a promise | `["(await orders).map"]` |
 | `fetch(url)`, with the tools `search` and `save` | `["search", "save"]` |
 
-Send them to the model with the message and the line. The names come from the script and from your tools' answers, so they are as untrusted as the message. [Details](wasm/README.md#let-the-model-repair-its-script)
+Send the suggestions to the model with the message and line number. Treat all three as untrusted input: names can come from the script or a tool's reply. [Example](wasm/README.md#let-the-model-repair-its-script)
 
 ## Limits
 
 | Limit | TypeScript | Python and C | What it counts |
 | --- | ---: | ---: | --- |
-| Steps | 20,000,000 | 100,000 | Loop iterations, calls, regular expression backtracks and long work of built-ins |
+| Steps | 20,000,000 | 100,000 | Loop iterations, calls, regex backtracking and long-running built-ins |
 | Memory | 32 MiB | 16 MiB | The script's heap |
 | Tool calls | 1,000 | 32 | Per run |
 | Pending calls | 100 | 8 | Waiting at the same time |
@@ -172,42 +173,67 @@ Send them to the model with the message and the line. The names come from the sc
 
 These are defaults, and a host can [raise or lower each one](examples/c_host/README.md#choose-your-own-budgets).
 
-The engine asks the host whether to stop at least every 1,024 steps. Long built-ins take steps too, so a script ends within a few hundredths of a second of its time limit. A few operations on very large values take longer, so a time limit is not a hard deadline.
+The engine checks with the host at least every 1,024 steps. Scripts usually stop within a few hundredths of a second of the time limit. Operations on very large values can take longer, so the limit is not a hard deadline.
 
 > [!IMPORTANT]
 > Limits do not isolate a script from your process. Run hostile code in [a process of its own](examples/supervised/README.md).
 
 ## Fix and resume
 
-**Resume only with a checkpoint.** The corrected script runs from the top. For matching writes it receives the recorded answer instead of sending the write again:
+The bank issues a $5 refund. Then the script tries to read `reciept` instead of `receipt` and throws a `TypeError`. How do you fix the typo without issuing a second refund?
 
-```ts
-import { ScriptError } from "hemobyte"
+**A checkpoint records tool calls, their arguments and their results.** The corrected script starts at line 1. When it calls `refund` with the same arguments, hemobyte returns the recorded receipt without calling the bank again.
 
-const tools = {
-  listOrders: { read: true, run: (query: { team: string }) => db.orders(query) },
-  refund: (order: { id: number; cents: number }) => bank.refund(order),
-}
+After the [quick start](#quick-start), save this as `wasm/refund.mjs` and run `node wasm/refund.mjs`. The mock bank counts calls outside the script.
+
+```js
+import { Sandbox, ScriptError } from "hemobyte"
+
+const box = new Sandbox()
+let calls = 0
+const tools = { refund: order => ({ order, receipt: ++calls }) }
+const pay = "const result = await refund({ id: 17, cents: 500 });\n"
+
+const plan = await box.plan(pay, { tools })
+const [write] = plan.writes
+console.log(`Planned ${write.tool}. Bank calls: ${calls}`)
 
 try {
-  return await sandbox.run(script, { tools })
+  // Approve this one call. The refund succeeds before line 2 fails.
+  await box.run(pay + "return result.reciept.toString()", {
+    tools, checkpoint: plan.checkpoint, approve: [write.id],
+  })
 } catch (error) {
-  if (!(error instanceof ScriptError) || error.code !== "script" || !error.checkpoint) throw error
-  const corrected = await askModel(error.message)
-  return await sandbox.run(corrected, { tools, checkpoint: error.checkpoint })
+  if (!(error instanceof ScriptError) || error.code !== "script") throw error
+  if (!error.checkpoint) throw error
+  console.log(`${error.kind} on line ${error.line}. Bank calls: ${calls}`)
+
+  const fixed = pay + "return result.receipt.toString()"
+  const receipt = await box.run(fixed, { tools, checkpoint: error.checkpoint })
+  console.log(`Receipt #${receipt}. Bank calls: ${calls}`)
 }
 ```
 
-- **What it records.** Each tool call with its arguments and answer, outside the script's memory limit. `Math.random` and `Date.now` repeat too, so the corrected script comes to the same arguments.
-- **Writes and reads.** A tool counts as a write unless you mark it with `read: true`. A write that was made is never sent again. A read goes out again when a write before it has changed.
-- **A changed write.** If the corrected script leaves out or changes a write that was made, it stops with `different_write` before it sends any other write, unless your app allows it.
-- **Approval.** A tool with `approve: true` pauses the run until a person has agreed to exactly that call.
+```text
+Planned refund. Bank calls: 0
+TypeError on line 2. Bank calls: 1
+Receipt #1. Bank calls: 1
+```
 
-Above the default **8 MiB** record limit a run can fail with `warning` and no checkpoint. Starting over can repeat payments. Check what went through first. An unanswered write in a checkpoint stops replay with `unknown_write` until you resolve it. For payments, use a durable `store` and a stable idempotency key per refund at the provider. With a `store`, resume from your saved record instead of `error.checkpoint`.
+Each call counts as a write unless you mark the tool `read: true`. On replay, hemobyte reuses completed writes and can repeat reads if the preceding writes changed. `Math.random()` and `Date.now()` replay their earlier values until the script catches up.
+
+| If you see | What to do |
+| --- | --- |
+| `different_write` | Check for a changed or missing refund. By default, the script must repeat each completed write with the same arguments before it can send new ones. |
+| `unknown_write` | Check whether the bank processed the request. Resolve the unanswered call before resuming. |
+| `warning` and no checkpoint | Stop and check the bank's records. Exceeding the default 8 MiB record limit discards the checkpoint. Passing `undefined` starts a new run. |
+| `checkpoint_limit` | A call needs approval but its record is too large to save. Check earlier writes before starting over. |
+
+For real payments, save the record in a durable `store` and give the provider a stable idempotency key for each refund. With a `store`, resume from the saved record instead of `error.checkpoint`. [Walk through the example](docs/refunds.md) · [Replay rules](docs/checkpoint.md)
 
 ### See what a script would do first
 
-`plan` runs a script with real reads, and its writes only go into a list. A person looks at the list, and then exactly the approved writes are sent:
+`plan` runs real reads and lists proposed writes without sending them. In your app, show the list to the person approving the calls:
 
 ```ts
 const plan = await sandbox.plan(script, { tools })
@@ -217,11 +243,11 @@ if (await askPerson(plan.writes)) {
 }
 ```
 
-If the script then wants a write that is not in the plan, the run pauses instead of sending it. To check calls one by one, pass `before` and `after`: they run around every call that a tool gets, and `before` can refuse it.
+An unapproved write pauses the run. Outside a plan, use `approve: true` to require approval for a particular tool. The `before` and `after` hooks let you inspect each call, and `before` can refuse it.
 
-### Wait for hours without a process
+### Pause a run and resume it later
 
-In TypeScript, a tool that has no answer yet throws a `Pause`. The run ends with the code `paused` and a checkpoint. When the answer is there, a run from that checkpoint makes the paused call again and no other one, also in another process. [Details](wasm/README.md#pause-a-run-and-go-on-later)
+In TypeScript, a tool can throw `Pause` if it hasn't acted yet and needs to wait. The run ends with `paused` and a checkpoint. Resume from that checkpoint when the answer is ready, even in another process. hemobyte retries the paused call and reuses completed writes. [Example](wasm/README.md#pause-a-run-and-go-on-later)
 
 Python and C follow the same rules and read the same checkpoints. [All rules](docs/checkpoint.md) · [TypeScript](wasm/README.md#fix-a-script-and-continue) · [C](examples/c_host/README.md#continue-a-run-from-its-record)
 
@@ -235,9 +261,9 @@ await session.run("const users = await search({ team: 'east' })")
 await session.run("users.length") // 12
 ```
 
-A cell awaits at its top level, and its value is its last expression. It may declare a name again. **An error does not end the session**, and the corrected cell can go on from `error.checkpoint` like a corrected script. Steps and calls count for each cell, memory for the session.
+Cells support top-level `await` and can redeclare names. Each cell returns its last expression. **An error leaves the session open.** Retry the corrected cell with `error.checkpoint` as you would a script. Step and call limits apply per cell. The memory limit applies to the whole session.
 
-`session.save()` gives a string from which another process goes on. The cells run again there, but their calls get the recorded answers and none goes out. [TypeScript](wasm/README.md#run-one-cell-after-another) · [Python and C](examples/c_host/README.md#run-one-cell-after-another)
+`session.save()` returns a string you can load in another process. It rebuilds the session by replaying the cells with recorded replies, without calling the tools again. [TypeScript](wasm/README.md#run-one-cell-after-another) · [Python and C](examples/c_host/README.md#run-one-cell-after-another)
 
 ## Run TypeScript
 
@@ -246,7 +272,7 @@ const sandbox = new Sandbox({ typescript: true })
 await sandbox.run("const users: User[] = await search({ team: 'east' }); return users.length", { tools })
 ```
 
-**The parser skips the types and runs the rest. It does not check them.** Errors keep the line and column of the source as written. `enum`, a `namespace` with values and parameter properties are refused with an error that says what to write instead. The option is off by default. [TypeScript](wasm/README.md#run-typescript) · [Python and C](examples/c_host/README.md#run-typescript)
+**The parser skips type annotations without checking them.** Errors point to the original line and column. For `enum`, namespaces with runtime values and parameter properties, the parser reports an error and suggests an alternative. TypeScript support is off by default. [TypeScript](wasm/README.md#run-typescript) · [Python and C](examples/c_host/README.md#run-typescript)
 
 The APIs for checkpoints, plans, sessions and TypeScript are experimental. [Compatibility and upgrade notes](CHANGELOG.md).
 
@@ -270,22 +296,26 @@ More about [machine code](docs/native-tier.md), the [release build](docs/release
 
 **103,956 of 103,970** test262 runs pass, and none crashes or times out. The suite covers modules, async generators, decorators, `using`, `Temporal`, `Intl`, `SharedArrayBuffer` and `ShadowRealm`. Of the 14 failures, 13 are in the suite's `staging` folder. [How we run it](docs/conformance.md)
 
-Models write code for the JavaScript they know, so an engine for agents has to run it unchanged. `Intl` and `Temporal` make dates, time zones and currency formats work. QuickJS-NG 0.19 defines neither. In the TypeScript package they are a second file, which loads when a script first uses them. No build has a `WebAssembly` object.
+The TypeScript package loads `Intl` and `Temporal` from a second file the first time a script uses them. QuickJS-NG 0.19 supports neither. No hemobyte build exposes a `WebAssembly` object to scripts.
 
-**We counted how often a model's script works on the first try.** Claude Opus 5.6 wrote 300 ordinary requests and one script for each. Nobody repaired a script, and Node decides what is right:
+### Do agent scripts work on the first try?
 
-| Engine | Right on the first try |
+Claude Opus 5.6 wrote 300 requests and, in separate conversations, one script per request. We ran the same scripts on each engine without edits or retries. We compared each script's return value and writes against Node.js 26.15.1. A model reviewed differences without seeing engine names. Equivalent results passed.
+
+| Engine | Scripts passed |
 | --- | ---: |
 | **hemobyte** | **299 of 300** |
 | QuickJS `--experimental` | 287 of 300 |
 | QuickJS | 275 of 300 |
 | QuickJS-NG | 275 of 300 |
 
-The TypeScript package gives the same result on every script. One model wrote all of them, and other models may do better or worse. [Method, causes and every script](docs/first-try.md)
+For example, [script 200](bench/agents/tasks/200/script.js) converts 12 local sale times to Eindhoven time. For Australia, QuickJS `--experimental` returned March 26 at 09:00 instead of March 25 at 23:00. All four builds failed [script 259](bench/agents/tasks/259/script.js), which exceeded their BigInt limit.
+
+This measures compatibility with Node.js. If a script misunderstands the request on every engine, it can still pass. One model wrote all the scripts, so results may differ with another model. A separate run of the TypeScript package matched the hemobyte CLI on every script. [Method and results](docs/first-try.md)
 
 ## Performance
 
-Speed is relative to the faster of QuickJS and QuickJS-NG on each program, as a geometric mean:
+For each program, we compare hemobyte with the faster of QuickJS and QuickJS-NG. The speed column shows the geometric mean of those ratios. A value above 1× means hemobyte was faster.
 
 | Programs | Build | Speed | Slower on | Peak memory |
 | --- | --- | ---: | ---: | ---: |
@@ -294,11 +324,11 @@ Speed is relative to the faster of QuickJS and QuickJS-NG on each program, as a 
 | 12 agent scripts | C library, release build | 1.86× | 0 | 1.58× |
 | 12 agent scripts | Blood API | 1.89× | 0 | 1.56× |
 
-The agent scripts take 0.04 to 2.4 ms each, while a model takes seconds to reply, so this difference hardly shows in an agent. It counts when you run many of them.
+The agent scripts took 0.04 to 2.4 ms each. If the model takes seconds to reply, that difference matters more for throughput than for a single request.
 
-Runs through the C library now always keep the record for [Fix and resume](#fix-and-resume). That and the other new features cost 2.5% of their time, which is included above.
+The C library records calls for [replay](#fix-and-resume) on every run. The figures include the 2.5% overhead of recording and other recent changes.
 
-We tune on the 84 benchmarks. On 28 others that we hold back, it reaches 1.355× and is slower on 5, or 2.038× and 2 with machine code. All engines use `x86-64-v3` and profile-guided optimization. [Results and raw samples](results/README.md) · [Method](docs/benchmark.md)
+We tuned hemobyte on the 84 benchmarks above. On 28 separate benchmarks, the interpreter reached 1.355× (slower on 5) and machine code reached 2.038× (slower on 2). All engines used `x86-64-v3` and profile-guided optimization. [Results and raw samples](results/README.md) · [Method](docs/benchmark.md)
 
 ## Build
 
@@ -348,7 +378,7 @@ python3 tools/differential.py --engine build/hemobyte   # compare output with Qu
 | [`jit/`](jit/src) | The compiler to x86-64 machine code |
 | [`cli/`](cli/src) | The `hemobyte` shell |
 | [`examples/`](examples) | Host programs |
-| [`wasm/`](wasm) | The npm package for Node and Cloudflare Workers |
+| [`wasm/`](wasm) | The WebAssembly build for Node.js and Cloudflare Workers |
 | `tests/`, `bench/`, `tasks/` | Test cases, benchmarks and agent workflows |
 | `tools/` | Test runners and generators for Unicode, CLDR and time zone tables |
 
