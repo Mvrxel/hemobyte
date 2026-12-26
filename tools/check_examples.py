@@ -1,6 +1,7 @@
 """Run the published snippets from the repository root after building the hosts."""
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,14 +40,19 @@ subprocess.run(['cc', '-std=c11', '-Ibuild', '-x', 'c', '-', '-Lbuild', '-lhemob
 check(['build/readme-c'], '42')
 check(['build/hemobyte', '-e', 'print(6 * 7)'], '42')
 with TemporaryDirectory() as tmp:
-    # Another project fetches the engine from Git, here from the last commit of this checkout.
-    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    # Another project fetches the engine from Git. It gets a repository of its own, because Git refuses one of another user.
+    origin = Path(tmp) / 'origin'
+    shutil.copytree('engine', origin / 'engine')
+    git = ['git', '-C', str(origin), '-c', 'user.name=check', '-c', 'user.email=check@localhost']
+    for command in [['init', '-q'], ['add', '.'], ['commit', '-qm', 'The engine']]:
+        subprocess.run([*git, *command], check=True)
+    commit = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
     (Path(tmp) / 'package.blood').write_text('Package { name: "app", src: "src", entry: "app.main", caps: [.Stdio] }')
     (Path(tmp) / 'src').mkdir()
     app, slim = blocks('examples/embed/README.md', 'blood')[:2]
     (Path(tmp) / 'src/app.blood').write_text(app)
     env = os.environ | {'BLOOD_PKG_ALLOW_LOCAL': '1'}
-    subprocess.run(['blood', 'pkg', 'add', Path.cwd().as_uri(), '--rev', commit, '--path', 'engine', '--name', 'hb'], cwd=tmp, env=env, check=True)
+    subprocess.run(['blood', 'pkg', 'add', origin.as_uri(), '--rev', commit, '--path', 'engine', '--name', 'hb'], cwd=tmp, env=env, check=True)
     check(['blood', 'run'], '42.0', cwd=tmp, env=env)
     # The same without Intl. Only then do its tables stay out of the program.
     head, limits = slim.split('    // the other functions')[0], 'hb.Limits { steps: 100_000'
