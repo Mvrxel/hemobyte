@@ -1337,14 +1337,14 @@ static void run_context(void) {
     expect(h, hbc_Kind_Done, "", "[\"+275760-09-13T00:00:00.000Z\",973339670]");
     CHECK(hb_release(h));
 
-    /* A zero-initialized C context and a legacy start both use epoch 0, seed 1. */
+    /* A zero-initialized C context has epoch 0 and seed 0, a legacy start epoch 0 and seed 1. */
     for (int i = 0; i < 2; ++i) {
         h = i ? hb_start_with_context(BYTES(source), BYTES("0"), BYTES(tools), &opts, &ctx)
               : hb_start(BYTES(source), BYTES("0"), BYTES(tools));
         CHECK(h);
         call = expect(h, hbc_Kind_Call, "ask", "[\"1970-01-01T00:00:00.000Z\"]");
         CHECK(hb_reply(h, call, false, BYTES("0")));
-        expect(h, hbc_Kind_Done, "", "[\"1970-01-01T00:00:00.000Z\",280835050]");
+        expect(h, hbc_Kind_Done, "", i ? "[\"1970-01-01T00:00:00.000Z\",52790873]" : "[\"1970-01-01T00:00:00.000Z\",280835050]");
         CHECK(hb_release(h));
     }
 

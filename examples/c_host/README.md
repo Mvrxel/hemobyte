@@ -162,7 +162,7 @@ For source and module maps, use `hb_start_with_context` or `hb_start_task_with_c
 
 `Date` and `Temporal.Now` see the supplied Unix milliseconds until the host changes them. Use `hb_reply_at(run, call, reject, json, len, epoch_ms)` to refresh time before resolving or rejecting a tool call. `hb_reply` keeps the last snapshot. Times outside ±8,640,000,000,000,000 return zero at start or false on reply. A refused reply leaves the clock unchanged and consumes no ticket.
 
-**Without `epoch_ms`, `Date` says 1 January 1970.** So do the starts without a context, with seed 1. `Math.random()` accepts any unsigned 64-bit seed, treating zero as one. For deterministic replay, repeat the seed, timestamps and reply order. Replies never reseed the generator. These snapshots do not drive timers or deadlines.
+**Without `epoch_ms`, `Date` says 1 January 1970.** So do the starts without a context, with seed 1. `Math.random()` accepts any unsigned 64-bit seed, also zero. For deterministic replay, repeat the seed, timestamps and reply order. Replies never reseed the generator. These snapshots do not drive timers or deadlines.
 
 ## Prepare once and run with different inputs
 
