@@ -169,30 +169,6 @@ fn agent_call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value needs { hb.Host, P
     hb.UNDEF
 }
 
-// The agent runs a script, not an os.Worker module. Give it the suite API
-// and the shared memory hooks, without installing shell file or process APIs.
-priv layer AgentHost(move owner: u64): hb.Host needs { Process, std.sys.Clock, std.sys.Stdio } {
-    fn shared_block(id: u64) -> Option<std.sync.Shared<std.sync.Mutex<hb.SharedBlock>>> { Process.block(id) }
-    fn worker_id() -> u64 { owner }
-    // Even a JS spin loop must lend its runnable token to queued agents. A
-    // positive Clock.sleep hands it back to PoolTasks, unlike an OS yield.
-    fn yield_agent() { std.sys.Clock.sleep(std.time.Duration { ns: 1_000 }) }
-    fn park_worker(ms: u64) { Process.wait(owner, ms) }
-    fn signal_worker(id: u64) { Process.signal(id) }
-    fn cancelled() -> bool { Process.stopping() }
-    fn monotonic_ms() -> u64 { clock_ms() }
-    fn now_ms() -> f64 { (std.sys.Clock.wall().ns / 1000000i64).to_f64() }
-    fn seed() -> u64 { std.sys.Clock.now() }
-    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
-    fn write(stream: u8, bytes: [u8]) {
-        if stream == 2 { let _ = try std.sys.Stdio.write_err_bytes(bytes) }
-        else { let _ = try std.sys.Stdio.write_out(bytes) }
-    }
-    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
-        provide { AgentHost(owner) } { agent_call(mut vm, id, c)? }
-    }
-}
-
 priv fn agent_script(mut vm: hb.Vm, move source: Vec<u8>) needs { hb.Host, Process, std.sys.Clock } fails { hb.EvalError } {
     let owner = hb.Host.worker_id()
     let _ = vm.eval(move source, "<agent>", false)?
@@ -208,10 +184,13 @@ priv fn agent_script(mut vm: hb.Vm, move source: Vec<u8>) needs { hb.Host, Proce
     }
 }
 
-priv fn agent(move script: AgentScript, limits: hb.Limits) needs { Process, std.sys.Clock, std.sys.Stdio } {
+// The agent runs a script, not an os.Worker module, and gets the suite's API as globals. It has the shell's host, because each
+// layer for hb.Host brings a copy of the whole engine.
+priv fn agent(move script: AgentScript, limits: hb.Limits) needs { Tier, Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     let peer = script.id
     let code = 0u8
-    provide { AgentHost(peer) } {
+    let state = shell_state(peer, 0, "")
+    provide { AgentShell(move state), shell.Output } {
         let vm = hb.Vm.from_image(SHELL_VM, hb.Limits { steps: limits.steps, memory_bytes: limits.memory_bytes, interruptible: true, typescript: limits.typescript })
         let init = try {
             // An agent has no timers or arguments. Sharing the shell's image keeps FIRST_VM out of the binary.
@@ -236,7 +215,7 @@ priv fn agent(move script: AgentScript, limits: hb.Limits) needs { Process, std.
 
 // One supervisor keeps the task scope alive during synchronous JS. Each launch
 // consumes one of the same bounded bus slots as a module worker.
-fn serve_agents(limits: hb.Limits) needs { std.tasks.Tasks, Process, std.sys.Clock, std.sys.Stdio } {
+fn serve_agents(limits: hb.Limits) needs { std.tasks.Tasks, Tier, Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     if !Process.agent_pending() { return }
     scope {
         let task = fork { if Process.take_agent() is .Some(work) { agent(move work, limits) } }
