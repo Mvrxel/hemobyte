@@ -327,7 +327,20 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
             WebAssembly.Instance = Instance;
         }
         same(await box.run("return (1.5).toLocaleString('de')"), '1,5');
-        await fails(new Sandbox({ intl: undefined }).run('return 1'), { name: 'TypeError', message: 'this module needs the option intl' });
+        await fails(new Sandbox({ intl: undefined }).run('return 1'), { name: 'TypeError', message: 'this module needs the option intl, which can be false' });
+    },
+
+    async 'a script can do without the second module'() {
+        const sort = "return ['Zoe', 'anna B', 'Anna'].sort((a, b) => a.localeCompare(b)).join()";
+        same(await new Sandbox({ intl: () => { throw new Error('nothing needs it') } }).run(sort), 'Anna,anna B,Zoe');
+        const box = new Sandbox({ intl: false });
+        same(await box.run(sort), 'Anna,anna B,Zoe');
+        same(await box.run('return typeof Intl + typeof Temporal'), 'undefinedundefined');
+        await fails(box.run('return new Intl.NumberFormat()'), { name: 'ScriptError', message: /'Intl' is not defined: this host has no Intl/ });
+        await fails(box.run('return (1.5).toLocaleString()'), { name: 'ScriptError', message: /this host has no Intl/ });
+        same(await box.run('try { return (1.5).toLocaleString() } catch { return 1 }'), 1);
+        const session = box.session();
+        same((await session.run('typeof Intl')), 'undefined');
     },
 
     async 'the web globals are there on request'() {

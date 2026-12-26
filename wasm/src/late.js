@@ -3,7 +3,7 @@
 // second module into the memory and the function table of the instance, while the script waits on the stack.
 // Loading puts constants and functions into places that nothing else uses, the same ones every time.
 
-/** Start the module. `intl` returns the second one, as a WebAssembly.Module. */
+/** Start the module. `intl` returns the second one, as a WebAssembly.Module. With false, no script gets as far as a stub. */
 export function start(module, host, intl) {
     const second = {
         loaded: false,
@@ -20,7 +20,7 @@ export function start(module, host, intl) {
     // The name of a stub is the place in the table where the second module puts the function.
     const late = new Proxy({}, {
         get(_, place) {
-            if (!intl) throw new TypeError('this module needs the option intl');
+            if (intl === undefined) throw new TypeError('this module needs the option intl, which can be false');
             return (...args) => {
                 second.load();
                 return exports[table].get(+place)(...args);

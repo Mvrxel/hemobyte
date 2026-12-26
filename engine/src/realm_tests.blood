@@ -411,3 +411,36 @@ test "realm: a locale method leaves Temporal and Intl for later" {
         assert vm.protos.late == hb.LATE_TEMPORAL
     }
 }
+
+test "realm: without Intl a script finds neither name, and what needs the tables says so" {
+    provide { Realms } {
+        let vm = realm_vm(hb.Limits { intl: false })?
+        assert failures(mut vm, r#"
+            const names = ['Intl', 'Temporal'], why = 'this host has no Intl, Temporal or locale data';
+            const error = f => { try { return String(f()) } catch (e) { return String(e) } };
+            check('names', names.every(name => !(name in globalThis) && !Reflect.ownKeys(globalThis).includes(name)) && typeof Intl + typeof Temporal === 'undefinedundefined');
+            check('reference', error(() => Intl.NumberFormat()) === "ReferenceError: 'Intl' is not defined: " + why);
+            for (const f of [() => (1234.5).toLocaleString(), () => (5n).toLocaleString(), () => new Date(0).toLocaleDateString(), () => [1].toLocaleString(),
+                             () => 'é'.localeCompare('e'), () => 'a'.localeCompare('b', 'de'), () => 'i'.toLocaleUpperCase('tr'), () => new Date(0).toTemporalInstant()])
+                check(f, error(f) === 'TypeError: ' + why);
+            check('ascii', ['Zoe B', 'anna', 'Zoe-A', '10', 'Anna', 'zoe', ''].sort((a, b) => a.localeCompare(b)).join() === ',10,anna,Anna,zoe,Zoe B,Zoe-A');
+            const all = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+            check('all ascii', all.every(a => all.every(b => a.localeCompare(b) === -b.localeCompare(a))) && 'a\0'.localeCompare('\x7fa') === 0);
+            check('converted', 'a'.localeCompare(new String('b')) === -1 && error(() => 'a'.localeCompare({ toString() { throw 42 } })) === '42' && '1'.localeCompare(2) === -1);
+            check('case', 'I'.toLocaleLowerCase() + 'ß'.toLocaleUpperCase() === 'iSS');
+            check('own', (() => { globalThis.Intl = 1; return Intl === 1 && delete globalThis.Intl && typeof Intl === 'undefined' })());
+            check('shadow', new ShadowRealm().evaluate('typeof Intl + typeof Temporal') === 'undefinedundefined');
+        "#) == ""
+    }
+}
+
+test "agent run: without Intl a script that names it starts and catches the error" {
+    provide { Realms } {
+        let src: Vec<u8> = b"let out; try { out = new Intl.NumberFormat('en') } catch (e) { out = typeof Temporal + e.name } out"
+        let limits = hb.Limits { intl: false }
+        let run = hb.AgentRun.start(limits, 0, [], src.clone(), "t.js")
+        assert run.finish { mut vm, v => vm.inspect(v) } == .Some("\"undefinedReferenceError\"")
+        let program = hb.AgentProgram.prepare(limits, [], move src, "t.js")?
+        for _ in 0..2 { assert program.start(0).finish { mut vm, v => vm.inspect(v) } == .Some("\"undefinedReferenceError\"") }
+    }
+}

@@ -24,7 +24,7 @@ const LIMITS = {
     checkpointBytes: [14, 8 * 2 ** 20, 2 ** 30],
 };
 // The place of each flag, in bytes, with its default.
-const FLAGS = { exactIntegers: [72, false], codeFromStrings: [104, true], typescript: [105, false], webGlobals: [106, false] };
+const FLAGS = { exactIntegers: [72, false], codeFromStrings: [104, true], typescript: [105, false], webGlobals: [106, false], intl: [107, true] };
 const FAILURES = {
     steps: 'step limit reached',
     memory: 'out of memory',
@@ -638,7 +638,7 @@ export class Sandbox {
         this.#module = module;
         this.#intl = intl;
         this.#keepBytes = keepBytes;
-        [this.#limits, this.#flags] = settings(limits);
+        [this.#limits, this.#flags] = settings({ ...limits, intl: intl !== false });
     }
 
     /** The instance for the next run. The runs in an older one keep it until they end. */

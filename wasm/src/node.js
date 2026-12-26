@@ -9,7 +9,7 @@ let standard, file, second;
 function modules(options) {
     if (options?.module) return options;
     // Without this file the engine must not start, because a script could need it at any time.
-    file ??= openSync(new URL('../intl.wasm', import.meta.url));
+    if (options?.intl !== false) file ??= openSync(new URL('../intl.wasm', import.meta.url));
     standard ??= new WebAssembly.Module(readFileSync(new URL('../hemobyte.wasm', import.meta.url)));
     return { module: standard, intl, ...options };
 }

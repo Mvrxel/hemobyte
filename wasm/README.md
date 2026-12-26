@@ -387,7 +387,7 @@ const vm = new Vm({ module: load(engine), intl: () => second ??= load(tables) })
 
 **`Intl`, `Temporal` and the locale methods load automatically.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`. Coverage varies by API: `Intl.DisplayNames` has English and French names. For example, a region lookup for `DE` in Polish can return the code `DE` instead of `Niemcy`.
 
-**Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** Loading does not depend on names in the script. The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. `localeCompare` and `toLocaleString` need it even without arguments. It then serves all later runs of the instance.
+**Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. A run of a `Sandbox` whose source contains the word `Intl` or `Temporal` loads it at the start. `toLocaleString` needs it even without arguments. `localeCompare` does without it for ASCII text if it gets neither a locale nor options. Once loaded, the module serves all later runs of the instance.
 
 | | without it | with it |
 |---|---:|---:|
@@ -400,6 +400,17 @@ const vm = new Vm({ module: load(engine), intl: () => second ??= load(tables) })
 **In Node, a missing `intl.wasm` throws from `new Sandbox`**, before any script runs. If the module cannot start later, for example because the process has no memory left, the run rejects with an `Error` whose `cause` says why. The script cannot catch it. Other runs in the same WebAssembly instance fail too, and the next run gets a new instance.
 
 With your own build, pass both modules: `new Sandbox({ module, intl: () => second })`. A `module` that is not split needs no `intl`.
+
+### Without Intl
+
+**`intl: false` does without the second module**, in `Sandbox` and `Vm`. A script then finds no `Intl` and no `Temporal`, so it can test for them. The locale methods of numbers and dates throw a `TypeError` that says why, and so do `localeCompare`, `toLocaleUpperCase` and `toLocaleLowerCase` with a locale. Without a locale and options, `localeCompare` still sorts ASCII text as before. It can throw for other text. With `hemobyte/core` you need not ship `intl.wasm` at all:
+
+```js
+import engine from 'hemobyte/hemobyte.wasm';
+import { Sandbox } from 'hemobyte/core';
+
+const sandbox = new Sandbox({ module: engine, intl: false });
+```
 
 ## In a Worker
 

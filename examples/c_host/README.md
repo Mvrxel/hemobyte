@@ -359,7 +359,7 @@ hb_vm_free(vm);
 
 `hb_vm_do` performs one operation: evaluate a script, get or set a property, call or construct, make a function of the host, run queued jobs, settle a promise. [vm.blood](src/vm.blood) lists them, and [wire.blood](src/wire.blood) has the format of their values. A function of the host runs while the script waits. It gets `again`, which does what `hb_vm_do` does at other times. Each `hb_vm_do` gets all the `steps` of the profile. [vm.js](../../wasm/src/vm.js) wraps all this for JavaScript, and `bare_vm` in [test.c](test.c) shows it in C.
 
-Set `web_globals` in the profile to add `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`, also for runs.
+Set `web_globals` in the profile to add `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`, also for runs. Clear `intl` to give scripts no `Intl` and no `Temporal`. The library keeps their tables. [Build it without them](../../docs/intl-subset.md#build-without-intl) if you never need them.
 
 ## Build for WebAssembly
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export a Blood workspace with selected Intl locales, offline from the full generated tables."""
+"""Export a Blood workspace with selected Intl locales or without Intl, offline from the full generated tables."""
 import argparse
 import re
 import shutil
@@ -255,7 +255,8 @@ def collations(out, keep):
 
 
 def export(destination, requested):
-    available, keep = locales(requested)
+    without = requested == ['none']
+    available, keep = ([], []) if without else locales(requested)
     packages = ['engine', 'jit', 'cli', 'examples']
     if any(destination.is_relative_to(ROOT / name) for name in packages):
         raise ValueError('choose an output directory outside the source packages')
@@ -268,6 +269,13 @@ def export(destination, requested):
     for name in packages:
         shutil.copytree(ROOT / name, destination / name, ignore=shutil.ignore_patterns('.blood', '__pycache__'))
     out = destination / 'engine/src'
+    if without:
+        text = (out / 'late.blood').read_text(encoding='utf-8')
+        if text.count('const HAS_INTL: bool = true') != 1:
+            raise ValueError('expected HAS_INTL in late.blood')
+        (out / 'late.blood').write_text(text.replace('const HAS_INTL: bool = true', 'const HAS_INTL: bool = false'), encoding='utf-8')
+        print('Installed: no Intl, no Temporal')
+        return
     index = table('INTL_AVAILABLE', {tag: tag for tag in available})
     (out / 'intl_available_data.blood').write_text('namespace hb\n\n' + index)
     dates(out, keep)
@@ -286,7 +294,7 @@ def export(destination, requested):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path, help='new directory for the reduced workspace')
-    parser.add_argument('locales', nargs='+', help='CLDR base tags, e.g. fr-CA zh-TW')
+    parser.add_argument('locales', nargs='+', help='CLDR base tags, e.g. fr-CA zh-TW, or only none')
     args = parser.parse_args()
     try:
         export(args.output.resolve(), args.locales)

@@ -29,6 +29,21 @@ pub fn main() needs { std.sys.Stdio } fails { hb.Stop, hb.EvalError, std.sys.IoE
 }
 ```
 
+### Leave out Intl and Temporal
+
+**Their code and tables are two thirds of the program.** If your scripts need neither, override one more function in your layer, and tell the VM:
+
+```blood
+layer Shop: hb.Host {
+    fn intl(mut vm: hb.Vm, _id: u16, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail hb.no_intl(mut vm) }
+    // the other functions, as above
+}
+
+let vm = hb.Vm.new(hb.Limits { steps: 100_000, intl: false })
+```
+
+Scripts then find no `Intl` and no `Temporal`. The locale methods of numbers and dates throw a `TypeError` that says why, and so do `localeCompare`, `toLocaleUpperCase` and `toLocaleLowerCase` with a locale. Without a locale and options, `localeCompare` still sorts ASCII text as the full engine does. It can throw for other text.
+
 ## Run the example
 
 From the workspace root:

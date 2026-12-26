@@ -163,6 +163,13 @@ pub service Host {
     fn yield_agent() {}
     fn park_worker(_ms: u64) {}
     fn signal_worker(_id: u64) {}
+    /// Runs the functions of Intl and Temporal, and the locale methods of other built-ins if they need the same tables. Those
+    /// are two thirds of the engine. A host that only fails with hb.no_intl here leaves them out of its program, and also sets
+    /// `intl: false` in its Limits, so that scripts do not find the names.
+    fn intl(mut vm: hb.Vm, id: u16, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if !HAS_INTL || !vm.limits.intl { fail no_intl(mut vm) }
+        intl_native(mut vm, id, c)?
+    }
     /// Runs the last frame as hb.window does, with the same steps, tables and result. A tier that generates native code
     /// takes its place here.
     fn window(mut vm: hb.Vm, mask: u64) -> u32 { window(mut vm, mask) }
@@ -254,13 +261,17 @@ fn full_vm() -> Vm {
     vm
 }
 
+// tools/wasm_split.py moves this constant out of the engine with the functions that use it.
+@inline(never) fn Vm.intl_image(limits: Limits) -> Vm { Vm.from_image(if HAS_INTL { FULL_VM } else { FIRST_VM }, limits) }
+@inline(never) fn Vm.intl_added(mut vm: Vm) -> AddedLists { vm.heap.take_added(if HAS_INTL { FULL_VM.heap } else { FIRST_VM.heap }) }
+
 pub fn Vm.new(limits: Limits) -> Vm { Vm.from_image(FIRST_VM, limits) }
 
 /// A Vm for this source. One that names Temporal or Intl starts with both, because a copy costs less than installing them.
 /// A script can also reach them without naming them, and then installs them.
 fn Vm.new_for(limits: Limits, src: [u8]) -> Vm {
     for name in ["Temporal", "Intl"] {
-        if std.bytes.find(src, 0u64, src.len(), name) < src.len() { return Vm.from_image(FULL_VM, limits) }
+        if limits.intl && std.bytes.find(src, 0u64, src.len(), name) < src.len() { return Vm.intl_image(limits) }
     }
     Vm.new(limits)
 }
@@ -272,6 +283,8 @@ pub fn Vm.from_image(image: Vm, limits: Limits) -> Vm {
     vm.heap.make_room()
     vm.heap.serial = std.sync.next_unique_id()
     vm.limits = limits
+    vm.limits.intl = HAS_INTL && limits.intl
+    if !vm.limits.intl { vm.forget_late() }
     vm.fuel = limits.fuel()
     vm.compile_fuel = limits.compile_fuel()
     if limits.memory_bytes != 0u64 {

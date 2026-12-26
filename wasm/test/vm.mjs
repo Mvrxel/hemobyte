@@ -185,6 +185,13 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same([draw(7) === draw(7), draw(0) === draw(1), draw(0) === draw(0)], [true, false, true]);
     },
 
+    async 'vm: a script can do without Intl'() {
+        const vm = new Vm({ intl: false });
+        same(vm.eval('typeof Intl + typeof Temporal + "b".localeCompare("a")'), 'undefinedundefined1');
+        await broken(() => vm.eval('new Date(0).toLocaleString()'), { name: 'TypeError', message: /this host has no Intl/ });
+        same(new Vm({ intl: () => { throw new Error('nothing needs it') } }).eval('"b".localeCompare("a")'), 1);
+    },
+
     async 'vm: the web globals are there on request'() {
         const plain = new Vm().eval('[typeof queueMicrotask, typeof atob, typeof btoa, typeof performance, typeof DOMException].join()');
         same(plain, 'undefined,undefined,undefined,undefined,undefined');

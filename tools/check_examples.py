@@ -43,7 +43,16 @@ with TemporaryDirectory() as tmp:
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     (Path(tmp) / 'package.blood').write_text('Package { name: "app", src: "src", entry: "app.main", caps: [.Stdio] }')
     (Path(tmp) / 'src').mkdir()
-    (Path(tmp) / 'src/app.blood').write_text(blocks('examples/embed/README.md', 'blood')[0])
+    app, slim = blocks('examples/embed/README.md', 'blood')[:2]
+    (Path(tmp) / 'src/app.blood').write_text(app)
     env = os.environ | {'BLOOD_PKG_ALLOW_LOCAL': '1'}
     subprocess.run(['blood', 'pkg', 'add', Path.cwd().as_uri(), '--rev', commit, '--path', 'engine', '--name', 'hb'], cwd=tmp, env=env, check=True)
     check(['blood', 'run'], '42.0', cwd=tmp, env=env)
+    # The same without Intl. Only then do its tables stay out of the program.
+    head, limits = slim.split('    // the other functions')[0], 'hb.Limits { steps: 100_000'
+    (Path(tmp) / 'src/app.blood').write_text(app.replace(head.split('\n')[0] + '\n', head).replace(limits, limits + ', intl: false'))
+    check(['blood', 'build', '--release', '-o', 'app'], 'ok: built app.main -> app', cwd=tmp, env=env)
+    check(['./app'], '42.0', cwd=tmp)
+    size = (Path(tmp) / 'app').stat().st_size
+    if size > 5_000_000:
+        raise SystemExit(f'a program without Intl has {size:,} bytes')

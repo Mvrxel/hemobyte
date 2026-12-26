@@ -8,7 +8,7 @@ const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMIS
 const [W_UNDEFINED, W_NULL, W_FALSE, W_TRUE, W_NUMBER, W_TEXT, W_UNITS, W_BIGINT, W_BYTES, W_JSON, W_REF, W_ERROR] = Array(12).keys();
 const TYPES = ['object', 'symbol', 'function', 'array', 'promise'];
 const STATES = [undefined, 'pending', 'fulfilled', 'rejected'];
-const LIMITS = ['steps', 'memoryBytes', 'stackSlots', 'nativeDepth'], FLAGS = ['codeFromStrings', 'typescript', 'webGlobals'];
+const LIMITS = ['steps', 'memoryBytes', 'stackSlots', 'nativeDepth'], FLAGS = ['codeFromStrings', 'typescript', 'webGlobals', 'intl'];
 const MOST_JOBS = 2 ** 32 - 1;
 
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBOM: true });
@@ -77,7 +77,7 @@ export class Vm {
 
     constructor({ module, intl, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, log, ...options } = {}) {
         for (const [name, hook] of Object.entries({ now, interrupt, log })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
-        const [limits, flags] = settings({ steps: 1e12, ...options }, LIMITS, FLAGS);
+        const [limits, flags] = settings({ steps: 1e12, ...options, intl: intl !== false }, LIMITS, FLAGS);
         const engine = this.#engine = new Engine(module, intl);
         this.#host = { now, zoneOffset: offsets(timeZone) };
         this.#id = engine.add(this);

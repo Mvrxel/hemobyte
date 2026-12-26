@@ -48,8 +48,12 @@ export interface SandboxOptions extends Limits {
     keepBytes?: number;
     /** Another build of the engine, as a WebAssembly.Module. */
     module?: object;
-    /** Returns the second WebAssembly.Module of that build. Called when a script first needs Intl, Temporal or a locale method. */
-    intl?: () => object;
+    /**
+     * Returns the second WebAssembly.Module of that build. Called when a script first needs Intl, Temporal or a locale method.
+     * With `false`, scripts have no Intl and no Temporal, and nothing needs `intl.wasm`. The locale methods of numbers and dates
+     * throw, and those of strings with a locale. Without a locale and options, `localeCompare` still sorts ASCII text.
+     */
+    intl?: (() => object) | false;
 }
 
 /** Gets copies of the script's arguments. The script gets a promise of what it returns. */
