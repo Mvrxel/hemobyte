@@ -168,6 +168,7 @@ export class Vm {
     replied(at, length) { this.#reply = this.#read(at, length); }
 
     called(out, which, at, length, again, vm) {
+        if (this.#end) return this.#engine.answer(out, LATER);
         const engine = this.#engine, outer = this.#again, call = this.#functions[which];
         this.#again = [again, vm];
         let kind = RETURN, value;

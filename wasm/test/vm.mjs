@@ -132,6 +132,9 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same([error instanceof StopError, error.name], [true, 'StopError']);
         asked = -1e9;
         same(vm.eval('typeof after'), 'undefined');
+        asked = -1e9;
+        vm.eval('for (let i = 0; i < 1024 * 1000; i++);');
+        same(Math.round((asked + 1e9) / 100), 10, 'a question for 1,024 steps');
         // Calls of the host do not use up the turns of `interrupt`.
         asked = 0;
         vm.global.set('one', vm.hostFunction('one', () => 1));
@@ -149,6 +152,11 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
             late = false;
             same(vm.eval('typeof after'), 'undefined', source);
         }
+        let calls = 0;
+        const failed = new Vm({ log: () => { throw new Error('a bug') } });
+        failed.global.set('one', failed.hostFunction('one', () => { calls++; }));
+        await broken(() => failed.eval('console.log(1); one()'), { name: 'Error', message: 'a bug' });
+        same(calls, 0, 'calls of the host after it threw');
         const stopped = new Vm({ steps: 1e5 }), loop = stopped.eval('n => { while (n--); return 1 }');
         for (let i = 0; i < 5; i++) same(loop.call(undefined, 6e4), 1, 'each call has all steps');
         let evals = 0;
