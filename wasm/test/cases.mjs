@@ -273,14 +273,14 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
     async 'the second module starts when a script first needs it, however it asks'() {
         const box = new Sandbox();
         same(await instances(async () => {
-            same(await box.run(`return [new Date(0).toISOString(), (1.5).toFixed(2), 'b' < 'ä', 'x'.normalize('NFD'), /\\p{L}/u.test('ä')]`), ['1970-01-01T00:00:00.000Z', '1.50', true, 'x', true]);
+            same(await box.run(`return [new Date(0).toISOString(), (1.5).toFixed(2), 'b' < 'ä', 'x'.normalize('NFD'), /\\p{L}/u.test('ä'), 'a-1'.localeCompare('B')]`), ['1970-01-01T00:00:00.000Z', '1.50', true, 'x', true, -1]);
         }), 1);
         for (const [script, value] of [
             ["new Intl.NumberFormat('de').format(1.5)", '1,5'], ["new (eval('In' + 'tl').NumberFormat)('de').format(1.5)", '1,5'], ["new Function('return Intl')().getCanonicalLocales('DE')", ['de']],
             ["String(globalThis[['Temp', 'oral'].join('')].PlainDate.from('2026-12-25'))", '2026-12-25'], ["Reflect.ownKeys(globalThis).includes('Intl') && new Intl.PluralRules('en').select(1)", 'one'],
             ["new ShadowRealm().evaluate('new Intl.NumberFormat(`de`).format(1.5)')", '1,5'],
             ["(1.5).toLocaleString('de')", '1,5'], ["(15n).toLocaleString('de')", '15'], ["[1.5].toLocaleString('de')", '1,5'], ["new Date(0).toLocaleDateString('de', { timeZone: 'UTC' })", '1.1.1970'],
-            ["'a'.localeCompare('b')", -1], ["'i'.toLocaleUpperCase('tr')", 'İ'], ["'I'.toLocaleLowerCase('tr')", 'ı'], ['String(new Date(0).toTemporalInstant())', '1970-01-01T00:00:00Z'],
+            ["'ä'.localeCompare('b')", -1], ["'i'.toLocaleUpperCase('tr')", 'İ'], ["'I'.toLocaleLowerCase('tr')", 'ı'], ['String(new Date(0).toTemporalInstant())', '1970-01-01T00:00:00Z'],
         ]) {
             const fresh = new Sandbox(), made = await instances(async () => {
                 for (let i = 0; i < 3; i++) same(await fresh.run(`return ${script}`), value, script);
