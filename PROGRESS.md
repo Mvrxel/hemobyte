@@ -8,6 +8,8 @@ The [checkpoint after ten hours](results/README.md) puts the interpreter, `shell
 
 **Since 14:28 UTC agents come first**: code that a model writes has to work the first time, and features count more than speed. [Speed phase](docs/speed.md#agents-come-first) has the goal. The [fourth code mode round](results/README.md) runs the agents' scripts at 1.74× the faster reference through the C library and at 1.89× through the Blood API. One script, `search`, is level with the reference in a release build of the C library. The [first-try benchmark](docs/first-try.md) runs 300 scripts that a model wrote: hemobyte gets 299 right, QuickJS 275.
 
+**Blood 0.0.23 is the toolchain since 2026-12-26**, for its fix of triangular pair loops that 0.0.22 compiled wrongly. Against 0.0.22 on the same source it [loses no test and no speed](results/README.md): 1.002× on the 84 tuning programs in both shells, 0.996× and 1.005× on the 12 code mode scripts through the C library and the Blood API, and no program over 3.6% slower. Its build cache lives in `~/.cache/blood/v1/ws/` and is not evicted until 0.0.24, so delete it there to free disk space. The engine tests compile in more than 4 GiB, so on a 4 GiB orb run them one package at a time with swap.
+
 | # | Thread | Assignment |
 |---|---|---|
 | 01 | `T-01a2aa62-b7fd-77b5-b633-8a32d46ba0ec` | Benchmark machine, and the first-try benchmark for the npm package |

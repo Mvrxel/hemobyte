@@ -1,6 +1,6 @@
 # Supervise independent requests
 
-From the workspace root on Linux with Blood 0.0.22:
+From the workspace root on Linux with Blood 0.0.23:
 
 ```sh
 blood run supervised.main

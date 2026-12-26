@@ -287,7 +287,7 @@ We tune on the 84 benchmarks. On 28 others that we hold back, it reaches 1.355×
 
 ## Build
 
-You need Debian 13 on x86-64 with AVX2. The setup script installs pinned packages with `sudo` and puts Blood 0.0.22 in `~/.blood`.
+You need Debian 13 on x86-64 with AVX2. The setup script installs pinned packages with `sudo` and puts Blood 0.0.23 in `~/.blood`.
 
 ```sh
 git clone https://github.com/Mvrxel/hemobyte.git && cd hemobyte

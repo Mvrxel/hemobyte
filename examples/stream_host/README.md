@@ -2,7 +2,7 @@
 
 `stream_host.main` runs one JavaScript module in a fresh process. [Python](parent.py) chooses the grants, calls the actual async functions and sends their results over pipes. The Blood worker has only the `Stdio` capability. The regular shell does not speak this protocol.
 
-From the repository root with Blood 0.0.22 and Python 3.11 or newer:
+From the repository root with Blood 0.0.23 and Python 3.11 or newer:
 
 ```sh
 blood build --release stream_host.main -o build/stream-host

@@ -1,5 +1,24 @@
 # Performance history
 
+## Blood 0.0.23: same speed and the same passes as 0.0.22
+
+**Moving from Blood 0.0.22 to 0.0.23 changes no result, and no program's time by more than 3.6%.** We moved for its fix of triangular pair loops that 0.0.21 and 0.0.22 compiled wrongly. Both toolchains built the same engine source, `bf5b176`, with [the release command](../docs/release.md) on the 2-CPU benchmark orb, each with a profile of its own. No QuickJS was timed.
+
+Speed of 0.0.23 over 0.0.22, median of 15 interleaved rounds, with 95% intervals that resample rounds:
+
+| What | Speedup | Worst program |
+|---|---:|---|
+| 84 tuning programs, interpreter | 1.002× (0.997–1.007) | `richards`, 0.966× (0.941–1.025) |
+| 84 tuning programs, native tier | 1.002× (0.996–1.006) | `mb-destruct`, 0.964× (0.943–1.013) |
+| 12 code mode agent scripts, C library with LTO and a profile | 0.996× (0.992–1.000) | `dashboard`, 0.980× (0.957–0.992) |
+| 12 code mode agent scripts, Blood API | 1.005× (1.000–1.011) | `search`, 0.981× (0.978–1.011) |
+
+Three programs first came out more than 5% slower, all with intervals that included no change: `string-case` at 0.944× and `array-pipeline` at 0.954× in the interpreter, and `closure` at 0.957× in the native tier. Over 45 rounds they gave 1.005×, 0.996× and 0.997×, and the table counts those. Peak memory was 0.993× and 0.998× in the two shells.
+
+Results by name are identical: test262 passes 103,956 modes and fails the same 14, smoke passes 2,073 with three failures and two unsupported, and the differential run has 413 matches and the same 26 differences. On 0.0.23, 905 Blood tests pass in release with the guard, 102 CLI tests, all five native and mock agent tasks, the C, Python and stream hosts, the 11 session guest tests and the npm package's 77 tests in Node and in workerd.
+
+The engine tests need more than the orb's 4 GiB of memory to compile with either toolchain, so we ran them one package at a time with 8 GiB of swap. The only changes needed were the toolchain pin in `.agents/setup` and the lock of `tests/models`, which 0.0.23 requires to name its own tag. Raw records: [interpreter](blood-0.0.23-speed-interp.json.gz), [native tier](blood-0.0.23-speed-native.json.gz), [code mode](blood-0.0.23-speed-codemode.json.gz), the reruns for the [interpreter](blood-0.0.23-recheck-interp.json.gz) and [native tier](blood-0.0.23-recheck-native.json.gz), and [test262](test262-blood-0.0.23.json.gz). In the code mode record the two 0.0.22 hosts carry the names `qjs` and `qjs-ng`, because the harness requires engines with those names.
+
 ## Agent features: every run keeps a checkpoint, at 1.86× through the C API
 
 **A script that failed can be corrected and run again without repeating a payment.** Every run now records its tool calls, and the next run takes their answers from the [checkpoint](../docs/checkpoint.md). This is always on. Together with the other new features it makes the 12 agent scripts take 2.5% longer (2.3% to 2.8%) in the same kind of build, and on average no script takes over 5% longer. A better build of the C library then took 7.7% off. **It now runs the scripts at 1.86× the speed of the faster of QuickJS and QuickJS-NG, with 1.58× its peak memory, and is slower on none.**
