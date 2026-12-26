@@ -11,9 +11,13 @@ python3 tests/conformance/test_conformance.py build/qjs         # prove that fai
 
 It needs Python 3.13, PyYAML and the reference checkouts in `.deps/quickjs` and `.deps/test262`. [selections.yaml](../tests/conformance/selections.yaml) pins both revisions, and the runner refuses any other. Local edits to a checkout, such as QuickJS's test262 patch, produce a warning and `"modified": true` in the report.
 
+The `smoke` selection includes QuickJS's own programs. On the 0.1 preview, `test_builtin.js`, `test_intl.js` and `test_std.js` fail in hemobyte and two programs are unsupported. CI runs this selection on the pinned QuickJS and runs the `harness` and `annexB` test262 selections on hemobyte for each pull request.
+
 ## Full test262 baseline
 
 Each full run covers the same 103,970 modes in 54,111 files. This selection excludes the QuickJS-specific programs in the smoke suite. Reproduce it with `python3 tools/conformance.py --engine build/hemobyte --json build/test262.json test262` after building that revision.
+
+Run `python3 tools/check_test262.py build/test262.json` to compare the report with the [Blood 0.0.23 baseline](../results/test262-blood-0.0.23.json.gz). The runner exits 1 for the 14 known failures. The comparison accepts fixes, but rejects new failures, missing or extra cases, unsupported modes, crashes and timeouts. Use **Run workflow** in GitHub Actions before tagging a release. A `v*` tag triggers the full comparison again.
 
 | Release report | Pass | Fail | Unsupported | Crash | Timeout |
 |---|---:|---:|---:|---:|---:|
