@@ -1,24 +1,22 @@
 # hemobyte
 
-Run a short, untrusted script in a fresh sandbox, for example one that a language model wrote. The script gets an input and the tools you give it, and nothing else: no files, no network, no timers. It awaits its tools, works on their answers and returns a value. The engine is [hemobyte](../README.md), compiled to WebAssembly. It runs in Node 22 or later and in Cloudflare Workers.
+[hemobyte](https://hemobyte.dev/) is a JavaScript engine for agents. It runs in Node 22+ and Cloudflare Workers using WebAssembly. Give a script an input, a set of tools and a budget. The script has no built-in access to files, the network or timers.
+
+This example lets the agent look up one price. The host keeps the rest of the catalog.
 
 ```js
 import { Sandbox, ScriptError, ToolError } from 'hemobyte';
 
-const sandbox = new Sandbox();
-const result = await sandbox.run(`
-    const users = await search({ team: input.team });
-    console.log('found', users.length);
-    return users.filter(user => user.active).map(user => user.name);
-`, {
-    input: { team: 'east' },
-    tools: { search: async ({ team }) => (await fetch(`https://example.com/users?team=${team}`)).json() },
-    log: line => console.log('script:', line),
+const prices = new Map([['bolt', 3.5], ['nut', 1.25]]);
+const sandbox = new Sandbox({ steps: 100_000, maxCalls: 1 });
+const total = await sandbox.run('return 12 * await price("bolt")', {
+    tools: { price: item => prices.get(item) },
     timeoutMs: 2000,
 });
+console.log(total); // 42
 ```
 
-Complete programs: [Node](examples/node.mjs), [fix, continue and plan](examples/resume.mjs), and a [Worker](examples/worker/index.js). The same import works in both.
+Complete programs: [Node](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/node.mjs), [fix, continue and plan](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/resume.mjs), and a [Worker](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/worker/index.js). The same import works in both.
 
 ## How a run works
 
@@ -45,6 +43,7 @@ A run that ends early does not stop its tools. Pass them the same `signal` if th
 **Resume only when you have the record.** A script can fail after it has already refunded orders. The corrected script needs the `checkpoint` to recognize those refunds:
 
 ```js
+const sandbox = new Sandbox();
 const tools = {
     listOrders: { read: true, run: ({ team }) => db.orders(team) },
     refund: ({ id, cents }) => bank.refund(id, cents),
@@ -77,13 +76,13 @@ if (!error.checkpoint) throw error;
 await sandbox.run(script, {
     input, tools, checkpoint: error.checkpoint,
     approve: ['3-09b840c0'],                                   // send this call
-    answers: { '4-1f0c9a2e': { error: 'Ann said no' } },       // or answer it yourself, with an error or a value
+    answers: { '4-1f0c9a2e': { error: 'Not approved' } },      // or answer it yourself, with an error or a value
 });
 ```
 
 An approval is good for one call with exactly these arguments. `sandbox.pending(checkpoint)` gives the same list for a checkpoint that you have stored.
 
-Three rules for your side, with the reasons in [the full description](../docs/checkpoint.md):
+Three rules for your side, with the reasons in [the full description](https://hemobyte.dev/docs/checkpoint/):
 
 - Throw a `ToolError` from a write only if nothing happened. The next run may send it again.
 - Never show the checkpoint to the model or let a user edit it. It is a string with all arguments and answers, and an edited one can forge approvals. `console.log(error)` leaves it out.
@@ -380,6 +379,8 @@ There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give th
 
 ## Build and test
 
+These commands are for contributors working in the [wasm directory](https://github.com/Mvrxel/hemobyte/tree/main/wasm). Both modules are already included in the npm tarball.
+
 ```sh
 npm install
 npm run build      # needs Blood, clang-19, wasm-ld-19, binaryen and Python 3
@@ -389,6 +390,6 @@ npm run compare    # the table above
 npm pack           # a tarball to install elsewhere
 ```
 
-[wasm_split.py](../tools/wasm_split.py) cuts the linked engine in two. It moves each function and table that only `Intl`, `Temporal` and the locale methods reach, and leaves every address as it is.
+[wasm_split.py](https://github.com/Mvrxel/hemobyte/blob/main/tools/wasm_split.py) cuts the linked engine in two. It moves each function and table that only `Intl`, `Temporal` and the locale methods reach, and leaves every address as it is.
 
 If the WebAssembly instance itself fails, the runs that share it reject with an `Error`, and the next run gets a new instance. The tests try to cause that with deep recursion, deeply nested source and full memory. They only manage it when your own code calls `run` with almost no stack left.

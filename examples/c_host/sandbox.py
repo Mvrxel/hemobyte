@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from ctypes import CFUNCTYPE, POINTER, Structure, byref, c_bool, c_char_p, c_int32, c_int64, c_size_t, c_uint32, c_uint64, c_void_p
+from pathlib import Path
 from typing import NamedTuple
 
 CALL, DONE, FAILED, WAITING, PAUSED = 1, 2, 3, 4, 6
@@ -125,7 +126,7 @@ def as_grants(tools, plan=False):
 class Sandbox:
     """Each run gets a VM of its own. Runs on several threads execute in parallel."""
 
-    def __init__(self, library, **limits):
+    def __init__(self, library=Path(__file__).with_name('libhemobyte.so'), **limits):
         """`limits` are fields of the C profile, such as steps=10_000_000, code_from_strings=False or typescript=True."""
         c = self._c = ctypes.CDLL(library)
         c.hb_default_profile.restype = c.hb_native_profile.restype = Profile
