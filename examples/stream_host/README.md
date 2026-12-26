@@ -72,7 +72,7 @@ Both objects accept any subset of these unsigned integer fields. Unknown and dup
 | `steps` | 100,000 | 100,000 |
 | `memory_bytes` | 16,777,216 | 16,777,216 |
 | `stack_slots` | 8,192 | 8,192 |
-| `native_depth` | 64 | 64 |
+| `native_depth` | 400 | 400 |
 | `data_nodes` | 1,024 | 1,024 |
 | `data_bytes` | 8,192 | 8,192 |
 | `data_depth` | 12 | 12 |

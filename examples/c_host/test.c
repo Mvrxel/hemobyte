@@ -375,7 +375,7 @@ static void *deep_source(void *unused) {
     static const char source[] = "export default () => { let ran = 0;"
         "const chain = () => { for (let n = 1000; n > 50; n -= 50) try { return eval('() => Object' + '(0)'.repeat(n)), ran++ } catch {} };"
         "const down = n => { if (n) ({ set x(v) { down(n - 1) } }).x = 0; else chain() };"
-        "for (const n of [0, 20, 40, 50, 60]) down(n); return ran }";
+        "for (const n of [0, 60, 120, 150, 165]) down(n); return ran }";
     hbc_Profile p = hb_default_profile();
     p.options.limits.steps = 10000000;
     uint64_t h = hb_start_with_profile(BYTES(source), BYTES("null"), BYTES("[]"), &p);
@@ -397,7 +397,7 @@ static void small_stack(void) {
 static void policy(void) {
     taskmap_RunPolicy p = hb_default_policy();
     CHECK(p.max_calls == 32 && p.pending_calls == 8 && p.steps == 100000);
-    CHECK(p.memory_bytes == 16777216 && p.stack_slots == 8192 && p.native_depth == 64);
+    CHECK(p.memory_bytes == 16777216 && p.stack_slots == 8192 && p.native_depth == 400);
     CHECK(p.data_nodes == 1024 && p.data_bytes == 8192 && p.data_depth == 64);
 
     /* An imported module would write before the entry function ever runs. */

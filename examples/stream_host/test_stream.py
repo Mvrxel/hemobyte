@@ -198,7 +198,7 @@ class Wire(unittest.TestCase):
     def test_unsupported_requirements_precede_linking(self):
         task = {'entry': 'a', 'export': 'run', 'modules': {'a': 'import "missing"; export function run() {}'}}
         limits = dict(max_calls=16, pending_calls=4, steps=100000, memory_bytes=16777216,
-                      native_depth=64, stack_slots=8192, data_nodes=1024, data_bytes=8192, data_depth=12)
+                      native_depth=400, stack_slots=8192, data_nodes=1024, data_bytes=8192, data_depth=12)
         for key, n in limits.items():
             with self.subTest(key=key):
                 task['requires'] = {key: n + 1}

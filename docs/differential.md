@@ -59,10 +59,11 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 
 ## Real differences between the references
 
-`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree. Running that directory against `qjs-ng` demonstrates that mismatches exit nonzero. Hemobyte follows `qjs` there with two exceptions:
+`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree. Running that directory against `qjs-ng` demonstrates that mismatches exit nonzero. Hemobyte follows `qjs` there with three exceptions:
 
 - In `async-generator-drain.js`, it follows [AsyncGeneratorDrainQueue](https://tc39.es/ecma262/#sec-asyncgeneratordrainqueue) and [AsyncGeneratorAwaitReturn](https://tc39.es/ecma262/#sec-asyncgeneratorawaitreturn) so callers never wait indefinitely for a queued request after completion.
 - In `array-from-async-close.js`, the [async-from-sync adapter](https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation) already closed the iterator on a rejected yield. Calling `return` again could repeat an external side effect. Hemobyte calls it once and preserves the original rejection.
+- In `array_steps.js`, `nested_frames.js` and `stack_overflow.js`, too deep recursion throws a `RangeError` as in quickjs-ng, V8 and JavaScriptCore. Scripts and host programs test for that class.
 
 | Case | qjs | quickjs-ng |
 | --- | --- | --- |

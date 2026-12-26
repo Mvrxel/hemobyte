@@ -15,7 +15,7 @@ const LIMITS = {
     steps: [2, 20e6, 1e12],
     memoryBytes: [3, 32 * 2 ** 20, 2 ** 31],
     stackSlots: [4, 65536, 2 ** 20],
-    nativeDepth: [5, 64, 100],                                          // More can overflow the stack of the engine around the module.
+    nativeDepth: [5, 600, 600],                                         // More can overflow the stack of the engine around the module.
     dataNodes: [6, 1e6, 2 ** 24],
     dataBytes: [7, 4 * 2 ** 20, 2 ** 28],
     dataDepth: [8, 64, 64],

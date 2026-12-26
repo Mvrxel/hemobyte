@@ -305,7 +305,7 @@ A prepared program copies the limits for every run. `hb_effective_limits` still 
 | `options.limits.steps` | 100,000 | 1,000,000,000,000 |
 | `options.limits.memory_bytes` | 16 MiB | 4 GiB |
 | `options.limits.stack_slots` | 8,192 | 1,048,576 |
-| `options.limits.native_depth` | 64 | 200 |
+| `options.limits.native_depth` | 400 | 1,600 |
 
 The input, each argument list, each reply and the result each have a fresh data budget. Bytes count decoded UTF-8 keys, strings and number spellings. An oversized encoded reply returns false without spending its call ID. A valid reply exceeding the decoded budget consumes the ID and fails the run.
 
@@ -313,7 +313,7 @@ The input, each argument list, each reply and the result each have a fresh data 
 
 `memory_bytes` covers the script's heap. The arguments of calls that wait in the queue come on top, up to `pending_calls` times `data_bytes`.
 
-Run scripts on a thread with a stack of at least 2 MiB, or 6 MiB if you raise `native_depth` to 200. The worst scripts we found need 1.7 MiB and 4.5 MiB. `native_depth` also limits how deeply source may nest: at 64 about 275 brackets, or 740 links in a chain such as `a.b.c`. Threads get 8 MiB on most Linux systems, but 512 KiB on macOS and 128 KiB with musl.
+Run scripts on a thread with a stack of at least 2 MiB, or 8 MiB if you raise `native_depth` to 1,600. The worst script we found needs 3.4 KiB for each of it. `native_depth` also limits how deeply source may nest: at 400 about 340 brackets, or 810 links in a chain such as `a.b.c`. Threads get 8 MiB on most Linux systems, but 512 KiB on macOS and 128 KiB with musl.
 
 Values above the highest settings reject the host request. A task's `requires` only checks minima before linking. A manifest cannot supply a profile. The policy and options entry points keep the defaults as their ceilings. Every entry point takes up to 1,024 tools with names of up to 64 bytes.
 
@@ -351,4 +351,4 @@ The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Wo
 
 A WebAssembly table takes only functions of a module, so the module brings three of its own for the run context. `hb_callback(0)`, `(1)` and `(2)` give their addresses for `answer`, `write` and `stop`. They call the imports `host.answer`, `host.write` and `host.stop`, with `host` from the context as an integer first. [callbacks.c](../../wasm/callbacks.c) has their signatures, and [sandbox.js](../../wasm/src/sandbox.js) shows their use.
 
-**If a call into the module throws, drop the instance.** The script that caused it can leave memory in any state. No script we tried does that with `native_depth` up to 100. Higher values can overflow the stack of the JavaScript engine around the module, which is about 1 MB in V8, also in Node.
+**If a call into the module throws, drop the instance.** The script that caused it can leave memory in any state. No script we tried does that with `native_depth` up to 600. Higher values can overflow the stack of the JavaScript engine around the module, which is about 1 MB in V8, also in Node.

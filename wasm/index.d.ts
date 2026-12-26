@@ -8,7 +8,10 @@ export interface Limits {
     steps?: number;
     memoryBytes?: number;
     stackSlots?: number;
-    /** Calls from built-in functions back into the script, which also bound how deeply source can nest. At most 100. */
+    /**
+     * How deeply calls may nest that take stack from the JavaScript engine around the module. A `map` whose callback calls
+     * `map` takes 2 for each level, and `sort` takes 3. It also bounds how deeply source can nest. At most 600, the default.
+     */
     nativeDepth?: number;
     /** Values in one input, argument list, answer or result. */
     dataNodes?: number;

@@ -235,7 +235,7 @@ const engine = new Promise((ready, fail) => {
             ];
         if (r.code && /^InternalError: out of memory/.test(v))
             return ['Heap full.', `The script hit its 64 MB memory limit after ${ms(r.ms)}.`, '', 1, 'memory'];
-        if (r.code && /^InternalError: stack overflow/.test(v))
+        if (r.code && /^RangeError: Maximum call stack size exceeded/.test(v))
             return [
                 'Stack overflow.',
                 `The function called itself until it filled the stack (${ms(r.ms)}).`,

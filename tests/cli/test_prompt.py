@@ -183,8 +183,8 @@ class CommandLine(unittest.TestCase):
 
     def test_stack_size(self):
         depth = 'let n = 0; try { (function f() { n++; f() })() } catch (e) { print(e.name, n > 5000) }'
-        self.check('-e', depth, out='InternalError true\n')
-        self.check('--stack-size', '64K', '-e', depth, out='InternalError false\n')
+        self.check('-e', depth, out='RangeError true\n')
+        self.check('--stack-size', '64K', '-e', depth, out='RangeError false\n')
 
     def test_long_promise_chains_end(self):
         self.check('-e', '(async () => { let i = 0; while (i < 1100000) await i++; print(i) })()', out='1100000\n')

@@ -298,10 +298,10 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
     },
 
     async 'the second module starts below deep recursion'() {
-        for (const nativeDepth of [64, 100]) for (let calls = 0; calls <= nativeDepth; calls += 3) {
+        for (const nativeDepth of [200, 600]) for (let calls = 0; calls <= nativeDepth / 2; calls += nativeDepth / 25) {
             const box = new Sandbox({ nativeDepth }), script = `const down = n => n ? [0].map(() => down(n - 1))[0] : (1.5).toLocaleString('de'); return down(input)`;
             const said = await box.run(script, { input: calls }).catch(error => error.message);
-            same(/^1,5$|stack overflow$/.test(said), true, `${calls} calls of ${nativeDepth}: ${said}`);
+            same(/^1,5$|Maximum call stack size exceeded$/.test(said), true, `${calls} calls of ${nativeDepth}: ${said}`);
             if (calls < 20) same(said, '1,5', `${calls} calls`);
             same(await box.run("return (1.5).toLocaleString('de')"), '1,5', `after ${calls} calls`);
         }
@@ -331,7 +331,7 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
 
     async 'a wrong option is an error'() {
         const box = new Sandbox();
-        for (const options of [{ step: 1 }, { steps: -1 }, { steps: 1.5 }, { nativeDepth: 101 }]) await fails((async () => new Sandbox(options))(), { name: /TypeError|RangeError/ });
+        for (const options of [{ step: 1 }, { steps: -1 }, { steps: 1.5 }, { nativeDepth: 601 }]) await fails((async () => new Sandbox(options))(), { name: /TypeError|RangeError/ });
         for (const options of [{ timeout: 1 }, { timeoutMs: NaN }, { tools: { a: 1 } }, { tools: { a: null } }, { tools: { a: { run: 1 } } }, { tools: { a: { run: () => 1, reads: true } } }, { tools: { a: { run: () => 1, read: 1 } } }, { tools: { '': () => 1 } }, { skip: [] }, { checkpoint: {} }, { now: 1e300 }]) await fails(box.run('return 1', options), { name: /TypeError|RangeError/ }, Object.keys(options)[0]);
         same(await box.run('return 1'), 1);
     },
@@ -370,13 +370,13 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
     async 'no hostile script breaks the instance for the next one'() {
         const box = new Sandbox({ steps: 1e7 });
         for (const [script, expected] of [
-            ['const f = () => f(); f()', /stack overflow/],
-            ['const o = { toString: () => `${o}` }; `${o}`', /stack overflow/],
+            ['const f = () => f(); f()', /Maximum call stack size exceeded/],
+            ['const o = { toString: () => `${o}` }; `${o}`', /Maximum call stack size exceeded/],
             ['const all = []; for (;;) all.push(new Array(1000).fill(1))', /out of memory/],
             ["'x'.repeat(2 ** 29)", /out of memory|string/i],
             ['new ArrayBuffer(2 ** 31)', /memory|length/i],
             ["/(a+)+$/.test('a'.repeat(40) + 'b')", /step limit/],
-            ["JSON.parse('['.repeat(1e5))", /stack overflow/],
+            ["JSON.parse('['.repeat(1e5))", /Maximum call stack size exceeded/],
             ['let data = {}; for (let i = 0; i < 1e5; i++) data = { data }; return data', /./],
             ['let data = {}; for (let i = 0; i < 1e5; i++) data = { data }; await tool(data)', /./],
             ['}); for (;;) {', /SyntaxError/],
@@ -412,7 +412,7 @@ const recursions = {
     conversion: '`${{ toString() { down(n - 1); return "" } }}`',
     eval: 'eval("down(n - 1)")',
 };
-const levels = { callback: 2, setter: 1, conversion: 1, eval: 1 };           // How much of nativeDepth each of them takes.
+const levels = { callback: 2, setter: 2, conversion: 2, eval: 2 };           // How much of nativeDepth each of them takes.
 const sources = {
     array: n => '['.repeat(n) + ']'.repeat(n),
     parentheses: n => '0' + '+(0'.repeat(n) + ')'.repeat(n),
@@ -431,20 +431,20 @@ const sources = {
 
 function deepSource(Sandbox) {
     return Object.fromEntries(Object.entries(recursions).map(([name, again]) => [`deep source fits on the stack below deep recursion: ${name}`, async () => {
-        for (const nativeDepth of [64, 100]) {
+        for (const nativeDepth of [300, 600]) {
             const box = new Sandbox({ steps: 1e7, nativeDepth });
             const script = `let said = 'not reached';
                 const down = n => { if (n) { ${again} } else try { eval(input.source); said = 'ran' } catch (e) { said = e.message } };
                 down(input.calls);
                 return said`;
-            for (const [kind, source] of Object.entries(sources)) for (const left of [nativeDepth, 44, 24, 9, 2]) for (const n of [60, 250, 580, 900, 1900]) {
+            for (const [kind, source] of Object.entries(sources)) for (const left of [nativeDepth, nativeDepth / 2, 130, 60, 25, 6]) for (const n of [60, 250, 580, 900, 1900, 2100]) {
                 const calls = Math.floor((nativeDepth - left) / levels[name]), what = `${kind} ${n} below ${calls} calls of ${nativeDepth}`;
                 // The compiler has a third limit, which only ends the run.
                 const said = await box.run(script, { input: { source: source(n), calls } }).catch(error => error.message);
                 same(await box.run('return 42'), 42, what);
                 if (n === 60 && !calls) same(said, 'ran', what);
-                else if (n === 1900) same(/stack overflow|too deeply|250 registers/.test(said), true, `${what}: ${said}`);
-                else same(/^ran$|^stack overflow$|too deeply|250 registers/.test(said), true, `${what}: ${said}`);
+                else if (n === 2100) same(/Maximum call stack size exceeded|too deeply|250 registers/.test(said), true, `${what}: ${said}`);
+                else same(/^ran$|^Maximum call stack size exceeded$|too deeply|250 registers/.test(said), true, `${what}: ${said}`);
             }
         }
     }]));

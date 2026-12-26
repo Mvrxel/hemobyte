@@ -269,9 +269,11 @@ Treat the string like a checkpoint. It holds all your data, and whoever edits it
 | `dataDepth` | 64 | 64 |
 | `sourceBytes` | 1 MiB | 16 MiB |
 | `stackSlots` | 65,536 | 1,048,576 |
-| `nativeDepth` | 64 | 100 |
+| `nativeDepth` | 600 | 600 |
 
 `run` takes `timeoutMs`, 5,000 by default, which includes the time spent waiting.
+
+`nativeDepth` bounds calls that need the stack of the JavaScript engine around the sandbox. At 600, a `map` in the callback of a `map` can nest 300 levels, and `sort`, `toJSON` and proxies 200. Beyond that a script gets a `RangeError` that it can catch, as in other engines. Plain recursion is bounded by `stackSlots` instead. Lower `nativeDepth` if your own code calls `run` with little stack left.
 
 `checkpointBytes` bounds the record of the calls, which `memoryBytes` does not count. A run whose record gets longer goes on, but nothing can continue it. If it fails, its error has a `warning` instead of a `checkpoint`.
 
