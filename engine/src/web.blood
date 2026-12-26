@@ -1,0 +1,115 @@
+/// Native family 53: names that scripts know from browsers and Node, for a host that wants them. ECMAScript has none of them.
+namespace hb
+
+priv const WEB: u16 = 53u16 << 8u16
+priv const QUEUE: u8 = 1
+priv const DECODE: u8 = 2
+priv const ENCODE: u8 = 3
+priv const NOW: u8 = 4
+/// The names that have a code. It is their place here, and codes without a name of their own are empty.
+priv const DOM_CODES: str = ",IndexSizeError,,HierarchyRequestError,WrongDocumentError,InvalidCharacterError,,NoModificationAllowedError,NotFoundError,NotSupportedError,InUseAttributeError,InvalidStateError,SyntaxError,InvalidModificationError,NamespaceError,InvalidAccessError,,TypeMismatchError,SecurityError,NetworkError,AbortError,URLMismatchError,QuotaExceededError,TimeoutError,InvalidNodeTypeError,DataCloneError"
+
+/// Adds queueMicrotask, atob, btoa, performance and DOMException. Limits.web_globals does it for the runs of an agent.
+pub fn Vm.add_web_globals(mut vm: Vm) fails { Stop } {
+    let g = vm.global_object
+    vm.native(g, "queueMicrotask", 1, WEB | QUEUE.to_u16())?
+    vm.native(g, "atob", 1, WEB | DECODE.to_u16())?
+    vm.native(g, "btoa", 1, WEB | ENCODE.to_u16())?
+    let performance = vm.new_object(.Object, vm.protos.object)?
+    vm.native(performance, "now", 0, WEB | NOW.to_u16())?
+    vm.global("performance", performance)?
+    vm.web_origin = std.f64.NAN
+    let proto = vm.new_object(.Object, vm.protos.error)?
+    vm.protos.dom_exception = proto
+    let ctor = vm.unlinked_constructor("DOMException", 0, WEB)?
+    vm.link(ctor, proto)?
+    let tag = vm.new_text(.Latin1(b"DOMException"))?
+    vm.symbol_value(proto, K_TO_STRING_TAG, tag, PF_CONFIG)?
+}
+
+/// performance.now() counts from the first script.
+fn Vm.start_clock(mut vm: Vm) needs { hb.Host } { if vm.web_origin.is_nan() { vm.web_origin = Host.now_ms() } }
+
+/// Precondition: message and name are strings.
+priv fn Vm.dom_exception(mut vm: Vm, proto: Value, message: Value, name: Value) -> Value fails { Stop } {
+    let e = vm.new_object(.Error, proto)?
+    vm.root(e)
+    let (code, i) = (0i32, 0i32)
+    for known in DOM_CODES.split(",") {
+        if known != "" && vm.text(name).eq(.Latin1(std.bytes.of_str(known))) { code = i }
+        i += 1
+    }
+    vm.constant(e, "message", message, PF_CONFIG)?
+    vm.constant(e, "name", name, PF_CONFIG)?
+    vm.constant(e, "code", Value.int(code), PF_CONFIG)?
+    vm.capture_stack(e) catch { _ => fail vm.full() }
+    e
+}
+
+priv fn Vm.bad_character(mut vm: Vm, message: str) -> Stop {
+    let made = try {
+        let text = vm.new_text(.Latin1(std.bytes.of_str(message)))?
+        vm.root(text)
+        let name = vm.new_text(.Latin1(b"InvalidCharacterError"))?
+        vm.root(name)
+        let proto = vm.protos.dom_exception
+        vm.dom_exception(proto, text, name)?
+    }
+    match made { .Ok(e) => Stop.Throw(e), .Err(s) => s }
+}
+
+fn web_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    if index != 0 && index != NOW && c.argc == 0 { fail vm.error(.Type, "1 argument is required") }
+    match index {
+        0 => {
+            if c.new_target == UNDEF { fail vm.error(.Type, "DOMException must be called with new") }
+            vm.root(c.new_target)
+            let fallback = vm.protos.dom_exception
+            let proto = vm.new_proto(c.new_target, fallback)?
+            vm.root(proto)
+            let message = if arg == UNDEF { vm.key_text(K_EMPTY) } else { vm.to_string(arg)? }
+            vm.root(message)
+            let name = vm.arg(c, 1)
+            let name = if name == UNDEF { vm.new_text(.Latin1(b"Error"))? } else { vm.to_string(name)? }
+            vm.root(name)
+            vm.dom_exception(proto, message, name)?
+        }
+        QUEUE => {
+            if !vm.is_callable(arg) { fail vm.error(.Type, "not a function") }
+            vm.queue_job(arg, [])?
+            UNDEF
+        }
+        DECODE => {
+            let s = vm.to_string(arg)?
+            vm.poll_bulk(vm.heap.text_len(s), 4)?
+            let bytes: Vec<u8> = []
+            let seen = 0u64
+            let enabled = vm.limits.interruptible
+            let read = uint8_base64(vm.text(s), false, .Loose, MAX_BUFFER, mut bytes, mut seen) { enabled && Host.cancelled() } catch { _ => fail vm.cancel_turn() }
+            if read is .None { fail vm.bad_character("the text is not valid base64") }
+            vm.new_text(.Latin1(move bytes))?
+        }
+        ENCODE => {
+            let s = vm.to_string(arg)?
+            let n = vm.heap.text_len(s)
+            if n > MAX_TEXT / 4 * 3 { fail vm.error(.Range, "output too large") }
+            vm.poll_bulk(n, 4)?
+            if !vm.heap.fits(3 * n) { fail vm.full() }
+            let bytes: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n {
+                let u = vm.text(s).unit(i)
+                if u > 255 { fail vm.bad_character("btoa takes characters up to U+00FF only") }
+                bytes.push(u.to_u8())
+            }
+            vm.new_text(.Latin1(std.bytes.of_str(std.enc.base64_str(bytes, .Standard))))?
+        }
+        NOW => {
+            // The clock of a host can run backwards.
+            let now = Host.now_ms() - vm.web_origin
+            vm.web_latest = if now > vm.web_latest { now } else { vm.web_latest }
+            Value.num(vm.web_latest)
+        }
+        _ => fail vm.unsupported("web global")
+    }
+}
