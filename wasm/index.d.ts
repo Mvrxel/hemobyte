@@ -231,7 +231,7 @@ export interface VmOptions extends Pick<SandboxOptions, 'steps' | 'memoryBytes' 
     now?: () => number;
     /** The zone of `Date`, `Intl` and `Temporal.Now`, such as `'Europe/Berlin'`. `'UTC'` by default. */
     timeZone?: string;
-    /** Asked at least every 1,024 steps. The script ends with a `StopError` once it returns `true`. */
+    /** Asked every 1,024 steps. Some built-ins take many steps at once, such as `repeat`. The script ends with a `StopError` once it returns `true`. */
     interrupt?: () => boolean;
     /** Gets every line that the script prints with `console`. Without it, scripts have neither `console` nor `print`. */
     log?: (line: string, stream: 'stdout' | 'stderr') => void;
@@ -240,6 +240,7 @@ export interface VmOptions extends Pick<SandboxOptions, 'steps' | 'memoryBytes' 
 /**
  * What comes out of a VM: primitive values as they are, and a `Ref` to anything else. A symbol is also a `Ref`.
  * What goes in can also be a `Uint8Array`, an `Error`, or an object that is copied as JSON.
+ * If you know the type of what comes out, name it, as in `vm.eval<Ref>('() => 1')`. Nothing checks it.
  */
 export type VmValue = undefined | null | boolean | number | bigint | string | Ref;
 
@@ -251,7 +252,7 @@ export class Vm {
     constructor(options?: VmOptions);
     readonly global: Ref;
     /** Runs a script and returns its completion value, as an indirect `eval` would. Does not run the jobs of promises. */
-    eval(source: string, name?: string): VmValue;
+    eval<T extends VmValue = VmValue>(source: string, name?: string): T;
     /**
      * A function that runs `call` while the script waits. It can call back into the VM. What it throws, the script can catch.
      * It stays with the VM until the VM is gone. `call` owns each `Ref` that it gets, and has no `this`. It cannot be async:
@@ -280,10 +281,10 @@ export class Vm {
 export class Ref {
     private constructor();
     readonly type: 'object' | 'function' | 'array' | 'promise' | 'symbol';
-    get(key: string | number | Ref): VmValue;
+    get<T extends VmValue = VmValue>(key: string | number | Ref): T;
     set(key: string | number | Ref, value: unknown): void;
-    call(self?: unknown, ...args: unknown[]): VmValue;
-    construct(...args: unknown[]): VmValue;
+    call<T extends VmValue = VmValue>(self?: unknown, ...args: unknown[]): T;
+    construct<T extends VmValue = VmValue>(...args: unknown[]): T;
     /** A copy as JSON has it. Runs no code of the script, so a getter or a `toJSON` makes it fail. */
     json(): any;
     /** A copy of the bytes in an ArrayBuffer, a typed array or a DataView. */

@@ -359,7 +359,7 @@ An exception of the script arrives as a `GuestError` with its `name`, `message`,
 | Option of `Vm` | |
 |---|---|
 | `steps`, `memoryBytes`, `stackSlots`, `nativeDepth` | As for `Sandbox`. Each call from your code gets all `steps`, 10¹² by default |
-| `interrupt` | Asked at least every 1,024 steps. `true` stops the script |
+| `interrupt` | Asked every 1,024 steps. A turn of an empty loop is one step, and some built-ins take many at once, such as `repeat` for a long text. `true` stops the script |
 | `now`, `seed`, `timeZone` | The clock, the numbers of `Math.random` and the zone of `Date`, `Intl` and `Temporal`. `Date.now`, a new seed and `'UTC'` by default |
 | `log` | Gets what the script prints. Without it there is no `console` |
 | `codeFromStrings`, `typescript`, `webGlobals` | As for `Sandbox` |
