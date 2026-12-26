@@ -2,7 +2,11 @@
 
 [hemobyte](https://hemobyte.dev/) is a JavaScript engine for agents. It runs in Node 22+ and Cloudflare Workers using WebAssembly. Give a script an input, a set of tools and a budget. The script has no built-in access to files, the network or timers.
 
-This example lets the agent look up one price. The host keeps the rest of the catalog.
+```sh
+npm install hemobyte
+```
+
+Both WebAssembly modules come with the package. Save this as `price.mjs` and run `node price.mjs`. The script can look up one price. The host keeps the rest of the catalog.
 
 ```js
 import { Sandbox, ScriptError, ToolError } from 'hemobyte';
@@ -10,7 +14,7 @@ import { Sandbox, ScriptError, ToolError } from 'hemobyte';
 const prices = new Map([['bolt', 3.5], ['nut', 1.25]]);
 const sandbox = new Sandbox({ steps: 100_000, maxCalls: 1 });
 const total = await sandbox.run('return 12 * await price("bolt")', {
-    tools: { price: item => prices.get(item) },
+    tools: { price: { read: true, run: item => prices.get(item) } },
     timeoutMs: 2000,
 });
 console.log(total); // 42

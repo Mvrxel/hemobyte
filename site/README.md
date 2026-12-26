@@ -12,11 +12,13 @@ npm --prefix site run build
 npm --prefix site run preview
 ```
 
-Open the local URL Wrangler prints. Under **Agents**, select **Show plan**, **Approve refund** and **Fix and resume**. Bank calls should go from 0 to 1 and stay at 1. Search the docs for `checkpoint` and open a result.
+Open the local URL Wrangler prints. Check that **For agents** copies the prompt and **For humans** offers separate npm and pip commands. Under **Agents**, select **Show plan**, **Approve refund** and **Fix and resume**. Bank calls should go from 0 to 1 and stay at 1. Search the docs for `checkpoint` and open a result.
 
 `web/build.sh` compiles the page's WebAssembly module with a subset of locales and writes `build/page.wasm.gz`. After that, `npm --prefix site run dev` serves the Astro source and `npm --prefix site run render` rebuilds the static site without recompiling the engine. Rebuild the module after changing the engine or C host.
 
 Edit the original Markdown files in the repository. [guides.mjs](guides.mjs) maps them to the sidebar and rewrites links. Restart the development server after editing a guide. The landing page reads code samples from the root README and benchmark data from `results/` and `bench/`.
+
+Astro serves the two [project skills](../.agents/skills/) verbatim at `/skill.md` and `/checkpoints.md`. Edit the corresponding `SKILL.md` and rebuild the site. The same files work with the skills CLI.
 
 ## Publish to Cloudflare
 

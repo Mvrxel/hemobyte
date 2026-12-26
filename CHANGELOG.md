@@ -1,8 +1,8 @@
 # Release notes
 
-## 0.1.0 preview (unreleased)
+## 0.1.0 preview (2026-12-26)
 
-Build from source. This preview includes the JavaScript interpreter, an optional x86-64 native tier, the shell and hosts for Blood, C, Python, Node and Cloudflare Workers.
+Install from [npm](https://www.npmjs.com/package/hemobyte/v/0.1.0) for Node 22+ and Cloudflare Workers or [PyPI](https://pypi.org/project/hemobyte/0.1.0/) for Python 3.11+ on Linux x86-64 with glibc 2.36+. The shell, optional x86-64 native tier and hosts for Blood and C are available [from source](docs/quickstart.md#build-from-source).
 
 - Give a script tools with step, memory and call limits. Preview writes, approve individual calls and use a checkpoint to resume a failed script.
 - Keep state across cells and run scripts with erasable TypeScript syntax. The engine doesn't type-check them.

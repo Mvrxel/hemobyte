@@ -6,19 +6,20 @@ Run JavaScript inside your own program. Give a script a few functions, set a bud
 
 ## Choose a host
 
-The build instructions target **Debian 13 on x86-64 with AVX2** and Blood 0.0.23. Once built, the WebAssembly package needs neither Blood nor a native compiler at runtime.
+Install one package in your project. Both include the engine. For the shell or a native C host, [build from source](quickstart.md#build-from-source).
 
 | Host | What you need to run it |
 | --- | --- |
-| [TypeScript and JavaScript](../wasm/README.md) | Node 22+ and both `.wasm` files |
-| [Cloudflare Workers](../wasm/README.md#in-a-worker) | The same package, tested in local `workerd`. Set a step budget even with a timeout. |
-| [Python](../examples/c_host/README.md#run-a-script-from-python) | Python 3.11+, `sandbox.py` and the matching native library |
+| [TypeScript and JavaScript](quickstart.md#node-and-typescript) | `npm install hemobyte` on Node 22+ |
+| [Python](quickstart.md#python) | `pip install hemobyte` on Python 3.11+, Linux x86-64, glibc 2.36+ |
+| [Cloudflare Workers](../wasm/README.md#in-a-worker) | The same npm package. Set a step budget even with a timeout. |
 | [C](../examples/c_host/README.md) | Native library and the header from the same build |
 | [Blood](../examples/embed/README.md) | The `hemobyte` dependency and your own `hb.Host` |
 | [Command line](quickstart.md#command-line) | The native shell. The [x86-64 JIT](native-tier.md) is optional and built separately. |
 
 ## Work with agents
 
+- [Give your coding agent the hemobyte skills](quickstart.md#start-with-an-agent) for setup, approvals and recovery.
 - [Plan and approve a write](refunds.md), then [resume from a checkpoint](checkpoint.md).
 - [Run cells in a session](../wasm/README.md#run-one-cell-after-another) or [accept TypeScript syntax](../wasm/README.md#run-typescript).
 - [Connect asynchronous tools](../examples/async_host/README.md), [run agent tasks](agents.md) or [supervise separate processes](../examples/supervised/README.md).

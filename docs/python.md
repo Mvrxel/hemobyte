@@ -2,13 +2,19 @@
 
 Run JavaScript written by an agent with just the Python functions you choose. The wheel includes the engine for **Linux x86-64 with glibc 2.36 or newer** and requires **Python 3.11+**. You don't need Node, Blood or a separate shared library to use the wheel.
 
+```sh
+pip install hemobyte
+```
+
+Save this as `price.py` and run `python price.py`:
+
 ```python
 import asyncio
-from hemobyte import Sandbox
+from hemobyte import Sandbox, Tool
 
 prices = {"bolt": 3.5, "nut": 1.25}
 box = Sandbox(steps=100_000, max_calls=1)
-total = asyncio.run(box.run('return 12 * await price("bolt")', {"price": prices.get}))
+total = asyncio.run(box.run('return 12 * await price("bolt")', {"price": Tool(prices.get, read=True)}))
 print(total)  # 42
 ```
 

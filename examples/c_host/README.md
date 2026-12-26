@@ -43,17 +43,19 @@ Call it before or after you read the `Failed` event, until you release the run. 
 
 ## Run a script from Python
 
-[`sandbox.py`](sandbox.py) wraps the library with `ctypes` and needs only Python 3.11+ and the shared library above. From the repository root, inside an async function, you can supply synchronous or async tools:
+Run `pip install hemobyte` with Python 3.11+ on Linux x86-64 with glibc 2.36+. The [wheel](https://pypi.org/project/hemobyte/) includes the shared library. For a complete example, see the [quick start](../../docs/quickstart.md#python). Inside an async function, you can supply synchronous or async tools:
 
 ```python
-from examples.c_host.sandbox import Sandbox, ScriptError, ToolError
+from hemobyte import Sandbox, ScriptError, Tool, ToolError
 
-box = Sandbox('build/libhemobyte.so', steps=10_000_000, max_calls=100, pending_calls=20)
+box = Sandbox(steps=10_000_000, max_calls=100, pending_calls=20)
 try:
-    rows = await box.run(script, {'search': search}, {'query': 'bolt'}, seconds=2, log=print)
+    rows = await box.run(script, {'search': Tool(search, read=True)}, {'query': 'bolt'}, seconds=2, log=print)
 except ScriptError as e:
     feedback = f'{e.message} on line {e.line}. Did you mean: {e.suggestions}'
 ```
+
+When testing a local build, [load the matching library](../../docs/quickstart.md#python-and-c) with the repository's [`sandbox.py`](sandbox.py) instead.
 
 `e.kind` and `e.suggestions` hold what `hb_failure` returns. The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run with a `ScriptError` whose `code` is `host` and whose `__cause__` is that exception, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output. Scripts see the current time unless you pass `epoch_ms`, and other random numbers in each run unless you pass `seed`.
 

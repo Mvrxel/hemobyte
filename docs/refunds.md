@@ -2,7 +2,7 @@
 
 Suppose an agent gets the refund right but prints the wrong receipt. You want to fix the receipt without paying twice. This example uses the real engine and a mock bank. The counter lives in the host, outside the script.
 
-After the [Node build](quickstart.md#node-and-typescript), save the three blocks in order as `wasm/refund.mjs`. Run them together with `node wasm/refund.mjs`.
+With [Node 22+](quickstart.md#node-and-typescript), run `npm install hemobyte`. Save the three blocks in order as `refund.mjs` in the same directory. Run them together with `node refund.mjs`.
 
 ## Preview the write
 

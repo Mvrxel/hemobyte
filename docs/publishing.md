@@ -18,7 +18,7 @@ To do the same locally, follow the [build prerequisites](quickstart.md#build-fro
 
 Both archives use the version in [wasm/package.json](../wasm/package.json). Update it together with the CLI version and [release notes](../CHANGELOG.md). Run [Check hemobyte](https://github.com/Mvrxel/hemobyte/actions/workflows/check.yml) manually on that commit before releasing.
 
-Run **Publish packages** on `main`. Choose `both` for a new version or `npm` or `pypi` to release just one archive. Enter the exact version without `v`. For `0.1.0`, choose **`pypi` only** because npm already has that version.
+Run **Publish packages** on `main`. Choose `both` for a new version or `npm` or `pypi` to release just one archive. Enter the exact version without `v`. Both registries already have `0.1.0`.
 
 After the build passes, open **Review deployments**, check the commit and archives, and approve the selected environments. This publishes the packages without another terminal login. Only the upload jobs can request short-lived credentials. Neither checks out the repository.
 

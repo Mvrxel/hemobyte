@@ -5,7 +5,8 @@
 <p align="center">Run agent scripts inside your app. Choose their tools, set limits and approve writes.<br>Use a checkpoint to retry a failed script without repeating a payment.<br>Written in <a href="https://blood-lang.org">Blood</a>.</p>
 
 <p align="center">
-  <a href="docs/README.md">Documentation</a> &nbsp;·&nbsp;
+  <a href="https://hemobyte.dev/">Website</a> &nbsp;·&nbsp;
+  <a href="https://hemobyte.dev/docs/">Docs</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick&nbsp;start</a> &nbsp;·&nbsp;
   <a href="#fix-and-resume">Fix&nbsp;and&nbsp;resume</a> &nbsp;·&nbsp;
   <a href="#limits">Limits</a> &nbsp;·&nbsp;
@@ -15,29 +16,41 @@
 
 ## Quick start
 
-**0.1 preview, from source.** [Set up the toolchain](#build) and install Node.js 22 or later. Then run these commands from the repository root:
+### For agents
 
-```sh
-npm --prefix wasm run build
-node wasm/examples/resume.mjs
+Paste this into your coding agent:
+
+```txt
+Read https://hemobyte.dev/skill.md, set up hemobyte and run the price example.
 ```
 
-The script refunds orders 17 and 18 at a mock bank, then fails on its last line. The corrected script starts at line 1 and issues only the new refund for order 19. A second example shows how to approve one refund and leave another pending. [Step through a single refund in your browser](https://hemobyte.dev/#oops).
+To [install both skills](docs/quickstart.md#start-with-an-agent) in your project, run `npx skills add Mvrxel/hemobyte`. [using-hemobyte](.agents/skills/using-hemobyte/SKILL.md) covers tools and limits. [resuming-hemobyte](.agents/skills/resuming-hemobyte/SKILL.md) covers approvals and recovery after a write.
+
+### For humans
+
+Choose one package. Both include the engine.
+
+| Host | Install | Example |
+| --- | --- | --- |
+| Node.js 22+ or Cloudflare Workers | `npm install hemobyte` | [Node.js](docs/quickstart.md#node-and-typescript) · [Workers](wasm/README.md#in-a-worker) |
+| Python 3.11+ on Linux x86-64, glibc 2.36+ | `pip install hemobyte` | [Python](docs/quickstart.md#python) |
+
+[Try a refund in your browser](https://hemobyte.dev/#oops) or [build the CLI and C library](#build) from source.
 
 ## Embed the engine
 
-Your app provides `price`. The script calls it once and returns the cost of 12 bolts. Run this TypeScript example inside the `wasm/` directory you just built, or [install a local tarball](docs/quickstart.md#use-the-package-in-another-project) in a Node.js or Cloudflare Workers project.
+Your app provides `price`. The script calls it once and returns the cost of 12 bolts. In a TypeScript project with [the npm package](https://www.npmjs.com/package/hemobyte) installed:
 
 ```ts
 import { Sandbox } from "hemobyte"
 
-const prices: Record<string, number> = { bolt: 3.5, nut: 1.25 }
-const sandbox = new Sandbox()
+const prices = new Map([["bolt", 3.5], ["nut", 1.25]])
+const sandbox = new Sandbox({ steps: 100_000, maxCalls: 1 })
 
 const total = await sandbox.run(`
   return 12 * await price("bolt")
 `, {
-  tools: { price: async (item: string) => prices[item] },
+  tools: { price: { read: true, run: (item: string) => prices.get(item) } },
   timeoutMs: 2000,
 })
 console.log(total)   // 42
@@ -49,18 +62,18 @@ console.log(total)   // 42
 <details>
 <summary><b>Python</b></summary>
 
-Build the [shared library](#build) first. Run this with Python 3.11+ from the repository root.
+With the [PyPI wheel](https://pypi.org/project/hemobyte/) installed, save this as `price.py` and run `python price.py`.
 
 ```python
 import asyncio
-from examples.c_host.sandbox import Sandbox
+from hemobyte import Sandbox, Tool
 
 prices = {"bolt": 3.5, "nut": 1.25}
-box = Sandbox("build/libhemobyte.so", steps=1_000_000)
+box = Sandbox(steps=100_000, max_calls=1)
 
 total = asyncio.run(box.run("""
   return 12 * await price("bolt")
-""", {"price": prices.get}, seconds=2))
+""", {"price": Tool(prices.get, read=True)}, seconds=2))
 print(total)   # 42
 ```
 
@@ -184,7 +197,7 @@ The bank issues a $5 refund. Then the script tries to read `reciept` instead of 
 
 **A checkpoint records tool calls, their arguments and their results.** The corrected script starts at line 1. When it calls `refund` with the same arguments, hemobyte returns the recorded receipt without calling the bank again.
 
-After the [quick start](#quick-start), save this as `wasm/refund.mjs` and run `node wasm/refund.mjs`. The mock bank counts calls outside the script.
+After `npm install hemobyte`, save this as `refund.mjs` and run `node refund.mjs`. The mock bank counts calls outside the script.
 
 ```js
 import { Sandbox, ScriptError } from "hemobyte"
@@ -332,7 +345,7 @@ We tuned hemobyte on the 84 benchmarks above. On 28 separate benchmarks, the int
 
 ## Build
 
-You need Debian 13 on x86-64 with AVX2. The setup script installs pinned packages with `sudo` and puts Blood 0.0.23 in `~/.blood`.
+These source builds need Debian 13 on x86-64 with AVX2. The setup script installs pinned packages with `sudo` and puts Blood 0.0.23 in `~/.blood`.
 
 ```sh
 git clone https://github.com/Mvrxel/hemobyte.git && cd hemobyte
