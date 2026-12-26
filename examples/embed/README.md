@@ -1,5 +1,36 @@
 # Embed hemobyte in Blood
 
+## Add the engine to your own package
+
+```sh
+blood pkg add github:Mvrxel/hemobyte@v0.1.5 --path engine --name hb
+```
+
+**The package has the name of its namespace, `hb`**, and needs no capabilities. Your program provides one layer, `hb.Host`, with everything that a script can reach. Save this as `src/app.blood`, with `entry: "app.main"` and `caps: [.Stdio]` in your `package.blood`, and run `blood run`:
+
+```blood
+namespace app
+
+layer Shop: hb.Host {
+    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } { hb.Value.num(3.5) }
+    fn load(_name: str, _from: str) -> Option<Vec<u8>> { .None }    // no imports
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1 }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { hb.Stop, hb.EvalError, std.sys.IoError } {
+    provide { Shop } {
+        let vm = hb.Vm.new(hb.Limits { steps: 100_000 })
+        vm.host_fn("price", 1, 1)?
+        let total = vm.eval(b"12 * price('bolt')", "app.js", false)?
+        std.sys.Stdio.write_out("${total.as_num()}\n")?    // 42.0
+    }
+}
+```
+
+## Run the example
+
 From the workspace root:
 
 ```sh

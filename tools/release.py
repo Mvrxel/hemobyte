@@ -141,7 +141,7 @@ def check(entry, profile):
                  f'{f" and {len(changed) - 10} more" if len(changed) > 10 else ""}\n'
                  'Run tools/release.py without --profile to train a new one.')
     ran = beside(profile, '.order').read_text()
-    lost = [f for f in HOT if f'$hemobyte_hb.{f}$' not in ran]
+    lost = [f for f in HOT if f'$hb_hb.{f}$' not in ran]
     if lost:
         sys.exit(f'{profile} has no counts for {", ".join(lost)}')
 

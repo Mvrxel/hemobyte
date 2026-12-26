@@ -26,7 +26,7 @@ def run(*command):
 
 def split(program):
     """Return the text before the main loop, its label, its lines, and the text after them."""
-    found = list(re.finditer(r'^blood\$hemobyte_hb\.window\$\w+:.*\n', program, re.M))
+    found = list(re.finditer(r'^blood\$hb_hb\.window\$\w+:.*\n', program, re.M))
     if len(found) != 1:
         sys.exit(f'align.py: expected one main loop, found {len(found)}')
     end = program.index('\n.Lfunc_end', found[0].end())

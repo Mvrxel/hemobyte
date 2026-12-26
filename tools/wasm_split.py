@@ -16,7 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 
 # The functions that lead from the engine to the second part, by a pattern over their whole name.
-LATE = re.compile(r"""blood\$hemobyte_hb\.(
+LATE = re.compile(r"""blood\$hb_hb\.(
     temporal_\w* | intl_\w* | dtf_\w* | IntlTag\.\w* | Vm\.(intl_\w* | temporal_\w* | number_locale_\w*)
 )(\$|$)""", re.X)
 GAP = 16        # A segment costs about as much as so many bytes that nobody needs.

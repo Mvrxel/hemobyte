@@ -14,7 +14,7 @@ The npm and Python packages include the engine. To run JavaScript in a terminal,
 | [Python](quickstart.md#python) | `pip install hemobyte` on Python 3.11+, Linux x86-64, glibc 2.36+ |
 | [Cloudflare Workers](../wasm/README.md#in-a-worker) | The same npm package. Set a step budget even with a timeout. |
 | [C](../examples/c_host/README.md) | Native library and the header from the same build |
-| [Blood](../examples/embed/README.md) | The `hemobyte` dependency and your own `hb.Host` |
+| [Blood](../examples/embed/README.md) | The [`hb` package](../examples/embed/README.md#add-the-engine-to-your-own-package) and your own `hb.Host` |
 | [Command line](quickstart.md#command-line) | Linux x64, Linux ARM64 or macOS on Apple silicon. The [JIT](native-tier.md) is optional on Linux x86-64-v3. |
 
 ## Work with agents
