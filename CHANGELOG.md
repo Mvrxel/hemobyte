@@ -1,5 +1,41 @@
 # Release notes
 
+## 0.1.5 preview
+
+**This release lets a coding agent such as pi run its code mode on hemobyte without building an engine of its own.** The experimental [port of pi](https://github.com/Mvrxel/pi-hemobyte) passes all 311 of its code mode tests on the npm package.
+
+### New
+
+- **`Vm` in the npm package** is the layer below `Sandbox`: evaluate code, call functions in the VM, give scripts host functions that answer at once, settle promises and run jobs in slices. See [Build your own sandbox with Vm](wasm/README.md#build-your-own-sandbox-with-vm). The C library has the same as `hb_vm_new`, `hb_vm_do` and `hb_vm_free`.
+- **`hemobyte/core`** has the same classes without loading a file, and the package exports both WebAssembly modules. It works in a single-file executable of Bun.
+- **Other Blood projects can depend on the engine**: `blood pkg add github:Mvrxel/hemobyte@v0.1.5 --path engine --name hb`. See [Embed hemobyte in Blood](examples/embed/README.md).
+- **`webGlobals`** adds `queueMicrotask`, `atob`, `btoa`, `performance.now()` and `DOMException` where a host asks for them. It is `web_globals` in C, Python and Blood.
+- **The host can set the time zone** of `Date`, `Intl` and `Temporal.Now` in `Vm` and in `hb.Host`. The default is still UTC.
+- **Calls that go through built-in functions nest deeper.** In the npm package a `map` in the callback of a `map` reaches 300 levels instead of 32.
+- **Builds without `Intl` and `Temporal`** for scripts that need neither. In the npm package `intl: false` does without `intl.wasm`. In a Blood program, [one function of the host](examples/embed/README.md#leave-out-intl-and-temporal) leaves out the code and the tables. `tools/intl_subset.py none` exports sources for a command line program of 4.0 MB or a C library of 4.1 MB.
+- **`localeCompare` of ASCII text needs no tables**, so the npm package sorts names and dates without loading `intl.wasm`.
+
+### Smaller
+
+| | 0.1.0 | 0.1.5 | without `Intl` |
+|---|---:|---:|---:|
+| `hemobyte.wasm` | 3.87 MB | 3.28 MB | 3.28 MB |
+| `intl.wasm` | 9.96 MB | 9.57 MB | |
+| both with gzip | 4.23 MB | 3.62 MB | 1.27 MB |
+| Command line program, `--lto full` | 14.54 MB | 13.46 MB | 4.03 MB |
+| C library | 13.92 MB | 13.78 MB | 4.07 MB |
+
+### Changed, and may break your code
+
+- Too deep recursion throws `RangeError: Maximum call stack size exceeded`, as in V8, instead of `InternalError: stack overflow`. Out of memory is still an `InternalError`.
+- `nativeDepth`, or `native_depth` in C, Python and Blood, counts the stack that calls really take. The defaults are now 600 in npm, which is also the maximum, 400 in C and Python with a maximum of 1,600, and 600 in Blood. If you set a value yourself, multiply it by five. Scripts then nest at least about as deeply as before, in no more stack.
+- With the default limits of the Blood API, source nests up to 510 levels instead of 600, and chains such as `a.b.c` up to 1,210 links instead of 2,000. Set `native_depth: 1000`, as the CLI does, for the old limits.
+- The seed 0 gives random numbers of its own. It used to give those of seed 1, so a checkpoint of a run with seed 0 may not replay.
+- `globalThis[Symbol.toStringTag]` is `"global"`.
+- The Blood package of the engine is called `hb`, like its namespace. It was `hemobyte`.
+- `hbc_Profile` has two new fields, `web_globals` and `intl`. Rebuild C hosts with the new header.
+- `hemobyte.wasm` exports only the functions of the C library that the package calls. `build/linked.wasm`, which `tools/wasm.sh` leaves behind, still has them all.
+
 ## 0.1.0 preview (2026-12-26)
 
 Install from [npm](https://www.npmjs.com/package/hemobyte/v/0.1.0) for Node 22+ and Cloudflare Workers or [PyPI](https://pypi.org/project/hemobyte/0.1.0/) for Python 3.11+ on Linux x86-64 with glibc 2.36+. [Download the CLI](https://github.com/Mvrxel/hemobyte/releases/tag/v0.1.0) for Linux x64, Linux ARM64 or macOS on Apple silicon. Linux x86-64-v3 also has a separate JIT build. Hosts for Blood and C are available [from source](docs/quickstart.md#build-from-source).
