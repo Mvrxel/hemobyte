@@ -387,7 +387,7 @@ const vm = new Vm({ module: load(engine), intl: () => second ??= load(tables) })
 
 **`Intl`, `Temporal` and the locale methods load automatically.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`. Coverage varies by API: `Intl.DisplayNames` has English and French names. For example, a region lookup for `DE` in Polish can return the code `DE` instead of `Niemcy`.
 
-**Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. A run of a `Sandbox` whose source contains the word `Intl` or `Temporal` loads it at the start. `toLocaleString` needs it even without arguments. `localeCompare` does without it for ASCII text if it gets neither a locale nor options. Once loaded, the module serves all later runs of the instance.
+**Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. A run of a `Sandbox` whose source contains the word `Intl` or `Temporal` loads it at the start. In a `Vm`, only a call does: `typeof Intl` or freezing all built-ins does not. `toLocaleString` needs it even without arguments. `localeCompare` does without it for ASCII text if it gets neither a locale nor options. Once loaded, the module serves all later runs of the instance.
 
 | | without it | with it |
 |---|---:|---:|
@@ -451,7 +451,7 @@ There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give th
 | first run of a process, with loading | 31 ms | 26 ms |
 | memory of a run that waits for a tool | 148 KiB | 90 KiB |
 | engine, with gzip | 1.3 MB | 0.2 MB |
-| `intl.wasm`, with gzip | 2.4 MB | |
+| `intl.wasm`, with gzip | 2.3 MB | |
 
 ## Build and test
 

@@ -189,7 +189,18 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         const vm = new Vm({ intl: false });
         same(vm.eval('typeof Intl + typeof Temporal + "b".localeCompare("a")'), 'undefinedundefined1');
         await broken(() => vm.eval('new Date(0).toLocaleString()'), { name: 'TypeError', message: /this host has no Intl/ });
-        same(new Vm({ intl: () => { throw new Error('nothing needs it') } }).eval('"b".localeCompare("a")'), 1);
+        const alone = new Vm({ intl: () => { throw new Error('nothing needs it') } });
+        same(alone.eval('"b".localeCompare("a")'), 1);
+        // As a sandbox does that freezes everything a script can reach.
+        same(alone.eval(`const seen = new Set(), todo = [Intl, Temporal];
+            for (const value of todo) if (Object(value) === value && !seen.has(value)) {
+                seen.add(value);
+                todo.push(Object.getPrototypeOf(value), ...Object.values(Object.getOwnPropertyDescriptors(value)).flatMap(d => [d.value, d.get, d.set]));
+                Object.freeze(value);
+            }
+            [typeof Intl, Object.isFrozen(Temporal.PlainDate.prototype.with), seen.size > 250].join()`), 'object,true,true');
+        const { cause } = await (async () => alone.eval('new Intl.NumberFormat("de")'))().catch(error => error);
+        same([cause.message, cause.cause.message], ['intl.wasm could not be loaded', 'nothing needs it']);
     },
 
     async 'vm: the web globals are there on request'() {

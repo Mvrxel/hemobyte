@@ -16,8 +16,9 @@ from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 
-# The functions that lead from the engine to the second part, by a pattern over their whole name.
-LATE = re.compile(r"""blood\$hb_hb\.(
+# The functions that lead from the engine to the second part, by a pattern over their whole name. Those that install Intl and
+# Temporal stay, so that a script can look at the objects or freeze them all and does not load the second part.
+LATE = re.compile(r"""blood\$hb_hb\.(?!\w*_install[\$_])(
     temporal_\w* | intl_\w* | dtf_\w* | IntlTag\.\w* | Vm\.(intl_\w* | temporal_\w* | number_locale_\w*)
 )(\$|$)""", re.X)
 CALLS = set(re.findall(r'\b(?:hb|blood)_\w+', ''.join(path.read_text() for path in Path(__file__).parents[1].glob('wasm/src/*.js'))))

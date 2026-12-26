@@ -14,14 +14,15 @@
 - **Calls that go through built-in functions nest deeper.** In the npm package a `map` in the callback of a `map` reaches 300 levels instead of 32.
 - **Builds without `Intl` and `Temporal`** for scripts that need neither. In the npm package `intl: false` does without `intl.wasm`. In a Blood program, [one function of the host](examples/embed/README.md#leave-out-intl-and-temporal) leaves out the code and the tables. `tools/intl_subset.py none` exports sources for a command line program of 4.0 MB or a C library of 4.1 MB.
 - **`localeCompare` of ASCII text needs no tables**, so the npm package sorts names and dates without loading `intl.wasm`.
+- **A `Vm` loads `intl.wasm` only when a script calls something in it.** `typeof Intl` or freezing all built-ins does not.
 
 ### Smaller
 
 | | 0.1.0 | 0.1.5 | without `Intl` |
 |---|---:|---:|---:|
-| `hemobyte.wasm` | 3.87 MB | 3.28 MB | 3.28 MB |
-| `intl.wasm` | 9.96 MB | 9.57 MB | |
-| both with gzip | 4.23 MB | 3.62 MB | 1.27 MB |
+| `hemobyte.wasm` | 3.87 MB | 3.31 MB | 3.31 MB |
+| `intl.wasm` | 9.96 MB | 9.54 MB | |
+| both with gzip | 4.23 MB | 3.61 MB | 1.28 MB |
 | Command line program, `--lto full` | 14.54 MB | 13.46 MB | 4.03 MB |
 | C library | 13.92 MB | 13.78 MB | 4.07 MB |
 
