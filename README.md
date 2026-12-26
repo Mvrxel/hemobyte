@@ -1,19 +1,31 @@
-<p align="center"><img src="docs/images/hemobyte.gif" width="100%" alt="hemobyte"></p>
+<p align="center"><img src="docs/images/hemobyte.gif" width="440" alt="hemobyte"></p>
 
 <h3 align="center">An embeddable JavaScript engine, written in <a href="https://blood-lang.org">Blood</a></h3>
 
-<p align="center">It runs scripts with your functions as tools, inside step, memory and time budgets.<br>It has a bytecode interpreter and an optional compiler to x86-64 machine code.</p>
+<p align="center">Give an agent a few tools and a budget. Inspect its proposed writes before they run.<br>If its script fails, a checkpoint lets the fix reuse completed writes.</p>
 
 <p align="center">
-  <a href="#limits">Limits</a> &nbsp;·&nbsp;
-  <a href="#how-the-engine-works">Internals</a> &nbsp;·&nbsp;
-  <a href="#conformance">Conformance</a> &nbsp;·&nbsp;
-  <a href="#performance">Performance</a> &nbsp;·&nbsp;
+  <a href="docs/README.md">Documentation</a> &nbsp;·&nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="#fix-and-resume">Fix and resume</a> &nbsp;·&nbsp;
+  <a href="#limits">Limits</a> &nbsp;·&nbsp;
+  <a href="#performance">Performance</a> &nbsp;·&nbsp;
   <a href="#build">Build</a>
 </p>
 
-<br>
+## Quick start
+
+**0.1 preview, from source.** After [setting up the build tools](#build), run this from the repository root with Node 22+:
+
+```sh
+cd wasm && npm run build && node examples/resume.mjs
+```
+
+Watch a script refund two mock orders and fail on its last line. The corrected script sends only the third refund. A separate dry run shows how to approve one refund and leave the other waiting. [Walk through the code](docs/refunds.md).
+
+## Embed the engine
+
+The TypeScript package runs in Node and Cloudflare Workers. Until it is on npm, run this example inside the built `wasm/` package or [install a local tarball](docs/quickstart.md#use-the-package-in-another-project).
 
 ```ts
 import { Sandbox } from "hemobyte"
@@ -30,15 +42,17 @@ const total = await sandbox.run(`
 console.log(total)   // 42
 ```
 
-> [!NOTE]
-> The TypeScript package for Node and Cloudflare Workers is not on npm yet. You can [build it from this repository](wasm/README.md). The hosts below work today.
+> [!IMPORTANT]
+> VM budgets don't isolate a process. [Run hostile code separately](examples/supervised/README.md). The CLI can read files. Keep checkpoints and saved sessions private and under host control: they contain tool data and can authorize writes.
 
 <details>
 <summary><b>Python</b></summary>
 
+Build the [shared library](#build) first. Run this with Python 3.11+ from the repository root.
+
 ```python
 import asyncio
-from sandbox import Sandbox   # examples/c_host/sandbox.py
+from examples.c_host.sandbox import Sandbox
 
 prices = {"bolt": 3.5, "nut": 1.25}
 box = Sandbox("build/libhemobyte.so", steps=1_000_000)
@@ -165,11 +179,11 @@ The engine asks the host whether to stop at least every 1,024 steps. Long built-
 
 ## Fix and resume
 
-**Every run can be fixed and resumed. No setup, no double writes.**
-
-A script fails halfway, and the model corrects it. The corrected script runs from the top, but every tool call that was made returns its recorded answer instead of running again:
+**Resume only with a checkpoint.** The corrected script runs from the top. For matching writes it receives the recorded answer instead of sending the write again:
 
 ```ts
+import { ScriptError } from "hemobyte"
+
 const tools = {
   listOrders: { read: true, run: (query: { team: string }) => db.orders(query) },
   refund: (order: { id: number; cents: number }) => bank.refund(order),
@@ -178,6 +192,7 @@ const tools = {
 try {
   return await sandbox.run(script, { tools })
 } catch (error) {
+  if (!(error instanceof ScriptError) || error.code !== "script" || !error.checkpoint) throw error
   const corrected = await askModel(error.message)
   return await sandbox.run(corrected, { tools, checkpoint: error.checkpoint })
 }
@@ -188,7 +203,7 @@ try {
 - **A changed write.** If the corrected script leaves out or changes a write that was made, it stops with `different_write` before it sends any other write, unless your app allows it.
 - **Approval.** A tool with `approve: true` pauses the run until a person has agreed to exactly that call.
 
-The record cannot tell what happened inside your tool. If the time runs out after a tool acted but before it answered, the next run stops with `unknown_write` until your app says whether the write went through. The record is in memory, so pass a `store` if it has to survive a crash of your process.
+Above the default **8 MiB** record limit a run can fail with `warning` and no checkpoint. Starting over can repeat payments. Check what went through first. An unanswered write in a checkpoint stops replay with `unknown_write` until you resolve it. For payments, use a durable `store` and a stable idempotency key per refund at the provider. With a `store`, resume from your saved record instead of `error.checkpoint`.
 
 ### See what a script would do first
 
@@ -233,7 +248,7 @@ await sandbox.run("const users: User[] = await search({ team: 'east' }); return 
 
 **The parser skips the types and runs the rest. It does not check them.** Errors keep the line and column of the source as written. `enum`, a `namespace` with values and parameter properties are refused with an error that says what to write instead. The option is off by default. [TypeScript](wasm/README.md#run-typescript) · [Python and C](examples/c_host/README.md#run-typescript)
 
-The names in the APIs for checkpoints, plans, sessions and TypeScript are not settled.
+The APIs for checkpoints, plans, sessions and TypeScript are experimental. [Compatibility and upgrade notes](CHANGELOG.md).
 
 ## How the engine works
 
@@ -307,6 +322,7 @@ python3 tools/release.py
 ## Command line
 
 ```sh
+build/hemobyte --version              # hemobyte 0.1.0
 build/hemobyte                         # prompt, as in qjs; \h lists its commands
 build/hemobyte script.js one two       # script or module, with arguments in scriptArgs
 build/hemobyte -e 'print(6 * 7)'       # inline code
@@ -317,10 +333,12 @@ The shell takes the options of `qjs` except memory tracing and source stripping.
 
 ## Development
 
+We accept [bug fixes only](CONTRIBUTING.md) during the preview. See the [documentation index](docs/README.md) and [website build instructions](site/README.md).
+
 ```sh
 blood test --release                                    # engine and host tests
 tools/references.sh quickjs quickjs-ng test262          # fetch and build what the next two need
-python3 tools/conformance.py --engine build/hemobyte    # smoke suite; append test262 for the full run
+python3 tools/conformance.py --engine build/hemobyte harness annexB
 python3 tools/differential.py --engine build/hemobyte   # compare output with QuickJS
 ```
 

@@ -13,16 +13,14 @@ const sandbox = new Sandbox();
 
 console.log('A script with a mistake in its last line:');
 const refundAll = 'for (const { id, cents } of await listOrders()) await refund({ id, cents });\n';
-let checkpoint;
 try {
     await sandbox.run(refundAll + 'return orders.length', { tools });
 } catch (error) {
-    if (!(error instanceof ScriptError)) throw error;
+    if (!(error instanceof ScriptError) || error.code !== 'script' || !error.checkpoint) throw error;
     console.log(`  line ${error.line}: ${error.message}`);
-    ({ checkpoint } = error);
+    console.log('The corrected script, with one more refund:');
+    await sandbox.run(refundAll + 'await refund({ id: 19, cents: 100 })', { tools, checkpoint: error.checkpoint });
 }
-console.log('The corrected script, with one more refund:');
-await sandbox.run(refundAll + 'await refund({ id: 19, cents: 100 })', { tools, checkpoint });
 
 console.log('The plan of another script:');
 const plan = await sandbox.plan(refundAll, { tools });

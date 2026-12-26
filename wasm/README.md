@@ -42,7 +42,7 @@ A run that ends early does not stop its tools. Pass them the same `signal` if th
 
 ## Fix a script and continue
 
-**Every run can be fixed and resumed. There is nothing to set up, and no write happens twice.** A script that a model wrote can fail after half of its work. The error then has a `checkpoint`, and the corrected script goes on from there:
+**Resume only when you have the record.** A script can fail after it has already refunded orders. The corrected script needs the `checkpoint` to recognize those refunds:
 
 ```js
 const tools = {
@@ -56,13 +56,15 @@ try {
         return orders.lenght.toString();
     `, { input, tools });
 } catch (error) {
-    // A TypeError on line 4, after all refunds were made.
+    if (!(error instanceof ScriptError) || error.code !== 'script' || !error.checkpoint) throw error;
     const corrected = await askModel(error.message);
     await sandbox.run(corrected, { input, tools, checkpoint: error.checkpoint });
 }
 ```
 
-**The second run starts at the top, and every call that was made returns its recorded answer.** Only new calls reach your tools. `Date.now()` and `Math.random()` repeat too, so the arguments come out the same.
+The second run starts at the top. Matching refunds return their recorded answers. Reads can run again if the writes before them change. `Date.now()` and `Math.random()` repeat too, so the arguments come out the same.
+
+**An absent checkpoint starts a new run.** Above the default 8 MiB record limit you get `error.warning` instead. Stop and check the provider's records before retrying. For payments, use a durable `store` and give the provider a stable idempotency key per logical refund, chosen by the host.
 
 **Mark what only looks something up with `read: true`.** Every other tool counts as a write. `read` can be a function of the arguments, for a tool that does both: `read: ({ method }) => method === 'GET'`.
 
@@ -71,6 +73,7 @@ try {
 `error.pending` lists the calls that need you, as `{ id, tool, args, reason }`. The reason is `unknown` for a write that was sent but never answered, because time ran out or your tool threw something other than a `ToolError`. It is `approval` for a call of a tool with `approve: true`, which waits for a person. `approve` can be a function of the arguments too. Decide about each call in the next run:
 
 ```js
+if (!error.checkpoint) throw error;
 await sandbox.run(script, {
     input, tools, checkpoint: error.checkpoint,
     approve: ['3-09b840c0'],                                   // send this call
@@ -98,7 +101,7 @@ const value = await sandbox.run(script, { input, tools, store: text => { checkpo
 A report can take hours and a delivery days. **A tool that has no answer yet throws a `Pause`, and the run ends until there is one:**
 
 ```js
-import { Pause, Sandbox } from 'hemobyte';
+import { Pause, Sandbox, ScriptError } from 'hemobyte';
 
 const tools = {
     search,
@@ -111,12 +114,14 @@ const tools = {
 try {
     return await sandbox.run(script, { input, tools });
 } catch (error) {
-    if (error.code !== 'paused') throw error;
+    if (!(error instanceof ScriptError) || error.code !== 'paused' || !error.checkpoint) throw error;
     await db.put(runId, error.checkpoint);
 }
 
 // Later, also in another process or Worker:
-return await sandbox.run(script, { input, tools, checkpoint: await db.get(runId) });
+const checkpoint = await db.get(runId);
+if (!checkpoint) throw new Error('Missing run record');
+return await sandbox.run(script, { input, tools, checkpoint });
 ```
 
 **The next run makes the paused calls again, with the same arguments. All others return their recorded answers.** The first run waits for its other calls before it ends, so none is lost or made twice. A run can pause any number of times. A script that returns without awaiting the paused call does not pause.
@@ -225,9 +230,10 @@ A cell ends when all its tool calls are answered, so a call without `await` leav
 
 One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed` and `store`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
 
-**A corrected cell sends no write twice.** The error of a cell has a `checkpoint` like that of a run, and the next cell can go on from it. So can one that a tool paused with a `Pause`:
+**A corrected cell can reuse recorded writes.** Check for the record just as you would for a standalone script:
 
 ```js
+if (!(error instanceof ScriptError) || !['script', 'paused'].includes(error.code) || !error.checkpoint) throw error;
 await session.run(corrected, { checkpoint: error.checkpoint });
 ```
 
@@ -315,7 +321,7 @@ Decorators on parameters and JSX do not work either. Text that a script passes t
 
 ## Languages, time zones and currencies
 
-**`Intl`, `Temporal` and the locale methods work in every language and time zone, and a script does nothing special for them.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`.
+**`Intl`, `Temporal` and the locale methods load automatically.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`. Coverage varies by API: `Intl.DisplayNames` has English and French names. For example, a region lookup for `DE` in Polish can return the code `DE` instead of `Niemcy`.
 
 **Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** Loading does not depend on names in the script. The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. `localeCompare` and `toLocaleString` need it even without arguments. It then serves all later runs of the instance.
 

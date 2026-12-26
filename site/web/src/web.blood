@@ -1,0 +1,102 @@
+/// hemobyte for a web page: a VM behind a handle, for one browser worker.
+namespace web
+
+priv struct Session { vm: hb.Vm, frame: Option<hb.PreparedScript> = .None, out: Vec<u8> = [], value: Vec<u8> = [], used: u64 = 0 }
+priv const VMS: std.hot.BoxKey<Vec<Session>> = std.hot.box_key<Vec<Session>>()
+
+priv struct Text { bytes: Vec<u8> }
+priv service Output { fn take() -> Vec<u8> }
+priv layer Page: hb.Host, Output {
+    let state: std.sync.Mutex<Text> = std.sync.Mutex.new(Text { bytes: [] })
+
+    fn now_ms() -> f64 { 0.0 }
+    fn seed() -> u64 { 1u64 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("no host functions") }
+    fn write(_stream: u8, bytes: [u8]) { state.with { mut o => for b in bytes { if o.bytes.len() < 1_000_000u64 { o.bytes.push(b) } } } }
+    fn take() -> Vec<u8> { state.with { mut o => std.mem.replace(mut o.bytes, []) } }
+}
+
+priv fn lend<R>(handle: u64, f: (mut Session) -> R) -> Option<R> {
+    match std.hot.try_box_lease<Vec<Session>>(handle, VMS) {
+        .Claimed(pair) => {
+            let (lease, one) = move pair
+            let result = f(mut one[0])
+            std.hot.box_restore(move lease, move one)
+            .Some(move result)
+        }
+        .Invalid | .Busy => .None
+    }
+}
+
+/// A fresh VM. `steps` is the budget of each run, `memory` a number of bytes.
+@export("hbw_open") pub fn open(steps: f64, memory: f64) -> u64 {
+    let vm = hb.Vm.new(hb.Limits { steps: steps.to_u64(), memory_bytes: memory.to_u64() })
+    match std.hot.try_box_new<Vec<Session>>([move Session { vm: move vm }]) { .Ok(h) => h, .Err(_) => 0u64 }
+}
+
+/// 0 when the script completed, 1 when it threw or was stopped, 9 for a bad handle.
+@export("hbw_eval") pub fn eval(handle: u64, source: [u8]) -> u32 {
+    let code = lend(handle) { mut s => eval_in(mut s, source) }
+    code ?? 9u32
+}
+
+priv fn eval_in(mut s: Session, source: [u8]) -> u32 {
+    provide { Page } {
+        s.frame = .None
+        let code = try {
+            let v = s.vm.eval(source.to_vec(), "page.js", false)?
+            s.used = s.vm.limits.steps - s.vm.fuel
+            s.vm.run_jobs()?
+            s.value = std.bytes.of_str(s.vm.inspect(v))
+            0u32
+        } catch {
+            e => { s.used = s.vm.limits.steps - s.vm.fuel; s.value = std.bytes.of_str(s.vm.describe(e)); 1u32 }
+        }
+        s.out = Output.take()
+        code
+    }
+}
+
+/// Calls the script's `frame(t)`, which returns a Uint8Array, and copies that into `pixels`.
+@export("hbw_frame") pub fn frame(handle: u64, t: f64, mut pixels: [u8]) -> u32 {
+    let code = lend(handle) { mut s => frame_in(mut s, t, mut pixels) }
+    code ?? 9u32
+}
+
+priv fn frame_in(mut s: Session, t: f64, mut pixels: [u8]) -> u32 {
+    provide { Page } {
+        let code = try {
+            s.vm.global("time", hb.Value.num(t))?
+            if s.frame is .None { s.frame = .Some(s.vm.prepare(b"frame(time)", "page.js")?) }
+            let .Some(script) = s.frame else { return 9u32 }
+            let v = s.vm.run_prepared(script)?
+            let bytes = s.vm.snapshot_bytes(v, pixels.len())?
+            for i in 0..std.num.min(bytes.len(), pixels.len()) { pixels[i] = bytes[i] }
+            0u32
+        } catch {
+            hb.HandleError.WrongVm | hb.HandleError.Released => 9u32
+            hb.Stop.Throw(v) => { s.value = std.bytes.of_str(s.vm.describe(.Thrown(v))); 1u32 }
+            hb.Stop.Halt(h) => { s.value = std.bytes.of_str(s.vm.describe(.Halted(h))); 1u32 }
+            e => { s.value = std.bytes.of_str(s.vm.describe(e)); 1u32 }
+        }
+        s.used = s.vm.limits.steps - s.vm.fuel
+        code
+    }
+}
+
+/// What the last run printed (0) or its value or error (1). Returns the full length and copies what fits.
+@export("hbw_read") pub fn read(handle: u64, which: u32, mut into: [u8]) -> u32 {
+    let n = lend(handle) { mut s =>
+        let from = if which == 0u32 { s.out.clone() } else { s.value.clone() }
+        for i in 0..std.num.min(from.len(), into.len()) { into[i] = from[i] }
+        from.len().to_u32()
+    }
+    n ?? 0u32
+}
+
+@export("hbw_steps") pub fn steps(handle: u64) -> f64 { (lend(handle) { mut s => s.used } ?? 0u64).to_f64() }
+
+@export("hbw_close") pub fn close(handle: u64) { let _ = std.hot.try_box_into_inner<Vec<Session>>(handle) }
+
+@export("hbw_memory") pub fn memory(handle: u64) -> f64 { (lend(handle) { mut s => s.vm.heap.bytes } ?? 0u64).to_f64() }

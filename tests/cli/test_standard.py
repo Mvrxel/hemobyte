@@ -1,4 +1,5 @@
 """Run the CLI's std module through real script, module and job entry points."""
+import json
 import re
 import subprocess
 import tempfile
@@ -23,6 +24,10 @@ class StandardModule(unittest.TestCase):
             with self.subTest(engine=exe.name):
                 p = subprocess.run([exe, *args], cwd=self.cwd, capture_output=True, timeout=10)
                 self.assertEqual((p.returncode, p.stdout, p.stderr), (code, expected, err.encode()))
+
+    def test_hemobyte_version(self):
+        package = json.loads((BUILD.parent / 'wasm/package.json').read_text())
+        self.check('--version', out=f"hemobyte {package['version']}\n")
 
     def test_yt_dlp_takes_it_for_a_qjs_command_line(self):
         # The pattern, the flags and the rules of yt-dlp 2026.12.12: it looks only at the start of the help, and any other

@@ -1,6 +1,8 @@
 # Continue a run from its record
 
-A script fails on line 12, after it has refunded two orders. You fix the script, but running it again would refund them twice. **Every run therefore keeps a record of its calls, and a failed run hands it out as a checkpoint.** The corrected script starts at the top, gets the recorded answers of the calls that were made, and sends only what is new.
+A script fails on line 12 after refunding two orders. Running it again from scratch could refund them twice. **With a checkpoint**, the corrected script starts at the top and reuses the recorded answers for those refunds.
+
+Check for a checkpoint before retrying. The default in-memory record can run out of space at 8 MiB. With a `store`, the host owns the record instead. If you lose it, check the provider's records before you issue another write. For payments, the host should pass a stable idempotency key for each logical refund to the provider, even across process restarts.
 
 There is nothing to switch on. The [npm package](../wasm/README.md#fix-a-script-and-continue), the [C library](../examples/c_host/README.md#continue-a-run-from-its-record) and [sandbox.py](../examples/c_host/sandbox.py) follow the same rules and read each other's checkpoints. [record.blood](../examples/c_host/src/record.blood) implements the rules and [log.blood](../examples/c_host/src/log.blood) the text.
 

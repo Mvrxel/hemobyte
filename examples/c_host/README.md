@@ -43,10 +43,10 @@ Call it before or after you read the `Failed` event, until you release the run. 
 
 ## Run a script from Python
 
-[`sandbox.py`](sandbox.py) wraps the library with `ctypes` and needs nothing else. A script is the body of an async function, as a model writes it. Tools are Python functions, async or not:
+[`sandbox.py`](sandbox.py) wraps the library with `ctypes` and needs only Python 3.11+ and the shared library above. From the repository root, inside an async function, you can supply synchronous or async tools:
 
 ```python
-from sandbox import Sandbox, ScriptError, ToolError
+from examples.c_host.sandbox import Sandbox, ScriptError, ToolError
 
 box = Sandbox('build/libhemobyte.so', steps=10_000_000, max_calls=100, pending_calls=20)
 try:
@@ -57,7 +57,7 @@ except ScriptError as e:
 
 `e.kind` and `e.suggestions` hold what `hb_failure` returns. The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run with a `ScriptError` whose `code` is `host` and whose `__cause__` is that exception, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output. Scripts see the current time unless you pass `epoch_ms`, and other random numbers in each run unless you pass `seed`.
 
-The error of a failed run has a `checkpoint`. Pass it to `run` with the corrected script, and [no write happens twice](#continue-a-run-from-its-record). Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person. `box.plan` does a dry run, and `before` and `after` see each call of a tool.
+If `e.code == 'script'` and `e.checkpoint` is present, pass it to `run` with the corrected script to [reuse recorded writes](#continue-a-run-from-its-record). Without a record, stop and check which writes took effect. Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person. `box.plan` does a dry run, and `before` and `after` see each call of a tool.
 
 Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
 
@@ -225,9 +225,10 @@ A run that fails halfway may already have written something. Every run records i
 const char tools[] = "[{\"name\":\"find\",\"read\":true},\"refund\",{\"name\":\"pay\",\"approve\":true}]";
 uint64_t run = hb_start_profile_with_context(source, len, input, input_len, tools, tools_len, &profile, &context);
 /* ... hb_next and hb_reply as usual, until the run has failed ... */
-context.checkpoint_len = hb_checkpoint(run, buffer, sizeof buffer);   /* larger than the buffer: nothing was copied */
-context.checkpoint = buffer;
+context.checkpoint_len = hb_checkpoint(run, buffer, sizeof buffer);
 hb_release(run);
+if (!context.checkpoint_len || context.checkpoint_len > sizeof buffer) return 1;  /* nothing was copied */
+context.checkpoint = buffer;
 run = hb_start_profile_with_context(fixed, fixed_len, input, input_len, tools, tools_len, &profile, &context);
 ```
 
