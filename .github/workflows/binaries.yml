@@ -1,0 +1,178 @@
+name: Release CLI binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Build the archives or publish a GitHub pre-release
+        type: choice
+        options: [preview, publish]
+        default: preview
+        required: true
+      version:
+        description: Confirm the version without v (leave blank for preview)
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-cli
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    if: >-
+      github.repository == 'Mvrxel/hemobyte' && github.repository_id == '1510272936' &&
+      github.ref == 'refs/heads/main' && github.actor_id == '29154350' &&
+      github.triggering_actor == 'Mvrxel' && github.run_attempt == '1'
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm the version and reject an existing tag
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+          CONFIRM: ${{ inputs.version }}
+        run: |
+          version=$(jq -er .version wasm/package.json)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ $TARGET == publish ]]; then
+            if [[ $CONFIRM != "$version" ]]; then
+              echo "::error::Confirm version $version to publish."
+              exit 1
+            fi
+            refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq '.[].ref')
+            if grep -Fxq "refs/tags/v$version" <<< "$refs"; then
+              echo "::error::Tag v$version already exists. Choose preview or bump the version."
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build and test on Apple silicon
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+        run: |
+          test "$(uname -m)" = arm64
+          tools="$RUNNER_TEMP/blood"
+          mkdir -p "$tools" build
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz -o "$tools/blood.tar.gz"
+          echo "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  $tools/blood.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$tools/blood.tar.gz" -C "$tools"
+          MACOSX_DEPLOYMENT_TARGET=15.0 "$tools/blood" build --release --lto full shell.main -o build/hemobyte
+          codesign --verify --strict build/hemobyte
+          test "$(otool -l build/hemobyte | awk '$1 == "minos" {print $2}')" = 15.0
+          python3 -m unittest discover -s tests/cli -k test_hemobyte_version -k test_memory_budget -k test_typescript -k test_module_or_script -k test_timers
+          (cd build && shasum -a 256 hemobyte > hemobyte.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: |
+            build/hemobyte
+            build/hemobyte.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  check:
+    needs: macos
+    if: inputs.target == 'publish' && github.run_attempt == '1'
+    uses: ./.github/workflows/check.yml
+
+  bundle:
+    needs: macos
+    if: github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13
+      # Profile training runs setarch -R to keep the allocator's addresses stable.
+      options: --security-opt seccomp=unconfined
+    timeout-minutes: 30
+    steps:
+      - name: Prepare Debian and the ARM64 cross toolchain
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git sudo tzdata util-linux gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          .agents/setup
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-arm64
+          path: build/macos-arm64
+      - name: Build Linux binaries, test the extracted CLIs and generate SHA256SUMS
+        run: bash tools/binaries.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: build/binaries/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [macos, bundle, check]
+    if: inputs.target == 'publish' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.macos.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+      - name: Tag the tested commit and publish all four archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=("hemobyte-$VERSION-"{linux-arm64,linux-x64-v2,macos-arm64}.tar.gz "hemobyte-jit-$VERSION-linux-x64-v3.tar.gz")
+          sha256sum "${files[@]}" | diff -u SHA256SUMS -
+          tag=v$VERSION
+          repo=repos/$GITHUB_REPOSITORY
+          if [[ $(gh api "$repo/git/ref/heads/main" --jq .object.sha) != "$GITHUB_SHA" ]]; then
+            echo '::error::main changed during the build. Start a new run on the latest commit.'
+            exit 1
+          fi
+          releases=$(gh api --paginate "$repo/releases" --jq '.[].tag_name')
+          if grep -Fxq "$tag" <<< "$releases"; then
+            echo "::error::A draft or release already exists for $tag. Inspect it before proceeding."
+            exit 1
+          fi
+          # Create, never update: a concurrent tag must stop publication.
+          gh api -X POST "$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
+          gh release create "$tag" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "hemobyte $VERSION preview" --generate-notes --notes-file - "${files[@]}" SHA256SUMS <<'NOTES'
+          Run JavaScript from your terminal without Node.js, Python or Blood.
+
+          | Archive | Requirements |
+          | --- | --- |
+          | `linux-x64-v2` | Intel or AMD, x86-64-v2, glibc 2.36+ |
+          | `linux-arm64` | AArch64, glibc 2.34+ |
+          | `macos-arm64` | Apple silicon, macOS 15+. Not notarized by Apple. |
+          | `hemobyte-jit` | Linux x86-64-v3, glibc 2.36+ |
+
+          Download one archive and `SHA256SUMS` below. [Verify and run the CLI](https://hemobyte.dev/docs/quickstart/#command-line).
+          NOTES
+      - name: Compare anonymous downloads with the tested files
+        run: |
+          for file in *.tar.gz SHA256SUMS; do
+            curl -fsSL --retry 4 --retry-all-errors --max-time 30 \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$file" -o "$RUNNER_TEMP/$file"
+            cmp "$file" "$RUNNER_TEMP/$file"
+          done
