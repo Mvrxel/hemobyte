@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.1.5 preview
+## 0.1.5 preview (2026-12-26)
 
 **This release lets a coding agent such as pi run its code mode on hemobyte without building an engine of its own.** The experimental [port of pi](https://github.com/Mvrxel/pi-hemobyte) passes all 311 of its code mode tests on the npm package.
 

@@ -73,14 +73,14 @@ Next, [approve a refund and repair a broken script](refunds.md).
 
 ## Command line
 
-[Download the CLI for Linux or macOS](https://hemobyte.dev/#downloads) and [SHA256SUMS](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/SHA256SUMS) into the same directory. You don't need Node.js, Python or Blood.
+[Download the CLI for Linux or macOS](https://hemobyte.dev/#downloads) and [SHA256SUMS](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.5/SHA256SUMS) into the same directory. You don't need Node.js, Python or Blood.
 
 Open a terminal in that directory. Set `archive` to the filename you downloaded. This example uses the Linux x64 interpreter.
 
 On macOS, replace `sha256sum -c -` with `shasum -a 256 -c -`. The build isn't notarized by Apple, so macOS may block the first launch.
 
 ```sh
-archive=hemobyte-0.1.0-linux-x64-v2.tar.gz
+archive=hemobyte-0.1.5-linux-x64-v2.tar.gz
 grep -F "  $archive" SHA256SUMS | sha256sum -c - &&
 tar -xzf "$archive" &&
 cd "${archive%.tar.gz}"

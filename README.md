@@ -346,23 +346,23 @@ We tuned hemobyte on the 84 benchmarks above. On 28 separate benchmarks, the int
 
 ## Download the CLI
 
-The [v0.1.0 preview](https://github.com/Mvrxel/hemobyte/releases/tag/v0.1.0) runs without Node.js, Python or Blood. On Linux x64, start with the interpreter unless you want to try the [JIT](docs/native-tier.md).
+The [v0.1.5 preview](https://github.com/Mvrxel/hemobyte/releases/tag/v0.1.5) runs without Node.js, Python or Blood. On Linux x64, start with the interpreter unless you want to try the [JIT](docs/native-tier.md).
 
 | Download (.tar.gz) | Requirements |
 | --- | --- |
-| [Linux x64](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/hemobyte-0.1.0-linux-x64-v2.tar.gz) | x86-64-v2 · glibc 2.36+ |
-| [Linux ARM64](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/hemobyte-0.1.0-linux-arm64.tar.gz) | AArch64 · glibc 2.34+ |
-| [macOS](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/hemobyte-0.1.0-macos-arm64.tar.gz) | Apple silicon · macOS 15+ |
-| [Linux x64 + JIT](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/hemobyte-jit-0.1.0-linux-x64-v3.tar.gz) | x86-64-v3 · glibc 2.36+ |
+| [Linux x64](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.5/hemobyte-0.1.5-linux-x64-v2.tar.gz) | x86-64-v2 · glibc 2.36+ |
+| [Linux ARM64](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.5/hemobyte-0.1.5-linux-arm64.tar.gz) | AArch64 · glibc 2.34+ |
+| [macOS](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.5/hemobyte-0.1.5-macos-arm64.tar.gz) | Apple silicon · macOS 15+ |
+| [Linux x64 + JIT](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.5/hemobyte-jit-0.1.5-linux-x64-v3.tar.gz) | x86-64-v3 · glibc 2.36+ |
 
-[Verify the archive](docs/quickstart.md#command-line) against [SHA256SUMS](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/SHA256SUMS), then extract it. The macOS build isn't notarized by Apple.
+[Verify the archive](docs/quickstart.md#command-line) against [SHA256SUMS](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.5/SHA256SUMS), then extract it. The macOS build isn't notarized by Apple.
 
 ## Command line
 
 Run these commands in the extracted directory. For the JIT build, use `./hemobyte-jit` instead.
 
 ```sh
-./hemobyte --version              # hemobyte 0.1.0
+./hemobyte --version              # hemobyte 0.1.5
 ./hemobyte                         # prompt, as in qjs; \h lists its commands
 ./hemobyte script.js one two       # script or module, with arguments in scriptArgs
 ./hemobyte -e 'print(6 * 7)'       # inline code
