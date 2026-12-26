@@ -7,8 +7,9 @@ pub struct DateFields {
     year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, millisecond: i32, weekday: i32
 }
 
+const DATE_LIMIT: f64 = 8640000000000000.0
 pub fn time_clip(t: f64) -> f64 {
-    if t.abs() <= 8640000000000000.0 { t.trunc() + 0.0 } else { std.f64.NAN }
+    if t.abs() <= DATE_LIMIT { t.trunc() + 0.0 } else { std.f64.NAN }
 }
 
 /// Normalize the month before narrowing the year: large inputs can cancel out.
@@ -40,7 +41,8 @@ pub fn make_date(day: f64, time: f64) -> f64 {
 }
 
 /// Date.UTC after JS argument coercion. Only numeric construction maps years 0..99 to 1900..1999.
-pub fn date_utc(args: [f64]) -> f64 {
+pub fn date_utc(args: [f64]) -> f64 { time_clip(date_of_parts(args)) }
+fn date_of_parts(args: [f64]) -> f64 {
     if args.len() == 0 { return std.f64.NAN }
     let fields: [f64; 7] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
     for i in 0..std.num.min(args.len(), 7) { fields[i] = args[i] }
@@ -48,13 +50,14 @@ pub fn date_utc(args: [f64]) -> f64 {
     if year >= 0.0 && year < 100.0 { year += 1900.0 }
     let day = make_day(year, fields[1], fields[2])
     let time = make_time(fields[3], fields[4], fields[5], fields[6])
-    time_clip(make_date(day, time))
+    make_date(day, time)
 }
 
-pub fn date_fields(t: f64) -> Option<DateFields> {
-    let clipped = time_clip(t)
-    if clipped.is_nan() { return .None }
-    let ms = clipped.to_i64()
+pub fn date_fields(t: f64) -> Option<DateFields> { if t.abs() <= DATE_LIMIT { local_fields(t) } else { .None } }
+/// The same for a local time, which can be a day outside of the range that a Date has.
+fn local_fields(t: f64) -> Option<DateFields> {
+    if !(t.abs() <= DATE_LIMIT + 86400000.0) { return .None }
+    let ms = t.trunc().to_i64()
     let days = ms.div_floor(86400000)
     let within = ms.rem_floor(86400000).to_i32()
     let civil = std.time.civil_from_days(days)
@@ -103,7 +106,8 @@ priv fn iso_milliseconds(t: Text, mut i: u64) -> Option<i32> {
     if i == start { .None } else { .Some(ms) }
 }
 
-priv fn parse_iso(t: Text) -> Option<f64> {
+/// The time as in UTC, and whether the text has a time of day without a zone, which then is local and not yet clipped.
+priv fn parse_iso(t: Text) -> Option<(f64, bool)> {
     let i: u64 = 0
     let negative = iso_take(t, mut i, '-')
     let expanded = negative || iso_take(t, mut i, '+')
@@ -126,7 +130,8 @@ priv fn parse_iso(t: Text) -> Option<f64> {
     let minute: i32 = 0
     let second: i32 = 0
     let ms: i32 = 0
-    if iso_take(t, mut i, 'T') {
+    let local = iso_take(t, mut i, 'T')
+    if local {
         hour = iso_digits(t, mut i, 2)?
         if !iso_take(t, mut i, ':') { return .None }
         minute = iso_digits(t, mut i, 2)?
@@ -149,18 +154,18 @@ priv fn parse_iso(t: Text) -> Option<f64> {
         if h > 23 || m > 59 { return .None }
         offset = h * 60 + m
         if sign == '-' { offset = -offset }
-    } else {
-        let _ = iso_take(t, mut i, 'Z')
-    }
+        local = false
+    } else if iso_take(t, mut i, 'Z') { local = false }
     if iso_char(t, i) != 0 { return .None }
     let days = make_day(year.to_f64(), (month - 1).to_f64(), day.to_f64())
     let time = make_time(hour.to_f64(), minute.to_f64(), second.to_f64(), ms.to_f64())
+    let t = make_date(days, time)
     // Bellard 6daaa0f clips before subtracting the offset, even at the range endpoints.
-    .Some(time_clip(make_date(days, time)) - offset.to_f64() * 60000.0)
+    .Some((if local { t } else { time_clip(t) - offset.to_f64() * 60000.0 }, local))
 }
 
 /// ISO branch of Date.parse with UTC as the local zone. Date construction must clip again.
-pub fn date_parse_iso(t: Text) -> f64 { parse_iso(t) ?? std.f64.NAN }
+pub fn date_parse_iso(t: Text) -> f64 { if parse_iso(t) is .Some(read) { read.0 } else { std.f64.NAN } }
 
 priv fn push_iso_digits(mut out: Vec<u8>, n: i32, scale: i32) {
     let place = scale
@@ -172,7 +177,7 @@ priv fn push_iso_digits(mut out: Vec<u8>, n: i32, scale: i32) {
 
 /// None means toISOString must throw RangeError rather than return "Invalid Date".
 pub fn date_to_iso(t: f64) -> Option<Text> {
-    let f = date_fields(t)?
+    let f = date_fields(time_clip(t))?
     let out: Vec<u8> = Vec.with_capacity(27)
     if f.year < 0 || f.year > 9999 {
         out.push(if f.year < 0 { '-' } else { '+' })

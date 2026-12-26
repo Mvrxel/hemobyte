@@ -107,20 +107,63 @@ test "Date.parse reads legacy calendars and explicit zones in UTC" {
 }
 
 test "Date.parse checks the clock and clips legacy dates before the offset" {
-    for s in ["Jan 1 -0000", "Jan 1 1970 24:00:00.001", "1 Jan 1970 23:60", "1 Jan 1970 23:59:60",
-        "1 Jan 1970 01:000", "Jan 1 1970 00:00 GMT+24:00", "Jan 1 1970 00:00 GMT-03:60",
-        "13/1/1970", "Jan 1 1970 (UTC", "Jan 1 1970 00:00 GMT extra", "Jan 1 1970 00:00 GMT)",
-        "1970-01-01T00:00:00+2400", "1970 Jan 1 1:00\u{2028}PM GMT", "-000000-01-01T00:00:00Z",
-        "19 Apr -271821 23:59:59.999 GMT-00:01", "13 Sep 275760 00:00:00.001 GMT+00:01"] {
-        assert date_parse(Text.from_utf8(s)?).is_nan()
+    provide { DateTestClock } {
+        for s in ["Jan 1 -0000", "Jan 1 1970 24:00:00.001", "1 Jan 1970 23:60", "1 Jan 1970 23:59:60",
+            "1 Jan 1970 01:000", "Jan 1 1970 00:00 GMT+24:00", "Jan 1 1970 00:00 GMT-03:60",
+            "13/1/1970", "Jan 1 1970 (UTC", "Jan 1 1970 00:00 GMT extra", "Jan 1 1970 00:00 GMT)",
+            "1970-01-01T00:00:00+2400", "1970 Jan 1 1:00\u{2028}PM GMT", "-000000-01-01T00:00:00Z",
+            "19 Apr -271821 23:59:59.999 GMT-00:01", "13 Sep 275760 00:00:00.001 GMT+00:01"] {
+            assert date_parse(Text.from_utf8(s)?).is_nan()
+        }
+        assert date_parse(Text.from_utf8("Jan 1 00:00 +2400")?) == 13569465600000.0
+        let beyond = date_parse(Text.from_utf8("Tue, 20 Apr -271821 00:00:00 GMT+00:01")?)
+        assert beyond == -8640000000060000.0
+        assert time_clip(beyond).is_nan()
     }
-    assert date_parse(Text.from_utf8("Jan 1 00:00 +2400")?) == 13569465600000.0
-    let beyond = date_parse(Text.from_utf8("Tue, 20 Apr -271821 00:00:00 GMT+00:01")?)
-    assert beyond == -8640000000060000.0
-    assert time_clip(beyond).is_nan()
 }
 
-test "Date.UTC and local construction share the UTC-only zone and numeric defaults" {
+/// The rules of Berlin in 2024.
+priv layer Berlin: hb.Host {
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn call(mut vm: hb.Vm, _id: u32, _c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.unsupported("host function") }
+    fn seed() -> u64 { 1 }
+    fn now_ms() -> f64 { 1719835200123.0 }
+    fn time_zone() -> str { "Europe/Berlin" }
+    fn zone_offset(ms: f64) -> f64 { if ms >= 1711846800000.0 && ms < 1729990800000.0 { 7200000.0 } else { 3600000.0 } }
+}
+
+test "Date follows the zone of the host, also where its clocks change" {
+    provide { Berlin } {
+        let vm = Vm.new(Limits {})
+        let src = r#"
+            const at = (...parts) => new Date(...parts).toISOString(), set = (date, name, ...args) => { date[name](...args); return date.toISOString() };
+            const d = new Date(2024, 6, 1, 0, 30), gap = '2024-03-31T02:30', twice = '2024-10-27T02:30';
+            const got = [
+                at(2024, 0, 1), at(2024, 6, 1), at(gap), at(twice), at('2024-07-01'), at('2024-07-01T00:00'), at('Jul 1 2024 12:00'), at('Jul 1 2024 12:00 GMT'),
+                [d.getDate(), d.getUTCDate(), d.getHours(), d.getUTCHours(), d.getDay(), d.getTimezoneOffset(), d.getYear()].join(), String(d), d.toTimeString(), d.toUTCString(),
+                set(new Date(gap), 'setMinutes', 0), set(new Date(2024, 2, 30, 2, 30), 'setDate', 31), set(new Date(2024, 0, 31), 'setMonth', 6), set(new Date(0), 'setUTCHours', 5), set(new Date(NaN), 'setFullYear', 2024),
+                new Date(NaN).getHours(), new Date().getHours(), Date.UTC(2024, 6), Temporal.Now.timeZoneId(), Temporal.Now.plainTimeISO().hour, Temporal.Now.zonedDateTimeISO().offset,
+                new Intl.DateTimeFormat('en', { timeStyle: 'short' }).format(d), Intl.DateTimeFormat().resolvedOptions().timeZone,
+            ];
+            got.join('\n')
+        "#
+        // Every line but the last five is what V8 gives in this zone, without the name in String(d).
+        let want: Vec<str> = [
+            "2023-12-31T23:00:00.000Z", "2024-06-30T22:00:00.000Z", "2024-03-31T01:30:00.000Z", "2024-10-27T00:30:00.000Z", "2024-07-01T00:00:00.000Z", "2024-06-30T22:00:00.000Z", "2024-07-01T10:00:00.000Z", "2024-07-01T12:00:00.000Z",
+            "1,30,0,22,1,-120,124", "Mon Jul 01 2024 00:30:00 GMT+0200", "00:30:00 GMT+0200", "Sun, 30 Jun 2024 22:30:00 GMT",
+            "2024-03-31T01:00:00.000Z", "2024-03-31T01:30:00.000Z", "2024-07-30T22:00:00.000Z", "1970-01-01T05:00:00.000Z", "2023-12-31T23:00:00.000Z",
+            "NaN", "14", "1719792000000", "Europe/Berlin", "14", "+02:00",
+            "12:30 AM", "Europe/Berlin",
+        ]
+        let got = vm.eval(std.bytes.of_str(src), "zone.js", false)?
+        let shown = std.bytes.Bytes.new()
+        vm.heap.text(got).push_utf8(mut shown)
+        assert std.text.from_utf8_lossy(shown.view_of()) == std.text.join(want, "\n")
+    }
+}
+
+test "Date.UTC and local construction share a zone of UTC and numeric defaults" {
     provide { DateTestClock } {
         let vm = Vm.new(Limits { gc_stress: true })
         let ctor = date_test_ctor(mut vm)?

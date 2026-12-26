@@ -1,5 +1,5 @@
-/// Family 14. Local time is always UTC, including construction and zone-less ISO input.
-/// Only Host.now_ms supplies epoch milliseconds. Never consult the OS clock or timezone.
+/// Family 14. Only Host.now_ms supplies epoch milliseconds, and only Host.zone_offset says what is local. Never consult the
+/// OS clock or timezone.
 /// Locale methods use QuickJS's fixed non-Intl format. Legacy input accepts English
 /// month names and numeric dates with an optional clock and explicit zone.
 namespace hb
@@ -12,6 +12,7 @@ const DATE_VALUE_OF: u16 = DATE_BASE | 4
 const DATE_TO_ISO: u16 = DATE_BASE | 6
 priv const DATE_GET: u8 = 16
 priv const DATE_SET: u8 = 24
+priv const DATE_LOCAL: u8 = 64      // Added to a getter or setter of local time.
 priv const DATE_WEEKDAYS: str = "SunMonTueWedThuFriSat"
 priv const DATE_MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
 
@@ -47,15 +48,15 @@ pub fn date_install(mut vm: Vm) fails { Stop } {
     vm.native(proto, "getYear", 0, DATE_BASE | 31)?
     let names: [str; 8] = ["FullYear", "Month", "Date", "Hours", "Minutes", "Seconds", "Milliseconds", "Day"]
     for i in 0..names.len() {
-        for zone in ["", "UTC"] {
-            vm.native(proto, "get${zone}${names[i]}", 0, DATE_BASE | (DATE_GET.to_u16() + i.to_u16()))?
+        for (zone, local) in [("", DATE_LOCAL), ("UTC", 0u8)] {
+            vm.native(proto, "get${zone}${names[i]}", 0, DATE_BASE | (local + DATE_GET + i.to_u8()).to_u16())?
         }
     }
     vm.native(proto, "setTime", 1, DATE_BASE | 5)?
     for field in [6u8, 5, 4, 3, 2, 1, 0] {
         if field == 0 { vm.native(proto, "setYear", 1, DATE_BASE | 32)? }
-        for zone in ["", "UTC"] {
-            vm.native(proto, "set${zone}${names[field.to_u64()]}", date_set_arity(field), DATE_BASE | (DATE_SET + field).to_u16())?
+        for (zone, local) in [("", DATE_LOCAL), ("UTC", 0u8)] {
+            vm.native(proto, "set${zone}${names[field.to_u64()]}", date_set_arity(field), DATE_BASE | (local + DATE_SET + field).to_u16())?
         }
     }
     vm.native(proto, "toJSON", 1, DATE_BASE | 7)?
@@ -139,14 +140,15 @@ priv fn date_short_year(n: i32) -> i32 {
 
 // Keep the unassigned numbers in order: they fill month, day, then short year,
 // skipping fields already identified by a month name or an unambiguous year.
-priv fn date_legacy(t: Text) -> Option<f64> {
+// The result is that of parse_iso.
+priv fn date_legacy(t: Text) -> Option<(f64, bool)> {
     let i: u64 = 0
     let year: Option<i32> = .None
     let month: i32 = 0
     let parts: [i32; 3] = [0; 3]
     let n: u64 = 0
     let clock: Option<f64> = .None
-    let offset: i32 = 0
+    let offset: Option<i32> = .None
     loop {
         date_spaces(t, mut i)
         let c = iso_char(t, i)
@@ -178,7 +180,7 @@ priv fn date_legacy(t: Text) -> Option<f64> {
                     if h > 23 || m > 59 { return .None }
                 }
                 if h <= 23 && m <= 59 {
-                    offset = (h * 60 + m) * (if c == '-' { -1 } else { 1 })
+                    offset = .Some((h * 60 + m) * (if c == '-' { -1 } else { 1 }))
                     continue
                 }
             }
@@ -202,7 +204,7 @@ priv fn date_legacy(t: Text) -> Option<f64> {
         } else if date_abbr(t, mut i, DATE_MONTHS) is .Some(m) {
             month = m + 1
         } else if date_zone(t, mut i) is .Some(minutes) {
-            offset = minutes
+            offset = .Some(minutes)
             continue
         } else {
             if year is .Some(_) || month != 0 || n != 0 { return .None }
@@ -224,16 +226,27 @@ priv fn date_legacy(t: Text) -> Option<f64> {
     }
     if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
     let days = make_day((year ?? 2001).to_f64(), (month - 1).to_f64(), day.to_f64())
+    let t = make_date(days, clock ?? 0.0)
     // As for ISO input, the pins clip before subtracting the zone. Construction clips again.
-    .Some(time_clip(make_date(days, clock ?? 0.0)) - offset.to_f64() * 60000.0)
+    .Some(if offset is .Some(minutes) { (time_clip(t) - minutes.to_f64() * 60000.0, false) } else { (t, true) })
 }
 
-priv fn date_parse(t: Text) -> f64 {
-    if parse_iso(t) is .Some(epoch) { return epoch }
+priv fn date_parse(t: Text) -> f64 needs { hb.Host } {
     // Both QuickJS parsers inspect at most 127 input code units.
-    if t.len() > 127 { return date_legacy(t.slice(0, 127)) ?? std.f64.NAN }
-    date_legacy(t) ?? std.f64.NAN
+    let read = if parse_iso(t) is .Some(read) { Option.Some(read) } else if t.len() > 127 { date_legacy(t.slice(0, 127)) } else { date_legacy(t) }
+    let .Some((epoch, local)) = read else { return std.f64.NAN }
+    if local { time_clip(date_from_local(epoch)) } else { epoch }
 }
+
+/// A local time that the clocks skip counts on from before, and one that they show twice is the earlier one.
+priv fn date_from_local(t: f64) -> f64 needs { hb.Host } {
+    if !(t.abs() <= DATE_LIMIT + 86400000.0) { return std.f64.NAN }
+    let before = date_offset(t - 86400000.0)
+    let after = date_offset(t + 86400000.0)
+    if before != after && date_offset(t - before) != before && date_offset(t - after) == after { t - after } else { t - before }
+}
+/// The host only knows the times that a Date can have.
+priv fn date_offset(t: f64) -> f64 needs { hb.Host } { Host.zone_offset(t.clamp(-DATE_LIMIT, DATE_LIMIT)) }
 
 priv fn date_components(mut vm: Vm, c: Call) -> f64 needs { hb.Host } fails { Stop } {
     let args: [f64; 7] = [0.0; 7]
@@ -242,7 +255,7 @@ priv fn date_components(mut vm: Vm, c: Call) -> f64 needs { hb.Host } fails { St
         let v = vm.arg(c, i)
         args[i.to_u64()] = vm.to_number(v)?
     }
-    date_utc(args[0..n.to_u64()])
+    date_of_parts(args[0..n.to_u64()])
 }
 
 priv fn date_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
@@ -261,7 +274,7 @@ priv fn date_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { S
             if p.is_str() { date_parse(vm.text(p)) }
             else { vm.root(p); vm.to_number(p)? }
         }
-    } else { date_components(mut vm, c)? }
+    } else { date_from_local(date_components(mut vm, c)?) }
     // GetPrototypeFromConstructor runs after argument conversion, including its side effects.
     let fallback = vm.protos.date
     let proto = vm.new_proto(c.new_target, fallback)?
@@ -308,7 +321,7 @@ priv fn date_store(mut vm: Vm, obj: Value, t: f64) -> Value {
     v
 }
 
-priv fn date_set_fields(mut vm: Vm, c: Call, old: f64, field: u8, legacy: bool) -> Value needs { hb.Host } fails { Stop } {
+priv fn date_set_fields(mut vm: Vm, c: Call, old: f64, field: u8, legacy: bool, local: bool) -> Value needs { hb.Host } fails { Stop } {
     vm.root(c.this)
     let n = std.num.min(c.argc, if legacy { 1 } else { date_set_arity(field) })
     let args: [f64; 4] = [std.f64.NAN; 4]
@@ -323,14 +336,15 @@ priv fn date_set_fields(mut vm: Vm, c: Call, old: f64, field: u8, legacy: bool) 
         if y >= 0.0 && y < 100.0 { args[0] = y + 1900.0 }
     }
     if old.is_nan() && field != 0 { return Value.num(std.f64.NAN) }
-    let .Some(f) = date_fields(if old.is_nan() { 0.0 } else { old }) else { return Value.num(std.f64.NAN) }
+    let .Some(f) = local_fields(if old.is_nan() { 0.0 } else if local { old + Host.zone_offset(old) } else { old }) else { return Value.num(std.f64.NAN) }
     let a: [f64; 7] = [f.year.to_f64(), f.month.to_f64(), f.day.to_f64(), f.hour.to_f64(),
         f.minute.to_f64(), f.second.to_f64(), f.millisecond.to_f64()]
     // The first parameter is required. Omitting it is equivalent to supplying undefined.
     for i in 0..std.num.max(n.to_u64(), 1) { a[field.to_u64() + i] = args[i] }
     let day = make_day(a[0], a[1], a[2])
     let time = make_time(a[3], a[4], a[5], a[6])
-    date_store(mut vm, c.this, make_date(day, time))
+    let t = make_date(day, time)
+    date_store(mut vm, c.this, if local { date_from_local(t) } else { t })
 }
 
 priv fn date_two(mut out: std.bytes.Bytes, n: i32) {
@@ -338,8 +352,9 @@ priv fn date_two(mut out: std.bytes.Bytes, n: i32) {
     out.push_byte('0' + (n % 10).to_u8())
 }
 
-priv fn date_string(t: f64, index: u8) -> Text {
-    let .Some(f) = date_fields(t) else { return .Latin1(std.bytes.of_str("Invalid Date")) }
+priv fn date_string(t: f64, index: u8) -> Text needs { hb.Host } {
+    let offset = if index == 8 || t.is_nan() { 0.0 } else { Host.zone_offset(t) }
+    let .Some(f) = local_fields(t + offset) else { return .Latin1(std.bytes.of_str("Invalid Date")) }
     let out = std.bytes.Bytes.with_capacity(36)
     let has_time = index != 10
     if index != 11 {
@@ -371,7 +386,13 @@ priv fn date_string(t: f64, index: u8) -> Text {
         date_two(mut out, f.minute)
         out.push_byte(':')
         date_two(mut out, f.second)
-        out.push_str(if index == 8 { " GMT" } else { " GMT+0000" })
+        out.push_str(" GMT")
+        if index != 8 {
+            let minutes = (offset.abs() / 60000.0).to_i32()
+            out.push_byte(if offset < 0.0 { '-' } else { '+' })
+            date_two(mut out, minutes / 60)
+            date_two(mut out, minutes % 60)
+        }
     }
     .Latin1(std.bytes.Bytes.into_vec(move out))
 }
@@ -385,7 +406,7 @@ pub fn date_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
             let s = vm.to_string(v)?
             return Value.num(date_parse(vm.text(s)))
         }
-        3 => { return Value.num(date_components(mut vm, c)?) }
+        3 => { return Value.num(time_clip(date_components(mut vm, c)?)) }
         7 => { return date_json(mut vm, c.this)? }
         33 => { return date_primitive(mut vm, c)? }
         _ => {}
@@ -393,13 +414,15 @@ pub fn date_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
     if !c.this.is_obj() || vm.class_of(c.this) != .Date { fail vm.error(.Type, "not a Date object") }
     let value = vm.unbox(c.this)
     let t = value.as_num()
+    let local = index >= DATE_LOCAL
+    let index = if local { index - DATE_LOCAL } else { index }
     if index >= DATE_GET && index < DATE_SET {
-        let .Some(f) = date_fields(t) else { return value }
+        let .Some(f) = local_fields(if local && !t.is_nan() { t + Host.zone_offset(t) } else { t }) else { return value }
         let fields: [i32; 8] = [f.year, f.month, f.day, f.hour, f.minute, f.second, f.millisecond, f.weekday]
         return Value.int(fields[(index - DATE_GET).to_u64()])
     }
     if index >= DATE_SET && index < DATE_SET + 7 {
-        return date_set_fields(mut vm, c, t, index - DATE_SET, false)?
+        return date_set_fields(mut vm, c, t, index - DATE_SET, false, local)?
     }
     match index {
         4 => value
@@ -415,9 +438,9 @@ pub fn date_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
         }
         8 | 9 | 10 | 11 => vm.new_text(date_string(t, index))?
         12 | 13 | 14 => vm.intl_date_locale(c, t, index)?
-        15 => if t.is_nan() { value } else { Value.int(0) }
-        31 => if date_fields(t) is .Some(f) { Value.int(f.year - 1900) } else { value }
-        32 => date_set_fields(mut vm, c, t, 0, true)?
+        15 => if t.is_nan() { value } else { Value.num(0.0 - Host.zone_offset(t) / 60000.0) }
+        31 => if !t.is_nan() && local_fields(t + Host.zone_offset(t)) is .Some(f) { Value.int(f.year - 1900) } else { value }
+        32 => date_set_fields(mut vm, c, t, 0, true, true)?
         _ => fail vm.unsupported("Date")
     }
 }
