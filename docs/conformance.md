@@ -11,7 +11,9 @@ python3 tests/conformance/test_conformance.py build/qjs         # prove that fai
 
 It needs Python 3.13, PyYAML and the reference checkouts in `.deps/quickjs` and `.deps/test262`. [selections.yaml](../tests/conformance/selections.yaml) pins both revisions, and the runner refuses any other. Local edits to a checkout, such as QuickJS's test262 patch, produce a warning and `"modified": true` in the report.
 
-The `smoke` selection includes QuickJS's own programs. On the 0.1 preview, `test_builtin.js`, `test_intl.js` and `test_std.js` fail in hemobyte and two programs are unsupported. CI runs this selection on the pinned QuickJS and runs the `harness` and `annexB` test262 selections on hemobyte for each pull request.
+Pull requests and pushes to `main` build the shell and check JavaScript execution, the CLI version and the memory budget. They don't download the reference engines or test262.
+
+The `smoke` selection includes QuickJS's own programs. On the 0.1 preview, `test_builtin.js`, `test_intl.js` and `test_std.js` fail in hemobyte and two programs are unsupported. Manual and `v*` tag builds run this selection on the pinned QuickJS and the `harness` and `annexB` selections on hemobyte before the full test262 comparison.
 
 ## Full test262 baseline
 
