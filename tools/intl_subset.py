@@ -220,7 +220,7 @@ def collations(out, keep):
     kinds = sorted({k.split('-u-co-')[1] for k in selected if '-u-co-' in k} - {'search'})
     data.array('INTL_COLLATIONS', r'"[a-z]+"', [f'"{kind}"' for kind in kinds])
 
-    # Each group owns ranges of four-digit base-90 cells, plus reorder rules.
+    # Each group owns ranges of base-90 cells, whose four digits are in one column each, plus reorder rules.
     # The cells reference a shared contraction trie and expansion dictionary.
     digits = r'0x[0-9a-f]+|\d+'
 
@@ -229,7 +229,8 @@ def collations(out, keep):
 
     old_groups, ranges, orders = map(values, ['COLL_GROUPS', 'COLL_RANGES', 'COLL_REORDER'])
     cells = data.raw('COLL_CELLS').replace('\n', '')
-    new_groups, new_ranges, new_orders, new_cells = [], [], [], []
+    columns = [cells[i:i + len(cells) // 4] for i in range(0, len(cells), len(cells) // 4)]
+    new_groups, new_ranges, new_orders, new_columns = [], [], [], ['', '', '', '']
     count = 0
     for group in groups.ids:
         first, last, start, end, flags = old_groups[group * 5:group * 5 + 5]
@@ -240,12 +241,12 @@ def collations(out, keep):
             offset = value & 0x3fffff
             length = ((value >> 22) & 0x1fffff) - (value >> 43) + 1
             new_ranges.append(hex(value - offset + count))
-            new_cells.append(cells[offset * 4:(offset + length) * 4])
+            new_columns = [new + old[offset:offset + length] for new, old in zip(new_columns, columns)]
             count += length
     data.array('COLL_GROUPS', digits, new_groups)
     data.array('COLL_RANGES', digits, new_ranges)
     data.array('COLL_REORDER', digits, new_orders or [0])
-    packed = ''.join(new_cells)
+    packed = ''.join(new_columns)
     data.raw('COLL_CELLS', '\n'.join(packed[i:i + 120] for i in range(0, len(packed), 120)))
     data.write(out)
 

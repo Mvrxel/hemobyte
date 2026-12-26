@@ -15,6 +15,12 @@ exec wasm-ld-19 "\$@" "$root/build/callbacks.o" -z stack-size=4194304 --emit-rel
 LINK
 chmod +x build/wasm-ld
 rm -f build/linked.wasm     # Blood does not see a change of callbacks.o.
-BLOOD_WASM_LD=$root/build/wasm-ld blood build --release hemobyte-c \
+BLOOD_WASM_LD=$root/build/wasm-ld blood build --release --opt 2 hemobyte-c \
     --target wasm32-unknown-unknown --emit cdylib -o build/linked.wasm
 python3 tools/wasm_split.py build/linked.wasm wasm/hemobyte.wasm wasm/intl.wasm
+# Inlining would make the frames of the recursive functions larger, and deep source would overflow the stack of the JavaScript engine.
+for file in wasm/hemobyte.wasm wasm/intl.wasm; do
+    wasm-opt -Oz --all-features --always-inline-max-function-size=0 --flexible-inline-max-function-size=0 \
+        --one-caller-inline-max-function-size=0 "$file" -o "$file"
+done
+ls -l wasm/*.wasm

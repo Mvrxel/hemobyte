@@ -363,7 +363,7 @@ Set `web_globals` in the profile to add `queueMicrotask`, `atob`, `btoa`, `perfo
 
 ## Build for WebAssembly
 
-The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. The package cuts it in two, and a host of your own can take the whole one, `build/linked.wasm`. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 40 and an `hbc_Event` 32.
+The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. The package cuts it in two and drops the functions that it never calls. A host of your own can take the whole one, `build/linked.wasm`. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 80 and an `hbc_Event` 32.
 
 A WebAssembly table takes only functions of a module, so the module brings its own. `hb_callback(0)`, `(1)` and `(2)` give their addresses for `answer`, `write` and `stop`, and higher numbers those for an `hbc_VmHost`. They call the imports `host.answer`, `host.write` and `host.stop`, with `host` from the context as an integer first. [callbacks.c](../../wasm/callbacks.c) has their signatures, and [sandbox.js](../../wasm/src/sandbox.js) shows their use.
 

@@ -3,7 +3,8 @@
 
 wasm_split.py LINKED ENGINE INTL: LINKED comes from wasm-ld with --emit-relocs. Its symbols and relocations say which
 functions and which constants nothing outside LATE reaches. Those go to INTL, a module that fills in the memory and the
-function table of a running engine. Every address stays as it is, so the parts together are the module that was linked.
+function table of a running engine. Every address stays as it is, so the parts together are the module that was linked, without what
+only those functions of the C library need that wasm/src never calls.
 """
 import gzip
 import hashlib
@@ -19,6 +20,7 @@ from pathlib import Path
 LATE = re.compile(r"""blood\$hb_hb\.(
     temporal_\w* | intl_\w* | dtf_\w* | IntlTag\.\w* | Vm\.(intl_\w* | temporal_\w* | number_locale_\w*)
 )(\$|$)""", re.X)
+CALLS = set(re.findall(r'\b(?:hb|blood)_\w+', ''.join(path.read_text() for path in Path(__file__).parents[1].glob('wasm/src/*.js'))))
 GAP = 16        # A segment costs about as much as so many bytes that nobody needs.
 
 
@@ -45,6 +47,18 @@ class Reader:
 
     def text(self):
         return self.bytes(self.number()).decode()
+
+
+def called(body):
+    """The exports without the functions that the package never calls. wasm-opt then finds nothing that needs them."""
+    reader, rows = Reader(body), []
+    for _ in range(reader.number()):
+        start = reader.at
+        name = reader.text()
+        reader.byte(), reader.number()
+        if not name.startswith(('hb_', 'blood_')) or name in CALLS:
+            rows.append(body[start:reader.at])
+    return number(len(rows)) + b''.join(rows)
 
 
 def number(value):
@@ -109,7 +123,7 @@ def data_section(rows):
 class Linked:
     """The graph of functions ('f', index) and constants ('d', index of the symbol) in a linked module."""
     def __init__(self, data):
-        self.sections = sections(data)
+        self.sections = [(kind, name, called(body) if kind == 7 else body) for kind, name, body in sections(data)]
         body = self.body
         reader = Reader(body(2))
         for _ in range(reader.number()):
@@ -191,7 +205,7 @@ class Linked:
                 out.append(('f', index))
         return out
 
-    def needed(self, late):
+    def needed(self, late=()):
         """What the exports reach without a call of a late function."""
         seen, todo = set(self.exports), list(self.exports)
         while todo:
@@ -206,7 +220,7 @@ def split(linked, engine, intl):
     module = Linked(linked.read_bytes())
     defined = range(module.imports, module.imports + len(module.code))
     late = {i for i in defined if LATE.match(module.names[i])}
-    needed = module.needed(late)
+    needed, wanted = module.needed(late), module.needed()
     moved = sorted(module.names[i] for i in defined if ('f', i) not in needed)
     if not late or late & {i for kind, i in module.exports}:
         raise ValueError('the late functions are missing or exported')
@@ -214,11 +228,11 @@ def split(linked, engine, intl):
     if largest > 65536:
         raise ValueError(f'a table of {largest:,} bytes would stay with the engine, so a function that is not in LATE uses it')
 
-    # Bytes that belong only to constants of the second part leave the first.
+    # Bytes that belong only to constants of the second part leave the first, and those that nothing wants leave both.
     gone = [bytearray(size) for _, size in module.data]
-    for value in (1, 0):        # Equal constants can share bytes, and then the first part needs them.
+    for value in (2, 1, 0):     # Equal constants can share bytes, and then the first part needs them.
         for i, (kind, _, segment, at, size) in enumerate(module.symbols):
-            if kind == 1 and size and (('d', i) in needed) != value:
+            if kind == 1 and size and value == (0 if ('d', i) in needed else 1 if ('d', i) in wanted else 2):
                 gone[segment][at:at + size] = bytes([value]) * size
 
     keep = [part for part in module.sections if part[1] != 'linking' and not part[1].startswith('reloc.')]

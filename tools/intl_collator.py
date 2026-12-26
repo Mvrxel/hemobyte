@@ -155,6 +155,12 @@ def pack(value, width=4):
     return out
 
 
+def columns(values):
+    # All first digits, then all second ones: neighbours are alike, so the table compresses to half the size.
+    words = [pack(value) for value in values]
+    return ''.join(word[i] for i in range(4) for word in words)
+
+
 def data_string(name, text):
     rows = '\n'.join(text[i:i+120] for i in range(0, len(text), 120))
     return f'const {name}: str = apart(r#"{rows}"#)\n'
@@ -245,7 +251,7 @@ def generate(directory):
             numbers('COLL_REORDER', 'High 16-bit boundary and lead-byte adjustment.', 'u32', orders),
             numbers('COLL_RANGES', 'First and last code point (21 bits each), then cell offset (22 bits).', 'u64',
                     [(a << 43) | (b << 22) | pos for a, b, pos in ranges]),
-            data_string('COLL_CELLS', ''.join(map(pack, cells))),
+            data_string('COLL_CELLS', columns(cells)),
             data_string('COLL_TRIE', ''.join(map(pack, trie))),
             data_string('COLL_EXTRA', extra.decode())]
     (ROOT / 'engine/src/intl_collator_data.blood').write_text('\n'.join(data))

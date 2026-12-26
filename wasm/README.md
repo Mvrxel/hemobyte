@@ -393,7 +393,7 @@ const vm = new Vm({ module: load(engine), intl: () => second ??= load(tables) })
 |---|---:|---:|
 | memory of one WebAssembly instance | 1.2 MB | 10.6 MB |
 | first run of a Node process, with loading | 29 ms | 55 ms |
-| download, with gzip | 1.3 MB | 4.2 MB |
+| download, with gzip | 1.3 MB | 3.6 MB |
 
 `npm install` always gets both modules, but Node reads `intl.wasm` only when a script needs it. V8 then keeps a copy of the module, which takes another 10 MB once per process. **The first use counts against the `timeoutMs` of its run.**
 
@@ -429,7 +429,7 @@ Cloudflare allows no timers and no network calls out there. This script needs ne
 
 After this, the first run in a request took 2.5 ms, and the first price in German 5 ms. We measured all of this in Cloudflare's local runtime, not in a deployed Worker.
 
-Your upload contains both modules, 13.4 MB together. Cloudflare allows 64 MiB on every plan, measured before compression.
+Your upload contains both modules, 12.8 MB together, or 3.3 MB [without Intl](#without-intl). Cloudflare allows 64 MiB on every plan, measured before compression.
 
 ## What is missing
 
@@ -451,7 +451,7 @@ There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give th
 | first run of a process, with loading | 31 ms | 26 ms |
 | memory of a run that waits for a tool | 148 KiB | 90 KiB |
 | engine, with gzip | 1.3 MB | 0.2 MB |
-| `intl.wasm`, with gzip | 2.8 MB | |
+| `intl.wasm`, with gzip | 2.4 MB | |
 
 ## Build and test
 
