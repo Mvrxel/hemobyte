@@ -16,7 +16,9 @@ Open the local URL Wrangler prints. Check that **For agents** copies the prompt 
 
 `web/build.sh` compiles the page's WebAssembly module with a subset of locales and writes `build/page.wasm.gz`. After that, `npm --prefix site run dev` serves the Astro source and `npm --prefix site run render` rebuilds the static site without recompiling the engine. Rebuild the module after changing the engine or C host.
 
-Edit the original Markdown files in the repository. [guides.mjs](guides.mjs) maps them to the sidebar and rewrites links. Restart the development server after editing a guide. The landing page reads code samples from the root README and benchmark data from `results/` and `bench/`.
+Edit the original Markdown files in the repository. [guides.mjs](guides.mjs) maps them to the sidebar and rewrites links. Restart the development server after editing a guide. The landing page reads code samples and the [CLI download table](../README.md#download-the-cli) from the root README and benchmark data from `results/` and `bench/`.
+
+When publishing CLI binaries, update the release, archive and checksum links in the root README and the [verification example](../docs/quickstart.md#command-line). Check that `/#downloads` lists every archive and that each file matches the release's `SHA256SUMS`.
 
 Astro serves the two [project skills](../.agents/skills/) verbatim at `/skill.md` and `/checkpoints.md`. Edit the corresponding `SKILL.md` and rebuild the site. The same files work with the skills CLI.
 

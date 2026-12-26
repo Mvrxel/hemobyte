@@ -8,6 +8,7 @@
   <a href="https://hemobyte.dev/">Website</a> &nbsp;·&nbsp;
   <a href="https://hemobyte.dev/docs/">Docs</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick&nbsp;start</a> &nbsp;·&nbsp;
+  <a href="#download-the-cli">Download</a> &nbsp;·&nbsp;
   <a href="#fix-and-resume">Fix&nbsp;and&nbsp;resume</a> &nbsp;·&nbsp;
   <a href="#limits">Limits</a> &nbsp;·&nbsp;
   <a href="#performance">Performance</a> &nbsp;·&nbsp;
@@ -35,7 +36,7 @@ Choose one package. Both include the engine.
 | Node.js 22+ or Cloudflare Workers | `npm install hemobyte` | [Node.js](docs/quickstart.md#node-and-typescript) · [Workers](wasm/README.md#in-a-worker) |
 | Python 3.11+ on Linux x86-64, glibc 2.36+ | `pip install hemobyte` | [Python](docs/quickstart.md#python) |
 
-[Try a refund in your browser](https://hemobyte.dev/#oops) or [build the CLI and C library](#build) from source.
+[Download the CLI](#download-the-cli) to run scripts in your terminal, or [try a refund in your browser](https://hemobyte.dev/#oops).
 
 ## Embed the engine
 
@@ -343,6 +344,33 @@ The C library records calls for [replay](#fix-and-resume) on every run. The figu
 
 We tuned hemobyte on the 84 benchmarks above. On 28 separate benchmarks, the interpreter reached 1.355× (slower on 5) and machine code reached 2.038× (slower on 2). All engines used `x86-64-v3` and profile-guided optimization. [Results and raw samples](results/README.md) · [Method](docs/benchmark.md)
 
+## Download the CLI
+
+The [v0.1.0 preview](https://github.com/Mvrxel/hemobyte/releases/tag/v0.1.0) runs without Node.js, Python or Blood. On Linux x64, start with the interpreter unless you want to try the [JIT](docs/native-tier.md).
+
+| Download (.tar.gz) | Requirements |
+| --- | --- |
+| [Linux x64](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/hemobyte-0.1.0-linux-x64-v2.tar.gz) | x86-64-v2 · glibc 2.36+ |
+| [Linux ARM64](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/hemobyte-0.1.0-linux-arm64.tar.gz) | AArch64 · glibc 2.34+ |
+| [macOS](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/hemobyte-0.1.0-macos-arm64.tar.gz) | Apple silicon · macOS 15+ |
+| [Linux x64 + JIT](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/hemobyte-jit-0.1.0-linux-x64-v3.tar.gz) | x86-64-v3 · glibc 2.36+ |
+
+[Verify the archive](docs/quickstart.md#command-line) against [SHA256SUMS](https://github.com/Mvrxel/hemobyte/releases/download/v0.1.0/SHA256SUMS), then extract it. The macOS build isn't notarized by Apple.
+
+## Command line
+
+Run these commands in the extracted directory. For the JIT build, use `./hemobyte-jit` instead.
+
+```sh
+./hemobyte --version              # hemobyte 0.1.0
+./hemobyte                         # prompt, as in qjs; \h lists its commands
+./hemobyte script.js one two       # script or module, with arguments in scriptArgs
+./hemobyte -e 'print(6 * 7)'       # inline code
+./hemobyte --steps 100000 --memory-limit 16M script.js
+```
+
+The shell takes the options of `qjs` except memory tracing and source stripping. Scripts can import a subset of QuickJS's `std` and `os`. Unlike an embedded script, one in the shell can read your files. Writing or removing them needs `--allow-write`.
+
 ## Build
 
 These source builds need Debian 13 on x86-64 with AVX2. The setup script installs pinned packages with `sudo` and puts Blood 0.0.23 in `~/.blood`.
@@ -361,18 +389,6 @@ blood build --release hemobyte-c --emit cdylib --emit-header build/hemobyte.h -o
 # The fastest shell, trained on the benchmarks, in about four minutes
 python3 tools/release.py
 ```
-
-## Command line
-
-```sh
-build/hemobyte --version              # hemobyte 0.1.0
-build/hemobyte                         # prompt, as in qjs; \h lists its commands
-build/hemobyte script.js one two       # script or module, with arguments in scriptArgs
-build/hemobyte -e 'print(6 * 7)'       # inline code
-build/hemobyte --steps 100000 --memory-limit 16M script.js
-```
-
-The shell takes the options of `qjs` except memory tracing and source stripping. Scripts can import a subset of QuickJS's `std` and `os`. Unlike an embedded script, one in the shell can read your files. Writing or removing them needs `--allow-write`.
 
 ## Development
 

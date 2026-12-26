@@ -6,7 +6,7 @@ Run JavaScript inside your own program. Give a script a few functions, set a bud
 
 ## Choose a host
 
-Install one package in your project. Both include the engine. For the shell or a native C host, [build from source](quickstart.md#build-from-source).
+The npm and Python packages include the engine. To run JavaScript in a terminal, [download the CLI](https://hemobyte.dev/#downloads). For a native C host, [build from source](quickstart.md#build-from-source).
 
 | Host | What you need to run it |
 | --- | --- |
@@ -15,7 +15,7 @@ Install one package in your project. Both include the engine. For the shell or a
 | [Cloudflare Workers](../wasm/README.md#in-a-worker) | The same npm package. Set a step budget even with a timeout. |
 | [C](../examples/c_host/README.md) | Native library and the header from the same build |
 | [Blood](../examples/embed/README.md) | The `hemobyte` dependency and your own `hb.Host` |
-| [Command line](quickstart.md#command-line) | The native shell. The [x86-64 JIT](native-tier.md) is optional and built separately. |
+| [Command line](quickstart.md#command-line) | Linux x64, Linux ARM64 or macOS on Apple silicon. The [JIT](native-tier.md) is optional on Linux x86-64-v3. |
 
 ## Work with agents
 
