@@ -395,13 +395,10 @@ const engine = new Promise((ready, fail) => {
         });
         g.fillStyle = '#ab9c9e';
         g.fillRect(0, one, W, 1);
-        const wins = order.filter((r) => ratio(r) >= 1).length,
+        const wins = order.filter((r) => ratio(r) > 1).length,
             mean = Math.exp(order.reduce((s, r) => s + Math.log(ratio(r)), 0) / n);
-        $('speedTitle').textContent =
-            `Faster on ${wins} of 84 benchmarks, and here ${wins === 83 ? 'is the other one' : `are the other ${84 - wins}`}`;
+        $('speedTitle').textContent = `Faster on ${wins} of ${n} benchmarks`;
         $('mean').textContent = `${mean.toFixed(3)}× the speed.`;
-        $('lose').textContent = `${84 - wins} of 84`;
-        $('mem').textContent = b === 5 ? '1.47×' : '1.26×';
     };
     const show = (play) => {
         const r = RUNS.find((r) => r[0] === sel),
