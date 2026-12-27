@@ -6,7 +6,8 @@
 
 - **[Check a script before the first call](wasm/README.md#check-a-script-before-the-first-call).** `Sandbox.check` and `Session.check` in npm and Python report parse errors, unknown names, writes to constants and likely missing `await`s. Opt in on `run` to stop before any tool runs. In C, use `hb_check` and `hb_check_cell`.
 - **A paused script goes on in the middle, on another machine if you like.** `error.state` has its variables, promises and place in the code as bytes, and `Sandbox.resume(state, { checkpoint, tools })` continues there. The npm package on any platform and the C library of the same version read each other's states. Limits, approvals, pending calls, the clock and `Math.random` go on where they were. A state that is damaged, stale or from another version is refused with a `StateError`, and the checkpoint stays good for a run from the top or a corrected script. See [the rules](docs/checkpoint.md#go-on-in-the-middle-of-a-script). It is `Sandbox.resume` in Python, `hb_save_state` and `hb_resume` in C, and `AgentRun.save` and `AgentRun.load` in Blood.
-- **`suspend`**, an `AbortSignal` for `run` and `resume`, ends a waiting run as `paused` once the tools that have started are done.
+- **[Writes with keys and jobs](docs/checkpoint.md#open-calls).** In npm and Python, `idempotent` retries a write with its original key. For a durable job, `start` gets the key and `wait` gets the recorded job, even in another process. In C use `"keyed":true` and `hb_job`.
+- **`suspend`** for `run` and `resume` ends a waiting run as `paused` after `run` and `start`, without waiting for `idempotent` or `wait`. It is an `AbortSignal` in npm and an `asyncio.Event` in Python.
 - **`unhandled`**, an option beside `log`, reports the unhandled rejections known when the script ended well, oldest first and at most 100. It is `unhandled` in Python, `hb_unhandled` in C and `AgentRun.unhandled` in Blood.
 - **`Vm.save` and `Vm.load`** do the same for a bare VM, `hb_vm_save` and `hb_vm_load` in C.
 - **A bare `Vm` can wait in a synchronous call or pause in a loop.** Return `vm.wait()` from a host function or give the VM a `pause` callback. `vm.goOn()` continues with the steps left, even after `save` and `load`.
@@ -15,6 +16,7 @@
 
 ### Changed, and may break your code
 
+- Rebuild C hosts: `hbc_RunContext` now ends with `run_id` and `run_id_len`. `pending` can also list `running` calls, which take no decisions.
 - Call ids now distinguish reads from writes. Get the new ids from `pending` before approving calls.
 - A read no longer takes the answer of a write. If you mark a previous write as a read, use `skip` for the write or the run ends with `different_write`.
 - A session no longer runs the callbacks, promise reactions or generator requests a failed, cancelled or paused cell left waiting. Values passed through variables and `FinalizationRegistry` callbacks stay.

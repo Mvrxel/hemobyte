@@ -59,16 +59,30 @@ export interface SandboxOptions extends Limits {
 /** Gets copies of the script's arguments. The script gets a promise of what it returns. */
 export type ToolFunction = (...args: any[]) => unknown;
 
-/** A function, or a function with what the sandbox should know about its calls. */
-export type Tool = ToolFunction | {
+/** A function, or exactly one of `run`, `idempotent` and `start` with `wait`. */
+export type Tool = ToolFunction | ({
+    /** A person has to agree to the call before it goes out. */
+    approve?: boolean | ((...args: any[]) => boolean);
+    /** The answer of a write in `Sandbox.plan`, where no write goes out. Must not change anything. `null` by default. */
+    preview?: ToolFunction;
+} & ({
     run: ToolFunction;
     /** The call changes nothing, so it may go out twice. False by default, which makes it a write. */
     read?: boolean | ((...args: any[]) => boolean);
-    /** A person has to agree to the call before it goes out. */
-    approve?: boolean | ((...args: any[]) => boolean);
-    /** The answer of a write in `Sandbox.plan`, where `run` is not called. Must not change anything. `null` by default. */
-    preview?: ToolFunction;
-};
+    idempotent?: never; start?: never; wait?: never; cancel?: never;
+} | {
+    /** A write that can go out again with the same key. The service must return the same answer without repeating the effect. */
+    idempotent: (key: string, ...args: any[]) => unknown;
+    run?: never; read?: never; start?: never; wait?: never; cancel?: never;
+} | {
+    /** Start a job and return it as JSON. The same key must give the same job, even after a crash. */
+    start: (key: string, ...args: any[]) => unknown;
+    /** Get the answer of a recorded job, possibly many times. A `ToolError` is final; any other error leaves the job open. */
+    wait: (job: any) => unknown;
+    /** Called once per open job on `signal` only. Calls start together, errors are ignored and the run waits at most until its deadline. */
+    cancel?: (job: any) => unknown;
+    run?: never; read?: never; idempotent?: never;
+}));
 
 /** A call that was made, or that a script tried to make. */
 export interface Call {
@@ -76,10 +90,12 @@ export interface Call {
     args: any[];
 }
 
-/** A call that needs a decision: a person has to agree, or nobody knows whether it happened. */
+/** A call that needs a decision or is still running. A running call accepts `answers`, not `approve`. */
 export interface PendingCall extends Call {
     id: string;
-    reason: 'approval' | 'unknown';
+    reason: 'approval' | 'unknown' | 'running';
+    /** For `running`, the job returned by `start`, if recorded. */
+    job?: any;
 }
 
 /** A call that a tool gets. */
@@ -116,7 +132,7 @@ export interface RunOptions {
     signal?: AbortSignal;
     /**
      * Lets the run go on later, for example because this process has to end. No tool starts after it is aborted. The run
-     * waits for the ones that have started and ends with the `code` `paused`, unless the script ends without another call.
+     * waits for `run` and `start`, not `idempotent` or `wait`, and ends as `paused` unless the script ends without another call.
      */
     suspend?: AbortSignal;
     /** How long the run may take, including the time in which it waits. 5000 by default. */
@@ -131,11 +147,11 @@ export interface RunOptions {
     approve?: string[];
     /** Answers for pending calls that do not go out, by id. */
     answers?: Record<string, { value: unknown } | { error: string }>;
-    /** Ids of writes that were made, but that the script may leave out or replace. They stay made. */
+    /** Ids of made or open writes that the script may leave out or replace. They stay in the record. */
     skip?: string[];
     /** Gets the record of the run in pieces, each call before its tool starts. Then the error has no `checkpoint`. */
     store?: (text: string) => void | Promise<void>;
-    /** Runs before each call of a tool, which waits for it. A `ToolError` rejects the call, and the tool does not run. */
+    /** Runs before each call. A `ToolError` rejects a first call but stops a retry with `host`, leaving it open. */
     before?: (call: ToolCall) => unknown;
     /** Runs after each call of a tool, with what it returned or threw. */
     after?: (call: ToolCall & { value?: any; error?: any }) => unknown;
@@ -174,7 +190,7 @@ export class Sandbox {
      * that you approve, and pauses at any other. Rejects like `run` if the script fails.
      */
     plan(script: string, options?: Omit<RunOptions, 'store' | 'check'>): Promise<Plan>;
-    /** The calls of a checkpoint that need a decision. */
+    /** The calls of a checkpoint that need a decision or are still running. */
     pending(checkpoint: string): PendingCall[];
     /** Opens a sandbox that stays, for one cell of code after another. */
     session(options?: SessionOptions): Session;
@@ -225,7 +241,7 @@ export class Pause extends Error {}
 export class ScriptError extends Error {
     /** After `host` and `aborted`, `cause` is what your code threw or the reason of the signal. */
     readonly code: 'script' | 'steps' | 'memory' | 'call_limit' | 'stalled' | 'timeout' | 'host' | 'aborted' | 'paused'
-        | 'different_write' | 'unknown_write' | 'checkpoint_limit' | 'check';
+        | 'different_write' | 'unknown_write' | 'tool_answer' | 'checkpoint_limit' | 'check';
     readonly problems?: Problem[];
     /**
      * The built-in class of what the script threw, such as `'TypeError'`, or the one that its own class extends. `'ToolError'`
@@ -244,7 +260,7 @@ export class ScriptError extends Error {
     readonly checkpoint?: string;
     /** After `paused`: what `resume` needs besides the checkpoint. Holds all data of the script. Not enumerable. */
     readonly state?: Uint8Array;
-    /** The calls of the checkpoint that need a decision. Empty if the run only waits for tools. */
+    /** The calls of the checkpoint that need a decision or are still running. */
     readonly pending?: PendingCall[];
     /** Why there is no checkpoint. */
     readonly warning?: string;

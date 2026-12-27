@@ -69,6 +69,10 @@ When testing a local build, [load the matching library](../../docs/quickstart.md
 
 If `e.code == 'script'` and `e.checkpoint` is present, pass it to `run` with the corrected script to [reuse recorded writes](#continue-a-run-from-its-record). Without a record, stop and check which writes took effect. Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person. `box.plan` does a dry run, and `before` and `after` see each call of a tool.
 
+For a service that remembers keys, use `Tool(idempotent=pay)` or `Tool(start=deploy, wait=result, cancel=cancel)`. `pay` and `deploy` get the key before the script's arguments. The same key must give the same answer or JSON job without repeating the effect. `result(job)` can run many times without changing anything. A `ToolError` from it is final. Other errors leave the job open.
+
+`run` and `resume` take `asyncio.Event` objects. Set `suspend` to pause a waiting run after `start`, without waiting for `result` or `pay`. Set `signal` to end it as `aborted` and call the optional `cancel(job)` for each open job. A session cell takes only `signal` of the two.
+
 Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
 
 `box.names(script, ['search', 'remove'])` gives [the names that a script uses](#see-what-a-script-uses-before-it-runs) before it runs, as in `{'tools': ['search'], 'globals': ['Math']}`.
@@ -253,18 +257,22 @@ run = hb_start_profile_with_context(fixed, fixed_len, input, input_len, tools, t
 | Code | Meaning |
 | --- | --- |
 | `different_write` | The script leaves out or changes a write that was made. The payload is an object with `message`, `made`, `tried` and `hint` |
-| `unknown_write` | A write has no answer, so nobody knows whether it happened. No script ran |
+| `unknown_write` | A write without a key has no answer, so nobody knows whether it happened. No script ran |
 | `checkpoint` | The checkpoint or the decisions cannot be used. No script ran |
 | `checkpoint_limit` | A call waits for a person, but the record took more than `checkpoint_bytes` |
-| `tool_answer` | Your `answer` function gave something that is not JSON, in a run from a checkpoint |
+| `tool_answer` | An invalid tool answer, a missing run id or a keyed write whose tool no longer takes a key |
 
-`Paused` ends a run in which nothing can go on before a person has agreed to a call. `hb_pending` lists the calls that need you, as an array of `{"id","tool","args","reason"}`. The reason is `approval` or `unknown`. It works after a failure too. Pass your decisions as `decisions` in the context of the next start:
+**For a write with a key**, grant `{"name":"pay","keyed":true}` and supply a fresh UUID as `run_id` and `run_id_len` in `hbc_RunContext` for each new record. The checkpoint keeps that UUID. Both `answer` and `Call` get `{"key":"<uuid>:1","args":[...]}` instead of the array. The service must remember the key and give the same answer or job on a retry. With `"retry":true`, refusing to send the call is not an answer: the first request may have gone through. Marks and previews still get the array.
+
+**For a job**, call `hb_job(handle, call, json, len)` once after starting it, outside the callback. It returns false for an invalid job or call. It gives the job to `store` without settling the promise. Once stored, ask for the result and use `hb_reply` or `hb_fail` as usual. If the call already has a `job` member, even `null`, ask only for its result. See [open calls](../../docs/checkpoint.md#open-calls).
+
+`Paused` ends a run in which nothing can go on before a person has agreed to a call. `hb_pending` lists open calls as an array of `{"id","tool","args","reason"}`. A keyed call without an answer has reason `running`, with `job` if recorded. It accepts `answers`, not `approve`. Pass `decisions` in the context of the next start:
 
 ```json
 {"approve": ["3-09b840c0"], "answers": {"5-1f0c9a2e": {"value": {"receipt": 7}}, "6-77d1b0c4": {"error": "Ann said no"}}, "skip": []}
 ```
 
-`approve` sends a call, also one with an unknown outcome. `answers` gives the script an answer without sending it. `skip` names made writes that the script may leave out.
+`approve` sends a call, also one with an unknown outcome. `answers` gives the script an answer without sending it. `skip` names made or open keyed writes that the script may leave out.
 
 A tool with `"ask":true` lets your `mark` function decide for each call. It returns 1 for a read, 2 for a call that needs a person, and 0 for any other write. A tool whose first call in a run answers with `Return` or `Throw` keeps doing so. If a run from a checkpoint can call such a tool for the first time, say `"plain":true`.
 

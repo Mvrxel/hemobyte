@@ -12,7 +12,7 @@ priv const STEP_BYTES: u64 = 64
 /// checkpoint, Repeat is a call that is in there, and Given the moment at which the script gets its answer. Both is a Call with
 /// its Answer, which has two lines in the text.
 @derive(Copy, Eq)
-enum Step { Call, Queue, Wait, Plan, Sent, Queued, Answer, Repeat, Given, Both }
+enum Step { Call, Queue, Wait, Plan, Sent, Queued, Job, Answer, Repeat, Given, Both }
 
 /// How the script gets an answer: while it waits, inside the call as a settled promise, or as a plain value. Due means that
 /// it gets it at the line Given, and Full the same for the error that the script waits for too many calls.
@@ -24,13 +24,13 @@ enum Way { Later, Settled, Plain, Due, Full }
 enum Fate { Queued, Waiting, Sent, Value, Reason, Error }
 
 @derive(Copy)
-priv struct Item { step: Step, way: Way = .Later, fate: Fate = .Queued, read: bool = false, call: u32, tool: u32 = 0
+priv struct Item { step: Step, way: Way = .Later, fate: Fate = .Queued, read: bool = false, keyed: bool = false, call: u32, tool: u32 = 0
                    instead: u32 = 0, len: u32 = 0, more: u32 = 0, time: i64 = NO_TIME }
 priv const NO_TIME: i64 = std.i64.MIN
 
 /// Every run has one.
 struct Log {
-    seed: u64 = 1, start: i64 = 0
+    seed: u64 = 1, start: i64 = 0, run: str = "", named: bool = false
     room: u64 = 0               // How much longer the text may get.
     stored: bool = false        // The host takes every line at once, so that nothing stays here.
     lost: bool = false          // The text got too long.
@@ -76,11 +76,11 @@ fn Log.lose(mut l: Log) {
 }
 
 /// Returns the number of the call. `instead` is the one of the checkpoint that goes out again.
-fn Log.call(mut l: Log, step: Step, tool: u32, read: bool, args: str, instead: u32 = 0) -> u32 {
+fn Log.call(mut l: Log, step: Step, tool: u32, read: bool, args: str, instead: u32 = 0, keyed: bool = false) -> u32 {
     l.calls += 1
     let call = l.calls
     // Not Log.add, because the bytes of a str are a copy.
-    if l.takes(args.len() + STEP_BYTES) { l.start_lists(); l.items.push(Item { step, call, tool, read, instead, len: args.len().to_u32() }); l.data.push_str(args) }
+    if l.takes(args.len() + STEP_BYTES) { l.start_lists(); l.items.push(Item { step, call, tool, read, instead, keyed, len: args.len().to_u32() }); l.data.push_str(args) }
     call
 }
 /// The host's function gets a call. It puts its answer behind `args` in `data`, so that a large one is copied only once, and
@@ -106,7 +106,8 @@ fn Log.asked(mut l: Log, call: u32, tool: u32, read: bool, args: str, at: u64, a
     if l.takes(size) { l.items.push(item) } else { l.data = std.bytes.Bytes.new() }
     l.calls
 }
-fn Log.mark(mut l: Log, step: Step, call: u32) { l.add(Item { step, call }, []) }
+fn Log.mark(mut l: Log, step: Step, call: u32, keyed: bool = false) { l.add(Item { step, call, keyed }, []) }
+fn Log.job(mut l: Log, call: u32, data: [u8]) { l.add(Item { step: .Job, call, len: data.len.to_u32() }, data) }
 /// `instead` is a call that waited, and that gets the answer of `call`.
 fn Log.repeat(mut l: Log, call: u32, instead: u32) { l.add(Item { step: .Repeat, call, instead }, []) }
 fn Log.given(mut l: Log, call: u32, time: Option<i64> = .None) { l.add(Item { step: .Given, call, time: time ?? NO_TIME }, []) }
@@ -164,18 +165,21 @@ priv fn Log.lines(l: Log, c: Config, idle: [u32]) -> str {
 
 priv fn Log.first_line(l: Log) -> str {
     let plan = if l.plan { ",\"plan\":true" } else { "" }
-    if !l.resumed { return "{\"step\":\"start\",\"version\":$VERSION,\"seed\":\"${l.seed}\",\"now\":${l.start}$plan}\n" }
-    "{\"step\":\"${if l.awake { "resume" } else { "run" }}\"$plan,\"decisions\":${if l.decisions.is_empty() { "{}" } else { l.decisions }}}\n"
+    let run = if l.run.is_empty() || l.named { "" } else { ",\"run\":${std.json.encode(l.run)}" }
+    if !l.resumed { return "{\"step\":\"start\",\"version\":$VERSION,\"seed\":\"${l.seed}\",\"now\":${l.start}$plan$run}\n" }
+    "{\"step\":\"${if l.awake { "resume" } else { "run" }}\"$plan$run,\"decisions\":${if l.decisions.is_empty() { "{}" } else { l.decisions }}}\n"
 }
 
 priv fn Item.push_line(i: Item, mut out: std.bytes.Bytes, c: Config, data: [u8]) {
     out.push_str("{\"step\":\"")
     out.push_str(match i.step {
-        .Call => "call", .Queue => "queue", .Wait => "wait", .Plan => "plan", .Sent => "sent", .Queued => "queued", .Answer => "answer", .Repeat => "repeat", .Given => "given", .Both => ""
+        .Call => "call", .Queue => "queue", .Wait => "wait", .Plan => "plan", .Sent => "sent", .Queued => "queued", .Job => "job", .Answer => "answer", .Repeat => "repeat", .Given => "given", .Both => ""
     })
     out.push_str("\",\"id\":")
     out.push_u64(i.call.to_u64())
+    if i.keyed { out.push_str(",\"keyed\":true") }
     match i.step {
+        .Job => { out.push_str(",\"job\":"); out.push_bytes(data) }
         .Call | .Queue | .Wait | .Plan => {
             if i.instead != 0 { out.push_str(",\"instead\":"); out.push_u64(i.instead.to_u64()) }
             if i.read { out.push_str(",\"read\":true") }

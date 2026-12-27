@@ -13,9 +13,10 @@ There is nothing to switch on. The [npm package](../wasm/README.md#fix-a-script-
 | A call in the record | In the next run |
 |---|---|
 | A write that was made | returns its recorded answer. It is never sent again |
-| A write that failed | goes out again. The script may also change it or drop it |
+| A write that failed | goes out again, except for a job with a final answer. The script may also change it or drop it |
 | A call that no tool got | goes out. The script may also change it or drop it |
-| A write without an answer | stops the run with `unknown_write` until the host has decided |
+| An open write with a key | must be repeated. It keeps its key and any [recorded job](#open-calls) |
+| A write without an answer or a key | stops the run with `unknown_write` until the host gives `answers` or `approve` |
 | A call that waits for a person | waits again, or goes out once it is approved. The script may change it or drop it |
 | A read | returns its recorded answer, if the script made the same writes before it and had the same ones answered. Otherwise it goes out again |
 
@@ -25,12 +26,12 @@ A read and a write never take each other's answers or approvals. If you change t
 
 Two calls are the same if the tool, arguments and mark (read or write) are equal. The order of the members in an object does not matter. The second of two equal calls gets the second answer.
 
-**A failed call keeps its error if a made or waiting write was called after the error arrived.** The script may have made that write because of the error, so it has to see it again.
+**A failed call keeps its error if a made, open or waiting write came after the error arrived.** The script may have made that write because of the error, so it has to see it again.
 
-**New writes wait until the script has repeated every write that was made.** Then all of them go out. A script that needs the answer of a new write first, or that ends early, stops with `different_write`:
+**New writes wait until the script has repeated every made write and every open keyed write.** A retry with the same key waits only for made writes, not for other retries. A script that needs the answer of a new write first, or that ends early, stops with `different_write`:
 
 ```text
-The script called refund({"id":17,"amount":400}), but an earlier attempt already made refund({"id":17,"amount":500}). The new call was not sent. A write that was made cannot be changed or left out. The script runs from the top, so make every earlier write again with the same arguments: it returns its recorded answer and is not sent twice. New writes can follow after that.
+The script called refund({"id":17,"amount":400}), but an earlier attempt already sent refund({"id":17,"amount":500}). The new call was not sent. A write that was sent cannot be changed or left out. The script runs from the top, so make every earlier write again with the same arguments: none of them takes effect twice. New writes can follow after that.
 ```
 
 The message is for the model that corrects the script. The host also gets `made`, a list of the writes that are missing, and `tried`, the new call or `null`. A script that throws an error of its own before that reports this error as usual.
@@ -46,7 +47,27 @@ After `skip` the script may take another path and send a write that it did not n
 
 `Date.now()` and `Math.random()` give the same values as before until the script has repeated all made and waiting calls. Then the clock moves to the present.
 
+## Open calls
+
+| What went out without an answer | When the script makes the same call again or resumes |
+|---|---|
+| `run`, a read | Call `run` again. |
+| `run`, a write | Stop with `unknown_write` until the host gives `answers` or `approve`. |
+| `idempotent` | Call `idempotent` again with the same key. |
+| `start`, no job recorded | Call `start` again with the same key. |
+| `start`, job recorded | Call only `wait(job)`. |
+
+**The service must remember the key.** It must return the same answer or job for that key without repeating the effect, even if the first request is still in flight. The key is `<run>:<call>`: a fresh UUID per record (also per session cell) and the call's number in that record. Two equal calls have different keys. A retry keeps its key and needs no new approval. Changing the tool today cannot give yesterday's write a key.
+
+`store` gets the job as JSON before `wait` starts. `wait` can run many times and must change nothing. A `ToolError` from `wait` is final: the job failed. In npm, `Pause` asks to wait again later. Other errors and a refusal by `before` on a retry end the run with `host` and leave the call open.
+
+`pending` lists open keyed calls as `running`, with `job` if known. `skip` lets the script omit one without closing it. The host can give `answers` but not `approve` for it, even if the tool no longer takes a key.
+
+`suspend` waits for `start` but not for `idempotent` or `wait`. Only `signal` asks `cancel(job)` to end an open job, once. Cancellation is not an answer: a later run still asks `wait` what happened.
+
 ## Plans
+
+`plan.writes` lists only calls that need approval. Open keyed calls stay in `pending(plan.checkpoint)`.
 
 `plan` in the npm package and in `sandbox.py` runs a script without its writes. Each write goes into the record as a call that waits for a person, but the script goes on with a made-up answer: `null`, or what the tool's `preview` returns. A C host says `"plan":true` beside the name of a tool and answers its writes itself.
 
@@ -74,14 +95,14 @@ Only a bare `Vm` can also stand still in a synchronous call of the host or in a 
 
 - With a `store`, keep one record per run, and let only one process append to it at a time. Read it again right before you go on. Then a crash at any moment leaves either a state that is good, or one that is `stale` and a record that knows every call that went out.
 - Without a `store`, two processes that go on from the same two values know nothing of each other, and both send the next write. Take the state out of your database in the same step that reads it.
-- Between the answer of a service and the line in the store, a crash leaves a write that is `unknown`, as in any other run. Give payments a key of their own.
+- Between the answer of a service and the line in the store, a crash leaves a write without a key `unknown`. A keyed call follows the [open call rules](#open-calls).
 
 | What was open | When the run goes on |
 |---|---|
 | A call that no tool had got, or whose tool threw a `Pause` | goes out |
 | A read without an answer | goes out again |
 | One of these, but its tool changed from read to write or back, or needs approval now | does not go out: the state is refused with `tools`, and a run from the top follows the new rules |
-| A write without an answer | needs `approve` or `answers`. Without them the run ends as `unknown_write`, and the state stays good |
+| A write without an answer | follows the [open call rules](#open-calls). After `unknown_write` the state stays good |
 | A call that waits for a person | goes out if it is approved, and otherwise waits on |
 
 `Math.random()` goes on where it was. The clock never goes back, and it moves to the present with the first answer. Steps and calls that were used stay used, and each limit is the lower one of the old and the new host.
@@ -92,7 +113,7 @@ There is no state while a script runs, for a call whose tool gives a plain value
 
 ## What tools and hosts have to do
 
-**Throw a `ToolError`, or answer with `hb_fail` or a rejection, only if nothing happened.** The record then says that the write was not made, and the next run sends it again. If a request timed out and the payment may have gone through, let another exception out, or do not answer in C. The write then counts as unknown, and the host is asked.
+**Throw a `ToolError`, or answer with `hb_fail` or a rejection, only if nothing happened or a job has definitely failed.** A failed write can go out again, except for a job with a final answer. If a request timed out and the payment may have gone through, let another exception out, or do not answer in C. The call then stays open.
 
 **Throw a `Pause` in the npm package if a call has done nothing and has no answer yet.** If the script needs the answer, the run ends as `paused`, and the call counts as not made. The next run sends it, without a question to the host. A script that did not await the call can still finish. In C, call `hb_unsend` for each such call, and end the run if the script waits for it.
 
@@ -114,7 +135,7 @@ A run from a checkpoint repeats the whole script, so it needs the steps of all e
 
 ## The text
 
-A checkpoint has one JSON object per line. A run only appends lines, so a store never has to change what it has. The first line has the `version`, the seed and the clock. Another version is refused, not guessed.
+A checkpoint has one JSON object per line. A run only appends lines, so a store never has to change what it has. The first line has the `version`, the seed, the clock and the run UUID if supplied. An older record can get its UUID when it goes on. `"keyed":true` on `call` or `sent` means that the tool got a key. Another version is refused, not guessed.
 
 | `step` | Meaning |
 |---|---|
@@ -124,6 +145,7 @@ A checkpoint has one JSON object per line. A run only appends lines, so a store 
 | `call` | The script calls a tool, and the tool starts |
 | `queue`, `wait`, `plan` | The script calls a tool, but the tool has not started. After `wait` and `plan` a person has to agree first |
 | `sent`, `queued` | A call has gone to the tool after all, or came back before the tool did anything |
+| `job` | What `start` returned, before `wait` gets it |
 | `answer` | What the tool said: `value`, `reason` or `error` |
 | `repeat` | The script makes a call of an earlier run again. `instead` is another call that waited and now gets this answer |
 | `given` | The moment at which the script gets a repeated or late answer |

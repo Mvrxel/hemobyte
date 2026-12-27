@@ -895,6 +895,23 @@ static const char *asked(const char *checkpoint) {
 static void checkpoints(void) {
     Shop s;
     char first[2048], next[2048], decisions[128];
+    const char *deploy = "export default () => deploy(1)", *keyed = "[{\"name\":\"deploy\",\"keyed\":true}]";
+    hbc_RunContext context = {.run_id = (const uint8_t *)"abc", .run_id_len = 3};
+    uint64_t job = shopping(deploy, keyed, &context, 0);
+    uint32_t number = expect(job, hbc_Kind_Call, "deploy", "{\"key\":\"abc:1\",\"args\":[1]}");
+    CHECK(!hb_job(job, number, BYTES("{")) && !hb_job(job, number + 1, BYTES("1")));
+    CHECK(hb_job(job, number, BYTES("null")) && !hb_job(job, number, BYTES("2")));
+    expect(job, hbc_Kind_Waiting, "", "");
+    keep(job, first, sizeof first);
+    CHECK(strstr(asked(first), "\"job\":null,\"reason\":\"running\""));
+    context.checkpoint = (const uint8_t *)first;
+    context.checkpoint_len = strlen(first);
+    job = shopping(deploy, keyed, &context, 0);
+    number = expect(job, hbc_Kind_Call, "deploy", "{\"key\":\"abc:1\",\"args\":[1],\"job\":null,\"retry\":true}");
+    CHECK(!hb_job(job, number, BYTES("3")) && hb_reply(job, number, false, BYTES("4")));
+    expect(job, hbc_Kind_Done, "", "4");
+    CHECK(hb_release(job));
+
     uint64_t h = recorded(&s, "export default async () => { await find(1); await buy(2, Math.random()); throw 1 }", "", "");
     CHECK(!strncmp(s.log, "0[1] 1[2,0.", 11));
     expect(h, hbc_Kind_Failed, "script", "\"1\"");

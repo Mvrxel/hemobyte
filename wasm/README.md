@@ -71,9 +71,9 @@ The second run starts at the top. Matching refunds return their recorded answers
 
 **Mark what only looks something up with `read: true`.** Every other tool counts as a write. `read` can be a function of the arguments, for a tool that does both: `read: ({ method }) => method === 'GET'`.
 
-**If the new script leaves out or changes a write that was made, it stops before any other write.** `error.code` is `different_write`, and `error.message` tells the model which call was made and which one it tried. You can allow it for these writes with `skip: error.made.map(({ id }) => id)` in the next run. That undoes nothing: the write stays made, and it stays in the record.
+**New writes wait for the script to repeat every made write and every open keyed write.** If it cannot, `error.code` is `different_write`, and `error.message` says which calls are missing. You can allow the script to leave them out with `skip: error.made.map(({ id }) => id)` in the next run. That undoes nothing: the calls stay in the record.
 
-`error.pending` lists the calls that need you, as `{ id, tool, args, reason }`. The reason is `unknown` for a write that was sent but never answered, because time ran out or your tool threw something other than a `ToolError`. It is `approval` for a call of a tool with `approve: true`, which waits for a person. `approve` can be a function of the arguments too. Decide about each call in the next run:
+`error.pending` lists open calls as `{ id, tool, args, reason }`. The reason is `unknown` for a write without a key that was sent but never answered. It is `approval` for a call of a tool with `approve: true`, which waits for a person. `approve` can be a function of the arguments too. Decide about these two kinds of calls in the next run:
 
 ```js
 if (!error.checkpoint) throw error;
@@ -98,6 +98,28 @@ Three rules for your side, with the reasons in [the full description](https://he
 let checkpoint = '';
 const value = await sandbox.run(script, { input, tools, store: text => { checkpoint += text; } });
 ```
+
+## Writes with keys and jobs
+
+If a service remembers keys, let the sandbox give it a key per call. To survive a crash, pass a durable `store` and go on from its latest record.
+
+```js
+const tools = {
+    find: { run: find, read: true },
+    pay: { idempotent: (key, order) => api.pay(order, { idempotencyKey: key }), approve: true },
+    deploy: {
+        start: (key, target) => api.deploy(target, { idempotencyKey: key }),
+        wait: job => api.result(job.id),
+        cancel: job => api.cancel(job.id),
+    },
+};
+```
+
+`idempotent` and `start` are writes. Only `run` can have `read`. If the process dies before the answer or job is recorded, the next run calls the tool with the same key. **The service must return the same answer or job without doing the work twice.** Two calls with the same arguments get different keys.
+
+`start` returns a JSON job. The store gets it before `wait` starts. After that, even in a new process, only `wait` runs. It must change nothing. A `ToolError` from `wait` says the job failed. `Pause` asks to wait again later. Other errors end the run with `host` and leave the job open. Look for `reason: 'running'` in `pending`, with `job` if recorded. You can give `answers` for these calls, not `approve`.
+
+Only `signal` calls the optional `cancel(job)`, once per open job. A later run still asks `wait` what happened.
 
 ## Pause a run and go on later
 
@@ -150,9 +172,9 @@ return await sandbox.resume(state, { checkpoint, tools });
 
 **`resume` throws a `StateError` if it cannot go on, and then nothing of the script has run.** Its `reason` is `stale` if the run has gone on since, `engine` after an update of hemobyte, or `tools`, `limits`, `checkpoint` or `damaged`. The checkpoint stays good, also for a corrected script: `run(script, { input, tools, checkpoint })` repeats no write.
 
-**To move a run away from this process, abort the signal in `suspend`.** No tool starts from then on. The run waits for those that have started and ends as `paused`, unless the script ends without another call. Keep both values out of reach of users: a state is as sensitive as a checkpoint, and the engine trusts what it holds. [All rules](https://hemobyte.dev/docs/checkpoint/#go-on-in-the-middle-of-a-script)
+**To move a run away from this process, abort the signal in `suspend`.** No tool starts from then on. The run waits for `run` and `start`, not `idempotent` or `wait`, and ends as `paused` unless the script ends without another call. Keep both values out of reach of users: a state is as sensitive as a checkpoint, and the engine trusts what it holds. [All rules](https://hemobyte.dev/docs/checkpoint/#go-on-in-the-middle-of-a-script)
 
-**Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. If you only wait until a person agrees, `approve: true` does that without code of yours. Such a run also ends with `paused`, but `error.pending` lists the call, and the next run needs your decision. After a `Pause`, `error.pending` is empty.
+**Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. A `Pause` from `wait` leaves the job in `error.pending` as `running`. If you only wait until a person agrees, use `approve: true`. Such a run also ends with `paused`, but the next run needs your decision.
 
 ## See what a script uses before it runs
 
@@ -218,9 +240,9 @@ await sandbox.run(script, {
 });
 ```
 
-`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run**, and the script can catch the error. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. If the script did not await a call and its tool still runs at the end, `after` comes later, and nobody hears of its errors. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
+`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run.** The script can catch the error on a first call. On a retry with a key the run ends with `host` instead: the first request may have gone through. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. If the script did not await a call and its tool still runs at the end, `after` comes later, and nobody hears of its errors. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
 
-Any other exception in a hook ends the run with the code `host`. The record stays right: after a failed `before` the call counts as not made, and after a failed `after` as made.
+Any other exception in a hook ends the run with the code `host`. A failed `before` leaves earlier requests open. A failed `after` does not lose the answer.
 
 If the run ends while `before` still waits, for example because time is up, the tool never runs. To wait longer than `timeoutMs` for a person, use `approve` or `plan`.
 
