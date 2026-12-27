@@ -17,8 +17,13 @@ chmod +x build/wasm-ld
 rm -f build/linked.wasm     # Blood does not see a change of callbacks.o.
 BLOOD_WASM_LD=$root/build/wasm-ld blood build --release --opt 2 hemobyte-c \
     --target wasm32-unknown-unknown --emit cdylib -o build/linked.wasm
+linked=build/linked.wasm
+if [[ ${KEEP_TRAP_LOCATIONS:-0} != 1 ]]; then
+    python3 -B tools/wasm_traps.py "$linked" build/compact.wasm
+    linked=build/compact.wasm
+fi
 modules=(wasm/hemobyte.wasm wasm/intl.wasm wasm/extras.wasm)
-python3 tools/wasm_split.py build/linked.wasm "${modules[@]}"
+python3 tools/wasm_split.py "$linked" "${modules[@]}"
 # Inlining would make the frames of the recursive functions larger, and deep source would overflow the stack of the JavaScript engine.
 for file in "${modules[@]}"; do
     # Do not undo the joining of nearby segments in the engine.

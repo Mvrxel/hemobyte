@@ -16,6 +16,7 @@
 ### Changed, and may break your code
 
 - **If you load the WebAssembly modules yourself**, supply `extras: () => extrasModule` with `module` and `intl`, even with `intl: false`. `hemobyte/extras.wasm` holds the code for saved states and language features such as classes and BigInt. The default Node and Worker imports take care of this for you.
+- The WebAssembly modules keep Blood's trap codes but omit the source locations to save space. Build with `KEEP_TRAP_LOCATIONS=1` to keep them.
 - The first line of a checkpoint says version 2. 0.2 refuses records and saved sessions of 0.1, so finish those runs with 0.1.
 
 ## 0.1.5 preview (2026-12-26)

@@ -492,7 +492,7 @@ There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give th
 
 ## Build and test
 
-These commands are for contributors working in the [wasm directory](https://github.com/Mvrxel/hemobyte/tree/main/wasm). Both modules are already included in the npm tarball.
+These commands are for contributors working in the [wasm directory](https://github.com/Mvrxel/hemobyte/tree/main/wasm). All three modules are already included in the npm tarball.
 
 ```sh
 npm install
@@ -503,6 +503,8 @@ npm run compare    # the table above
 npm pack           # a tarball to install elsewhere
 ```
 
-[wasm_split.py](https://github.com/Mvrxel/hemobyte/blob/main/tools/wasm_split.py) cuts the linked engine in two. It moves each function and table that only `Intl`, `Temporal` and the locale methods reach, and leaves every address as it is.
+For a build that records Blood source locations in `__blood_last_trap_ptr`, run `KEEP_TRAP_LOCATIONS=1 npm run build`. The default build keeps the checks and trap codes but omits those locations.
+
+[wasm_split.py](https://github.com/Mvrxel/hemobyte/blob/main/tools/wasm_split.py) splits the linked engine into three modules. It moves the functions and tables needed only by `intl.wasm` or `extras.wasm` and leaves every address as it is.
 
 If the WebAssembly instance itself fails, the runs that share it reject with an `Error`, and the next run gets a new instance. The tests try to cause that with deep recursion, deeply nested source and full memory. They only manage it when your own code calls `run` with almost no stack left.
