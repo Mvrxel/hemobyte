@@ -26,6 +26,25 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         }
     },
 
+    async 'vm: stopping a cell preserves ordinary callbacks and rejections'() {
+        for (const op of ['evalCell', 'runJobs', 'goOn']) {
+            let stop = false;
+            const vm = new Vm({ interrupt: () => stop });
+            try {
+                vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+                if (op === 'runJobs') vm.evalCell('await 0; for (;;);');
+                vm.eval('let x = 0; Promise.reject(9); Promise.resolve().then(() => x++)');
+                if (op === 'goOn') vm.evalCell('ask(); for (;;);');
+                stop = true;
+                const run = { evalCell: () => vm.evalCell('for (;;);'), runJobs: () => vm.runJobs(), goOn: () => vm.goOn(() => 0) };
+                await broken(run[op], { name: 'StopError' }, op);
+                stop = false;
+                vm.runJobs();
+                same([vm.cells, vm.eval('x'), vm.unhandled()], [[], 1, [{ reason: 9, cell: 0 }]], op);
+            } finally { vm.free(); }
+        }
+    },
+
     async 'vm: stopping work outside cells leaves their jobs, waits and rejections alone'() {
         for (const why of ['log', 'interrupt', 'steps', 'giveUp', 'job', 'call', 'getter']) {
             let active = false;

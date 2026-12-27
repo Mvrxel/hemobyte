@@ -2268,7 +2268,35 @@ static void template_clock(void) {
     CHECK(hb_vm_free(load.vm));
 }
 
+static void interrupted_cell(void) {
+    hbc_Profile p = hb_default_profile();
+    for (int op = 0; op < 3; op++) {
+        Desk desk = {0};
+        hbc_VmHost host = {.write = vm_write, .stop = vm_failed, .pause = vm_pause, .host = (uint8_t *)&desk, .seed = 1};
+        uint64_t vm = hb_vm_new(&p, &host);
+        /* Put the cell's reaction first, so the ordinary job is still queued at interruption. */
+        if (op == 1) CHECK(vm_cell(vm, "await 0; for (;;);") == hbc_VmStatus_Value);
+        CHECK(vm_eval(vm, "let x=0; Promise.reject(9); Promise.resolve().then(()=>x++)") == hbc_VmStatus_Value);
+        if (op == 2) {
+            desk.pause = true;
+            CHECK(vm_cell(vm, "for (;;);") == hbc_VmStatus_Parked);
+            desk.pause = false;
+        }
+        desk.failed = true;
+        if (op == 0) CHECK(vm_cell(vm, "for (;;);") == hbc_VmStatus_Stopped);
+        if (op == 1) CHECK(hb_vm_do(vm, 6, 1, NULL, 0) == hbc_VmStatus_Stopped);
+        if (op == 2) CHECK(hb_vm_do(vm, 18, 0, NULL, 0) == hbc_VmStatus_Stopped);
+        desk.failed = false;
+        CHECK(hb_vm_do(vm, 6, 1, NULL, 0) == hbc_VmStatus_Value);
+        CHECK(vm_eval(vm, "x") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 1);
+        CHECK(hb_vm_do(vm, 17, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 18);
+        CHECK(number(desk.reply.bytes, 9) == 0 && number(desk.reply.bytes + 9, 9) == 9);
+        CHECK(hb_vm_free(vm));
+    }
+}
+
 static void bare_vm(void) {
+    interrupted_cell();
     Desk desk = {.calls = 0};
     hbc_Profile p = hb_default_profile();
     hbc_VmHost host = {.call = vm_call, .write = vm_write, .pause = vm_pause, .host = (uint8_t *)&desk, .seed = 1};
