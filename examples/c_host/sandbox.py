@@ -87,15 +87,27 @@ class ScriptError(Exception):
     """`code` is script, steps, memory, call_limit, stalled, timeout, host, paused, different_write or unknown_write. `line`
     counts from 1 in the script, or is 0. After `host`, `__cause__` is what a function of the host raised.
 
-    `checkpoint` lets a corrected script go on, and `pending` lists the calls that need a decision first. `warning` says why
-    there is no checkpoint. `kind` is the class of the error, such as TypeError or ToolError, and `suggestions` lists what the
-    script may have meant. For different_write, `facts` has the writes that were made and the one that the script tried."""
-    checkpoint = pending = warning = None
+    `checkpoint` lets a corrected script go on, and `pending` lists the calls that need a decision first. After `paused`,
+    `state` lets `Sandbox.resume` go on in the middle of the same script. `warning` says why there is no checkpoint. `kind` is
+    the class of the error, such as TypeError or ToolError, and `suggestions` lists what the script may have meant. For
+    different_write, `facts` has the writes that were made and the one that the script tried."""
+    checkpoint = pending = warning = state = None
 
     def __init__(self, code, message='', line=0, column=0, facts=None, kind='', suggestions=()):
         super().__init__(f'{message or code} (line {line}, column {column})' if line else message or code)
         self.code, self.message, self.line, self.column, self.facts = code, message, line, column, facts or {}
         self.kind, self.suggestions = kind, list(suggestions)
+
+
+class StateError(Exception):
+    """`Sandbox.resume` cannot go on from this state. Nothing of the script has run, and its checkpoint is still good for `run`.
+
+    `reason` is `stale` if the run has gone on since, `engine` if another version of hemobyte saved the state, `checkpoint` if it
+    belongs to another one, `tools` if they have other names, another order or other marks for a call that is still to go out,
+    `limits` if the run needs more than this sandbox allows, or `damaged`."""
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
 
 
 class Opaque(NamedTuple):
@@ -143,6 +155,9 @@ class Sandbox:
         c.hb_unsend.restype, c.hb_unsend.argtypes = c_bool, [c_uint64, c_uint32]
         c.hb_checkpoint.restype, c.hb_checkpoint.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
         c.hb_pending.restype, c.hb_pending.argtypes = c_uint64, [c_char_p, c_size_t, c_char_p, c_size_t]
+        c.hb_save_state.restype, c.hb_save_state.argtypes = Saving, [c_uint64, c_char_p, c_size_t]
+        c.hb_resume_profile.restype, c.hb_resume_profile.argtypes = Profile, [c_char_p, c_size_t, POINTER(Profile)]
+        c.hb_resume.restype, c.hb_resume.argtypes = c_uint64, [c_char_p, c_size_t] * 2 + [POINTER(Profile), POINTER(Context)]
         c.hb_open_session.restype, c.hb_open_session.argtypes = c_uint64, [c_char_p, c_size_t, POINTER(Profile)]
         c.hb_run_cell.restype, c.hb_run_cell.argtypes = c_bool, [c_uint64, c_char_p, c_size_t, POINTER(Context)]
         c.hb_save_session.restype, c.hb_save_session.argtypes = Saving, [c_uint64, c_char_p, c_size_t]
@@ -187,6 +202,15 @@ class Sandbox:
         function(*args, data, size)
         return data.raw[:size].decode()
 
+    def _state(self, run):
+        size = 65536
+        while True:
+            data = ctypes.create_string_buffer(size)
+            needed = self._c.hb_save_state(run, data, size).len
+            if needed <= size:
+                return data.raw[:needed] or None
+            size = needed
+
     def pending(self, checkpoint):
         """The calls in a checkpoint that need a decision."""
         self._enter()
@@ -216,6 +240,25 @@ class Sandbox:
             return self._c.hb_start_profile_with_context(source, len(source), arg, len(arg), grants, len(grants), byref(self._profile), byref(context))
         return await self._perform(start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store, before, after, _plan)
 
+    async def resume(self, state, tools, *, checkpoint, seconds=5.0, log=None, epoch_ms=None, approve=(), answers=None, store=None, before=None, after=None):
+        """Go on in the middle of a script that ended as `paused`, also in another process or on another machine.
+
+        `state` and `checkpoint` are those of the error, and with a `store` the checkpoint is what the store has. `tools` has
+        the same names in the same order. The other options are those of `run`. The limits are those of this sandbox, but no
+        limit gets higher than it was, and steps and calls that the script has used stay used.
+
+        Raises a StateError if nothing can go on from the state. Then give `run` the script and the checkpoint: it starts at the
+        top and repeats no write."""
+        self._enter()
+        tools = as_tools(tools)
+        grants = as_grants(tools)
+        box = copy.copy(self)
+        box._profile = self._c.hb_resume_profile(state, len(state), byref(self._profile))
+
+        def start(context):
+            return self._c.hb_resume(state, len(state), grants, len(grants), byref(box._profile), byref(context))
+        return await box._perform(start, tools, seconds, log, epoch_ms, 0, checkpoint, approve, answers, (), store, before, after)
+
     def session(self, tools=(), *, seed=None, saved=None):
         """A `Session` with these tools, for code that runs one cell after another. `saved` is what `Session.save` returned."""
         return Session(self, as_tools(tools), seed, saved)
@@ -243,6 +286,15 @@ class Sandbox:
 
         def text(at, size):
             return ctypes.string_at(at, size).decode()
+
+        torn = []
+
+        def keep(at, size):
+            """After the store has failed once, a later line would leave a hole in the record."""
+            if not torn:
+                torn.append(True)
+                store(text(at, size))
+                torn.clear()
 
         def says(mark, args):
             said = mark(*args) if callable(mark) else mark
@@ -298,7 +350,7 @@ class Sandbox:
             seed=random.getrandbits(53) if seed is None else seed,
             write=WRITE(guarded(lambda stream, at, size: log(text(at, size)) if log else None)),
             stop=STOP(lambda _: bool(failure) or time.monotonic() > deadline),
-            mark=MARK(guarded(mark, APPROVE)), store=STORE(guarded(lambda at, size: store(text(at, size)))) if store else STORE(),
+            mark=MARK(guarded(mark, APPROVE)), store=STORE(guarded(keep)) if store else STORE(),
             checkpoint=old, checkpoint_len=len(old), decisions=said, decisions_len=len(said))
         run = start(context)
         if not run:
@@ -335,6 +387,10 @@ class Sandbox:
                 for task in finished:
                     with contextlib.suppress(Exception):
                         self._settle(run, pending.pop(task), task)
+            # This can still give lines to the store, and the record needs them.
+            state = self._state(run) if e.code == 'paused' and not cell else None
+            if not failure:
+                e.state = state
             if not store:
                 record = self._text(self._c.hb_checkpoint, run)
                 if json.loads(record.partition('\n')[0]).get('lost'):
@@ -373,6 +429,8 @@ class Sandbox:
             return RuntimeError(f'the library failed, trap {self._c.blood_last_trap_code()}')
         if name == 'checkpoint':
             return ValueError(data)
+        if name == 'state':
+            return StateError(data['reason'], data['message'])
         line, facts = max(event.line - above, 0), data if isinstance(data, dict) else {}
         return ScriptError('timeout' if name == 'cancelled' else name, facts.get('message', data), line, event.column if line else 0, facts, **self._details(run))
 

@@ -874,7 +874,7 @@ static void checkpoints(void) {
     CHECK(!strncmp(s.log, "0[1] 1[2,0.", 11));
     expect(h, hbc_Kind_Failed, "script", "\"1\"");
     keep(h, first, sizeof first);
-    static const char lines[] = "{\"step\":\"start\",\"version\":1,\"seed\":\"3\",\"now\":1000}\n"
+    static const char lines[] = "{\"step\":\"start\",\"version\":2,\"seed\":\"3\",\"now\":1000}\n"
         "{\"step\":\"call\",\"id\":1,\"read\":true,\"tool\":\"find\",\"args\":[1]}\n{\"step\":\"answer\",\"id\":1,\"way\":\"settled\",\"value\":{\"n\":1}}\n";
     CHECK(!strncmp(first, lines, sizeof lines - 1));
 
@@ -1090,15 +1090,211 @@ static void checkpoints(void) {
     h = shopping("export default async () => { for (let i = 0; i < 9; i++) await buy(i); null.x }", "[\"find\",\"buy\"]", &ctx, 1200);
     expect(h, hbc_Kind_Failed, "script", NULL);
     keep(h, first, sizeof first);
-    CHECK(!strcmp(first, "{\"step\":\"start\",\"version\":1,\"lost\":true}\n") && strstr(s.log, "1[8]"));
+    CHECK(!strcmp(first, "{\"step\":\"start\",\"version\":2,\"lost\":true}\n") && strstr(s.log, "1[8]"));
     h = recorded(&s, "export default () => 1", first, "");
     expect(h, hbc_Kind_Failed, "checkpoint", NULL);
     CHECK(hb_release(h));
 
     /* What cannot be used starts no script. */
-    h = recorded(&s, "export default () => find(1)", "{\"step\":\"start\",\"version\":2}\n", "");
-    expect(h, hbc_Kind_Failed, "checkpoint", "\"the checkpoint has version 2, but this library reads version 1\"");
+    h = recorded(&s, "export default () => find(1)", "{\"step\":\"start\",\"version\":1}\n", "");
+    expect(h, hbc_Kind_Failed, "checkpoint", "\"the checkpoint has version 1, but this library reads version 2\"");
     CHECK(!s.len && hb_release(h) && !hb_checkpoint(0, NULL, 0) && !hb_pending(BYTES("{}"), NULL, 0));
+}
+
+/* A state with its record, as a host keeps them while no process has the run. */
+static struct { uint8_t bytes[32768]; size_t len; char record[4096]; } saved;
+
+static hbc_SaveStatus state_of(uint64_t h) {
+    hbc_Saving size = hb_save_state(h, NULL, 0), s = hb_save_state(h, saved.bytes, sizeof saved.bytes);
+    CHECK(s.status == size.status && s.len == size.len && s.len < sizeof saved.bytes && (s.status == hbc_SaveStatus_Saved) == (s.len != 0));
+    saved.len = s.len;
+    return s.status;
+}
+static void sleep_now(uint64_t h) {
+    CHECK(state_of(h) == hbc_SaveStatus_Saved);
+    keep(h, saved.record, sizeof saved.record);
+}
+
+static const char SHOP[] = "[{\"name\":\"find\",\"read\":true},\"buy\",{\"name\":\"pay\",\"approve\":true},\"later\",\"price\"]";
+static uint64_t wake_with(Shop *s, const char *tools, const char *decisions, hbc_Profile p, bool stored) {
+    hbc_RunContext ctx = from(s, saved.record, decisions);
+    ctx.epoch_ms = 5000;
+    ctx.seed = 99;
+    if (stored) ctx.store = shop_store;
+    uint64_t h = hb_resume(saved.bytes, saved.len, (const uint8_t *)tools, strlen(tools), &p, &ctx);
+    CHECK(h != 0);
+    return h;
+}
+static uint64_t wake(Shop *s, const char *decisions) { return wake_with(s, SHOP, decisions, hb_default_profile(), false); }
+
+/* Nothing of the script runs and nothing goes out. */
+static void not_awake(Shop *s, uint64_t h, const char *reason) {
+    uint8_t name[32], data[512];
+    char start[64];
+    hbc_Event e = hb_next(h, name, sizeof name, data, sizeof data);
+    int n = snprintf(start, sizeof start, "{\"reason\":\"%s\",\"message\":\"", reason);
+    CHECK(e.kind == hbc_Kind_Failed && e.name_len == 5 && !memcmp(name, "state", 5) && !memcmp(data, start, n));
+    CHECK(!s->len && !hb_checkpoint(h, NULL, 0) && hb_save_state(h, NULL, 0).status == hbc_SaveStatus_Invalid && hb_release(h));
+}
+/* {"approve":[id]} or {"answers":{id:answer}} for the first call that needs the host. */
+static const char *decide(const char *answer) {
+    static char text[128];
+    const char *id = asked(saved.record) + 7;
+    snprintf(text, sizeof text, answer ? "{\"answers\":{%.*s:%s}}" : "{\"approve\":[%.*s]}", (int)strcspn(id, ","), id, answer);
+    return text;
+}
+
+static void states(void) {
+    Shop s;
+    /* The host has one call of `later`, and the other waits in hb_next. An answer that came already is not lost. */
+    uint64_t h = recorded(&s, "const seen = new Map(); export default async () => { const r = Math.random(), all = [1, 2, 3].map(n => later(n).then(v => { seen.set(n, v); return v }));"
+        "await all[0]; const t = Date.now(); return [await Promise.all(all), [...seen.keys()], t, Date.now(), r === Math.random()] }", "", "");
+    uint32_t call = expect(h, hbc_Kind_Call, "later", "[1]");
+    CHECK(hb_reply(h, call, false, BYTES("\"a\"")));
+    expect(h, hbc_Kind_Call, "later", "[2]");
+    sleep_now(h);
+    h = wake(&s, "");
+    expect(h, hbc_Kind_Failed, "unknown_write", NULL);
+    CHECK(!s.len && !strcmp(copy(h, saved.record + 2048, 2048), saved.record) && hb_release(h));
+    h = wake(&s, decide("{\"value\":\"b\"}"));
+    call = expect(h, hbc_Kind_Call, "later", "[3]");
+    expect(h, hbc_Kind_Waiting, "", "");
+    CHECK(hb_reply_at(h, call, false, BYTES("\"c\""), 6000));
+    expect(h, hbc_Kind_Done, "", "[[\"a\",\"b\",\"c\"],[1,2,3],1000,6000,false]");
+    CHECK(!strcmp(s.log, "3[3] ") && hb_release(h));
+    /* Sent again, because the host says that nothing happened. */
+    h = wake(&s, decide(NULL));
+    CHECK(!strcmp(s.log, "3[2] 3[3] ") && hb_release(h));
+
+    /* A call that waits for a person waits on, until somebody decides. */
+    h = recorded(&s, "export default async () => { const a = await buy(1); const b = await pay(2); return [a, b, await buy(3), await pay(4)] }", "", "");
+    expect(h, hbc_Kind_Paused, "", "");
+    CHECK(!strcmp(s.log, "1[1] "));
+    sleep_now(h);
+    h = wake(&s, "");
+    expect(h, hbc_Kind_Paused, "", "");
+    CHECK(!s.len);
+    sleep_now(h);
+    h = wake(&s, decide(NULL));
+    CHECK(!strcmp(s.log, "2[2] 1[3] "));
+    expect(h, hbc_Kind_Paused, "", "");
+    char older[4096];
+    strcpy(older, saved.record);
+    sleep_now(h);
+    /* A corrected script starts from the same record, and what was made before and after the state is not made again. */
+    h = recorded(&s, "export default async () => [await buy(1), await pay(2), await buy(3), 'new']", saved.record, "");
+    expect(h, hbc_Kind_Done, "", "[{\"n\":1},{\"n\":1},{\"n\":1},\"new\"]");
+    CHECK(!s.len && hb_release(h));
+    h = wake(&s, decide("{\"error\":\"too much\"}"));
+    expect(h, hbc_Kind_Failed, "script", "\"Error: too much\"");
+    CHECK(!s.len && hb_release(h));
+
+    /* The record has to be the one of that moment. */
+    size_t len = strlen(saved.record);
+    strcpy(saved.record + len, "{\"step\":\"resume\",\"decisions\":{}}\n");
+    not_awake(&s, wake(&s, ""), "stale");
+    strcpy(saved.record, older);
+    not_awake(&s, wake(&s, ""), "checkpoint");
+    not_awake(&s, wake(&s, "{\"approve\":[]}"), "checkpoint");
+
+    /* With a store, the first line says that the run goes on, so that nobody else can go on from this state. */
+    hbc_RunContext ctx = from(&s, "", "");
+    ctx.store = shop_store;
+    h = shopping("export default async () => { await buy(1); return pay(2) }", SHOP, &ctx, 0);
+    expect(h, hbc_Kind_Paused, "", "");
+    CHECK(state_of(h) == hbc_SaveStatus_Saved && hb_release(h));
+    strcpy(saved.record, s.stored);
+    h = wake_with(&s, SHOP, decide(NULL), hb_default_profile(), true);
+    expect(h, hbc_Kind_Done, "", "{\"n\":1}");
+    CHECK(!strcmp(s.log, "2[2] ") && !strncmp(s.stored, "{\"step\":\"resume\",\"decisions\":{\"approve\":[\"2-", 44) && hb_release(h));
+    len = strlen(saved.record);
+    strcpy(saved.record + len, s.stored);
+    not_awake(&s, wake(&s, ""), "stale");
+    h = recorded(&s, "export default async () => { await buy(1); return pay(2) }", saved.record, "");
+    expect(h, hbc_Kind_Done, "", "{\"n\":1}");
+    CHECK(!s.len && hb_release(h));
+    saved.record[len] = 0;
+
+    /* Other tools, damage and limits. */
+    not_awake(&s, wake_with(&s, "[\"find\",\"buy\",\"pay\",\"price\",\"later\"]", "", hb_default_profile(), false), "tools");
+    for (size_t i = 0; i < saved.len; i += 7) {
+        saved.bytes[i] ^= 1;
+        not_awake(&s, wake(&s, ""), "damaged");
+        saved.bytes[i] ^= 1;
+    }
+    hbc_Profile p = hb_default_profile();
+    p.options.limits.memory_bytes = 100000;
+    not_awake(&s, wake_with(&s, SHOP, "", p, false), "limits");
+    CHECK(!hb_resume(saved.bytes, saved.len, BYTES("[1]"), &p, &ctx));
+    h = wake(&s, "{\"skip\":[\"1-00000000\"]}");
+    expect(h, hbc_Kind_Failed, "checkpoint", "\"skip is for a run from the top\"");
+    CHECK(!s.len && hb_release(h));
+
+    /* Steps and calls that are used stay used, and a limit can only go down. */
+    h = recorded(&s, "export default async () => { for (let i = 0; i < 9000; i++); await pay(1); for (let i = 0; i < 9000; i++); return buy(2) }", "", "");
+    expect(h, hbc_Kind_Paused, "", "");
+    sleep_now(h);
+    p = hb_native_profile();
+    h = wake_with(&s, SHOP, decide(NULL), p, false);
+    expect(h, hbc_Kind_Done, "", "{\"n\":1}");
+    CHECK(hb_release(h));
+    p.options.limits.steps = 5000;
+    not_awake(&s, wake_with(&s, SHOP, decide(NULL), p, false), "limits");
+    p.options.limits.steps = 15000;
+    h = wake_with(&s, SHOP, decide(NULL), p, false);
+    expect(h, hbc_Kind_Failed, "steps", "\"\"");
+    CHECK(!strcmp(s.log, "2[1] ") && hb_release(h));
+    p = hb_default_profile();
+    h = recorded(&s, "export default async () => { for (let i = 0; i < 31; i++) await buy(i); await pay(1); return buy(2) }", "", "");
+    expect(h, hbc_Kind_Paused, "", "");
+    sleep_now(h);
+    h = wake_with(&s, SHOP, decide(NULL), hb_native_profile(), false);
+    expect(h, hbc_Kind_Failed, "call_limit", "\"\"");
+    CHECK(!strcmp(s.log, "2[1] ") && hb_release(h));
+
+    /* Files that are imported later, from a prepared program. */
+    hbc_Preparation made = hb_prepare_task(BYTES("{\"entry\":\"app/main\",\"export\":\"run\",\"modules\":{\"app/main\":"
+        "\"import {n} from '../lib'; export async function run(x) { const y = await later(n + x); return (await import('./rate')).default * y }\","
+        "\"lib\":\"export const n = 3\",\"app/rate\":\"export default 7\"}}"), BYTES(SHOP));
+    CHECK(made.program);
+    h = hb_start_prepared(made.program, BYTES("2"));
+    sleep_now(h);
+    CHECK(hb_release_program(made.program));
+    h = wake(&s, "");
+    call = expect(h, hbc_Kind_Call, "later", "[5]");
+    CHECK(hb_reply(h, call, false, BYTES("6")));
+    expect(h, hbc_Kind_Done, "", "42");
+    CHECK(state_of(h) == hbc_SaveStatus_Ended && hb_release(h));
+
+    /* No tool got this call after all, so it goes out when the run goes on. */
+    h = recorded(&s, "export default async () => await later(1) + await later(2)", "", "");
+    call = expect(h, hbc_Kind_Call, "later", "[1]");
+    CHECK(hb_unsend(h, call));
+    sleep_now(h);
+    h = wake(&s, "");
+    call = expect(h, hbc_Kind_Call, "later", "[1]");
+    CHECK(hb_reply(h, call, false, BYTES("4")));
+    call = expect(h, hbc_Kind_Call, "later", "[2]");
+    CHECK(hb_reply(h, call, false, BYTES("5")));
+    expect(h, hbc_Kind_Done, "", "9");
+    CHECK(hb_release(h));
+
+    /* No state: a plain value that waits, writes to repeat, a record that is lost, and other handles. */
+    h = recorded(&s, "export default () => price(1) + pay(2)", "", "");
+    CHECK(state_of(h) == hbc_SaveStatus_Ended && hb_release(h));
+    h = recorded(&s, "export default async () => { await buy(1); await buy(2); throw 1 }", "", "");
+    keep(h, saved.record, sizeof saved.record);
+    ctx = from(&s, saved.record, "");
+    ctx.answer = NULL;
+    h = shopping("export default async () => { await buy(1); await find(5); await buy(2) }", SHOP, &ctx, 0);
+    CHECK(state_of(h) == hbc_SaveStatus_Repeating);
+    call = expect(h, hbc_Kind_Call, "find", "[5]");
+    CHECK(hb_reply(h, call, false, BYTES("1")));
+    expect(h, hbc_Kind_Done, "", "null");
+    CHECK(hb_release(h));
+    ctx = from(&s, "", "");
+    h = shopping("export default async () => { for (let i = 0; i < 9; i++) await buy(i); await later(1) }", SHOP, &ctx, 1200);
+    CHECK(state_of(h) == hbc_SaveStatus_TooLarge && hb_release(h) && state_of(h) == hbc_SaveStatus_Invalid);
 }
 
 typedef struct { char text[128]; size_t len; int asked, limit; } Console;
@@ -1854,6 +2050,21 @@ static void bare_vm(void) {
     CHECK(hb_vm_do(vm, 7, twice, NULL, 0) == hbc_VmStatus_Value);
     CHECK(hb_vm_do(vm, 1, twice, set.bytes, set.len + 8) == hbc_VmStatus_Thrown);
     CHECK(vm_eval(vm, "1 + 1") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 2);
+    /* The bytes hold the handles too, so the host keeps its numbers. */
+    static uint8_t state[1 << 16];
+    CHECK(vm_eval(vm, "let turns = 0; const turn = () => ++turns; turn()") == hbc_VmStatus_Value);
+    hbc_Saving saving = hb_vm_save(vm, state, sizeof state);
+    CHECK(saving.status == hbc_SaveStatus_Saved && saving.len > 100 && saving.len <= sizeof state);
+    CHECK(hb_vm_save(vm, NULL, 0).len == saving.len && hb_vm_save(0, NULL, 0).status != hbc_SaveStatus_Saved);
+    hbc_Loading loading = hb_vm_load(state, saving.len, &p, &host);
+    CHECK(loading.status == hbc_LoadStatus_Loaded && loading.vm && loading.vm != vm);
+    CHECK(vm_eval(vm, "turn()") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 2);
+    CHECK(vm_eval(loading.vm, "turn() + twice(1)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 5);
+    CHECK(hb_vm_do(loading.vm, 1, global, set.bytes, set.len - 1) == hbc_VmStatus_Value && desk.reply.bytes[0] == 10);
+    CHECK(hb_vm_free(loading.vm));
+    CHECK(hb_vm_load(state, saving.len - 1, &p, &host).status == hbc_LoadStatus_Damaged);
+    state[200] ^= 1;
+    CHECK(hb_vm_load(state, saving.len, &p, &host).status == hbc_LoadStatus_Damaged);
     CHECK(hb_vm_free(vm) && !hb_vm_free(vm) && vm_eval(vm, "1") == hbc_VmStatus_Busy);
     p.options.limits.steps = UINT64_MAX;
     CHECK(!hb_vm_new(&p, &host));
@@ -1889,6 +2100,7 @@ int main(void) {
     no_handle_left();
     started();
     checkpoints();
+    states();
     output_and_stop();
     preparation();
     prepared_runs();

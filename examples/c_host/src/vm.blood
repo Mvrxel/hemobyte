@@ -71,7 +71,9 @@ priv const PROMISE: u32 = 10    // -> 1 pending, 2 fulfilled or 3 rejected, and 
 priv const COLLECT: u32 = 11    // -> the bytes in use
 priv const GLOBAL: u32 = 12     // -> the global object
 priv const DEFER: u32 = 13      // -> a promise that only SETTLE settles, twice
-priv const SETTLE: u32 = 14     // whether it is fulfilled, value or reason. Once for each promise of DEFER
+priv const SETTLE: u32 = 14     // whether it is fulfilled, value or reason. Only the first one counts
+priv const REDEFER: u32 = 16    // -> a promise of an earlier DEFER, twice
+priv const KEEP: u32 = 15       // the values whose handles stay. All other handles are free after it
 
 priv fn stopped(mut vm: hb.Vm, e: hb.EvalError) -> hb.Stop {
     match e {
@@ -110,12 +112,27 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
     }
     if op == COLLECT { vm.collect(); return write_value(mut vm, hb.Value.num(vm.heap.bytes.to_f64()), mut out)? }
     // One handle is the host's to free, and the other for SETTLE.
-    if op == DEFER { let p = vm.host_settled(.Keep)?; vm.root(p); write_value(mut vm, p, mut out)?; return write_value(mut vm, p, mut out)? }
+    if op == DEFER || op == REDEFER {
+        let p = if op == DEFER { vm.host_settled(.Keep)? } else { vm.heap.held(vm.heap.handle(id)) catch { _ => fail vm.error(.Type, "this value was already freed") } }
+        if !vm.host_settles(p) { fail vm.error(.Type, "the host did not make this promise") }
+        vm.root(p)
+        write_value(mut vm, p, mut out)?
+        return write_value(mut vm, p, mut out)?
+    }
     if op == GLOBAL { return write_value(mut vm, vm.global_object, mut out)? }
     if op == FUNCTION {
         let name = std.text.from_utf8_lossy(r.block(data))
         let f = vm.host_value(name, 0, id.to_u32())?
         return write_value(mut vm, f, mut out)?
+    }
+    if op == KEEP {
+        let kept: Set<u64> = Set.new()
+        while r.at < data.len { r.at += 1; let _ = kept.insert(r.u64(data)) }
+        for i in 0..vm.heap.handles.len() {
+            let bits = i | vm.heap.handles[i].gen.to_u64() << 32
+            if vm.heap.handles[i].used && !kept.contains(bits) { let _ = try vm.heap.release_handle(vm.heap.handle(bits)) }
+        }
+        return
     }
     let handle = vm.heap.handle(id)
     if op == FREE { let _ = try vm.heap.release_handle(move handle); return }
@@ -156,12 +173,55 @@ priv fn write_thrown(mut vm: hb.Vm, thrown: hb.Value, mut out: std.bytes.Bytes) 
 /// `steps`, and shares them with every `again` before it returns.
 @export("hb_vm_new") pub fn new_vm(profile: Profile, host: VmHost) -> u64 {
     let p = profile.checked() ?? return 0
-    let limits = p.options.limits
-    let vm = hb.Vm.new(hb.Limits { memory_bytes: limits.memory_bytes, stack_slots: limits.stack_slots, native_depth: limits.native_depth.to_u32()
-                                   steps: limits.steps, pending_calls: 0, interruptible: !host.stop.is_null()
-                                   code_from_strings: p.code_from_strings, typescript: p.typescript, intl: p.intl })
+    let vm = hb.Vm.new(p.vm_limits(host))
     if p.web_globals && (try vm.add_web_globals()).is_err() { return 0 }
+    vm_handle(move vm, host)
+}
+priv fn Profile.vm_limits(p: Profile, host: VmHost) -> hb.Limits {
+    let limits = p.options.limits
+    hb.Limits { memory_bytes: limits.memory_bytes, stack_slots: limits.stack_slots, native_depth: limits.native_depth.to_u32()
+                steps: limits.steps, pending_calls: 0, interruptible: !host.stop.is_null()
+                code_from_strings: p.code_from_strings, typescript: p.typescript, web_globals: p.web_globals, intl: p.intl }
+}
+priv fn vm_handle(move vm: hb.Vm, host: VmHost) -> u64 {
     match move std.hot.try_box_new<Vec<Guest>>(one(move Guest { vm: move vm, host })) { .Ok(id) => id, .Err(_) => 0 }
+}
+
+/// The whole VM as bytes, while no function of the host runs for it. It goes on unchanged. Works like hb_save_state.
+@export("hb_vm_save") pub fn save_vm(vm: u64, mut data: [u8]) -> Saving {
+    let .Claimed(pair) = std.hot.try_box_lease<Vec<Guest>>(vm, GUESTS) else { return Saving { status: .Running } }
+    let (lease, guest) = move pair
+    guest[0].vm.take_seed(guest[0].host.seed)
+    let result = try guest[0].vm.save()
+    std.hot.box_restore(move lease, move guest)
+    match move result {
+        .Ok(bytes) => {
+            if bytes.len() <= data.len() { let _ = std.slice.copy_bytes(mut data, bytes) }
+            Saving { status: .Saved, len: bytes.len() }
+        }
+        .Err(.HostState) => Saving { status: .Unportable }
+        .Err(_) => Saving { status: .Unrepeatable }
+    }
+}
+
+@repr(C, u32)
+@derive(Copy, Eq)
+pub enum LoadStatus { Loaded, Damaged, OtherEngine, Limits, Refused }
+@repr(C)
+pub struct Loading { status: LoadStatus, vm: u64 = 0 }
+
+/// A VM from the bytes of hb_vm_save, in any process with the same version of hemobyte. All numbers of values and of functions of
+/// the host are as they were, so `host.call` has to know the same functions. Each limit is the lower one of the profile and the
+/// VM's own, and flags stay as they were. Refused: as when hb_vm_new returns zero. The hash finds damage and no forgery.
+@export("hb_vm_load") pub fn load_vm(state: [u8], profile: Profile, host: VmHost) -> Loading {
+    let p = profile.checked() ?? return Loading { status: .Refused }
+    let vm = hb.Vm.load(state, p.vm_limits(host)) catch {
+        hb.LoadError.Damaged => return Loading { status: .Damaged }
+        hb.LoadError.OtherEngine => return Loading { status: .OtherEngine }
+        hb.LoadError.Limits => return Loading { status: .Limits }
+    }
+    let id = vm_handle(move vm, host)
+    if id == 0 { Loading { status: .Refused } } else { Loading { status: .Loaded, vm: id } }
 }
 
 /// False while a function of the host runs for this VM.

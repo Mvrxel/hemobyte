@@ -46,6 +46,7 @@ struct Session {
     json_bytes: u64 = 0
     context: RunContext = RunContext {}
     active: Option<hb.AgentRun> = .None
+    asleep: Option<hb.AgentRun> = .None     // One that has ended as Paused, for hb_save_state.
     messages: std.VecDeque<Message> = std.VecDeque.new()
     // Calls of hb_next, which counts them, from the number `first` on. One that is closed keeps its place with entry 0 until
     // none of them is open.
@@ -171,7 +172,11 @@ fn Session.follow(mut s: Session, c: Config, watch: Watch) needs { Desk } {
             .Host => { s.active = .Some(move task); return }
             // Whoever repeats a cell knows how it ended.
             .Pause | .Differ if s.record[0].exact => { s.active = .Some(move task); return }
-            .Pause => { task.abort(); s.finish(s.record[0].paused(c)); s.keep(move task) }
+            .Pause => {
+                if !s.book.is_empty() { task.abort() }
+                s.finish(s.record[0].paused(c))
+                if s.book.is_empty() { s.asleep = .Some(move task) } else { s.keep(move task) }
+            }
             .Differ => { task.abort(); s.finish(s.record[0].different()); s.keep(move task) }
             .Release => {
                 s.record[0].release(c, s.context)
@@ -186,7 +191,10 @@ fn Session.follow(mut s: Session, c: Config, watch: Watch) needs { Desk } {
                 provide { Capture(c, context, watch) } {
                     Outbox.swap_record(mut s.record)
                     let _ = try task.settle(due.ticket) { mut vm => try {
-                        reply_of(mut vm, kind, std.bytes.of_str(data), c.data)? ?? hb.HostReply.Keep
+                        match kind {
+                            .Some(k) => reply_of(mut vm, k, std.bytes.of_str(data), c.data)? ?? hb.HostReply.Keep
+                            .None => { let .Throw(e) = vm.too_many_pending() else { return .Ok(.Keep) }; .Reject(e) }
+                        }
                     } }
                     s.advance(c, move task)
                 }
@@ -289,7 +297,7 @@ fn Session.reply(mut s: Session, c: Config, watch: Watch, call: u32, kind: Answe
 fn Session.unsend(mut s: Session, c: Config, call: u32) -> bool needs { Desk } {
     let .Some(open) = s.open_call(call) else { return false }
     s.close_call(call)
-    s.record[0].unsend(c, s.context, open.entry)
+    s.record[0].unsend(c, s.context, open)
     true
 }
 

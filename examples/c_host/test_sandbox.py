@@ -3,7 +3,7 @@ import os
 import threading
 import unittest
 
-from sandbox import Opaque, Sandbox, ScriptError, Tool, ToolError
+from sandbox import Opaque, Sandbox, ScriptError, StateError, Tool, ToolError
 
 LIBRARY = os.environ.get('HEMOBYTE_LIBRARY', 'build/libhemobyte.so')
 
@@ -144,6 +144,57 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await error('return 1', checkpoint=lost.checkpoint)).code, 'unknown_write')
         with self.assertRaises(ValueError):
             await self.box.run('return 1', tools, checkpoint='{}')
+
+    async def test_a_paused_script_goes_on_in_the_middle(self):
+        script = '''const rows = new Map([[1, 'one']]), lucky = Math.random(); let seen = 0;
+            for (const id of input.ids) { rows.set(id, await find(id)); seen++; print(id) }
+            const paid = [await pay(rows.size, seen), await pay('tip')]; return [rows.get(1), seen, paid, lucky === Math.random()]'''
+        finds, pays, lines = [], [], []
+        tools = {'find': lambda id: finds.append(id) or later(f'row {id}'), 'pay': Tool(lambda *args: pays.append(args) or 'done', approve=True)}
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run(script, tools, {'ids': [1, 2, 3]}, log=lines.append)
+        first = caught.exception
+        self.assertEqual((first.code, len(first.pending)), ('paused', 1))
+        # Another sandbox, as in another process. The script and its input are in the state.
+        box = Sandbox(LIBRARY, steps=10_000_000)
+        with self.assertRaises(ScriptError) as caught:
+            await box.resume(first.state, tools, checkpoint=first.checkpoint)
+        self.assertEqual((caught.exception.code, caught.exception.checkpoint, pays), ('paused', first.checkpoint, []))
+        with self.assertRaises(ScriptError) as caught:
+            await box.resume(first.state, tools, checkpoint=first.checkpoint, approve=[first.pending[0]['id']])
+        second = caught.exception
+        self.assertEqual((second.code, second.pending[0]['args'], pays), ('paused', ['tip'], [(3, 3)]))
+        approve = [second.pending[0]['id']]
+        self.assertEqual(await box.resume(second.state, tools, checkpoint=second.checkpoint, approve=approve, log=lines.append),
+                         ['row 1', 3, ['done', 'done'], False])
+        self.assertEqual((finds, pays, lines), ([1, 2, 3], [(3, 3), ('tip',)], ['1\n', '2\n', '3\n']))
+        for state, options, reason in [(first.state, {'checkpoint': second.checkpoint}, 'stale'), (first.state[:-1], {}, 'damaged'),
+                                       (second.state, {}, 'checkpoint'), (first.state, {'tools': {'find': print}}, 'tools')]:
+            with self.subTest(reason), self.assertRaises(StateError) as caught:
+                await box.resume(state, **{'tools': tools, 'checkpoint': first.checkpoint, **options})
+            self.assertEqual(caught.exception.reason, reason)
+        self.assertEqual(len(pays), 2)
+        # A limit of zero lets nothing out.
+        with self.assertRaisesRegex(ScriptError, 'RangeError: too many pending host calls') as caught:
+            await Sandbox(LIBRARY, pending_calls=0).resume(second.state, tools, checkpoint=second.checkpoint, approve=approve)
+        self.assertEqual(caught.exception.kind, 'RangeError')
+        self.assertEqual(len(pays), 2)
+
+    async def test_a_store_that_fails_once_gets_nothing_after_that(self):
+        disk, paid = [], []
+        script, tools = 'await gate(); return await pay(1)', {'gate': Tool(lambda: 1, approve=True), 'pay': lambda n: paid.append(n) or n}
+
+        def store(text):
+            if '"tool":"pay"' in text:
+                raise OSError('disk full')
+            disk.append(text)
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run(script, tools, store=disk.append)
+        approve = [call['id'] for call in self.box.pending(''.join(disk))]
+        with self.assertRaises(ScriptError) as failed:
+            await self.box.resume(caught.exception.state, tools, checkpoint=''.join(disk), approve=approve, store=store)
+        self.assertEqual((failed.exception.code, str(failed.exception.__cause__), paid), ('host', 'disk full', []))
+        self.assertEqual((self.box.pending(''.join(disk)), await self.box.run(script, tools, checkpoint=''.join(disk)), paid), ([], 1, [1]))
 
     async def test_a_plan_and_a_run_that_makes_exactly_its_writes(self):
         sent, read = [], []

@@ -1,0 +1,201 @@
+/// The state of a waiting run as bytes, so that another process can go on in the middle of the script: docs/checkpoint.md. It
+/// is only good together with the checkpoint of that moment. That one has the calls with their arguments and answers, and it
+/// alone can show that something went out later.
+namespace hbc
+
+/// What the bytes hold beside the VM. `record` and `sum` name the checkpoint, and `shown` is the script's clock. `calls` has the
+/// number of each open call in the checkpoint and then the place of its ticket. `task` has the files that it can still import.
+/// `most` has the limits that the engine does not know, in the order of Head.lower.
+@derive(std.Json)
+priv struct Head { record: u64, sum: u64, shown: i64, tools: Vec<str>, calls: Vec<u32>, task: str, most: Vec<u64>, exact_integers: bool }
+
+/// Each limit is the lower one of the profile and the run's own.
+priv fn Head.lower(h: Head, move p: Profile) -> Profile {
+    let own = h.most.clone()
+    while own.len() < 7 { own.push(0) }     // Another version can have fewer. The engine refuses it next.
+    let l = p.options.limits.clone()
+    l.max_calls = std.num.min(l.max_calls, own[0])
+    l.pending_calls = std.num.min(l.pending_calls, own[1])
+    l.data_nodes = std.num.min(l.data_nodes, own[2])
+    l.data_bytes = std.num.min(l.data_bytes, own[3])
+    l.data_depth = std.num.min(l.data_depth, own[4])
+    p.options.limits = move l
+    p.json_bytes = std.num.min(p.json_bytes, own[5])
+    p.checkpoint_bytes = std.num.min(p.checkpoint_bytes, own[6])
+    p.options.exact_integers = h.exact_integers
+    move p
+}
+
+/// The bytes start with this and the length of the head. The hash of all that comes before it ends them.
+priv const MAGIC: u32 = 0x5362_6888u32
+priv const FRAME: u64 = 16
+
+/// Why a state cannot be used, for the host.
+struct Refusal { reason: str, text: str }
+
+/// The state of a run while hb_next says Waiting, and after Paused until hb_release. Copies nothing if `data` is shorter than
+/// `len`. The run goes on unchanged. Take its checkpoint after this: a run from an earlier checkpoint may have left out there,
+/// or in the store, what it only repeated, and the state needs those lines. Statuses: Ended if there is nothing to go on with, Repeating if the run has not made all
+/// earlier writes of its checkpoint again, Unportable if the script shares memory with another thread, and TooLarge if the
+/// checkpoint takes more than checkpoint_bytes.
+@export("hb_save_state") pub fn save_state(handle: u64, mut data: [u8]) -> Saving {
+    let result: Option<Result<Vec<u8>, SaveStatus>> = provide { std.Unsafe } { provide { Callbacks } { lend(handle) { mut run, _ => match run.owner {
+        .Single(c) => run.session.state(c)
+        .Prepared(id) => borrow(id) { mut p => run.session.state(p.config) } ?? .Err(.Invalid)
+    } } } }
+    match move result ?? .Err(.Invalid) {
+        .Ok(bytes) => {
+            if bytes.len() <= data.len() { let _ = std.slice.copy_bytes(mut data, bytes) }
+            Saving { status: .Saved, len: bytes.len() }
+        }
+        .Err(status) => Saving { status }
+    }
+}
+
+priv fn Session.state(mut s: Session, c: Config) -> Result<Vec<u8>, SaveStatus> needs { Desk } {
+    if s.record.is_empty() || !s.book.is_empty() || c.plan { return .Err(.Invalid) }
+    let paused = s.active.is_none()
+    let .Some(task) = if paused { s.asleep.take() } else { s.active.take() } else { return .Err(.Ended) }
+    let result = s.write_state(c, mut task)
+    if paused { s.asleep = .Some(move task) } else { s.active = .Some(move task) }
+    move result
+}
+
+priv fn Session.write_state(mut s: Session, c: Config, mut task: hb.AgentRun) -> Result<Vec<u8>, SaveStatus> needs { Desk } {
+    if s.record[0].log.lost { return .Err(.TooLarge) }
+    if s.record[0].made_left > 0 { return .Err(.Repeating) }
+    // The record has to say which calls of the earlier run this one has repeated, or going on would mistake them for others. A
+    // run that went on without a new line is still the one that the record ends with.
+    if !s.record[0].log.awake || !s.record[0].log.items.is_empty() { s.record[0].log.news = true }
+    s.record[0].log.flush(c, s.context)
+    let r = s.record[0]
+    let open = r.parked.clone()
+    for i in 0..s.messages.len() { if s.messages.get(i) is .Some(m) && m.ticket is .Some(ticket) { open.push(Open { ticket, entry: m.entry }) } }
+    for o in s.given { if o.entry != 0 { open.push(o) } }
+    for i in 0..s.own.len() { open.push(s.own.values_view()[i]) }
+    for h in r.held { open.push(Open { ticket: h.ticket, entry: r.calls[h.call.to_u64()].id }) }
+    // They go out again in the order of the script.
+    open = r.in_order(move open)
+    // A call that is not in the log could never get its answer.
+    let whole = if task.state() is .Waiting(n) { n.to_u64() == open.len() } else { false }
+    if !whole { return .Err(.Unrepeatable) }
+    let text = s.log_text(c)
+    if r.log.lost { return .Err(.TooLarge) }
+    let (record, sum) = r.log.sum(text)
+    let p = c.policy
+    let most: Vec<u64> = [p.max_calls, p.pending_calls, p.data_nodes, p.data_bytes, p.data_depth, c.json_bytes, c.log_bytes]
+    let head = Head { record, sum, shown: s.context.epoch_ms, tools: [], calls: [], task: c.files.manifest(), most, exact_integers: c.data.exact_integers }
+    for tool in c.tools { head.tools.push(tool.name.clone()) }
+    for o in open { head.calls.push(o.entry); head.calls.push(o.ticket.place()) }
+    let vm = task.save() catch { hb.SaveError.Ended => return .Err(.Ended), hb.SaveError.HostState => return .Err(.Unportable), hb.SaveError.Engine => return .Err(.Unrepeatable) }
+    let json = std.json.encode(head)
+    let out = std.bytes.Bytes.with_capacity(FRAME + json.len() + vm.len())
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(json.len().to_u32())
+    out.push_str(json)
+    out.push_bytes(vm)
+    let hash = std.hash.xxh64(out.view_of(), 0)
+    out.push_u64_le(hash)
+    .Ok(out.into_vec())
+}
+
+priv fn read_head(state: [u8]) -> Head fails { Refusal } {
+    let damaged = "this is not a state that a run gave, or it is damaged"
+    if state.len() < FRAME || std.bytes.load_u32_le(state, 0) != MAGIC { fail Refusal { reason: "damaged", text: damaged } }
+    let end = state.len() - 8
+    let head = std.bytes.load_u32_le(state, 4).to_u64()
+    if head > end - 8 || std.hash.xxh64(state[0..end], 0) != std.bytes.load_u64_le(state, end) { fail Refusal { reason: "damaged", text: damaged } }
+    // Another version can have another head.
+    std.json.decode_bytes<Head>(state[8..8 + head]) catch { _ => fail Refusal { reason: "engine", text: OTHER_ENGINE } }
+}
+priv const OTHER_ENGINE: str = "another version of hemobyte saved this state. Start a run from its checkpoint without the state"
+
+/// Go on with a run in the middle of its script, on any machine that has the same version of hemobyte. `context.checkpoint` is
+/// the text of hb_checkpoint, or of the store, at the time of hb_save_state, and `tools` has the same names in the same order.
+/// Each limit is the lower one of the profile and the run's own, and the steps and calls that it used stay used.
+///
+/// `context.decisions` is as for a run from a checkpoint, without `skip`. The calls with a decision get their answers or go out
+/// again. So do reads and calls that no tool had got. A write that a tool had got needs a decision: otherwise the first event is
+/// Failed with the name `unknown_write`, and the state stays good.
+///
+/// Failed with the name `state` means that nothing of the script ran. Its text is {"reason":word,"message":text}. The reason is
+/// `stale` if the checkpoint has gone on since: start a run from it without the state. `checkpoint` is one that does not belong to
+/// the state, `engine` a state of another version, `damaged`, `tools` and `limits` say what is wrong.
+/// The hash finds damage and no forgery, so keep a state where only the host can write.
+@export("hb_resume") pub fn resume(state: [u8], tools: [u8], profile: Profile, context: RunContext) -> u64 {
+    if !valid_epoch(context.epoch_ms) { return 0 }
+    let head = try read_head(state)
+    let profile = profile.checked() ?? return 0
+    if head is .Ok(h) { profile = h.lower(move profile) }
+    let files = taskmap.Task.single([], "task.mjs", "default")
+    if head is .Ok(h) && !h.task.is_empty() {
+        match parse_task(std.bytes.of_str(h.task), profile) {
+            .Some(task) => { files = move task }
+            .None => { head = .Err(Refusal { reason: "limits", text: "the files of this run are longer than source_bytes or manifest_bytes" }) }
+        }
+    }
+    let config = Config.new(move files, tools, profile) ?? return 0
+    let watch = bind_attempt(context.attempt) ?? return 0
+    let id = register(.Single(move config), Session { context }, move watch)
+    provide { std.Unsafe } { provide { Callbacks } { let _ = lend(id) { mut run, watch =>
+        if run.owner is .Single(c) { run.session = Session.resume(c, watch, head, state, context) }
+    } } }
+    id
+}
+
+/// The profile that hb_resume makes of this one, for a host that checks `json_bytes` or `pending_calls` itself. The steps, the
+/// memory and the stack stay as they are here, although the run can have less. So does all of it for a state that is refused.
+@export("hb_resume_profile") pub fn resume_profile(state: [u8], profile: Profile) -> Profile {
+    match move try read_head(state) { .Ok(h) => h.lower(profile.clone()), .Err(_) => profile.clone() }
+}
+
+priv fn Session.resume(c: Config, watch: Watch, head: Result<Head, Refusal>, state: [u8], context: RunContext) -> Session needs { Desk } {
+    let s = Session { context, json_bytes: c.json_bytes, record: one(Record.new(c, context)) }
+    s.wake(c, head, state) catch {
+        Refusal { reason, text } => {
+            s.record.clear()
+            s.finish(if reason == "decisions" { failure("checkpoint", text) } else { Message { kind: .Failed, name: "state", data: "{\"reason\":${std.json.encode(reason)},\"message\":${std.json.encode(text)}}" } })
+            return move s
+        }
+    }
+    if s.record[0].unknown() is .Some(message) { s.active = .None; s.finish(move message); return move s }
+    // Whoever reads the store from now on finds that the run has gone on.
+    s.record[0].log.open(context)
+    s.follow(c, watch)
+    s.deliver(c, finish_once)
+    move s
+}
+
+priv fn Session.wake(mut s: Session, c: Config, head: Result<Head, Refusal>, state: [u8]) needs { Desk } fails { Refusal } {
+    let h = match head { .Ok(h) => h.clone(), .Err(Refusal { reason, text }) => fail Refusal { reason: reason.clone(), text: text.clone() } }
+    let given: Vec<str> = []
+    for tool in c.tools { given.push(tool.name.clone()) }
+    if given != h.tools { fail Refusal { reason: "tools", text: "the run has the tools ${h.tools}, in this order" } }
+    if c.plan { fail Refusal { reason: "tools", text: "a plan runs from the top" } }
+    let checkpoint = Desk.text(s.context.checkpoint, s.context.checkpoint_len)
+    if !checkpoint.is_empty() && !checkpoint.ends_with("\n") { checkpoint.push("\n") }
+    let bytes = std.bytes.of_str(checkpoint)
+    let same = bytes.len() >= h.record && std.hash.xxh64(bytes[0..h.record], 0) == h.sum
+    if !same { fail Refusal { reason: "checkpoint", text: "the state was not saved with this checkpoint" } }
+    if bytes.len() > h.record { fail Refusal { reason: "stale", text: "the run has gone on since this state was saved. Start a run from its checkpoint without the state" } }
+    let limits = c.limits(true) ?? fail Refusal { reason: "limits", text: "the task needs more than these limits" }
+    let from = 8 + std.bytes.load_u32_le(state, 4).to_u64()
+    let task = hb.AgentRun.load(state[from..state.len() - 8], limits, c.policy.max_calls.to_u32()) catch {
+        hb.LoadError.OtherEngine => fail Refusal { reason: "engine", text: OTHER_ENGINE }
+        hb.LoadError.Limits => fail Refusal { reason: "limits", text: "the run has used up these limits, or it needs more memory, or Intl, than they allow" }
+        hb.LoadError.Damaged => fail Refusal { reason: "damaged", text: "the state is damaged" }
+    }
+    let open: Vec<Open> = []
+    for i in 0..h.calls.len() / 2 {
+        let ticket = task.ticket_at(h.calls[2 * i + 1]) ?? fail Refusal { reason: "damaged", text: "the state is damaged" }
+        open.push(Open { ticket, entry: h.calls[2 * i] })
+    }
+    s.record[0].wake(c, s.context, checkpoint, Desk.text(s.context.decisions, s.context.decisions_len), open) catch {
+        Misuse { text } => fail Refusal { reason: "decisions", text }
+        Refusal { reason, text } => fail Refusal { reason, text }
+    }
+    s.context.seed = s.record[0].log.seed
+    s.record[0].now = std.num.max(s.context.epoch_ms, h.shown)
+    s.context.epoch_ms = h.shown
+    s.active = .Some(move task)
+}

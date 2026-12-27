@@ -2,7 +2,7 @@
 /// appends to two lists beside the VM, and the text is made when somebody wants it.
 namespace hbc
 
-const VERSION: u64 = 1
+const VERSION: u64 = 2
 /// What a step takes in the text besides its JSON, more or less.
 priv const STEP_BYTES: u64 = 64
 
@@ -15,9 +15,9 @@ priv const STEP_BYTES: u64 = 64
 enum Step { Call, Queue, Wait, Plan, Sent, Queued, Answer, Repeat, Given, Both }
 
 /// How the script gets an answer: while it waits, inside the call as a settled promise, or as a plain value. Due means that
-/// it gets it at the line Given.
+/// it gets it at the line Given, and Full the same for the error that the script waits for too many calls.
 @derive(Copy, Eq)
-enum Way { Later, Settled, Plain, Due }
+enum Way { Later, Settled, Plain, Due, Full }
 
 /// Whether a sent call did its work is unknown. A failed one did nothing, with an error message (Error) or any JSON (Reason).
 @derive(Copy, Eq)
@@ -38,9 +38,11 @@ struct Log {
     news: bool = false          // The host has had a call of this run, so its steps count.
     begun: bool = false         // The host has the first line of this run.
     resumed: bool = false       // It started from `from`, with these decisions of the host.
+    awake: bool = false         // It went on from there in the middle of the script, see state.blood.
     calls: u32 = 0              // The number of the last call.
     from: str = "", decisions: str = ""
     items: Vec<Item> = [], data: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0, hash: std.hash.Xxh64 = std.hash.Xxh64.new(0)     // Of all that is in the store.
 }
 
 /// False if there is no room for steps with this much text.
@@ -113,10 +115,18 @@ fn Log.answer(mut l: Log, call: u32, way: Way, fate: Fate, data: [u8], time: Opt
     l.add(Item { step: .Answer, way, fate, call, len: data.len().to_u32(), time: time ?? NO_TIME }, data)
 }
 
-/// The host's decisions count even if the run brings nothing new. So does a plan, which takes back earlier approvals.
+/// The host's decisions count even if the run brings nothing new. So does a plan, which takes back earlier approvals, and that
+/// a run goes on from its state, which is no longer good then.
 fn Log.open(mut l: Log, context: RunContext) needs { Desk } {
-    if l.stored && (l.plan || !l.decisions.is_empty()) { l.begun = true; Desk.store(context, l.first_line()) }
+    if l.stored && (l.plan || l.awake || !l.decisions.is_empty()) { l.begun = true; l.put(context, l.first_line()) }
 }
+priv fn Log.put(mut l: Log, context: RunContext, text: str) needs { Desk } {
+    l.count(text)
+    Desk.store(context, text)
+}
+fn Log.count(mut l: Log, text: str) { l.sent += text.len(); l.hash.update(std.bytes.of_str(text)) }
+/// The length and hash of the whole record. `text` is what Log.text gives.
+fn Log.sum(l: Log, text: str) -> (u64, u64) { if l.stored { (l.sent, l.hash.finish()) } else { (text.len(), std.hash.xxh64(std.bytes.of_str(text), 0)) } }
 
 /// Before a tool starts, and after it has answered, the host's store gets what is new.
 fn Log.flush(mut l: Log, c: Config, context: RunContext) needs { Desk } {
@@ -125,7 +135,7 @@ fn Log.flush(mut l: Log, c: Config, context: RunContext) needs { Desk } {
     l.begun = true
     l.items.clear()
     l.data = std.bytes.Bytes.new()
-    Desk.store(context, text)
+    l.put(context, text)
 }
 
 /// The whole text, or nothing if the host keeps it. A run without news leaves only its decisions behind. `idle`
@@ -155,7 +165,7 @@ priv fn Log.lines(l: Log, c: Config, idle: [u32]) -> str {
 priv fn Log.first_line(l: Log) -> str {
     let plan = if l.plan { ",\"plan\":true" } else { "" }
     if !l.resumed { return "{\"step\":\"start\",\"version\":$VERSION,\"seed\":\"${l.seed}\",\"now\":${l.start}$plan}\n" }
-    "{\"step\":\"run\"$plan,\"decisions\":${if l.decisions.is_empty() { "{}" } else { l.decisions }}}\n"
+    "{\"step\":\"${if l.awake { "resume" } else { "run" }}\"$plan,\"decisions\":${if l.decisions.is_empty() { "{}" } else { l.decisions }}}\n"
 }
 
 priv fn Item.push_line(i: Item, mut out: std.bytes.Bytes, c: Config, data: [u8]) {
@@ -177,6 +187,7 @@ priv fn Item.push_line(i: Item, mut out: std.bytes.Bytes, c: Config, data: [u8])
         .Answer => {
             if i.way == .Settled { out.push_str(",\"way\":\"settled\"") }
             if i.way == .Due { out.push_str(",\"way\":\"due\"") }
+            if i.way == .Full { out.push_str(",\"way\":\"full\"") }
             if i.way == .Plain { out.push_str(",\"way\":\"plain\"") }
             if i.time != NO_TIME { out.push_str(",\"time\":${i.time}") }
             out.push_str(if i.fate == .Value { ",\"value\":" } else if i.fate == .Reason { ",\"reason\":" } else { ",\"error\":" })

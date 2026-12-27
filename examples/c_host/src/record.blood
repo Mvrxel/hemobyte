@@ -20,6 +20,7 @@ priv struct Entry {
     way: Way = .Later
     time: Option<i64> = .None   // The clock after an answer that moved it.
     data: str = ""              // JSON, or the message of an Error.
+    full: bool = false          // That Error is the engine's: the script waits for too many calls.
     approved: bool = false      // A person agreed to exactly this call, which no tool got so far.
     decided: bool = false       // The answer is the host's own decision, so it stays.
     skip: bool = false          // A made write that the script may leave out, because the host said so.
@@ -54,6 +55,7 @@ struct Record {
     pending: u32 = 0                            // The most calls that may wait for a tool at the same time.
     flying: u32 = 0                             // Calls that the host has or finds in hb_next.
     waiting: u32 = 0                            // Calls that wait for a person.
+    parked: Vec<Open> = []                      // These, and the ones that no tool got after all.
     queue: Vec<Pending> = []                    // Calls that Session.enqueue has not seen yet.
     last_word: Option<Message> = .None          // Why the run ends, whatever the script says.
     ended: bool = false
@@ -184,10 +186,18 @@ fn Record.take_back(mut r: Record, call: u32) {
     if !r.plans(call) { r.log.take_back() }
 }
 /// The host had a call, but no tool got it.
-fn Record.unsend(mut r: Record, c: Config, context: RunContext, call: u32) needs { Desk } {
-    if r.plans(call) { return }
-    r.log.mark(.Queued, call)
+fn Record.unsend(mut r: Record, c: Config, context: RunContext, open: Open) needs { Desk } {
+    if r.plans(open.entry) { return }
+    r.parked.push(open)
+    r.log.mark(.Queued, open.entry)
     r.log.flush(c, context)
+}
+/// The numbers of open calls in the order in which this script made them, which is another one than in an earlier run.
+fn Record.in_order(r: Record, move open: Vec<Open>) -> Vec<Open> {
+    let places: Map<u32, u64> = Map.new()
+    if r.strict { for i in 0..r.calls.len() { places.insert(r.calls[i].id, i) } }
+    open.sort_by_key { o => places.get(o.entry) ?? o.entry.to_u64() }
+    move open
 }
 /// Whether the answer to a call is made up.
 fn Record.plans(r: Record, call: u32) -> bool {
@@ -198,7 +208,7 @@ fn Record.plans(r: Record, call: u32) -> bool {
 /// The clock for an answer that comes now. It stands still until the script has repeated what a write depends on.
 fn Record.clock(mut r: Record, shown: i64, epoch_ms: Option<i64>) -> i64 {
     if !r.strict { return epoch_ms ?? shown }
-    r.now = epoch_ms ?? std.num.max(r.now, shown)
+    r.now = std.num.max(epoch_ms ?? shown, std.num.max(r.now, shown))
     if r.live && !r.guard || r.made_left == 0 && r.waiting_left == 0 { r.now } else { shown }
 }
 
@@ -255,6 +265,13 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
         if !approved && (plain || r.exact || r.made_like(name, args) is .None) { return r.wait(mut vm, c, plain, at)? }
     }
     if r.exact && found is .None { r.end(failure("different_call", "${name}(${args[1u64..args.len() - 1]})")); fail hb.Stop.Halt(.Steps) }
+    // A read that waited for a person is a write now, or the other way round. That is another call, and nobody makes the old
+    // one any more.
+    if found is .None && r.waiting_other(name, args, read) is .Some(k) {
+        r.waiting_left -= 1
+        r.old[k].used = true
+        instead = r.old[k].id
+    }
     let ask = !approved && !plan && (rule & APPROVE != 0 || found is .Some(_))
     let hold = !r.live && (!read || ask || approved)
     if found is .None {
@@ -296,7 +313,8 @@ priv fn Record.wait(mut r: Record, mut vm: hb.Vm, c: Config, plain: bool, at: u3
     r.calls[at.to_u64()].fate = .Waiting
     r.waiting += 1
     if plain { r.end(r.paused(c)); fail hb.Stop.Halt(.Steps) }
-    let (promise, _) = vm.host_pending()?
+    let (promise, ticket) = vm.host_pending()?
+    r.parked.push(Open { ticket, entry: r.calls[at.to_u64()].id })
     promise
 }
 fn Record.paused(r: Record, c: Config) -> Message {
@@ -371,15 +389,32 @@ priv fn push_sorted(mut out: std.bytes.Bytes, n: std.json.DocNode) {
 }
 
 /// The entry of the checkpoint that answers this call: the first equal one that is left. A read has to find the same
-/// writes made and answered as it did then, or its answer may be older than they are.
+/// writes made and answered as it did then, or its answer may be older than they are. A write never finds a read: neither its
+/// answer nor its approval is for something that changes the world. And a read does not find a write that waits, or its
+/// approval and its answer would count for that write.
+/// An approval or a refusal of a read is no answer that can be too old.
 priv fn Record.find(mut r: Record, tool: str, args: str, read: bool) -> Option<u64> {
     if r.old.is_empty() { return .None }
     let .Some(places) = r.places.get_view(call_key(tool, args)) else { return .None }
     for k in 0..places.len() {
         let i = places[k]
         let e = r.old[i.to_u64()]
-        if e.used || e.read && !r.exact && !r.guard && (!read || r.live || !r.same_writes(e)) { continue }
+        if e.used { continue }
+        if !r.exact {
+            if e.read != read && (e.read || e.fate == .Waiting) { continue }
+            let answered = e.fate != .Waiting && !(e.decided && e.fate == .Error)
+            if e.read && !r.guard && answered && (r.live || !r.same_writes(e)) { continue }
+        }
         return .Some(i.to_u64())
+    }
+    .None
+}
+
+priv fn Record.waiting_other(r: Record, tool: str, args: str, read: bool) -> Option<u64> {
+    let .Some(places) = r.places.get_view(call_key(tool, args)) else { return .None }
+    for k in 0..places.len() {
+        let i = places[k].to_u64()
+        if !r.old[i].used && r.old[i].read != read && r.old[i].fate == .Waiting { return .Some(i) }
     }
     .None
 }
@@ -449,6 +484,7 @@ fn Record.release(mut r: Record, c: Config, context: RunContext) needs { Desk } 
         if h.ask {
             r.calls[h.call.to_u64()].fate = .Waiting
             r.waiting += 1
+            r.parked.push(Open { ticket: h.ticket, entry: r.calls[h.call.to_u64()].id })
             r.log.news = true
             continue
         }
@@ -459,6 +495,16 @@ fn Record.release(mut r: Record, c: Config, context: RunContext) needs { Desk } 
             .Answered(.Plain, _) => r.end(failure("tool_answer", "the tool ${c.tools[h.tool.to_u64()].name} answers with Return or Throw, and in a run from a checkpoint that needs \"plain\":true beside its name"))
             // It follows everything in the checkpoint.
             .Answered(_, _) => r.due.push(Due { at: NONE, call: h.call, ticket: h.ticket })
+            // As in Record.queue_up, but the script has its promise already.
+            .Queue if r.flying >= r.pending => {
+                let i = h.call.to_u64()
+                r.calls[i].fate = .Error
+                r.calls[i].data = TOO_MANY
+                r.calls[i].full = true
+                r.calls[i].old = NONE
+                r.log.answer(entry, .Full, .Error, std.bytes.of_str(TOO_MANY))
+                r.due.push(Due { at: NONE, call: h.call, ticket: h.ticket })
+            }
             .Queue => {
                 r.flying += 1
                 r.queue.push(Pending { ticket: h.ticket, tool: h.tool, args: r.calls[h.call.to_u64()].args.clone(), entry })
@@ -473,21 +519,30 @@ fn Record.release(mut r: Record, c: Config, context: RunContext) needs { Desk } 
     r.log.flush(c, context)
 }
 
-/// Take an answer that is due, with its kind and the time that the script sees from then on.
-fn Record.take_due(mut r: Record, i: u64, shown: i64) -> (Due, AnswerKind, str, i64) {
+/// Take an answer that is due, with its kind and the time that the script sees from then on. No kind stands for the error of
+/// Vm.too_many_pending.
+fn Record.take_due(mut r: Record, i: u64, shown: i64) -> (Due, Option<AnswerKind>, str, i64) {
     let d = r.due[i]
     let _ = try r.due.remove(i)
     let e = r.calls[d.call.to_u64()]
     if e.old != NONE {
         let old = e.old.to_u64()
-        r.log.given(e.id)
+        // The host has just given this answer, so it comes now. A later run finds the time in the record.
+        if r.old[old].decided && r.old[old].time.is_none() {
+            r.old[old].time = .Some(r.clock(shown, .None))
+            r.log.news = true
+            r.log.given(e.id, r.old[old].time)
+        }
+        else { r.log.given(e.id) }
         r.finish_write(old)
-        return (d, kind_of(r.old[old].fate, .Later), r.old[old].data.clone(), r.old[old].time ?? shown)
+        // A run that went on from its state can be later than the answer.
+        return (d, if r.old[old].full { .None } else { .Some(kind_of(r.old[old].fate, .Later)) }, r.old[old].data.clone(), std.num.max(r.old[old].time ?? shown, shown))
     }
-    if e.planned { return (d, .Resolve, e.data.clone(), shown) }
+    if e.planned { return (d, .Some(.Resolve), e.data.clone(), shown) }
     let now = r.clock(shown, .None)
-    r.log.given(e.id, if now != shown { .Some(now) } else { .None })
-    (d, kind_of(e.fate, .Later), e.data.clone(), now)
+    if e.decided { r.log.news = true }
+    r.log.given(e.id, if now != shown || e.decided { .Some(now) } else { .None })
+    (d, if e.full { .None } else { .Some(kind_of(e.fate, .Later)) }, e.data.clone(), now)
 }
 
 /// What such a run ends with instead of the result or failure of its script.
@@ -564,6 +619,7 @@ fn Record.different(r: Record) -> Message {
 fn Record.unknown(r: Record) -> Option<Message> {
     let calls: Vec<str> = []
     for e in r.old { if !e.read && e.fate == .Sent { calls.push(shown_call(e)) } }
+    for e in r.calls { if !e.read && e.fate == .Sent { calls.push(shown_call(e)) } }
     if calls.is_empty() || r.exact { return .None }
     .Some(failure("unknown_write", "It is unknown whether ${list_calls(calls)} happened, because the earlier run ended before the answer. Give the answer in `answers`, or name the call in `approve` to send it again."))
 }
@@ -582,28 +638,70 @@ priv fn push_call(mut out: std.bytes.Bytes, e: Entry) {
 /// makes a call that is not in there.
 fn Record.load(mut r: Record, checkpoint: str, decisions: str, exact: bool = false) fails { Misuse } {
     r.exact = exact
-    r.read(checkpoint)?
+    let run = r.read(checkpoint)?
+    r.merge(mut run)
     if !decisions.is_empty() {
         let doc = std.json.Doc.parse_bytes(std.bytes.of_str(decisions)) catch { _ => fail Misuse { text: "the decisions are not JSON" } }
         r.decide(doc.root())?
     }
+    r.follow(checkpoint, decisions)
+    r.live = false
+}
+priv fn Record.follow(mut r: Record, checkpoint: str, decisions: str) {
     r.log.resumed = true
     r.log.news = false
     r.log.decisions = decisions.clone()
-    if !r.log.stored {
-        r.log.from = if checkpoint.ends_with("\n") { checkpoint.clone() } else { "$checkpoint\n" }
-        if checkpoint.len() > r.log.room { r.log.lose() } else { r.log.room -= checkpoint.len() }
-    }
+    let from = if checkpoint.ends_with("\n") { checkpoint.clone() } else { "$checkpoint\n" }
+    if r.log.stored { r.log.count(from) }
+    else if from.len() > r.log.room { r.log.lose() }
+    else { r.log.room -= from.len(); r.log.from = move from }
     r.strict = true
     r.settle_old()
-    r.live = false
-    r.pending = std.num.max(r.pending, 1)
+}
+
+/// Go on in the middle of the last run of a checkpoint, which has these calls open. It had made every earlier write again.
+fn Record.wake(mut r: Record, c: Config, context: RunContext, checkpoint: str, decisions: str, open: Vec<Open>) needs { Desk } fails { Misuse, Refusal } {
+    let run = r.read(checkpoint)?
+    if !decisions.is_empty() {
+        let doc = std.json.Doc.parse_bytes(std.bytes.of_str(decisions)) catch { _ => fail Misuse { text: "the decisions are not JSON" } }
+        r.decide_open(mut run, doc.root())?
+    }
+    r.follow(checkpoint, decisions)
+    r.log.awake = true
+    r.made_left = 0
+    r.waiting_left = 0
+    for i in 0..r.old.len() {
+        if r.old[i].used || r.old[i].fate != .Waiting { continue }
+        // Record.merge drops the others, so a run from the top asks anew. This one does too.
+        if r.old[i].approved { r.waiting_left += 1 } else { r.old[i].used = true }
+    }
+    for o in open {
+        let i = run.places.get(o.entry) catch { _ => fail Misuse { text: "the checkpoint does not have call ${o.entry}" } }
+        let e = run.calls[i.to_u64()].clone()
+        let call = r.calls.len().to_u32()
+        let tool = 0u64
+        while tool < c.tools.len() && c.tools[tool].name != e.tool { tool += 1 }
+        if tool == c.tools.len() { fail Misuse { text: "there is no tool ${e.tool}" } }
+        if e.fate == .Value || e.fate == .Reason || e.fate == .Error { r.due.push(Due { at: e.answered, call, ticket: o.ticket }) }
+        else if e.fate == .Waiting && !e.approved { r.waiting += 1; r.parked.push(o) }
+        // Record.unknown finds a write that was sent.
+        else if e.fate != .Sent || e.read {
+            // It goes out under the rules that hold now, but the record cannot say that a read became a write.
+            let rule = c.rule(tool.to_u32())
+            if rule & ASK != 0 { rule = rule | Desk.mark(context, tool.to_u32(), e.args) }
+            let read = rule & READ != 0
+            if read != e.read { fail Refusal { reason: "tools", text: "${shown_call(e)} is a ${if read { "read" } else { "write" }} now, which it was not when the script made it" } }
+            if !e.approved && (rule & APPROVE != 0 || r.guard && !read) { fail Refusal { reason: "tools", text: "${shown_call(e)} needs approval now, which it did not when the script made it" } }
+            r.held.push(Held { call, ticket: o.ticket, tool: tool.to_u32(), ask: false, line: 0, column: 0 })
+        }
+        r.calls.push(move e)
+    }
 }
 
 /// The calls of a log that need the host: writes with an unknown outcome and calls that wait for a person.
 fn asks(checkpoint: str) -> str {
     let r = Record {}
-    if (try r.read(checkpoint)).is_err() { return "" }
+    match move try r.read(checkpoint) { .Ok(run) => r.merge(mut run), .Err(_) => return "" }
     let out = std.bytes.Bytes.new()
     out.push_str("[")
     for e in r.old {
@@ -624,7 +722,8 @@ priv fn flag(n: std.json.DocNode, name: str) -> bool { n.get(name) is .Some(v) &
 /// A run as far as its lines are read.
 priv struct Reader { calls: Vec<Entry> = [], places: Map<u32, u32> = Map.new(), ticks: u32 = 0, begun: bool = false, plan: bool = false }
 
-priv fn Record.read(mut r: Record, text: str) fails { Misuse } {
+/// The last run stays apart from what it started from.
+priv fn Record.read(mut r: Record, text: str) -> Reader fails { Misuse } {
     let run = Reader {}
     for line in text.split("\n") {
         if line.trim().is_empty() { continue }
@@ -641,7 +740,16 @@ priv fn Record.read(mut r: Record, text: str) fails { Misuse } {
         run.begun = true
     }
     if !run.begun { fail Misuse { text: "the checkpoint is empty" } }
-    r.merge(mut run)
+    move run
+}
+/// The host decides about calls of a run that goes on.
+priv fn Record.decide_open(mut r: Record, mut run: Reader, decisions: std.json.DocNode) fails { Misuse } {
+    if decisions.get("skip").is_some() { fail Misuse { text: "skip is for a run from the top" } }
+    std.mem.swap(mut r.old, mut run.calls)
+    let done = try r.decide(decisions)
+    std.mem.swap(mut r.old, mut run.calls)
+    done?
+    for e in run.calls { run.ticks = std.num.max(run.ticks, e.answered) }
 }
 
 /// Returns false for a line that does not fit the ones before it.
@@ -664,6 +772,11 @@ priv fn Record.read_line(mut r: Record, mut run: Reader, n: std.json.DocNode, st
         r.decide(decisions)?
         return true
     }
+    if step == "resume" {
+        let .Some(decisions) = n.get("decisions") else { return false }
+        r.decide_open(mut run, decisions)?
+        return true
+    }
     let id64 = field_u64(n, "id") ?? return false
     if id64 == 0 || id64 >= NONE.to_u64() { return false }
     let id = id64.to_u32()
@@ -678,7 +791,7 @@ priv fn Record.read_line(mut r: Record, mut run: Reader, n: std.json.DocNode, st
             r.old[i].used = true
             let old = r.old[i]
             e.tool = old.tool.clone(); e.args = old.args.clone(); e.data = old.data.clone()
-            e.read = old.read; e.fate = old.fate; e.way = old.way; e.time = old.time
+            e.read = old.read; e.fate = old.fate; e.way = old.way; e.time = old.time; e.full = old.full
             e.approved = old.approved; e.decided = old.decided; e.skip = old.skip
             if field_u64(n, "instead") is .Some(other) {
                 // The script made this call earlier, and it waited. An approval for that one is still there.
@@ -731,7 +844,8 @@ priv fn Record.read_line(mut r: Record, mut run: Reader, n: std.json.DocNode, st
     else { return false }
     let way = if n.get("way") is .Some(w) { w.as_str() ?? "" } else { "" }
     run.calls[i].way = if way == "settled" { .Settled } else if way == "plain" { .Plain } else { .Later }
-    run.calls[i].answered = if way == "due" { 0u32 } else if run.calls[i].way == .Later { tick } else { run.calls[i].at }
+    run.calls[i].full = way == "full"
+    run.calls[i].answered = if way == "due" || way == "full" { 0u32 } else if run.calls[i].way == .Later { tick } else { run.calls[i].at }
     true
 }
 priv fn Record.position(r: Record, id: u32) -> Option<u64> {
@@ -739,11 +853,13 @@ priv fn Record.position(r: Record, id: u32) -> Option<u64> {
     .None
 }
 
-/// Whether the script did not reach a call that no later run may forget.
-priv fn Entry.stays(e: Entry) -> bool { !e.used && (e.made() || e.approved || e.decided) }
+/// Whether the script did not reach a call that no later run may forget. A value that a person gave for a read is none: it was
+/// for that attempt, and may be older than the writes of the next one.
+priv fn Entry.stays(e: Entry) -> bool { !e.used && (e.made() || e.approved || e.decided && !(e.read && e.fate == .Value)) }
 
 /// The end of a run, which counts if it has calls. Those that no tool got only keep their place. What the script repeated has its answer, even if it did not wait
-/// for that. What it did not reach comes last, except for reads, which may go out again if there is no plan.
+/// for that. What it did not reach comes last, except for reads, which may go out again if there is no plan, and for reads that
+/// wait: a script that comes to one asks again.
 priv fn Record.merge(mut r: Record, mut run: Reader) {
     if run.calls.is_empty() {
         if run.plan {
@@ -762,7 +878,7 @@ priv fn Record.merge(mut r: Record, mut run: Reader) {
     }
     for e in move std.mem.take(mut r.old) {
         if run.plan { e.approved = false }
-        if !e.stays() && !(r.guard && e.read && !e.used) { continue }
+        if !e.stays() && !(r.guard && e.read && !e.used && e.fate != .Waiting) { continue }
         run.ticks += 1
         e.at = run.ticks
         if !(e.fate == .Sent || e.fate == .Waiting) {
