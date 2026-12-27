@@ -319,8 +319,8 @@ export class Run {
     }
 
     async complete(script) {
-        this.start(script);
         try {
+            this.start(script);
             const value = await this.finish();
             this.#ended = true;
             // A script can forget to await a call. Its tool still starts before the run ends well.
@@ -348,7 +348,16 @@ export class Run {
             if (this.#options.unhandled) this.#tell();
             return result;
         } catch (error) {
-            if (error instanceof ScriptError) await this.close(error);
+            try {
+                if ((this.#handle || this.#record !== undefined) && !this.#engine.broken && error instanceof ScriptError) await this.close(error);
+                else this.#retract();
+            } finally {
+                // Even a lost instance may have handed the host the receipt of a write.
+                if (this.#stored) await this.stored();
+                if (this.#failure && error instanceof Error && error.code !== 'host' && Object.isExtensible(error) && !('hostError' in error)) {
+                    Object.defineProperty(error, 'hostError', { value: new ScriptError('host', '', 0, 0, { cause: this.#failure.error }) });
+                }
+            }
             throw error;
         }
     }
@@ -506,13 +515,13 @@ export class Run {
         // Even a synchronous start must return through the module before hb_job has a call number.
         const job = await ('job' in request ? request.job : tool.start(request.key, ...request.args));
         const cancel = () => tool.cancel?.(job);
-        if (this.#handle && !('job' in request)) {
+        if (this.#handle && !this.#engine.broken && !('job' in request)) {
             if (!this.#engine.call('hb_job', this.#handle, state.call, ...this.#lend(job))) throw new TypeError('the engine refused the job');
             await this.stored();
         }
         if (this.#aborted) await Promise.allSettled([Promise.resolve().then(cancel)]);
         // Neither a late start nor its cancellation is an answer for `after`.
-        if (this.#aborted || !this.#handle) return new Promise(() => {});
+        if (this.#aborted || !this.#handle || this.#engine.broken) return new Promise(() => {});
         this.#jobs.set(state.call, cancel);
         this.#portable.add(state.call);
         this.#wake();

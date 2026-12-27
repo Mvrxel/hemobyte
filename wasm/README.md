@@ -626,7 +626,9 @@ async function start(vm, store, keys, source) {
 
 Node opens the files at the start, but reads `extras.wasm` and `intl.wasm` only on first use. V8 keeps a copy of each compiled module once per process. **The first use counts against the `timeoutMs` of its run.**
 
-**In Node, a missing file throws from `new Sandbox`**, before any script runs. If a module cannot start in the middle of a script, the run rejects with an `Error` whose `cause` says why. The script cannot catch it. Other runs in the same WebAssembly instance fail too, and the next run gets a new instance. There is no in-memory checkpoint after such a failure. Use a durable `store` for writes and never repeat them blindly.
+**In Node, a missing file throws from `new Sandbox`**, before any script runs. If a module cannot load in the middle of a script, the WebAssembly instance is lost. The script cannot catch the failure. Other runs in that instance fail too, and the next run gets a new instance.
+
+**The error has no checkpoint. Only a `store` can keep the record.** The run waits for outstanding store work before rejecting with an `Error` whose `cause` says why the module failed. If the store also failed, `error.hostError.cause` gives its exception. A write may have happened even if its receipt is missing. Check with the tool before retrying; never simply repeat the write.
 
 ### Without Intl
 

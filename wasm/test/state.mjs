@@ -22,6 +22,32 @@ export function stateCases({ Pause, Sandbox, ScriptError, ToolError }) {
         return { by, log, total: rows.get(1).total, count: count.next(10).value, word: words.exec('one two')[1], lucky, next: Math.random(), start, end: Date.now() - start }`;
 
     return {
+    async 'a broken instance waits for the store to finish the receipt'() {
+        for (const path of ['run', 'resume', 'cell']) {
+            const part = path === 'resume' ? 'intl' : 'extras';
+            const box = new Sandbox({ webGlobals: true, [part]() { throw new Error('missing') } });
+            const code = 'await pay(); ' + (path === 'resume' ? '(1.5).toLocaleString("de")' : 'structuredClone(42)');
+            const tools = { pay: () => 42 }, failure = new Error('disk full');
+            let finished = false;
+            const store = async text => {
+                if (!text.includes('"step":"answer"')) return;
+                await sleep(10);
+                finished = true;
+                if (path === 'cell') throw failure;
+            };
+            let run;
+            if (path === 'resume') {
+                const { state, checkpoint } = await stop(box.run(code, { tools: { pay: pause } }));
+                run = box.resume(state, { checkpoint, tools, store });
+            } else if (path === 'cell') run = box.session({ tools }).run(code, { store });
+            else run = box.run(code, { tools, store });
+            const error = await run.catch(error => error);
+            same([finished, error.message, error.cause?.message, error.checkpoint],
+                [true, 'the WebAssembly instance failed', `${part}.wasm could not be loaded`, undefined], path);
+            if (path === 'cell') same(error.hostError?.cause === failure, true);
+        }
+    },
+
     async 'a failed load on pause leaves the checkpoint and the instance usable'() {
         let writes = 0, loads = 0;
         const box = new Sandbox({ extras: () => { loads++; throw new Error('no room') } });
