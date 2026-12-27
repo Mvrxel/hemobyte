@@ -1008,7 +1008,7 @@ priv fn Tape.last_match(mut t: Tape, mut m: LastMatch) fails { Damaged } {
     for c in mut m.caps { t.u32(mut c)? }
 }
 priv fn Tape.lexicals(mut t: Tape, mut names: Map<u32, Lexical>) fails { Damaged } {
-    let n = t.count(names.len(), 3)?
+    let n = t.count(names.len(), 4)?
     if t.loading { names = Map.new() }
     for i in 0..n {
         let (key, l) = if t.loading { (0u32, Lexical { cell: 0u32, constant: false }) } else { (names.keys_view()[i], names.values_view()[i]) }
@@ -1016,6 +1016,8 @@ priv fn Tape.lexicals(mut t: Tape, mut names: Map<u32, Lexical>) fails { Damaged
         t.key(mut k)?
         t.id(IN_CELLS, mut l.cell)?
         t.flag(mut l.constant)?
+        t.flag(mut l.out)?
+        if l.out { t.u32(mut l.length)? }
         if t.loading { names.insert(k.raw, l) }
     }
 }
@@ -1080,15 +1082,27 @@ priv fn Tape.module(mut t: Tape, mut m: Module) fails { Damaged } {
 /// and nothing is freed: a collection would clear WeakRefs, queue finalizers and drop the code that a pending call names, and
 /// a script can see all of that. Precondition: no script is running.
 fn Vm.reach(mut vm: Vm) -> (Vec<Vec<bool>>, u64) {
+    let forecast = Forecast {}
     vm.heap.begin()
-    vm.mark_parts()
-    vm.heap.mark(vm.hint.error)
+    let (named, bytes) = vm.trace_reach(mut forecast, true)
+    let live = vm.reached(named)
+    vm.heap.marks.settle()
+    (move live, bytes)
+}
+
+/// Shared by saving and inspection. The caller begins marking, reads the marks, then settles them without a sweep.
+fn Vm.trace_reach(mut vm: Vm, mut forecast: Forecast, host: bool) -> (Vec<bool>, u64) {
+    vm.mark_parts(!forecast.active, host)
+    if host { vm.heap.mark(vm.hint.error) }
+    if forecast.active { vm.forecast_roots(mut forecast) }
+    // Like weak map entries below, count even untimed buffer -> promise edges as strong.
+    for i in 0..vm.heap.waiters.entries.len() { let p = vm.heap.waiters.entries[i].promise; vm.heap.mark(p) }
     for i in 0..vm.heap.pending.len() { if vm.heap.pending[i].promise != UNDEF { let code = vm.heap.pending[i].code; vm.heap.mark_code(code) } }
     let bytes = vm.heap.code_bytes + vec_bytes(vm.heap.handles) + vec_bytes(vm.heap.pending) + vec_bytes(vm.heap.resources) + vec_bytes(vm.heap.reactions)
     let named = Vec.filled(vm.codes.len(), false)
     let (weak, refs, registries) = (0u64, 0u64, 0u64)
     loop {
-        bytes += vm.heap.trace(Waits {}, vm.codes, vm.realms, vm.modules)
+        bytes += vm.heap.trace(Waits {}, vm.codes, vm.realms, vm.modules, true)
         while weak < vm.heap.marks.weak.len() {
             let d = vm.heap.marks.weak[weak].to_u64()
             for i in 0..vm.heap.collections[d].entries.len() { let e = vm.heap.collections[d].entries[i]; vm.heap.mark_all([e.key, e.value]) }
@@ -1101,11 +1115,13 @@ fn Vm.reach(mut vm: Vm) -> (Vec<Vec<bool>>, u64) {
             for i in 0..vm.heap.registries[d].cells.len() { let c = vm.heap.registries[d].cells[i]; vm.heap.mark_all([c.target, c.token]) }
             registries += 1
         }
-        for c in 0..vm.codes.len() {
-            if named[c] || !vm.heap.code_live(c.to_u32()) { continue }
+        for i in 0..vm.heap.marks.codes.len() {
+            let c = vm.heap.marks.codes[i].to_u64()
             named[c] = true
+            if forecast.active { vm.forecast_code(mut forecast, c) }
             for s in vm.codes[c].first_site..vm.codes[c].first_site + vm.codes[c].site_count { let k = vm.sites[s.to_u64()].key; vm.heap.mark_key(k) }
         }
+        vm.heap.marks.codes.clear()
         if vm.heap.marks.gray.is_empty() { break }
     }
     vm.heap.marks.weak.clear()
@@ -1114,12 +1130,10 @@ fn Vm.reach(mut vm: Vm) -> (Vec<Vec<bool>>, u64) {
     bytes += (vm.heap.proto_shapes.len() + vm.heap.transitions.len() + vm.heap.symbols.text.len() + vm.heap.symbols.registry.len()) * MAP_BYTES
     bytes += vm.cell_bytes()
     for m in vm.modules { bytes += m.heap_bytes() }
-    let live = vm.reached(named)
-    vm.heap.marks.settle()
-    (move live, bytes)
+    (move named, bytes)
 }
 /// The colours of a marking that did not sweep. Garbage keeps the old colour, which the next marking uses again.
-priv fn Marks.settle(mut m: Marks) {
+fn Marks.settle(mut m: Marks) {
     let color = m.color
     m.objs.recolor(color); m.strs.recolor(color); m.cells.recolor(color); m.shapes.recolor(color); m.pairs.recolor(color)
     m.wides.recolor(color); m.bigs.recolor(color); m.matchers.recolor(color); m.atoms.recolor(color)
@@ -1593,7 +1607,7 @@ pub enum LoadError { Damaged, OtherEngine, Limits }
 priv const MAGIC: u32 = 0x5362_6889u32
 priv const FRAME: u64 = 21
 /// Go up when a change to the engine gives the parts of a state another meaning without changing STATE_ID.
-priv const STATE_FORMAT: u64 = 3
+priv const STATE_FORMAT: u64 = 4
 
 /// Names what the numbers in a state mean: the engine's version, its instructions and what the image has under which id.
 @budget(max_steps: 500000000, max_heap_allocs: 10000000)
