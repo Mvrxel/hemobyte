@@ -41,6 +41,12 @@ uint64_t len = hb_failure(run, text, sizeof text); /* {"kind":"TypeError","sugge
 
 Call it before or after you read the `Failed` event, until you release the run. It returns the length of the JSON and writes nothing if the buffer is shorter. Zero means that the run has not failed. `kind` is the built-in class of the error, `ToolError` for a call that you answered with `hb_fail`, or empty for a limit and for a thrown value that is no `Error`. `suggestions` lists what exists where the script used a name that does not. The [npm package](../../wasm/README.md#let-the-model-repair-its-script) shows all cases. The names come from the script and your replies, so they are as untrusted as the message. A program that `hb_prepare_task` refuses has neither.
 
+After `Done`, `hb_unhandled` gives the unhandled rejections known when the script ended, oldest first and at most 100. A run drops outstanding calls once it has its value. A cell waits for them. A place outside the entry file or current cell goes into the message instead of `line` and `column`. Both fields are zero if the place is unknown, even for an Error from an older cell. As with `hb_failure`, zero means there is nothing to read:
+
+```c
+len = hb_unhandled(run, text, sizeof text); /* [{"message":"Error: HTTP 404","line":2,"column":5,"kind":"ToolError","suggestions":[]}] */
+```
+
 ## Run a script from Python
 
 Run `pip install hemobyte` with Python 3.11+ on Linux x86-64 with glibc 2.36+. The [wheel](https://pypi.org/project/hemobyte/) includes the shared library. For a complete example, see the [quick start](../../docs/quickstart.md#python). Inside an async function, you can supply synchronous or async tools:
@@ -58,6 +64,8 @@ except ScriptError as e:
 When testing a local build, [load the matching library](../../docs/quickstart.md#python-and-c) with the repository's [`sandbox.py`](sandbox.py) instead.
 
 `e.kind` and `e.suggestions` hold what `hb_failure` returns. The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run with a `ScriptError` whose `code` is `host` and whose `__cause__` is that exception, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output. Scripts see the current time unless you pass `epoch_ms`, and other random numbers in each run unless you pass `seed`.
+
+`unhandled` gets a `ScriptError` for each unhandled rejection known when the script ended well, oldest first and at most 100. A run drops outstanding calls once it has its value. A cell waits for them. `unhandled` runs synchronously and its return value is ignored. An exception stops reporting and ends the run with code `host` and that exception as `__cause__`. For asynchronous work, collect the errors and process them after `run`.
 
 If `e.code == 'script'` and `e.checkpoint` is present, pass it to `run` with the corrected script to [reuse recorded writes](#continue-a-run-from-its-record). Without a record, stop and check which writes took effect. Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person. `box.plan` does a dry run, and `before` and `after` see each call of a tool.
 

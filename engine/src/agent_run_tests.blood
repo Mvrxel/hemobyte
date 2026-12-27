@@ -57,6 +57,27 @@ priv fn refused(mut run: hb.AgentRun, t: hb.HostTicket, expected: hb.TicketError
     assert result is .Err(e) && e == expected
 }
 
+test "a run reports the oldest hundred unhandled rejections without calling the script" {
+    provide { Tools } {
+        let run = start(r#"
+            const e = new Error();
+            Object.defineProperty(e, 'message', { get() { save(1) } });
+            Promise.reject(e);
+            (async () => { throw 1 })();
+            for (let i = 2; i < 102; i++) Promise.reject(i);
+            0
+        "#, 1, hb.Limits {})
+        assert run.state() is .Done(_)
+        let list = run.unhandled()
+        assert list.len() == 100 && Trace.calls() == 0
+        assert list[0].message == "Error" && list[0].location is .Some(at) && at.line == 2
+        for i in 1u64..100 { assert list[i].message == "$i" && list[i].location.is_none() }
+        let other = start("const why = 'same'; (async () => { throw why })().catch(() => {});\nPromise.reject(why); 0", 0)
+        let told = other.unhandled()
+        assert told.len() == 1 && told[0].location.is_none()
+    }
+}
+
 test "agent module: wait for dependency and root, invoke the live re-export once and preserve both roots" {
     provide { Tools } {
         let limits = hb.Limits { steps: 1000, pending_calls: 1, gc_stress: true }
@@ -719,6 +740,12 @@ test "agent failures identify the rejecting job and never borrow an unrelated so
 
 test "an agent failure names the place that made the Error, not what passed it on" {
     provide { Tools } {
+        let src: Vec<u8> = b"export default async input => (await (async input => {\neval('let =')\n})(input)) ?? null"
+        let syntax = hb.AgentRun.start_module(hb.Limits {}, 0, TOOLS, move src, "task.mjs", "default", .Null)
+        syntax.pump(10)
+        let .Some(e) = syntax.failure() else { assert false; return }
+        assert e.message == "SyntaxError: 'let' is a reserved identifier"
+        assert e.location is .Some(at) && at.line == 1 && at.column == 32
         let load = "const load = async () => {\n  await 1;\n  throw Error('a')\n};\n"
         let cases = [("$load load().then(v => v)", 3u32, 14u32), ("$load (async () => { await load() })()", 3, 14),
                      ("const e = Error('b');\ne.stack = '    at x (task.js:9:9)\\n';\n(async () => { throw e })()", 1, 16),
