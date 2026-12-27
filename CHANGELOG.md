@@ -40,6 +40,9 @@
 
 - In npm, a run that ends because the host's code or the WebAssembly instance failed waits for a `store` that returns a promise. Before, a host that closed its store at once could lose the answer of a write that was made.
 - In npm, an `after` hook whose promise rejects no longer keeps the answer of a write out of `store`, and a slow one no longer delays it. Before, the next run could stop with `unknown_write`.
+- In npm, an abort while a run waits for its last `store` or `after` cancels the open jobs, and a script that had ended well gives `aborted`. Before, the jobs went on.
+- In npm, a job whose `start` finishes just as the run ends no longer reaches `store` after the host has heard of the end. The next run calls `start` with the same key.
+- In npm, a run ends at once when another one breaks the instance that both share. Before, it could wait until `timeoutMs`, give `after` an error that no tool threw, or end as `paused` without anything to go on from.
 - In npm, no tool starts after another run has broken the instance that both share, because nothing could record its answer.
 - In npm, a run waits for room under `pendingCalls` to send approved calls even after the script ends.
 - A run that is cancelled or out of time no longer starts approved calls that still waited for room, and it fails also if that happens in the last of them. In Python, no tool starts after the time limit, even if `store` or `before` took too long.

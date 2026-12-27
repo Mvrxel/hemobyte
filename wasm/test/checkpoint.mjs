@@ -980,6 +980,66 @@ export function checkpointCases(hemobyte) {
         }
     },
 
+    async 'no line goes to the store after the host has heard how the run ended'() {
+        // start() finishes in one of the steps in which the run ends.
+        for (const abort of [false, true]) for (let steps = 0; steps < 9; steps++) {
+            const receipt = Promise.withResolvers(), begun = Promise.withResolvers(), waits = Promise.withResolvers(), stop = new AbortController();
+            let open = 0, lines = 0, cancelled = 0;
+            const store = async text => { open++; if (text.includes('"step":"answer"')) { waits.resolve(); await receipt.promise; } else await sleep(1); open--; lines++; };
+            const tools = { pay: () => 1, deploy: { start: () => begun.promise, wait: () => new Promise(() => {}), cancel() { cancelled++; } } };
+            const run = new Sandbox().run(`deploy(1); await pay(2); ${abort ? 'await new Promise(() => {})' : 'return 42'}`, { tools, store, signal: stop.signal })
+                .catch(error => error.code).then(end => [end, open, lines]);
+            await waits.promise;
+            if (abort) { stop.abort(); await sleep(1); }
+            receipt.resolve();
+            for (let i = 0; i < steps; i++) await null;
+            begun.resolve({ job: 1 });
+            const [end, left, told] = await run;
+            await sleep(3);
+            same([end, left, lines - told, cancelled], [abort ? 'aborted' : 42, 0, 0, +abort], `${steps} steps`);
+        }
+    },
+
+    async 'an abort during the last wait for the store cancels an open job'() {
+        for (const [script, code] of [['deploy(1); await pay(2); return 42', 'aborted'], ['deploy(1); await pay(2); null.x', 'script']]) {
+            const receipt = Promise.withResolvers(), waits = Promise.withResolvers(), stop = new AbortController(), cancelled = [];
+            const store = async text => { if (text.includes('"step":"answer"')) { waits.resolve(); await receipt.promise; } };
+            const tools = { pay: () => sleep(1), deploy: { start: () => 'job', wait: () => new Promise(() => {}), cancel(job) { cancelled.push(job); } } };
+            const run = new Sandbox().run(script, { tools, store, signal: stop.signal }).catch(error => error.code);
+            await waits.promise;
+            stop.abort();
+            receipt.resolve();
+            same([await run, cancelled], [code, ['job']]);
+        }
+    },
+
+    async 'a run ends when another one breaks their instance'() {
+        const failing = { intl() { throw new Error('gone'); } }, tl = `new globalThis['In' + 'tl'].NumberFormat('de')`, gone = 'the WebAssembly instance of this run failed';
+        for (const kind of ['run', 'idempotent', 'start', 'late start', 'wait']) {
+            const box = new Sandbox(failing), begun = Promise.withResolvers(), ends = Promise.withResolvers(), told = [], slow = () => { begun.resolve(); return ends.promise; };
+            const pay = kind === 'wait' ? { start: () => 1, wait: slow } : { [kind.split(' ').pop()]: slow, ...kind.endsWith('start') && { wait: () => 1 } };
+            const run = box.run('await pay(1)', { tools: { pay }, after: call => { told.push(call); } }).catch(error => error.message);
+            await begun.promise;
+            await sleep(1);
+            const other = box.run(tl).catch(() => {});
+            // Otherwise the tool never answers.
+            if (kind === 'late start') other.then(ends.resolve);
+            same([await Promise.race([run, sleep(1000, 'waits')]), told], [gone, []], kind);
+        }
+        // The value of a script that has ended is good. Nobody can go on from a pause without its record.
+        for (const [suspend, end] of [[false, 42], [true, gone]]) {
+            const box = new Sandbox(failing), receipt = Promise.withResolvers(), waits = Promise.withResolvers(), stop = new AbortController();
+            const run = box.run('await pay(1); more(2); return 42', { tools: { pay: () => 1, more: () => 2 }, suspend: stop.signal,
+                after: ({ tool }) => { if (tool === (suspend ? 'pay' : 'more')) { waits.resolve(); return receipt.promise; } } }).catch(error => error.message);
+            await waits.promise;
+            if (suspend) stop.abort();
+            await sleep(1);
+            await box.run(tl).catch(() => {});
+            receipt.resolve();
+            same(await run, end);
+        }
+    },
+
     async 'the store of the host has a call before its tool starts'() {
         for (const wait of [0, 1]) {
             const lines = [], seen = [], pay = id => (seen.push(lines.join('').includes(`"args":[${id}]`)), { receipt: id });
