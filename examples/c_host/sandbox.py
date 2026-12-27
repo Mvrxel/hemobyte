@@ -186,6 +186,8 @@ class Sandbox:
         c.hb_run_cell.restype, c.hb_run_cell.argtypes = c_bool, [c_uint64, c_char_p, c_size_t, POINTER(Context)]
         c.hb_save_session.restype, c.hb_save_session.argtypes = Saving, [c_uint64, c_char_p, c_size_t]
         c.hb_restore_session.restype, c.hb_restore_session.argtypes = c_uint64, [c_char_p, c_size_t] * 2 + [POINTER(Profile)]
+        c.hb_resume_session.restype, c.hb_resume_session.argtypes = c_uint64, c.hb_restore_session.argtypes
+        c.hb_resume_cell.restype, c.hb_resume_cell.argtypes = c_bool, [c_uint64, POINTER(Context)]
         c.hb_cancel.restype, c.hb_cancel.argtypes = c_bool, [c_uint64]
         c.hb_decline.restype, c.hb_decline.argtypes = c_bool, [c_uint64]
         c.hb_release.restype, c.hb_release.argtypes = c_bool, [c_uint64]
@@ -301,9 +303,16 @@ class Sandbox:
             return self._c.hb_resume(state, len(state), grants, len(grants), byref(box._profile), byref(context))
         return await box._perform(start, tools, seconds, log, epoch_ms, 0, checkpoint, approve, answers, (), store, before, after, unhandled=unhandled, suspend=suspend, signal=signal)
 
-    def session(self, tools=(), *, seed=None, saved=None):
-        """A `Session` with these tools, for code that runs one cell after another. `saved` is what `Session.save` returned."""
-        return Session(self, as_tools(tools), seed, saved)
+    def session(self, tools=(), *, seed=None, saved=None, state=None):
+        """Open a session, optionally from `save()` text or the bytes of `snapshot()` or a paused cell."""
+        box = self
+        if state is not None:
+            if not isinstance(state, bytes) or saved is not None:
+                raise TypeError('give state as bytes instead of saved')
+            self._enter()
+            box = copy.copy(self)
+            box._profile = self._c.hb_resume_profile(state, len(state), byref(self._profile))
+        return Session(box, as_tools(tools), seed, saved, state)
 
     async def _perform(self, start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store=None,
                        before=None, after=None, _plan=False, cell=False, unhandled=None, deadline=None, suspend=None, signal=None):
@@ -487,7 +496,7 @@ class Sandbox:
                 self._tell(run, unhandled, 0 if cell else 1)
             return value
         except ScriptError as e:
-            if cell:
+            if cell and e.code != 'paused':
                 self._c.hb_decline(run)     # The script must not go on after its error.
             # No tool starts after the end of its run.
             ended = True
@@ -517,8 +526,25 @@ class Sandbox:
                 for task in finished:
                     with contextlib.suppress(Exception):
                         self._settle(run, pending.pop(task), task)
+            # A late answer can have ended the cell. Look without taking another call.
+            waiting = e.code == 'paused'
+            if cell and waiting and not failure:
+                kind = self._c.hb_next(run, None, 0, None, 0).kind
+                if kind in (DONE, FAILED):
+                    waiting = False
+                    try:
+                        value = self._result(run, *self._next(run), 0)
+                        if unhandled is not None:
+                            self._tell(run, unhandled, 0)
+                        return value
+                    except ScriptError as error:
+                        self._c.hb_decline(run)
+                        e = error
+                elif kind == CALL and pending:
+                    # The drain timed out with a call that never started. Only the checkpoint goes on.
+                    waiting = False
             # This can still give lines to the store, and the record needs them.
-            state = self._state(run) if e.code == 'paused' and not cell else None
+            state = self._state(run) if waiting else None
             if not failure:
                 e.state = state
             if not store:
@@ -529,7 +555,7 @@ class Sandbox:
                     e.checkpoint, e.pending = record, self.pending(record)
             if failure and not isinstance(failure[0], Exception):
                 raise failure[0]
-            raise
+            raise e
         finally:
             closed = ended = True
             for task in watchers:
@@ -630,13 +656,16 @@ class Sandbox:
                     self._c.hb_cancel(run)
                 for task in finished.difference(watchers):
                     self._settle(run, pending.pop(task), task)
-            elif event.kind == DONE:
-                return data if not name else None if name == 'undefined' else Opaque(name, data)
             else:
-                raise self._error(run, event, name, data, above)
+                return self._result(run, event, name, data, above)
         if not isinstance(failure[0], Exception):
             raise failure[0]
         raise ScriptError('host', 'a function of the host failed') from failure[0]
+
+    def _result(self, run, event, name, data, above):
+        if event.kind != DONE:
+            raise self._error(run, event, name, data, above)
+        return data if not name else None if name == 'undefined' else Opaque(name, data)
 
     def _settle(self, run, call, task):
         try:
@@ -673,12 +702,14 @@ class Session:
 
     Make it with `Sandbox.session`, use it on that thread, and close it, or use it in a `with` statement."""
 
-    def __init__(self, box, tools, seed, saved):
+    def __init__(self, box, tools, seed, saved, state):
         box._enter()
         self._box, self._tools, self._running = box, tools, False
         self._seed = random.getrandbits(53) if seed is None else seed
         grants, text = as_grants(tools), None if saved is None else saved.encode()
-        if text is None:
+        if state is not None:
+            self._handle = box._c.hb_resume_session(state, len(state), grants, len(grants), byref(box._profile))
+        elif text is None:
             self._handle = box._c.hb_open_session(grants, len(grants), byref(box._profile))
         else:
             self._handle = box._c.hb_restore_session(text, len(text), grants, len(grants), byref(box._profile))
@@ -687,7 +718,10 @@ class Session:
         event, _, data = box._next(self._handle)
         if event.kind == FAILED:
             self.close()
+            if state is not None:
+                raise StateError(data['reason'], data['message'])
             raise ValueError(f'cannot restore the session: {data}')
+        self._waiting = event.kind == WAITING
 
     def check(self, source):
         """Check against the current names, without changing the session."""
@@ -695,7 +729,7 @@ class Session:
         code = source.encode()
         return self._box._inspection(self._box._c.hb_check_cell(self._handle, code, len(code)))
 
-    async def run(self, source, *, seconds=5.0, log=None, epoch_ms=None, checkpoint='', approve=(), answers=None, skip=(), before=None, after=None, unhandled=None, check=False, signal=None):
+    async def run(self, source, *, seconds=5.0, log=None, epoch_ms=None, checkpoint='', approve=(), answers=None, skip=(), store=None, before=None, after=None, unhandled=None, check=False, signal=None, suspend=None):
         """Run a cell and return its last expression or what it returns.
 
         A value that JSON cannot hold comes as None for `undefined`, or as an `Opaque`. After an exception the session goes
@@ -705,21 +739,52 @@ class Session:
         deadline = time.monotonic() + seconds if check else None
         if check:
             box._reject(self.check(source))
+        return await self._cell(code, seconds, log, epoch_ms, checkpoint, approve, answers, skip, store, before, after, unhandled, signal, suspend, deadline)
+
+    async def resume(self, *, checkpoint, seconds=5.0, log=None, epoch_ms=None, approve=(), answers=None, store=None, before=None, after=None, unhandled=None, signal=None, suspend=None):
+        """Go on with the waiting cell, with the checkpoint of its state and the decisions for its calls."""
+        self._check(True)
+        if not checkpoint:
+            raise ValueError('a state needs the checkpoint that came with it')
+        return await self._cell(None, seconds, log, epoch_ms, checkpoint, approve, answers, (), store, before, after, unhandled, signal, suspend)
+
+    def drop(self):
+        """Give up the waiting cell so another can run."""
+        self._check(True)
+        if not self._box._c.hb_cancel(self._handle):
+            raise RuntimeError('the library lost the cell')
+        self._waiting = False
+
+    async def _cell(self, code, seconds, log, epoch_ms, checkpoint, approve, answers, skip, store, before, after, unhandled, signal, suspend, deadline=None):
+        box = self._box
         launched = []
 
         def start(context):
             # Save the result in C before a pending signal can interrupt a Python assignment.
-            launched.extend(map(box._c.hb_run_cell, [self._handle], [code], [len(code)], [byref(context)]))
+            if code is None:
+                launched.extend(map(box._c.hb_resume_cell, [self._handle], [byref(context)]))
+            else:
+                launched.extend(map(box._c.hb_run_cell, [self._handle], [code], [len(code)], [byref(context)]))
             return self._handle if any(launched) else 0
         self._running = True
         try:
-            return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, None, before, after, cell=True, unhandled=unhandled, deadline=deadline, signal=signal)
+            return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, store, before, after, cell=True, unhandled=unhandled, deadline=deadline, signal=signal, suspend=suspend)
         except BaseException:
             if any(launched):
                 box._c.hb_decline(self._handle)
             raise
         finally:
+            if any(launched):
+                self._waiting = False
             self._running = False
+
+    def snapshot(self):
+        """The session between cells, as bytes for this version of the library."""
+        self._check()
+        state = self._box._state(self._handle)
+        if not state:
+            raise RuntimeError('cannot take a snapshot of this session')
+        return state
 
     def save(self):
         """Text from which `Sandbox.session(tools, saved=text)` makes this session again, also in another process.
@@ -728,7 +793,7 @@ class Session:
         self._check()
         size = self._box._c.hb_save_session(self._handle, None, 0)
         if size.status != SAVED:
-            raise RuntimeError(f'cannot save the session: {REASONS.get(size.status, "the library lost it")}')
+            raise RuntimeError(f'cannot save the session: {REASONS.get(size.status, "cannot replay its cells; use snapshot()")}')
         data = ctypes.create_string_buffer(size.len + 1)
         self._box._c.hb_save_session(self._handle, data, size.len)
         return data.raw[:size.len].decode()
@@ -740,11 +805,13 @@ class Session:
             self._box._c.hb_release(self._handle)
         self._handle = 0
 
-    def _check(self):
+    def _check(self, waiting=False):
         if not self._handle:
             raise RuntimeError('the session is closed')
         if self._running:
             raise RuntimeError('the session is still running another cell')
+        if self._waiting != waiting:
+            raise RuntimeError('no cell is waiting' if waiting else 'resume or drop the waiting cell first')
 
     def __enter__(self):
         return self

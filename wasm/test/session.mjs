@@ -5,6 +5,98 @@ import { same, fails, sleep } from './check.mjs';
 const never = () => new Promise(() => {});
 
 export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
+    async 'session bytes keep closures, classes, pending promises and limits'() {
+        const box = new Sandbox(), a = new Sandbox({ steps: 1000, sourceBytes: 200 }).session();
+        await a.run('let resolve; const p = new Promise(r => resolve = r)');
+        await a.run('function make(n) { return () => ++n } const next = make(39)');
+        await a.run('class Box { #x = next(); get() { return this.#x } } const b = new Box()');
+        const state = a.snapshot();
+        a.close();
+        const later = box.session({ state });
+        same(await later.run('resolve(next()); [b.get(), await p, next(), b instanceof Box]'), [40, 41, 42, true]);
+        await fails((async () => later.save())(), { message: /snapshot/ });
+        await fails(later.run(' '.repeat(201)), { name: 'RangeError' });
+        await fails(later.run('for (let i = 0; i < 10000; i++);'), { code: 'steps' });
+        later.close();
+        await fails((async () => box.session({ state, tools: { pay: never } }))(), { reason: 'tools' });
+        state[100] ^= 1;
+        await fails((async () => box.session({ state }))(), { reason: 'damaged' });
+    },
+
+    async 'session bytes continue a waiting cell once with the latest record'() {
+        const box = new Sandbox(), paid = [], tools = { pay: { approve: true, run: n => paid.push(n) } };
+        const a = box.session({ tools });
+        const { state, checkpoint, pending } = await rejected(a.run('let n = 1; n += await pay(7); n += await pay(7); n'));
+        const open = () => box.session({ tools, state });
+        const b = open(), id = pending[0].id;
+        await fails(b.run('1'), { message: /waiting/ });
+        await fails(b.check('1'), { message: /waiting/ });
+        await fails((async () => b.snapshot())(), { message: /waiting/ });
+        const again = await rejected(b.resume({ checkpoint, approve: [id] }));
+        same([again.code, paid, await b.run('n'), await a.run('n')], ['paused', [7], 2, 1]);
+        const stale = open();
+        await fails(stale.resume({ checkpoint: again.checkpoint }), { reason: 'stale' });
+        same(await stale.run('n'), 1);
+        const c = box.session({ tools, state: again.state });
+        same(await c.resume({ checkpoint: again.checkpoint, answers: { [again.pending[0].id]: { value: 40 } } }), 42);
+        same([await c.run('n'), paid], [42, [7]]);
+        const d = open();
+        d.drop();
+        same(await d.run('n'), 1);
+        await fails(box.resume(state, { checkpoint, tools }), { name: 'StateError' });
+        const foreign = await rejected(box.run('return pay(7)', { tools }));
+        await fails((async () => box.session({ state: foreign.state, tools }))(), { name: 'StateError' });
+        for (const s of [a, b, c, d, stale]) s.close();
+    },
+
+    async 'session bytes do not send a write again after a crash'() {
+        const box = new Sandbox(), paid = [];
+        const tools = { pay: { approve: true, run(n) { paid.push(n); throw Error('lost'); } } };
+        let record = '';
+        const store = line => { record += line };
+        const a = box.session({ tools });
+        const { state } = await rejected(a.run('await pay(7)', { store }));
+        const b = box.session({ tools, state });
+        const approve = [box.pending(record)[0].id];
+        await fails(b.resume({ checkpoint: record, approve, store }), { code: 'host' });
+        const c = box.session({ tools, state });
+        await fails(c.resume({ checkpoint: record, approve }), { reason: 'stale' });
+        await fails(a.run('await pay(7)', { checkpoint: record }), { code: 'unknown_write' });
+        const answers = { [box.pending(record)[0].id]: { value: 42 } };
+        same([await a.run('await pay(7)', { checkpoint: record, answers }), paid], [42, [7]]);
+        for (const s of [a, b, c]) s.close();
+    },
+
+    async 'a cell that times out with a late call has a checkpoint but no waiting state'() {
+        const control = new AbortController(), paid = [];
+        const tools = { slow: never, tick() { control.abort(); return sleep(10); }, pay: n => paid.push(n) };
+        const s = new Sandbox().session({ tools });
+        const e = await rejected(s.run('slow(); (async () => { await tick(); pay(7) })(); 42', { suspend: control.signal, timeoutMs: 100 }));
+        same([e.code, e.checkpoint.includes('"tool":"pay"'), paid], ['paused', true, []]);
+        same(e.state, undefined);
+        s.close();
+    },
+
+    async 'session bytes keep an open job through suspend and a store'() {
+        const box = new Sandbox(), control = new AbortController(), started = [], waits = [];
+        const tools = { pay: { start: key => started.push(key), wait(job) {
+            waits.push(job);
+            if (waits.length === 1) { control.abort(); return never(); }
+            return job;
+        } } };
+        let checkpoint = '';
+        const store = line => { checkpoint += line };
+        const a = box.session({ tools });
+        const e = await rejected(a.run('const value = await pay(); value', { store, suspend: control.signal }));
+        same([e.code, box.pending(checkpoint)[0].reason], ['paused', 'running']);
+        const b = box.session({ tools, state: e.state });
+        same(await b.resume({ checkpoint, store }), 1);
+        same([await b.run('value'), started.length, waits], [1, 1, [1, 1]]);
+        const c = box.session({ tools, state: e.state });
+        await fails(c.resume({ checkpoint }), { reason: 'stale' });
+        for (const s of [a, b, c]) s.close();
+    },
+
     async 'only accepted cells leave work waiting'() {
         const box = new Sandbox({ sourceBytes: 256 });
         const bug = () => { throw new Error('bug') };
@@ -119,7 +211,7 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         await a.run('say(3)');
         same(lines, [['a', '1'], ['b', '2']]);
         for (const wrong of [{ tool: {} }, { tools: { '': () => 1 } }, { tools: { a: 1 } }, { saved: {} }]) await fails((async () => new Sandbox().session(wrong))(), { name: 'TypeError' });
-        for (const options of [{ seed: 1 }, { timeoutMs: NaN }, { checkpoint: '{}' }, { store: () => {} }]) await fails(a.run('1', options), { name: /TypeError|RangeError/ });
+        for (const options of [{ seed: 1 }, { timeoutMs: NaN }, { checkpoint: '{}' }, { store: true }]) await fails(a.run('1', options), { name: /TypeError|RangeError/ });
         await fails(new Sandbox({ sourceBytes: 5 }).session().run('123456'), { name: 'RangeError', message: /sourceBytes/ });
         same(await a.run('1'), 1);
     },
@@ -267,6 +359,7 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         await fails(session.run('for (;;) n++', { timeoutMs: 1 }), { code: 'timeout' });
         await session.run('const late = find(8); "no await"');
         const running = session.run('await find(9)');
+        await fails((async () => session.snapshot())(), { message: /running/ });
         let error;
         try { session.save() } catch (e) { error = e }
         same(error.message, 'cannot save the session: it is still running a cell');

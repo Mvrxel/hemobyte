@@ -71,7 +71,7 @@ If `e.code == 'script'` and `e.checkpoint` is present, pass it to `run` with the
 
 For a service that remembers keys, use `Tool(idempotent=pay)` or `Tool(start=deploy, wait=result, cancel=cancel)`. `pay` and `deploy` get the key before the script's arguments. The same key must give the same answer or JSON job without repeating the effect. `result(job)` can run many times without changing anything. A `ToolError` from it is final. Other errors leave the job open.
 
-`run` and `resume` take `asyncio.Event` objects. Set `suspend` to pause a waiting run after `start`, without waiting for `result` or `pay`. Set `signal` to end it as `aborted` and call the optional `cancel(job)` for each open job. A session cell takes only `signal` of the two.
+`run` and `resume` take `asyncio.Event` objects, also in a session. Set `suspend` to pause a waiting run after `start`, without waiting for `result` or `pay`. Set `signal` to end it as `aborted` and call the optional `cancel(job)` for each open job.
 
 Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
 
@@ -102,6 +102,8 @@ with box.session({'search': search}) as session:
     text = session.save()                # box.session({'search': search}, saved=text) goes on from here
 ```
 
+For the same version, `box.session(tools, state=session.snapshot())` goes on without replaying any cell. If a cell pauses, open `box.session(tools, state=error.state)` and call `await later.resume(checkpoint=error.checkpoint, approve=ids)` on that session, or `later.drop()` to give up the cell. With `store`, use its latest checkpoint instead.
+
 ## Run one cell after another
 
 A session is a run handle whose VM stays. Cells of source run in it one at a time and see what earlier ones left, as in a notebook:
@@ -131,6 +133,10 @@ Steps, calls and the context count for each cell. The seed of the first cell cou
 **A corrected cell goes on like a corrected run.** After a failure, `hb_checkpoint(session)` has the record of that cell. Set it as `checkpoint` in the context of the next one. `hb_failure(session)` has what the script may have meant, also names of earlier cells, until the next cell starts.
 
 ### Save a session
+
+**For the same version**, use `hb_save_state` between cells or while one waits, before `hb_decline`. Open the bytes with `hb_resume_session(state, len, tools, tools_len, &profile)` and the same tool names in order. `hb_next` gives `Closed` between cells, `Failed` on refusal or `Waiting` once for a waiting cell. After `Waiting`, another `hb_next` gives `Closed`, but you must still use `hb_resume_cell(session, &context)` with [the matching checkpoint and decisions](../../docs/checkpoint.md#go-on-in-the-middle-of-a-script), or `hb_cancel` to drop the cell. A refusal leaves the bytes good for a new attempt. Keep the bytes where only the host can write.
+
+**For another version**, save text. This is not available after opening bytes or using a store.
 
 ```c
 hbc_Saving saved = hb_save_session(session, buffer, sizeof buffer);  /* larger than the buffer: nothing was copied */

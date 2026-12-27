@@ -132,6 +132,13 @@ export class Engine {
         return profile;
     }
 
+    /** The host must check these limits before starting a tool, too. */
+    lower(limits, profile, [state, length]) {
+        this.call('hb_resume_profile', this.names, state, length, profile);
+        for (const name of ['pendingCalls', 'jsonBytes', 'sourceBytes']) limits[name] = Number(this.view().getBigUint64(this.names + 8 * LIMITS[name][0], true));
+        return this.names;
+    }
+
     /** Read a separate, one-event handle. A cell check must not consume the session's events. */
     check(source, limits, flags, names, session, reject = false) {
         const spans = session ? this.lend(source) : this.lend(HEAD + source + TAIL, JSON.stringify(names));
@@ -271,6 +278,7 @@ export class Run {
     #aborted = false;           // Also for a start that finishes after the run.
     #paused = false;            // Whether a tool threw a Pause.
     #late = false;              // Whether a tool did not start because the host had asked to suspend.
+    #ended = false;             // A pause after Done has only a checkpoint, not a waiting script.
     #waking;                    // The state that this run goes on from.
     #arrived = [];
     #wake = () => {};
@@ -303,6 +311,7 @@ export class Run {
         this.start(script);
         try {
             const value = await this.finish();
+            this.#ended = true;
             // A script can forget to await a call. Its tool still starts before the run ends well.
             while (this.#early.size) {
                 // No tool starts any more, so nothing depends on what the hooks say.
@@ -357,18 +366,10 @@ export class Run {
         view.setBigUint64(context + 72, BigInt(spans[9]), true);
         view.setUint32(context + 80, spans[10], true);
         view.setBigUint64(context + 88, BigInt(spans[11]), true);
-        this.#handle = this.#waking ? engine.call('hb_resume', ...spans.slice(0, 2), ...spans.slice(4, 6), this.#lower(profile, spans), context)
+        if (this.#waking) this.#limits = { ...this.#limits };
+        this.#handle = this.#waking ? engine.call('hb_resume', ...spans.slice(0, 2), ...spans.slice(4, 6), engine.lower(this.#limits, profile, spans), context)
             : this.launch(...spans.slice(0, 6), profile, context);
         if (!this.#handle) throw new TypeError('the engine refused the names of the tools or the input');
-    }
-
-    /** The limits of a run that goes on, which this class needs too. No tool may start that the engine has no room for. */
-    #lower(profile, [state, length]) {
-        const engine = this.#engine, own = engine.names;
-        engine.call('hb_resume_profile', own, state, length, profile);
-        this.#limits = { ...this.#limits };
-        for (const name of ['pendingCalls', 'jsonBytes']) this.#limits[name] = Number(engine.view().getBigUint64(own + 8 * LIMITS[name][0], true));
-        return own;
     }
 
     check(script) {
@@ -664,7 +665,7 @@ export class Run {
             if (!this.#arrived.length) await this.#arrival();
             for (const settled of this.#arrived.splice(0)) this.#reply(settled);
         }
-        const state = error.code === 'paused' && this.#state();
+        const state = error.code === 'paused' && !this.#ended && this.#state();
         await this.stored();
         // It holds data and can be forged, so it stays out of logs.
         if (state && !this.#failure) Object.defineProperty(error, 'state', { value: state });

@@ -306,7 +306,7 @@ A cell that does not end well takes its waiting callbacks, promise reactions and
 
 A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value unless a call still waits for room or approval.
 
-One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed`, `store` and `suspend`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
+One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools` and `seed`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
 
 **A corrected cell can reuse recorded writes.** Check for the record just as you would for a standalone script:
 
@@ -316,6 +316,24 @@ await session.run(corrected, { checkpoint: error.checkpoint });
 ```
 
 ### Save a session
+
+**For the same version**, take bytes between cells. Opening them runs no script. Use the same tool names in the same order. Limits can go down, not up. For 100 cells that each declared one number from the last, the snapshot took 2,092 bytes and 0.26 ms to save, 1.34 ms to open. Text took 22,968 bytes and 0.25 ms to save, 3.81 ms to replay (Node, medians of 25 runs).
+
+```js
+const state = session.snapshot();
+const later = sandbox.session({ tools: { search }, state });
+```
+
+**In a waiting cell**, use the bytes on the `paused` error instead. The original session goes on without that cell. In the new one, resume it, drop it with `later.drop()` or close the session before doing anything else.
+
+```js
+const later = sandbox.session({ tools, state: error.state });
+const value = await later.resume({ checkpoint: error.checkpoint, approve: ids });
+```
+
+Use [the same checkpoint rules as for a paused run](../docs/checkpoint.md#go-on-in-the-middle-of-a-script), including the latest record from `store` if you use one. Keep the bytes and the record where only the host can write.
+
+**For another version**, save text. This is not available after opening bytes or using `store`.
 
 ```js
 const saved = session.save();                                   // a string

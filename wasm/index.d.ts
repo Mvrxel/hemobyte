@@ -203,6 +203,8 @@ export interface SessionOptions {
     seed?: number | bigint;
     /** What `save` returned. Its cells run again, but no call goes out. Throws if a cell does not do the same again. */
     saved?: string;
+    /** Instead of `saved`: bytes from `snapshot()` or a paused cell. Use the same tools in the same order. */
+    state?: Uint8Array;
 }
 
 /** Cells run one after another and see what earlier ones declared, as in a notebook. */
@@ -214,8 +216,14 @@ export interface Session {
      * comes as `undefined` or an `Opaque`. After a rejection, the session goes on with the names that got a value.
      * Rejects at once while another cell runs.
      */
-    run(source: string, options?: Omit<RunOptions, 'input' | 'tools' | 'seed' | 'store'>): Promise<any>;
-    /** Everything that `Sandbox.session` needs to go on from here, also in another process. Throws while a cell runs. */
+    run(source: string, options?: Omit<RunOptions, 'input' | 'tools' | 'seed'>): Promise<any>;
+    /** Continue the waiting cell with the checkpoint of its state and the decisions for its calls. */
+    resume(options: Omit<RunOptions, 'input' | 'tools' | 'seed' | 'skip' | 'check'> & { checkpoint: string }): Promise<any>;
+    /** Give up the waiting cell so another can run. */
+    drop(): void;
+    /** The session between cells, as bytes for this version of hemobyte. No cell runs again. */
+    snapshot(): Uint8Array;
+    /** Text for replay in another version. Not available after opening a state or using a store. */
     save(): string;
     /** Lets go of the memory. Throws while a cell runs. */
     close(): void;

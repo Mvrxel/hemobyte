@@ -1893,6 +1893,41 @@ static uint64_t restore(const uint8_t *text, size_t len, const char *tools, hbc_
     return s;
 }
 
+static void session_states(void) {
+    hbc_Profile p = hb_default_profile();
+    const char *tools = "[{\"name\":\"pay\",\"approve\":true}]";
+    uint64_t s = hb_open_session((const uint8_t *)tools, strlen(tools), &p);
+    cell(s, "let n = 1; const next = () => ++n; n", hbc_Kind_Done, "", "1");
+    CHECK(state_of(s) == hbc_SaveStatus_Saved && hb_release(s));
+    s = hb_resume_session(saved.bytes, saved.len, (const uint8_t *)tools, strlen(tools), &p);
+    expect(s, hbc_Kind_Closed, "", "");
+    cell(s, "next() + await pay(n)", hbc_Kind_Paused, "", "");
+    CHECK(state_of(s) == hbc_SaveStatus_Saved);
+    copy(s, saved.record, sizeof saved.record);
+    CHECK(hb_decline(s));
+    cell(s, "n", hbc_Kind_Done, "", "2");
+    CHECK(hb_release(s));
+    hbc_RunContext ctx = {0};
+    for (int drop = 0; drop < 2; drop++) {
+        s = hb_resume_session(saved.bytes, saved.len, (const uint8_t *)tools, strlen(tools), &p);
+        expect(s, hbc_Kind_Waiting, "", "");
+        CHECK(!hb_run_cell(s, BYTES("next()"), &ctx) && !hb_check_cell(s, BYTES("n")));
+        if (drop) CHECK(hb_cancel(s));
+        else {
+            const char *decision = decide("{\"value\":40}");
+            ctx.checkpoint = (const uint8_t *)saved.record;
+            ctx.checkpoint_len = strlen(saved.record);
+            ctx.decisions = (const uint8_t *)decision;
+            ctx.decisions_len = strlen(decision);
+            CHECK(hb_resume_cell(s, &ctx));
+            expect(s, hbc_Kind_Done, "", "42");
+        }
+        CHECK(!hb_resume_cell(s, &ctx));
+        cell(s, "next()", hbc_Kind_Done, "", "3");
+        CHECK(hb_save_session(s, NULL, 0).status == hbc_SaveStatus_Unrepeatable && hb_release(s));
+    }
+}
+
 /* Save a session, and go on in another one. */
 static void saved_sessions(void) {
     static uint8_t text[65536], again[65536], record[4096];
@@ -2348,6 +2383,7 @@ int main(void) {
     run_context();
     interruption();
     sessions();
+    session_states();
     saved_sessions();
     bare_vm();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
