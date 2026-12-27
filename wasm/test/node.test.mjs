@@ -58,6 +58,9 @@ test('unchanged text, Latin accents and ordinary collation do not need extras', 
     assert.equal(vm.eval('new Intl.Collator("fr").compare("é", "e\\u0301")'), 0);
     assert.equal(vm.eval('new Intl.NumberFormat("en").format(1234)'), '1,234');
     assert.equal(vm.eval('new Intl.DateTimeFormat("en", { year: "numeric" }).format(0)'), '1970');
+    assert.equal(vm.eval('new Intl.DurationFormat("en").format({hours:2})'), '2 hr');
+    assert.equal(vm.eval('Temporal.Duration.from("PT1.5S").toString()'), 'PT1.5S');
+    assert.equal(vm.eval('Temporal.PlainDate.from("2000-01-01").add({days:1}).day'), 2);
     assert.deepEqual(calls, ['intl']);
 });
 
