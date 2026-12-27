@@ -92,7 +92,7 @@ Three rules for your side, with the reasons in [the full description](https://he
 - Never show the checkpoint to the model or let a user edit it. It is a string with all arguments and answers, and an edited one can forge approvals. `console.log(error)` leaves it out.
 - If your process or the WebAssembly instance dies during a run, the record is lost, and a run from scratch repeats the writes. Pass a `store` to survive that.
 
-**`store` gets the record in pieces while the script runs**, and it has each call before the tool starts. It may return a promise. Then hemobyte keeps nothing, and the error has no `checkpoint`. This is also how you keep the record of a run that ended well:
+**`store` gets the record in pieces while the script runs**, and it has each call before the tool starts. It may return a promise, and a run waits for it before it ends, also with an error. With a `store`, hemobyte keeps nothing itself, and the error has no `checkpoint`. This is also how you keep the record of a run that ended well:
 
 ```js
 let checkpoint = '';

@@ -308,8 +308,8 @@ export class Run {
     }
 
     async complete(script) {
-        this.start(script);
         try {
+            this.start(script);
             const value = await this.finish();
             this.#ended = true;
             // A script can forget to await a call. Its tool still starts before the run ends well.
@@ -337,7 +337,13 @@ export class Run {
             if (this.#options.unhandled) this.#tell();
             return result;
         } catch (error) {
-            if (error instanceof ScriptError) await this.close(error);
+            try {
+                if (error instanceof ScriptError) await this.close(error);
+                else this.#retract();
+            } finally {
+                // Answers can still be on their way into the store, even if the instance has failed.
+                await this.stored();
+            }
             throw error;
         }
     }
@@ -460,7 +466,8 @@ export class Run {
         const call = () => ({ tool: name, args: JSON.parse(text), read });
         const tell = answer => { if (after) this.#chain(() => after({ ...call(), ...answer })); };
         const go = () => {
-            if (state.over) throw new Error('the run has ended');
+            // Without the instance nobody could record the answer.
+            if (state.over || this.#engine.broken) throw new Error('the run has ended');
             if (this.stopped()) throw new Pause();
             if (this.#asked) {
                 this.#late = true;
@@ -691,8 +698,13 @@ export class Run {
         return text && JSON.parse(text.slice(0, text.indexOf('\n'))).lost ? null : text;
     }
 
-    /** Resolves when `store` and `after` are done, or one of them has failed. */
-    async stored() { while (this.#stored && !this.#failure) await this.#stored.catch(() => {}); }
+    /** Resolves when `store` and `after` are done. After one of them has failed, the promise stays, and nothing else starts. */
+    async stored() {
+        for (let last; this.#stored && this.#stored !== last;) {
+            last = this.#stored;
+            await last.catch(() => {});
+        }
+    }
 
     #stop() {
         const { signal } = this.#options;

@@ -919,6 +919,35 @@ export function checkpointCases(hemobyte) {
         same(sent, []);
     },
 
+    async 'an error of the host or the instance waits for the store, so that no receipt is lost'() {
+        const failing = { intl() { throw new Error('gone'); } }, tl = `new globalThis['In' + 'tl'].NumberFormat('de')`;
+        const host = () => { throw new Error('gone'); };
+        const paused = await new Sandbox().run(`await pay(1); ${tl}`, { tools: { pay: { approve: true, run: () => 0 } } }).catch(e => e);
+        for (const [how, source, options, log] of [
+            ['run', `await pay(1); ${tl}`, failing], ['cell', `await pay(1); ${tl}`, failing], ['resume', '', failing],
+            ['run', 'await pay(1); console.log(1)', {}, host], ['cell', 'await pay(1); console.log(1)', {}, host],
+        ]) {
+            let record = how === 'resume' ? paused.checkpoint : '', open = true, paid = 0;
+            const tools = { pay: { approve: how === 'resume', run: () => ++paid } }, box = new Sandbox(options);
+            const store = async text => { await sleep(5); if (open) record += text; };
+            const error = await (how === 'run' ? box.run(source, { tools, store, log }) : how === 'cell' ? box.session({ tools }).run(source, { store, log })
+                : box.resume(paused.state, { tools, store, checkpoint: record, approve: paused.pending.map(({ id }) => id) })).catch(e => e);
+            open = false;
+            same(error.message, log ? 'a function of the host failed' : 'the WebAssembly instance failed');
+            await sleep(10);
+            // The corrected script gets the receipt, and nobody pays again.
+            const next = new Sandbox(), checkpoint = record;
+            same(await (how === 'cell' ? next.session({ tools }).run('await pay(1)', { checkpoint }) : next.run('return await pay(1)', { tools, checkpoint })), 1);
+            same(paid, 1);
+        }
+        // Runs share an instance. After one has broken it, no tool of another starts, because nothing could record its answer.
+        let sent = 0;
+        const box = new Sandbox(failing);
+        const other = box.run('await pay(1)', { tools: { pay: () => ++sent }, store: () => sleep(5) }).catch(e => e);
+        await box.run(tl).catch(() => {});
+        same([(await other).message, sent], ['the WebAssembly instance of this run failed', 0]);
+    },
+
     async 'the store of the host has a call before its tool starts'() {
         for (const wait of [0, 1]) {
             const lines = [], seen = [], pay = id => (seen.push(lines.join('').includes(`"args":[${id}]`)), { receipt: id });
