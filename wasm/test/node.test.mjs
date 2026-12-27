@@ -21,6 +21,25 @@ test('typed comparator sort fits the default memory limit', async () => {
     assert.equal(await box.run('return new Uint8Array(1350000).sort((a,b)=>a-b).length'), 1_350_000);
 });
 
+test('narrow BigInt results fit without scratch for a full-width result', () => {
+    const memoryBytes = 8_000_000, vm = new hemobyte.Vm({ memoryBytes });
+    try {
+        const x = (1n << 899999n) + (1n << 63n) + 123n;
+        vm.eval('const x = (1n << 899999n) + (1n << 63n) + 123n, y = -x');
+        vm.eval(`const fill = new ArrayBuffer(${memoryBytes - vm.collect() - 200_000})`);
+        for (const [name, n] of [['x', x], ['y', -x]]) {
+            for (const width of [0, 1, 63, 64, 65, 2000]) for (const wrap of ['asUintN', 'asIntN']) {
+                vm.collect();
+                assert.equal(vm.eval(`BigInt.${wrap}(${width}, ${name})`), BigInt[wrap](width, n));
+            }
+            vm.collect();
+            assert.equal(vm.eval(`${name} % 3n`), n % 3n);
+            assert.equal(vm.eval(`${name} & 255n`), n & 255n);
+            assert.equal(vm.eval(`${name} >> 899999n`), n >> 899999n);
+        }
+    } finally { vm.free(); }
+});
+
 test('long BigInt operations stop within a call, before returning a value or writing a line', () => {
     let polls = 0, writes = 0, last = 0, longest = 0;
     function sample() {

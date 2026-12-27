@@ -43,7 +43,7 @@ EXTRAS = {
                 Parser.skip_modifiers Parser.type_statement''',
     'realms': 'shadow_call',
     'bigints': '''Vm.big_arithmetic Vm.big_text Vm.big_failure Vm.read_big Vm.write_big Heap.long_steps Heap.long_step Wide.from_big bigint_call checked_parse bigint_convert
-                  Wide.to_big Heap.checked_result Heap.let_go checked_text big_cmp_num big_neg show_big std.bigint.big_to_str''',
+                  Wide.to_big Heap.checked_result Heap.let_go checked_text format_text big_limbs big_cmp_num big_neg show_big std.bigint.big_to_str''',
     # Keep small additions, products, shifts and divisions here. Even formatting a duration uses them.
     'shared bigints': '''std.bigint.BigInt.sub std.bigint.big_bit_op std.bigint.div_rem_norm
                          std.bigint.mul_slice std.bigint.sqr_slice''',

@@ -54,7 +54,8 @@ priv fn big_fit(limbs: u64) fails { BigError } {
 fn big_limbs(x: std.bigint.BigInt) -> u64 {
     let bits = x.bit_len()
     // A full top limb leaves no room for the sign, except in -2^(64k-1).
-    if bits % 64 == 0 && x.is_neg() && x.bit_not().bit_len() < bits { return bits / 64 }
+    // Floor division leaves -1 just for that power, without copying the magnitude.
+    if bits % 64 == 0 && x.is_neg() && x.shr(bits - 1).to_i64_wrapping() == -1 { return bits / 64 }
     bits / 64 + 1
 }
 
@@ -343,6 +344,7 @@ pub fn big_sub(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt 
     big_compact(a.sub(b), limbs)
 }
 
+@inline(never)
 pub fn big_neg(x: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
     big_fit(big_limbs(x))?
     x.neg()
@@ -402,6 +404,11 @@ pub fn big_rem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt 
 
 priv fn divide(a: std.bigint.BigInt, b: std.bigint.BigInt, op: Op, room: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { BigError } {
     let limbs = big_fit_dividend(a, b)?
+    // A single-word remainder scans the dividend without allocating a quotient.
+    if op == .Rem && b.bit_len() <= 64 {
+        if limbs >= 128 && cancelled() { fail BigError.Interrupted }
+        return a.rem(b) catch { _ => fail BigError.DivideByZero }
+    }
     if limbs >= 128 { big_check(room, limbs * 8 * 12, cancelled)? }
     let (q, r) = quotient(a, b, cancelled)?
     if op == .Div { big_compact(move q, limbs) } else { big_compact(move r, limbs) }
@@ -465,9 +472,12 @@ priv fn power(base: std.bigint.BigInt, exp: std.bigint.BigInt, room: u64, cancel
     r
 }
 
+// Beyond 2^31-1, every left shift is too large and every right shift leaves only the sign.
+priv fn shift_count(count: std.bigint.BigInt) -> u64 {
+    if count.bit_len() > 31 { 0x7fff_ffff } else { count.abs().to_u64_wrapping() }
+}
 priv fn big_shift(x: std.bigint.BigInt, count: std.bigint.BigInt, left: bool) -> std.bigint.BigInt fails { BigError } {
-    // Beyond 2^31-1, every left shift is too large and every right shift leaves only the sign.
-    let n: u64 = if count.bit_len() > 31 { 0x7fff_ffff } else { count.abs().to_u64_wrapping() }
+    let n = shift_count(count)
     let limbs = big_limbs(x)
     if left == count.is_neg() {
         if n / 64 < limbs { big_fit(limbs - n / 64)? }
@@ -592,17 +602,28 @@ fn big_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt) -> std.bigint.B
     checked_apply(op, x, y, std.u64.MAX) { false }?
 }
 priv fn checked_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { BigError } {
+    if op is .Div | .Rem { return divide(x, y, op, room, cancelled)? }
     let bytes = std.num.max(big_bytes(x), big_bytes(y))
-    if op is .Shl | .Sar && y.bit_len() <= 31 && !x.is_zero() {
-        let bits = y.abs().to_u64_wrapping()
-        if (op == .Shl) != y.is_neg() && bits < BIG_MAX_LIMBS * 64 { bytes += bits / 8 + 8 }
+    let scratch = bytes * 6
+    if op is .Shl | .Sar {
+        let bits = shift_count(y)
+        // shr scans discarded words for rounding but stores only the retained words.
+        if (op == .Shl) == y.is_neg() { scratch = big_bytes(x).saturating_sub(bits / 64 * 8) * 6 }
+        else if !x.is_zero() && bits < BIG_MAX_LIMBS * 64 { scratch += (bits / 8 + 8) * 6 }
+    } else if op == .And {
+        // A positive one-word mask never needs the high words, even with a negative input.
+        if !x.is_neg() && x.bit_len() <= 64 || !y.is_neg() && y.bit_len() <= 64 {
+            if bytes >= 1024 && cancelled() { fail BigError.Interrupted }
+            big_fit(std.num.max(big_limbs(x), big_limbs(y)))?
+            return std.bigint.BigInt.from_u64(x.to_u64_wrapping() & y.to_u64_wrapping())
+        }
+        if !x.is_neg() && !y.is_neg() { scratch = std.num.min(big_bytes(x), big_bytes(y)) * 2 }
     }
-    if bytes >= 1024 { big_check(room, bytes * 6, cancelled)? }
+    if bytes >= 1024 || scratch >= 6144 { big_check(room, scratch, cancelled)? }
     match op {
         .Add => big_add(x, y)?
         .Sub => big_sub(x, y)?
         .Mul => product(x, y, room, cancelled)?
-        .Div | .Rem => divide(x, y, op, room, cancelled)?
         .Pow => power(x, y, room, cancelled)?
         .And => big_and(x, y)?
         .Or => big_or(x, y)?
