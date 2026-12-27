@@ -261,9 +261,11 @@ session.close();
 
 **A cell that fails leaves the session usable**, with everything it did until then. A `let` or `const` that got no value counts as never declared.
 
+A cell that does not end well takes its waiting callbacks, promise reactions and queued generator requests with it. A promise that lost its only continuation stays pending, and a generator the cell left waiting does not go on. What it passed on through variables and callbacks registered with `FinalizationRegistry` stay.
+
 A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value.
 
-One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed` and `store`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
+One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed`, `store` and `suspend`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
 
 **A corrected cell can reuse recorded writes.** Check for the record just as you would for a standalone script:
 

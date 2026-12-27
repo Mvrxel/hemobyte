@@ -164,6 +164,7 @@ class Sandbox:
         c.hb_save_session.restype, c.hb_save_session.argtypes = Saving, [c_uint64, c_char_p, c_size_t]
         c.hb_restore_session.restype, c.hb_restore_session.argtypes = c_uint64, [c_char_p, c_size_t] * 2 + [POINTER(Profile)]
         c.hb_cancel.restype, c.hb_cancel.argtypes = c_bool, [c_uint64]
+        c.hb_decline.restype, c.hb_decline.argtypes = c_bool, [c_uint64]
         c.hb_release.restype, c.hb_release.argtypes = c_bool, [c_uint64]
         c.blood_last_trap_code.restype = c_int32
         self._local = threading.local()
@@ -394,7 +395,7 @@ class Sandbox:
             return value
         except ScriptError as e:
             if cell:
-                self._c.hb_cancel(run)      # The script must not go on after its error.
+                self._c.hb_decline(run)     # The script must not go on after its error.
             # No tool starts after the end of its run.
             for task in early():
                 task.cancel()
@@ -545,12 +546,19 @@ class Session:
         on, with the names that got a value. The other options are those of `Sandbox.run`."""
         self._check()
         box, code = self._box, source.encode()
+        launched = []
 
         def start(context):
-            return self._handle if box._c.hb_run_cell(self._handle, code, len(code), byref(context)) else 0
+            # Save the result in C before a pending signal can interrupt a Python assignment.
+            launched.extend(map(box._c.hb_run_cell, [self._handle], [code], [len(code)], [byref(context)]))
+            return self._handle if any(launched) else 0
         self._running = True
         try:
             return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, None, before, after, cell=True, unhandled=unhandled)
+        except BaseException:
+            if any(launched):
+                box._c.hb_decline(self._handle)
+            raise
         finally:
             self._running = False
 

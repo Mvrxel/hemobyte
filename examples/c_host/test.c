@@ -1994,6 +1994,27 @@ static void saved_sessions(void) {
     cell(s, "n", hbc_Kind_Done, "", "7");
     cell(t, "n", hbc_Kind_Done, "", "7");
     CHECK(hb_release(s) && hb_release(t));
+
+    for (int interrupt = 0; interrupt <= 1; interrupt++) for (int repeats = 0; repeats <= 3; repeats += 3) {
+        s = hb_open_session(BYTES("[\"ask\"]"), &p);
+        cell(s, "let done, n = 0; const p = new Promise(r => done = r); 1", hbc_Kind_Done, "", "1");
+        context = (hbc_RunContext){.attempt = interrupt ? hb_new_attempt() : 0};
+        CHECK(hb_run_cell(s, BYTES("p.then(() => n++); ask(); 1"), &context));
+        expect(s, hbc_Kind_Call, "ask", "[]");
+        if (interrupt) CHECK(hb_interrupt(context.attempt));
+        CHECK(hb_cancel(s));
+        if (interrupt) expect(s, hbc_Kind_Failed, "cancelled", "\"\"");
+        else expect(s, hbc_Kind_Done, "", "1");
+        for (int i = 0; i < repeats; i++) {
+            saved = hb_save_session(s, text, sizeof text);
+            CHECK(saved.status == hbc_SaveStatus_Saved && saved.len <= sizeof text && hb_release(s));
+            s = restore(text, saved.len, "[\"ask\"]", p);
+            expect(s, hbc_Kind_Closed, "", "");
+        }
+        cell(s, "done(); 2", hbc_Kind_Done, "", "2");
+        cell(s, "n", hbc_Kind_Done, "", interrupt ? "0" : "1");
+        CHECK(hb_release(s));
+    }
 }
 
 /* One list of values as wire.blood has them. */

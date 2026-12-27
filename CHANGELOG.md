@@ -11,6 +11,7 @@
 
 ### Changed, and may break your code
 
+- A session no longer runs the callbacks, promise reactions or generator requests a failed, cancelled or paused cell left waiting. Values passed through variables and `FinalizationRegistry` callbacks stay.
 - The first line of a checkpoint says version 2. 0.2 refuses records and saved sessions of 0.1, so finish those runs with 0.1.
 
 ## 0.1.5 preview (2026-12-26)

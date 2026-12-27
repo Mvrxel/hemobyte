@@ -21,6 +21,13 @@ pub fn AgentRun.run_cell(mut run: AgentRun, max_calls: u32, pending_calls: u32, 
     assert run.task.state is .Done(_) | .Failed(_)
     let .Some(kept) = run.kept else { assert false; return }
     run.task = AgentProgress { cell: true }
+    // All earlier numbers belong to the session. Clear them only before reusing one.
+    if run.realm[0].heap.owner == 255 {
+        for r in mut run.realm[0].heap.reactions { r.owner = 0 }
+        run.realm[0].cell_requests(true)
+        run.realm[0].heap.owner = 0
+    }
+    run.realm[0].heap.owner += 1
     run.realm[0].roots.truncate(kept)
     run.realm[0].give_calls(max_calls)
     run.realm[0].limits.pending_calls = pending_calls
@@ -53,7 +60,7 @@ fn AgentProgress.update_cell(mut run: AgentProgress, mut vm: Vm, phase: AgentPha
     else if vm.jobs.head != NO_ID { run.state = .Ready }
     else if vm.pending_count() != 0 { run.state = .Waiting(vm.pending_count()) }
     else if status == UNDEF {
-        vm.drop_turn()
+        vm.drop_work()
         run.failed(AgentFailureRecord { kind: .Stalled, phase: .Wait, message: "unresolved root promise" }, .Some(.Stalled))
     } else { run.end_cell(mut vm) }
 }
@@ -67,8 +74,60 @@ priv fn AgentProgress.end_cell(mut run: AgentProgress, mut vm: Vm) {
 /// A cell that only waits for calls it does not need has its value.
 fn AgentProgress.abort_cell(mut run: AgentProgress, mut vm: Vm) {
     if vm.promise_status(run.root) == TRUE { run.end_cell(mut vm); return }
-    vm.drop_turn()
+    vm.drop_work()
     run.failed(AgentFailureRecord { kind: .Cancelled, phase: .Abort, message: "cancelled" }, .Some(.Cancelled))
+}
+
+/// The host declined the latest cell's value. A failed cell already lost its work.
+pub fn AgentRun.drop_work(mut run: AgentRun) {
+    if run.is_session() && run.task.state is .Done(_) { run.realm[0].drop_work() }
+}
+
+fn Vm.drop_work(mut vm: Vm) {
+    vm.drop_turn()
+    for i in 0..vm.heap.promises.len() {
+        // On a rejected promise these links are object ids, not reactions.
+        if vm.heap.promises[i].status != UNDEF { continue }
+        let at = vm.heap.promises[i].first
+        let last = NO_ID
+        while at != NO_ID {
+            let next = vm.heap.reactions[at.to_u64()].next
+            if vm.heap.reactions[at.to_u64()].owner == vm.heap.owner {
+                if last == NO_ID { vm.heap.promises[i].first = next }
+                else { vm.heap.reactions[last.to_u64()].next = next }
+                vm.heap.drop_reaction(at)
+            } else { last = at }
+            at = next
+        }
+        vm.heap.promises[i].last = last
+        if last == NO_ID { vm.heap.promises[i].handled = false }
+    }
+    vm.cell_requests(false)
+}
+
+/// The head is already running or waiting for its reaction. Only requests behind it can be withdrawn.
+priv fn Vm.cell_requests(mut vm: Vm, reset: bool) {
+    for i in 0..vm.heap.objs.len() {
+        if vm.heap.objs[i].class != .AsyncGenerator { continue }
+        let d = vm.heap.objs[i].data.to_u64()
+        let request = vm.heap.arrays[d][0]
+        let last = UNDEF
+        while request != UNDEF {
+            let q = vm.job_data(request)
+            let tag = vm.heap.arrays[q][2].as_int()
+            let next = vm.heap.arrays[q][0]
+            if reset { vm.heap.arrays[q][2] = Value.int(tag & 255) }
+            else if last != UNDEF && tag >> 8 == vm.heap.owner.to_i32() {
+                let prev = vm.job_data(last)
+                vm.heap.arrays[prev][0] = next
+                request = next
+                continue
+            }
+            last = request
+            request = next
+        }
+        vm.heap.arrays[d][1] = last
+    }
 }
 
 pub fn AgentRun.is_session(run: AgentRun) -> bool { run.kept.is_some() }

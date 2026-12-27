@@ -16,6 +16,7 @@ export class Opaque {
 class Cell extends Run {
     #engine;
     #session;
+    #launched = false;
 
     constructor(engine, session, limits, flags, options) {
         super(engine, limits, flags, options);
@@ -27,14 +28,20 @@ class Cell extends Run {
     get linesAbove() { return 0; }
     launch(at, length, ...rest) {
         if (!this.#engine.call('hb_run_cell', this.#session, at, length, rest.at(-1))) throw new Error('the engine refused the cell');
+        this.#launched = true;
         return this.#session;
     }
     value(data, name) { return !name ? JSON.parse(data) : name === 'undefined' ? undefined : new Opaque(name, JSON.parse(data)); }
     /** The session goes on, but not this cell. If it has ended, this does nothing. */
     drop() { this.#engine.call('hb_cancel', this.#session); }
+    decline() {
+        if (!this.#launched || this.#engine.broken) return;
+        this.#launched = false;
+        this.#engine.call('hb_decline', this.#session);
+    }
     /** Answers that still come belong into the record, but the script must not go on after its error. */
     close(error) {
-        this.drop();
+        this.decline();
         return super.close(error);
     }
 }
@@ -72,6 +79,9 @@ export class Session {
         this.#running = true;
         try {
             return await cell.complete(source);
+        } catch (error) {
+            cell.decline();
+            throw error;
         } finally {
             cell.release();
             this.#running = false;
