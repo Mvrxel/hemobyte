@@ -838,6 +838,9 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
             await broken(() => Vm.load(state, { memoryBytes: low, seed }), { name: 'StateError', reason: 'limits' });
             Vm.load(state, { memoryBytes: high, seed }).vm.free();
         }
+        const failure = new GuestError('setter');
+        class CustomVm extends Vm { set global(value) { throw failure } }
+        await broken(() => CustomVm.load(state), { value: 'setter' });
     },
 
     async 'vm: a seed starts independent runs from the same frozen template'() {

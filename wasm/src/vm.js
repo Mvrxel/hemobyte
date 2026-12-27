@@ -115,13 +115,15 @@ export class Vm {
         if (state) this.#handle = this.#load(state, profile, host);
         else this.#handle = engine.call('hb_vm_new', profile, host);
         if (!this.#handle) throw new Error('the engine could not start a VM');
+        let global;
         try {
-            this.global = this.#do(GLOBAL)[0];
+            global = this.#do(GLOBAL)[0];
         } catch (error) {
             // GLOBAL runs no script. Only retaining the wrapper's handle can throw.
             if (state && error instanceof GuestError) throw new StateError('limits', REFUSED.limits);
             throw error;
         }
+        this.global = global;
         // New VMs start the clock here. A template starts it on the first script or call.
         if (!state) this.eval(log ? '' : 'delete globalThis.console; delete globalThis.print');
         else if (!fresh) this.#waiting = this.#do(MAY_WAIT)[1];
