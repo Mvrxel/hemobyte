@@ -15,9 +15,15 @@ exec wasm-ld-19 "\$@" "$root/build/callbacks.o" -z stack-size=4194304 --emit-rel
 LINK
 chmod +x build/wasm-ld
 rm -f build/linked.wasm     # Blood does not see a change of callbacks.o.
+# Blood recognizes the Clang driver by its name and enables ThinLTO.
+ln -sf ../tools/wasm_grow.py build/clang-19
+# Do not reuse objects compiled without this driver or with an earlier rewrite.
+BLOOD_CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/hemobyte/clang-$(cksum < tools/wasm_grow.py | cut -d' ' -f1) \
+BLOOD_CC=$root/build/clang-19 BLOOD_RELEASE_CC=$root/build/clang-19 \
 BLOOD_WASM_LD=$root/build/wasm-ld blood build --release --opt 2 hemobyte-c \
     --target wasm32-unknown-unknown --emit cdylib -o build/linked.wasm
 linked=build/linked.wasm
+grep -aq bytes_grow "$linked" || { echo 'Missing shared Blood buffer growth path' >&2; exit 1; }
 if [[ ${KEEP_TRAP_LOCATIONS:-0} != 1 ]]; then
     python3 -B tools/wasm_traps.py "$linked" build/compact.wasm
     linked=build/compact.wasm
