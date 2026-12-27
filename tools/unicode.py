@@ -211,7 +211,7 @@ def properties(directory):
 def normalization(directory):
     """UAX #15. Hangul syllables are handled algorithmically, not enumerated in UnicodeData."""
     excluded = by_value(directory, 'DerivedNormalizationProps.txt')['Full_Composition_Exclusion']
-    classes, keys, offsets, mapping, pairs = [], [], [0], [], []
+    classes, runs, common, other, pairs = [], [], [], [], []
     for row in read(directory, 'UnicodeData.txt'):
         cp, cc = int(row[0], 16), int(row[3])
         if cc:
@@ -220,18 +220,29 @@ def normalization(directory):
             continue
         compat = row[5].startswith('<')
         parts = [int(x, 16) for x in row[5].split()[int(compat):]]
-        keys.append(cp << 1 | compat)
-        mapping.extend(parts)
-        offsets.append(len(mapping))
-        if not compat and cp not in excluded:
+        composes = not compat and cp not in excluded
+        if composes:
             first, second = parts
             pairs.append(first << 42 | second << 21 | cp)
-    assert len(mapping) < 65536
+        # Keep every decomposition that can compose back to the original, even outside Latin.
+        # A character unchanged by normalization must never need the second table.
+        late = cp > 0x36f and not composes
+        mapping = other if late else common
+        shape = (compat, len(parts), late)
+        if not runs or runs[-1][1] + 1 != cp or runs[-1][2] != shape:
+            runs.append([cp, cp, shape, len(mapping)])
+        runs[-1][1] = cp
+        mapping.extend(parts)
+    assert max(len(common), len(other)) < 1 << 14
+    rows = []
+    for first, last, (compat, width, late), offset in runs:
+        assert width < 32
+        rows.append(last << 42 | first << 21 | compat << 20 | width << 15 | late << 14 | offset)
     return [
         table('UNICODE_CCC', 'Code point then nonzero canonical combining class (8 bits).', 'u32', classes),
-        table('UNICODE_DECOMP', 'Code point then a low bit for compatibility-only decompositions.', 'u32', keys),
-        table('UNICODE_DECOMP_AT', 'Offsets into UNICODE_MAPPING for each entry in UNICODE_DECOMP, plus the end.', 'u16', offsets, '{}'),
-        table('UNICODE_MAPPING', 'One-step decompositions, before recursive expansion and canonical ordering.', 'u32', mapping),
+        table('UNICODE_DECOMP', 'Runs: last and first (21 bits each), compatibility (1), width (5), table (1), offset (14).', 'u64', rows),
+        table('UNICODE_MAPPING', 'One-step decompositions of Latin, combining marks and all composites.', 'u32', common),
+        table('UNICODE_OTHER_MAPPING', 'All other one-step decompositions.', 'u32', other),
         table('UNICODE_COMPOSE', 'First, second and composite code points (21 bits each), in pair order.', 'u64', sorted(pairs)),
     ]
 

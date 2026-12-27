@@ -44,6 +44,7 @@ EXTRAS = {
                      Parser.export_decorated Emitter.decorated_initializer''',
     'generators': 'Vm.resume_generator generator_call Vm.generator_drain Vm.delegate Vm.new_generator',
     'regexp': 'ReParser.class_v ReParser.modifiers ReParser.string_node ClassSet.string_property rx_escape',
+    'normalization': 'other_mapping',
 }
 CALLS = set(re.findall(r'\b(?:hb|blood)_\w+', ''.join(path.read_text() for path in Path(__file__).parents[1].glob('wasm/src/*.js'))))
 GAP = 16        # A segment costs about as much as so many bytes that nobody needs.

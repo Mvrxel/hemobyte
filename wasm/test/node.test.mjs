@@ -26,6 +26,8 @@ test('each extra works on first use without Intl', () => {
         ['@((C) => { C.x = 42 }) class C {}; C.x', 42],
         ['(function* () { yield 42 })().next().value', 42],
         ['/[[a-z]&&[x]]/v.test("x")', true],
+        ['"ﬃ".normalize("NFKD")', 'ffi'],
+        ['"Å".normalize("NFC")', 'Å'],
         ['import("missing").catch(() => { globalThis.result = 42 })', 42],
     ]) {
         const vm = new Vm({ ...options, typescript });
@@ -40,6 +42,18 @@ test('each extra works on first use without Intl', () => {
     assert.throws(() => limited.eval('new Uint8Array(500000).map(x => x + 1)'), hemobyte.StopError);
     assert.equal(limited.eval('Number(42n)'), 42);
     assert.deepEqual(calls, ['extras']);
+});
+
+test('unchanged text, Latin accents and ordinary collation do not need extras', () => {
+    const calls = [], vm = new Vm(modules(calls));
+    assert.equal(vm.eval('"éřệ".normalize("NFD")'), 'éřệ'.normalize('NFD'));
+    assert.equal(vm.eval('"ﬃ".normalize("NFD")'), 'ﬃ');
+    assert.equal(vm.eval('"ά가🚲日".normalize()'), 'ά가🚲日');
+    assert.deepEqual(calls, []);
+    assert.equal(vm.eval('new Intl.Collator("fr").compare("é", "e\\u0301")'), 0);
+    assert.equal(vm.eval('new Intl.NumberFormat("en").format(1234)'), '1,234');
+    assert.equal(vm.eval('new Intl.DateTimeFormat("en", { year: "numeric" }).format(0)'), '1970');
+    assert.deepEqual(calls, ['intl']);
 });
 
 test('each VM has its own tables and can load the two parts in either order', async () => {
