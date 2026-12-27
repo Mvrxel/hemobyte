@@ -1,0 +1,188 @@
+namespace variables_tests
+
+priv layer Host: hb.Host {
+    fn seed() -> u64 { 1 }
+    fn now_ms() -> f64 { 0.0 }
+    fn load(_s: str, _r: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } { fail vm.park(c) }
+}
+
+priv fn has(names: Option<Vec<str>>, name: str) -> bool {
+    if names is .Some(list) { for n in list { if n == name { return true } }; return false }
+    true
+}
+
+test "variables: immediate restoration need not fit two copies" {
+    provide { Host } {
+        let vm = hb.Vm.new(hb.Limits { memory_bytes: 500000 })
+        let _ = vm.eval_cell(b"let pages='x'.repeat(200000); 0", "start", [])?
+        let .Some(text) = vm.variable("pages") else { assert false; return }
+        assert vm.take_out("pages", text)
+        assert vm.put_back("pages", move text)?
+        assert vm.eval(b"pages.length", "check", false)? == hb.Value.int(200000)
+    }
+}
+
+test "variables: the host stores first, only an exact match goes out, and an initializer wins" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = hb.Vm.new(hb.Limits { gc_stress: stress })
+            let _ = vm.eval_cell(b"const pages = 'abc'.repeat(1000) + '\\ud800'; let n=3; globalThis.extra='x'; 1", "a", [])?
+            let before = vm.heap.bytes
+            let fuel = vm.fuel
+            let list = vm.variables()
+            assert list.len() == 1 && list[0].name == "pages" && list[0].length == 3001 && !list[0].out
+            assert vm.variable("other") is .None && vm.variable("n") is .None
+            let .Some(text) = vm.variable("pages") else { assert false; return }
+            assert text.unit(3000) == 0xd800
+            assert !vm.take_out("pages", .Latin1(Vec.filled(3001, 65u8)))
+            assert vm.take_out("pages", text) && !vm.take_out("pages", text)
+            assert vm.heap.bytes == before && vm.fuel == fuel
+            vm.collect()
+            let saved = vm.save()?
+            vm = hb.Vm.load(saved, vm.limits)?
+            assert vm.variable("pages") is .None && vm.variables()[0].out && vm.variables()[0].length == 3001
+            for s in ["pages", "typeof pages", "pages='bad'"] {
+                assert vm_tests.failure(mut vm, s).starts_with("ReferenceError: 'pages' is not in memory. Name it in the script, so that it is loaded before the script starts.")
+            }
+            let limit = vm.heap.limit
+            vm.heap.limit = vm.heap.bytes
+            assert (try vm.put_back("pages", text.clone())) is .Err(_) && vm.variables()[0].out
+            vm.heap.limit = limit
+            assert vm.put_back("pages", text.clone())? && !vm.put_back("pages", .Latin1([]))?
+            assert vm.eval(b"pages.charCodeAt(3000) === 0xd800", "back", false)? == hb.TRUE
+            assert vm.take_out("pages", text)
+            let _ = vm.eval_cell(b"let pages = ''; 0", "new", [])?
+            assert !vm.put_back("pages", text.clone())?
+            assert vm.take_out("pages", .Latin1([])) && vm.put_back("pages", .Latin1([]))?
+        }
+    }
+}
+
+test "variables: taking out every unforecast string gives the same cell result" {
+    provide { Host } {
+        for stress in [false, true] {
+            for source in ["a.length", "let a=a+'!'; a.length", "b.length", "f()().length", "getter.value.length", "setter(); a.length",
+                           "typeof b === 'string'", "({a:3}).a", "(() => { let b = 4; return b })()", "class C { x = a }; new C().x.length",
+                           "let {a: alias} = {a:b}; alias.length", "eval('a.length')", "Function('return b.length')()"] {
+                let expected = hb.UNDEF
+                for trim in [false, true] {
+                    let vm = hb.Vm.new(hb.Limits { gc_stress: stress })
+                    let _ = vm.eval_cell(b"let a='abc', b='xy', spare='not needed'; const g=()=>a, f=()=>()=>g(), getter={get value(){return b}}, setter=()=>{a='ok'}; 0", "setup", [])?
+                    if trim {
+                        let names = vm.reaches(.Some(std.bytes.of_str(source)))?
+                        if names is .Some(_) { assert !has(names, "spare") }
+                        for x in vm.variables() {
+                            if has(names, x.name) { continue }
+                            let .Some(text) = vm.variable(x.name) else { assert false; return }
+                            assert vm.take_out(x.name, text)
+                        }
+                        vm.collect()
+                    }
+                    let (_, promise) = vm.eval_cell(std.bytes.of_str(source), "run", [])?
+                    let .Some((status, result)) = vm.promise_outcome(promise) else { assert false; return }
+                    assert status == 2 && (result.is_int() || result == hb.TRUE)
+                    if trim { assert result == expected } else { expected = result }
+                }
+            }
+        }
+    }
+}
+
+test "variables: only global sites lead back to names, including in nested code, weak edges and cleanup" {
+    provide { Host } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval_cell(b"let a='A', b='B', c='C', d='D', e='E'; const f=()=>()=>typeof a, set=()=>{b='new'}, local=()=>({c:1}).c; 0", "a", [])?
+        assert !has(vm.reaches()?, "a")
+        assert has(vm.reaches(.Some(b"f"))?, "a") && has(vm.reaches(.Some(b"set"))?, "b")
+        assert !has(vm.reaches(.Some(b"local().c"))?, "c")
+        assert has(vm.reaches(.Some(b"const c=1"))?, "c")
+        assert vm.reaches(.Some(b"Function"))? is .None && vm.reaches(.Some(b"eval"))? is .None
+        let _ = vm.eval_cell(b"const reg = new FinalizationRegistry(()=>d); reg.register({}, ()=>e); globalThis.w=new WeakMap([[{}, f]]); 0", "b", [])?
+        let names = vm.reaches()?
+        assert has(names, "a") && has(names, "d") && has(names, "e") && !has(names, "c")
+        assert (try vm.reaches(.Some(b"let ="))) is .Err(_)
+        vm.collect()
+        assert vm.eval(b"f()() === 'string'", "after", false)? == hb.TRUE
+    }
+}
+
+test "variables: a held function and queued work keep names without running getters or changing the heap budget" {
+    provide { Host } {
+        let vm = hb.Vm.new(hb.Limits {})
+        let _ = vm.eval_cell(b"let a='A', b='B', calls=0; const box={get x(){calls++;return a}}; 0", "start", [])?
+        let closure = vm.eval(b"()=>box.x", "hold", false)?
+        let held = vm.heap.retain(closure)?
+        let _ = vm.eval(b"Promise.resolve().then(()=>b); 0", "queue", false)?
+        let bytes = vm.heap.bytes
+        let turns = vm.heap.turns
+        let fuel = vm.fuel
+        let names = vm.reaches(.Some(b"let fresh=1"))?
+        assert has(names, "a") && has(names, "b") && has(names, "fresh")
+        assert vm.heap.bytes == bytes && vm.heap.turns == turns && vm.fuel == fuel
+        vm.heap.release_handle(move held)?
+        assert !has(vm.reaches()?, "a")
+        let _ = vm.pump_jobs(10)?
+        assert !has(vm.reaches()?, "b")
+        assert vm.eval(b"calls", "count", false)? == hb.Value.int(0)
+    }
+}
+
+test "variables: guest objects, not host handles or roots, including functions that the host installed" {
+    provide { Host } {
+        let vm = hb.Vm.new(hb.Limits {})
+        vm.host_fn("read", 0, 1)?
+        let read = vm.eval(b"read", "get", false)?
+        let _ = vm.heap.retain(read)?
+        let body = vm.eval(b"let response={body:{},read}; response.body", "make", false)?
+        vm.root(body)
+        let _ = vm.eval(b"delete globalThis.read", "drop", false)?
+        assert vm.reaches_value([read, body]) == [true, true]
+        let _ = vm.eval(b"response.body=null", "close", false)?
+        assert vm.reaches_value([read, body]) == [true, false]
+        let _ = vm.eval(b"response=null", "drop", false)?
+        assert vm.reaches_value([read, body]) == [false, false]
+        vm.collect()
+        assert vm.heap.is_live(read) && vm.heap.is_live(body)
+    }
+}
+
+test "variables: an atomic waiter keeps a callback or a waiting cell reachable with or without a timeout" {
+    provide { Host } {
+        for timeout in [hb.UNDEF, hb.Value.int(25)] {
+            for source in ["Atomics.waitAsync(x,0,0,ms).value.then(()=>last=pages.length+body.n); 0", "await Atomics.waitAsync(x,0,0,ms).value; last=pages.length+body.n"] {
+                let vm = hb.Vm.new(hb.Limits {})
+                let _ = vm.eval_cell(b"let pages='abc', x=new Int32Array(new SharedArrayBuffer(4)), last=0", "setup", [])?
+                let body = vm.eval(b"({n:42})", "body", false)?
+                let _ = vm.heap.retain(body)?
+                let _ = vm.eval_cell(std.bytes.of_str(source), "wait", [("body", body), ("ms", timeout)])?
+                vm.reap_cells()
+                vm.collect()
+                assert has(vm.reaches(.Some(b"Atomics.notify(x,0)"))?, "pages") && vm.reaches_value([body])[0]
+                assert vm.eval(b"Atomics.notify(x,0)", "notify", false)? == hb.Value.int(1)
+                let _ = vm.pump_jobs(10)?
+                vm.reap_cells()
+                assert vm.eval(b"last", "read", false)? == hb.Value.int(45)
+                assert !has(vm.reaches()?, "pages") && !vm.reaches_value([body])[0]
+            }
+        }
+    }
+}
+
+test "variables: pending names and parked frames are roots and a parked script keeps its text" {
+    provide { Host } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        vm.host_fn("pause", 0, 1)?
+        let _ = vm.eval_cell(b"let p='p'; await new Promise(()=>{})", "wait", [])?
+        assert has(vm.reaches()?, "p")
+        let _ = vm.eval_cell(b"let a='a'; 0", "setup", [])?
+        let obj = vm.eval(b"({})", "object", false)?
+        assert (try vm.eval_cell(b"pause(); keep.x = a; keep", "park", [("keep", obj)])) is .Err(.Halted(.Parked))
+        assert has(vm.reaches()?, "a") && vm.reaches_value([obj])[0]
+        assert !vm.take_out("a", .Latin1(b"a"))
+        let _ = vm.go_on { mut _guest => .Ok(hb.UNDEF) }?
+        vm.reap_cells()
+        assert !vm.reaches_value([obj])[0]
+    }
+}

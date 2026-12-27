@@ -1,0 +1,143 @@
+/// Concurrent cells of a bare VM share the script names and the queue, not the bindings of their callers.
+namespace hb
+
+struct RunningCell { number: u8, promise: Value, names: Vec<Key> }
+
+fn Vm.cell_bytes(vm: Vm) -> u64 {
+    let bytes = vec_bytes(vm.cells)
+    for c in vm.cells { bytes += vec_bytes(c.names) }
+    bytes
+}
+
+fn Vm.running_names(vm: Vm) -> Set<u32> {
+    let taken: Set<u32> = Set.new()
+    for c in vm.cells {
+        if vm.promise_status(c.promise) == UNDEF { for k in c.names { let _ = taken.insert(k.raw) } }
+    }
+    move taken
+}
+
+/// Whose code is running, also in a job made by an earlier cell.
+pub fn Vm.current_cell(vm: Vm) -> u8 {
+    if vm.last_cell == 0 { 0 } else if vm.parked is .Some(p) { p.cell } else { vm.heap.owner }
+}
+
+fn Vm.set_cell(mut vm: Vm, number: u8) needs { hb.Host } {
+    if vm.heap.owner == number { return }
+    vm.heap.owner = number
+    Host.cell(number)
+}
+
+/// The cells whose promises still wait, without handling any rejections.
+pub fn Vm.running_cells(vm: Vm) -> Vec<u8> {
+    let numbers: Vec<u8> = []
+    for c in vm.cells { if vm.promise_status(c.promise) == UNDEF { numbers.push(c.number) } }
+    move numbers
+}
+
+/// Forget settled cells. Their promises can still be held by the host or by a script.
+pub fn Vm.reap_cells(mut vm: Vm) {
+    if vm.depth != 0 { return }
+    let i = vm.cells.len()
+    while i != 0 {
+        i -= 1
+        if vm.promise_status(vm.cells[i].promise) != UNDEF {
+            vm.heap.bytes -= vec_bytes(vm.cells[i].names)
+            let _ = try vm.cells.swap_remove(i)
+        }
+    }
+}
+
+/// A strict script that may await and return. When it stands still, current_cell gives its number and go_on its promise.
+pub fn Vm.eval_cell(mut vm: Vm, move src: Vec<u8>, name: str, bindings: [(str, Value)]) -> (u8, Value) needs { hb.Host } fails { EvalError } {
+    if !vm.can_open() || vm.jobs.running { fail EvalError.Halted(.Internal) }
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    let env = Env {}
+    for i in 0..bindings.len() {
+        let (key, value) = bindings[i]
+        if key.len() == 0 || key.starts_with("#") { fail eval_stop(vm.error(.Syntax, "invalid cell binding")) }
+        vm.root(value)
+        let at = Capture { from_register: false, index: i.to_u32() }
+        env.names.push(EnvName { is: Visible { name: 0, kind: .Let, at }, text: std.bytes.of_str(key) })
+    }
+    let old = std.mem.replace(mut vm.compile_fuel, vm.limits.compile_fuel())
+    let started = false
+    errdefer { if !started { vm.compile_fuel = old } }
+    if vm.heap.wants_collect() { vm.collect() }
+    let script = Script { name: name.clone(), src: src.clone() }
+    let goal = Goal { strict: true, awaits: true, cell: true, returns: true, typescript: vm.limits.typescript }
+    let (loaded, _, names) = vm.compile(move src, mut script, goal, NO_ID, .Some(move env)) catch { d => fail script.refused(move d) }
+    let busy = [false; 256]
+    for n in vm.running_cells() { busy[n.to_u64()] = true }
+    let number = 1u8
+    while busy[number.to_u64()] {
+        if number == 255 { fail eval_stop(vm.error(.Range, "too many running cells")) }
+        number += 1
+    }
+    if vm.limits.native_depth < 2 { fail eval_stop(vm.too_deep()) }
+    if vm.stack.len() < 1 + 2 * WINDOW { vm.grow(1 + 2 * WINDOW) catch { s => fail eval_stop(s) } }
+    let entry = vm.add_script(move script, move loaded)
+    let cells: Vec<u32> = []
+    for c in vm.codes[entry.to_u64()].captures {
+        let slot = vm.heap.add_cell(bindings[c.index.to_u64()].1) catch { _ => fail eval_stop(vm.full()) }
+        cells.push(slot.id())
+    }
+    let f = vm.closure_with_cells(entry, move cells) catch { s => fail eval_stop(s) }
+    let promise = vm.promise_new() catch { s => fail eval_stop(s) }
+    Heap.room(mut vm.heap.bytes, vm.heap.limit, mut vm.cells, 1) catch { _ => fail eval_stop(vm.full()) }
+    vm.charge(vec_bytes(names)) catch { s => fail eval_stop(s) }
+    // Set up the async entry before opening a single name. From here on the cell owns its result.
+    vm.stack[0] = f
+    vm.stack[1] = vm.global_object
+    let body = vm.heap.funcs[vm.func_data(f.id())].this
+    vm.push_frame(entry, body.id(), 0, 0, FF_ENTRY | FF_OPEN, UNDEF) catch { s => fail eval_stop(s) }
+    started = true
+    vm.reap_cells()
+    vm.open_script_names()
+    if number <= vm.last_cell {
+        for r in mut vm.heap.reactions { if r.owner == number { r.owner = 0 } }
+        for p in mut vm.heap.promises { if p.owner == number { p.owner = 0 } }
+        vm.cell_requests(true, number)
+    } else { vm.last_cell = number }
+    vm.cells.push(RunningCell { number, promise, names: move names })
+    vm.set_cell(number)
+    defer { vm.set_cell(0); vm.clear_kept_if_idle() }
+    vm.depth = 1
+    vm.cancelled = false
+    vm.fuel = vm.limits.fuel()
+    vm.hint.left = HINT_NAMES
+    let result = try { vm.start_clock()?; vm.poll()?; vm.tick()?; vm.async_run(promise, 0, 0)? }
+    vm.depth = 0
+    if result is .Err(.Halt(.Parked)) { fail EvalError.Halted(.Parked) }
+    vm.top = 0
+    vm.frames.clear()
+    if result is .Err(s) {
+        vm.stop_cell(number)
+        fail eval_stop(s)
+    }
+    (number, promise)
+}
+
+/// Withdraw just this cell's work, leaving its promise pending.
+pub fn Vm.drop_cell(mut vm: Vm, cell: u8) needs { hb.Host } {
+    if cell == 0 || vm.depth != 0 { return }
+    if vm.parked is .Some(p) && p.cell == cell { vm.give_up(); return }
+    for c in vm.cells {
+        if c.number == cell && vm.promise_status(c.promise) == UNDEF { vm.stop_cell(cell); return }
+    }
+}
+
+/// A reaction can be running even after its maker has settled and left the list.
+fn Vm.stop_cell(mut vm: Vm, cell: u8) needs { hb.Host } {
+    let promise = UNDEF
+    for i in 0..vm.cells.len() {
+        if vm.cells[i].number != cell { continue }
+        promise = vm.cells[i].promise
+        vm.heap.bytes -= vec_bytes(vm.cells[i].names)
+        let _ = try vm.cells.swap_remove(i)
+        break
+    }
+    let _ = vm.wake_waiters(.Drop(cell))
+    vm.drop_work(cell, promise)
+}

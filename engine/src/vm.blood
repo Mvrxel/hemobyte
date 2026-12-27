@@ -87,7 +87,7 @@ pub struct Protos {
 }
 
 @derive(Copy)
-struct Lexical { cell: u32, constant: bool }
+struct Lexical { cell: u32, constant: bool, out: bool = false, length: u32 = 0 }
 /// feeds is empty until a stack trace names a place in the script.
 struct Script { name: str, src: Vec<u8>, generated: bool = false, feeds: Vec<u32> = [] }
 fn Script.heap_bytes(s: Script) -> u64 { std.mem.size_of<Script>() + s.name.len() + s.src.cap() + s.feeds.cap() * 4u64 }
@@ -118,6 +118,7 @@ pub struct Vm {
     depth: u32         // nested interpreter entries, native calls and bound calls on the Blood stack
     random_state: u64 = 0
     jobs: Jobs = Jobs {}
+    cells: Vec<RunningCell> = [], last_cell: u8 = 0
     parked: Option<Parked> = .None
     mask: u64 = std.u64.MAX   // zero while the host asks for a pause, so the window gives back every call and Poll
     nothing: Value = UNDEF  // an object that no script can reach, whose slot 0 stays undefined, see Site
@@ -157,12 +158,16 @@ pub service Host {
     fn zone_offset(_epoch_ms: f64) -> f64 { 0.0 }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>>
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop }
+    /// The cell for callbacks that do not get the Vm, such as cancelled and pauses.
+    fn cell(_number: u8) {}
     /// Whether `cancelled` is asked before and after each call, and not only every so many steps.
     fn calls_are_checkpoints() -> bool { true }
     /// Read a host-owned flag or deadline. Do not block or enter the VM.
     fn cancelled() -> bool { false }
     /// Asked at every poll. While it says yes, the script stands still at the first place where it can.
     fn pauses() -> bool { false }
+    /// A write, clock, zone or pause callback could not return normally.
+    fn failed() -> bool { false }
     /// Zero is the main agent. Workers 1..63 park on a persistent wake signal.
     fn worker_id() -> u64 { 0 }
     fn main_can_block() -> bool { false }
@@ -402,14 +407,14 @@ fn Vm.hold_keys(mut vm: Vm) -> u32 {
 fn Vm.begin_eval(mut vm: Vm) needs { hb.Host } fails { EvalError } {
     vm.cancelled = false
     vm.poll() catch { s => fail eval_stop(s) }
-    vm.start_clock()
+    vm.start_clock() catch { s => fail eval_stop(s) }
     // A load that ran out of memory left garbage, and only running code would collect it.
     if vm.heap.wants_collect() { vm.collect() }
     vm.fuel = vm.limits.fuel()
     vm.compile_fuel = vm.limits.compile_fuel()
     vm.hint.left = HINT_NAMES
 }
-fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value fails { EvalError } {
+fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value needs { hb.Host } fails { EvalError } {
     if result is .Err(.Halted(h)) && h != .Parked { vm.end_turn() }
     vm.clear_kept_if_idle()
     result?
@@ -510,7 +515,7 @@ fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, goal: Goal) -> (u
     // Keep the exact-length copy, not the caller's spare capacity, for the lifetime of any closure.
     let script = Script { name: name.clone(), src: src.clone() }
     let goal = Goal { typescript: vm.limits.typescript, ..goal }
-    let (loaded, plan) = vm.compile(move src, mut script, goal, NO_ID, .None) catch { d => {
+    let (loaded, plan, _) = vm.compile(move src, mut script, goal, NO_ID, .None) catch { d => {
         if !(vm.call_budget is .Unlimited) && vm.frames.is_empty() && !vm.jobs.running {
             vm.agent_site = .Compile(script.agent_location(d.at))
         }
@@ -529,7 +534,7 @@ fn Vm.native_calls_left(vm: Vm) -> u32 { vm.limits.native_depth - std.num.min(vm
 
 /// Parse, resolve, emit and verify. The last function is the program. Precondition: a safe point.
 /// A refusal leaves only unreachable strings and atoms, never partial code or sites. TypeScript leaves `script` as JavaScript.
-fn Vm.compile(mut vm: Vm, move src: Vec<u8>, mut script: Script, goal: Goal, params_end: u32, env: Option<Env>) -> (Vec<Loaded>, ModulePlan) fails { Diag } {
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, mut script: Script, goal: Goal, params_end: u32, env: Option<Env>) -> (Vec<Loaded>, ModulePlan, Vec<Key>) fails { Diag } {
     // The work grows with the source, so its length pays at once for all of it except what patterns expand to.
     if script.src.len() > vm.compile_fuel { fail Diag { kind: .Steps, msg: "interrupted", at: 0u32 } }
     vm.compile_fuel -= script.src.len()
@@ -563,12 +568,25 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, mut script: Script, goal: Goal, par
     }
     // A site operand is an i32.
     if sites > 2147483647u64 { fail out_of_memory() }
+    let names: Vec<Key> = []
+    if goal.cell && env.is_some() {
+        let taken = vm.running_names()
+        for (id, at) in after.declarations {
+            let k = vm.module_key(after.texts, mut strings, id)?
+            if taken.contains(k) {
+                let text = std.bytes.Bytes.new()
+                after.texts[id.to_u64()].push_utf8(mut text)
+                fail Diag { kind: .Syntax, at, msg: "'${std.text.from_utf8_lossy(text.view_of())}' belongs to a cell that is still running" }
+            }
+            names.push(Key { raw: k })
+        }
+    }
     let erased = if goal.typescript { after.src.clone() } else { [] }
     let plan = if goal.module { vm.module_plan(move after, mut strings)? } else { ModulePlan {} }
     // Export names can add atoms beyond those used by the instructions.
     if !vm.heap.fits(retained) { fail out_of_memory() }
     if goal.typescript { script.src = move erased }
-    (move loaded, move plan)
+    (move loaded, move plan, move names)
 }
 fn out_of_memory() -> Diag { Diag { kind: .Limit, msg: "out of memory", at: 0u32 } }
 
@@ -820,17 +838,24 @@ pub fn Vm.charge(mut vm: Vm, n: u64) fails { Stop } { vm.heap.charge(n) catch { 
 // Let the interpreter return to Blood at each multiple of 1024 charged steps.
 const POLL_MASK: u64 = 1023
 
+fn Vm.host_now(mut vm: Vm) -> f64 needs { hb.Host } fails { Stop } {
+    let now = Host.now_ms()
+    if Host.failed() { fail vm.cancel_turn() }
+    now
+}
+
 fn Vm.poll(mut vm: Vm) needs { hb.Host } fails { Stop } {
     if !vm.limits.interruptible { return }
     Host.yield_agent()
     if Host.cancelled() { fail vm.cancel_turn() }
     vm.mask = if Host.pauses() { 0 } else { POLL_MASK }
+    if Host.failed() { fail vm.cancel_turn() }
 }
 
-@cold fn Vm.cancel_turn(mut vm: Vm) -> Stop {
+@cold fn Vm.cancel_turn(mut vm: Vm) -> Stop needs { hb.Host } {
     vm.cancelled = true
-    if !vm.limits.halt_ends_turn { return Stop.Halt(.Steps) }
-    vm.drop_turn()
+    if !vm.limits.halt_ends_turn || vm.current_cell() != 0 { return Stop.Halt(.Steps) }
+    if vm.last_cell == 0 { vm.drop_turn() } else { vm.stop_cell(0) }
     Stop.Halt(.Steps)
 }
 /// No callbacks from this turn may run on the next eval. Unlink rejected promises too: a subsequent script can still hold
@@ -1074,9 +1099,12 @@ pub fn Vm.collect(mut vm: Vm) {
         let job = vm.heap.registries[d].job
         vm.heap.registries[d].queued = true
         vm.append_job(job)
+        // A cleanup belongs to the registry, not the cell that happened to collect.
+        vm.heap.reactions[vm.jobs.tail.to_u64()].owner = 0
     }
     vm.heap.marks.cleanups.clear()
     vm.drop_realms()
+    vm.heap.bytes += vm.cell_bytes()
     for m in vm.modules { vm.heap.bytes += m.heap_bytes() }
     vm.drop_code()
     // Shape ids can be reused, so no cache may outlive a collection.
@@ -1088,8 +1116,12 @@ pub fn Vm.collect(mut vm: Vm) {
 }
 
 /// Common roots of a collection and a saved state.
-fn Vm.mark_parts(mut vm: Vm) {
-    vm.heap.mark_all(vm.roots)
+fn Vm.mark_parts(mut vm: Vm, variables: bool = true, host: bool = true) {
+    if host { vm.heap.mark_all(vm.roots) }
+    for c in vm.cells {
+        vm.heap.mark(c.promise)
+        for key in c.names { vm.heap.mark_key(key) }
+    }
     let end = std.num.min(vm.high, vm.stack.len())
     vm.high = vm.top
     for f in vm.frames {
@@ -1103,7 +1135,7 @@ fn Vm.mark_parts(mut vm: Vm) {
     let live = if vm.is_parked() { vm.high } else { vm.top }
     for i in live..end { vm.stack[i] = UNDEF }
     vm.heap.mark_all(vm.stack[0u64..live])
-    mark_realm_parts(mut vm.heap, vm.protos, vm.global_object, vm.thrower, vm.lexicals, vm.last_match, vm.module_ids, vm.modules)
+    mark_realm_parts(mut vm.heap, vm.protos, vm.global_object, vm.thrower, vm.lexicals, vm.last_match, vm.module_ids, vm.modules, variables)
     vm.heap.mark_realm(0u16)
     for r in vm.host_realms { vm.heap.mark_realm(r) }
     vm.heap.mark(vm.kept)

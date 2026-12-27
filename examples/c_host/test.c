@@ -2066,9 +2066,10 @@ static void saved_sessions(void) {
 
 /* One list of values as wire.blood has them. */
 typedef struct { uint8_t bytes[512]; size_t len; } Values;
-typedef struct { Values reply; uint32_t calls; bool wait, pause; } Desk;
+typedef struct { Values reply; uint32_t calls; bool wait, pause, failed; uint64_t vm; int stopped, paused, called; } Desk;
 
 static bool vm_pause(uint8_t *host) { return ((Desk *)host)->pause; }
+static bool vm_failed(uint8_t *host) { return ((Desk *)host)->failed; }
 
 static void put_text(Values *v, bool tag, const char *text) {
     uint32_t n = (uint32_t)strlen(text);
@@ -2091,9 +2092,18 @@ static double number(const uint8_t *data, size_t len) {
     return n;
 }
 
+static bool vm_poll(uint8_t *host) {
+    Desk *desk = (Desk *)host;
+    CHECK(hb_vm_do(desk->vm, 23, 0, NULL, 0) == hbc_VmStatus_Value);
+    int cell = (int)number(desk->reply.bytes, desk->reply.len);
+    if (desk->stopped < 0) desk->stopped = cell;
+    else desk->paused = cell;
+    return false;
+}
+
 static void vm_write(uint8_t *host, uint32_t stream, const uint8_t *data, size_t len) {
     Desk *desk = (Desk *)host;
-    if (stream) return;
+    if (stream) { desk->failed = true; return; }
     CHECK(len <= sizeof desk->reply.bytes);
     memcpy(desk->reply.bytes, data, len);
     desk->reply.len = len;
@@ -2114,6 +2124,14 @@ static hbc_Answer vm_call(uint8_t *host, uint32_t id, const uint8_t *args, size_
     if (id == 10) return (hbc_Answer){hbc_AnswerKind_Throw, NULL, 7};
     CHECK(id == 7);
     desk->calls++;
+    if (desk->vm) {
+        CHECK(again(vm, 23, 0, out.bytes, 0) == hbc_VmStatus_Value);
+        desk->called = (int)number(desk->reply.bytes, desk->reply.len);
+        CHECK(again(vm, 21, 0, out.bytes, 0) == hbc_VmStatus_Thrown);
+        CHECK(again(vm, 22, 1, out.bytes, 0) == hbc_VmStatus_Thrown);
+        CHECK(again(vm, 15, 0, out.bytes, 0) == hbc_VmStatus_Thrown);
+        CHECK(!hb_vm_free(desk->vm) && hb_vm_save(desk->vm, NULL, 0).status == hbc_SaveStatus_Running);
+    }
     if (desk->wait) {
         CHECK(again(vm, 20, 0, out.bytes, 0) == hbc_VmStatus_Value && desk->reply.bytes[0] == 3);
         return (hbc_Answer){hbc_AnswerKind_Started, NULL, 7};
@@ -2136,6 +2154,15 @@ static hbc_VmStatus vm_eval(uint64_t vm, const char *source) {
     put_text(&program, false, source);
     put_text(&program, false, "vm.js");
     return hb_vm_do(vm, 0, 0, program.bytes, program.len);
+}
+
+static hbc_VmStatus vm_cell(uint64_t vm, const char *source) {
+    Values program = {.len = 0};
+    put_text(&program, false, source);
+    put_text(&program, false, "cell.js");
+    put_text(&program, false, "amount");
+    put_number(&program, 20);
+    return hb_vm_do(vm, 21, 0, program.bytes, program.len);
 }
 
 static void bare_vm(void) {
@@ -2166,11 +2193,29 @@ static void bare_vm(void) {
     /* The bytes hold the handles too, so the host keeps its numbers. */
     static uint8_t state[1 << 16];
     CHECK(vm_eval(vm, "let turns = 0; const turn = () => ++turns; turn()") == hbc_VmStatus_Value);
+    CHECK(vm_eval(vm, "let pages='\\ud800', body={}; body") == hbc_VmStatus_Value);
+    Values ref = desk.reply, page = {0};
+    CHECK(hb_vm_do(vm, 30, 0, ref.bytes, 9) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
+    CHECK(vm_eval(vm, "body=null") == hbc_VmStatus_Value);
+    CHECK(hb_vm_do(vm, 30, 0, ref.bytes, 9) == hbc_VmStatus_Value && desk.reply.bytes[0] == 2);
+    put_text(&page, true, "pages");
+    CHECK(hb_vm_do(vm, 26, 0, page.bytes, page.len) == hbc_VmStatus_Value);
+    CHECK(desk.reply.len == 7 && desk.reply.bytes[0] == 6 && desk.reply.bytes[6] == 0xd8);
+    memcpy(page.bytes + page.len, desk.reply.bytes, desk.reply.len);
+    CHECK(hb_vm_do(vm, 28, 0, page.bytes, page.len + 7) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
     hbc_Saving saving = hb_vm_save(vm, state, sizeof state);
     CHECK(saving.status == hbc_SaveStatus_Saved && saving.len > 100 && saving.len <= sizeof state);
     CHECK(hb_vm_save(vm, NULL, 0).len == saving.len && hb_vm_save(0, NULL, 0).status != hbc_SaveStatus_Saved);
     hbc_Loading loading = hb_vm_load(state, saving.len, &p, &host);
     CHECK(loading.status == hbc_LoadStatus_Loaded && loading.vm && loading.vm != vm);
+    CHECK(hb_vm_do(loading.vm, 25, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 20 && desk.reply.bytes[19] == 3);
+    CHECK(hb_vm_do(loading.vm, 27, 0, page.bytes + 1, page.len - 1) == hbc_VmStatus_Value && desk.reply.len == page.len);
+    CHECK(vm_cell(loading.vm, "pages") == hbc_VmStatus_Value);
+    uint64_t refused_cell;
+    memcpy(&refused_cell, desk.reply.bytes + 10, 8);
+    CHECK(hb_vm_do(loading.vm, 10, refused_cell, NULL, 0) == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 3);
+    CHECK(hb_vm_do(loading.vm, 29, 0, page.bytes, page.len + 7) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
+    CHECK(vm_eval(loading.vm, "pages.charCodeAt(0)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 0xd800);
     CHECK(vm_eval(vm, "turn()") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 2);
     CHECK(vm_eval(loading.vm, "turn() + twice(1)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 5);
     CHECK(hb_vm_do(loading.vm, 1, global, set.bytes, set.len - 1) == hbc_VmStatus_Value && desk.reply.bytes[0] == 10);
@@ -2181,7 +2226,7 @@ static void bare_vm(void) {
     desk.wait = true;
     CHECK(vm_eval(vm, "twice(20) + 1") == hbc_VmStatus_Parked);
     CHECK(desk.reply.len == 11 && !memcmp(desk.reply.bytes + 5, "answer", 6));
-    const uint32_t refused[] = {0, 1, 2, 3, 4, 6, 14};
+    const uint32_t refused[] = {0, 1, 2, 3, 4, 6, 14, 21};
     for (size_t i = 0; i < sizeof refused / sizeof *refused; i++)
         CHECK(hb_vm_do(vm, refused[i], 0, NULL, 0) == hbc_VmStatus_Parked);
     saving = hb_vm_save(vm, state, sizeof state);
@@ -2203,7 +2248,47 @@ static void bare_vm(void) {
     CHECK(desk.reply.len == 10 && !memcmp(desk.reply.bytes + 5, "pause", 5));
     desk.pause = false;
     CHECK(hb_vm_do(vm, 18, 0, NULL, 0) == hbc_VmStatus_Stopped);
+    CHECK(vm_cell(vm, "let n = 0; await 0; n = twice(amount)") == hbc_VmStatus_Value);
+    CHECK(number(desk.reply.bytes, desk.reply.len) == 1 && desk.reply.bytes[9] == 10);
+    uint64_t first;
+    memcpy(&first, desk.reply.bytes + 10, 8);
+    CHECK(vm_cell(vm, "let n = 5") == hbc_VmStatus_Thrown);
+    CHECK(vm_cell(vm, "await 0; throw amount") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 2);
+    saving = hb_vm_save(vm, state, sizeof state);
+    CHECK(saving.status == hbc_SaveStatus_Saved && saving.len <= sizeof state);
+    host.stop = host.pause = vm_poll;
+    desk.wait = false;
+    loading = hb_vm_load(state, saving.len, &p, &host);
+    CHECK(loading.status == hbc_LoadStatus_Loaded);
+    desk.vm = loading.vm;
+    CHECK(hb_vm_do(desk.vm, 24, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 18);
+    desk.stopped = -1;
+    CHECK(hb_vm_do(desk.vm, 6, 1, NULL, 0) == hbc_VmStatus_Value);
+    CHECK(desk.called == 1 && desk.stopped == 1 && desk.paused == 1);
+    CHECK(hb_vm_do(desk.vm, 10, first, NULL, 0) == hbc_VmStatus_Value && number(desk.reply.bytes + 9, desk.reply.len - 9) == 41);
+    CHECK(hb_vm_do(desk.vm, 6, 1, NULL, 0) == hbc_VmStatus_Value);
+    CHECK(hb_vm_do(desk.vm, 17, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 18);
+    CHECK(number(desk.reply.bytes, 9) == 2 && number(desk.reply.bytes + 9, 9) == 20);
+    CHECK(hb_vm_free(desk.vm));
+    desk.vm = 0;
+    CHECK(hb_vm_do(vm, 22, 2, NULL, 0) == hbc_VmStatus_Value);
+    CHECK(vm_cell(vm, "while(true){}") == hbc_VmStatus_Stopped);
+    CHECK(hb_vm_do(vm, 24, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 9 && number(desk.reply.bytes, 9) == 1);
+    desk.wait = true;
+    CHECK(vm_cell(vm, "twice(amount)") == hbc_VmStatus_Parked && desk.reply.len == 20 && number(desk.reply.bytes + 11, 9) == 2);
+    CHECK(hb_vm_do(vm, 18, 8, NULL, 0) == hbc_VmStatus_Value && desk.reply.bytes[0] == 10 && desk.reply.bytes[9] == 4);
     CHECK(hb_vm_free(vm) && !hb_vm_free(vm) && vm_eval(vm, "1") == hbc_VmStatus_Busy);
+    p = hb_default_profile();
+    p.options.limits.memory_bytes = 500000;
+    host.stop = host.pause = NULL;
+    host.failed = vm_failed;
+    vm = hb_vm_new(&p, &host);
+    CHECK(vm_cell(vm, "globalThis.x=0; console.log(1); x=42") == hbc_VmStatus_Stopped);
+    desk.failed = false;
+    CHECK(vm_eval(vm, "x") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 0);
+    CHECK(vm_cell(vm, "x=1; Promise.resolve().then(()=>x=2); {let a=[]; for(;;) a.push({})}") == hbc_VmStatus_Value);
+    CHECK(number(desk.reply.bytes, desk.reply.len) == 1 && desk.reply.bytes[9] == 10 && desk.reply.bytes[18] == 4);
+    CHECK(hb_vm_free(vm));
     p.options.limits.steps = UINT64_MAX;
     CHECK(!hb_vm_new(&p, &host));
 }

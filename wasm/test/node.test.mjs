@@ -86,6 +86,38 @@ test('each VM has its own tables and can load the two parts in either order', as
     assert.deepEqual(calls, ['extras', 'intl', 'intl', 'extras']);
 });
 
+test('a loader cannot replace a cell or its arguments', () => {
+    const calls = [], options = modules(calls);
+    const vm = new Vm({ ...options, extras() {
+        assert.throws(() => vm.evalCell('17'), /cannot run in a host function/);
+        assert.throws(() => vm.eval(' '.repeat(100000)), /busy/);
+        return options.extras();
+    } });
+    vm.evalCell('let pages = "x".repeat(20000); 0');
+    const store = new Map();
+    store.set('pages', vm.variable('pages'));
+    assert.ok(vm.takeOut('pages', store.get('pages')));
+    assert.ok(vm.putBack('pages', store.get('pages')));
+    assert.deepEqual(calls, []);
+    const bytes = new class extends Uint8Array { get byteLength() { throw Error('host getter') } }([40]);
+    const { promise } = vm.evalCell('Number(2n) + bytes[0]', { bindings: { bytes } });
+    assert.equal(promise.outcome().value, 42);
+    assert.deepEqual(calls, ['extras']);
+    vm.free();
+});
+
+test('a checkpoint store can start another run on the same sandbox', async () => {
+    const box = new Sandbox(modules([]));
+    let nested, record = '';
+    const script = 'return await pay(41)';
+    const result = await box.run(script, {
+        tools: { pay: n => n + 1 },
+        store(line) { record += line; nested ??= box.run('return 17'); },
+    });
+    assert.deepEqual([result, await nested], [42, 17]);
+    assert.equal(await box.run(script, { checkpoint: record, tools: { pay: assert.fail } }), 42);
+});
+
 test('only a state made from the full image needs both parts', async () => {
     for (const full of [false, true]) {
         const calls = [], options = modules(calls);

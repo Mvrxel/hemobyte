@@ -616,9 +616,10 @@ fn Vm.undefined_message(vm: Vm, k: Key, name: str) -> str {
     "'$name' is not defined$why"
 }
 @cold
-fn Vm.not_ready(mut vm: Vm, name: Value) -> Stop {
+fn Vm.not_ready(mut vm: Vm, name: Value, missing: bool = false) -> Stop {
     let out = std.bytes.Bytes.new()
     vm.heap.text(name).push_utf8(mut out)
+    if missing { return vm.error(.Reference, "'${std.text.from_utf8_lossy(out.view_of())}' is not in memory. Name it in the script, so that it is loaded before the script starts.") }
     vm.error(.Reference, "${std.text.from_utf8_lossy(out.view_of())} is not initialized")
 }
 /// Point the site at a script's own let, const or class. .None when no script declared the name.
@@ -632,7 +633,7 @@ fn Vm.load_global(mut vm: Vm, s: u64, or_undefined: bool) -> Value needs { hb.Ho
     let k = vm.sites[s].key
     if vm.lexical(s) is .Some(l) {
         let v = vm.heap.cells[l.cell.to_u64()]
-        if v == UNINIT { fail vm.not_ready(vm.key_text(k)) }
+        if v == UNINIT { fail vm.not_ready(vm.key_text(k), l.out) }
         return v
     }
     let g = vm.global_object
@@ -649,7 +650,7 @@ fn Vm.load_global(mut vm: Vm, s: u64, or_undefined: bool) -> Value needs { hb.Ho
 fn Vm.store_global(mut vm: Vm, s: u64, v: Value, strict: bool) needs { hb.Host } fails { Stop } {
     let k = vm.sites[s].key
     if vm.lexical(s) is .Some(l) {
-        if vm.heap.cells[l.cell.to_u64()] == UNINIT { fail vm.not_ready(vm.key_text(k)) }
+        if vm.heap.cells[l.cell.to_u64()] == UNINIT { fail vm.not_ready(vm.key_text(k), l.out) }
         if l.constant { vm.refuse(.ReadOnly, k)? }
         vm.heap.cells[l.cell.to_u64()] = v
         return
@@ -708,6 +709,7 @@ fn Vm.declare(mut vm: Vm, op: Op, s: u64, v: Value, how: u8) needs { hb.Host } f
 fn Vm.init_script_name(mut vm: Vm, s: u64, v: Value, how: u8) {
     let .Some(l) = vm.lexical(s) else { return }
     vm.heap.cells[l.cell.to_u64()] = v
+    if l.out { vm.lexicals.insert(vm.sites[s].key.raw, Lexical { cell: l.cell, constant: l.constant }) }
     // Only a name of an earlier cell can change its kind.
     if how & IN_CELL == 0u8 || l.constant == (how != IN_CELL) { return }
     vm.lexicals.insert(vm.sites[s].key.raw, Lexical { cell: l.cell, constant: how != IN_CELL })
@@ -716,11 +718,13 @@ fn Vm.init_script_name(mut vm: Vm, s: u64, v: Value, how: u8) {
 /// Before a cell: names that never got their value are free again, and a const holds only for the cell that made it.
 fn Vm.open_script_names(mut vm: Vm) {
     let names: Vec<u32> = vm.lexicals.keys()
+    let taken = vm.running_names()
     let changed = false
     for k in names {
+        if taken.contains(k) { continue }
         let l = vm.lexicals.lookup(k) ?? continue
-        if vm.heap.cells[l.cell.to_u64()] == UNINIT { let _ = vm.lexicals.remove(k) }
-        else if l.constant { vm.lexicals.insert(k, Lexical { cell: l.cell, constant: false }) }
+        if !l.out && vm.heap.cells[l.cell.to_u64()] == UNINIT { let _ = vm.lexicals.remove(k) }
+        else if l.constant { vm.lexicals.insert(k, Lexical { constant: false, ..l }) }
         else { continue }
         changed = true
     }

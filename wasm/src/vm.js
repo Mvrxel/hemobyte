@@ -4,8 +4,10 @@ import { Engine, StateError, settings } from './sandbox.js';
 
 const LATER = 0, RETURN = 1, THROW = 2, STARTED = 6;                    // hbc_AnswerKind
 const THROWN = 1, STOPPED = 2, BUSY = 3, PARKED = 4;                    // hbc_VmStatus
-const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER, UNHANDLED, GO, GIVE_UP, MAY_WAIT] = Array(21).keys();
-const NAMES = { [EVAL]: 'eval', [GET]: 'get', [SET]: 'set', [CALL]: 'call', [NEW]: 'construct', [JOBS]: 'runJobs', [SETTLE]: 'settle' };
+const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER, UNHANDLED, GO, GIVE_UP, MAY_WAIT,
+    EVAL_CELL, DROP_CELL, CELL, CELLS, VARIABLES, VARIABLE, REACHES, TAKE_OUT, PUT_BACK, HOLDS, ERROR_INFO] = Array(32).keys();
+const NAMES = { [EVAL]: 'eval', [EVAL_CELL]: 'evalCell', [GET]: 'get', [SET]: 'set', [CALL]: 'call', [NEW]: 'construct', [JOBS]: 'runJobs', [SETTLE]: 'settle',
+    [TAKE_OUT]: 'takeOut', [PUT_BACK]: 'putBack' };
 const WAIT = Symbol('wait'), ANSWER = 0xffffffff;
 const [W_UNDEFINED, W_NULL, W_FALSE, W_TRUE, W_NUMBER, W_TEXT, W_UNITS, W_BIGINT, W_BYTES, W_JSON, W_REF, W_ERROR] = Array(12).keys();
 const TYPES = ['object', 'symbol', 'function', 'array', 'promise'];
@@ -65,6 +67,10 @@ export class Ref {
     json() { return JSON.parse(perform(this.#vm, JSON_TEXT, this.#handle)[0]); }
     /** A copy of the bytes in an ArrayBuffer, a typed array or a DataView. */
     bytes() { return perform(this.#vm, BYTES, this.#handle)[0]; }
+    errorInfo() {
+        const [name, message, stack] = perform(this.#vm, ERROR_INFO, this.#handle);
+        return { name, message, stack };
+    }
     /** What became of a promise. Nothing for any other value. */
     outcome() {
         const [state, value] = perform(this.#vm, PROMISE, this.#handle);
@@ -94,7 +100,7 @@ export class Vm {
         this.#host = { now, zoneOffset: offsets(timeZone) };
         this.#id = engine.add(this);
         const profile = engine.profile(limits, flags), host = engine.rest;
-        const [write, stop, call, clock, offset, ask] = [1, 2, 5, 6, 7, 8].map(which => engine.call('hb_callback', which));
+        const [write, stop, call, clock, offset, ask, failed] = [1, 2, 5, 6, 7, 8, 9].map(which => engine.call('hb_callback', which));
         const zone = engine.call('blood_alloc', timeZone.length, 1) >>> 0, view = engine.view();
         encoder.encodeInto(timeZone, engine.memory().subarray(zone));
         [call, write, stop, clock, offset, this.#id].forEach((word, i) => view.setUint32(host + 4 * i, word, true));
@@ -102,6 +108,7 @@ export class Vm {
         view.setUint32(host + 32, zone, true);
         view.setBigUint64(host + 40, BigInt(timeZone.length), true);
         view.setUint32(host + 48, pause ? ask : 0, true);
+        view.setUint32(host + 52, failed, true);
         if (state) this.#handle = this.#load(state, profile, host);
         else this.#handle = engine.call('hb_vm_new', profile, host);
         if (!this.#handle) throw new Error('the engine could not start a VM');
@@ -116,6 +123,38 @@ export class Vm {
 
     /** Runs a script and returns its completion value, as an indirect `eval` would. */
     eval(source, name = 'script.js') { return this.#do(EVAL, 0n, [source, name], true)[0]; }
+
+    evalCell(source, options = {}) {
+        this.#checkWaiting(EVAL_CELL);
+        if (this.#engine?.busy) throw new Error('this operation cannot run in a host function');
+        const { name = 'cell.js', bindings = {} } = options;
+        const [cell, promise] = this.#do(EVAL_CELL, 0n, [source, name, ...Object.entries(bindings).flat()], true);
+        return { cell, promise };
+    }
+
+    get currentCell() { return this.#do(CELL)[0]; }
+    get cells() { return this.#do(CELLS); }
+    variables() {
+        const values = this.#do(VARIABLES), variables = [];
+        for (let i = 0; i < values.length; i += 3) variables.push({ name: values[i], length: values[i + 1], out: values[i + 2] });
+        return variables;
+    }
+    variable(name) { return this.#do(VARIABLE, 0n, [name])[0]; }
+    reaches(source) {
+        const names = this.#do(REACHES, 0n, source === undefined ? [] : [source], true);
+        return names[0] === true ? true : names;
+    }
+    takeOut(name, value) { return this.#do(TAKE_OUT, 0n, [name, value])[0]; }
+    putBack(name, value) { return this.#do(PUT_BACK, 0n, [name, value])[0]; }
+    holds(refs) { return this.#do(HOLDS, 0n, Array.from(refs, ref => { handleOf(ref, this); return ref; })); }
+
+    dropCell(cell) {
+        if (this.#engine?.busy) throw new Error('this operation cannot run in a host function');
+        if (!Number.isInteger(cell) || cell < 1 || cell > 255) return;
+        const waiting = this.#waiting && this.currentCell === cell;
+        this.#do(DROP_CELL, BigInt(cell));
+        if (waiting) this.#waiting = undefined;
+    }
 
     get mayWait() { return !!this.#again && this.#do(MAY_WAIT)[0]; }
     get waiting() { return this.#waiting; }
@@ -225,7 +264,11 @@ export class Vm {
     }
 
     /** Takes up to 100 unhandled rejection reasons, oldest first, without running jobs. */
-    unhandled() { return this.#do(UNHANDLED); }
+    unhandled() {
+        const values = this.#do(UNHANDLED), rejections = [];
+        for (let i = 0; i < values.length; i += 2) rejections.push({ reason: values[i + 1], cell: values[i] });
+        return rejections;
+    }
 
     /** Collects garbage and returns how many bytes the values of the VM take. */
     collect() { return this.#do(COLLECT)[0]; }
@@ -247,11 +290,19 @@ export class Vm {
         const engine = this.#engine;
         if (!engine) throw new Error('the VM is closed');
         const again = this.#again;
+        // Only a host function has consumed the outer arguments and can lend the buffer again.
+        // Polls and loaders can still ask for currentCell, which sends no arguments.
+        if (engine.busy && values.length && !again) throw new Error('the VM is busy');
         // A function of the host cannot hide from the script around it that it has to stop.
         if (again && this.#end) throw this.#end.error;
         if (op === JOBS) id = BigInt(Math.min(id, MOST_JOBS));
         const [at, length] = this.#write(values, texts);
-        const status = again ? engine.call('hb_again', ...again, op, id, at, BigInt(length)) : engine.call('hb_vm_do', this.#handle, op, id, at, length);
+        let status;
+        if (again) {
+            this.#again = undefined;
+            try { status = engine.call('hb_again', ...again, op, id, at, BigInt(length)); }
+            finally { this.#again = again; }
+        } else status = engine.call('hb_vm_do', this.#handle, op, id, at, length);
         const result = this.#reply;
         if (status === STOPPED) this.#end ??= { error: new StopError(result[0]) };
         const end = this.#end;
@@ -270,7 +321,7 @@ export class Vm {
         if (status === PARKED) {
             this.#checkWaiting(op); // Converting an argument could itself have started a waiting script.
             this.#waiting = result[0];
-            return [];
+            return result.slice(1);
         }
         if (status === THROWN) throw new GuestError(...result);
         return result;
@@ -311,27 +362,29 @@ export class Vm {
     }
 
     write(stream, text) { this.#try(() => this.#host.log?.(text.replace(/\n$/, ''), stream === 2 ? 'stderr' : 'stdout')); }
-    stopped() { return this.#try(() => this.#host.interrupt?.() === true) ?? true; }
+    stopped() { return this.#try(() => this.#host.interrupt?.() === true, true) ?? true; }
     paused() { return this.#try(() => this.#host.pause?.() === true) ?? true; }
     zoneOffset(ms) { return this.#try(() => this.#host.zoneOffset(ms)) ?? 0; }
     now() { return this.#try(() => +this.#host.now()) ?? 0; }
 
-    #try(work) {
+    #try(work, interrupt = false) {
         if (this.#end) return;
         try {
             return work();
         } catch (error) {
             this.#end = { error };
+            if (!interrupt) this.#engine.call('hb_callback_failed');
         }
     }
 
-    /** Write values where the module reads them. `texts` stand without a tag. Returns the address and the length. */
+    /** Source and names stand without a tag. After source and name come pairs of binding name and value. */
     #write(values, texts = false) {
         // This can run code of the host, which may use the VM. The rest cannot.
         let most = 0;
-        const parts = values.map(value => {
-            if (texts) value = String(value);
-            const part = texts ? new Text(value.isWellFormed() ? value : wtf8(value)) : this.#part(value);
+        const parts = values.map((value, i) => {
+            const text = texts && (i === 1 || i % 2 === 0);
+            if (text) value = String(value);
+            const part = text ? new Text(value.isWellFormed() ? value : wtf8(value), null) : this.#part(value);
             most += part instanceof Text ? 5 + part.most : 16;
             return part;
         });
@@ -339,7 +392,7 @@ export class Vm {
         let at = start;
         for (const part of parts) {
             if (part instanceof Text) {
-                if (!texts) memory[at++] = part.tag;
+                if (part.tag !== null) memory[at++] = part.tag;
                 const size = part.write(memory, at + 4);
                 view.setUint32(at, part.tag === W_UNITS ? size / 2 : size, true);
                 at += 4 + size;
@@ -442,11 +495,12 @@ class Text {
         this.data = typeof data === 'string' && data.length > 1e5 ? encoder.encode(data) : data;
         this.tag = tag;
     }
-    get most() { return typeof this.data === 'string' ? 3 * this.data.length : this.data.byteLength; }
+    // A binding can be a subclass with a byteLength getter that calls back into this VM.
+    get most() { return typeof this.data === 'string' ? 3 * this.data.length : Reflect.get(Uint8Array.prototype, 'byteLength', this.data); }
     write(memory, at) {
         if (typeof this.data === 'string') return encoder.encodeInto(this.data, memory.subarray(at, at + this.most)).written;
         memory.set(this.data instanceof Uint16Array ? new Uint8Array(this.data.buffer) : this.data, at);
-        return this.data.byteLength;
+        return this.most;
     }
 }
 

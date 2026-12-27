@@ -1,0 +1,156 @@
+/// Between cells the host may keep the text of an idle script name. Properties of the global object stay in the heap.
+namespace hb
+
+pub struct Variable { name: str, length: u32, out: bool }
+
+priv fn spelling(t: Text) -> str {
+    let bytes = std.bytes.Bytes.new()
+    t.push_utf8(mut bytes)
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Look up a name without interning it, even if this is the first time the host has asked for it.
+priv fn Heap.existing(h: Heap, t: Text) -> u32 {
+    let s = t.record()
+    h.find_atom(t, s, t.content_hash(s)).0
+}
+priv fn Vm.variable_key(vm: Vm, name: str) -> u32 {
+    let text = Text.from_utf8(name) catch { _ => return 0 }
+    vm.heap.existing(text)
+}
+
+/// Lengths in UTF-16 units. No strings are flattened, even for a rope.
+pub fn Vm.variables(vm: Vm) -> Vec<Variable> {
+    let result: Vec<Variable> = []
+    for i in 0..vm.lexicals.len() {
+        let l = vm.lexicals.values_view()[i]
+        let v = vm.heap.cells[l.cell.to_u64()]
+        if !l.out && !v.is_str() { continue }
+        let length = if l.out { l.length } else { vm.heap.text_len(v).to_u32() }
+        let key = vm.lexicals.keys_view()[i]
+        result.push(Variable { name: spelling(vm.heap.flat(vm.heap.atoms[key.to_u64()])), length, out: l.out })
+    }
+    move result
+}
+
+/// The string in this heap, or undefined. As with any Value, root it before a collection.
+pub fn Vm.variable_value(vm: Vm, name: str) -> Value {
+    let l = vm.lexicals.lookup(vm.variable_key(name)) ?? return UNDEF
+    let v = vm.heap.cells[l.cell.to_u64()]
+    if v.is_str() { v } else { UNDEF }
+}
+
+pub fn Vm.variable(vm: Vm, name: str) -> Option<Text> {
+    let v = vm.variable_value(name)
+    if v.is_str() { .Some(vm.heap.copy_text(v.id())) } else { .None }
+}
+
+/// The host has stored value. Only a true result makes it responsible for putting it back.
+pub fn Vm.take_out(mut vm: Vm, name: str, value: Text) -> bool {
+    if !vm.can_open() { return false }
+    let key = vm.variable_key(name)
+    let l = vm.lexicals.lookup(key) ?? return false
+    let v = vm.heap.cells[l.cell.to_u64()]
+    if !v.is_str() || vm.heap.text_len(v) != value.len() { return false }
+    if vm.heap.is_rope(v) { if !vm.heap.copy_text(v.id()).eq(value) { return false } }
+    else if !vm.heap.flat(v).eq(value) { return false }
+    vm.heap.cells[l.cell.to_u64()] = UNINIT
+    vm.lexicals.insert(key, Lexical { out: true, length: value.len().to_u32(), ..l })
+    true
+}
+
+/// A new declaration wins over a late reply. The host serializes store operations and supplies the original text.
+pub fn Vm.put_back(mut vm: Vm, name: str, move value: Text) -> bool fails { Full } {
+    let key = vm.variable_key(name)
+    let l = vm.lexicals.lookup(key) ?? return false
+    if !l.out { return false }
+    if !vm.heap.fits(STR_BYTES + value.heap_bytes()) && vm.can_open() { vm.collect() }
+    let v = vm.heap.add_text(move value)?
+    vm.heap.cells[l.cell.to_u64()] = v
+    vm.lexicals.insert(key, Lexical { cell: l.cell, constant: l.constant })
+    true
+}
+
+struct Forecast { active: bool = false, all: bool = false, seen: Set<u32> = Set.new(), keys: Vec<u32> = [], names: Vec<str> = [] }
+
+priv fn Forecast.add(mut f: Forecast, key: u32, text: Text) {
+    if key != 0 {
+        if !f.seen.insert(key) { return }
+        f.keys.push(key)
+    }
+    let name = spelling(text)
+    if name == "eval" || name == "Function" { f.all = true }
+    f.names.push(move name)
+}
+
+/// Parse as a cell, but do not compile into the VM. A declaration can read the old value in its initializer.
+priv fn Forecast.source(mut f: Forecast, vm: Vm, move src: Vec<u8>) fails { EvalError } {
+    let fuel = vm.limits.compile_fuel()
+    if src.len() > fuel { fail EvalError.Halted(.Steps) }
+    fuel -= src.len()
+    let goal = Goal { strict: true, awaits: true, cell: true, returns: true, typescript: vm.limits.typescript }
+    let script = Script { name: "<cell>", src: src.clone() }
+    let tree = parse_program(move src, goal, NO_ID, vm.limits.memory_bytes, vm.limits.native_depth, .Some(Env {}), mut fuel) catch { d => fail script.refused(move d) }
+    let used = Vec.filled(tree.texts.len(), false)
+    for (id, _) in tree.declarations { used[id.to_u64()] = true }
+    for n in tree.nodes { if (n.kind is .Ident | .DynName) && n.b == NO_ID { used[n.a.to_u64()] = true } }
+    for i in 0..used.len() { if used[i] { f.add(vm.heap.existing(tree.texts[i]), tree.texts[i]) } }
+}
+
+fn Vm.forecast_roots(mut vm: Vm, mut f: Forecast) {
+    for c in vm.cells {
+        if c.promise != UNDEF && vm.promise_status(c.promise) != UNDEF { continue }
+        for k in c.names { f.add(k.raw, vm.heap.flat(vm.key_text(k))) }
+    }
+    for key in f.keys {
+        if vm.lexicals.lookup(key) is .Some(l) { let v = vm.heap.cells[l.cell.to_u64()]; vm.heap.mark(v) }
+    }
+    // The cleanup job leads to the callback and back to the registry, including all held values.
+    for r in 0..vm.heap.registries.len() {
+        if vm.heap.registries[r].cells.is_empty() { continue }
+        let job = vm.heap.registries[r].job
+        vm.heap.mark(job)
+    }
+}
+
+/// Tracing a code also marks its children. Only a global operand, never a field site, leads back to a variable.
+fn Vm.forecast_code(mut vm: Vm, mut f: Forecast, c: u64) {
+    for i in vm.codes[c].ins {
+        if !(i.op is .GlobalGet | .GlobalSet | .GlobalTypeof) { continue }
+        let key = vm.sites[i.imm.to_u32().to_u64()].key.raw
+        if f.seen.contains(key) { continue }
+        f.add(key, vm.heap.flat(vm.heap.atoms[key.to_u64()]))
+        if vm.lexicals.lookup(key) is .Some(l) { let v = vm.heap.cells[l.cell.to_u64()]; vm.heap.mark(v) }
+    }
+}
+
+/// None means all names. Call in the first realm between turns, also while parked. Dynamic code through an alias
+/// and modules loaded later can still find a name out; the read or write then throws instead of seeing a wrong value.
+pub fn Vm.reaches(mut vm: Vm, move source: Option<Vec<u8>> = .None) -> Option<Vec<str>> fails { EvalError } {
+    let f = Forecast { active: true }
+    match move source { .Some(src) => f.source(vm, move src)?, .None => {} }
+    if f.all { return .None }
+    vm.heap.begin_marks(true)
+    let _ = vm.trace_reach(mut f, true)
+    vm.heap.marks.settle()
+    if f.all { return .None }
+    .Some(move f.names)
+}
+
+/// One answer per object, in order. A handle or temporary root of the host alone does not keep an object in use.
+pub fn Vm.reaches_value(mut vm: Vm, objects: [Value]) -> Vec<bool> {
+    let f = Forecast {}
+    vm.heap.begin_marks(false)
+    // An open deferred can still wake guest frames. Keep its reactions, not the host's handle or properties.
+    for i in 0..vm.heap.handles.len() {
+        let h = vm.heap.handles[i]
+        if !h.used || !vm.host_settles(h.v) { continue }
+        let p = vm.heap.promises[vm.job_data(h.v)]
+        if p.turn == .Open { vm.heap.mark_reactions(p.first) }
+    }
+    let _ = vm.trace_reach(mut f, false)
+    let result: Vec<bool> = []
+    for v in objects { result.push((v.is_obj() || v.is_sym()) && !vm.heap.marks.is_dead(v)) }
+    vm.heap.marks.settle()
+    move result
+}

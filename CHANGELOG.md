@@ -10,7 +10,8 @@
 - **`unhandled`**, an option beside `log`, reports the unhandled rejections known when the script ended well, oldest first and at most 100. It is `unhandled` in Python, `hb_unhandled` in C and `AgentRun.unhandled` in Blood.
 - **`Vm.save` and `Vm.load`** do the same for a bare VM, `hb_vm_save` and `hb_vm_load` in C.
 - **A bare `Vm` can wait in a synchronous call or pause in a loop.** Return `vm.wait()` from a host function or give the VM a `pause` callback. `vm.goOn()` continues with the steps left, even after `save` and `load`.
-- **`vm.unhandled()`** in npm returns up to 100 unhandled rejection reasons at a time, oldest first, without running jobs or script.
+- **`vm.evalCell()`** starts a script with `await` whose names stay. Several cells can wait at once in one VM.
+- **`vm.unhandled()`** in npm returns up to 100 unhandled rejections as `{ reason, cell }` at a time, oldest first, without running jobs or script.
 
 ### Faster
 

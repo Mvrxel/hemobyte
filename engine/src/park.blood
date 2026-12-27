@@ -8,7 +8,8 @@ pub enum Operation { Eval, Call, Jobs }
 @derive(Copy)
 pub struct Parked {
     kind: Waiting, operation: Operation, depth: u32
-    to: u32 = NO_ID, outer: Value = UNDEF
+    to: u32 = NO_ID, outer: Value = UNDEF, cell: u8 = 0
+    reserved: u64 = std.u64.MAX // The host may already have a handle for the result.
 }
 
 pub fn Vm.is_parked(vm: Vm) -> bool { vm.parked.is_some() }
@@ -52,7 +53,7 @@ fn Vm.pause_tick(mut vm: Vm) needs { hb.Host } fails { Stop } {
 
 priv fn Vm.stand_still(mut vm: Vm, kind: Waiting, to: u32) -> Stop {
     let operation = if vm.jobs.running { Operation.Jobs } else if vm.frames[0].func == NO_ID { Operation.Eval } else { Operation.Call }
-    vm.parked = .Some(Parked { kind, operation, depth: vm.depth, to })
+    vm.parked = .Some(Parked { kind, operation, depth: vm.depth, to, cell: vm.current_cell() })
     Stop.Halt(.Parked)
 }
 
@@ -87,6 +88,8 @@ priv fn Vm.answer_call(mut vm: Vm, answer: (mut Vm) -> Result<Value, Stop>) -> V
 pub fn Vm.go_on(mut vm: Vm, answer: (mut Vm) -> Result<Value, Stop>) -> Value needs { hb.Host } fails { EvalError } {
     let p = vm.parked ?? fail EvalError.Halted(.Internal)
     vm.parked = .None
+    if p.cell != 0 { vm.set_cell(p.cell) }
+    defer { if p.cell != 0 { vm.set_cell(0) } }
     let mark = vm.roots.len()
     defer { vm.roots.truncate(mark) }
     if p.outer != UNDEF { vm.root(p.outer) }
@@ -104,7 +107,7 @@ pub fn Vm.go_on(mut vm: Vm, answer: (mut Vm) -> Result<Value, Stop>) -> Value ne
     vm.depth -= 1
     if result is .Ok(_) { result = try vm.run(0, p.kind == .Again) }
     if vm.parked is .Some(next) {
-        vm.parked = .Some(Parked { outer: p.outer, ..next })
+        vm.parked = .Some(Parked { outer: p.outer, reserved: p.reserved, ..next })
         vm.depth = 0
         vm.jobs.running = false
         fail EvalError.Halted(.Parked)
@@ -125,7 +128,9 @@ pub fn Vm.go_on(mut vm: Vm, answer: (mut Vm) -> Result<Value, Stop>) -> Value ne
         vm.end_current()
         if !(result is .Err(.Halt(_))) { result = .Ok(UNDEF) }
     }
-    if result is .Err(.Halt(_)) && p.operation != .Call { vm.end_turn() }
+    if result is .Err(.Halt(_)) {
+        if p.cell != 0 { vm.stop_cell(p.cell) } else if p.operation != .Call || vm.last_cell != 0 { vm.end_turn() }
+    }
     vm.clear_kept_if_idle()
     match result { .Ok(v) => v, .Err(s) => fail eval_stop(s) }
 }
@@ -137,16 +142,17 @@ priv fn Vm.end_current(mut vm: Vm) {
 }
 
 /// Interrupt without running a handler or the rest of a reaction.
-pub fn Vm.give_up(mut vm: Vm) {
+pub fn Vm.give_up(mut vm: Vm) needs { hb.Host } {
     let p = vm.parked ?? return
-    vm.parked = .None
+    if p.reserved != std.u64.MAX { let _ = try vm.heap.release_handle(vm.heap.handle(p.reserved)) }
     vm.depth = p.depth
     let stop = vm.cancel_turn()
+    vm.parked = .None
     let _ = vm.unwind(stop, 0)
     if p.outer != UNDEF { vm.heap.end_task(vm.job_data(p.outer)) }
     if p.operation == .Jobs { vm.end_current() }
     vm.depth = 0
     vm.top = 0
-    vm.end_turn()
+    if p.cell != 0 { vm.stop_cell(p.cell) } else { vm.end_turn() }
     vm.clear_kept_if_idle()
 }
