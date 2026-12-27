@@ -2,12 +2,14 @@
 // The table name includes the build, so a part from another build cannot start.
 export function start(module, host, intl, extras) {
     function part(name, get) {
-        let loaded;
+        let loaded, loading = false;
         function load() {
             if (loaded) return loaded;
+            if (loading) throw new Error(`${name}.wasm is already loading`);
             const table = exports[Object.keys(exports).find(key => key.startsWith(name + ' '))];
             if (!table) return; // An unsplit build.
             try {
+                loading = true;
                 const stub = table.get(0);
                 // Only now make JS references to the helpers this part imports from the engine.
                 const engine = new Proxy(exports, {
@@ -17,6 +19,8 @@ export function start(module, host, intl, extras) {
                 if (table.get(0) === stub) throw new Error(`expected ${name}.wasm`);
             } catch (cause) {
                 throw new Error(`${name}.wasm could not be loaded`, { cause });
+            } finally {
+                loading = false;
             }
             loaded = table;
             return table;
@@ -35,7 +39,7 @@ export function start(module, host, intl, extras) {
     const { exports } = new WebAssembly.Instance(module, { host, intl: locales.stubs, extras: more.stubs });
 
     // Load outside Engine.call so a failed save leaves the checkpoint and the running instance intact.
-    function loadState(at, length, run = false) {
+    function loadExtras(at, length, run = false) {
         // A loader can start another run. It must wait until resume has consumed the borrowed bytes.
         this.busy++;
         try {
@@ -45,5 +49,5 @@ export function start(module, host, intl, extras) {
             this.busy--;
         }
     }
-    return { exports, loadState };
+    return { exports, loadExtras };
 }

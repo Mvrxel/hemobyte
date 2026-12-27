@@ -550,6 +550,8 @@ const vm = new Vm({ module: load(engine), extras: () => extras ??= load(more), i
 
 With `webGlobals: true`, using `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder` or `structuredClone` also starts `extras.wasm`. Looking up or freezing those globals does not.
 
+The host loads `extras.wasm` before `names`, `check`, a run with `check: true`, and the VM operations `variables`, `variable`, `takeOut`, `putBack`, `reaches`, `holds` and `goOn`. A failed load leaves a waiting VM ready to retry `goOn`. Ordinary runs and cells need none of this code.
+
 `extras.wasm` works without `intl.wasm`. Restoring a state made with the full Intl image needs all three modules. A build that is not split needs neither loader.
 
 If loading fails while a run pauses, the error still has its checkpoint, subject to the usual limit and `store` rules, but no `state`. If loading fails before `resume`, no tool runs. A failed load before `Vm.save` leaves the VM usable.

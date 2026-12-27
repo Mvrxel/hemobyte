@@ -84,7 +84,7 @@ export class Engine {
 
     constructor(module, intl, extras) {
         const on = (id, call) => call(this.runs.get(id));
-        const { exports, loadState } = start(module, {
+        const { exports, loadExtras } = start(module, {
             answer: (out, id, tool, at, length, read) => on(id, run => run.answer(out, tool, this.text(at, length), !!read)),
             write: (id, stream, at, length) => on(id, run => stream ? run.write(stream, this.text(at, length)) : run.replied(at >>> 0, length)),
             stop: id => on(id, run => run.stopped()) ? 1 : 0,
@@ -96,7 +96,7 @@ export class Engine {
             zoneOffset: (id, ms) => on(id, run => run.zoneOffset(ms)),
         }, intl, extras);
         this.exports = exports;
-        this.loadState = loadState;
+        this.loadExtras = loadExtras;
         this.call('__wasm_call_ctors');
         this.fixed = this.call('blood_alloc', EVENT_BYTES + PROFILE_BYTES + CONTEXT_BYTES + NAME_BYTES, 8) >>> 0;
         this.reserve(65536);
@@ -141,6 +141,7 @@ export class Engine {
 
     /** Read a separate, one-event handle. A cell check must not consume the session's events. */
     check(source, limits, flags, names, session, reject = false) {
+        this.loadExtras();
         const spans = session ? this.lend(source) : this.lend(HEAD + source + TAIL, JSON.stringify(names));
         if (spans[1] > limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         const handle = session ? this.call('hb_check_cell', session, ...spans)
@@ -358,7 +359,7 @@ export class Run {
         const clock = BigInt(Math.trunc(now)), random = BigInt.asUintN(64, BigInt(seed));
         const run = this.#tools.some(tool => tool.idempotent || tool.start) ? crypto.randomUUID() : '';
         const spans = engine.lend(this.#waking ? script : this.wrap(script), json(input), JSON.stringify(grants(this.#tools, this.#plan)), checkpoint, decisions, run);
-        if (this.#waking) engine.loadState(spans[0], spans[1], true);
+        if (this.#waking) engine.loadExtras(spans[0], spans[1], true);
         if (!this.#waking && spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         if (spans[3] > this.#limits.jsonBytes) throw new RangeError('the input is longer than jsonBytes');
 
@@ -390,6 +391,7 @@ export class Run {
 
     /** Only read the script, for the names in it. */
     read(script) {
+        this.#engine.loadExtras();
         const spans = this.#engine.lend(HEAD + script + TAIL, JSON.stringify(this.#tools.map(({ name }) => name)));
         if (spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         this.#handle = this.#engine.call('hb_names', ...spans, this.#engine.profile(this.#limits, this.#flags));
@@ -690,7 +692,7 @@ export class Run {
 
     /** The run in the middle of its script, if it is there. This can give lines to the store. */
     #state() {
-        try { this.#engine.loadState(); } catch { return undefined; }
+        try { this.#engine.loadExtras(); } catch { return undefined; }
         const state = this.#engine.saving('hb_save_state', this.#handle);
         return typeof state === 'number' ? undefined : state;
     }

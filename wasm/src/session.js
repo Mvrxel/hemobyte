@@ -69,7 +69,7 @@ export class Session {
         const profile = engine.profile(limits, flags);
         if (state) {
             const spans = engine.lend(state, names);
-            engine.loadState(spans[0], spans[1], true);
+            engine.loadExtras(spans[0], spans[1], true);
             this.#limits = { ...limits };
             this.#handle = engine.call('hb_resume_session', ...spans, engine.lower(this.#limits, profile, spans));
         } else this.#handle = saved === undefined
@@ -145,7 +145,7 @@ export class Session {
         this.#ready();
         this.#running = true;
         try {
-            this.#engine.loadState();
+            this.#engine.loadExtras();
             const state = this.#engine.saving('hb_save_state', this.#handle);
             if (typeof state === 'number') throw new Error('cannot take a snapshot of this session');
             return state;

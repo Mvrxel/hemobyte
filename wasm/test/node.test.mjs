@@ -101,17 +101,77 @@ test('each VM has its own tables and can load the two parts in either order', as
     const calls = [], options = modules(calls);
     const box = new Sandbox(options);
     assert.equal(await box.run('return await find(42)', { tools: { find: x => x } }), 42);
-    assert.deepEqual(await box.check('return await find(42)', { tools: { find: x => x } }), []);
+    await assert.rejects(box.run('return Math.sqrtt(42)'), { name: 'ScriptError' });
     const session = box.session();
+    assert.equal(await session.run('let n = 40; n + 2'), 42);
+    await assert.rejects(session.run('misspelled'), { name: 'ScriptError' });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await box.check('return await find(42)', { tools: { find: x => x } }), []);
     assert.deepEqual(await session.check('let x = 42'), []);
     session.close();
-    assert.deepEqual(calls, []);
+    assert.deepEqual(calls.splice(0), ['extras', 'extras']);
     const a = new Vm(options), b = new Vm(options);
     const number = vm => assert.equal(vm.eval('Number(42n)'), 42);
     const format = vm => assert.equal(vm.eval('(1.5).toLocaleString("de")'), '1,5');
     number(a); format(b); format(a); number(b);
     format(a); number(b);
     assert.deepEqual(calls, ['extras', 'intl', 'intl', 'extras']);
+});
+
+test('source checks load before a tool can run and can be retried', async () => {
+    for (const first of [false, true]) {
+        const calls = [], options = modules(calls);
+        let fail = true;
+        const box = new Sandbox({ ...options, extras() {
+            if (fail) throw Error('unavailable');
+            return options.extras();
+        } });
+        const format = async () => assert.equal(await box.run('return (1.5).toLocaleString("de")'), '1,5');
+        if (first) await format();
+        const session = box.session();
+        await assert.rejects(session.check('let x'), /extras.wasm/);
+        assert.equal(await session.run('42'), 42);
+        session.close();
+        let sent = 0;
+        await assert.rejects(box.run('return pay()', { check: true, tools: { pay: () => ++sent } }), /extras.wasm/);
+        assert.equal(sent, 0);
+        await assert.rejects(box.names('a'), /extras.wasm/);
+        fail = false;
+        assert.deepEqual(await box.names('a'), { tools: [], globals: ['a'] });
+        if (!first) await format();
+        assert.deepEqual(calls, first ? ['intl', 'extras'] : ['extras', 'intl']);
+    }
+});
+
+test('a failed extras load leaves variables and a parked call intact', () => {
+    for (const use of [
+        vm => () => assert.ok(vm.reaches('pages').includes('pages')),
+        vm => () => { assert.ok(vm.takeOut('pages', 'abc')); assert.ok(vm.putBack('pages', 'abc')); },
+        vm => {
+            vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+            vm.eval('2 + ask()');
+            return () => assert.equal(vm.goOn(() => 40), 42);
+        },
+    ]) for (const first of [false, true]) {
+        const calls = [], options = modules(calls);
+        let fail = true;
+        const vm = new Vm({ ...options, extras() {
+            if (fail) throw Error('unavailable');
+            assert.throws(() => vm.variables(), /already loading/);
+            return options.extras();
+        } });
+        vm.eval('let pages = "abc"');
+        const format = () => assert.equal(vm.eval('(1.5).toLocaleString("de")'), '1,5');
+        if (first) format();
+        const attempt = use(vm);
+        assert.throws(attempt, /extras.wasm/);
+        fail = false;
+        attempt();
+        assert.equal(vm.eval('pages'), 'abc');
+        if (!first) format();
+        assert.deepEqual(calls, first ? ['intl', 'extras'] : ['extras', 'intl']);
+        vm.free();
+    }
 });
 
 test('a loader cannot replace a cell or its arguments', () => {
@@ -122,14 +182,14 @@ test('a loader cannot replace a cell or its arguments', () => {
         return options.extras();
     } });
     vm.evalCell('let pages = "x".repeat(20000); 0');
-    const store = new Map();
-    store.set('pages', vm.variable('pages'));
-    assert.ok(vm.takeOut('pages', store.get('pages')));
-    assert.ok(vm.putBack('pages', store.get('pages')));
     assert.deepEqual(calls, []);
     const bytes = new class extends Uint8Array { get byteLength() { throw Error('host getter') } }([40]);
     const { promise } = vm.evalCell('Number(2n) + bytes[0]', { bindings: { bytes } });
     assert.equal(promise.outcome().value, 42);
+    const store = new Map();
+    store.set('pages', vm.variable('pages'));
+    assert.ok(vm.takeOut('pages', store.get('pages')));
+    assert.ok(vm.putBack('pages', store.get('pages')));
     assert.deepEqual(calls, ['extras']);
     vm.free();
 });

@@ -24,6 +24,11 @@ EXTRAS = {
     'URLs': 'Vm.web_url Vm.params_call',
     'text codecs': 'Vm.web_text',
     'structured clone': 'Vm.structured_clone',
+    'source checks': 'hb_names hb_check hb_check_cell',
+    'variable forecast': 'Vm.reaches Vm.reaches_value',
+    'idle strings': 'Vm.variables Vm.variable_value Vm.take_out Vm.put_back',
+    # Giving up a parked call also happens during error recovery. Only goOn is explicit.
+    'resume a call': 'Vm.go_on',
     'buffers': '''Vm.quick_buffer Vm.quick_typed Vm.quick_typed_new atomics_call typed_call view_call buffer_call
                   shared_buffer_call uint8_base64 Heap.quick_view Heap.add_view Heap.attach_buffer Heap.detach_buffer
                   Heap.view_range quick_range ViewKind.typed_name show_typed''',

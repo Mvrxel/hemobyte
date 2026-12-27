@@ -176,6 +176,7 @@ export class Vm {
         if (this.#waiting === 'answer' ? typeof answer !== 'function' : answer !== undefined) {
             throw new TypeError(this.#waiting === 'answer' ? 'goOn needs an answer function' : 'a pause takes no answer');
         }
+        this.#engine.loadExtras();
         this.#waiting = undefined;
         this.#answer = answer;
         try { return this.#do(GO, BigInt(ANSWER))[0]; }
@@ -225,7 +226,7 @@ export class Vm {
         if (!this.#engine) throw new Error('the VM is closed');
         if (this.#engine.busy) throw new Error('the VM is still running a script');
         const kept = Object.entries(refs).map(([name, ref]) => [name, String(handleOf(ref, this)), ref.type]);
-        this.#engine.loadState();
+        this.#engine.loadExtras();
         const state = this.#engine.saving('hb_vm_save', this.#handle);
         if (typeof state === 'number') throw new Error(state === UNPORTABLE ? 'the VM shares memory with another thread' : 'the VM cannot be saved');
         const head = encoder.encode(JSON.stringify({ names: this.#names, kept })), bytes = new Uint8Array(8 + head.length + state.length);
@@ -258,7 +259,7 @@ export class Vm {
     #load(state, profile, host) {
         const engine = this.#engine, at = engine.call('blood_alloc', state.length, 8) >>> 0;
         engine.memory().set(state, at);
-        engine.loadState(at, state.length);
+        engine.loadExtras(at, state.length);
         engine.call('hb_vm_load', engine.fixed, at, state.length, profile, host);
         engine.call('blood_free', at, state.length);
         const reason = Object.keys(REFUSED)[engine.view().getUint32(engine.fixed, true) - 1];
@@ -306,6 +307,8 @@ export class Vm {
         if (engine.busy && values.length && !again) throw new Error('the VM is busy');
         // A function of the host cannot hide from the script around it that it has to stop.
         if (again && this.#end) throw this.#end.error;
+        // The six variable operations have their own entry points in extras. Load before borrowing the buffer.
+        if (op >= VARIABLES && op <= HOLDS) engine.loadExtras();
         const waiting = this.#waiting;
         if (op === JOBS) id = BigInt(Math.min(id, MOST_JOBS));
         const [at, length] = this.#write(values, texts);
