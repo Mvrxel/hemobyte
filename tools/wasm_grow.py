@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clang driver for wasm only. Share the slow path of Blood's ordinary buffer push."""
+"""Clang driver for wasm only. Share buffer growth and avoid temporary COW headers."""
 import os
 import re
 import subprocess
@@ -76,6 +76,102 @@ define linkonce_odr hidden fastcc ptr @bytes_grow(ptr %vec, i64 %width, i64 %sit
 '''.replace('GROW', targets.pop())
 
 
+# The helper reads only the data pointer. Publish its result *after* all
+# retains, at exactly the old copy-back point. Even a retain that observes
+# the destination through an alias, or traps, still sees the old header.
+COW_BODY = re.compile(r'''^define weak_odr hidden nonnull ptr @__blood_buf_cow_t_Buf_\w+\(ptr nonnull nocapture %p, i64 %alloc_len, i64 %copy_len, ptr %site\) noinline(?: align 64)? #0 comdat {
+entry:
+  %old_ptr = load ptr, ptr %p, align 8
+  %oi = ptrtoint ptr %old_ptr to i64
+  %sitei = ptrtoint ptr %site to i64
+  %cv = call fastcc { i64, i64, i64 } @blood\$std\.rt\.buf_copy_val_aligned\$\w+\(i64 %oi, i64 %alloc_len, i64 %copy_len, i64 \d+, i64 \d+, i64 %sitei\) cold noinline
+  %ni = extractvalue { i64, i64, i64 } %cv, 0
+  %nl = extractvalue { i64, i64, i64 } %cv, 1
+  %nc = extractvalue { i64, i64, i64 } %cv, 2
+  %new_items = inttoptr i64 %ni to ptr
+  %nh0 = insertvalue { ptr, i32, i64, i64 } poison, ptr %new_items, 0
+  %nh1 = insertvalue { ptr, i32, i64, i64 } %nh0, i32 0, 1
+  %nh2 = insertvalue { ptr, i32, i64, i64 } %nh1, i64 %nl, 2
+  %nh3 = insertvalue { ptr, i32, i64, i64 } %nh2, i64 %nc, 3
+(  store { ptr, i32, i64, i64 } %nh3, ptr %p, align 8
+)(  br label %(?:done|rloop
+rloop:
+%ri = phi i64 \[ 0, %entry \], \[ %rn, %rbody \]
+%rcmp = icmp ult i64 %ri, %nl
+br i1 %rcmp, label %rbody, label %done
+rbody:
+%rep = getelementptr inbounds [%\w{}, ]+, ptr %new_items, i64 %ri
+call void (?:@__blood_retain_t_\w+\(ptr nonnull %rep|@__blood_schedule_clone\(ptr nonnull %rep, ptr nonnull @__blood_retain_t_\w+)\)
+%rn = add nuw i64 %ri, 1
+br label %rloop)
+done:
+)  ret ptr %new_items
+}$''', re.M)
+
+# Match from the pointer load through the optional bounds check and
+# the shared-buffer test. Nothing on the path can change the pointer.
+COW_WRITE = re.compile(r'''^(  %(b[fs])(\d+)_h = load ptr, ptr (%\w+), align [48]
+  %\2\3_lp = getelementptr inbounds { ptr, i64, i64 }, ptr \4, i(?:32|64) 0, i32 1
+  %\2\3_l = load i64, ptr %\2\3_lp, align 8, !range !{i64 0, i64 \d+}
+  %\2\3_cp = getelementptr inbounds { ptr, i64, i64 }, ptr \4, i(?:32|64) 0, i32 2
+  %\2\3_c = load i64, ptr %\2\3_cp, align 8
+(?:  %(\w+)_\3 = icmp uge i64 (?:%\w+|\d+), %\2\3_l
+  br i1 %\5_\3, label %(\w+)_\3, label %(\w+)_\3, !prof !0
+\6_\3:
+  call void @__blood_trap_bounds_check_id\(i32 -?\d+, i32 -?\d+\) #1
+  unreachable
+\7_\3:
+|  br label %bs_inb_\3
+bs_inb_\3:
+)?  %\2sh_\3 = icmp eq i64 %\2\3_c, 0
+(?:  br label %bf_pre_\3
+bf_pre_\3:
+)?  br i1 %\2sh_\3, label %\2_cow_\3, label %\2_wr_\3, !prof !0
+\2_cow_\3:
+)  store i64 0, ptr %\2c_\3ct, align 8
+  %\2c_\3ci_v0 = insertvalue { ptr, i64, i64 } poison, ptr %\2\3_h, 0
+  %\2c_\3ci_v1 = insertvalue { ptr, i64, i64 } %\2c_\3ci_v0, i64 %\2\3_l, 1
+  %\2c_\3ci_v2 = insertvalue { ptr, i64, i64 } %\2c_\3ci_v1, i64 %\2\3_c, 2
+  store { ptr, i64, i64 } %\2c_\3ci_v2, ptr %\2c_\3ct, align 8
+  %\2c_\3cc = (call ptr @__blood_buf_cow_t_Buf_\w+\(ptr nonnull )%\2c_\3ct(, i64 %\2\3_l, i64 %\2\3_l, ptr inttoptr \(i32 -?\d+ to ptr\)\))
+  %\2c_\3cv = load { ptr, i64, i64 }, ptr %\2c_\3ct, align 8
+  %\2c_\3cd = extractvalue { ptr, i64, i64 } %\2c_\3cv, 0
+  store i64 0, ptr \4, align 8
+  store { ptr, i64, i64 } %\2c_\3cv, ptr \4, align 8$''', re.M)
+
+
+def direct_cow(ir):
+    if '@__blood_buf_cow' not in ir:
+        return ir
+
+    def publish(m):
+        store, retain = m.groups()
+        return m[0].replace(store + retain, retain + store)
+
+    def write(m):
+        prefix, op, index, vec, _, _, _, call, args = m.groups()
+        return prefix + f'  %{op}c_{index}cd = {call}{vec}{args}'
+
+    result, bodies = COW_BODY.subn(publish, ir)
+    if bodies != len(re.findall(r'^define .*@__blood_buf_cow', ir, re.M)):
+        raise ValueError('unexpected Blood buffer copy helper')
+    result, writes = COW_WRITE.subn(write, result)
+    # All other callers still use private temporaries. Each occurs only in
+    # its alloca, two stores, the call and the load, so moving the store in
+    # the helper is invisible to them too.
+    calls = len(re.findall(r'\bcall\b.*@__blood_buf_cow', ir))
+    temp = r'%(?:bcc|boc|bslc|btc|stbc|cwc)_\d+_?ct\b'
+    others = len(re.findall(r'call ptr @__blood_buf_cow_t_Buf_\w+\(ptr nonnull ' + temp, ir))
+    direct = r'%b[fs]c_\d+ct\b'
+    slot = ' = alloca { ptr, i64, i64 }, align 8'
+    if (writes + others != calls or len(re.findall(temp, ir)) != 5 * others or
+            len(re.findall(temp + slot, ir)) != others or len(re.findall(direct, result)) != writes or
+            len(re.findall(direct + slot, result)) != writes):
+        raise ValueError('unexpected Blood buffer copy site')
+    # Rename the comdats too. A stale, unverified helper must not link.
+    return re.sub(r'([@$])__blood_buf_cow_t_Buf_', r'\1bytes_cow_', result)
+
+
 if __name__ == '__main__':
     args = sys.argv[1:]
     if args == ['--version']:
@@ -91,7 +187,7 @@ if __name__ == '__main__':
     if not (ir.startswith(triple + '@.fn_') or
             ir.startswith('source_filename = "blood"\n') and '\n' + triple in ir):
         sys.exit('expected Blood wasm32 IR')
-    shared = share(ir)
+    shared = direct_cow(share(ir))
     if shared != ir:
         sys.exit(subprocess.run(['clang-19', *args[:-2], '-x', 'ir', '-'], input=shared.encode()).returncode)
     os.execvp('clang-19', ['clang-19', *args])

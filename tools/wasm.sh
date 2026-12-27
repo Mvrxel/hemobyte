@@ -24,6 +24,7 @@ BLOOD_WASM_LD=$root/build/wasm-ld blood build --release --opt 2 hemobyte-c \
     --target wasm32-unknown-unknown --emit cdylib -o build/linked.wasm
 linked=build/linked.wasm
 grep -aq bytes_grow "$linked" || { echo 'Missing shared Blood buffer growth path' >&2; exit 1; }
+grep -aq bytes_cow_ "$linked" || { echo 'Missing Blood buffer copy helpers' >&2; exit 1; }
 if [[ ${KEEP_TRAP_LOCATIONS:-0} != 1 ]]; then
     python3 -B tools/wasm_traps.py "$linked" build/compact.wasm
     linked=build/compact.wasm
