@@ -46,6 +46,8 @@ EXTRAS = {
     'regexp': 'ReParser.class_v ReParser.modifiers ReParser.string_node ClassSet.string_property rx_escape',
     'normalization': 'other_mapping',
     'properties': 'other_edges script_index',
+    'weak references': 'weak_ref_call registry_call',
+    'iterator zip': 'Vm.iterator_zip Vm.zip_close_all',
 }
 CALLS = set(re.findall(r'\b(?:hb|blood)_\w+', ''.join(path.read_text() for path in Path(__file__).parents[1].glob('wasm/src/*.js'))))
 GAP = 16        # A segment costs about as much as so many bytes that nobody needs.

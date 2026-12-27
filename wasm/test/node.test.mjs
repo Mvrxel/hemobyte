@@ -31,6 +31,9 @@ test('each extra works on first use without Intl', () => {
         [String.raw`/\p{Emoji}/u.test("🚲")`, true],
         ['"ﬃ".normalize("NFKD")', 'ffi'],
         ['"Å".normalize("NFC")', 'Å'],
+        ['new WeakRef({ x: 42 }).deref().x', 42],
+        ['new FinalizationRegistry(() => {}).unregister({})', false],
+        ['Iterator.zip([[4], [2]]).next().value.join("")', '42'],
         ['import("missing").catch(() => { globalThis.result = 42 })', 42],
     ]) {
         const vm = new Vm({ ...options, typescript });
@@ -68,9 +71,6 @@ test('each VM has its own tables and can load the two parts in either order', as
     const calls = [], options = modules(calls);
     const box = new Sandbox(options);
     assert.equal(await box.run('return await find(42)', { tools: { find: x => x } }), 42);
-    const plain = new Vm(options);
-    assert.equal(plain.eval('new WeakRef({ x: 42 }).deref().x'), 42);
-    assert.equal(plain.eval('Iterator.zip([[4], [2]]).next().value.join("")'), '42');
     assert.deepEqual(calls, []);
     const a = new Vm(options), b = new Vm(options);
     const number = vm => assert.equal(vm.eval('Number(42n)'), 42);
