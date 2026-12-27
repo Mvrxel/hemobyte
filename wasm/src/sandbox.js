@@ -256,13 +256,13 @@ export class Run {
     #record;                    // The text of the checkpoint, once the handle is gone.
     #plan;                      // Writes only go into the record, and no tool gets them.
 
-    constructor(engine, limits, flags, { input, tools = {}, log, signal, suspend, timeoutMs = 5000, now, seed, checkpoint = '', approve, answers, skip, store, before, after, ...unknown }, plan = false) {
+    constructor(engine, limits, flags, { input, tools = {}, log, unhandled, signal, suspend, timeoutMs = 5000, now, seed, checkpoint = '', approve, answers, skip, store, before, after, ...unknown }, plan = false) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
         this.#tools = toolList(tools);
         if (!(timeoutMs >= 0)) throw new RangeError('timeoutMs must be a positive number');
         if (now !== undefined && !(Math.abs(now) <= 8.64e15)) throw new RangeError('now is not a time');
         if (typeof checkpoint !== 'string') throw new TypeError('checkpoint must be the string that a run gave');
-        for (const [name, hook] of Object.entries({ store, before, after })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
+        for (const [name, hook] of Object.entries({ store, before, after, unhandled })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
         if (plan && store) throw new TypeError('a plan comes back as a whole and takes no store');
         this.#plan = plan;
         const decisions = JSON.stringify({ approve, answers, skip });
@@ -270,7 +270,7 @@ export class Run {
         this.#engine = engine;
         this.#limits = limits;
         this.#flags = flags;
-        this.#options = { input, log, signal, suspend, now, seed, checkpoint, decisions: decisions === '{}' ? '' : decisions, store, before, after };
+        this.#options = { input, log, unhandled, signal, suspend, now, seed, checkpoint, decisions: decisions === '{}' ? '' : decisions, store, before, after };
         this.#deadline = performance.now() + timeoutMs;
         this.#id = engine.add(this);
     }
@@ -295,10 +295,14 @@ export class Run {
             if (this.#failure) this.#stop();
             // The script did not need these, but the next run has to make them.
             if (this.#late) throw await this.#pause();
-            if (!this.#plan) return value;
-            const checkpoint = this.#checkpoint();
-            if (!checkpoint) throw new ScriptError('checkpoint_limit', 'the plan takes more than checkpointBytes');
-            return { writes: this.#engine.pending(checkpoint), value, checkpoint };
+            let result = value;
+            if (this.#plan) {
+                const checkpoint = this.#checkpoint();
+                if (!checkpoint) throw new ScriptError('checkpoint_limit', 'the plan takes more than checkpointBytes');
+                result = { writes: this.#engine.pending(checkpoint), value, checkpoint };
+            }
+            if (this.#options.unhandled) this.#tell();
+            return result;
         } catch (error) {
             if (error instanceof ScriptError) await this.close(error);
             throw error;
@@ -661,12 +665,28 @@ export class Run {
     }
 
     /** The kind of the error and the suggestions of a run that failed. */
-    #details() {
+    #details() { return this.#ask('hb_failure') ?? {}; }
+
+    /** What such a function says about this run as JSON, if it says anything. */
+    #ask(name) {
         const engine = this.#engine;
         for (;;) {
-            const [at, room] = engine.reserve(0), length = Number(engine.call('hb_failure', this.#handle, at, room));
-            if (length <= room) return length ? JSON.parse(engine.text(at, length)) : {};
+            const [at, room] = engine.reserve(0), length = Number(engine.call(name, this.#handle, at, room));
+            if (length <= room) return length ? JSON.parse(engine.text(at, length)) : undefined;
             engine.reserve(length);
+        }
+    }
+
+    /** The host's function gets the rejections that the script handled nowhere. */
+    #tell() {
+        const { unhandled } = this.#options, above = this.linesAbove;
+        for (const { message, line, column, ...facts } of this.#ask('hb_unhandled') ?? []) {
+            const error = new ScriptError('script', message, Math.max(line - above, 0), line > above ? column : 0, facts);
+            try {
+                unhandled(error);
+            } catch (error) {
+                throw new ScriptError('host', '', 0, 0, { cause: error });
+            }
         }
     }
 }

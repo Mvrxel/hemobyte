@@ -6,6 +6,7 @@
 
 - **A paused script goes on in the middle, on another machine if you like.** `error.state` has its variables, promises and place in the code as bytes, and `Sandbox.resume(state, { checkpoint, tools })` continues there. The npm package on any platform and the C library of the same version read each other's states. Limits, approvals, pending calls, the clock and `Math.random` go on where they were. A state that is damaged, stale or from another version is refused with a `StateError`, and the checkpoint stays good for a run from the top or a corrected script. See [the rules](docs/checkpoint.md#go-on-in-the-middle-of-a-script). It is `Sandbox.resume` in Python, `hb_save_state` and `hb_resume` in C, and `AgentRun.save` and `AgentRun.load` in Blood.
 - **`suspend`**, an `AbortSignal` for `run` and `resume`, ends a waiting run as `paused` once the tools that have started are done.
+- **`unhandled`**, an option beside `log`, reports the unhandled rejections known when the script ended well, oldest first and at most 100. It is `unhandled` in Python, `hb_unhandled` in C and `AgentRun.unhandled` in Blood.
 - **`Vm.save` and `Vm.load`** do the same for a bare VM, `hb_vm_save` and `hb_vm_load` in C.
 
 ### Changed, and may break your code

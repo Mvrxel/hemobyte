@@ -94,6 +94,13 @@ export interface RunOptions {
     tools?: Record<string, Tool>;
     /** Gets every line that the script prints with `console`. */
     log?: (line: string, stream: 'stdout' | 'stderr') => void;
+    /**
+     * Gets the unhandled rejections known when the script ended well, oldest first and at most 100.
+     * A run drops outstanding calls once it has its value. A cell waits for them. The callback runs synchronously.
+     * Throwing ends the run with code `host` and the reason as `cause`. For async work, collect the errors
+     * and process them after `run`.
+     */
+    unhandled?: (error: ScriptError) => void;
     /** Ends the run. The reason of the signal is the `cause` of the error. */
     signal?: AbortSignal;
     /**

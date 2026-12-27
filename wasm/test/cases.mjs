@@ -111,6 +111,46 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         ]) await fails(box.run(script, { tools: { tool: () => sleep(1) } }), { name: 'ScriptError', code: 'script', message, line, column }, script);
     },
 
+    async 'the host learns which rejections the script handled nowhere'() {
+        const told = [], unhandled = ({ message, kind, line, column, suggestions }) => told.push([message, kind, line, column, suggestions]);
+        const tools = { pay: async n => { throw new ToolError(`no ${n}`) }, wait: () => sleep(5) };
+        const script = `pay(1);
+            const late = pay(2), caught = pay(3).catch(() => {});
+            (async () => { const row = { id: 1 }; row.idd.x })();
+            Promise.reject('text');
+            await wait();
+            late.catch(() => {});
+            return 1`;
+        same(await new Sandbox().run(script, { tools, unhandled }), 1);
+        same(told, [["TypeError: cannot read property 'x' of undefined", 'TypeError', 3, 58, ['row.id']],
+            ['"text"', '', 0, 0, []], ['Error: no 1', 'ToolError', 1, 4, []]]);
+        // One that ended with an error says only that.
+        told.length = 0;
+        await fails(new Sandbox().run('Promise.reject(1); throw 2', { unhandled }), { code: 'script' });
+        same(told, []);
+        await fails(new Sandbox().run('Promise.reject(1)', { unhandled() { throw new TypeError('bug') } }), { code: 'host', cause: { message: 'bug' } });
+        await fails(new Sandbox({ checkpointBytes: 60 }).plan('Promise.reject(1); await pay(1)', { tools, unhandled }), { code: 'checkpoint_limit' });
+        same(told, []);
+        // A cell waits for its calls, and each one reports its own.
+        const session = new Sandbox().session({ tools });
+        same(await session.run('const f = async () => {\n  throw new RangeError("f") }; pay(4); 1', { unhandled }), 1);
+        same(told, [['Error: no 4', 'ToolError', 2, 35, []]]);
+        told.length = 0;
+        same(await session.run('f(); 2', { unhandled }), 2);
+        same(told, [['RangeError: f (cell 1, line 2, column 23)', 'RangeError', 0, 0, []]]);
+        session.close();
+
+        const seen = [];
+        const broken = error => {
+            seen.push(error.message);
+            if (error.message === '2') throw new TypeError('bug');
+            return { then() { throw new Error('unexpected await') } };
+        };
+        await fails(new Sandbox().run('Promise.reject(1); Promise.reject(2); Promise.reject(3)', { unhandled: broken }),
+            { code: 'host', cause: { message: 'bug' } });
+        same(seen, ['1', '2']);
+    },
+
     async 'the names that a script uses are known before it runs'() {
         const box = new Sandbox({ sourceBytes: 1000 }), tools = Object.fromEntries(['remove', 'find', 'other'].map(name => [name, () => { throw new Error('it ran') }]));
         same(await box.names('const user = await find(input.id); if (user.age > Math.PI) remove(user); { const other = 1; other } undefined; fetch', { tools }),

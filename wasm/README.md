@@ -205,6 +205,17 @@ Any other exception in a hook ends the run with the code `host`. The record stay
 
 If the run ends while `before` still waits, for example because time is up, the tool never runs. To wait longer than `timeoutMs` for a person, use `approve` or `plan`.
 
+## Notice failures that the script ignored
+
+A script that forgets an `await` can end well even though a tool failed. `unhandled` gets a `ScriptError` for each unhandled rejection known when the script ended well, oldest first and at most 100:
+
+```js
+const warnings = [];
+const value = await sandbox.run(script, { tools, unhandled(error) { warnings.push(error); } });
+```
+
+A run drops outstanding calls once it has its value. A cell waits for them. `unhandled` runs synchronously and its return value is ignored. If it throws, reporting stops and the run fails with code `host` and the thrown value as `cause`. For asynchronous work, collect the errors and process them after `run`.
+
 ## Let the model repair its script
 
 A `ScriptError` says what happened, where, and what the script may have meant:

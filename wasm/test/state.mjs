@@ -22,6 +22,15 @@ export function stateCases({ Pause, Sandbox, ScriptError, ToolError }) {
         return { by, log, total: rows.get(1).total, count: count.next(10).value, word: words.exec('one two')[1], lucky, next: Math.random(), start, end: Date.now() - start }`;
 
     return {
+    async 'resume reports unhandled rejections from before and after the pause in order'() {
+        const told = [], unhandled = e => told.push([e.message, e.line]);
+        const source = 'Promise.reject(new Error("before"));\nawait ask();\nPromise.reject(2); return 3';
+        const first = await stop(new Sandbox().run(source, { tools: { ask: pause }, unhandled }));
+        same(told, []);
+        same(await new Sandbox().resume(first.state, { checkpoint: first.checkpoint, tools: { ask: () => 1 }, unhandled }), 3);
+        same(told, [['Error: before', 1], ['2', 0]]);
+    },
+
     async 'a paused run goes on in the middle, and ends like one that never paused'() {
         const input = { ids: [1, 2, 3] };
         const tools = (calls, agree) => ({ price: id => { calls.push(id); return sleep(1, id * 100) }, agree: async question => { calls.push(question); return agree(question) } });
