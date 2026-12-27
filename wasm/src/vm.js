@@ -1,15 +1,22 @@
 // One VM in an instance of its own: evaluate, call, and functions of the host. examples/c_host/src/vm.blood is its other
 // side, and wire.blood next to it has the format of all values.
-import { Engine, settings } from './sandbox.js';
+import { Engine, StateError, settings } from './sandbox.js';
 
 const LATER = 0, RETURN = 1, THROW = 2;                                 // hbc_AnswerKind
 const THROWN = 1, STOPPED = 2, BUSY = 3;                                // hbc_VmStatus
-const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE] = Array(15).keys();
+const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER] = Array(17).keys();
 const [W_UNDEFINED, W_NULL, W_FALSE, W_TRUE, W_NUMBER, W_TEXT, W_UNITS, W_BIGINT, W_BYTES, W_JSON, W_REF, W_ERROR] = Array(12).keys();
 const TYPES = ['object', 'symbol', 'function', 'array', 'promise'];
 const STATES = [undefined, 'pending', 'fulfilled', 'rejected'];
 const LIMITS = ['steps', 'memoryBytes', 'stackSlots', 'nativeDepth'], FLAGS = ['codeFromStrings', 'typescript', 'webGlobals', 'intl'];
 const MOST_JOBS = 2 ** 32 - 1;
+const UNPORTABLE = 8;                                                   // hbc_SaveStatus
+const REFUSED = {                                                       // hbc_LoadStatus from 1 on
+    damaged: 'this is not a state that a VM gave, or it is damaged',
+    engine: 'another version of hemobyte saved this state',
+    limits: 'the VM needs more memory, or Intl, than these options allow',
+};
+const STATE = Symbol('state');
 
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
@@ -72,10 +79,11 @@ export class Vm {
     #again;                     // During a function of the host, what does the work of hb_vm_do.
     #reply;
     #functions = [];
+    #names = [];                // Of these functions.
     #host;
     #end;                       // What ends every script that runs now: a StopError, or an exception of the host's code.
 
-    constructor({ module, intl, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, log, ...options } = {}) {
+    constructor({ module, intl, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, log, [STATE]: state, ...options } = {}) {
         for (const [name, hook] of Object.entries({ now, interrupt, log })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
         const [limits, flags] = settings({ steps: 1e12, ...options, intl: intl !== false }, LIMITS, FLAGS);
         const engine = this.#engine = new Engine(module, intl);
@@ -89,9 +97,11 @@ export class Vm {
         view.setBigUint64(host + 24, BigInt.asUintN(64, BigInt(seed)), true);
         view.setUint32(host + 32, zone, true);
         view.setBigUint64(host + 40, BigInt(timeZone.length), true);
-        this.#handle = engine.call('hb_vm_new', profile, host);
+        if (state) this.#handle = this.#load(state, profile, host);
+        else this.#handle = engine.call('hb_vm_new', profile, host);
         if (!this.#handle) throw new Error('the engine could not start a VM');
         this.global = this.#do(GLOBAL)[0];
+        if (state) return void Object.assign(this.#host, { interrupt, log });
         // Without a listener a script should not find that it can print. In any case, performance.now() counts from here.
         this.eval(log ? '' : 'delete globalThis.console; delete globalThis.print');
         Object.assign(this.#host, { interrupt, log });
@@ -108,12 +118,17 @@ export class Vm {
      */
     hostFunction(name, call) {
         if (typeof call !== 'function') throw new TypeError('call must be a function');
+        this.#names.push(String(name));
         return this.#do(FUNCTION, BigInt(this.#functions.push(call) - 1), [String(name)], true)[0];
     }
 
-    /** A promise for the script, and the two functions that settle it. What waits for it runs with the next jobs. */
-    deferred() {
-        const [promise, own] = this.#do(DEFER), handle = handleOf(own, this);
+    /**
+     * A promise for the script, and the two functions that settle it. What waits for it runs with the next jobs. With a
+     * promise that `deferred` made before the VM was saved, new functions for that one. The first use of any of them counts.
+     */
+    deferred(old) {
+        const again = old !== undefined, [made, own] = again ? this.#do(REDEFER, handleOf(old, this)) : this.#do(DEFER), promise = again ? old : made, handle = handleOf(own, this);
+        if (again) made.free();
         let open = true;
         const settle = ok => value => {
             if (!open) return;
@@ -127,6 +142,50 @@ export class Vm {
             own.free();
         };
         return { promise, resolve: settle(true), reject: settle(false) };
+    }
+
+    /** The whole VM as bytes, which goes on unchanged. `refs` names the values that `load` gives back. */
+    save(refs = {}) {
+        if (!this.#engine) throw new Error('the VM is closed');
+        if (this.#engine.busy) throw new Error('the VM is still running a script');
+        const kept = Object.entries(refs).map(([name, ref]) => [name, String(handleOf(ref, this)), ref.type]);
+        const state = this.#engine.saving('hb_vm_save', this.#handle);
+        if (typeof state === 'number') throw new Error(state === UNPORTABLE ? 'the VM shares memory with another thread' : 'the VM cannot be saved');
+        const head = encoder.encode(JSON.stringify({ names: this.#names, kept })), bytes = new Uint8Array(8 + head.length + state.length);
+        new Uint32Array(bytes.buffer, 0, 2).set([head.length, checksum(head)]);
+        bytes.set(head, 8);
+        bytes.set(state, 8 + head.length);
+        return bytes;
+    }
+
+    /**
+     * Goes on with a VM that `save` wrote, also in another process, and returns it with its `refs`. The options are those of a
+     * new one. `functions` gets the name of each function that `hostFunction` made, in the same order, and returns its `call`.
+     */
+    static load(bytes, { functions = () => () => { throw new Error('this function is gone') }, ...options } = {}) {
+        const damaged = () => new StateError('damaged', REFUSED.damaged);
+        if (!(bytes instanceof Uint8Array)) throw new TypeError('the state of a VM is a Uint8Array');
+        const copy = Uint8Array.from(bytes);        // The slice of a Buffer shares its memory.
+        if (copy.length < 8) throw damaged();
+        const [size, sum] = new Uint32Array(copy.buffer, 0, 2), head = copy.subarray(8, 8 + size);
+        if (head.length !== size || checksum(head) !== sum) throw damaged();
+        const { names, kept } = JSON.parse(decoder.decode(head));
+        const vm = new this({ ...options, [STATE]: copy.subarray(8 + size) });
+        vm.#names = names;
+        vm.#functions = names.map((name, i) => functions(name, i));
+        const refs = kept.map(([name, handle, type]) => [name, new Ref(vm, BigInt(handle), type)]);
+        vm.#do(KEEP, 0n, [vm.global, ...refs.map(([, ref]) => ref)]);
+        return { vm, refs: Object.fromEntries(refs) };
+    }
+
+    #load(state, profile, host) {
+        const engine = this.#engine, at = engine.call('blood_alloc', state.length, 8) >>> 0;
+        engine.memory().set(state, at);
+        engine.call('hb_vm_load', engine.fixed, at, state.length, profile, host);
+        engine.call('blood_free', at, state.length);
+        const reason = Object.keys(REFUSED)[engine.view().getUint32(engine.fixed, true) - 1];
+        if (reason) throw new StateError(reason, REFUSED[reason]);
+        return engine.view().getBigUint64(engine.fixed + 8, true);
     }
 
     /** Runs up to `most` jobs of promises. Returns whether there are more. What a job throws goes nowhere. */
@@ -279,6 +338,9 @@ export class Vm {
         return values;
     }
 }
+
+/** Finds damage, as the hash in the rest of a state does. */
+const checksum = bytes => bytes.reduce((sum, byte) => Math.imul(sum ^ byte, 0x01000193), 0x811c9dc5) >>> 0;
 
 const { then } = Promise.prototype;
 

@@ -129,7 +129,28 @@ return await sandbox.run(script, { input, tools, checkpoint });
 
 **The next run makes the paused calls again, with the same arguments. All others return their recorded answers.** The first run waits for its other calls before it ends, so none is lost or made twice. A run can pause any number of times. A script that returns without awaiting the paused call does not pause.
 
-**A paused script goes on through its checkpoint, which runs it from the top.** It computes everything again. That took our test scripts 1 to 5 ms up to their first new call.
+### Go on in the middle of the script
+
+**`run` with a checkpoint starts the script at the top and computes everything again. `resume` goes on where the script waits.** It needs the `state` of the error as well, a `Uint8Array` with the script's variables, promises and place in the code:
+
+```js
+try {
+    return await sandbox.run(script, { input, tools });
+} catch (error) {
+    if (!(error instanceof ScriptError) || error.code !== 'paused' || !error.state) throw error;
+    await db.put(runId, { checkpoint: error.checkpoint, state: error.state });
+}
+
+// Later, on any machine with the same version of hemobyte:
+const { checkpoint, state } = await db.get(runId);
+return await sandbox.resume(state, { checkpoint, tools });
+```
+
+`approve`, `answers`, `store`, `signal` and the hooks work as in `run`, and a run that pauses again gives the next `state`. The tools need the same names in the same order, and an open call goes out only if its tool is still a read or still a write and needs no new approval. No limit gets higher than it was, and steps and calls that the script used stay used. A small state takes a few kilobytes.
+
+**`resume` throws a `StateError` if it cannot go on, and then nothing of the script has run.** Its `reason` is `stale` if the run has gone on since, `engine` after an update of hemobyte, or `tools`, `limits`, `checkpoint` or `damaged`. The checkpoint stays good, also for a corrected script: `run(script, { input, tools, checkpoint })` repeats no write.
+
+**To move a run away from this process, abort the signal in `suspend`.** No tool starts from then on. The run waits for those that have started and ends as `paused`, unless the script ends without another call. Keep both values out of reach of users: a state is as sensitive as a checkpoint, and the engine trusts what it holds. [All rules](https://hemobyte.dev/docs/checkpoint/#go-on-in-the-middle-of-a-script)
 
 **Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. If you only wait until a person agrees, `approve: true` does that without code of yours. Such a run also ends with `paused`, but `error.pending` lists the call, and the next run needs your decision. After a `Pause`, `error.pending` is empty.
 
@@ -355,6 +376,17 @@ result.outcome();                                               // { state: 'ful
 An exception of the script arrives as a `GuestError` with its `name`, `message`, `stack` and `value`. What your function throws, the script can catch, and a `GuestError` that passes through your code is the same object again on the other side. When `interrupt` returns `true` or the `steps` run out, you get a `StopError`. No script can catch it, and a function of yours that does cannot keep the script around it alive.
 
 **Your functions answer at once.** They cannot be `async`: return the `promise` of a `deferred()` instead, and settle it later.
+
+**`save()` gives the whole VM as bytes, and `Vm.load` goes on with it**, also in another process with the same version of hemobyte. Name the `Ref`s that you want back. Your functions do not travel, so `functions` returns each of them by its name:
+
+```js
+const state = vm.save({ summary, waiting: answer.promise });
+const { vm: next, refs } = Vm.load(state, { functions: name => ({ readFile })[name] });
+next.deferred(refs.waiting).resolve(41);                        // settles a promise from before
+refs.summary.call(undefined, 'a.txt', 80);
+```
+
+`Vm.load` takes the options of a new `Vm` and throws a `StateError` for a state that is damaged, too large or from another version. A hash finds damage, but no forgery, so load only what your own code has stored.
 
 | Option of `Vm` | |
 |---|---|

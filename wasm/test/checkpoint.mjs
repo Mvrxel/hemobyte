@@ -296,7 +296,7 @@ export function checkpointCases(hemobyte) {
         const { runtime, paid, reads } = bank(createRuntime);
         const { checkpoint } = await runtime.run('await refund({ id: 1 }); null.x');
         const cut = checkpoint.split('\n').slice(1).join('\n');
-        for (const [text, message] of [[checkpoint.replace('"version":1', '"version":2'), /version 2.*version 1/], [cut, /first line/], ['x', /not what a run wrote/],
+        for (const [text, message] of [[checkpoint.replace('"version":2', '"version":1'), /version 1.*version 2/], [cut, /first line/], ['x', /not what a run wrote/],
             ['\n', /empty/], [checkpoint.replace('"id":1', '"id":0'), /damaged/], [checkpoint + '{"step":"sent","id":7}', /damaged/]]) {
             await fails(runtime.run('await listTickets()', { checkpoint: text }), { name: 'TypeError', message }, text);
         }

@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import * as core from './core.js';
 
-export { GuestError, Opaque, Pause, Ref, ScriptError, StopError, ToolError } from './core.js';
+export { GuestError, Opaque, Pause, Ref, ScriptError, StateError, StopError, ToolError } from './core.js';
 
 let standard, file, second;
 

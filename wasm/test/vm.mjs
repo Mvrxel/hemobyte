@@ -211,6 +211,78 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same([cause.message, cause.cause.message], ['intl.wasm could not be loaded', 'nothing needs it']);
     },
 
+    async 'vm: a saved VM goes on in another one'() {
+        const lines = [], log = line => lines.push(line);
+        const vm = new Vm({ seed: 3, now: () => 5000, webGlobals: true, log }), calls = [];
+        vm.global.set('ask', vm.hostFunction('ask', n => { calls.push(['old', n]); return n + 1 }));
+        const { promise, resolve } = vm.deferred(), done = vm.deferred();
+        vm.global.set('later', promise);
+        const count = vm.eval(`class Counter { #n = 0; up() { return this.#n += ask(1) } }
+            const counter = new Counter(), text = 'zażółć \ud83d'; counter.up(); Math.random();
+            let got; later.then(value => got = [value, counter.up(), text.length]); Promise.resolve().then(() => print('a job'));
+            () => counter.up()`), symbol = vm.eval('Symbol("key")');
+        same(count.call(), 4);
+        const state = vm.save({ count, later: promise, symbol, done: done.promise });
+        const load = (bytes, options) => Vm.load(bytes, { now: () => 6000, webGlobals: true, log, functions: name => n => { calls.push([name, n]); return n + 1 }, ...options });
+        const { vm: next, refs } = load(state), { vm: twin } = load(new Uint8Array(new Uint8Array([0, ...state]).subarray(1)));
+        // Both go on alike, and the first one is as it was.
+        for (const [at, other, finish] of [[vm, 'old', resolve], [next, 'ask', next.deferred(refs.later).resolve]]) {
+            finish('here');
+            same(at.runJobs(), false);
+            same([at.eval('got').json(), calls.at(-1)], [['here', 6, 8], [other, 1]]);
+        }
+        same(lines, ['a job', 'a job']);
+        same([next, twin, vm].map(at => at.eval('Math.random()')).every((n, _, all) => n === all[0]), true);
+        same([refs.count.call(), refs.count.type, refs.symbol.type, refs.done.outcome().state, next.eval('performance.now()')], [8, 'function', 'symbol', 'pending', 1000]);
+        same(next.eval('new Intl.NumberFormat("de").format(1234.5)'), '1.234,5');
+        // A handle of the old VM that nobody named is gone, and a new one can be made.
+        same(next.eval('({ a: 1 })').json(), { a: 1 });
+        const again = load(next.save({ count: refs.count }));
+        same(again.refs.count.call(), 10);
+        await broken(() => again.vm.save({ count }), { name: 'TypeError', message: /another VM/ });
+        const inside = new Vm();
+        inside.global.set('save', inside.hostFunction('save', () => { inside.save() }));
+        await broken(() => inside.eval('save()'), { message: 'the VM is still running a script' });
+        // Nothing that is damaged or too large gets in.
+        for (let i = 0; i < state.length; i += 61) await broken(() => load(state.with(i, state[i] ^ 4)), { name: 'StateError', reason: 'damaged' }, `byte ${i}`);
+        for (const end of [0, 7, 40, state.length - 1]) await broken(() => load(state.slice(0, end)), { name: 'StateError', reason: 'damaged' });
+        await broken(() => load(state, { memoryBytes: 50_000 }), { name: 'StateError', reason: 'limits' });
+        await broken(() => Vm.load('text'), { name: 'TypeError' });
+        // As the slice of a Buffer does.
+        class Shared extends Uint8Array { slice(...range) { return this.subarray(...range) } }
+        same(load(new Shared(Uint8Array.from([...Array(10), ...state]).buffer, 10)).vm.eval('1'), 1);
+        // A seed counts even if nobody has drawn yet.
+        const drawn = new Vm({ seed: 123 });
+        same(load(drawn.save()).vm.eval('Math.random()'), drawn.eval('Math.random()'));
+    },
+
+    async 'vm: a promise of the host is settled once, also after a restore'() {
+        const vm = new Vm(), a = vm.deferred(), b = vm.deferred();
+        vm.global.set('a', a.promise);
+        vm.eval('let got = []; a.then(value => got.push(value))');
+        a.resolve(b.promise);
+        vm.runJobs();
+        const { vm: next, refs } = Vm.load(vm.save({ a: a.promise, b: b.promise }));
+        for (const [at, first, second] of [[vm, a, b], [next, next.deferred(refs.a), next.deferred(refs.b)]]) {
+            first.resolve(5);       // It already waits for the other one.
+            at.runJobs();
+            if (at === next) refs.b.free();
+            second.resolve(10);
+            next.runJobs();
+            at.runJobs();
+            same(at.eval('got').json(), [10]);
+        }
+        const twice = next.deferred(), again = next.deferred(twice.promise);
+        again.reject(1);
+        twice.resolve(2);
+        same(twice.promise.outcome(), { state: 'rejected', value: 1 });
+        await broken(() => next.deferred(next.eval('Promise.resolve()')), { name: 'TypeError', message: /did not make this promise/ });
+        for (const nothing of [null, false, 0]) await broken(() => next.deferred(nothing), { name: 'TypeError' });
+        await broken(() => next.deferred(refs.b), { name: 'TypeError', message: /already freed/ });
+        await broken(() => new Vm().deferred(next.global), { name: 'TypeError', message: /another VM/ });
+        await broken(() => next.deferred(next.global), { name: 'TypeError', message: /did not make this promise/ });
+    },
+
     async 'vm: the web globals are there on request'() {
         const plain = new Vm().eval('[typeof queueMicrotask, typeof atob, typeof btoa, typeof performance, typeof DOMException].join()');
         same(plain, 'undefined,undefined,undefined,undefined,undefined');

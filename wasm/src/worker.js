@@ -3,7 +3,7 @@ import standard from '../hemobyte.wasm';
 import second from '../intl.wasm';
 import * as core from './core.js';
 
-export { GuestError, Opaque, Pause, Ref, ScriptError, StopError, ToolError } from './core.js';
+export { GuestError, Opaque, Pause, Ref, ScriptError, StateError, StopError, ToolError } from './core.js';
 
 const modules = { module: standard, intl: () => second };
 

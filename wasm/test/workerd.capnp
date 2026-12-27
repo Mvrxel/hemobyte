@@ -9,6 +9,7 @@ const config :Workerd.Config = (
             (name = "test/checkpoint.mjs", esModule = embed "checkpoint.mjs"),
             (name = "test/pause.mjs", esModule = embed "pause.mjs"),
             (name = "test/session.mjs", esModule = embed "session.mjs"),
+            (name = "test/state.mjs", esModule = embed "state.mjs"),
             (name = "test/vm.mjs", esModule = embed "vm.mjs"),
             (name = "src/worker.js", esModule = embed "../src/worker.js"),
             (name = "src/core.js", esModule = embed "../src/core.js"),

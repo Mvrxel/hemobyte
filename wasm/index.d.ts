@@ -96,6 +96,11 @@ export interface RunOptions {
     log?: (line: string, stream: 'stdout' | 'stderr') => void;
     /** Ends the run. The reason of the signal is the `cause` of the error. */
     signal?: AbortSignal;
+    /**
+     * Lets the run go on later, for example because this process has to end. No tool starts after it is aborted. The run
+     * waits for the ones that have started and ends with the `code` `paused`, unless the script ends without another call.
+     */
+    suspend?: AbortSignal;
     /** How long the run may take, including the time in which it waits. 5000 by default. */
     timeoutMs?: number;
     /** A fixed time for the script's clock, in milliseconds since 1970. */
@@ -132,6 +137,12 @@ export class Sandbox {
     constructor(options?: SandboxOptions);
     /** Runs the body of an async function in a fresh sandbox and resolves to what it returns, copied as JSON. */
     run(script: string, options?: RunOptions): Promise<any>;
+    /**
+     * Goes on in the middle of a script, from the `state` and the `checkpoint` of an error with the `code` `paused`, on any
+     * machine that has the same version of hemobyte. `tools` need the same names in the same order. No limit gets higher than it
+     * was, and steps and calls that the script used stay used.
+     */
+    resume(state: Uint8Array, options: Omit<RunOptions, 'input' | 'seed' | 'skip'> & { checkpoint: string }): Promise<any>;
     /**
      * Reads the script without running it. `tools` are the names of those tools that it uses, and `globals` all other
      * names that it uses and does not declare. A hint for people and prompts, no security check: a script can make up
@@ -208,6 +219,8 @@ export class ScriptError extends Error {
     readonly suggestions: string[];
     /** What `run` needs to go on from here. Holds all arguments and answers. Not enumerable, so logs leave it out. */
     readonly checkpoint?: string;
+    /** After `paused`: what `resume` needs besides the checkpoint. Holds all data of the script. Not enumerable. */
+    readonly state?: Uint8Array;
     /** The calls of the checkpoint that need a decision. Empty if the run only waits for tools. */
     readonly pending?: PendingCall[];
     /** Why there is no checkpoint. */
@@ -218,6 +231,17 @@ export class ScriptError extends Error {
     readonly tried?: Call | null;
     /** For `different_write`: how your code can allow it. The message for the model does not say this. */
     readonly hint?: string;
+}
+
+/** `Sandbox.resume` or `Vm.load` cannot go on from this state. No code of the script has run. */
+export class StateError extends Error {
+    /**
+     * `stale`: the run has gone on since. `engine`: another version of hemobyte saved the state. `checkpoint`: it belongs to
+     * another checkpoint. `tools`: they have other names, another order, or other marks for a
+     * call that is still to go out. `limits`: it needs more than the options allow.
+     * `damaged`: these are not the bytes that were saved. The checkpoint of a run stays good for `run` with the script.
+     */
+    readonly reason: 'stale' | 'engine' | 'checkpoint' | 'tools' | 'limits' | 'damaged';
 }
 
 /**
@@ -244,6 +268,13 @@ export interface VmOptions extends Pick<SandboxOptions, 'steps' | 'memoryBytes' 
  */
 export type VmValue = undefined | null | boolean | number | bigint | string | Ref;
 
+/** A promise for the script, and the two functions that settle it. */
+export interface Deferred {
+    promise: Ref;
+    resolve(value?: unknown): void;
+    reject(reason?: unknown): void;
+}
+
 /**
  * One JavaScript context in a WebAssembly instance of its own, for programs that build their own sandbox. Everything runs
  * at once and returns when it is done. It has no tools, runs, time limit or checkpoints: those are in `Sandbox`.
@@ -260,7 +291,9 @@ export class Vm {
      */
     hostFunction(name: string, call: (...args: any[]) => unknown): Ref;
     /** A promise for the script, and the two functions that settle it. What waits for it runs with the next jobs. */
-    deferred(): { promise: Ref; resolve(value?: unknown): void; reject(reason?: unknown): void };
+    deferred(): Deferred;
+    /** New functions for a promise that `deferred` made, perhaps before the VM was saved. The first use of any of them counts. */
+    deferred(old: Ref): Deferred;
     /**
      * Runs up to `most` jobs of promises. Returns whether there are more. What a job throws goes nowhere. Throws in a host
      * function, because no job may run before the script that waits.
@@ -268,6 +301,16 @@ export class Vm {
     runJobs(most?: number): boolean;
     /** Collects garbage and returns how many bytes the values of the VM take. */
     collect(): number;
+    /**
+     * The whole VM as bytes. It goes on unchanged. `refs` names the values that `load` gives back. Throws while a script
+     * runs, also in a host function. The bytes hold all data of the scripts, and a hash finds damage but no forgery.
+     */
+    save(refs?: Record<string, Ref>): Uint8Array;
+    /**
+     * Goes on with a VM that `save` wrote, also in another process, and returns it with its `refs`. The options are those
+     * of a new one. `functions` gets the name of each function that `hostFunction` made, in the same order, and returns its `call`.
+     */
+    static load(state: Uint8Array, options?: Omit<VmOptions, 'seed'> & { functions?: (name: string, index: number) => (...args: any[]) => unknown }): { vm: Vm; refs: Record<string, Ref> };
     /** Lets go of the VM with its memory. Throws while a script runs. */
     free(): void;
     /** `free`, for `using`. */

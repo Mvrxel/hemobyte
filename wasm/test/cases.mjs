@@ -3,6 +3,7 @@
 import { fails, same, sleep } from './check.mjs';
 import { checkpointCases } from './checkpoint.mjs';
 import { pauseCases } from './pause.mjs';
+import { stateCases } from './state.mjs';
 import { sessionCases } from './session.mjs';
 import { vmCases } from './vm.mjs';
 
@@ -26,7 +27,7 @@ async function instances(f) {
 }
 const block = ms => { for (const end = performance.now() + ms; performance.now() < end;); };
 
-export const cases = hemobyte => ({ ...sandboxCases(hemobyte), ...checkpointCases(hemobyte), ...pauseCases(hemobyte), ...sessionCases(hemobyte), ...vmCases(hemobyte) });
+export const cases = hemobyte => ({ ...sandboxCases(hemobyte), ...checkpointCases(hemobyte), ...pauseCases(hemobyte), ...stateCases(hemobyte), ...sessionCases(hemobyte), ...vmCases(hemobyte) });
 
 const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
     async 'a script awaits its tools and returns a value'() {
