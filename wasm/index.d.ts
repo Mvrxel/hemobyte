@@ -263,7 +263,7 @@ export class StateError extends Error {
     /**
      * `stale`: the run has gone on since. `engine`: another version of hemobyte saved the state. `checkpoint`: it belongs to
      * another checkpoint. `tools`: they have other names, another order, or other marks for a
-     * call that is still to go out. `limits`: it needs more than the options allow.
+     * call that is still to go out. `limits`: it needs more than the options allow, or is not an idle template with matching flags.
      * `damaged`: these are not the bytes that were saved. The checkpoint of a run stays good for `run` with the script.
      */
     readonly reason: 'stale' | 'engine' | 'checkpoint' | 'tools' | 'limits' | 'damaged';
@@ -377,8 +377,11 @@ export class Vm {
     /**
      * Goes on with a VM that `save` wrote, also in another process, and returns it with its `refs`. The options are those
      * of a new one. `functions` gets the name of each function that `hostFunction` made, in the same order, and returns its `call`.
+     * Pass `seed` to start a new run from an idle template, with new limits and a new origin for `performance.now()`.
+     * `webGlobals`, `typescript`, `codeFromStrings` and whether Intl is enabled must match the saved VM.
+     * Omit `seed` to continue the saved random sequence and elapsed clock. Limits then can only decrease.
      */
-    static load(state: Uint8Array, options?: Omit<VmOptions, 'seed'> & { functions?: (name: string, index: number) => (...args: any[]) => unknown }): { vm: Vm; refs: Record<string, Ref> };
+    static load(state: Uint8Array, options?: VmOptions & { functions?: (name: string, index: number) => (...args: any[]) => unknown }): { vm: Vm; refs: Record<string, Ref> };
     /** Lets go of the VM with its memory. Throws while a script runs. */
     free(): void;
     /** `free`, for `using`. */
