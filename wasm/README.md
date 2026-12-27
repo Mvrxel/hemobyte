@@ -412,7 +412,9 @@ let extras, intl;
 const vm = new Vm({ module: load(engine), extras: () => extras ??= load(more), intl: () => intl ??= load(tables) });
 ```
 
-**`extras.wasm` starts on first use.** It handles saving and loading states, type syntax, classes, decorators, generators, BigInt, typed arrays, ShadowRealm and parts of module loading and regular expressions. It works without `intl.wasm`. Restoring a state made with the full Intl image needs both. A build that is not split needs neither loader.
+**`extras.wasm` starts on first use.** It handles saving and loading states, type syntax, classes, decorators, generators, BigInt, typed arrays, ShadowRealm, weak references, iterator zip and parts of module loading and regular expressions. It also holds uncommon Unicode decompositions, the rule for Greek final sigma and most script and binary properties. Normalizing Latin accents or matching `\p{L}` needs only the engine.
+
+`extras.wasm` works without `intl.wasm`. Restoring a state made with the full Intl image needs all three modules. A build that is not split needs neither loader.
 
 If loading fails while a run pauses, the error still has its checkpoint, subject to the usual limit and `store` rules, but no `state`. If loading fails before `resume`, no tool runs. A failed load before `Vm.save` leaves the VM usable.
 
@@ -424,13 +426,13 @@ If loading fails while a run pauses, the error still has its checkpoint, subject
 
 **`Intl`, `Temporal` and the locale methods load automatically.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`. Coverage varies by API: `Intl.DisplayNames` has English and French names. For example, a region lookup for `DE` in Polish can return the code `DE` instead of `Niemcy`.
 
-**Their code and tables are a second module, `intl.wasm`, which starts when a script first needs it.** The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. A run of a `Sandbox` whose source contains the word `Intl` or `Temporal` loads it at the start. In a `Vm`, only a call does: `typeof Intl` or freezing all built-ins does not. `toLocaleString` needs it even without arguments. `localeCompare` does without it for ASCII text if it gets neither a locale nor options. Once loaded, the module serves all later runs of the instance.
+**Their code and tables are in `intl.wasm`, which starts when a script first needs it.** The engine loads the module at the moment of the first use, so `eval('In' + 'tl')` works too. A run of a `Sandbox` whose source contains the word `Intl` or `Temporal` loads it at the start. In a `Vm`, only a call does: `typeof Intl` or freezing all built-ins does not. `toLocaleString` needs it even without arguments. `localeCompare` does without it for ASCII text if it gets neither a locale nor options. Once loaded, the module serves all later runs of the instance.
 
 | | without it | with it |
 |---|---:|---:|
 | memory of one WebAssembly instance | 1.2 MB | 10.6 MB |
 | first run of a Node process, with loading | 29 ms | 55 ms |
-| download, with gzip | 1.4 MB | 3.7 MB |
+| download, with gzip | 1.3 MB | 3.6 MB |
 
 Node opens the files at the start, but reads `extras.wasm` and `intl.wasm` only on first use. V8 keeps a copy of each compiled module once per process. **The first use counts against the `timeoutMs` of its run.**
 
@@ -438,7 +440,7 @@ Node opens the files at the start, but reads `extras.wasm` and `intl.wasm` only 
 
 ### Without Intl
 
-**`intl: false` does without the second module**, in `Sandbox` and `Vm`. A script then finds no `Intl` and no `Temporal`, so it can test for them. The locale methods of numbers and dates throw a `TypeError` that says why, and so do `localeCompare`, `toLocaleUpperCase` and `toLocaleLowerCase` with a locale. Without a locale and options, `localeCompare` still sorts ASCII text as before. It can throw for other text. With `hemobyte/core` you need not ship `intl.wasm` at all:
+**`intl: false` does without `intl.wasm`**, in `Sandbox` and `Vm`. A script then finds no `Intl` and no `Temporal`, so it can test for them. The locale methods of numbers and dates throw a `TypeError` that says why, and so do `localeCompare`, `toLocaleUpperCase` and `toLocaleLowerCase` with a locale. Without a locale and options, `localeCompare` still sorts ASCII text as before. It can throw for other text. With `hemobyte/core` you need not ship `intl.wasm` at all:
 
 ```js
 import engine from 'hemobyte/hemobyte.wasm';
@@ -465,7 +467,7 @@ Cloudflare allows no timers and no network calls out there. This script needs ne
 
 After this, the first run in a request took 2.5 ms, and the first price in German 5 ms. We measured all of this in Cloudflare's local runtime, not in a deployed Worker.
 
-Your upload contains three modules, 13.3 MB together, or 3.9 MB [without Intl](#without-intl). Cloudflare allows 64 MiB on every plan, measured before compression.
+Your upload contains three modules, 13.0 MB together, or 3.5 MB [without Intl](#without-intl). Cloudflare allows 64 MiB on every plan, measured before compression.
 
 ## What is missing
 
@@ -486,7 +488,7 @@ There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give th
 | 300,000 turns of a loop | 4.3 ms | 12.7 ms |
 | first run of a process, with loading | 31 ms | 26 ms |
 | memory of a run that waits for a tool | 148 KiB | 90 KiB |
-| engine, with gzip | 1.15 MB | 0.2 MB |
+| engine, with gzip | 1.02 MB | 0.2 MB |
 | `extras.wasm`, with gzip | 0.3 MB | |
 | `intl.wasm`, with gzip | 2.3 MB | |
 
