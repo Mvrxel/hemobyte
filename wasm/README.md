@@ -560,6 +560,8 @@ Only lexical strings can leave, not properties of `globalThis`. The forecast can
 
 `structuredClone` copies cycles and shared references. It does not share buffers or support `transfer`.
 
+`TextEncoder` and `TextDecoder` handle UTF-8 only. With `stream: true`, a decoder keeps an incomplete character across calls, even across `save` and `load`.
+
 ## Languages, time zones and currencies
 
 **`Intl`, `Temporal` and the locale methods load automatically.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`. Coverage varies by API: `Intl.DisplayNames` has English and French names. For example, a region lookup for `DE` in Polish can return the code `DE` instead of `Niemcy`.
@@ -610,7 +612,7 @@ Your upload contains both modules, 12.8 MB together, or 3.3 MB [without Intl](#w
 
 ## What is missing
 
-There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give the script a tool instead, or a function of the host in a `Vm`.
+There is no `fetch`, `setTimeout`, `URL` or `Buffer`. Give the script a tool instead, or a function of the host in a `Vm`.
 
 ## Compared with quickjs-emscripten
 

@@ -1,0 +1,220 @@
+namespace hb
+
+// Use the same traced, branded slots as Intl. Web brands start at 128.
+priv const ENCODER: u8 = 128
+priv const DECODER: u8 = 129
+
+fn Heap.slot_class(h: Heap, d: u64) -> str {
+    match h.arrays[d][0].as_int().to_u8() {
+        ENCODER => "TextEncoder"
+        DECODER => "TextDecoder"
+        _ => "Intl"
+    }
+}
+
+fn Vm.web_slots(mut vm: Vm, v: Value, brand: u8) -> u64 fails { Stop } {
+    if vm.class_of(v) == .Intl {
+        let d = vm.job_data(v)
+        if vm.heap.arrays[d][0] == Value.int(brand.to_i32()) { return d }
+    }
+    fail vm.error(.Type, "invalid receiver")
+}
+
+fn Vm.web_proto(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    if c.new_target == UNDEF { fail vm.error(.Type, "constructor requires new") }
+    vm.root(c.new_target)
+    let p = vm.get(c.new_target, K_PROTOTYPE)?
+    if p.is_obj() { p } else { vm.get(c.callee, K_PROTOTYPE)? }
+}
+
+fn Vm.web_class(mut vm: Vm, name: str, id: u16, length: u32 = 0) -> Value fails { Stop } {
+    let proto = vm.new_object(.Object, vm.protos.object)?
+    let ctor = vm.unlinked_constructor(name, length, id)?
+    vm.link(ctor, proto)?
+    vm.tag(proto, name)?
+    proto
+}
+
+fn Vm.text_classes(mut vm: Vm, base: u16) fails { Stop } {
+    let en = vm.web_class("TextEncoder", base)?
+    vm.accessor(en, "encoding", base + 1, .None)?
+    vm.native(en, "encode", 0, base + 2)?
+    vm.native(en, "encodeInto", 2, base + 3)?
+    let de = vm.web_class("TextDecoder", base + 4)?
+    vm.accessor(de, "encoding", base + 5, .None)?
+    vm.accessor(de, "fatal", base + 6, .None)?
+    vm.accessor(de, "ignoreBOM", base + 7, .None)?
+    vm.native(de, "decode", 0, base + 8)?
+}
+
+priv fn web_space(u: u16) -> bool { u == 32 || u == 9 || u == 10 || u == 12 || u == 13 }
+
+priv fn utf_label(t: Text) -> bool {
+    let (i, j) = (0u64, t.len())
+    while i < j && web_space(t.unit(i)) { i += 1 }
+    while i < j && web_space(t.unit(j - 1)) { j -= 1 }
+    for label in ["utf-8", "utf8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"] {
+        if label.len() != j - i { continue }
+        let k = 0u64
+        while k < label.len() && t.unit(i+k) < 128 && std.text.ascii_lower(t.unit(i+k).to_u8()) == label.byte(k) { k += 1 }
+        if k == label.len() { return true }
+    }
+    false
+}
+
+priv fn Vm.text_option(mut vm: Vm, o: Value, name: str) -> bool needs { hb.Host } fails { Stop } {
+    if o == UNDEF || o == NULL { return false }
+    if !o.is_obj() { fail vm.error(.Type, "options must be an object") }
+    vm.truthy(vm.get(o, vm.key_of(name)?)?)
+}
+
+fn Vm.web_text(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let arg = vm.arg(c, 0)
+    let options = vm.arg(c, 1)
+    if op == 0 || op == 4 {
+        let proto = vm.web_proto(c)?
+        if op == 0 { return vm.new_intl(ENCODER, proto, [])? }
+        vm.root(proto)
+        if arg != UNDEF {
+            let s = vm.to_string(arg)?
+            vm.poll_bulk(vm.heap.text_len(s), 8)?
+            if !utf_label(vm.text(s)) { fail vm.error(.Range, "TextDecoder supports only UTF-8") }
+        }
+        let fatal = Value.bool(vm.text_option(options, "fatal")?)
+        let ignore = Value.bool(vm.text_option(options, "ignoreBOM")?)
+        return vm.new_intl(DECODER, proto, [fatal, ignore, FALSE, Value.int(0), Value.int(0), Value.int(128), Value.int(191)])?
+    }
+    let d = vm.web_slots(c.this, if op < 4 { ENCODER } else { DECODER })?
+    match op {
+        1 | 5 => vm.new_text(.Latin1(b"utf-8"))?
+        6 | 7 => vm.heap.arrays[d][op.to_u64() - 5]
+        8 => vm.decode_text(d, arg, vm.text_option(options, "stream")?)?
+        _ => {
+            let s = if op == 2 && arg == UNDEF { vm.key_text(K_EMPTY) } else { vm.to_string(arg)? }
+            vm.encode_text(s, if op == 2 { HOLE } else { options })?
+        }
+    }
+}
+
+priv fn Vm.encode_text(mut vm: Vm, s: Value, dest: Value) -> Value needs { hb.Host } fails { Stop } {
+    let n = vm.heap.text_len(s)
+    let cap = n * 3
+    if dest != HOLE {
+        if vm.typed_view(dest)?.kind != .Uint8 { fail vm.error(.Type, "expected a Uint8Array") }
+        if vm.heap.view_range(dest) is .Some(r) {
+            if vm.heap.buffers[r.buffer].immutable || vm.heap.buffers[r.buffer].backing.is_some() { fail vm.error(.Type, "buffer is not writable") }
+            cap = std.num.min(cap, r.len)
+        } else { cap = 0 }
+    }
+    let reserve = std.num.min(n, cap)
+    // Pay for a counting pass only when the worst case would not fit.
+    if !vm.heap.fits(cap + 4) {
+        let (at, size, points) = (0u64, 0u64, 0u64)
+        while at < n && size < cap {
+            vm.poll_chunk(points)?
+            points += 1
+            let cp = string_point(vm.text(s), at)
+            size += if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp <= 65535 { 3 } else { 4 }
+            at += if cp > 65535 { 2u64 } else { 1u64 }
+        }
+        if !vm.heap.fits(size) { fail vm.full() }
+        reserve = size
+    }
+    let out = std.bytes.Bytes.with_capacity(reserve)
+    let i = 0u64
+    while i < n && out.len() < cap {
+        let end = std.num.min(n, i + BULK)
+        vm.poll_bulk(end - i, 8)?
+        let t = vm.text(s)
+        while i < end && out.len() < cap {
+            let cp = string_point(t, i)
+            let at = out.len()
+            let _ = out.push_scalar(if cp >= 0xd800 && cp <= 0xdfff { 0xfffd } else { cp })
+            if out.len() > cap { out.truncate(at); cap = at; break }
+            i += if cp > 65535 { 2u64 } else { 1u64 }
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    if dest == HOLE { return vm.import_bytes(move bytes)? }
+    if !bytes.is_empty() {
+        let r = vm.typed_range(dest)?
+        let target = vm.heap.buffers[r.buffer].bytes.slice_mut(r.from, r.from + bytes.len())
+        let _ = target.copy_from(bytes)
+    }
+    let result = vm.new_object(.Object, vm.protos.object)?
+    vm.constant(result, "read", Value.count(i), PF_DATA)?
+    vm.constant(result, "written", Value.count(bytes.len()), PF_DATA)?
+    result
+}
+
+// The first continuation byte has narrower bounds for overlongs, surrogates and the last plane.
+priv fn Vm.decode_text(mut vm: Vm, d: u64, input: Value, stream: bool) -> Value needs { hb.Host } fails { Stop } {
+    let (id, start, end) = if input == UNDEF { (0u64, 0u64, 0u64) } else if vm.class_of(input) == .ArrayBuffer {
+        let id = vm.job_data(input)
+        (id, 0u64, vm.heap.buffers[id].bytes.len())
+    } else if (vm.class_of(input) is .TypedArray | .DataView) && vm.heap.view_range(input).is_none() {
+        (vm.heap.views[vm.job_data(input)].data.to_u64(), 0u64, 0u64)
+    } else { vm.byte_span(input, MAX_BUFFER)? }
+    if input != UNDEF && vm.heap.buffers[id].backing.is_some() { fail vm.error(.Type, "unavailable buffer") }
+    if !vm.heap.fits((end-start+2)*2) { fail vm.full() }
+    let fatal = vm.heap.arrays[d][1] == TRUE
+    let ignore = vm.heap.arrays[d][2] == TRUE
+    let seen = vm.heap.arrays[d][3] == TRUE
+    let cp = vm.heap.arrays[d][4].as_int().to_u32()
+    let need = vm.heap.arrays[d][5].as_int()
+    let lo = vm.heap.arrays[d][6].as_int().to_u8()
+    let hi = vm.heap.arrays[d][7].as_int().to_u8()
+    let units: Vec<u16> = Vec.with_capacity(end-start+2)
+    let i = start
+    while i < end || (!stream && need != 0) {
+        if (i-start) % BULK == 0 { vm.poll_bulk(std.num.min(BULK, end-i), 8)? }
+        let bad = false
+        if need == 0 {
+            let b = vm.heap.buffers[id].bytes[i]
+            i += 1
+            if b < 128 { cp = b.to_u32() }
+            else if b < 194 || b > 244 { bad = true }
+            else {
+                need = if b < 224 { 1 } else if b < 240 { 2 } else { 3 }
+                cp = (b & (63u8 >> need.to_u8())).to_u32()
+                if b == 224 { lo = 160 } else if b == 237 { hi = 159 } else if b == 240 { lo = 144 } else if b == 244 { hi = 143 }
+                continue
+            }
+        } else {
+            let b = if i == end { 0u8 } else { vm.heap.buffers[id].bytes[i] }
+            bad = b < lo || b > hi
+            lo = 128; hi = 191
+            if !bad {
+                i += 1
+                cp = (cp << 6) | (b & 63).to_u32()
+                need -= 1
+                if need != 0 { continue }
+            }
+        }
+        if bad {
+            need = 0
+            if fatal {
+                // Encoding §7.2 clears do-not-flush before throwing, even in a stream.
+                vm.heap.arrays[d][3] = FALSE
+                vm.heap.arrays[d][5] = Value.int(0)
+                vm.heap.arrays[d][6] = Value.int(128)
+                vm.heap.arrays[d][7] = Value.int(191)
+                fail vm.error(.Type, "invalid UTF-8")
+            }
+            cp = 0xfffd
+        }
+        if seen || ignore || cp != 0xfeff {
+            if cp < 65536 { units.push(cp.to_u16()) } else {
+                units.push(0xd800 + ((cp-65536) >> 10).to_u16())
+                units.push(0xdc00 + (cp & 1023).to_u16())
+            }
+        }
+        seen = true
+    }
+    vm.heap.arrays[d][3] = Value.bool(stream && seen)
+    vm.heap.arrays[d][4] = Value.int(cp.to_i32())
+    vm.heap.arrays[d][5] = Value.int(need)
+    vm.heap.arrays[d][6] = Value.int(lo.to_i32())
+    vm.heap.arrays[d][7] = Value.int(hi.to_i32())
+    vm.new_text(Text.compact(move units))?
+}

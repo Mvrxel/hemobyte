@@ -753,6 +753,39 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
             'true,true,1,true,true,AbortError,late,20');
     },
 
+    async 'vm: UTF-8 streams can stop inside a character'() {
+        same(new Vm().eval('[typeof TextEncoder,typeof TextDecoder].join()'), 'undefined,undefined');
+        const options = { intl: false, webGlobals: true };
+        const vm = new Vm(options);
+        same(vm.eval(`const e = new TextEncoder(), d = new TextDecoder(' UTF8 '), a = new Uint8Array(5);
+            e.encode('x\\ud800🌳').join()`), '120,239,191,189,240,159,140,179');
+        same(vm.eval(`e.encodeInto('x🌳b',a)`).json(), {read:3,written:5});
+        same(vm.eval(`e.encodeInto('x🌳b',a.subarray(1))`).json(), {read:1,written:1});
+        same(vm.eval(`a.join()`), '120,120,159,140,179');
+        same(vm.eval(`const decode = (...a) => d.decode(new Uint8Array(a), {stream:true}); decode(239,187)`), '');
+        same(vm.eval('decode(191,240,159)'), '');
+        const { vm: next } = Vm.load(vm.save(), options);
+        same(next.eval(`decode(140,179)+d.decode()`), '🌳');
+        same(next.eval(`[[224,128,128],[193,97],[240,144,128],[237,160,128],[239,187,191,97]]
+            .map(a=>d.decode(new Uint8Array(a).buffer)).join()`), '���,�a,�,���,a');
+        same(next.eval(`new TextDecoder('utf-8',{ignoreBOM:true}).decode(new DataView(e.encode('\\ufeffa').buffer))`), '\ufeffa');
+        same(next.eval(`try { new TextDecoder(undefined,{fatal:true}).decode(new Uint8Array([194])) } catch(e){e.name}`), 'TypeError');
+        same(next.eval(`try { new TextDecoder('latin1') } catch(e){ e.name + ':' + e.message }`), 'RangeError:TextDecoder supports only UTF-8');
+        same(next.eval(`const fatal = new TextDecoder('utf-8',{fatal:true});
+            [true,false].map(stream=>{
+                fatal.decode(e.encode('a'),{stream:true});
+                try { fatal.decode(new Uint8Array([255]),{stream}) } catch {}
+                return fatal.decode(e.encode('\\ufeffC'));
+            }).join()`), 'C,C');
+        same(next.eval(`const buf = new ArrayBuffer(4), view = new DataView(buf), bytes = new Uint8Array(buf);
+            buf.transfer(); [d.decode(buf),d.decode(view),d.decode(bytes),e.encodeInto('abc',bytes)]`).json(),
+            ['', '', '', {read:0,written:0}]);
+        same(next.eval(`[e,d].map(x=>{try {structuredClone(x)} catch(err) {return err.message}}).join()`),
+            'cannot clone a TextEncoder,cannot clone a TextDecoder');
+        same(new Vm({...options, memoryBytes:32*1024**2, steps:10000000}).eval(
+            `new TextEncoder().encode('x'.repeat(8*1024*1024)).length`), 8*1024*1024);
+    },
+
     async 'vm: the web globals are there on request'() {
         const plain = new Vm().eval('[typeof queueMicrotask, typeof atob, typeof btoa, typeof performance, typeof DOMException].join()');
         same(plain, 'undefined,undefined,undefined,undefined,undefined');
