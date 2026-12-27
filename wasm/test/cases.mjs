@@ -151,6 +151,78 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         same(seen, ['1', '2']);
     },
 
+    async 'check gives the same errors as the script, before any tool gets a call'() {
+        let calls = 0;
+        const box = new Sandbox({ intl: false }), tools = { find() { calls++; return 1; } };
+        for (const script of ['await fnd(1)', 'other = 1', 'return { missing }', 'Intl', 'tools.find()', 'const x=1; x++', 'const x=1; x += 2',
+            'const x=1;\n++x', 'const x=1; [x]=[2]', 'const x=1; ({x}={x:2})', 'const x=1; for(x of [2]){}', 'const = 2']) {
+            const [p] = await box.check(script, { tools });
+            const error = await box.run(script, { tools }).catch(e => e);
+            same([p.severity, p.message, p.line, p.column, p.suggestions], ['error', error.message, error.line, error.column, error.suggestions], script);
+        }
+        const script = 'await find(); fnd(); find().id; const x=1; x=3';
+        const list = await box.check(script, { tools });
+        same(list.map(p => p.kind), ['name', 'await', 'const']);
+        same(list[0].suggestions, ['find']);
+        const error = await box.run(script, { tools, check: true }).catch(e => e);
+        same([error.code, error.problems, calls], ['check', list, 0]);
+        same(await box.run('find(); return 2', { tools, check: true }), 2);
+        same((await box.check('bad;'.repeat(101))).length, 100);
+        for (const src of ['eval(1); x', 'Function; x', 'globalThis.x = 1; x', 'Object.assign(globalThis, {x:1}); x']) {
+            same((await box.check(src)).map(p => p.severity), ['warning'], src);
+        }
+        same((await box.check('globalThis.x; x'))[0].severity, 'error');
+        same((await box.check('Promise.resolve().catch(() => 1); missing'))[0].severity, 'error');
+        same(await box.check('await find()', { tools: { get find() { throw new Error('read tool'); } } }), []);
+        same(await box.run('return typeof fetch === "function" ? fetch() : 42', { check: true }), 42);
+        same(await box.run('const x=1; const f=()=>x++; try { f() } catch (e) { return e.name }', { check: true }), 'TypeError');
+        same(await box.run('const x=1; x ||= 2; return x', { check: true }), 1);
+        const lazy = new Sandbox({ webGlobals: true, intl: () => { throw new Error('loaded Intl'); } });
+        same(await lazy.check('queueMicrotask; Temporal; Intl; input'), []);
+        await fails(new Sandbox({ steps: 1 }).check('a;'.repeat(100)), { code: 'steps' });
+    },
+
+    async 'check knows a cell awaits its result and can declare names later'() {
+        const box = new Sandbox(), tools = { find: async x => x };
+        const s = box.session({ tools });
+        const message = "'find' returns a promise; did you mean to await it?";
+        same((await box.check('find(1)', { tools })).map(p => p.message), [message]);
+        same((await s.check('find(1); 2')).map(p => p.message), [message]);
+        same(await s.check('find(1)'), []);
+        same(await s.check('find(1); let b'), []);
+        same(await s.run('find(1)', { check: true }), 1);
+        const declaration = 'function f() { return z }';
+        same((await box.check(declaration))[0].severity, 'error');
+        same((await s.check(declaration))[0].severity, 'warning');
+        same((await s.check('const g = () => z; (() => z)(); [1].map(id => fnd(id))')).map(p => p.severity),
+            ['warning', 'error', 'error']);
+        await s.run(declaration, { check: true });
+        same(await s.run('let z = 3; f()', { check: true }), 3);
+        s.close();
+    },
+
+    async 'check reads a session without getters or changes to the record'() {
+        const s = new Sandbox().session();
+        await s.run('const a = 1; let hits = 0; Object.defineProperty(globalThis, "lazy", {get(){ hits++ }})');
+        const before = s.save();
+        same(await s.check('a; lazy; typeof absent'), []);
+        same((await s.check('a = 2; missing')).map(p => p.kind), ['name']);
+        await fails(s.run('let b = 1; missing', { check: true }), { code: 'check' });
+        same(s.save(), before);
+        same(await s.run('[a, hits, typeof b]', { check: true }), [1, 0, 'undefined']);
+        same(await s.run('a++; a', { check: true }), 2);
+        await fails(s.run('throw 2; const before = 4'), { code: 'script' });
+        same((await s.check('before'))[0].severity, 'error');
+        await fails(s.run('before'), { code: 'script', message: /not defined/ });
+        same(await s.run('const alias = this; alias.x = 3; x', { check: true }), 3);
+        same(await s.run('let fn; function stash(f){fn=f}; stash(()=>future); 1', { check: true }), 1);
+        same(await s.run('const future=8; fn()', { check: true }), 8);
+        const running = s.run('await 1');
+        await fails(s.check('a'), { message: /running/ });
+        await running;
+        s.close();
+    },
+
     async 'the names that a script uses are known before it runs'() {
         const box = new Sandbox({ sourceBytes: 1000 }), tools = Object.fromEntries(['remove', 'find', 'other'].map(name => [name, () => { throw new Error('it ran') }]));
         same(await box.names('const user = await find(input.id); if (user.age > Math.PI) remove(user); { const other = 1; other } undefined; fetch', { tools }),

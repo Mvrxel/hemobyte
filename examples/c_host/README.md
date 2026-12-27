@@ -85,6 +85,10 @@ Show them to a person, or tell a model that `fetch` does not exist here. `undefi
 
 **The list is a hint, no security check.** Names that go through `eval`, `Function` or `globalThis[x]` cannot be known before the run, so authorize each `Call`.
 
+`hb_check(source, len, tools, tools_len, &profile)` and `hb_check_cell(session, source, len)` return a separate handle to release. `Done` carries a JSON array of [problems](../../wasm/README.md#check-a-script-before-the-first-call), including syntax errors. A limit can give `Failed`. A tool marked `"plain":true` gets no warning about `await`. A check changes no session state. While the session runs, `hb_check_cell` returns zero.
+
+In Python, `box.check(script, tools)` and `session.check(source)` give the list without running the script. Pass `check=True` to `run` to raise `ScriptError` with code `check` and `error.problems` before starting if there is an error. Warnings alone do not stop a run.
+
 A session keeps its VM for one cell of code after another. `hb_open_session` below has the rules:
 
 ```python

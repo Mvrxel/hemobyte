@@ -87,7 +87,18 @@ export interface ToolCall extends Call {
     read: boolean;
 }
 
+export interface Problem {
+    severity: 'warning' | 'error';
+    kind: 'name' | 'const' | 'syntax' | 'await';
+    message: string;
+    line: number;
+    column: number;
+    suggestions: string[];
+}
+
 export interface RunOptions {
+    /** Reject with code `check` and `problems` before starting if a check finds an error. */
+    check?: boolean;
     /** What the script sees as `input`, copied as JSON. */
     input?: unknown;
     /** What the script can call, by name. */
@@ -149,18 +160,20 @@ export class Sandbox {
      * machine that has the same version of hemobyte. `tools` need the same names in the same order. No limit gets higher than it
      * was, and steps and calls that the script used stay used.
      */
-    resume(state: Uint8Array, options: Omit<RunOptions, 'input' | 'seed' | 'skip'> & { checkpoint: string }): Promise<any>;
+    resume(state: Uint8Array, options: Omit<RunOptions, 'input' | 'seed' | 'skip' | 'check'> & { checkpoint: string }): Promise<any>;
     /**
      * Reads the script without running it. `tools` are the names of those tools that it uses, and `globals` all other
      * names that it uses and does not declare. A hint for people and prompts, no security check: a script can make up
      * names while it runs.
      */
     names(script: string, options?: Pick<RunOptions, 'tools'>): Promise<{ tools: string[]; globals: string[] }>;
+    /** Up to 100 problems in source order. Executes no script or tool. */
+    check(script: string, options?: Pick<RunOptions, 'tools'>): Promise<Problem[]>;
     /**
      * A dry run: reads are real, and writes only go into the plan. A run from the checkpoint of the plan sends the writes
      * that you approve, and pauses at any other. Rejects like `run` if the script fails.
      */
-    plan(script: string, options?: Omit<RunOptions, 'store'>): Promise<Plan>;
+    plan(script: string, options?: Omit<RunOptions, 'store' | 'check'>): Promise<Plan>;
     /** The calls of a checkpoint that need a decision. */
     pending(checkpoint: string): PendingCall[];
     /** Opens a sandbox that stays, for one cell of code after another. */
@@ -178,6 +191,8 @@ export interface SessionOptions {
 
 /** Cells run one after another and see what earlier ones declared, as in a notebook. */
 export interface Session {
+    /** Check against names in this session. Rejects while a cell runs. */
+    check(source: string): Promise<Problem[]>;
     /**
      * Runs a cell and resolves to its last expression or what it returns, copied as JSON. A value that JSON cannot hold
      * comes as `undefined` or an `Opaque`. After a rejection, the session goes on with the names that got a value.
@@ -210,7 +225,8 @@ export class Pause extends Error {}
 export class ScriptError extends Error {
     /** After `host` and `aborted`, `cause` is what your code threw or the reason of the signal. */
     readonly code: 'script' | 'steps' | 'memory' | 'call_limit' | 'stalled' | 'timeout' | 'host' | 'aborted' | 'paused'
-        | 'different_write' | 'unknown_write' | 'checkpoint_limit';
+        | 'different_write' | 'unknown_write' | 'checkpoint_limit' | 'check';
+    readonly problems?: Problem[];
     /**
      * The built-in class of what the script threw, such as `'TypeError'`, or the one that its own class extends. `'ToolError'`
      * if a tool failed, `'UnsupportedError'` for a feature that the engine lacks, or `''` if it was no `Error`.

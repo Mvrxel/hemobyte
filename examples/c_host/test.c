@@ -245,6 +245,12 @@ static void names(void) {
     expect(h, hbc_Kind_Closed, "", "");
     CHECK(hb_effective_limits(h).steps == p.options.limits.steps && hb_release(h));
     failed_at(hb_names(BYTES("a;\n  const = 1"), BYTES("[]"), &p), "\"SyntaxError: variable name expected\"", 2, 9);
+    h = hb_check(BYTES("ask(1).id;"), BYTES("[{\"name\":\"ask\",\"plain\":true}]"), &p);
+    expect(h, hbc_Kind_Done, "", "[]");
+    CHECK(hb_release(h));
+    h = hb_check(BYTES("a;\n  const = 1"), BYTES("[]"), &p);
+    expect(h, hbc_Kind_Done, "", "[{\"severity\":\"error\",\"kind\":\"syntax\",\"message\":\"SyntaxError: variable name expected\",\"line\":2,\"column\":9,\"suggestions\":[]}]");
+    CHECK(hb_release(h));
     p.options.limits.steps = 1;
     h = hb_names(BYTES(source), BYTES(tools), &p);
     expect(h, hbc_Kind_Failed, "steps", "\"\"");

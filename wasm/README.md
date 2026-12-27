@@ -165,6 +165,25 @@ await sandbox.names('const user = await find(input.id); if (user.age > Math.PI) 
 
 **The list is a hint, no security check.** A script can reach a tool without writing its name, as in `eval('rem' + 'ove(1)')` or `globalThis['rem' + 'ove'](1)`, and `names` cannot know that. Check a call when it happens, in the tool.
 
+## Check a script before the first call
+
+```js
+await sandbox.check('await fnd(1)', { tools: { find } });
+// [{ severity: 'error', kind: 'name', message: "ReferenceError: 'fnd' is not defined", line: 1, column: 7, suggestions: ['find'] }]
+await sandbox.run(script, { tools, check: true });
+```
+
+`check` reads the source without running it. It gives up to 100 problems in source order. With `check: true`, `run` rejects before starting if it finds an error, with code `check` and the list in `error.problems`. Warnings alone do not stop a run. `await session.check(source)` and `session.run(source, { check: true })` also see declarations of earlier cells. Check only between cells.
+
+| Kind | What to look at |
+| --- | --- |
+| `syntax` | The first parse error, alone. |
+| `name` | An unknown name outside `typeof name`. A warning if globals may be added or a later cell could supply it to a function. |
+| `const` | A write to a constant. |
+| `await` | A direct tool call discarded, spread, iterated, destructured, interpolated, used in math or comparison, or read like a result. Warning only. |
+
+An error means the check expects a throw if execution gets there and sees no way for the script to catch it or define the name. An empty list is no guarantee: the check does not follow aliases, run generated code or know what arguments a tool accepts.
+
 ## Plan first, then apply
 
 **`plan` runs a script without its writes.** Reads are real. Each write goes into a list instead of to your tool, and a person can look at the list before anything happens:

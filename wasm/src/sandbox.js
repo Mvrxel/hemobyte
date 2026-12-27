@@ -132,6 +132,26 @@ export class Engine {
         return profile;
     }
 
+    /** Read a separate, one-event handle. A cell check must not consume the session's events. */
+    check(source, limits, flags, names, session, reject = false) {
+        const spans = session ? this.lend(source) : this.lend(HEAD + source + TAIL, JSON.stringify(names));
+        if (spans[1] > limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
+        const handle = session ? this.call('hb_check_cell', session, ...spans)
+            : this.call('hb_check', ...spans, this.profile(limits, flags));
+        if (!handle) throw new TypeError('the engine refused the check');
+        try {
+            const { kind, name, data } = this.next(handle);
+            if (kind === FAILED) throw new ScriptError(name, JSON.parse(data));
+            const problems = JSON.parse(data);
+            if (!session) for (const p of problems) p.line = Math.max(0, p.line - 1);
+            const first = reject && problems.find(p => p.severity === 'error');
+            if (first) throw Object.assign(new ScriptError('check', first.message, first.line, first.column), { problems });
+            return problems;
+        } finally {
+            this.call('hb_release', handle);
+        }
+    }
+
     /** The next event of a run or a session. */
     next(handle, read = true) {
         const event = this.fixed, name = this.names;
@@ -343,6 +363,10 @@ export class Run {
         this.#limits = { ...this.#limits };
         for (const name of ['pendingCalls', 'jsonBytes']) this.#limits[name] = Number(engine.view().getBigUint64(own + 8 * LIMITS[name][0], true));
         return own;
+    }
+
+    check(script) {
+        this.#engine.check(script, this.#limits, this.#flags, this.#tools.map(t => t.name), undefined, true);
     }
 
     /** Only read the script, for the names in it. */
@@ -763,7 +787,13 @@ export class Sandbox {
         return this.#engine;
     }
 
-    run(script, options = {}) { return this.#use(options, run => run.complete(String(script))); }
+    run(script, { check, ...options } = {}) {
+        return this.#use(options, run => {
+            const source = String(script);
+            if (check) run.check(source);
+            return run.complete(source);
+        });
+    }
 
     /** Goes on in the middle of a script, from the `state` and the `checkpoint` of an error with the code `paused`. */
     async resume(state, { input, seed, skip, ...options } = {}) {
@@ -783,6 +813,11 @@ export class Sandbox {
     parts() { return [new Engine(this.#module, this.#intl), this.#limits, this.#flags]; }
 
     names(script, { tools } = {}) { return this.#use({ tools }, run => run.read(script)); }
+
+    async check(script, { tools = {} } = {}) {
+        if (this.#engine?.busy) await null;
+        return this.#ready().check(script, this.#limits, this.#flags, Object.keys(tools));
+    }
 
     async #use(options, work, plan) {
         // A tool can start another run. That one waits until the module has left the stack.

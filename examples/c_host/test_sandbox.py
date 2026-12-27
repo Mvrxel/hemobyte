@@ -534,6 +534,49 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
                             await session.run('done(); 2')
                     self.assertEqual(calls, [])
 
+    async def test_check_before_a_run_or_a_cell(self):
+        paid = []
+        tools = {'pay': paid.append}
+        source = 'await pay(1);\npy(2); pay(3); const x=1; x++'
+        problems = self.box.check(source, tools)
+        self.assertEqual([p['kind'] for p in problems], ['name', 'await', 'const'])
+        self.assertEqual((problems[0]['line'], problems[0]['column'], problems[0]['suggestions']), (2, 1, ['pay']))
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run(source, tools, check=True)
+        self.assertEqual((caught.exception.code, caught.exception.problems, paid), ('check', problems, []))
+        with self.box.session(tools) as session:
+            await session.run('const a = 1')
+            self.assertEqual(session.check('await pay(a)'), [])
+            self.assertEqual(await session.run('await pay(a); a++; a', check=True), 2)
+            self.assertEqual(paid, [1])
+
+    async def test_check_counts_against_the_deadline(self):
+        box = Sandbox(LIBRARY, source_bytes=250000)
+        paid = []
+        tools = {'pay': paid.append}
+        source = ' ' * 180000 + 'typeof nope;return await pay(1);' + 'nope;' * 100
+        with box.session(tools) as session:
+            for run, args in [(box.run, (tools,)), (session.run, ())]:
+                with self.assertRaises(ScriptError) as caught:
+                    await run(source, *args, seconds=.0001, check=True)
+                self.assertEqual((caught.exception.code, caught.exception.checkpoint, paid), ('timeout', None, []))
+
+    async def test_check_charges_only_the_problem_lists_it_needs(self):
+        box = Sandbox(LIBRARY, memory_bytes=200000)
+        self.assertEqual(box.check('1;' * 550 + '7'), [])
+
+    async def test_check_has_room_for_the_next_cell(self):
+        with Sandbox(LIBRARY, memory_bytes=300000).session() as session:
+            await session.run('let keep=new Uint8Array(180000);1')
+            self.assertEqual(await session.run('1;' * 100 + '7', check=True), 7)
+
+    async def test_check_reports_setup_errors_as_the_run_does(self):
+        for name in ('NaN', 'Infinity', 'undefined'):
+            tools = {name: lambda: 1}
+            expected = await self.fails('return 1', tools)
+            self.assertEqual(expected[0], 'script')
+            self.assertEqual(await self.fails('return 1', tools, check=True), expected)
+
     async def test_names_of_a_script_that_does_not_run(self):
         names = self.box.names('const user = await find(input.id); if (user.age > Math.PI) remove(user); undefined', ['remove', 'find', 'other'])
         self.assertEqual(names, {'tools': ['find', 'remove'], 'globals': ['Math']})

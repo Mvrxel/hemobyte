@@ -70,7 +70,13 @@ export class Session {
         if (kind === FAILED) throw new Error(`cannot restore the session: ${JSON.parse(data)}`);
     }
 
-    async run(source, { log, unhandled, signal, timeoutMs, now, checkpoint, approve, answers, skip, before, after, ...unknown } = {}) {
+    async check(source) {
+        if (!this.#handle) throw new Error('the session is closed');
+        if (this.#running) throw new Error('the session is still running another cell');
+        return this.#engine.check(source, this.#limits, this.#flags, undefined, this.#handle);
+    }
+
+    async run(source, { log, unhandled, signal, timeoutMs, now, checkpoint, approve, answers, skip, before, after, check, ...unknown } = {}) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
         if (!this.#handle) throw new Error('the session is closed');
         if (this.#running) throw new Error('the session is still running another cell');
@@ -78,6 +84,7 @@ export class Session {
         const cell = new Cell(this.#engine, this.#handle, this.#limits, this.#flags, options);
         this.#running = true;
         try {
+            if (check) this.#engine.check(source, this.#limits, this.#flags, undefined, this.#handle, true);
             return await cell.complete(source);
         } catch (error) {
             cell.decline();
