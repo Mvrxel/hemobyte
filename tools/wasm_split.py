@@ -257,6 +257,9 @@ def partitions(module):
             roots['extras'].update(by_name[name])
     # Give each part its own entry points. Anything reachable from two parts stays with the engine.
     groups = {name: wanted - module.needed(entries) for name, entries in roots.items()}
+    # Only saving and loading call intl_pass, but it belongs with the full image in Intl.
+    # A full VM has already loaded Intl, and restoring one loads it before reading its tables.
+    groups['extras'] -= {('f', i) for i in by_name['Vm.intl_pass']}
     if groups['intl'] & groups['extras']:
         raise ValueError('a late entry point is reachable only through another late part')
     return groups, wanted
