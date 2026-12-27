@@ -47,7 +47,7 @@ class Context(Structure):
 
 
 class Event(Structure):
-    _fields_ = [('kind', c_uint32), ('call', c_uint32), ('name_len', c_uint64), ('data_len', c_uint64), ('line', c_uint32), ('column', c_uint32)]
+    _fields_ = [('kind', c_uint32), ('call', c_uint32), ('name_len', c_uint64), ('data_len', c_uint64), ('line', c_uint32), ('column', c_uint32), ('read', c_bool)]
 
 
 class Saving(Structure):
@@ -357,13 +357,13 @@ class Sandbox:
                 torn.clear()
 
         def says(mark, args):
-            said = mark(*args) if callable(mark) else mark
+            said = mark(*json.loads(args)) if callable(mark) else mark
             if not isinstance(said, bool):
                 raise TypeError('read and approve must return True or False')
             return said
 
         def mark(index, at, size):
-            tool, args = list(tools.values())[index], json.loads(text(at, size))
+            tool, args = list(tools.values())[index], text(at, size)
             return says(tool.read, args) * READ | says(tool.approve, args) * APPROVE
 
         jobs, portable = {}, set()
@@ -404,11 +404,11 @@ class Sandbox:
             result = tool.wait(job)
             return await result if inspect.isawaitable(result) else result
 
-        def work(name, data, number):
+        def work(name, data, number, read):
             """What a tool answers to a call, or what the plan makes up."""
             tool = tools[name]
             args = data if isinstance(data, list) else data['args']
-            if _plan and not says(tool.read, args):
+            if _plan and not read:
                 return tool.preview(*args)
             invoke = tool.run
             if tool.start is not None:
@@ -420,7 +420,7 @@ class Sandbox:
                 invoke = lambda *a: tool.idempotent(data['key'], *a)
             if not before and not after:
                 return invoke(*args)
-            return between(invoke, {'tool': name, 'args': args, 'read': says(tool.read, args)}, isinstance(data, dict) and data.get('retry'))
+            return between(invoke, {'tool': name, 'args': args, 'read': read}, isinstance(data, dict) and data.get('retry'))
 
         async def between(invoke, call, retry):
             args = copy.deepcopy(call['args'])      # What the record has, whatever the hooks do.
@@ -639,7 +639,7 @@ class Sandbox:
                     self._c.hb_unsend(run, event.call)
                     raise ScriptError('timeout')
                 try:
-                    value = work(name, data, event.call)
+                    value = work(name, data, event.call, event.read)
                 except ToolError as e:
                     self._fail(run, event.call, e)
                     continue

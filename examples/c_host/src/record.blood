@@ -103,7 +103,7 @@ fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, wat
     if context.answer.is_null() {
         // Without a store, the log needs no line for a call that hb_next takes: the ones that it did not take are known.
         let call = r.log.call(if r.log.stored { Step.Queue } else { .Call }, tool, read, args)
-        return r.queue_up(mut vm, tool, move args, call)?
+        return r.queue_up(mut vm, tool, move args, call, read)?
     }
     // A store has the call before the host's function starts to work on it.
     let stored = r.log.stored
@@ -114,7 +114,7 @@ fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, wat
         if r.stopped(context, watch, call) { let (promise, _) = vm.host_pending()?; return promise }
     }
     let at = if stored { r.log.ask("") } else { r.log.ask(args) }
-    let answer = Desk.answer(context, tool, args, c.json_bytes, mut r.log.data)
+    let answer = Desk.answer(context, tool, args, read, c.json_bytes, mut r.log.data)
     if answer is .Some(a) && !(a.kind is .Started) {
         // Invalid JSON gets no answer in the log, so that the host has to say what became of the call.
         let json = r.log.data.view_of()[at..r.log.data.len()]
@@ -130,7 +130,7 @@ fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, wat
         return r.started(mut vm, tool, a.data_len.to_u32(), call)?
     }
     if stored { r.log.mark(.Queued, call) }
-    r.queue_up(mut vm, tool, move args, call)?
+    r.queue_up(mut vm, tool, move args, call, read)?
 }
 
 /// The script gets an error that is not in the log, because nobody knows what became of the call.
@@ -140,14 +140,14 @@ priv fn Record.invalid(mut r: Record, mut vm: hb.Vm) -> hb.Stop {
 }
 
 /// The host gets the call from hb_next.
-priv fn Record.queue_up(mut r: Record, mut vm: hb.Vm, tool: u32, move args: str, call: u32, retry: bool = false) -> hb.Value fails { hb.Stop } {
+priv fn Record.queue_up(mut r: Record, mut vm: hb.Vm, tool: u32, move args: str, call: u32, read: bool, retry: bool = false) -> hb.Value fails { hb.Stop } {
     if r.flying >= r.pending {
         if retry { r.broken = true } else { r.log.answer(call, .Plain, .Error, std.bytes.of_str(TOO_MANY)) }
         fail vm.too_many_pending()
     }
     r.flying += 1
     let (promise, ticket) = vm.host_pending()?
-    r.queue.push(Pending { ticket, tool, args: move args, entry: call })
+    r.queue.push(Pending { ticket, tool, args: move args, entry: call, read })
     promise
 }
 
@@ -333,7 +333,7 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
             let reply = reply_of(mut vm, kind, std.bytes.of_str(r.calls[at.to_u64()].data), c.data)? ?? fail vm.error(.Type, "invalid tool answer")
             hand_over(mut vm, kind, reply)?
         }
-        .Queue => r.queue_up(mut vm, tool, r.arguments(at.to_u64()), r.calls[at.to_u64()].id, r.calls[at.to_u64()].open())?
+        .Queue => r.queue_up(mut vm, tool, r.arguments(at.to_u64()), r.calls[at.to_u64()].id, read, r.calls[at.to_u64()].open())?
         .Started(call) => r.started(mut vm, tool, call, r.calls[at.to_u64()].id)?
     }
 }
@@ -385,8 +385,8 @@ priv fn Record.send(mut r: Record, at: u32, c: Config, context: RunContext, watc
     r.log.flush(c, context)
     if (r.log.stored || r.log.resumed) && r.stopped(context, watch, if plan { 0u32 } else { id }) { return .Stopped }
     let out = std.bytes.Bytes.new()
-    let answer = if keyed && !plan { Desk.answer(context, tool, r.arguments(i), c.json_bytes, mut out) }
-        else { Desk.answer(context, tool, r.calls[i].args, c.json_bytes, mut out) }
+    let answer = if keyed && !plan { Desk.answer(context, tool, r.arguments(i), false, c.json_bytes, mut out) }
+        else { Desk.answer(context, tool, r.calls[i].args, r.calls[i].read, c.json_bytes, mut out) }
     let .Some(a) = answer else { if !plan { r.log.mark(.Queued, id) }; return .Queue }
     if !plan { r.calls[i].fate = .Sent }
     r.calls[i].old = NONE
@@ -567,7 +567,7 @@ fn Record.release(mut r: Record, c: Config, context: RunContext, watch: Watch) n
             }
             .Queue => {
                 r.flying += 1
-                r.queue.push(Pending { ticket: h.ticket, tool: h.tool, args: r.arguments(h.call.to_u64()), entry })
+                r.queue.push(Pending { ticket: h.ticket, tool: h.tool, args: r.arguments(h.call.to_u64()), entry, read: r.calls[h.call.to_u64()].read })
             }
             .Started(call) => {
                 r.flying += 1

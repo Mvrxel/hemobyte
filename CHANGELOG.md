@@ -18,6 +18,7 @@
 ### Changed, and may break your code
 
 - Rebuild C hosts: `hbc_RunContext` now ends with `run_id` and `run_id_len`. `pending` can also list `running` calls, which take no decisions.
+- `hbc_RunContext.answer` takes a final `bool read`, and `hbc_Event` ends with the same flag for `Call`. npm and Python use the record's decision instead of asking `read` again, so a planned write cannot become a real call.
 - Call ids now distinguish reads from writes. Get the new ids from `pending` before approving calls.
 - A read no longer takes the answer of a write. If you mark a previous write as a read, use `skip` for the write or the run ends with `different_write`.
 - A session no longer runs the callbacks, promise reactions or generator requests a failed, cancelled or paused cell left waiting. Values passed through variables and `FinalizationRegistry` callbacks stay.

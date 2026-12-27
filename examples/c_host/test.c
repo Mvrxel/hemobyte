@@ -675,7 +675,8 @@ static void raised_limits(void) {
 typedef struct { char log[256]; size_t len; } Ledger;
 
 /* Tools by index: later, price, deny, find, refuse, broken, huge, crash. Only `later` waits for hb_next. */
-static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)read;
     static uint8_t json[40]; /* Overwritten by each answer, so the library must have read the last one. */
     static uint8_t huge[65537];
     Ledger *ledger = (Ledger *)host;
@@ -757,8 +758,8 @@ static void at_once(void) {
     CHECK(hb_release(h));
 }
 
-static hbc_Answer count_call(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
-    (void)tool, (void)args, (void)len;
+static hbc_Answer count_call(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)tool, (void)args, (void)len, (void)read;
     ++*host;
     return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
 }
@@ -790,8 +791,8 @@ static void no_handle_left(void) {
     CHECK(hb_release_program(prep.program));
 }
 
-static hbc_Answer begin(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
-    (void)args, (void)len;
+static hbc_Answer begin(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)args, (void)len, (void)read;
     uint64_t first = UINT64_C(1) << 31;
     if (tool == 0) return (hbc_Answer){hbc_AnswerKind_Started, NULL, first + (*host)++};
     if (tool == 1) return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
@@ -825,7 +826,8 @@ static void started(void) {
 typedef struct { char log[256]; size_t len; char stored[2048]; size_t stored_len; bool closed; uint64_t attempt; } Shop;
 
 /* Tools by index: find (a read), buy, pay (needs an approval), later, price (a plain value). */
-static hbc_Answer shop(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+static hbc_Answer shop(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)read;
     Shop *s = (Shop *)host;
     s->len += snprintf(s->log + s->len, sizeof s->log - s->len, "%u%.*s ", tool, (int)len, args);
     if (tool == 3) return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
@@ -839,6 +841,12 @@ static uint32_t shop_mark(uint8_t *host, uint32_t tool, const uint8_t *args, siz
     (void)host;
     CHECK(tool == 1);
     return len == 3 && args[1] == '0' ? 1 : len > 3 && args[1] != '"' && args[2] != ',' ? 2 : 0;
+}
+
+static hbc_Answer queue_buy(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    CHECK(tool == 1 && len == 3 && read == (args[1] == '0'));
+    ++*host;
+    return (hbc_Answer){.kind = hbc_AnswerKind_Later};
 }
 
 static void shop_store(uint8_t *host, const uint8_t *text, size_t len) {
@@ -1132,6 +1140,15 @@ static void checkpoints(void) {
     hbc_RunContext ctx = from(&s, "", "");
     ctx.mark = shop_mark, ctx.store = shop_store;
     static const char ask_buy[] = "[\"find\",{\"name\":\"buy\",\"ask\":true}]";
+    uint8_t count = 0, tool[8], args[8];
+    hbc_RunContext queued = {.mark = shop_mark, .answer = queue_buy, .host = &count};
+    h = shopping("export default () => Promise.all([buy(0), buy(1)])", ask_buy, &queued, 0);
+    CHECK(count == 2);
+    for (int i = 0; i < 2; i++) {
+        hbc_Event call = hb_next(h, tool, sizeof tool, args, sizeof args);
+        CHECK(call.kind == hbc_Kind_Call && call.read == (i == 0) && args[1] == '0' + i);
+    }
+    CHECK(hb_release(h));
     h = shopping("export default async () => { await buy(0); await buy(1); await buy(10) }", ask_buy, &ctx, 0);
     expect(h, hbc_Kind_Paused, "", "");
     CHECK(!strcmp(s.log, "1[0] 1[1] ") && !hb_checkpoint(h, NULL, 0) && hb_release(h));
@@ -1891,8 +1908,8 @@ static void sessions(void) {
 static bool third_poll(uint8_t *host) { return ++*host == 3; }
 static void drop_line(uint8_t *host, const uint8_t *text, size_t len) { (void)host, (void)text, (void)len; }
 
-static hbc_Answer no_json(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
-    (void)host, (void)tool, (void)args, (void)len;
+static hbc_Answer no_json(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)host, (void)tool, (void)args, (void)len, (void)read;
     return (hbc_Answer){.kind = hbc_AnswerKind_Resolve, .data = (const uint8_t *)"{", .data_len = 1};
 }
 

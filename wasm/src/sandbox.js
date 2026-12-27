@@ -7,7 +7,7 @@ const SAVED = 1;                                                        // hbc_S
 const LATER = 0, RESOLVE = 3, FAIL = 5, STARTED = 6;                    // hbc_AnswerKind
 const FIRST_CALL = 2 ** 31;                                             // The host's own call numbers start here.
 const MOST_RUNS = 1000;                                                 // The module has room for 1,023 open runs.
-const EVENT_BYTES = 32, PROFILE_BYTES = 120, CONTEXT_BYTES = 96, NAME_BYTES = 256;
+const EVENT_BYTES = 40, PROFILE_BYTES = 120, CONTEXT_BYTES = 96, NAME_BYTES = 256;
 
 // The place of each limit in hbc_Profile, in units of 8 bytes, with its default and its highest value.
 const LIMITS = {
@@ -85,7 +85,7 @@ export class Engine {
     constructor(module, intl) {
         const on = (id, call) => call(this.runs.get(id));
         const { exports, second } = start(module, {
-            answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
+            answer: (out, id, tool, at, length, read) => on(id, run => run.answer(out, tool, this.text(at, length), !!read)),
             write: (id, stream, at, length) => on(id, run => stream ? run.write(stream, this.text(at, length)) : run.replied(at >>> 0, length)),
             stop: id => on(id, run => run.stopped()) ? 1 : 0,
             pause: id => on(id, vm => vm.paused()) ? 1 : 0,
@@ -424,20 +424,18 @@ export class Run {
 
     // The module calls these while it runs, so nothing may escape from them.
 
-    answer(out, tool, args) {
+    answer(out, tool, args, read) {
         const reply = (...answer) => this.#engine.answer(out, ...answer);
         // Without room for another promise the engine throws into the script, and the tool must not run.
         this.#late ||= this.#asked;
         if (this.stopped() || this.#asked || this.#open >= this.#limits.pendingCalls) return reply(LATER);
         const state = { started: false };
-        let read = false;
         try {
             const payload = JSON.parse(args), values = Array.isArray(payload) ? payload : payload.args;
             if (!Array.isArray(payload)) {
                 state.request = payload;
                 args = JSON.stringify(values);
             }
-            read = says(this.#tools[tool].marks.read, values);
             const work = () => this.#work(this.#tools[tool], values, read, state, args);
             const value = this.#stored ? this.#stored.then(work) : work();
             if (typeof value?.then !== 'function') return reply(RESOLVE, ...this.#lend(value));

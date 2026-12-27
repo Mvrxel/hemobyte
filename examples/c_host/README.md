@@ -216,7 +216,7 @@ The list neither adds nor removes grants. Authorize each `Call` separately. If t
 A tool that only looks something up need not go through `hb_next`. Give the context a function and a pointer of your choice, and every tool call goes there first:
 
 ```c
-static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t args_len) {
+static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t args_len, bool read) {
     Prices *prices = (Prices *)host;
     if (tool != 0) return (hbc_Answer){hbc_AnswerKind_Later};
     find_price(prices, args, args_len); /* writes JSON to prices->data */
@@ -227,7 +227,7 @@ hbc_RunContext context = {.seed = 42, .answer = answer, .host = (uint8_t *)&pric
 uint64_t run = hb_start_profile_with_context(source, len, input, input_len, tools, tools_len, &profile, &context);
 ```
 
-`tool` is the index of the tool in the JSON array of names, and `args` holds the JSON array of arguments. Both pointers are valid only during the call. The library reads your JSON before the script goes on, so one buffer can serve every answer.
+`tool` is the index of the tool in the JSON array of names, and `args` holds the JSON array of arguments. `read` says whether the record counts this call as a read. A `Call` from `hb_next` has the same `read` flag. Both pointers are valid only during the call. The library reads your JSON before the script goes on, so one buffer can serve every answer.
 
 | Kind | The script gets |
 | --- | --- |

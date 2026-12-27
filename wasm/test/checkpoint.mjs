@@ -749,6 +749,23 @@ export function checkpointCases(hemobyte) {
         same([waits.status, /person/.test(waits.error.message), waits.error.code], ['failed', true, 'checkpoint_limit']);
     },
 
+    async 'a plan never asks again whether a write is a read'() {
+        const paid = [], marks = [];
+        const tools = { pay: { read: n => marks.push(n) > 1, run: n => paid.push(n), preview: () => 'preview' } };
+        const plan = await new Sandbox().plan('return await pay(7)', { tools });
+        same([paid, marks, plan.value, plan.writes.length], [[], [7], 'preview', 1]);
+    },
+
+    async 'read and approve each get their own arguments'() {
+        const marks = [], hooks = [], box = new Sandbox();
+        const tools = { echo: {
+            read: x => (marks.push(x.n++), true), approve: x => (marks.push(x.n++), false), run: x => x.n,
+        } };
+        const before = call => hooks.push(call.read);
+        const value = await box.run('return await echo({n:1})', { tools, before, check: true });
+        same([value, marks, hooks], [1, [1, 1], [true]]);
+    },
+
     async 'a tool can say for each call whether it is a read'() {
         const sent = [], http = {
             run: async ({ method, url }) => (await sleep(1), sent.push(method + url), sent.length),

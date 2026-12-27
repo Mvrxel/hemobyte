@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define FROM_HOST(name) __attribute__((import_module("host"), import_name(name)))
-FROM_HOST("answer") void answer(void *out, uint32_t run, uint32_t tool, const uint8_t *args, size_t len);
+FROM_HOST("answer") void answer(void *out, uint32_t run, uint32_t tool, const uint8_t *args, size_t len, int read);
 FROM_HOST("write") void write_line(uint32_t run, uint32_t stream, const uint8_t *text, size_t len);
 FROM_HOST("stop") int stop(uint32_t run);
 FROM_HOST("mark") uint32_t mark(uint32_t run, uint32_t tool, const uint8_t *args, size_t len);

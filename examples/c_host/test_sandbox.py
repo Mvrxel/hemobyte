@@ -626,6 +626,34 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((failed.exception.code, str(failed.exception.__cause__), paid), ('host', 'disk full', []))
         self.assertEqual((self.box.pending(''.join(disk)), await self.box.run(script, tools, checkpoint=''.join(disk)), paid), ([], 1, [1]))
 
+    async def test_a_plan_does_not_ask_again_whether_a_write_is_a_read(self):
+        paid, marks = [], []
+
+        def read(n):
+            marks.append(n)
+            return len(marks) > 1
+
+        tools = {'pay': Tool(paid.append, read=read, preview=lambda n: 'preview')}
+        plan = await self.box.plan('return await pay(7)', tools)
+        self.assertEqual((paid, marks, plan.value, len(plan.writes)), ([], [7], 'preview', 1))
+
+    async def test_read_and_approve_each_get_their_own_arguments(self):
+        marks, hooks = [], []
+
+        def read(x):
+            marks.append(x['n'])
+            x['n'] += 1
+            return True
+
+        def approve(x):
+            marks.append(x['n'])
+            x['n'] += 1
+            return False
+
+        with self.box.session({'echo': Tool(lambda x: x['n'], read=read, approve=approve)}) as session:
+            value = await session.run('await echo({n:1})', before=lambda call: hooks.append(call['read']))
+        self.assertEqual((value, marks, hooks), (1, [1, 1], [True]))
+
     async def test_a_plan_and_a_run_that_makes_exactly_its_writes(self):
         sent, read = [], []
 
