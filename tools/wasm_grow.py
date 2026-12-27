@@ -210,6 +210,8 @@ if __name__ == '__main__':
             ir.startswith('source_filename = "blood"\n') and '\n' + triple in ir):
         sys.exit('expected Blood wasm32 IR')
     shared = direct_cow(share(ir))
+    # Keep loops small in both the original units and those rewritten above.
+    args.insert(0, '-fno-unroll-loops')
     if shared != ir:
         sys.exit(subprocess.run(['clang-19', *args[:-2], '-x', 'ir', '-'], input=shared.encode()).returncode)
     os.execvp('clang-19', ['clang-19', *args])

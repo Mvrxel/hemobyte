@@ -11,14 +11,16 @@ clang-19 --target=wasm32 -O2 -Wall -Wextra -Werror -c wasm/callbacks.c -o build/
 cat > build/wasm-ld <<LINK
 #!/bin/sh
 for arg; do shift; [ "\$arg" = --strip-all ] || set -- "\$@" "\$arg"; done
+# ThinLTO runs a second loop pass that does not inherit Clang's -fno-unroll-loops.
+set -- "\$@" --mllvm=-unroll-threshold=0 --mllvm=-unroll-max-count=1 --mllvm=-unroll-full-max-count=1 --mllvm=-unroll-runtime=false
 exec wasm-ld-19 "\$@" "$root/build/callbacks.o" -z stack-size=4194304 --emit-relocs
 LINK
 chmod +x build/wasm-ld
 rm -f build/linked.wasm     # Blood does not see a change of callbacks.o.
 # Blood recognizes the Clang driver by its name and enables ThinLTO.
 ln -sf ../tools/wasm_grow.py build/clang-19
-# Do not reuse objects compiled without this driver or with an earlier rewrite.
-BLOOD_CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/hemobyte/clang-$(cksum < tools/wasm_grow.py | cut -d' ' -f1) \
+# The cache also contains ThinLTO output. A change to either driver can change the code.
+BLOOD_CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/hemobyte/clang-$(cat tools/wasm_grow.py build/wasm-ld | cksum | cut -d' ' -f1) \
 BLOOD_CC=$root/build/clang-19 BLOOD_RELEASE_CC=$root/build/clang-19 \
 BLOOD_WASM_LD=$root/build/wasm-ld blood build --release --opt 2 hemobyte-c \
     --target wasm32-unknown-unknown --emit cdylib -o build/linked.wasm
