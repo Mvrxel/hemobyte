@@ -113,6 +113,13 @@ There is no state while a script runs, for a call whose tool gives a plain value
 
 ## What tools and hosts have to do
 
+| After a lost receipt | What hemobyte does | What the host or service must do |
+|---|---|---|
+| Plain write | Stops with `unknown_write` on the current record. | Give the answer if known. Approve a retry only if the first request cannot still take effect and did not already do so. |
+| Keyed write or job | Retries with the same key, or waits for the recorded job. | Remember the key even while the request is in flight. Make `wait` harmless to repeat. |
+| Session cell | Checks the record against the saved state on resume, not on a run from the top. | Keep the latest record, state and decisions together per cell. Equal calls in different sessions can have the same decision id. |
+| Bare `Vm` | Loading leaves the promise pending. It does not call the tool again. | Keep your own record and settle the promise with `deferred(old)`. |
+
 **Throw a `ToolError`, or answer with `hb_fail` or a rejection, only if nothing happened or a job has definitely failed.** A failed write can go out again, except for a job with a final answer. If a request timed out and the payment may have gone through, let another exception out, or do not answer in C. The call then stays open.
 
 **Throw a `Pause` in the npm package if a call has done nothing and has no answer yet.** If the script needs the answer, the run ends as `paused`, and the call counts as not made. The next run sends it, without a question to the host. A script that did not await the call can still finish. In C, call `hb_unsend` for each such call, and end the run if the script waits for it.
