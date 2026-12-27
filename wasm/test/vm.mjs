@@ -709,6 +709,20 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(b.refs.count.call(), 22);
     },
 
+    async 'vm: a template cannot carry unhandled rejections into another run'() {
+        for (const cell of [0, 1]) {
+            const vm = new Vm();
+            if (cell) vm.evalCell('throw "old"');
+            else vm.eval('Promise.reject("old")');
+            vm.runJobs();
+            const state = vm.save();
+            await broken(() => Vm.load(state, { seed: 0 }), { name: 'StateError', reason: 'limits' });
+            const next = Vm.load(state).vm;
+            same(next.unhandled(), [{ reason: 'old', cell }]);
+            same(Vm.load(next.save(), { seed: 0 }).vm.unhandled(), []);
+        }
+    },
+
     async 'vm: refuse a bad or busy template before binding a host function'() {
         const vm = new Vm({ steps: 100000 });
         vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
