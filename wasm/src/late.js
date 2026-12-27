@@ -9,7 +9,11 @@ export function start(module, host, intl, extras) {
             if (!table) return; // An unsplit build.
             try {
                 const stub = table.get(0);
-                new WebAssembly.Instance(get(), { engine: exports });
+                // Only now make JS references to the helpers this part imports from the engine.
+                const engine = new Proxy(exports, {
+                    get(target, key) { return key[0] === '#' ? target.shared.get(+key.slice(1)) : target[key]; },
+                });
+                new WebAssembly.Instance(get(), { engine });
                 if (table.get(0) === stub) throw new Error(`expected ${name}.wasm`);
             } catch (cause) {
                 throw new Error(`${name}.wasm could not be loaded`, { cause });

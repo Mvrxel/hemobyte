@@ -158,7 +158,8 @@ class Linked:
         self.data = self.spans(body(11), lambda reader: (reader.number(), reader.byte(), reader.number(), reader.byte()))
         self.symbols = self.read_symbols()
         self.names = {index: name for kind, name, index, _, _ in self.symbols if kind == 0}
-        self.exports = self.read_exports()
+        self.public = self.read_exports()
+        self.exports = [('f', index) for index in self.public.values()]
         self.edges = defaultdict(set)
         starts = [at for at, _ in self.code]
         for at, target in self.relocations('reloc.CODE'):
@@ -219,12 +220,12 @@ class Linked:
                 yield at, ('d', index)
 
     def read_exports(self):
-        reader, out = Reader(self.body(7)), []
+        reader, out = Reader(self.body(7)), {}
         for _ in range(reader.number()):
-            reader.text()
+            name = reader.text()
             kind, index = reader.byte(), reader.number()
             if kind == 0:
-                out.append(('f', index))
+                out[name] = index
         return out
 
     def needed(self, late=()):
@@ -285,7 +286,8 @@ def split(linked, engine, intl, extras):
         whole, names, one, two = (Path(folder) / name for name in ['whole.wasm', 'names', 'one.wasm', 'two.wasm'])
         first, rest, symbols = keep, [], module.names
         # Binaryen 120's --multi-split leaves null table entries instead of importing placeholders.
-        key = hashlib.sha256(join(keep) + repr([sorted(g) for g in groups.values()]).encode()).hexdigest()[:16]
+        # The same linked code may have a different table layout after a change to the splitter.
+        key = hashlib.sha256(join(keep) + Path(__file__).read_bytes()).hexdigest()[:16]
         for index, (name, group) in enumerate(groups.items(), 1):
             whole.write_bytes(join(first))
             names.write_text('\n'.join(sorted(symbols[i] for i in defined if ('f', i) in group)))
@@ -308,9 +310,53 @@ def split(linked, engine, intl, extras):
         for run in re.finditer(rb'\x01+|\x02+|\x03+', flags):
             parts[flags[run.start()] - 1] += pieces(at + run.start(), text[run.start():run.end()])
     parts[0] = combine(parts[0])
-    for path, body, data in zip((engine, intl, extras), [first, *rest], parts):
+    modules = shared_table(first, rest, module.public)
+    for path, body, data in zip((engine, intl, extras), modules, parts):
         path.write_bytes(join(with_data(body, data)))
         print(f'{path}: {path.stat().st_size:,} bytes, {len(gzip.compress(path.read_bytes(), 9)):,} with gzip')
+
+
+def shared_table(first, rest, public):
+    """Export helpers through one table. Otherwise V8 makes hundreds of JS functions at every start."""
+    bodies = {kind: body for kind, _, body in first}
+    reader, keep, shared = Reader(bodies[7]), [], {}
+    for _ in range(reader.number()):
+        at = reader.at
+        name, kind, index = reader.text(), reader.byte(), reader.number()
+        if kind == 0 and name not in public:
+            shared[name] = index
+        else:
+            keep.append(reader.data[at:reader.at])
+
+    # A funcref table, filled by one active element segment starting at zero.
+    tables, elements = Reader(bodies[4]), Reader(bodies[9])
+    table, count = tables.number(), elements.number()
+    size = number(len(shared))
+    bodies[4] = number(table + 1) + tables.data[tables.at:] + b'\x70\0' + size
+    bodies[9] = (number(count + 1) + elements.data[elements.at:] + b'\2' + number(table) + b'\x41\0\x0b\0'
+                 + size + b''.join(map(number, shared.values())))
+    keep.append(b'\6shared\1' + number(table))
+    bodies[7] = number(len(keep)) + b''.join(keep)
+    yield [(kind, name, bodies[kind]) for kind, name, _ in first]
+
+    # Name each import of a helper by its place in the table. Binaryen puts function imports first.
+    places = {name: f'#{i}'.encode() for i, name in enumerate(shared)}
+    for part in rest:
+        reader = Reader(next(body for kind, _, body in part if kind == 2))
+        imports, at = [], 0
+        for _ in range(reader.number()):
+            reader.text()
+            start = reader.at
+            name = reader.text()
+            if reader.byte() != 0:
+                break
+            if name in places:
+                place = places[name]
+                imports.append(reader.data[at:start] + number(len(place)) + place)
+                at = reader.at - 1
+            reader.number()
+        updated = b''.join(imports) + reader.data[at:]
+        yield [(kind, name, updated if kind == 2 else body) for kind, name, body in part]
 
 
 def name_table(first, second, index, table):
