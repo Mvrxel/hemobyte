@@ -993,28 +993,19 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
     // Sorting takes as much of the native stack as another native call.
     vm.depth += 1u32
     defer { vm.depth -= 1u32 }
-    if cmp != UNDEF {
-        let f = vm.callback(cmp)
-        // Vec.sort_by is stable.
-        let comparisons = 0u64
-        values.sort_by { a, b =>
-            comparisons += 1
-            vm.poll_chunk(comparisons)?
-            vm.sort_compare(f, a, b)?
-        }?
-    } else {
-        let direct = (ints || strings) && vm.sorts_at_once(values.len())
-        if direct {
-            vm.charge(values.len() * 32)?
-            vm.poll_bulk(sort_units(values.len()))?
-        }
-        if direct && ints { sort_ints(mut values) }
-        else if !direct || !vm.sort_strings(mut values)? { vm.sort_as_text(mut values)? }
-        if direct { vm.poll()? }
+    let direct = cmp == UNDEF && (ints || strings) && vm.sorts_at_once(values.len())
+    if direct {
+        vm.charge(values.len() * 32)?
+        vm.poll_bulk(sort_units(values.len()))?
     }
+    let order: Vec<u64> = []
+    if direct && ints { sort_ints(mut values) }
+    else if !direct || !vm.sort_strings(mut values)? { order = vm.sort_order(values, cmp)? }
+    if direct { vm.poll()? }
     for i in 0..len {
         vm.poll_chunk(i)?
-        let v = if i < values.len() { values[i] } else if i < values.len() + undef { UNDEF } else { HOLE }
+        let v = if i < values.len() { values[if order.is_empty() { i } else { order[i] }] }
+            else if i < values.len() + undef { UNDEF } else { HOLE }
         if copy { vm.array_define(result, i, v)? } else { vm.array_write(result, i, v)? }
     }
     result
@@ -1026,31 +1017,33 @@ fn Vm.sorts_at_once(vm: Vm, n: u64) -> bool { n <= 100_000 || !vm.limits.interru
 /// The units that such a sort of n elements counts as.
 fn sort_units(n: u64) -> u64 { n * (64 - n.leading_zeros()) }
 
-/// The default order for values of any type. Like QuickJS, convert each at most once, when it is first compared.
-priv fn Vm.sort_as_text(mut vm: Vm, mut values: Vec<Value>) needs { hb.Host } fails { Stop } {
+/// Stable permutation of the snapshot. Indices keep each value paired with its lazy text key, or its original
+/// bits for typed arrays. Neither a conversion nor a comparator can change the snapshot.
+fn Vm.sort_order(mut vm: Vm, values: [Value], cmp: Value) -> Vec<u64> needs { hb.Host } fails { Stop } {
     let n = values.len()
-    vm.charge(n * 16)?
-    let keys: Vec<Value> = Vec.filled(n, HOLE)
+    let f = vm.callback(cmp)
+    if cmp == UNDEF { vm.charge(n * 8)? }
+    let keys: Vec<Value> = if cmp == UNDEF { Vec.filled(n, HOLE) } else { [] }
     let order: Vec<u64> = [i for i in 0..n]
     let comparisons = 0u64
     order.sort_by { a, b =>
         comparisons += 1
         vm.poll_chunk(comparisons)?
-        for i in [a, b] {
-            if keys[i] == HOLE {
-                let s = vm.to_string(values[i])?
-                vm.root(s)
-                keys[i] = s
+        if cmp != UNDEF { vm.sort_compare(f, values[a], values[b])? } else {
+            for i in [a, b] {
+                if keys[i] == HOLE {
+                    let s = vm.to_string(values[i])?
+                    vm.root(s)
+                    keys[i] = s
+                }
             }
+            vm.pay_compare(keys[a], keys[b], false)?
+            let _ = vm.heap.look(keys[a])
+            let _ = vm.heap.look(keys[b])
+            vm.heap.text_order(keys[a], keys[b]).cmp(0)
         }
-        vm.pay_compare(keys[a], keys[b], false)?
-        let _ = vm.heap.look(keys[a])
-        let _ = vm.heap.look(keys[b])
-        let d = vm.heap.text_order(keys[a], keys[b])
-        if d < 0 { std.Ordering.Less } else if d > 0 { .Greater } else { .Equal }
     }?
-    let sorted: Vec<Value> = [values[i] for i in order]
-    values = move sorted
+    order
 }
 
 /// The default order for int32s. The key has four bits for each character of the decimal form, the first on top, so
