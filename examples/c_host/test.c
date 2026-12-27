@@ -816,7 +816,7 @@ static void started(void) {
     CHECK(hb_release(h));
 }
 
-typedef struct { char log[256]; size_t len; char stored[2048]; size_t stored_len; bool closed; } Shop;
+typedef struct { char log[256]; size_t len; char stored[2048]; size_t stored_len; bool closed; uint64_t attempt; } Shop;
 
 /* Tools by index: find (a read), buy, pay (needs an approval), later, price (a plain value). */
 static hbc_Answer shop(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
@@ -838,6 +838,10 @@ static uint32_t shop_mark(uint8_t *host, uint32_t tool, const uint8_t *args, siz
 static void shop_store(uint8_t *host, const uint8_t *text, size_t len) {
     Shop *s = (Shop *)host;
     s->stored_len += snprintf(s->stored + s->stored_len, sizeof s->stored - s->stored_len, "%.*s", (int)len, text);
+    if (s->attempt && strstr(s->stored, "\"step\":\"answer\",\"id\":1")) {
+        CHECK(hb_interrupt(s->attempt));
+        s->attempt = 0;
+    }
 }
 
 static bool shop_closed(uint8_t *host) { return ((Shop *)host)->closed; }
@@ -952,6 +956,43 @@ static void checkpoints(void) {
     expect(h, hbc_Kind_Failed, "script", NULL);
     keep(h, first, sizeof first);
     CHECK(!strcmp(asked(first), "[]") && strstr(first, "{\"step\":\"queued\",\"id\":1}\n"));
+    /* The script has its value, but a second call still waits for room. */
+    uint8_t sent = 0;
+    hbc_RunContext sending = from(&s, first, "");
+    sending.answer = begin, sending.host = &sent;
+    hbc_Profile one = hb_default_profile();
+    one.options.limits.pending_calls = 1;
+    h = hb_start_profile_with_context(BYTES("export default () => { go(1); go(2); return 7 }"), BYTES("0"), BYTES("[\"go\"]"), &one, &sending);
+    expect(h, hbc_Kind_Waiting, "", "");
+    CHECK(sent == 1 && hb_cancel(h));
+    expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
+    CHECK(hb_reply(h, UINT32_C(0x80000000), false, BYTES("1")) && sent == 1 && hb_release(h));
+
+    /* An interrupt in the store of the first answer stops the next payment. */
+    static const char three[] = "export default () => { pay(1); pay(2); pay(3); return 7 }";
+    h = recorded(&s, three, "", "");
+    expect(h, hbc_Kind_Paused, "", "");
+    keep(h, next, sizeof next);
+    ask = asked(next) + 7;
+    const char *second = strstr(ask, "\"id\":") + 5, *third = strstr(second, "\"id\":") + 5;
+    snprintf(decisions, sizeof decisions, "{\"approve\":[%.12s,%.12s,%.12s]}", ask, second, third);
+    hbc_RunContext interrupt = from(&s, next, decisions);
+    interrupt.attempt = s.attempt = hb_new_attempt();
+    interrupt.store = shop_store;
+    h = hb_start_profile_with_context(BYTES(three), BYTES("0"), BYTES("[{\"name\":\"pay\",\"approve\":true}]"), &one, &interrupt);
+    expect(h, hbc_Kind_Failed, "cancelled", "\"\"");
+    CHECK(!s.attempt && !strcmp(s.log, "0[1] ") && hb_release(h));
+    strcat(next, s.stored);
+    h = recorded(&s, three, next, "");
+    expect(h, hbc_Kind_Done, "", "7");
+    CHECK(!strcmp(s.log, "2[2] 2[3] ") && hb_release(h));
+
+    sent = 0;
+    h = hb_start_profile_with_context(BYTES("export default () => { go(1); go(2); return 7 }"), BYTES("0"), BYTES("[\"go\"]"), &one, &sending);
+    expect(h, hbc_Kind_Waiting, "", "");
+    CHECK(hb_unsend(h, UINT32_C(0x80000000)) && sent == 1);
+    expect(h, hbc_Kind_Done, "", "7");
+    CHECK(sent == 2 && hb_release(h));
     for (int again = 0; again < 2; again++) {
         uint8_t count = 0;
         hbc_RunContext starting = from(&s, again ? first : "", "");
@@ -982,7 +1023,7 @@ static void checkpoints(void) {
         {"export default async () => [await later(3), await later(1), await later(1)]", "[8,7,9]", true, "[1]"},
     };
     for (size_t i = 0; i < sizeof later_runs / sizeof *later_runs; i++) {
-        beside = from(&s, first, later_runs[i].skip ? "{\"skip\":[\"2-5be5c33a\"]}" : "");
+        beside = from(&s, first, later_runs[i].skip ? "{\"skip\":[\"2-e4b2544e\"]}" : "");
         beside.answer = NULL;
         h = shopping(later_runs[i].source, grant, &beside, 0);
         if (later_runs[i].sends) CHECK(hb_reply(h, expect(h, hbc_Kind_Call, "later", later_runs[i].sends), false, BYTES("9")));

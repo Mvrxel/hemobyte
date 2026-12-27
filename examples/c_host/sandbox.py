@@ -72,7 +72,7 @@ class ToolError(Exception):
 
 
 class NotStarted(Exception):
-    """`before` failed, so the tool never got the call."""
+    """`before` failed or ran out of time, so the tool never got the call."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -346,6 +346,9 @@ class Sandbox:
                 raise NotStarted from e
             if ended:      # `before` may have caught the cancellation.
                 return
+            if time.monotonic() > deadline:
+                moved.set()
+                raise NotStarted
             started.add(asyncio.current_task())
             moved.set()
             answer = {}
@@ -389,6 +392,9 @@ class Sandbox:
                     await asyncio.wait_for(moved.wait(), deadline - time.monotonic())
                 except TimeoutError:
                     raise ScriptError('timeout') from None
+            for task in list(pending):
+                if before and task.done() and task not in started:
+                    self._settle(run, pending.pop(task), task)
             if _plan:
                 record = self._text(self._c.hb_checkpoint, run)
                 if json.loads(record.partition('\n')[0]).get('lost'):
@@ -475,6 +481,9 @@ class Sandbox:
             if failure:
                 break
             if event.kind == CALL:
+                if time.monotonic() > deadline:     # The store has just seen this call.
+                    self._c.hb_unsend(run, event.call)
+                    raise ScriptError('timeout')
                 try:
                     value = work(name, data)
                 except ToolError as e:
@@ -508,6 +517,8 @@ class Sandbox:
             return self._fail(run, call, e)
         except NotStarted as e:
             self._c.hb_unsend(run, call)
+            if e.__cause__ is None:
+                raise ScriptError('timeout') from None
             raise ScriptError('host', 'a function of the host failed') from e.__cause__
         except Exception as e:
             raise ScriptError('host', 'a function of the host failed') from e

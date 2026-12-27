@@ -11,11 +11,21 @@
 
 ### Changed, and may break your code
 
+- Call ids now distinguish reads from writes. Get the new ids from `pending` before approving calls.
+- A read no longer takes the answer of a write. If you mark a previous write as a read, use `skip` for the write or the run ends with `different_write`.
 - A session no longer runs the callbacks, promise reactions or generator requests a failed, cancelled or paused cell left waiting. Values passed through variables and `FinalizationRegistry` callbacks stay.
 - The first line of a checkpoint says version 2. 0.2 refuses records and saved sessions of 0.1, so finish those runs with 0.1.
 
 ### Fixed
 
+- In npm, a run waits for room under `pendingCalls` to send approved calls even after the script ends.
+- A run that is cancelled or out of time no longer starts approved calls that still waited for room, and it fails also if that happens in the last of them. In Python, no tool starts after the time limit, even if `store` or `before` took too long.
+- A session cell whose time runs out no longer ends well while an approved call has not gone out or a call waits for a person.
+- A restored session no longer gives a script an answer that came after its cell was stopped.
+- In Python, a run fails if `before` fails for a call that the script did not await. Before, it could end well although the tool never got the call.
+- In npm, a run whose signal is aborted, or whose hook has failed, says so instead of `paused`.
+- A call whose tool threw a `Pause`, or that `hb_unsend` gave back, no longer counts under `pendingCalls`. Other calls could fail for lack of room, although their tools had run.
+- An error message of a tool that is longer than `jsonBytes` is cut. Before, the run could wait until its time limit.
 - In Python, a `before` hook that catches cancellation can no longer start a tool after the run ends and cause a second payment on retry.
 - Python now stops the run and passes interruptions in host callbacks back to the caller instead of letting a tool run without approval.
 

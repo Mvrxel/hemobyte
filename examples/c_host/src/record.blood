@@ -59,6 +59,7 @@ struct Record {
     queue: Vec<Pending> = []                    // Calls that Session.enqueue has not seen yet.
     last_word: Option<Message> = .None          // Why the run ends, whatever the script says.
     ended: bool = false
+    stopping: bool = false                      // Remember even a single true from stop until the VM polls or the host cancels.
     polls: u64 = 0, stopped: u64 = 0            // Of a session's cell: how often the VM asked whether to stop, and at which time it had to.
     stop_at: u64 = 0                            // For a cell that runs again: where to stop.
     broken: bool = false                        // The script got an error that is not in the log, so this cell cannot run again.
@@ -78,7 +79,7 @@ struct Record {
 enum Move { Host, Answer(u64), Release, Differ, Pause }
 
 /// Where a call went.
-priv enum Sent { Queue, Started(u32), Answered(Way, Fate), Ended }
+priv enum Sent { Queue, Started(u32), Answered(Way, Fate), Stopped, Ended }
 
 fn Record.new(c: Config, context: RunContext) -> Record {
     Record {
@@ -90,8 +91,8 @@ fn Record.new(c: Config, context: RunContext) -> Record {
 // Calls
 
 /// One call of the script. Its answer comes from the checkpoint, from the tool or later.
-fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, tool: u32, move args: str) -> hb.Value needs { Desk } fails { hb.Stop } {
-    if r.strict { return r.strict_call(mut vm, c, context, tool, args)? }
+fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, watch: Watch, tool: u32, move args: str) -> hb.Value needs { Desk } fails { hb.Stop } {
+    if r.strict { return r.strict_call(mut vm, c, context, watch, tool, args)? }
     let read = c.rule(tool) & READ != 0
     if context.answer.is_null() {
         // Without a store, the log needs no line for a call that hb_next takes: the ones that it did not take are known.
@@ -101,7 +102,11 @@ fn Record.call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, too
     // A store has the call before the host's function starts to work on it.
     let stored = r.log.stored
     let call = 0u32
-    if stored { call = r.log.call(.Call, tool, read, args); r.log.flush(c, context) }
+    if stored {
+        call = r.log.call(.Call, tool, read, args)
+        r.log.flush(c, context)
+        if r.stopped(context, watch, call) { let (promise, _) = vm.host_pending()?; return promise }
+    }
     let at = if stored { r.log.ask("") } else { r.log.ask(args) }
     let answer = Desk.answer(context, tool, args, c.json_bytes, mut r.log.data)
     if answer is .Some(a) && !(a.kind is .Started) {
@@ -187,6 +192,7 @@ fn Record.take_back(mut r: Record, call: u32) {
 }
 /// The host had a call, but no tool got it.
 fn Record.unsend(mut r: Record, c: Config, context: RunContext, open: Open) needs { Desk } {
+    r.flying -= 1
     if r.plans(open.entry) { return }
     r.parked.push(open)
     r.log.mark(.Queued, open.entry)
@@ -216,7 +222,7 @@ fn Record.clock(mut r: Record, shown: i64, epoch_ms: Option<i64>) -> i64 {
 
 priv fn Record.end(mut r: Record, move message: Message) { r.last_word = .Some(move message); r.ended = true }
 
-priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, tool: u32, args: str) -> hb.Value needs { Desk } fails { hb.Stop } {
+priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: RunContext, watch: Watch, tool: u32, args: str) -> hb.Value needs { Desk } fails { hb.Stop } {
     if r.ended { fail hb.Stop.Halt(.Steps) }
     let name = c.tools[tool.to_u64()].name
     let rule = c.rule(tool)
@@ -231,7 +237,7 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
     let found = r.find(name, args, read)
     // The writes that are left now are the ones that the script may leave out. If it makes one after all, it gets the answer,
     // and no equal call goes out instead.
-    if r.made_left == 0 && !r.exact && found is .Some(i) && !r.old[i].made() && r.made_like(name, args) is .Some(k) { found = .Some(k) }
+    if r.made_left == 0 && !r.exact && found is .Some(i) && !r.old[i].made() && r.made_like(name, args, read) is .Some(k) { found = .Some(k) }
     // A plan lists every write that a later run would send, so it also takes back what a person has approved before.
     if found is .Some(i) && (r.old[i].again || plan && r.old[i].fate == .Waiting) {
         if r.old[i].fate == .Waiting { r.waiting_left -= 1 }
@@ -262,12 +268,11 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
         }
         approved = r.old[i].approved
         // An equal write that was made answers the call if the script does not make that one again.
-        if !approved && (plain || r.exact || r.made_like(name, args) is .None) { return r.wait(mut vm, c, plain, at)? }
+        if !approved && (plain || r.exact || r.made_like(name, args, read) is .None) { return r.wait(mut vm, c, plain, at)? }
     }
     if r.exact && found is .None { r.end(failure("different_call", "${name}(${args[1u64..args.len() - 1]})")); fail hb.Stop.Halt(.Steps) }
-    // A read that waited for a person is a write now, or the other way round. That is another call, and nobody makes the old
-    // one any more.
-    if found is .None && r.waiting_other(name, args, read) is .Some(k) {
+    // With a mark per call the script may still make the one that waited.
+    if found is .None && rule & ASK == 0 && r.waiting_other(name, args, read) is .Some(k) {
         r.waiting_left -= 1
         r.old[k].used = true
         instead = r.old[k].id
@@ -291,8 +296,9 @@ priv fn Record.strict_call(mut r: Record, mut vm: hb.Vm, c: Config, context: Run
         r.live = true
     }
     if ask { r.log.news = true; return r.wait(mut vm, c, plain, at)? }
-    match r.send(at, c, context, tool, hold || approved, false) {
+    match r.send(at, c, context, watch, tool, hold || approved, false) {
         .Ended => fail hb.Stop.Halt(.Steps)
+        .Stopped => { let (promise, _) = vm.host_pending()?; promise }
         .Answered(way, fate) => {
             if way == .Due {
                 let (promise, ticket) = vm.host_pending()?
@@ -322,8 +328,16 @@ fn Record.paused(r: Record, c: Config) -> Message {
     Message { kind: .Paused, data: "" }
 }
 
+/// The store may have stopped the run after it saw the call but before the tool got it.
+priv fn Record.stopped(mut r: Record, context: RunContext, watch: Watch, id: u32) -> bool needs { Desk } {
+    if !watch.stopped() && !Desk.stop(context) { return false }
+    if id != 0 { r.log.mark(.Queued, id) }
+    r.stopping = true
+    true
+}
+
 /// Give a call to the host. `waited` says that the log has it as one that waits, and `held` that its promise does too.
-priv fn Record.send(mut r: Record, at: u32, c: Config, context: RunContext, tool: u32, waited: bool, held: bool) -> Sent needs { Desk } {
+priv fn Record.send(mut r: Record, at: u32, c: Config, context: RunContext, watch: Watch, tool: u32, waited: bool, held: bool) -> Sent needs { Desk } {
     let i = at.to_u64()
     let id = r.calls[i].id
     let plan = r.calls[i].planned
@@ -331,6 +345,7 @@ priv fn Record.send(mut r: Record, at: u32, c: Config, context: RunContext, tool
     if context.answer.is_null() { return .Queue }
     if waited && !plan { r.log.mark(.Sent, id) }
     r.log.flush(c, context)
+    if (r.log.stored || r.log.resumed) && r.stopped(context, watch, if plan { 0u32 } else { id }) { return .Stopped }
     let out = std.bytes.Bytes.new()
     let .Some(a) = Desk.answer(context, tool, r.calls[i].args, c.json_bytes, mut out) else { if !plan { r.log.mark(.Queued, id) }; return .Queue }
     if !plan { r.calls[i].fate = .Sent }
@@ -389,9 +404,7 @@ priv fn push_sorted(mut out: std.bytes.Bytes, n: std.json.DocNode) {
 }
 
 /// The entry of the checkpoint that answers this call: the first equal one that is left. A read has to find the same
-/// writes made and answered as it did then, or its answer may be older than they are. A write never finds a read: neither its
-/// answer nor its approval is for something that changes the world. And a read does not find a write that waits, or its
-/// approval and its answer would count for that write.
+/// writes made and answered as it did then, or its answer may be older than they are.
 /// An approval or a refusal of a read is no answer that can be too old.
 priv fn Record.find(mut r: Record, tool: str, args: str, read: bool) -> Option<u64> {
     if r.old.is_empty() { return .None }
@@ -401,7 +414,7 @@ priv fn Record.find(mut r: Record, tool: str, args: str, read: bool) -> Option<u
         let e = r.old[i.to_u64()]
         if e.used { continue }
         if !r.exact {
-            if e.read != read && (e.read || e.fate == .Waiting) { continue }
+            if e.read != read { continue }
             let answered = e.fate != .Waiting && !(e.decided && e.fate == .Error)
             if e.read && !r.guard && answered && (r.live || !r.same_writes(e)) { continue }
         }
@@ -456,7 +469,8 @@ fn Record.next(mut r: Record) -> Move {
 }
 
 /// The first equal write that was made and that the script has not repeated.
-priv fn Record.made_like(r: Record, tool: str, args: str) -> Option<u64> {
+priv fn Record.made_like(r: Record, tool: str, args: str, read: bool) -> Option<u64> {
+    if read { return .None }
     let .Some(places) = r.places.get_view(call_key(tool, args)) else { return .None }
     for k in 0..places.len() {
         let i = places[k].to_u64()
@@ -467,7 +481,7 @@ priv fn Record.made_like(r: Record, tool: str, args: str) -> Option<u64> {
 /// Give a call that waits the answer of such a write, so that it does not go out.
 priv fn Record.take_made(mut r: Record, h: Held) -> bool {
     let at = h.call.to_u64()
-    let .Some(i) = r.made_like(r.calls[at].tool, r.calls[at].args) else { return false }
+    let .Some(i) = r.made_like(r.calls[at].tool, r.calls[at].args, r.calls[at].read) else { return false }
     r.calls[at].fate = .Queued
     r.due.push(Due { at: r.old[i].answered, call: r.calls.len().to_u32(), ticket: h.ticket })
     r.repeat(i, r.calls[at].id)
@@ -475,11 +489,12 @@ priv fn Record.take_made(mut r: Record, h: Held) -> bool {
 }
 
 /// Send the writes that waited, as many as may be open. The ones for hb_next go into the queue.
-fn Record.release(mut r: Record, c: Config, context: RunContext) needs { Desk } {
+fn Record.release(mut r: Record, c: Config, context: RunContext, watch: Watch) needs { Desk } {
     r.live = true
     let rest: Vec<Held> = []
     for h in std.mem.take(mut r.held) {
         if r.ended { break }
+        if r.stopping { rest.push(h); continue }
         if r.take_made(h) { continue }
         if h.ask {
             r.calls[h.call.to_u64()].fate = .Waiting
@@ -490,8 +505,9 @@ fn Record.release(mut r: Record, c: Config, context: RunContext) needs { Desk } 
         }
         if r.flying >= r.pending && r.flying > 0 { rest.push(h); continue }
         let entry = r.calls[h.call.to_u64()].id
-        match r.send(h.call, c, context, h.tool, true, true) {
+        match r.send(h.call, c, context, watch, h.tool, true, true) {
             .Ended => {}
+            .Stopped => rest.push(h)
             .Answered(.Plain, _) => r.end(failure("tool_answer", "the tool ${c.tools[h.tool.to_u64()].name} answers with Return or Throw, and in a run from a checkpoint that needs \"plain\":true beside its name"))
             // It follows everything in the checkpoint.
             .Answered(_, _) => r.due.push(Due { at: NONE, call: h.call, ticket: h.ticket })
@@ -545,20 +561,18 @@ fn Record.take_due(mut r: Record, i: u64, shown: i64) -> (Due, Option<AnswerKind
     (d, if e.full { .None } else { .Some(kind_of(e.fate, .Later)) }, e.data.clone(), now)
 }
 
-/// What such a run ends with instead of the result or failure of its script.
-fn Record.verdict(mut r: Record, c: Config, context: RunContext, done: bool) -> Option<Message> needs { Desk } {
-    if !r.ended && done {
-        if r.made_left > 0 {
-            let rest: Vec<Held> = []
-            for h in std.mem.take(mut r.held) { if !r.take_made(h) { rest.push(h) } }
-            r.held = move rest
-        }
+/// What such a run ends with instead of the result of its script.
+fn Record.verdict(mut r: Record, c: Config, context: RunContext, watch: Watch) -> Option<Message> needs { Desk } {
+    if r.made_left > 0 {
+        let rest: Vec<Held> = []
+        for h in std.mem.take(mut r.held) { if !r.take_made(h) { rest.push(h) } }
+        r.held = move rest
         if r.made_left > 0 { return .Some(r.different()) }
-        // The script did not await these. No call for hb_next outlives the script.
-        r.pending = NONE
-        r.release(c, context)
-        if !r.ended && r.waiting > 0 { return .Some(r.paused(c)) }
     }
+    // The script did not await these. No call for hb_next outlives the script.
+    if context.answer.is_null() { r.pending = NONE }
+    r.release(c, context, watch)
+    if !r.ended && r.held.is_empty() && r.waiting > 0 { return .Some(r.paused(c)) }
     r.last_word.take()
 }
 
@@ -634,11 +648,20 @@ priv fn push_call(mut out: std.bytes.Bytes, e: Entry) {
 // The log of another run
 
 /// Continue from a log with what the host decided. Fails with a message for the host.
-/// An `exact` run gets every recorded answer in its order, also for reads and failures, and ends with `different_call` if it
+/// An `exact` run gets every answer the cell got in its order, also for reads and failures, and ends with `different_call` if it
 /// makes a call that is not in there.
 fn Record.load(mut r: Record, checkpoint: str, decisions: str, exact: bool = false) fails { Misuse } {
     r.exact = exact
     let run = r.read(checkpoint)?
+    // A tool answered, but the cell stopped before Given. Only a retry gets that answer.
+    if exact {
+        for e in mut run.calls {
+            if e.answered == 0 && (e.fate == .Value || e.fate == .Reason || e.fate == .Error) {
+                e.fate = .Sent
+                e.skip = false
+            }
+        }
+    }
     r.merge(mut run)
     if !decisions.is_empty() {
         let doc = std.json.Doc.parse_bytes(std.bytes.of_str(decisions)) catch { _ => fail Misuse { text: "the decisions are not JSON" } }
@@ -862,12 +885,12 @@ priv fn Entry.stays(e: Entry) -> bool { !e.used && (e.made() || e.approved || e.
 /// wait: a script that comes to one asks again.
 priv fn Record.merge(mut r: Record, mut run: Reader) {
     if run.calls.is_empty() {
-        if run.plan {
-            // Its list of writes is empty.
-            let kept: Vec<Entry> = []
-            for e in move std.mem.take(mut r.old) { if e.fate != .Waiting { kept.push(move e) } }
-            r.old = move kept
+        let kept: Vec<Entry> = []
+        for e in move std.mem.take(mut r.old) {
+            if run.plan && e.fate == .Waiting || !r.guard && e.decided && e.read && e.fate == .Value { continue }
+            kept.push(move e)
         }
+        r.old = move kept
         return
     }
     let list: Vec<Entry> = []
@@ -947,6 +970,8 @@ priv fn Record.asked(r: Record, id: str) -> u64 fails { Misuse } {
 priv fn call_id(e: Entry) -> str {
     let hash = 0x811c_9dc5u32
     for b in std.bytes.of_str(call_key(e.tool, e.args)) { hash = (hash ^ b.to_u32()).wrapping_mul(0x0100_0193) }
+    let mark = if e.read { 1u32 } else { 0u32 }
+    hash = (hash ^ mark).wrapping_mul(0x0100_0193)
     let digits = std.bytes.Bytes.new()
     for i in 0u32..8 { digits.push_str("0123456789abcdef"[(hash >> (28 - 4 * i) & 15).to_u64()..(hash >> (28 - 4 * i) & 15).to_u64() + 1]) }
     "${e.id}-${std.text.from_utf8_lossy(digits.view_of())}"

@@ -218,6 +218,9 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         const box = new Sandbox();
         for (const later of [false, true]) {
             const wrap = f => later ? async () => (await sleep(1), f()) : f;
+            const long = wrap(() => { throw new ToolError('水'.repeat(300)) });
+            same(await new Sandbox({ jsonBytes: 256 }).run('try { await long() } catch (e) { return e.message.length + ":" + e.message.slice(-1) }',
+                { tools: { long }, timeoutMs: 100 }), '85:水');
             const tool = wrap(() => { throw new ToolError('HTTP 404') }), bug = wrap(() => { throw new TypeError('bug') });
             same(await box.run('try { await tool() } catch (e) { return [e instanceof Error, e.message] }', { tools: { tool } }), [true, 'HTTP 404']);
             await fails(box.run('\nawait tool()', { tools: { tool } }), { name: 'ScriptError', message: 'Error: HTTP 404', line: 2 });
@@ -251,6 +254,60 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         same(calls, 2);
         same(await box.run('for (let i = 0; i < 5; i++) await Promise.all([tool(), tool()]); return 1', { tools: { tool } }), 1);
         same(calls, 12);
+    },
+
+    async 'a stop between approved calls leaves the rest for the next run'() {
+        const box = new Sandbox({ pendingCalls: 1 }), script = 'pay(1); pay(2); pay(3); return 7';
+        for (const where of ['store', 'tool', 'before']) {
+            const paid = [], control = new AbortController();
+            const tools = { pay: { approve: true, run(n) {
+                if (where === 'tool' && n === 1) block(50);
+                return paid.push(n);
+            } } };
+            const first = await box.run(script, { tools }).catch(e => e);
+            let checkpoint = first.checkpoint;
+            const store = text => {
+                checkpoint += text;
+                if (where === 'store' && text.includes('"sent","id":2')) control.abort();
+            };
+            const before = where === 'before' ? async () => { await Promise.resolve(); block(50) } : undefined;
+            const stopped = await box.run(script, { tools, checkpoint, approve: first.pending.map(p => p.id), store,
+                before, signal: control.signal, timeoutMs: 30 }).catch(e => e);
+            same([stopped.code, paid], [where === 'store' ? 'aborted' : 'timeout', where === 'before' ? [] : [1]], where);
+            same([await box.run(script, { tools, checkpoint }), paid], [7, [1, 2, 3]], where);
+        }
+    },
+
+    async 'a stop in the last approved call counts too'() {
+        const box = new Sandbox({ pendingCalls: 1 }), script = 'pay(1); pay(2); return 7';
+        for (const code of ['aborted', 'timeout']) {
+            const paid = [], control = new AbortController();
+            const tools = { pay: { approve: true, run(n) {
+                if (n === 2) code === 'aborted' ? control.abort() : block(50);
+                return paid.push(n);
+            } } };
+            const first = await box.run(script, { tools }).catch(e => e);
+            const stopped = await box.run(script, { tools, checkpoint: first.checkpoint, approve: first.pending.map(p => p.id),
+                signal: control.signal, timeoutMs: 30 }).catch(e => e);
+            same([stopped.code, paid], [code, [1, 2]]);
+            same([await box.run(script, { tools, checkpoint: stopped.checkpoint }), paid], [7, [1, 2]]);
+        }
+    },
+
+    async 'an abort or failed hook takes precedence over a pause'() {
+        const box = new Sandbox(), script = 'pay(1); pay(2); return 7';
+        for (const code of ['aborted', 'host', 'paused']) {
+            const control = new AbortController();
+            const tools = { pay: { approve: true, run(n) {
+                if (code === 'aborted') control.abort();
+                if (code === 'paused') block(50);
+                return n;
+            } } };
+            const first = await box.run(script, { tools }).catch(e => e);
+            const stopped = await box.run(script, { tools, checkpoint: first.checkpoint, approve: [first.pending[0].id],
+                signal: control.signal, timeoutMs: 30, after() { if (code === 'host') throw new Error('hook'); } }).catch(e => e);
+            same([stopped.code, stopped.pending, box.pending(stopped.checkpoint)], [code, first.pending.slice(1), first.pending.slice(1)]);
+        }
     },
 
     async 'a signal ends a run with its reason'() {

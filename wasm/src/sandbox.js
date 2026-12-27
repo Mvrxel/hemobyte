@@ -287,7 +287,7 @@ export class Run {
                     this.#retract();
                     break;
                 }
-                if (!this.#arrived.length) await this.#arrival();
+                if (!this.#arrived.length && !this.stopped()) await this.#arrival();
                 if (this.stopped()) this.#stop();
                 for (const settled of this.#arrived.splice(0)) this.#reply(settled);
             }
@@ -395,7 +395,7 @@ export class Run {
         const reply = (...answer) => this.#engine.answer(out, ...answer);
         // Without room for another promise the engine throws into the script, and the tool must not run.
         this.#late ||= this.#asked;
-        if (this.#failure || this.#asked || this.#open >= this.#limits.pendingCalls) return reply(LATER);
+        if (this.stopped() || this.#asked || this.#open >= this.#limits.pendingCalls) return reply(LATER);
         const state = { started: false };
         let read = false;
         try {
@@ -423,6 +423,7 @@ export class Run {
         const tell = answer => { if (after) this.#chain(() => after({ ...call(), ...answer })); };
         const go = () => {
             if (state.over) throw new Error('the run has ended');
+            if (this.stopped()) throw new Pause();
             if (this.#asked) {
                 this.#late = true;
                 throw new Pause();
@@ -535,11 +536,20 @@ export class Run {
         for (;;) {
             // Before hb_next hands out calls that no tool will get.
             if (this.#failure) this.#stop();
-            // The calls that came after the host's wish to suspend stay in the engine.
-            const waits = this.#asked && this.#engine.next(this.#handle, false).kind === CALL;
-            const { kind, name, data, line, column } = waits ? { kind: WAITING } : this.#engine.next(this.#handle);
+            // hb_next can send held calls, whose answers can replace the buffer for the result.
+            // Look without taking a call. A pause has no text, so even this read takes it.
+            let event;
+            if (this.#options.checkpoint || this.#asked || this.stopped()) {
+                const peek = this.#engine.next(this.#handle, false);
+                if (peek.kind === CALL) event = { kind: WAITING };
+                else if (peek.kind === PAUSED || peek.kind === WAITING) event = peek;
+            }
+            const { kind, name, data, line, column } = event ?? this.#engine.next(this.#handle);
             if (kind === DONE) return this.value(data, name);
-            if (kind === PAUSED) throw new ScriptError('paused');
+            if (kind === PAUSED) {
+                if (this.#failure || this.#options.signal?.aborted) this.#stop();
+                throw new ScriptError('paused');
+            }
             if (kind === FAILED) {
                 if (name === 'cancelled') this.#stop();
                 const said = JSON.parse(data), { message, ...facts } = typeof said === 'string' ? { message: said } : said;
@@ -550,7 +560,7 @@ export class Run {
                 throw Object.assign(new ScriptError(name, message, Math.max(line - above, 0), line > above ? column : 0, this.#details()), facts);
             }
             if (kind !== WAITING) throw new Error('the engine lost the run');
-            if (!this.#arrived.length) {
+            if (!this.#arrived.length && !this.stopped()) {
                 if (this.#asked) this.#retract();
                 if ((this.#paused || this.#asked) && !this.#open) throw await this.#pause();
                 await this.#arrival();

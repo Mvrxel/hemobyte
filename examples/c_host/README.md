@@ -22,8 +22,8 @@ Call `blood_thread_enter()` first. Check `blood_last_trap_code()` immediately af
 
 1. `hb_start` takes UTF-8 module source, a JSON input and a JSON array of tool names. It calls the default export with the input. Zero means the host request failed, and no script ran. A guest error yields a handle with a `Failed` message.
 2. `hb_next` copies a UTF-8 name and a JSON payload into caller-owned buffers. Lengths count bytes, without terminators. If either buffer is too short, neither changes and the message stays queued. Pass `(NULL, 0)` for both buffers to query sizes.
-3. `Call` carries a tool name, an argument array and a session-local call ID. Authorize each request in the host. Use `hb_reply` once with that ID, a rejection flag and a JSON value. For a tool that failed, `hb_fail(run, id, text, len)` rejects with an `Error` that has your message, so `catch (e) { e.message }` works. Replies can arrive in any order. `Waiting` means a reply is needed before more work can run.
-4. `Done` carries the result, or `null` if there is none. `Failed` carries a failure code and a JSON string. The next read returns `Closed`. **The end of a run drops the calls that you have not read yet.** After `log(x); return 1` in a script, `hb_next` gives you `Done` and never the call. To see every call, [answer calls at once](#answer-a-call-at-once). `hb_cancel` discards a waiting run and queues `Failed` with code `cancelled`. The host still owns any work it dispatched.
+3. `Call` carries a tool name, an argument array and a session-local call ID. Authorize each request in the host. Use `hb_reply` once with that ID, a rejection flag and a JSON value. For a tool that failed, `hb_fail(run, id, text, len)` rejects with an `Error` that has your message, so `catch (e) { e.message }` works. Both `hb_fail` and a `Fail` from `answer` cut the message at the last whole character within `json_bytes`. Replies can arrive in any order. `Waiting` means a reply is needed before more work can run.
+4. `Done` carries the result, or `null` if there is none. `Failed` carries a failure code and a JSON string. The next read returns `Closed`. **The end of a run drops the calls that you have not read yet.** After `log(x); return 1` in a script, `hb_next` gives you `Done` and never the call. To see every call, [answer calls at once](#answer-a-call-at-once). With `answer`, a run from a checkpoint can still give `Waiting` after the script ends while calls wait for room under `pending_calls`. `hb_cancel` discards a waiting run and queues `Failed` with code `cancelled`. The host still owns any work it dispatched.
 5. `hb_release` drops the session, even while waiting. Stale or wrong-thread handles return `Invalid` from `hb_next`, zeroed limits from `hb_effective_limits` and false from reply, cancellation and release. A process can hold 65,535 handles of runs and prepared programs, over all threads, and a WebAssembly instance 1,023. Then every start returns zero until you release one.
 
 Arguments and results are what `JSON.stringify` writes, and the input and replies are what `JSON.parse` returns. An `undefined` argument becomes `null`, and a `Date` its ISO string. No transfer calls guest code, so [a getter or a `toJSON` method raises a `TypeError`](../../docs/agents.md#data-crosses-as-json) in the script.
@@ -112,7 +112,7 @@ hb_release(session);
 
 **Every name of the top level stays, and a later cell may declare it again.** Any mix of `var`, `let`, `const`, `class` and `function` works, and functions of older cells then see the new value. A `const` is constant only for the cell that declares it: later cells may assign to it. A `let` whose cell failed before it got a value counts as never declared.
 
-**A cell that fails leaves the session usable**, with everything it did until then. Its open calls are dropped at once. A cell that does not fail ends only when all its calls are answered and the reactions have run, so a forgotten `await` still leaves a promise that the next cell can use. If the host cancels a cell that only waits for calls it does not need, the event is `Done` with its value.
+**A cell that fails leaves the session usable**, with everything it did until then. Its open calls are dropped at once. A cell that does not fail ends only when all its calls are answered and the reactions have run, so a forgotten `await` still leaves a promise that the next cell can use. If the host cancels a cell that only waits for calls it does not need, the event is `Done` with its value unless a call still waits for room or approval.
 
 A cell that does not end well takes its waiting callbacks, promise reactions and queued generator requests with it. A promise that lost its only continuation stays pending, and a generator the cell left waiting does not go on. What it passed on through variables and callbacks registered with `FinalizationRegistry` stay.
 
@@ -227,7 +227,7 @@ Use either promises or plain values for a tool, never both. `await` accepts both
 
 `Started` saves the way through `hb_next`: begin the work in the function, and call `hb_reply` or `hb_fail` with your number when it is done. Take a new number from 2^31 to 2^32 − 1 for each call of a run. Count the open ones, because a call above `pending_calls` throws in the script only after your function has returned.
 
-The function runs on the VM's thread, inside `hb_start...` or `hb_reply`, and the script waits for it. Return `Later` for slow work. **Do not call `hb_*` with this run or its program from it, and do not leave it with `longjmp` or a C++ exception.**
+The function runs on the VM's thread and the script waits for it. In a run from a checkpoint even `hb_next` can run the script and call your functions. Return `Later` for slow work. **Do not call `hb_*` with this run or its program from it, and do not leave it with `longjmp` or a C++ exception.**
 
 ## Continue a run from its record
 
@@ -266,7 +266,7 @@ A tool with `"ask":true` lets your `mark` function decide for each call. It retu
 
 **Set `store` to survive a crash of your process.** It gets the record in pieces, and it has each call before you do. Append them to a file, and the file is the checkpoint. Then `hb_checkpoint` has nothing.
 
-**For a dry run, say `"plan":true` beside the names of your tools.** Reads reach you as usual. A write reaches you too, but only for a made-up answer: do not send it. `hb_pending` then lists the writes, and a later run from this checkpoint sends only those that you approve. If a call cannot start after all, call `hb_unsend(run, call)` and end the run. The call then counts as not made.
+**For a dry run, say `"plan":true` beside the names of your tools.** Reads reach you as usual. A write reaches you too, but only for a made-up answer: do not send it. `hb_pending` then lists the writes, and a later run from this checkpoint sends only those that you approve. If a call cannot start after all, `hb_unsend(run, call)` counts it as not made. The script gets no answer. The next `hb_next` can use the place for another call, so end the run only when it says `Waiting` and no call is open.
 
 `hb_reply` and `hb_fail` also accept one answer for each open call after the end of the script, so that the record knows about a write that was still on its way. `pending_calls` counts the calls that you have, not the ones that wait for a person. The seed and the clock come from the checkpoint. `checkpoint_bytes` in the profile bounds the record, 8 MiB by default.
 
@@ -281,7 +281,7 @@ static void write(uint8_t *host, uint32_t stream, const uint8_t *text, size_t le
 hbc_RunContext context = {.seed = 42, .answer = answer, .write = write, .stop = stop, .host = (uint8_t *)&task};
 ```
 
-Limit what you keep: a script can print until its steps run out. Nobody asks `stop` while a run waits for a reply, so check the deadline in your own loop too, and call `hb_cancel`. The rules for `answer` hold for both functions.
+Limit what you keep: a script can print until its steps run out. Nobody asks `stop` while a script waits for a reply, so check the deadline in your own loop too, and call `hb_cancel`. Once the script has ended and calls still wait for room, `hb_next` asks it each time. The rules for `answer` hold for both functions.
 
 ## Choose your own budgets
 

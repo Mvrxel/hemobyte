@@ -171,7 +171,7 @@ await sandbox.names('const user = await find(input.id); if (user.age > Math.PI) 
 
 ```js
 const plan = await sandbox.plan(script, { input, tools });
-// plan.writes: [{ id: '2-5d1c07ab', tool: 'refund', args: [{ id: 17, cents: 500 }], reason: 'approval' }]
+// plan.writes: [{ id: '2-6c9cecec', tool: 'refund', args: [{ id: 17, cents: 500 }], reason: 'approval' }]
 if (await askPerson(plan.writes)) {
     await sandbox.run(script, { input, tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) });
 }
@@ -199,7 +199,7 @@ await sandbox.run(script, {
 });
 ```
 
-`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run**, and the script can catch the error. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
+`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run**, and the script can catch the error. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. If the script did not await a call and its tool still runs at the end, `after` comes later, and nobody hears of its errors. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
 
 Any other exception in a hook ends the run with the code `host`. The record stays right: after a failed `before` the call counts as not made, and after a failed `after` as made.
 
@@ -263,7 +263,7 @@ session.close();
 
 A cell that does not end well takes its waiting callbacks, promise reactions and queued generator requests with it. A promise that lost its only continuation stays pending, and a generator the cell left waiting does not go on. What it passed on through variables and callbacks registered with `FinalizationRegistry` stay.
 
-A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value.
+A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value unless a call still waits for room or approval.
 
 One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed`, `store` and `suspend`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
 

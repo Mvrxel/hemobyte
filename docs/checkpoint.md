@@ -19,9 +19,11 @@ There is nothing to switch on. The [npm package](../wasm/README.md#fix-a-script-
 | A call that waits for a person | waits again, or goes out once it is approved. The script may change it or drop it |
 | A read | returns its recorded answer, if the script made the same writes before it and had the same ones answered. Otherwise it goes out again |
 
+A read and a write never take each other's answers or approvals. If you change the mark of a made write to a read, the run ends with `different_write` unless you name the write in `skip`.
+
 **What a person said about a read outlives the run in which they said it.** An approval or a refusal holds until a script makes that call. A value from `answers` counts only for the attempt that it was given to, because a later one may come to the read after other writes. If that attempt ends before the read, the person is asked again. If a tool that waits changes from read to write or back, the call is another one: it gets a new id and needs its own approval.
 
-Two calls are the same if the tool and the arguments are equal. The order of the members in an object does not matter. The second of two equal calls gets the second answer.
+Two calls are the same if the tool, arguments and mark (read or write) are equal. The order of the members in an object does not matter. The second of two equal calls gets the second answer.
 
 **A failed call keeps its error if a made or waiting write was called after the error arrived.** The script may have made that write because of the error, so it has to see it again.
 
@@ -90,7 +92,9 @@ There is no state while a script runs, for a call whose tool gives a plain value
 
 **Throw a `ToolError`, or answer with `hb_fail` or a rejection, only if nothing happened.** The record then says that the write was not made, and the next run sends it again. If a request timed out and the payment may have gone through, let another exception out, or do not answer in C. The write then counts as unknown, and the host is asked.
 
-**Throw a `Pause` in the npm package if a call has done nothing and has no answer yet.** The run then ends as `paused`, and the call counts as not made. The next run sends it, without a question to the host. In C, call `hb_unsend` for each such call and release the run.
+**Throw a `Pause` in the npm package if a call has done nothing and has no answer yet.** If the script needs the answer, the run ends as `paused`, and the call counts as not made. The next run sends it, without a question to the host. A script that did not await the call can still finish. In C, call `hb_unsend` for each such call, and end the run if the script waits for it.
+
+**A run that pauses for a person can leave an approved call for the next one**, if the script did not await that call and its `before` or `store` was not done yet. The approval stays.
 
 **Keep the checkpoint where only the host can write.** Whoever edits it can forge answers and approvals. It holds every argument and answer of the run, so protect it like that data, and do not show it to the model.
 
@@ -98,7 +102,7 @@ There is no state while a script runs, for a call whose tool gives a plain value
 
 Give a payment its own key against doubles too, if the service has one: `Math.random()` repeats, so a key that the script makes stays the same.
 
-An id names a call by its place and its content, such as `3-09b840c0`. An id from another checkpoint is refused, unless it means the same call. Read `pending` again after each run instead of keeping old ids: a call that waited can turn out to be a write that was already made. It then gets the recorded answer, and its id is gone. If the script makes the same call once more, the person is asked under a new id.
+An id names a call by its place, tool, arguments and whether it is a read or a write. An id from another checkpoint is refused, unless it means the same call. Read `pending` again after each run instead of keeping old ids: a call that waited can turn out to be a write that was already made. It then gets the recorded answer, and its id is gone. If the script makes the same call once more, the person is asked under a new id.
 
 ## Limits
 
