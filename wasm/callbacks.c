@@ -20,7 +20,17 @@ FROM_HOST("now") double now(uint32_t host);
 FROM_HOST("zoneOffset") double zone_offset(uint32_t host, double epoch_ms);
 FROM_HOST("pause") int pause_vm(uint32_t host);
 
+// One Vm per module instance. Only the failing callback has to cross back into the module.
+static int failed;
+__attribute__((export_name("hb_callback_failed"))) void callback_failed(void) { failed = 1; }
+static int take_failure(uint32_t host) {
+    (void)host;
+    int result = failed;
+    failed = 0;
+    return result;
+}
+
 __attribute__((export_name("hb_callback"))) void *callback(int which) {
-    static void *const all[] = {(void *)answer, (void *)write_line, (void *)stop, (void *)mark, (void *)store, (void *)call, (void *)now, (void *)zone_offset, (void *)pause_vm};
+    static void *const all[] = {(void *)answer, (void *)write_line, (void *)stop, (void *)mark, (void *)store, (void *)call, (void *)now, (void *)zone_offset, (void *)pause_vm, (void *)take_failure};
     return all[which];
 }

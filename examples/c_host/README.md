@@ -385,13 +385,20 @@ hb_vm_free(vm);
 
 `hb_vm_do` performs one operation: evaluate a script, get or set a property, call or construct, make a function of the host, run queued jobs, settle a promise. [vm.blood](src/vm.blood) lists them, and [wire.blood](src/wire.blood) has the format of their values. A function of the host runs while the script waits. It gets `again`, which does what `hb_vm_do` does at other times. [vm.js](../../wasm/src/vm.js) wraps all this for JavaScript, and `bare_vm` in [test.c](test.c) shows it in C.
 
-Return `Started` from `call` to answer later, or return true from `pause` at each poll until the script can pause. In a bare VM `Started` needs neither a call number nor a buffer. `hb_vm_do` returns `Parked` with the text `answer` or `pause`. While the script stands still, EVAL, GET, SET, CALL, NEW, JOBS and SETTLE return the same without running. Nothing adds steps.
+If `write` for console output, `now`, `zone_offset` or `pause` fails, set a flag and return normally. Have `hbc_VmHost.failed` take the flag and return true to stop the script there. A host function cannot start or drop a cell or use KEEP through `again`.
+
+Return `Started` from `call` to answer later, or return true from `pause` at each poll until the script can pause. In a bare VM `Started` needs neither a call number nor a buffer. `hb_vm_do` returns `Parked` with the text `answer` or `pause`. While the script stands still, EVAL, EVAL_CELL, GET, SET, CALL, NEW, JOBS and SETTLE return the same without running. Nothing adds steps.
 
 | Operation | What it does |
 |---|---|
+| 17 UNHANDLED | Up to 100 pairs of cell number and rejection reason, oldest first. The number is 0 outside a cell or after reuse |
 | 18 GO | For an answer, asks `call` with the given `id` and no arguments. Goes on with the script, call or single job. Can return `Parked` again. An `id` above 2^32 − 1 leaves the script `Parked` |
 | 19 GIVE_UP | Ends the waiting script like `stop`, without running `finally` |
 | 20 MAY_WAIT | A boolean, then `answer` or `pause` if the script stands still. Ask with `again(vm, 20, 0, BYTES(""))` before starting work: if false, `Started` gives the script a `TypeError` |
+| 21 EVAL_CELL | Source, name, then pairs of binding name and value. Names and source are UTF-8 blocks without tags. Returns the cell number and promise, or `Parked` with the waiting text and number. Then GO gives the promise. Refused inside a host function |
+| 22 DROP_CELL | Give up the waiting cell with number `id`. Its promise stays pending |
+| 23 CELL | The cell whose code runs or stands still, or 0 outside a cell. Also available from `stop` and `pause` |
+| 24 CELLS | The numbers of cells whose promises still wait |
 
 `again` needs a non-null data pointer even for zero bytes. `BYTES` is the macro in [test.c](test.c).
 

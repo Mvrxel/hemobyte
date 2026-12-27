@@ -401,7 +401,7 @@ while (vm.runJobs(1000)) if (stopped()) break;
 result.outcome();                                               // { state: 'fulfilled', value: 42 }
 ```
 
-**`vm.unhandled()` returns the reasons of unhandled rejections**, oldest first and at most 100, as values like `outcome().value`. Large reasons come in smaller batches, so call until you get an empty array. It runs no jobs or script. Each reason it returns counts as handled. A later `catch` still runs. If memory runs out, the call throws and the first reason it could not write and those after it stay for the next call.
+**`vm.unhandled()` returns unhandled rejections as `{ reason, cell }`**, oldest first and at most 100. `reason` is a value like `outcome().value`. `cell` is 0 outside a cell or after its number was reused. Large reasons come in smaller batches, so call until you get an empty array. It runs no jobs or script. Each reason it returns counts as handled. A later `catch` still runs. If memory runs out, the call throws and the first reason it could not write and those after it stay for the next call.
 
 **Primitive values cross as they are, and everything else stays inside behind a `Ref`.** A `Ref` has `get`, `set`, `call` and `construct`. `json()` copies plain data and `bytes()` a typed array. An object that you pass in is copied as JSON, a `Uint8Array` as bytes.
 
@@ -433,7 +433,7 @@ Ask `vm.mayWait` **before** starting work. In a callback of `map`, for example, 
 
 Check `vm.waiting` after `eval`, `call`, `runJobs` and `goOn`. They return `undefined` when the script stands still. `goOn` returns the result of the script or call, or finishes just the interrupted job: call `runJobs` again for the rest. `vm.giveUp()` stops the script like `interrupt`, without running `finally`.
 
-While the script stands still you can save it, collect garbage and keep using your `Ref`s, but not run script code. `eval`, `get`, `set`, `call`, `construct`, `runJobs` and settling a promise throw until `goOn` or `giveUp`. `Vm.load` restores `waiting` and the steps left.
+While the script stands still you can save it, collect garbage and keep using your `Ref`s, but not run script code. `eval`, `evalCell`, `get`, `set`, `call`, `construct`, `runJobs` and settling a promise throw until `goOn` or `giveUp`. `Vm.load` restores `waiting` and the steps left.
 
 **`save()` gives the whole VM as bytes, and `Vm.load` goes on with it**, also in another process with the same version of hemobyte. Name the `Ref`s that you want back. Your functions do not travel, so `functions` returns each of them by its name:
 
@@ -469,6 +469,25 @@ const load = file => new WebAssembly.Module(readFileSync(file));
 let second;
 const vm = new Vm({ module: load(engine), intl: () => second ??= load(tables) });
 ```
+
+## Several cells in one Vm
+
+A cell is a strict script with `await` and `return` whose top-level names stay. While it waits, another cell can use those names but not declare them again. Only the cell and the functions it makes see its `bindings`.
+
+```js
+const vm = new Vm(), gate = vm.deferred();
+const a = vm.evalCell('let total = 0; await start; total += 2', { bindings: { start: gate.promise } });
+const b = vm.evalCell('await start; total += 40', { bindings: { start: gate.promise } });
+vm.cells;                       // [1, 2]
+gate.resolve();
+vm.runJobs();
+a.promise.outcome().value;      // 2
+b.promise.outcome().value;      // 42
+```
+
+All cells share memory and one queue of jobs. Steps are per operation. A halt ends only the cell whose code was running. Outside a cell it ends the work of all code without a cell and leaves the cells alone. `vm.currentCell` gives its number, or 0 outside a cell. `vm.dropCell(a.cell)` gives up a waiting cell and leaves its promise pending. A new cell can reuse the number.
+
+If the script stands still, `evalCell` gives the number but `promise` is `undefined`. The last `goOn` returns the promise. You cannot start a cell while a script stands still, or start or drop one inside a host function.
 
 ## Names from browsers and Node
 

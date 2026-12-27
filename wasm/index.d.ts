@@ -309,15 +309,26 @@ export class Vm {
     readonly global: Ref;
     /** Runs a script and returns its completion value, as an indirect `eval` would. Does not run the jobs of promises. Returns `undefined` when `waiting` is set. */
     eval<T extends VmValue = VmValue>(source: string, name?: string): T;
+    /**
+     * Starts a strict script with `await` and `return`. Its top-level names stay. Only this cell and the functions it
+     * makes see its `bindings`. If the script stands still, `promise` is undefined and the last `goOn` returns it.
+     */
+    evalCell(source: string, options?: { name?: string; bindings?: Record<string, unknown> }): { cell: number; promise: Ref | undefined };
+    /** Give up this cell and its waiting work. Its promise stays pending. Like `evalCell`, refused inside a host function. */
+    dropCell(cell: number): void;
+    /** The cell whose code runs or stands still, or 0 outside a cell. */
+    readonly currentCell: number;
+    /** Numbers of cells whose promises still wait. A later cell can reuse a number. */
+    readonly cells: number[];
     /** Return this from a host function to answer later. If `mayWait` is false, the script gets a `TypeError` instead. */
     wait(): symbol;
     /** Whether this host function can wait. Ask before starting work. False outside a host function. */
     readonly mayWait: boolean;
-    /** While set, `eval`, `call`, `runJobs` or `goOn` has returned `undefined` and the script stands still. `save` and `load` keep it so. */
+    /** While set, the script stands still. `eval`, `call`, `runJobs` and `goOn` return `undefined`, as does the `promise` field of `evalCell`. `save` and `load` keep it so. */
     readonly waiting: 'answer' | 'pause' | undefined;
     /**
      * Go on with the steps left. After a pause, pass nothing. For an answer, pass a function whose result or exception
-     * goes to the script. Returns the result of `eval` or `call`. For `runJobs`, finishes just that job. Check `waiting` again.
+     * goes to the script. Returns the result of `eval` or `call`, or the promise of `evalCell`. For `runJobs`, finishes just that job. Check `waiting` again.
      */
     goOn(answer?: () => unknown): VmValue;
     /** Stop the waiting script as `interrupt` would, without running `catch` or `finally`. */
@@ -339,9 +350,9 @@ export class Vm {
     runJobs(most?: number): boolean | undefined;
     /**
      * Takes up to 100 unhandled rejection reasons, oldest first. Large reasons come in smaller batches, so call until
-     * you get an empty array. Runs no jobs or script. A later catch still runs.
+     * you get an empty array. `cell` is 0 outside a cell or after its number was reused. Runs no jobs or script. A later catch still runs.
      */
-    unhandled(): VmValue[];
+    unhandled(): { reason: VmValue; cell: number }[];
     /** Collects garbage and returns how many bytes the values of the VM take. */
     collect(): number;
     /**

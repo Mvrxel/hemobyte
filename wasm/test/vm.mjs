@@ -4,6 +4,189 @@ import { fails, same } from './check.mjs';
 const broken = (work, expected, what) => fails((async () => work())(), expected, what);
 
 export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
+    async 'vm: a failed callback drops work queued before it, also after goOn'() {
+        for (const hook of ['log', 'now', 'zoneOffset', 'interrupt', 'pause']) {
+            let active = false;
+            const fail = () => { if (active) throw Error('boom'); return 0; };
+            const vm = new Vm({ intl: false, steps: 100000, [hook === 'zoneOffset' ? 'now' : hook]: fail });
+            // The zone normally comes from Intl. Use the same guarded callback as the clock to inject a failure.
+            if (hook === 'zoneOffset') vm.zoneOffset = () => vm.now();
+            vm.global.set('arm', vm.hostFunction('arm', () => { active = true; }));
+            vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+            vm.eval('let x = 0');
+            const call = { log: 'console.log(1)', now: 'Date.now()', zoneOffset: 'new Date(0).getTimezoneOffset()' }[hook] ?? 'while(true){}';
+            for (const wait of [false, true]) {
+                const run = () => vm.eval(`Promise.resolve().then(() => x=42); ${wait ? 'ask();' : ''} arm(); ${call}; x++`);
+                if (wait) run();
+                await broken(wait ? () => vm.goOn(() => 1) : run, { message: 'boom' });
+                active = false;
+                vm.runJobs();
+                same(vm.eval('x'), 0);
+            }
+        }
+    },
+
+    async 'vm: stopping work outside cells leaves their jobs, waits and rejections alone'() {
+        for (const why of ['log', 'interrupt', 'steps', 'giveUp', 'job', 'call', 'getter']) {
+            let active = false;
+            const vm = new Vm({ intl: false, steps: 5000, log() { throw Error('boom'); }, interrupt: () => active && why === 'interrupt' });
+            const gate = vm.deferred(), loop = vm.eval('let x=0; () => { while(true){} }');
+            vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+            if (why === 'job') vm.eval('Promise.resolve().then(() => console.log(1))');
+            const a = vm.evalCell('Promise.reject(9); await 0; 7');
+            const b = vm.evalCell('await gate; 8', { bindings: { gate: gate.promise } });
+            const c = vm.evalCell('let ia=new Int32Array(new SharedArrayBuffer(4)); await Atomics.waitAsync(ia,0,0).value; 9');
+            vm.eval('Promise.reject(2); Promise.resolve().then(() => x=42)');
+            active = true;
+            if (why === 'giveUp') { vm.eval('ask()'); vm.giveUp(); }
+            else {
+                const run = () => {
+                    if (why === 'job') return vm.runJobs();
+                    if (why === 'call') return loop.call(null);
+                    if (why === 'getter') return vm.eval('throw { get message() { while(true){} } }');
+                    return vm.eval(why === 'steps' ? 'while(true){}' : 'console.log(1)');
+                };
+                await broken(run, why === 'log' || why === 'job' ? { message: 'boom' } : { name: 'StopError' });
+            }
+            active = false;
+            gate.resolve();
+            same(vm.eval('Atomics.notify(ia,0)'), 1);
+            vm.runJobs();
+            same([a, b, c].map(t => t.promise.outcome().value), [7, 8, 9]);
+            same([vm.cells, vm.eval('x'), vm.unhandled()], [[], 0, [{ reason: 9, cell: a.cell }]]);
+        }
+    },
+
+    async 'vm: a failed host callback stops the cell there, even in a job of a settled cell'() {
+        for (const hook of ['log', 'now', 'interrupt', 'pause']) {
+            let fail = false;
+            const vm = new Vm({ intl: false, [hook]() { if (fail) throw Error('boom'); return 0; } });
+            const gate = vm.deferred(), bindings = { gate: gate.promise };
+            vm.eval('let x = 0');
+            const other = vm.evalCell('await gate; 7', { bindings });
+            const call = hook === 'log' ? 'console.log(1)' : 'Date.now()';
+            for (const prefix of ['', 'await 0;']) {
+                const run = () => vm.evalCell(`${prefix} ${call}; x++; await gate; x = 42`, { bindings });
+                if (prefix) run();
+                fail = true;
+                await broken(prefix ? () => vm.runJobs() : run, { message: 'boom' });
+                fail = false;
+                same([vm.cells, vm.eval('x')], [[other.cell], 0]);
+            }
+            const settled = vm.evalCell(`Promise.resolve().then(() => { ${call}; x++ }); gate.then(() => x++); 9`, { bindings });
+            same(settled.promise.outcome().value, 9);
+            fail = true;
+            await broken(() => vm.runJobs(), { message: 'boom' });
+            fail = false;
+            gate.resolve(1);
+            vm.runJobs();
+            same([vm.eval('x'), other.promise.outcome().value], [0, 7]);
+        }
+    },
+
+    async 'vm: a failed callback stops eval, a nested eval and goOn'() {
+        const vm = new Vm({ log() { throw Error('boom'); } });
+        vm.eval('let x = 0');
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        vm.global.set('inner', vm.hostFunction('inner', () => { try { vm.eval('console.log(1); x++'); } catch {} }));
+        await broken(() => vm.eval('console.log(1); x++'), { message: 'boom' });
+        await broken(() => vm.evalCell('inner(); x++'), { message: 'boom' });
+        vm.evalCell('ask(); console.log(1); x++');
+        await broken(() => vm.goOn(() => 1), { message: 'boom' });
+        same([vm.cells, vm.eval('x')], [[], 0]);
+    },
+
+    async 'vm: a cell can spend the last byte and still return its promise'() {
+        for (const wait of [false, true]) {
+            const vm = new Vm({ intl: false, memoryBytes: 500000 });
+            if (wait) vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+            const cell = vm.evalCell(`${wait ? 'ask();' : ''} globalThis.x = 1; Promise.resolve().then(() => x = 2); { let a = []; for (;;) a.push({}); }`);
+            const promise = wait ? vm.goOn(() => 1) : cell.promise;
+            vm.collect();
+            same([cell.cell, promise.outcome().state, vm.global.get('x')], [1, 'rejected', 1]);
+            vm.runJobs();
+            same(vm.global.get('x'), 2);
+        }
+    },
+
+    async 'vm: a host function cannot drop a cell'() {
+        const vm = new Vm();
+        vm.global.set('drop', vm.hostFunction('drop', () => vm.dropCell(1)));
+        const a = vm.evalCell('await 0; 7');
+        await broken(() => vm.eval('drop()'), { message: 'this operation cannot run in a host function' });
+        vm.runJobs();
+        same(a.promise.outcome().value, 7);
+    },
+
+    async 'vm: two cells wait together, with shared names and private bindings, also after load'() {
+        const vm = new Vm(), gate = vm.deferred();
+        const a = vm.evalCell('let n = 1; await ready; n += amount; label + n', { bindings: { ready: gate.promise, amount: 2, label: 'a' } });
+        vm.eval(`Object.defineProperty(SyntaxError.prototype, 'stack', { get() { n++; } })`);
+        await broken(() => vm.evalCell('n++; let n', { name: 'bad.js' }), { name: 'SyntaxError', message: /still running/, stack: /bad\.js:1:10/ });
+        same([vm.cells, vm.eval('n'), vm.currentCell], [[1], 1, 0]);
+        const b = vm.evalCell('await ready; n += amount; label + n', { bindings: { ready: gate.promise, amount: 4, label: 'b' } });
+        same([a.cell, b.cell, vm.cells], [1, 2, [1, 2]]);
+        const { vm: next, refs } = Vm.load(vm.save({ a: a.promise, b: b.promise, ready: gate.promise }));
+        same(next.cells, [1, 2]);
+        next.deferred(refs.ready).resolve();
+        next.runJobs();
+        same([refs.a.outcome().value, refs.b.outcome().value, next.cells, next.eval('typeof amount')], ['a3', 'b7', [], 'undefined']);
+        vm.dropCell(a.cell);
+        gate.resolve();
+        vm.runJobs();
+        same([a.promise.outcome().state, b.promise.outcome().value, vm.evalCell('let n = 7; n').cell], ['pending', 'b5', 1]);
+    },
+
+    async 'vm: calls, polls and unhandled rejections know the cell of a job'() {
+        const stops = [], pauses = [], seen = [];
+        const vm = new Vm({ interrupt: () => stops.push(vm.currentCell), pause: () => pauses.push(vm.currentCell) });
+        vm.global.set('who', vm.hostFunction('who', () => {
+            seen.push(vm.currentCell);
+            try { vm.evalCell('1'); } catch (e) { return e.message; }
+        }));
+        vm.evalCell('await 0; Promise.reject(11); who()');
+        const b = vm.evalCell('await 0; Promise.reject(22); who()');
+        stops.length = pauses.length = 0;
+        vm.runJobs();
+        same([seen, [...new Set(stops)], [...new Set(pauses)]], [[1, 2], [1, 2], [1, 2]]);
+        same(b.promise.outcome().value, 'this operation cannot run in a host function');
+        same(vm.unhandled(), [{ reason: 11, cell: 1 }, { reason: 22, cell: 2 }]);
+    },
+
+    async 'vm: a standing cell returns its promise on goOn or gives up alone'() {
+        const vm = new Vm();
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        const a = vm.evalCell('await 0; 3'), b = vm.evalCell('ask() + 40');
+        same([b.cell, b.promise, vm.currentCell, vm.waiting], [2, undefined, 2, 'answer']);
+        await broken(() => vm.evalCell('0'), { message: /evalCell: the script stands still/ });
+        const { vm: next } = Vm.load(vm.save());
+        next.dropCell(1);
+        same([next.waiting, next.currentCell, next.cells], ['answer', 2, [2]]);
+        same(next.goOn(() => next.currentCell).outcome(), { state: 'fulfilled', value: 42 });
+        vm.dropCell(2);
+        same([vm.waiting, vm.currentCell, vm.cells], [undefined, 0, [1]]);
+        vm.runJobs();
+        same(a.promise.outcome().value, 3);
+    },
+
+    async 'vm: a halt in one cell leaves the other ready to go on'() {
+        for (const [source, interrupt] of [['while (true) {}', false], ['await 0; while (true) {}', false], ['await 0; 1', true]]) {
+            let stop = false;
+            const vm = new Vm({ steps: 2000, interrupt: () => stop && vm.currentCell === 2 });
+            const a = vm.evalCell('let wake; await new Promise(r => wake = r); 3');
+            await broken(() => {
+                vm.evalCell(source);
+                stop = interrupt;
+                if (interrupt) vm.eval('wake()'); // A job behind the one that stops must stay queued.
+                vm.runJobs();
+            }, { name: 'StopError' });
+            same(vm.cells, [1]);
+            if (!interrupt) vm.eval('wake()');
+            vm.runJobs();
+            same(a.promise.outcome().value, 3);
+        }
+    },
+
     async 'vm: a host function can answer later, also in a second VM'() {
         const vm = new Vm(), seen = [], point = vm.eval('({ x: 40 })');
         let later = false;
@@ -247,23 +430,23 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
             Promise.reject(error);
             late.catch(() => ran++)`);
         const reasons = vm.unhandled();
-        same([reasons.length, reasons[0], reasons[1] instanceof Ref, vm.eval('ran')], [2, 42, true, 0]);
-        same(vm.eval('e => e === error').call(undefined, reasons[1]), true);
+        same([reasons.length, reasons[0], reasons[1].reason instanceof Ref, vm.eval('ran')], [2, { reason: 42, cell: 0 }, true, 0]);
+        same(vm.eval('e => e === error').call(undefined, reasons[1].reason), true);
         same(vm.unhandled(), []);
         vm.eval('first.catch(n => ran += n)');
         vm.runJobs();
         same(vm.eval('ran'), 43);
-        vm.global.set('take', vm.hostFunction('take', () => vm.unhandled()[0]));
+        vm.global.set('take', vm.hostFunction('take', () => vm.unhandled()[0].reason));
         same(vm.eval('Promise.reject("inside"); take()'), 'inside');
     },
 
     async 'vm: unhandled takes a hundred at a time and saves the rest'() {
         const vm = new Vm();
         vm.eval('for (let i = 0; i < 103; i++) Promise.reject(i)');
-        same(vm.unhandled(), Array.from({ length: 100 }, (_, i) => i));
+        same(vm.unhandled(), Array.from({ length: 100 }, (_, reason) => ({ reason, cell: 0 })));
         const { vm: next } = Vm.load(vm.save());
         next.collect();
-        same(next.unhandled(), [100, 101, 102]);
+        same(next.unhandled(), [100, 101, 102].map(reason => ({ reason, cell: 0 })));
         same(next.unhandled(), []);
         next.eval(`const s = 'x'.repeat(100000), rope = s + s;
             for (let i = 0; i < 13; i++) Promise.reject(rope)`);
@@ -282,7 +465,7 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
 
     async 'vm: reading rejected strings in a host function leaves the script its memory'() {
         const vm = new Vm({ memoryBytes: 500000 });
-        vm.global.set('take', vm.hostFunction('take', () => vm.unhandled().map(s => s.length).join()));
+        vm.global.set('take', vm.hostFunction('take', () => vm.unhandled().map(r => r.reason.length).join()));
         same(vm.eval(`const s = 'x'.repeat(35000), kept = [];
             for (let i = 0; i < 5; i++) kept.push(Promise.reject((s+s)+(s+s)));
             const lengths = take(); new ArrayBuffer(50000); lengths`), '140000,140000,140000,140000,140000');
@@ -305,7 +488,7 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         await broken(() => vm.unhandled(), { name: 'Error', message: 'out of memory' });
         same(vm.collect() < before - 90000, true);
         same(vm.eval('ran'), 0);
-        const rest = vm.unhandled();
+        const rest = vm.unhandled().map(r => r.reason);
         same([rest.length, rest[0].get('n'), rest[1], rest[2]?.get('n')], [3, 1, 2, 3]);
     },
 
