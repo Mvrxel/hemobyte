@@ -27,13 +27,14 @@ priv fn bigint_convert(mut vm: Vm, v: Value, numbers: bool) -> Value needs { hb.
     if p.is_big() { return p }
     let x = if p == TRUE { std.bigint.BigInt.one() }
         else if p == FALSE { std.bigint.BigInt.zero() }
-        else if p.is_str() || (numbers && p.is_num()) {
-            if p.is_str() { vm.poll_steps(big_parse_steps(vm.text(p)))? }
-            try { if p.is_str() { big_parse(vm.text(p))? } else { big_from_num(p.as_num())? } } catch {
-                std.Malformed { .. } => fail vm.error(.Syntax, "invalid bigint literal")
-                e => fail vm.error(.Range, e.message())
+        else if p.is_str() {
+            vm.parse_big(p) catch {
+                BigInput.Invalid => fail vm.error(.Syntax, "invalid bigint literal")
+                BigInput.TooLarge => fail vm.big_failure(BigError.TooLarge)
+                _ => ?
             }
         }
+        else if numbers && p.is_num() { big_from_num(p.as_num()) catch { e => fail vm.big_failure(e) } }
         else { fail vm.error(.Type, if numbers { "cannot convert to BigInt" } else { "cannot convert to bigint" }) }
     vm.new_big(move x)?
 }
@@ -43,6 +44,10 @@ priv fn bigint_wrap(mut vm: Vm, bits: Value, v: Value, signed: bool) -> Value ne
     if n < 0.0 || n > 9007199254740991.0 { fail vm.error(.Range, "invalid array index") }
     let x = vm.to_bigint(v)?
     if !x.is_long() && Wide.wrap(vm.heap.wide(x), n.to_u64(), signed) is .Some(w) { return vm.heap.add_wide(w) catch { _ => fail vm.full() } }
+    let words = vm.heap.big_words(x)
+    let width = (n.to_u64() + 63) / 64
+    let expanding = !signed && (if x.is_long() { vm.heap.bigs[x.id().to_u64()].is_neg() } else { vm.heap.wide(x).s != 0 })
+    vm.big_scratch(std.num.max(words, if expanding && width <= BIG_MAX_LIMBS { width } else { 0 }) * 64)?
     let r = try { big_wrap(vm.heap.big(x), n.to_u64(), signed)? } catch { e => fail vm.error(.Range, e.message()) }
     vm.new_big(move r)?
 }
@@ -59,8 +64,7 @@ priv fn bigint_text(mut vm: Vm, this: Value, radix: Value) -> Value needs { hb.H
     let x = bigint_this(mut vm, this)?
     let n = if radix == UNDEF { 10.0 } else { vm.to_integer(radix)? }
     if n < 2.0 || n > 36.0 { fail vm.error(.Range, "radix must be between 2 and 36") }
-    vm.poll_steps(vm.heap.big_text_steps(x, n.to_u32()))?
-    let t = try { big_to_text(vm.heap.big(x), n.to_u32())? } catch { e => fail vm.error(.Range, e.message()) }
+    let t = vm.big_text(x, n.to_u32())?
     vm.new_text(move t)?
 }
 
@@ -75,6 +79,7 @@ pub fn bigint_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fa
         3 => bigint_text(mut vm, c.this, vm.arg(c, 0))?
         4 => {
             let x = bigint_this(mut vm, c.this)?
+            vm.check_big_intl(x)?
             Host.intl(mut vm, BIGINT_ID | 4, Call { this: x, ..c })?
         }
         5 => bigint_this(mut vm, c.this)?

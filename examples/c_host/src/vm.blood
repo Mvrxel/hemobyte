@@ -53,7 +53,9 @@ fn VmHost.context(h: VmHost) -> RunContext { RunContext { seed: h.seed, write: h
 /// What a function of the host gives to the script.
 fn call_out(mut vm: hb.Vm, host: VmHost, id: u32, call: Option<hb.Call>) -> hb.Value needs { Desk } fails { hb.Stop } {
     let args = std.bytes.Bytes.new()
-    if call is .Some(c) { for i in 0u32..c.argc { write_value(mut vm, vm.arg(c, i), mut args)? } }
+    if call is .Some(c) {
+        for i in 0u32..c.argc { write_checked(mut vm, vm.arg(c, i), mut args, std.u64.MAX) { Desk.stop(host.context()) }? }
+    }
     let data: Vec<u8> = []
     // The host has its frames on the same stack. With those of wasm/src/vm.js, the way out and back takes that of six native calls.
     vm.depth += 4u32
@@ -63,8 +65,11 @@ fn call_out(mut vm: hb.Vm, host: VmHost, id: u32, call: Option<hb.Call>) -> hb.V
     if data.is_empty() && kind is .Return | .Throw { fail hb.Stop.Halt(.Internal) }
     let r = Cursor {}
     match kind {
-        .Return => read_value(mut vm, data, mut r)?
-        .Throw => { let v = read_value(mut vm, data, mut r)?; fail hb.Stop.Throw(v) }
+        .Return | .Throw => {
+            let v = read_checked(mut vm, data, mut r) { Desk.stop(host.context()) }?
+            if kind is .Throw { fail hb.Stop.Throw(v) }
+            v
+        }
         _ => fail hb.Stop.Halt(.Steps)
     }
 }
@@ -120,7 +125,7 @@ priv fn stopped(mut vm: hb.Vm, e: hb.EvalError) -> hb.Stop {
     }
 }
 
-priv fn read_all(mut vm: hb.Vm, data: [u8], mut r: Cursor) -> Vec<hb.Value> fails { hb.Stop } {
+priv fn read_all(mut vm: hb.Vm, data: [u8], mut r: Cursor) -> Vec<hb.Value> needs { hb.Host } fails { hb.Stop } {
     let list: Vec<hb.Value> = []
     while r.at < data.len { let v = read_value(mut vm, data, mut r)?; vm.root(v); list.push(v) }
     move list
@@ -279,7 +284,11 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
 /// An operation that runs no script must not run a getter to report its failure either.
 priv fn write_thrown(mut vm: hb.Vm, thrown: hb.Value, op: u32, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
     vm.root(thrown)
-    write_value(mut vm, thrown, mut out)?
+    write_value(mut vm, thrown, mut out) catch {
+        // A thrown BigInt can itself be too wide to send. Report the wire error instead.
+        hb.Stop.Throw(error) if thrown.is_big() => return write_thrown(mut vm, error, op, mut out)?
+        _ => ?
+    }
     errdefer {
         if out.view_of()[0] == W_REF {
             let cursor = Cursor { at: 1 }

@@ -178,11 +178,28 @@ priv fn Vm.number_format_of(mut vm: Vm, format: Value) -> NumberFormat needs { h
     }
 }
 
+// Grouping a large integer can make about one part per digit. Account for the two live
+// part vectors (kind and value, plus a source for ranges) and the text buffers.
+priv fn NumberFormat.scratch(f: NumberFormat, x: Decimal) -> u64 {
+    if x.kind != .Finite || x.is_zero() || x.magnitude() < 4096 { return 0 }
+    let n = x.magnitude().to_u64() + 1
+    n * (if f.grouping == .Off || f.notation is .Scientific | .Engineering { 16 } else { 96 })
+}
+priv fn Vm.number_parts(mut vm: Vm, f: NumberFormat, move x: Decimal) -> Vec<(str, str)> needs { hb.Host } fails { Stop } {
+    let enabled = vm.limits.interruptible
+    let parts = f.checked_parts(move x) { enabled && Host.cancelled() } catch { _ => fail vm.cancel_turn() }
+    if parts.len() > 4096 { vm.poll()? }
+    move parts
+}
+
 /// FormatNumeric.
 priv fn Vm.number_format_value(mut vm: Vm, format: Value, v: Value) -> Value needs { hb.Host } fails { Stop } {
     let x = vm.intl_decimal(v)?
     let f = vm.number_format_of(format)?
-    vm.intl_text(parts_text(f.parts(move x)))?
+    let scratch = f.scratch(x)
+    vm.heap.charge(scratch) catch { _ => fail vm.full() }
+    defer { vm.heap.bytes -= scratch }
+    vm.intl_text(parts_text(vm.number_parts(f, move x)?))?
 }
 
 /// Number.prototype.toLocaleString and BigInt.prototype.toLocaleString. The call holds v or an object that wraps it.
@@ -222,14 +239,22 @@ priv fn Vm.number_range(mut vm: Vm, c: Call, as_parts: bool) -> Value needs { hb
     let y = vm.intl_decimal(vm.arg(c, 1))?
     if x.kind == .Nan || y.kind == .Nan { fail vm.error(.Range, "cannot format range with NaN") }
     let f = vm.number_format_of(c.this)?
-    let parts = f.range(move x, move y)
+    let scratch = f.scratch(x) + f.scratch(y)
+    vm.heap.charge(scratch) catch { _ => fail vm.full() }
+    defer { vm.heap.bytes -= scratch }
+    let enabled = vm.limits.interruptible
+    let parts = f.range(move x, move y) { enabled && Host.cancelled() } catch { _ => fail vm.cancel_turn() }
+    if parts.len() > 4096 { vm.poll()? }
     if !as_parts {
         let text = ""
         for (_, value, _) in parts { text.push(value) }
         return vm.intl_text(text)?
     }
     let items: Vec<Value> = Vec.with_capacity(parts.len())
-    for (kind, value, source) in parts { items.push(vm.number_part(kind, value, source)?) }
+    for (kind, value, source) in parts {
+        if items.len() > 0 && items.len() % 512 == 0 { vm.poll()? }
+        items.push(vm.number_part(kind, value, source)?)
+    }
     vm.new_array(move items)?
 }
 
@@ -273,8 +298,14 @@ fn intl_number_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } f
             vm.number_check(c.this)?
             let x = vm.intl_decimal(vm.arg(c, 0))?
             let f = vm.number_format_of(c.this)?
+            let scratch = f.scratch(x)
+            vm.heap.charge(scratch) catch { _ => fail vm.full() }
+            defer { vm.heap.bytes -= scratch }
             let items: Vec<Value> = []
-            for (kind, value) in f.parts(move x) { items.push(vm.number_part(kind, value, "")?) }
+            for (kind, value) in vm.number_parts(f, move x)? {
+                if items.len() > 0 && items.len() % 512 == 0 { vm.poll()? }
+                items.push(vm.number_part(kind, value, "")?)
+            }
             vm.new_array(move items)?
         }
         NFM_RANGE => vm.number_range(c, false)?

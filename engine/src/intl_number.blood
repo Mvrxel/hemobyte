@@ -348,7 +348,7 @@ priv fn split_pattern(pattern: str) -> (str, str) {
     (pattern[0u64..i].clone(), pattern[i + 1..pattern.len()].clone())
 }
 
-priv fn add_integer(mut parts: Vec<(str, str)>, layout: str, system: str, grouping: Grouping, digits: str) {
+priv fn add_integer(mut parts: Vec<(str, str)>, layout: str, system: str, grouping: Grouping, digits: str, cancelled: () -> bool) fails { BigError } {
     let last = number_index(number_field(layout, L_LAST_GROUP))
     let size = number_index(number_field(layout, L_GROUPS))
     let lead = number_index(number_field(layout, L_LEAD))
@@ -362,6 +362,7 @@ priv fn add_integer(mut parts: Vec<(str, str)>, layout: str, system: str, groupi
     let at = 0u64
     let next = if head % size == 0 { size } else { head % size }
     while at < head {
+        if parts.len() % 4096 < 2 && head > 4096 && cancelled() { fail BigError.Interrupted }
         add_part(mut parts, "integer", intl_map_digits(system, digits[at..next].clone()))
         add_part(mut parts, "group", separator.clone())
         at = next
@@ -384,7 +385,7 @@ priv fn number_form(forms: str, category: u64, exact: str = "") -> str {
 }
 
 /// The unsigned parts, whether the number rounded to zero and its category for a unit label.
-priv fn NumberFormat.number(f: NumberFormat, layout: str, x: Decimal) -> (Vec<(str, str)>, bool, u64) {
+priv fn NumberFormat.number(f: NumberFormat, layout: str, x: Decimal, cancelled: () -> bool) -> (Vec<(str, str)>, bool, u64) fails { BigError } {
     let parts: Vec<(str, str)> = []
     if x.kind == .Nan { add_part(mut parts, "nan", number_field(layout, L_NAN)); return (move parts, false, 5) }
     if x.kind == .Infinity { add_part(mut parts, "infinity", number_field(layout, L_INFINITY)); return (move parts, false, 5) }
@@ -409,7 +410,7 @@ priv fn NumberFormat.number(f: NumberFormat, layout: str, x: Decimal) -> (Vec<(s
         if !pattern.contains("0") { return (move parts, zero, category) }
         suffix = move after
     }
-    add_integer(mut parts, layout, f.system, f.grouping, text[0u64..whole])
+    add_integer(mut parts, layout, f.system, f.grouping, text[0u64..whole], cancelled)?
     if whole < text.len() {
         add_part(mut parts, "decimal", number_field(layout, L_DECIMAL))
         add_part(mut parts, "fraction", intl_map_digits(f.system, text[whole + 1..text.len()].clone()))
@@ -444,9 +445,13 @@ priv fn NumberFormat.unit_pattern(f: NumberFormat, category: u64) -> str {
 
 /// PartitionNumberPattern, as pairs of type and value.
 fn NumberFormat.parts(f: NumberFormat, move x: Decimal) -> Vec<(str, str)> {
+    f.checked_parts(move x) { false } catch { _ => [] }
+}
+fn NumberFormat.checked_parts(f: NumberFormat, move x: Decimal, cancelled: () -> bool) -> Vec<(str, str)> fails { BigError } {
+    if x.digits.len() > 4096 && cancelled() { fail BigError.Interrupted }
     let layout = number_layout(f.locale, f.system)
     if f.style == .Percent && !x.is_zero() { x.exponent += 2 }
-    let (number, zero, category) = f.number(layout, x)
+    let (number, zero, category) = f.number(layout, x, cancelled)?
     let none = zero || x.kind == .Nan
     let minus = x.negative && match f.sign {
         .Auto | .Always => true
@@ -463,7 +468,7 @@ fn NumberFormat.parts(f: NumberFormat, move x: Decimal) -> Vec<(str, str)> {
         .Percent => L_PERCENT_PATTERN
         .Currency => if f.accounting { L_ACCOUNTING_PATTERN } else { L_CURRENCY_PATTERN }
     }
-    let out: Vec<(str, str)> = []
+    let out: Vec<(str, str)> = Vec.with_capacity(number.len() + 8)
     let after = ""
     if f.style == .Unit && !percent_unit {
         let pattern = f.unit_pattern(category)
@@ -489,7 +494,12 @@ fn NumberFormat.parts(f: NumberFormat, move x: Decimal) -> Vec<(str, str)> {
         if c != '0' && c != '+' && c != '-' && c != '%' && c != 0xa4 { std.text.push_char(mut literal, c); continue }
         add_part(mut out, "literal", move literal)
         literal = ""
-        if c == '0' { for (kind, value) in number { add_part(mut out, kind, value.clone()) } }
+        if c == '0' {
+            for (kind, value) in number {
+                if number.len() > 4096 && out.len() % 4096 == 0 && cancelled() { fail BigError.Interrupted }
+                add_part(mut out, kind, value.clone())
+            }
+        }
         else if c == '+' { add_sign(mut out, "plusSign", number_field(layout, L_PLUS)) }
         else if c == '-' { add_sign(mut out, "minusSign", number_field(layout, L_MINUS)) }
         else if c == '%' { add_sign(mut out, if percent_unit { "unit" } else { "percentSign" }, number_field(layout, L_PERCENT)) }
@@ -521,13 +531,16 @@ priv fn in_number(kind: str) -> bool {
 /// PartitionNumberRangePattern for two values that are not NaN: triples of type, value and source.
 /// Like QuickJS, share an equal prefix that has a sign and an equal suffix that has a currency, percent sign or unit,
 /// but never digits or a minus sign.
-fn NumberFormat.range(f: NumberFormat, move x: Decimal, move y: Decimal) -> Vec<(str, str, str)> {
-    let start = f.parts(move x)
-    let end = f.parts(move y)
-    let out: Vec<(str, str, str)> = []
+fn NumberFormat.range(f: NumberFormat, move x: Decimal, move y: Decimal, cancelled: () -> bool) -> Vec<(str, str, str)> fails { BigError } {
+    let start = f.checked_parts(move x, cancelled)?
+    let end = f.checked_parts(move y, cancelled)?
+    let out: Vec<(str, str, str)> = Vec.with_capacity(start.len() + end.len() + 1)
     if parts_text(start) == parts_text(end) {
         out.push(("approximatelySign", "~", "shared"))
-        for (kind, value) in start { out.push((kind.clone(), value.clone(), "shared")) }
+        for (kind, value) in start {
+            if out.len() % 4096 == 0 && cancelled() { fail BigError.Interrupted }
+            out.push((kind.clone(), value.clone(), "shared"))
+        }
         return move out
     }
     let shares = false
@@ -553,9 +566,15 @@ fn NumberFormat.range(f: NumberFormat, move x: Decimal, move y: Decimal) -> Vec<
         else if signed || !shares && !trailing && f.style != .Decimal { " – " } else { "–" }
 
     for (kind, value) in start[0..prefix] { out.push((kind.clone(), value.clone(), "shared")) }
-    for (kind, value) in start[prefix..start.len() - suffix] { out.push((kind.clone(), value.clone(), "startRange")) }
+    for (kind, value) in start[prefix..start.len() - suffix] {
+        if out.len() > 0 && out.len() % 4096 == 0 && cancelled() { fail BigError.Interrupted }
+        out.push((kind.clone(), value.clone(), "startRange"))
+    }
     out.push(("literal", separator, "shared"))
-    for (kind, value) in end[prefix..end.len() - suffix] { out.push((kind.clone(), value.clone(), "endRange")) }
+    for (kind, value) in end[prefix..end.len() - suffix] {
+        if out.len() % 4096 == 0 && cancelled() { fail BigError.Interrupted }
+        out.push((kind.clone(), value.clone(), "endRange"))
+    }
     for (kind, value) in end[end.len() - suffix..end.len()] { out.push((kind.clone(), value.clone(), "shared")) }
     move out
 }

@@ -39,7 +39,10 @@ fn read_text(mut vm: hb.Vm, tag: u8, b: [u8], mut r: Cursor) -> hb.Text fails { 
 }
 
 /// Nothing here runs a script or collects, so the caller can root the result.
-fn read_value(mut vm: hb.Vm, b: [u8], mut r: Cursor) -> hb.Value fails { hb.Stop } {
+fn read_value(mut vm: hb.Vm, b: [u8], mut r: Cursor) -> hb.Value needs { hb.Host } fails { hb.Stop } {
+    read_checked(mut vm, b, mut r) { hb.Host.cancelled() }?
+}
+fn read_checked(mut vm: hb.Vm, b: [u8], mut r: Cursor, cancelled: () -> bool) -> hb.Value fails { hb.Stop } {
     r.at += 1
     match b[r.at - 1] {
         W_UNDEFINED => hb.UNDEF
@@ -48,7 +51,7 @@ fn read_value(mut vm: hb.Vm, b: [u8], mut r: Cursor) -> hb.Value fails { hb.Stop
         W_TRUE => hb.TRUE
         W_NUMBER => hb.Value.num(std.f64.from_bits(r.u64(b)))
         W_TEXT | W_UNITS => { let t = read_text(mut vm, b[r.at - 1], b, mut r)?; vm.new_text(move t)? }
-        W_BIGINT => vm.new_big(std.bigint.BigInt.parse(std.text.from_utf8_lossy(r.block(b))) catch { _ => fail vm.error(.Type, "invalid bigint") })?
+        W_BIGINT => vm.read_big(r.block(b), cancelled)?
         W_BYTES => vm.import_bytes(r.block(b).to_vec())?
         W_JSON => vm.import_json(r.block(b), NO_LIMIT)? ?? fail vm.error(.Type, "invalid JSON")
         W_ERROR => {
@@ -78,7 +81,10 @@ fn put_block(mut out: std.bytes.Bytes, tag: u8, bytes: [u8]) {
 }
 
 /// Never runs a script.
-fn write_value(mut vm: hb.Vm, v: hb.Value, mut out: std.bytes.Bytes, reserved: u64 = std.u64.MAX) fails { hb.Stop } {
+fn write_value(mut vm: hb.Vm, v: hb.Value, mut out: std.bytes.Bytes, reserved: u64 = std.u64.MAX) needs { hb.Host } fails { hb.Stop } {
+    write_checked(mut vm, v, mut out, reserved) { hb.Host.cancelled() }?
+}
+fn write_checked(mut vm: hb.Vm, v: hb.Value, mut out: std.bytes.Bytes, reserved: u64, cancelled: () -> bool) fails { hb.Stop } {
     if v == hb.UNDEF { out.push_byte(W_UNDEFINED) }
     else if v == hb.NULL { out.push_byte(W_NULL) }
     else if v == hb.FALSE { out.push_byte(W_FALSE) }
@@ -89,7 +95,9 @@ fn write_value(mut vm: hb.Vm, v: hb.Value, mut out: std.bytes.Bytes, reserved: u
         if vm.heap.is_rope(v) { write_text(vm.heap.copy_text(v.id()), mut out) }
         else { write_text(vm.heap.flat(v), mut out) }
     }
-    else if v.is_big() { put_block(mut out, W_BIGINT, std.bytes.of_str(vm.heap.big(v).to_str_radix(10))) }
+    else if v.is_big() {
+        if vm.write_big(v, out.len(), cancelled)? is .Latin1(digits) { put_block(mut out, W_BIGINT, digits) }
+    }
     else {
         let bits = reserved
         if bits == std.u64.MAX { bits = (vm.heap.retain(v) catch { _ => fail vm.error(.Internal, "out of memory") }).to_bits() }

@@ -439,7 +439,8 @@ pub fn Vm.eval_as(mut vm: Vm, move src: Vec<u8>, name: str, goal: Goal) -> Value
     vm.begin_eval()?
     if goal.cell { vm.open_script_names() }
     let result = if goal.module { try vm.eval_module(move src, name) } else {
-        let (entry, _) = vm.compile_source(move src, name, goal)?
+        let enabled = vm.limits.interruptible
+        let (entry, _) = vm.checked_source(move src, name, goal) { enabled && Host.cancelled() }?
         if goal.awaits { try vm.run_awaiting(entry) } else { try vm.run_script(entry, !goal.cell && vm.can_open()) }
     }
     vm.end_eval(move result)?
@@ -515,10 +516,13 @@ fn Script.push_place(s: Script, mut out: std.bytes.Bytes, at: u32) {
 // Compilation
 
 fn Vm.compile_source(mut vm: Vm, move src: Vec<u8>, name: str, goal: Goal) -> (u32, ModulePlan) fails { EvalError } {
+    vm.checked_source(move src, name, goal) { false }?
+}
+fn Vm.checked_source(mut vm: Vm, move src: Vec<u8>, name: str, goal: Goal, cancelled: () -> bool) -> (u32, ModulePlan) fails { EvalError } {
     // Keep the exact-length copy, not the caller's spare capacity, for the lifetime of any closure.
     let script = Script { name: name.clone(), src: src.clone() }
     let goal = Goal { typescript: vm.limits.typescript, ..goal }
-    let (loaded, plan, _) = vm.compile(move src, mut script, goal, NO_ID, .None) catch { d => {
+    let (loaded, plan, _) = vm.compile(move src, mut script, goal, NO_ID, .None, cancelled) catch { d => {
         if !(vm.call_budget is .Unlimited) && vm.frames.is_empty() && !vm.jobs.running {
             vm.agent_site = .Compile(script.agent_location(d.at))
         }
@@ -537,7 +541,14 @@ fn Vm.native_calls_left(vm: Vm) -> u32 { vm.limits.native_depth - std.num.min(vm
 
 /// Parse, resolve, emit and verify. The last function is the program. Precondition: a safe point.
 /// A refusal leaves only unreachable strings and atoms, never partial code or sites. TypeScript leaves `script` as JavaScript.
-fn Vm.compile(mut vm: Vm, move src: Vec<u8>, mut script: Script, goal: Goal, params_end: u32, env: Option<Env>) -> (Vec<Loaded>, ModulePlan, Vec<Key>) fails { Diag } {
+fn Vm.compile(mut vm: Vm, move src: Vec<u8>, mut script: Script, goal: Goal, params_end: u32, env: Option<Env>, cancelled: () -> bool) -> (Vec<Loaded>, ModulePlan, Vec<Key>) fails { Diag } {
+    // A host cancellation and exhausted compile fuel both stop compilation, but
+    // only the former is a timeout or abort in the embedding.
+    let stopped = false
+    defer { if stopped { vm.cancelled = true } }
+    vm.compile_code(move src, mut script, goal, params_end, env) { stopped = cancelled(); stopped }?
+}
+priv fn Vm.compile_code(mut vm: Vm, move src: Vec<u8>, mut script: Script, goal: Goal, params_end: u32, env: Option<Env>, cancelled: () -> bool) -> (Vec<Loaded>, ModulePlan, Vec<Key>) fails { Diag } {
     // The work grows with the source, so its length pays at once for all of it except what patterns expand to.
     if script.src.len() > vm.compile_fuel { fail Diag { kind: .Steps, msg: "interrupted", at: 0u32 } }
     vm.compile_fuel -= script.src.len()
@@ -547,10 +558,11 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, mut script: Script, goal: Goal, par
     if !vm.heap.fits(script_bytes) { fail out_of_memory() }
     let room = vm.heap.limit - vm.heap.bytes - script_bytes
     let calls = vm.native_calls_left()
-    let tree = parse_program(move src, goal, params_end, room, calls, env, mut vm.compile_fuel)?
+    if script.src.len() >= 65536 && cancelled() { fail literal_error(.Interrupted) }
+    let tree = checked_program(move src, goal, params_end, room, calls, env, mut vm.compile_fuel, cancelled)?
     let (after, protos) = emit(move tree, goal.module, true, vm.has_dda, calls) catch { d => {
         if d.msg != TOO_MANY_REGISTERS { fail d }
-        let tree = parse_program(script.src.clone(), goal, params_end, room, calls, env, mut vm.compile_fuel)?
+        let tree = checked_program(script.src.clone(), goal, params_end, room, calls, env, mut vm.compile_fuel, cancelled)?
         emit(move tree, goal.module, false, vm.has_dda, calls)?
     } }
     let need = script_bytes + load_bytes(protos, after)
@@ -563,7 +575,7 @@ fn Vm.compile(mut vm: Vm, move src: Vec<u8>, mut script: Script, goal: Goal, par
     let sites = vm.sites.len()
     let retained = script_bytes
     for p in move protos {
-        let x = vm.load_code(move p, after, mut strings) catch { _ => fail out_of_memory() }
+        let x = vm.load_code(move p, after, mut strings, cancelled) catch { Full {} => fail out_of_memory(), d => fail d }
         if !x.code.verify(x.sites.len()) { fail Diag { kind: .Unsupported, msg: "internal: refused by the bytecode verifier", at: 0u32 } }
         sites += x.sites.len()
         retained += x.code.bytes
@@ -646,7 +658,7 @@ fn Proto.heap_bytes(p: Proto) -> u64 {
 }
 
 /// Prepare one function: its strings and keys become heap values.
-fn Vm.load_code(mut vm: Vm, move p: Proto, tree: Tree, mut strings: Vec<Value>) -> Loaded fails { Full } {
+fn Vm.load_code(mut vm: Vm, move p: Proto, tree: Tree, mut strings: Vec<Value>, cancelled: () -> bool) -> Loaded fails { Full, Diag } {
     let texts = tree.texts.view_of()
     let bytes = p.heap_bytes()
     let Proto { ins, consts, sites, children, captures, handlers, lines, name, regs, params, length, flags, at, source_at, source_end, evals } = move p
@@ -661,7 +673,7 @@ fn Vm.load_code(mut vm: Vm, move p: Proto, tree: Tree, mut strings: Vec<Value>) 
         else if consts[i].is_obj() { consts[i] = vm.template_object(tree, mut strings, consts[i].id())? }
         else if consts[i].is_big() {
             // The lexer passed the digits, so only size can stop this.
-            let x = big_parse(texts[consts[i].id().to_u64()]) catch { _ => fail Full {} }
+            let x = literal_big(texts[consts[i].id().to_u64()], vm.heap.big_room(), cancelled)?
             consts[i] = vm.heap.add_big(move x)?
         }
     }
@@ -855,7 +867,7 @@ fn Vm.poll(mut vm: Vm) needs { hb.Host } fails { Stop } {
     if Host.failed() { fail vm.cancel_turn() }
 }
 
-@cold fn Vm.cancel_turn(mut vm: Vm) -> Stop needs { hb.Host } {
+@cold pub fn Vm.cancel_turn(mut vm: Vm) -> Stop needs { hb.Host } {
     vm.cancelled = true
     if !vm.limits.halt_ends_turn || vm.current_cell() != 0 { return Stop.Halt(.Steps) }
     if vm.last_cell == 0 { vm.drop_turn() } else { vm.stop_cell(0) }
