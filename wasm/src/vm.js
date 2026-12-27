@@ -5,8 +5,9 @@ import { Engine, StateError, settings } from './sandbox.js';
 const LATER = 0, RETURN = 1, THROW = 2, STARTED = 6;                    // hbc_AnswerKind
 const THROWN = 1, STOPPED = 2, BUSY = 3, PARKED = 4;                    // hbc_VmStatus
 const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER, UNHANDLED, GO, GIVE_UP, MAY_WAIT,
-    EVAL_CELL, DROP_CELL, CELL, CELLS] = Array(25).keys();
-const NAMES = { [EVAL]: 'eval', [EVAL_CELL]: 'evalCell', [GET]: 'get', [SET]: 'set', [CALL]: 'call', [NEW]: 'construct', [JOBS]: 'runJobs', [SETTLE]: 'settle' };
+    EVAL_CELL, DROP_CELL, CELL, CELLS, VARIABLES, VARIABLE, REACHES, TAKE_OUT, PUT_BACK, HOLDS, ERROR_INFO] = Array(32).keys();
+const NAMES = { [EVAL]: 'eval', [EVAL_CELL]: 'evalCell', [GET]: 'get', [SET]: 'set', [CALL]: 'call', [NEW]: 'construct', [JOBS]: 'runJobs', [SETTLE]: 'settle',
+    [TAKE_OUT]: 'takeOut', [PUT_BACK]: 'putBack' };
 const WAIT = Symbol('wait'), ANSWER = 0xffffffff;
 const [W_UNDEFINED, W_NULL, W_FALSE, W_TRUE, W_NUMBER, W_TEXT, W_UNITS, W_BIGINT, W_BYTES, W_JSON, W_REF, W_ERROR] = Array(12).keys();
 const TYPES = ['object', 'symbol', 'function', 'array', 'promise'];
@@ -66,6 +67,10 @@ export class Ref {
     json() { return JSON.parse(perform(this.#vm, JSON_TEXT, this.#handle)[0]); }
     /** A copy of the bytes in an ArrayBuffer, a typed array or a DataView. */
     bytes() { return perform(this.#vm, BYTES, this.#handle)[0]; }
+    errorInfo() {
+        const [name, message, stack] = perform(this.#vm, ERROR_INFO, this.#handle);
+        return { name, message, stack };
+    }
     /** What became of a promise. Nothing for any other value. */
     outcome() {
         const [state, value] = perform(this.#vm, PROMISE, this.#handle);
@@ -129,6 +134,20 @@ export class Vm {
 
     get currentCell() { return this.#do(CELL)[0]; }
     get cells() { return this.#do(CELLS); }
+    variables() {
+        const values = this.#do(VARIABLES), variables = [];
+        for (let i = 0; i < values.length; i += 3) variables.push({ name: values[i], length: values[i + 1], out: values[i + 2] });
+        return variables;
+    }
+    variable(name) { return this.#do(VARIABLE, 0n, [name])[0]; }
+    reaches(source) {
+        const names = this.#do(REACHES, 0n, source === undefined ? [] : [source], true);
+        return names[0] === true ? true : names;
+    }
+    takeOut(name, value) { return this.#do(TAKE_OUT, 0n, [name, value])[0]; }
+    putBack(name, value) { return this.#do(PUT_BACK, 0n, [name, value])[0]; }
+    holds(refs) { return this.#do(HOLDS, 0n, Array.from(refs, ref => { handleOf(ref, this); return ref; })); }
+
     dropCell(cell) {
         if (this.#engine?.busy) throw new Error('this operation cannot run in a host function');
         if (!Number.isInteger(cell) || cell < 1 || cell > 255) return;

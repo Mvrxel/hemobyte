@@ -118,6 +118,70 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(a.promise.outcome().value, 7);
     },
 
+    async 'vm: trimming a changed string leaves the saved VM its own text'() {
+        const vm = new Vm(), keys = new Map(), store = new Map();
+        async function trim() {
+            const live = vm.reaches();
+            for (const { name, length, out } of vm.variables()) {
+                if (out || length < 16384 || live === true || live.includes(name)) continue;
+                const value = vm.variable(name), key = crypto.randomUUID();
+                await store.set(key, value);
+                if (vm.takeOut(name, value)) keys.set(name, key);
+            }
+        }
+        vm.evalCell(`let a = 'A'.repeat(20000); 0`);
+        await trim();
+        const state = vm.save(), saved = new Map(keys);
+        same(vm.putBack('a', await store.get(keys.get('a'))), true);
+        vm.evalCell(`a = 'B'.repeat(20000); 0`);
+        await trim();
+        const next = Vm.load(state).vm;
+        same([store.size, next.putBack('a', await store.get(saved.get('a')))], [2, true]);
+        same(next.evalCell('a').promise.outcome().value, 'A'.repeat(20000));
+    },
+
+    async 'vm: idle strings leave and come back, while host handles alone do not keep a value in use'() {
+        const vm = new Vm(), text = 'x\ud800';
+        vm.evalCell(`let pages='x\\ud800', read=()=>pages, body={}; 0`);
+        same(vm.variables(), [{ name: 'pages', length: 2, out: false }]);
+        same([vm.variable('pages'), vm.takeOut('pages', 'xy'), vm.takeOut('pages', text)], [text, false, true]);
+        const { vm: next } = Vm.load(vm.save());
+        same(next.variables(), [{ name: 'pages', length: 2, out: true }]);
+        same([next.variable('pages'), next.reaches('read()').includes('pages'), next.reaches('eval')], [undefined, true, true]);
+        const result = next.evalCell('read()').promise.outcome();
+        const info = result.value.errorInfo();
+        same([result.state, info.name, info.message.includes('not in memory'), info.stack.includes('cell.js')], ['rejected', 'ReferenceError', true, true]);
+        same([next.putBack('pages', text), next.putBack('pages', 'y'), next.eval('read()')], [true, false, text]);
+        const body = next.eval('body'), sym = next.eval('body.key = Symbol()');
+        same(next.holds([body, sym]), [true, true]);
+        next.eval('body = null');
+        same(next.holds([body, sym]), [false, false]);
+        const gate = next.deferred();
+        next.eval('(async (gate, body) => { await gate; return body })').call(null, gate.promise, body);
+        same(next.holds([body]), [true]);
+        gate.resolve();
+        next.runJobs();
+        same(next.holds([body]), [false]);
+        const trap = next.eval('({ get message() { pages = "wrong" } })');
+        same([trap.errorInfo().message, next.variable('pages')], [undefined, text]);
+        next.global.set('stop', next.hostFunction('stop', () => next.wait()));
+        next.eval('stop(); read()');
+        same([next.variable('pages'), next.reaches().includes('pages'), next.holds([body])], [text, true, [false]]);
+        await broken(() => next.takeOut('pages', text), { message: /stands still/ });
+        await broken(() => next.putBack('pages', text), { message: /stands still/ });
+        same(next.goOn(() => 0), text);
+    },
+
+    async 'vm: a host deferred keeps the cell awaiting it and its private binding reachable'() {
+        const vm = new Vm({ intl: false }), gate = vm.deferred(), body = vm.eval('({x:42})');
+        vm.evalCell('let n=0; await gate; n=body.x', { bindings: { gate: gate.promise, body } }).promise.free();
+        vm.collect();
+        same(vm.holds([body]), [true]);
+        gate.resolve();
+        vm.runJobs();
+        same([vm.eval('n'), vm.holds([body])], [42, [false]]);
+    },
+
     async 'vm: two cells wait together, with shared names and private bindings, also after load'() {
         const vm = new Vm(), gate = vm.deferred();
         const a = vm.evalCell('let n = 1; await ready; n += amount; label + n', { bindings: { ready: gate.promise, amount: 2, label: 'a' } });

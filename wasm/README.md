@@ -489,6 +489,31 @@ All cells share memory and one queue of jobs. Steps are per operation. A halt en
 
 If the script stands still, `evalCell` gives the number but `promise` is `undefined`. The last `goOn` returns the promise. You cannot start a cell while a script stands still, or start or drop one inside a host function.
 
+## Keep long strings of idle variables elsewhere
+
+Do one thing at a time between cells: no other cell, save or trim during either operation. Save a copy of the name-to-key map with each VM. Never overwrite a text or delete it while a live or saved VM names its key. The store must preserve all UTF-16 units and throw on a missing value.
+
+```js
+async function trim(vm, store, keys) {
+    const live = vm.reaches();
+    for (const { name, length, out } of vm.variables()) {
+        if (out || length < 16384 || live === true || live.includes(name)) continue;
+        const value = vm.variable(name), key = crypto.randomUUID();
+        await store.set(key, value);
+        if (vm.takeOut(name, value)) keys.set(name, key);
+    }
+}
+async function start(vm, store, keys, source) {
+    const live = vm.reaches(source);
+    const needed = vm.variables().filter(v => v.out && (live === true || live.includes(v.name)));
+    const values = await Promise.all(needed.map(v => store.get(keys.get(v.name))));
+    needed.forEach(({ name }, i) => vm.putBack(name, values[i]));
+    return vm.evalCell(source);
+}
+```
+
+Only lexical strings can leave, not properties of `globalThis`. The forecast can miss dynamically generated code or modules loaded later. Reading or assigning a missing string throws `ReferenceError: 'pages' is not in memory. Name it in the script, so that it is loaded before the script starts.`
+
 ## Names from browsers and Node
 
 `webGlobals: true` adds `queueMicrotask`, `atob`, `btoa`, `performance.now()` and `DOMException` without its old constants such as `ABORT_ERR`, for `Sandbox` and `Vm`. `performance.now()` follows the clock of the script, which stands still in a `Sandbox` between answers of tools. They are off by default, because they are not part of ECMAScript.

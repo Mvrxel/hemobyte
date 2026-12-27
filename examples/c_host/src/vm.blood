@@ -94,6 +94,13 @@ priv const EVAL_CELL: u32 = 21  // source, name, pairs of name and value -> cell
 priv const DROP_CELL: u32 = 22  // give up cell `id`
 priv const CURRENT_CELL: u32 = 23 // -> whose code runs, or 0
 priv const CELLS: u32 = 24      // -> numbers of cells whose promises still wait
+priv const VARIABLES: u32 = 25  // -> triples of name, length and out
+priv const VARIABLE: u32 = 26   // name -> text or undefined
+priv const REACHES: u32 = 27    // optional untagged source -> names or true
+priv const TAKE_OUT: u32 = 28   // name, text -> whether removed
+priv const PUT_BACK: u32 = 29   // name, text -> whether restored
+priv const HOLDS: u32 = 30      // references -> booleans in order
+priv const ERROR_INFO: u32 = 31 // -> name, message and stack without getters
 
 priv fn runs_script(op: u32) -> bool {
     op == EVAL || op == EVAL_CELL || op == GET || op == SET || op == CALL || op == NEW || op == JOBS || op == SETTLE
@@ -129,6 +136,40 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
     if op == CELLS { for n in vm.running_cells() { put_cell(mut out, n) }; return }
     if (op == EVAL_CELL || op == DROP_CELL || op == KEEP) && vm.depth != 0 { fail vm.error(.Type, "this operation cannot run in a host function") }
     if op == DROP_CELL { if id <= 255 { vm.drop_cell(id.to_u8()) }; return }
+    if op == VARIABLES {
+        for item in vm.variables() {
+            put_block(mut out, W_TEXT, std.bytes.of_str(item.name))
+            write_value(mut vm, hb.Value.num(item.length.to_f64()), mut out)?
+            write_value(mut vm, hb.Value.bool(item.out), mut out)?
+        }
+        return
+    }
+    if op == VARIABLE || op == TAKE_OUT || op == PUT_BACK {
+        if data[0] != W_TEXT { fail vm.error(.Type, "invalid variable name") }
+        r.at = 1
+        let name = std.text.from_utf8_lossy(r.block(data))
+        if op == VARIABLE { return write_value(mut vm, vm.variable_value(name), mut out)? }
+        r.at += 1
+        let text = read_text(mut vm, data[r.at - 1], data, mut r)?
+        let changed = if op == TAKE_OUT { vm.take_out(name, text) } else { vm.put_back(name, move text) catch { _ => fail vm.error(.Internal, "out of memory") } }
+        return write_value(mut vm, hb.Value.bool(changed), mut out)?
+    }
+    if op == REACHES {
+        let src: Option<Vec<u8>> = if data.len == 0 { .None } else { .Some(r.block(data)) }
+        let names = vm.reaches(move src) catch { e => fail stopped(mut vm, e) }
+        if names is .Some(list) { for name in list { put_block(mut out, W_TEXT, std.bytes.of_str(name)) } }
+        else { out.push_byte(W_TRUE) }
+        return
+    }
+    if op == HOLDS {
+        let values: Vec<hb.Value> = []
+        while r.at < data.len {
+            if data[r.at] != W_REF { fail vm.error(.Type, "expected a reference") }
+            values.push(read_value(mut vm, data, mut r)?)
+        }
+        for held in vm.reaches_value(values) { out.push_byte(if held { W_TRUE } else { W_FALSE }) }
+        return
+    }
     if op == EVAL || op == EVAL_CELL {
         if op == EVAL && vm.fuel == 0 { fail hb.Stop.Halt(.Steps) }
         let source = r.block(data)
@@ -209,6 +250,7 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
     if op == FREE { let _ = try vm.heap.release_handle(move handle); return }
     let it = vm.heap.held(handle) catch { _ => fail vm.error(.Type, "this value was already freed") }
     match op {
+        ERROR_INFO => error_info(mut vm, it, op, mut out)?
         // From here on a script can run, and what it calls in the host may write over `data`.
         GET => { let list = read_all(mut vm, data, mut r)?; let k = vm.to_key(list[0])?; let v = vm.get(it, k)?; write_value(mut vm, v, mut out)? }
         SET => { let list = read_all(mut vm, data, mut r)?; let k = vm.to_key(list[0])?; vm.set(it, k, list[1], true)? }
@@ -241,12 +283,16 @@ priv fn write_thrown(mut vm: hb.Vm, thrown: hb.Value, op: u32, mut out: std.byte
             let _ = try vm.heap.release_handle(vm.heap.handle(cursor.u64(out.view_of())))
         }
     }
+    error_info(mut vm, thrown, op, mut out)?
+}
+
+priv fn error_info(mut vm: hb.Vm, thrown: hb.Value, op: u32, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
     // A cell throws through its promise. A refusal must give the place without running a getter.
     let getters = op != EVAL_CELL && (runs_script(op) || op == GO)
     for k in [hb.K_NAME, hb.K_MESSAGE, hb.K_STACK] {
         let v = if !thrown.is_obj() { hb.UNDEF }
             else if getters { vm.get(thrown, k) catch { hb.Stop.Halt(h) => fail hb.Stop.Halt(h), _ => hb.UNDEF } }
-            else if op == EVAL_CELL && k == hb.K_STACK { vm.heap.error_stack(thrown.id().to_u64()) }
+            else if (op == EVAL_CELL || op == ERROR_INFO) && k == hb.K_STACK { vm.heap.error_stack(thrown.id().to_u64()) }
             else if vm.heap.find(thrown.id(), k) is .Some(p) && p.flags & hb.PF_ACCESSOR == 0 { p.value }
             else { hb.UNDEF }
         write_value(mut vm, if v.is_str() { v } else { hb.UNDEF }, mut out)?
@@ -350,7 +396,8 @@ priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8], call:
     defer Watch.close(move watch)
     provide { Capture(host.config(handle), context, watch) } {
         let mark = vm.roots.len()
-        let done: Result<(), hb.Stop> = if vm.is_parked() && (runs_script(op) || op == GO && id > 0xffff_ffff) { .Err(.Halt(.Parked)) }
+        let done: Result<(), hb.Stop> = if vm.is_parked() && (runs_script(op) || op == TAKE_OUT || op == PUT_BACK || op == GO && id > 0xffff_ffff) { .Err(.Halt(.Parked)) }
+        else if vm.depth != 0 && (op == TAKE_OUT || op == PUT_BACK || op == REACHES || op == HOLDS) { .Err(vm.error(.Type, "operation requires an idle VM")) }
         else if op == GIVE_UP { vm.give_up(); .Ok(()) }
         else if op == MAY_WAIT {
             out.push_byte(if call is .Some(c) && vm.may_wait(c) { W_TRUE } else { W_FALSE })
