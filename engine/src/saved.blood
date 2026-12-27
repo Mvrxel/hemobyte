@@ -265,10 +265,10 @@ trait Saved {
     fn pass(mut x: Self, mut t: Tape) fails { Damaged }
 }
 
-fn Tape.list<T: Saved + std.Storable>(mut t: Tape, mut items: Vec<T>) fails { Damaged } {
+fn Tape.list<T: Saved + std.Storable + std.Clone>(mut t: Tape, mut items: Vec<T>) fails { Damaged } {
     let n = t.count(items.len(), 1)?
-    if t.loading { items = Vec.with_capacity(n); for _ in 0..n { items.push(Saved.blank<T>()) } }
-    for i in 0..n { items[i].pass(mut t)? }
+    if t.loading { items = Vec.filled(n, Saved.blank<T>()) }
+    for item in mut items { item.pass(mut t)? }
 }
 
 /// The table that Obj.data of this class is a place in, or TABLES if the class has none.
@@ -296,12 +296,16 @@ priv fn Class.table(c: Class) -> u64 {
     }
 }
 
+// The same tag tables serve every object and instruction in every state.
+priv const CLASSES: Vec<Class> = Class.values()
+priv const OPS: Vec<Op> = Op.values()
+
 impl Saved for Obj {
     fn blank() -> Obj { Obj { shape: NO_ID, data: NO_ID, class: .Object, flags: 0u8, slots: [] } }
     fn pass(mut o: Obj, mut t: Tape) fails { Damaged } {
         let class = o.class.tag()
-        t.below(mut class, Class.values().len())?
-        o.class = Class.values()[class]
+        t.below(mut class, CLASSES.len())?
+        o.class = CLASSES[class]
         t.u8(mut o.flags)?
         t.id(IN_SHAPES, mut o.shape)?
         let table = o.class.table()
@@ -571,8 +575,8 @@ impl Saved for Ins {
     fn pass(mut i: Ins, mut t: Tape) fails { Damaged } {
         let op = i.op.tag().to_u8()
         t.u8(mut op)?
-        if op.to_u64() >= Op.values().len() { fail Damaged {} }
-        i.op = Op.values()[op.to_u64()]
+        if op.to_u64() >= OPS.len() { fail Damaged {} }
+        i.op = OPS[op.to_u64()]
         t.u8(mut i.a)?; t.u8(mut i.b)?; t.u8(mut i.c)?
         t.i32(mut i.imm)?
     }
@@ -630,7 +634,7 @@ priv fn Tape.runs(mut t: Tape, table: u64) fails { Damaged } {
     if t.loading {
         if n > t.room { t.short = true; fail Damaged {} }
         t.room -= n
-        t.live[table] = Vec.with_capacity(n)
+        t.live[table] = Vec.filled(n, true)
     }
     let at = 0u64
     let used = true
@@ -641,7 +645,7 @@ priv fn Tape.runs(mut t: Tape, table: u64) fails { Damaged } {
         t.below(mut run, n - at + 1)?
         if t.loading {
             if run == 0 && at != 0 { fail Damaged {} }
-            for _ in 0..run { t.live[table].push(used) }
+            if !used { for i in at..at + run { t.live[table][i] = false } }
         }
         at += run
         used = !used
@@ -681,9 +685,9 @@ priv fn free_ones(live: Vec<bool>) -> Vec<u32> {
     free
 }
 priv fn Slots.read(mut s: Slots, live: Vec<bool>, color: u8) {
-    s.state = Vec.with_capacity(live.len())
-    for used in live { s.state.push(if used { color } else { 0u8 }) }
     s.free = free_ones(live)
+    s.state = Vec.filled(live.len(), color)
+    for id in s.free { s.state[id.to_u64()] = 0u8 }
 }
 
 // The heap
@@ -1632,7 +1636,7 @@ priv const STATE_ID: u64 = mix(FIRST_VM.heap.contents_id(), FULL_VM.heap.content
 priv fn mix(sum: u64, x: u64) -> u64 { let y = (sum ^ x) * 0x9e37_79b9_7f4a_7c15u64; y ^ (y >> 29) }
 priv fn Heap.contents_id(h: Heap) -> u64 {
     let sum = mix(STATE_FORMAT, std.hash.xxh64(std.bytes.of_str(VERSION), if HAS_INTL { 1u64 } else { 0u64 }))
-    for op in Op.values() { sum = mix(sum, std.hash.xxh64(std.bytes.of_str("$op"), 0)) }
+    for op in OPS { sum = mix(sum, std.hash.xxh64(std.bytes.of_str("$op"), 0)) }
     // A build with other locales or zones has other rows under the same numbers.
     sum = mix(sum, DATA_ID)
     for s in h.shapes {
@@ -1697,10 +1701,10 @@ priv fn Tape.open(bytes: [u8], kind: u8) -> Tape fails { LoadError } {
     let (at, end) = Tape.frame(bytes, kind)?
     Tape { loading: true, bytes: bytes[0..end].to_vec(), at }
 }
-/// Vm.write starts the payload with the full-image flag. A refused frame needs no image.
+/// Vm.write starts the payload with the full-image flag. Only check the frame here if we might load Intl;
+/// Tape.open checks it unconditionally when the VM is read.
 pub fn state_needs_intl(bytes: [u8], run: bool) -> bool {
-    let (at, end) = Tape.frame(bytes, if run { IS_RUN } else { IS_VM }) catch { _ => return false }
-    at < end && bytes[at] == 1
+    bytes.len() > FRAME && bytes[13] == 1 && (try Tape.frame(bytes, if run { IS_RUN } else { IS_VM })).is_ok()
 }
 priv fn Vm.holds_host_state(vm: Vm) -> bool {
     if !vm.heap.waiters.entries.is_empty() { return true }
