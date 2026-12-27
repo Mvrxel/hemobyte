@@ -90,10 +90,13 @@ pub fn Vm.error_class(vm: Vm, v: Value) -> str {
 priv fn Vm.agent_preview(mut vm: Vm, v: Value) -> (str, bool) {
     if v.is_sym() { return ("[symbol]", true) }
     if v.is_big() { return ("[bigint]", true) }
-    if !v.is_obj() {
-        if v.is_str() && vm.heap.text_len(v) > MESSAGE_BYTES { return ("[long string]", true) }
-        return (vm.describe(.Thrown(v)), false)
+    if v.is_str() {
+        if vm.heap.text_len(v) > MESSAGE_BYTES { return ("[long string]", true) }
+        let bytes = std.bytes.Bytes.new()
+        show_quoted(vm.heap.copy_text(v.id()), MESSAGE_BYTES, mut bytes)
+        return (std.text.from_utf8_lossy(bytes.view_of()), false)
     }
+    if !v.is_obj() { return (vm.describe(.Thrown(v)), false) }
     if vm.class_of(v) != .Error { return ("[object]", true) }
     let proto = vm.proto_of(v.id())
     let label = "Error"
@@ -104,22 +107,25 @@ priv fn Vm.agent_preview(mut vm: Vm, v: Value) -> (str, bool) {
     if p.flags & PF_ACCESSOR != 0 || !p.value.is_str() { return (move label, true) }
     if vm.heap.text_len(p.value) > MESSAGE_BYTES { return ("$label: [long string]", true) }
     let bytes = std.bytes.Bytes.new()
-    vm.text(p.value).push_utf8(mut bytes)
+    vm.heap.copy_text(p.value.id()).push_utf8(mut bytes)
     ("$label: ${std.text.from_utf8_lossy(bytes.view_of())}", false)
 }
 
 /// Where the engine made this Error, from the trace it keeps beside the object: "    at f (source:line:column)" and more
 /// lines. No property is read, and an assignment to `stack` leaves that trace alone.
-priv fn Vm.error_place(mut vm: Vm, v: Value) -> Option<AgentLocation> {
+priv fn Vm.error_place(vm: Vm, v: Value) -> Option<AgentLocation> {
     if !v.is_obj() { return .None }
     let trace = vm.heap.error_stack(v.id().to_u64())
-    if trace == UNDEF { return .None }
+    // located_error can join a syntax error's place to the trace. Its first line is not a frame.
+    if trace == UNDEF || vm.heap.is_rope(trace) { return .None }
+    let stack = vm.heap.flat(trace)
+    let limit = std.num.min(stack.len(), 2048u64)
+    let first = stack.find_unit(10, 0, limit)
+    if first == 0 || first == limit && limit < stack.len() { return .None }
     let text = std.bytes.Bytes.new()
-    vm.text(trace).push_utf8(mut text)
+    stack.slice(0, first).push_utf8(mut text)
     let at: [u8] = text.view_of()
-    let end = std.bytes.find_byte(at, 0, at.len(), '\n')
-    if end == 0 { return .None }
-    let (column, before) = number_ending(at, end - 1)?
+    let (column, before) = number_ending(at, at.len() - 1)?
     let (line, stop) = number_ending(at, before)?
     // A function's name can hold anything, so accept only a source that this Vm has.
     for s in vm.scripts {
@@ -139,7 +145,24 @@ priv fn number_ending(text: [u8], end: u64) -> Option<(u32, u64)> {
     .Some((n, i - 1))
 }
 
-fn Vm.agent_failure(mut vm: Vm, from: AgentPhase, e: EvalError, rejected: Value) -> AgentFailureRecord {
+/// The promises that were rejected and that nothing has handled, the oldest first and at most MOST_UNHANDLED. Runs no code of
+/// the script.
+fn Vm.agent_unhandled(mut vm: Vm) -> Vec<AgentFailureRecord> {
+    let list: Vec<AgentFailureRecord> = []
+    // The place of the latest exception belongs to none of these, but an Error knows its own.
+    vm.agent_site = .None
+    let p = vm.jobs.rejected
+    while p != UNDEF && list.len() < MOST_UNHANDLED {
+        let d = vm.job_data(p)
+        list.push(vm.agent_failure(.Job, .Thrown(vm.heap.promises[d].result), p, true))
+        let next = vm.heap.promises[d].last
+        p = if next == NO_ID { UNDEF } else { object_value(next) }
+    }
+    move list
+}
+priv const MOST_UNHANDLED: u64 = 100
+
+fn Vm.agent_failure(mut vm: Vm, from: AgentPhase, e: EvalError, rejected: Value, unhandled: bool = false) -> AgentFailureRecord {
     let phase = from
     let location: Option<AgentLocation> = .None
     match vm.agent_site {
@@ -172,7 +195,7 @@ fn Vm.agent_failure(mut vm: Vm, from: AgentPhase, e: EvalError, rejected: Value)
             let limit = vm.class_of(v) == .Error && vm.heap.objs[v.id().to_u64()].flags & OF_LIMIT != 0
             let (preview, omitted) = vm.agent_preview(v)
             error = vm.error_class(v)
-            if v != UNDEF && v == vm.hint.error {
+            if v != UNDEF && v == vm.hint.error && (!unhandled || v.is_obj()) {
                 suggestions = vm.hint.names.clone()
                 if vm.hint.place is .Some(place) { location = .Some(place.clone()) }
             }
