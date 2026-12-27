@@ -346,16 +346,16 @@ export class Vm {
     readonly currentCell: number;
     /** Numbers of cells whose promises still wait. A later cell can reuse a number. */
     readonly cells: number[];
-    /** Top-level lexical strings, including those kept outside the VM. Length counts UTF-16 units. */
-    variables(): { name: string; length: number; out: boolean }[];
-    /** The string in memory, or undefined. Never reads a property of the global object. */
-    variable(name: string): string | undefined;
-    /** Names a cell could reach, or true for all. Without source, what is reachable between cells. */
+    /** Lexical strings and writable, configurable own global strings, including those out. Length counts UTF-16 units. */
+    variables(): { name: string; length: number; out: boolean; global?: true }[];
+    /** The string in memory, or undefined. Pass true for a property of globalThis instead of a lexical name. */
+    variable(name: string, global?: boolean): string | undefined;
+    /** Names a cell could reach, or true for all. Each covers both kinds. Without source, what is reachable between cells. */
     reaches(source?: string): string[] | true;
     /** Remove the string only if it still equals the value the host stored. */
-    takeOut(name: string, value: string): boolean;
+    takeOut(name: string, value: string, global?: boolean): boolean;
     /** Restore the stored string only if the variable is still out. */
-    putBack(name: string, value: string): boolean;
+    putBack(name: string, value: string, global?: boolean): boolean;
     /** For each reference, whether the script still holds it without the host's handles. */
     holds(refs: readonly Ref[]): boolean[];
     /** Return this from a host function to answer later. If `mayWait` is false, the script gets a `TypeError` instead. */

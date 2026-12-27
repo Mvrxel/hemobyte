@@ -555,23 +555,23 @@ Do one thing at a time between cells: no other cell, save or trim during either 
 ```js
 async function trim(vm, store, keys) {
     const live = vm.reaches();
-    for (const { name, length, out } of vm.variables()) {
+    for (const { name, length, out, global } of vm.variables()) {
         if (out || length < 16384 || live === true || live.includes(name)) continue;
-        const value = vm.variable(name), key = crypto.randomUUID();
+        const value = vm.variable(name, global), key = crypto.randomUUID();
         await store.set(key, value);
-        if (vm.takeOut(name, value)) keys.set(name, key);
+        if (vm.takeOut(name, value, global)) keys.set((global ? 'g:' : 'l:') + name, key);
     }
 }
 async function start(vm, store, keys, source) {
     const live = vm.reaches(source);
     const needed = vm.variables().filter(v => v.out && (live === true || live.includes(v.name)));
-    const values = await Promise.all(needed.map(v => store.get(keys.get(v.name))));
-    needed.forEach(({ name }, i) => vm.putBack(name, values[i]));
+    const values = await Promise.all(needed.map(v => store.get(keys.get((v.global ? 'g:' : 'l:') + v.name))));
+    needed.forEach(({ name, global }, i) => vm.putBack(name, values[i], global));
     return vm.evalCell(source);
 }
 ```
 
-Only lexical strings can leave, not properties of `globalThis`. The forecast can miss dynamically generated code or modules loaded later. Reading or assigning a missing string throws `ReferenceError: 'pages' is not in memory. Name it in the script, so that it is loaded before the script starts.`
+`global: true` marks a writable, configurable own data property of `globalThis`. It keeps its place as an accessor while out. A lexical string can have the same name: store them separately, but restore both if `reaches` lists that name. The forecast can miss dynamically generated code or modules loaded later. Reading or assigning a missing string throws `ReferenceError: 'pages' is not in memory. Name it in the script, so that it is loaded before the script starts.`
 
 ## Names from browsers and Node
 

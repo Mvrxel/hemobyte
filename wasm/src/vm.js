@@ -136,16 +136,20 @@ export class Vm {
     get cells() { return this.#do(CELLS); }
     variables() {
         const values = this.#do(VARIABLES), variables = [];
-        for (let i = 0; i < values.length; i += 3) variables.push({ name: values[i], length: values[i + 1], out: values[i + 2] });
+        for (let i = 0; i < values.length; i += 4) {
+            const item = { name: values[i], length: values[i + 1], out: values[i + 2] };
+            if (values[i + 3]) item.global = true;
+            variables.push(item);
+        }
         return variables;
     }
-    variable(name) { return this.#do(VARIABLE, 0n, [name])[0]; }
+    variable(name, global = false) { return this.#do(VARIABLE, global ? 1n : 0n, [name])[0]; }
     reaches(source) {
         const names = this.#do(REACHES, 0n, source === undefined ? [] : [source], true);
         return names[0] === true ? true : names;
     }
-    takeOut(name, value) { return this.#do(TAKE_OUT, 0n, [name, value])[0]; }
-    putBack(name, value) { return this.#do(PUT_BACK, 0n, [name, value])[0]; }
+    takeOut(name, value, global = false) { return this.#do(TAKE_OUT, global ? 1n : 0n, [name, value])[0]; }
+    putBack(name, value, global = false) { return this.#do(PUT_BACK, global ? 1n : 0n, [name, value])[0]; }
     holds(refs) { return this.#do(HOLDS, 0n, Array.from(refs, ref => { handleOf(ref, this); return ref; })); }
 
     dropCell(cell) {

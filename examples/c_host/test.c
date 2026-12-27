@@ -2286,7 +2286,7 @@ static void bare_vm(void) {
     CHECK(hb_vm_save(vm, NULL, 0).len == saving.len && hb_vm_save(0, NULL, 0).status != hbc_SaveStatus_Saved);
     hbc_Loading loading = hb_vm_load(state, saving.len, &p, &host);
     CHECK(loading.status == hbc_LoadStatus_Loaded && loading.vm && loading.vm != vm);
-    CHECK(hb_vm_do(loading.vm, 25, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 20 && desk.reply.bytes[19] == 3);
+    CHECK(hb_vm_do(loading.vm, 25, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 21 && desk.reply.bytes[19] == 3 && desk.reply.bytes[20] == 2);
     CHECK(hb_vm_do(loading.vm, 27, 0, page.bytes + 1, page.len - 1) == hbc_VmStatus_Value && desk.reply.len == page.len);
     CHECK(vm_cell(loading.vm, "pages") == hbc_VmStatus_Value);
     uint64_t refused_cell;
@@ -2294,6 +2294,12 @@ static void bare_vm(void) {
     CHECK(hb_vm_do(loading.vm, 10, refused_cell, NULL, 0) == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 3);
     CHECK(hb_vm_do(loading.vm, 29, 0, page.bytes, page.len + 7) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
     CHECK(vm_eval(loading.vm, "pages.charCodeAt(0)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 0xd800);
+    CHECK(vm_eval(loading.vm, "globalThis.pages=pages") == hbc_VmStatus_Value);
+    CHECK(hb_vm_do(loading.vm, 26, 1, page.bytes, page.len) == hbc_VmStatus_Value && desk.reply.len == 7 && desk.reply.bytes[6] == 0xd8);
+    CHECK(hb_vm_do(loading.vm, 28, 1, page.bytes, page.len + 7) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
+    CHECK(hb_vm_do(loading.vm, 25, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 42 && desk.reply.bytes[40] == 3 && desk.reply.bytes[41] == 3);
+    CHECK(hb_vm_do(loading.vm, 29, 1, page.bytes, page.len + 7) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
+    CHECK(vm_eval(loading.vm, "globalThis.pages.charCodeAt(0)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 0xd800);
     CHECK(vm_eval(vm, "turn()") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 2);
     CHECK(vm_eval(loading.vm, "turn() + twice(1)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 5);
     CHECK(hb_vm_do(loading.vm, 1, global, set.bytes, set.len - 1) == hbc_VmStatus_Value && desk.reply.bytes[0] == 10);

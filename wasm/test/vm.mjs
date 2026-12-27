@@ -140,6 +140,34 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(next.evalCell('a').promise.outcome().value, 'A'.repeat(20000));
     },
 
+    async 'vm: idle global strings keep their place across cells and a cold start'() {
+        for (const cold of [false, true]) {
+            let vm = new Vm();
+            const pages = 'p'.repeat(65536);
+            same(vm.evalCell('Object.keys(globalThis)').promise.outcome().value.json(), []);
+            const first = vm.evalCell(`globalThis.n=1; globalThis.pages='p'.repeat(65536)`).promise;
+            same(first.outcome().value, pages);
+            first.free();
+            same(vm.evalCell('n += 1; [n, typeof missing]').promise.outcome().value.json(), [2, 'undefined']);
+            same(vm.evalCell('1').promise.outcome().value, 1);
+            same(vm.reaches().includes('pages'), false);
+            same(vm.variable('pages', true), pages);
+            same(vm.takeOut('pages', pages, true), true);
+            if (cold) {
+                const state = vm.save();
+                same(state.length < pages.length, true);
+                vm = Vm.load(state).vm;
+            }
+            same(vm.variables(), [{ name: 'pages', length: pages.length, out: true, global: true }]);
+            const source = '[typeof missing, globalThis.n += 1, n, pages.length, Object.keys(globalThis)]';
+            same(vm.reaches(source).includes('pages'), true);
+            same(vm.putBack('pages', pages, true), true);
+            same(vm.evalCell(source).promise.outcome().value.json(), ['undefined', 3, 3, pages.length, ['n', 'pages']]);
+            vm.evalCell(`let pages='short'; 0`);
+            same([vm.variable('pages'), vm.variable('pages', true)], ['short', pages]);
+        }
+    },
+
     async 'vm: idle strings leave and come back, while host handles alone do not keep a value in use'() {
         const vm = new Vm(), text = 'x\ud800';
         vm.evalCell(`let pages='x\\ud800', read=()=>pages, body={}; 0`);

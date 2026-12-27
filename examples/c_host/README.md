@@ -413,7 +413,7 @@ Return `Started` from `call` to answer later, or return true from `pause` at eac
 | 22 DROP_CELL | Give up the waiting cell with number `id`. Its promise stays pending |
 | 23 CELL | The cell whose code runs or stands still, or 0 outside a cell. Also available from `stop` and `pause` |
 | 24 CELLS | The numbers of cells whose promises still wait |
-| 25 VARIABLES | Triples of name, UTF-16 length and whether the string is out |
+| 25 VARIABLES | Groups of name, UTF-16 length, whether the string is out and whether it is a global property |
 | 26 VARIABLE | Tagged UTF-8 name. Returns the string in memory or undefined |
 | 27 REACHES | Optional source as an untagged block. Returns names or true for all |
 | 28 TAKE_OUT | Tagged UTF-8 name and string. True if it removed this exact string |
@@ -421,6 +421,7 @@ Return `Started` from `call` to answer later, or return true from `pause` at eac
 | 30 HOLDS | References. Returns a boolean per reference, ignoring the host's handles |
 | 31 ERROR_INFO | Reference `id`. Returns name, message and original stack without getters; missing fields are undefined |
 
+For 26, 28 and 29 use `id` 0 for a lexical name or 1 for a writable, configurable own data property of `globalThis`. A name from 27 covers both.
 Use 27–30 between turns, not from `again`. Only 28 and 29 are refused while parked. Serialize storage and restoration between cells, and keep the original UTF-16 units, even lone surrogates.
 Save the key for each text with the VM, never overwrite a text, and delete it only when no live or saved VM needs it.
 

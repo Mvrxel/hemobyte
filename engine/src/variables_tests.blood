@@ -32,7 +32,8 @@ test "variables: the host stores first, only an exact match goes out, and an ini
             let before = vm.heap.bytes
             let fuel = vm.fuel
             let list = vm.variables()
-            assert list.len() == 1 && list[0].name == "pages" && list[0].length == 3001 && !list[0].out
+            assert list.len() == 2 && list[0].name == "pages" && list[0].length == 3001 && !list[0].out && !list[0].global
+            assert list[1].name == "extra" && list[1].length == 1 && !list[1].out && list[1].global
             assert vm.variable("other") is .None && vm.variable("n") is .None
             let .Some(text) = vm.variable("pages") else { assert false; return }
             assert text.unit(3000) == 0xd800
@@ -57,6 +58,92 @@ test "variables: the host stores first, only an exact match goes out, and an ini
             assert !vm.put_back("pages", text.clone())?
             assert vm.take_out("pages", .Latin1([])) && vm.put_back("pages", .Latin1([]))?
         }
+    }
+}
+
+test "variables: a global string leaves the heap and returns in the same slot" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = hb.Vm.new(hb.Limits { gc_stress: stress })
+            let _ = vm.eval_cell(b"globalThis.n=1; globalThis.pages='p'.repeat(65536); 0", "start", [])?
+            let _ = vm.eval_cell(b"n++; 1", "idle", [])?
+            // Enumerate before measuring: the first enumeration installs lazy globals.
+            let _ = vm.eval(b"let read=()=>pages.length, write=v=>pages=v; Object.keys(globalThis)", "cache", false)?
+            vm.collect()
+            let before = vm.heap.bytes
+            let _ = vm.eval(b"write(pages); read()", "prime", false)?
+            let .Some(text) = vm.variable("pages", true) else { assert false; return }
+            assert !vm.take_out("pages", .Latin1(Vec.filled(65536, 65u8)), true)
+            assert vm.take_out("pages", text, true) && !vm.take_out("pages", text, true)
+            for s in ["read()", "write(0)", "typeof pages", "globalThis.pages", "globalThis['pages']=0", "({...globalThis})", "JSON.stringify(globalThis)"] {
+                assert vm_tests.failure(mut vm, s).starts_with("ReferenceError: 'pages' is not in memory. Name it in the script, so that it is loaded before the script starts.")
+            }
+            assert vm.eval(b"'pages' in globalThis && Object.keys(globalThis).join() === 'n,pages'", "keys", false)? == hb.TRUE
+            vm.collect()
+            assert vm.heap.bytes + 50000 < before
+            let saved = vm.save()?
+            vm = hb.Vm.load(saved, vm.limits)?
+            let list = vm.variables()
+            assert list.len() == 1 && list[0].global && list[0].out && list[0].length == 65536
+            assert vm.put_back("pages", move text, true)?
+            assert vm.eval(b"read()===65536 && ++globalThis.n===3 && n===3 && typeof missing==='undefined' && Object.keys(globalThis).join()==='n,pages'", "back", false)? == hb.TRUE
+        }
+    }
+}
+
+test "variables: a property and a lexical name are independent, and new descriptors win" {
+    provide { Host } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.eval(b"globalThis.x='a'; Object.defineProperties(globalThis,{fixed:{value:'a',writable:true},ro:{value:'a',configurable:true},hidden:{value:'a',configurable:true,writable:true}})", "start", false)?
+        let text = hb.Text.Latin1(b"a")
+        assert !vm.take_out("fixed", text, true) && !vm.take_out("ro", text, true)
+        assert vm.take_out("hidden", text, true) && vm.put_back("hidden", text.clone(), true)?
+        assert vm.take_out("x", text, true)
+        let _ = vm.eval_cell(b"let x='b'; 0", "shadow", [])?
+        assert vm.take_out("x", .Latin1(b"b")) && vm.variables().len() == 3
+        assert vm.put_back("x", text.clone(), true)? && vm.put_back("x", .Latin1(b"b"))?
+        assert vm.eval(b"x==='b' && globalThis.x==='a' && Object.keys(globalThis).join()==='x'", "both", false)? == hb.TRUE
+        for source in ["delete globalThis.x", "Object.defineProperty(globalThis,'x',{value:'new'})", "Object.defineProperty(globalThis,'x',{get(){return 1}})"] {
+            let _ = vm.eval(b"Object.defineProperty(globalThis,'x',{value:'a', writable:true, configurable:true})", "reset", false)?
+            assert vm.take_out("x", text, true)
+            let _ = vm.eval(std.bytes.of_str(source), "change", false)?
+            assert !vm.put_back("x", text.clone(), true)?
+        }
+        let _ = vm.eval(b"globalThis[7]='a'", "index", false)?
+        assert vm.take_out("7", text, true)
+        assert vm.eval(b"let d=Object.getOwnPropertyDescriptor(globalThis,'7'); Object.defineProperty(globalThis,'copy',d); d.get===d.set && d.get.name==='7' && d.get.length===1", "descriptor", false)? == hb.TRUE
+        let saved = vm.save()?
+        vm = hb.Vm.load(saved, vm.limits)?
+        assert !vm.put_back("copy", text.clone(), true)? && vm.put_back("7", text.clone(), true)?
+        let _ = vm.eval(b"Object.freeze(globalThis)", "freeze", false)?
+        assert !vm.take_out("hidden", text, true)
+    }
+}
+
+test "variables: names, receivers, closures and waiting work lead to global properties" {
+    provide { Host } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        let _ = vm.heap.retain(vm.global_object)?
+        assert !has(vm.reaches(.Some(b"globalThis"))?, "Object")
+        let _ = vm.eval_cell(b"globalThis.x='abc'; globalThis.y='def'; globalThis.read=()=>x; const g=globalThis, alias=()=>g.x, captured=((o)=>()=>o.x)(g); 0", "start", [])?
+        let _ = vm.eval(b"function sloppy(){return this.x}; Object.defineProperty(globalThis,'getX',{get(){'use strict';return this.x}})", "sloppy", false)?
+        assert !has(vm.reaches()?, "x") && !has(vm.reaches(.Some(b"read()"))?, "y")
+        for s in ["x", "typeof x", "read()", "globalThis.x", "globalThis['x']", "g.x", "alias()", "captured()", "sloppy()", "this.x", "getX", "(function(){return this.x})()"] {
+            assert has(vm.reaches(.Some(std.bytes.of_str(s)))?, "x")
+        }
+        let prepared = vm.prepare(b"'use strict'; this.x", "strict")?
+        assert has(vm.reaches()?, "x")
+        vm.release_prepared(move prepared)?
+        let _ = vm.eval_cell(b"throw 1; let read=1", "aborted", [])?
+        assert has(vm.reaches(.Some(b"read()"))?, "x")
+        let _ = vm.eval_cell(b"let read=1; 0", "shadow", [])?
+        assert !has(vm.reaches(.Some(b"read"))?, "x")
+        let _ = vm.eval(b"Promise.resolve().then(captured); 0", "job", false)?
+        assert has(vm.reaches()?, "x")
+        let _ = vm.pump_jobs(10)?
+        assert !has(vm.reaches()?, "x")
+        let _ = vm.eval_cell(b"await 0; x.length", "wait", [])?
+        assert has(vm.reaches()?, "x")
     }
 }
 
