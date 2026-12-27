@@ -532,14 +532,13 @@ priv struct JsonSource { value: Value, start: u32, end: u32 }
 
 priv fn json_slot(obj: Value, key: Key) -> u64 { (obj.id().to_u64() << 32u64) | key.raw.to_u64() }
 
-/// Attach each child immediately. The rooted result keeps all open containers live without an AST.
 priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool, extended: bool = false) -> Value needs { hb.Host } fails { Stop, JsonError } {
     vm.root(src)
     json_bulk(mut vm, vm.heap.text_len(src))?
     let limit = vm.heap.limit
     defer { vm.heap.limit = limit }
-    let track = vm.is_callable(reviver)
-    if !track && !extended {
+    let callback = if vm.is_callable(reviver) { reviver } else { UNDEF }
+    if callback == UNDEF && !extended {
         let fuel = vm.fuel
         if json_read_text(mut vm, src, cancelled)? is .Some(v) { return v }
         // The text is probably wrong. Read it again to say how, without what was made so far.
@@ -547,6 +546,15 @@ priv fn json_parse(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool
         vm.heap.limit = limit
         vm.safe_point()?
     }
+    json_parse_detailed(mut vm, src, callback, cancelled, extended)?
+}
+
+/// Source spans, extended syntax and diagnostics need exact positions. Attach each child immediately
+/// so the rooted result keeps all open containers live without an AST.
+@inline(never)
+priv fn json_parse_detailed(mut vm: Vm, src: Value, reviver: Value, cancelled: () -> bool, extended: bool) -> Value needs { hb.Host } fails { Stop, JsonError } {
+    let limit = vm.heap.limit
+    let track = reviver != UNDEF
     let records: Map<u64, JsonSource> = Map.new()
     let stack: Vec<JsonParent> = []
     let i: u64 = 0
@@ -809,7 +817,19 @@ priv fn json_gap(mut vm: Vm, space: Value) -> Text needs { hb.Host } fails { Sto
 }
 
 priv struct JsonStyle {
-    to_json: Key, replacer: Value, list: Vec<Key>, list_len: Option<u64>, gap: Text
+    to_json: Key, replacer: Value = UNDEF, list: Vec<Key> = [], list_len: Option<u64> = .None, gap: Text = .Latin1([])
+}
+
+@inline(never)
+priv fn json_style(mut vm: Vm, to_json: Key, replacer: Value, space: Value) -> JsonStyle needs { hb.Host } fails { Stop } {
+    let style = JsonStyle { to_json }
+    if vm.is_callable(replacer) { style.replacer = replacer }
+    else if vm.array_is_array(replacer)? {
+        style.list = json_list(mut vm, replacer)?
+        style.list_len = .Some(style.list.len())
+    }
+    style.gap = json_gap(mut vm, space)?
+    move style
 }
 
 /// Get has already run. toJSON precedes the replacer; only then do we unbox or omit the value.
@@ -926,37 +946,21 @@ priv fn json_stringify_with(mut vm: Vm, mut plans: JsonPlans, value: Value, repl
     vm.heap.key_holders += 1
     defer { vm.heap.key_holders -= 1 }
     if plans.stale(vm) { json_forget(mut vm, mut plans, mut [])? }
-    let to_json = plans.to_json
-    let callback = if vm.is_callable(replacer) { replacer } else { UNDEF }
-    let list: Vec<Key> = []
-    let list_len: Option<u64> = .None
-    if callback == UNDEF && vm.array_is_array(replacer)? {
-        list = json_list(mut vm, replacer)?
-        list_len = .Some(list.len())
-    }
-    let gap = json_gap(mut vm, space)?
-    let style = JsonStyle { to_json, replacer: callback, list: move list, list_len, gap: move gap }
+    let style = if replacer == UNDEF && space == UNDEF { JsonStyle { to_json: plans.to_json } }
+        else { json_style(mut vm, plans.to_json, replacer, space)? }
     let out = JsonBuffer { bytes: Vec.filled(256, 0), limit: vm.heap.limit }
     let held: u64 = 0
-    let quick = callback == UNDEF && list_len is .None && !vm.maybe_missing(to_json)
+    let quick = style.replacer == UNDEF && style.list_len is .None && !vm.maybe_missing(style.to_json)
     let stack: Vec<JsonWrite> = []
-    let base = vm.roots.len()
-    let wrapper = UNDEF
-    if callback != UNDEF {
-        wrapper = vm.new_object(.Object, vm.protos.object)?
-        vm.root(wrapper)
-        json_define(mut vm, wrapper, K_EMPTY, value)?
-    }
     let root = value
     let plan = JSON_LIST
-    if quick { if plans.stale(vm) { json_forget(mut vm, mut plans, mut stack)? } }
+    if quick && plans.stale(vm) { json_forget(mut vm, mut plans, mut stack)? }
     if quick && json_quick(mut vm, mut plans, mut root, mut plan)? {
         if root == UNDEF { return UNDEF }
         json_put(mut vm, mut stack, mut out, root, plan, cancelled)?
     } else {
-        root = json_prepare(mut vm, style, wrapper, K_EMPTY, value)?
+        root = json_prepare_root(mut vm, style, value)?
         if root == UNDEF { return UNDEF }
-        vm.roots.truncate(base)
         json_write(mut vm, style, mut stack, mut out, root, cancelled)?
     }
     while !stack.is_empty() {
@@ -964,40 +968,59 @@ priv fn json_stringify_with(mut vm: Vm, mut plans: JsonPlans, value: Value, repl
             json_burst(mut vm, style.gap, mut plans, mut stack, mut out, mut held, cancelled)?
             if stack.is_empty() { break }
         }
-        let at = stack.len() - 1
-        let array = stack[at].members.array
-        if stack[at].members.pos == stack[at].members.len { json_close(mut vm, style.gap, mut stack, mut out)?; continue }
-        vm.poll_tick()?
-        // Reserve the growing output before running a getter, toJSON or the replacer.
-        json_keep(mut vm, mut held, out, plans)?
-        let holder = stack[at].members.obj
-        if array && callback == UNDEF {
-            // Each hole emits null and a separator. Don't preempt a getter or replacer with a size error.
-            let holes = json_holes(vm, holder, stack[at].members.pos, stack[at].members.len)
-            if holes > 0 { json_room(out.limit, 5 * holes, false)? }
-        }
-        let key = if stack[at].shape != NO_ID {
-            let f = plans.fields[stack[at].first.to_u64() + stack[at].members.pos]
-            stack[at].members.pos += 1
-            stack[at].name = f.end
-            f.key
-        } else { stack[at].members.next(mut vm, style.list)? }
-        let mark = vm.roots.len()
-        let raw = vm.get(holder, key)?
-        let v = json_prepare(mut vm, style, holder, key, raw)?
-        vm.roots.truncate(mark)
-        if !array && v == UNDEF { continue }
-        if stack[at].emitted { out.append(",")? }
-        stack[at].emitted = true
-        json_indent(mut vm, mut out, style.gap, stack.len())?
-        if !array {
-            json_name_out(mut vm, mut out, key, cancelled)?
-            if style.gap.len() != 0 { out.put(32)? }
-        }
-        json_write(mut vm, style, mut stack, mut out, v, cancelled)?
+        json_write_member(mut vm, style, plans, mut stack, mut out, mut held, cancelled)?
     }
     vm.heap.limit += held
     vm.new_text(json_finish(move out))?
+}
+
+@inline(never)
+priv fn json_prepare_root(mut vm: Vm, style: JsonStyle, value: Value) -> Value needs { hb.Host } fails { Stop } {
+    let base = vm.roots.len()
+    defer vm.roots.truncate(base)
+    let wrapper = UNDEF
+    if style.replacer != UNDEF {
+        wrapper = vm.new_object(.Object, vm.protos.object)?
+        vm.root(wrapper)
+        json_define(mut vm, wrapper, K_EMPTY, value)?
+    }
+    json_prepare(mut vm, style, wrapper, K_EMPTY, value)?
+}
+
+/// Resume where json_burst stopped, or visit every member when a replacer is present.
+@inline(never)
+priv fn json_write_member(mut vm: Vm, style: JsonStyle, plans: JsonPlans, mut stack: Vec<JsonWrite>, mut out: JsonBuffer, mut held: u64, cancelled: () -> bool) needs { hb.Host } fails { Stop, JsonError } {
+    let at = stack.len() - 1
+    let array = stack[at].members.array
+    if stack[at].members.pos == stack[at].members.len { json_close(mut vm, style.gap, mut stack, mut out)?; return }
+    vm.poll_tick()?
+    // Reserve the growing output before running a getter, toJSON or the replacer.
+    json_keep(mut vm, mut held, out, plans)?
+    let holder = stack[at].members.obj
+    if array && style.replacer == UNDEF {
+        // Each hole emits null and a separator. Don't preempt a getter or replacer with a size error.
+        let holes = json_holes(vm, holder, stack[at].members.pos, stack[at].members.len)
+        if holes > 0 { json_room(out.limit, 5 * holes, false)? }
+    }
+    let key = if stack[at].shape != NO_ID {
+        let f = plans.fields[stack[at].first.to_u64() + stack[at].members.pos]
+        stack[at].members.pos += 1
+        stack[at].name = f.end
+        f.key
+    } else { stack[at].members.next(mut vm, style.list)? }
+    let mark = vm.roots.len()
+    let raw = vm.get(holder, key)?
+    let v = json_prepare(mut vm, style, holder, key, raw)?
+    vm.roots.truncate(mark)
+    if !array && v == UNDEF { return }
+    if stack[at].emitted { out.append(",")? }
+    stack[at].emitted = true
+    json_indent(mut vm, mut out, style.gap, stack.len())?
+    if !array {
+        json_name_out(mut vm, mut out, key, cancelled)?
+        if style.gap.len() != 0 { out.put(32)? }
+    }
+    json_write(mut vm, style, mut stack, mut out, v, cancelled)?
 }
 
 pub fn json_install(mut vm: Vm) fails { Stop } {
