@@ -35,6 +35,9 @@ EXTRAS = {
     'realms': 'shadow_call',
     'bigints': '''Vm.big_arithmetic Heap.long_steps Heap.long_step Wide.from_big bigint_call big_parse bigint_convert
                   Wide.to_big Heap.big_result Heap.let_go big_to_text big_cmp_num big_neg show_big std.bigint.big_to_str''',
+    # Temporal duration arithmetic uses these too, but formatting ordinary dates and numbers does not.
+    'shared bigints': '''big_trunc std.bigint.BigInt.add std.bigint.BigInt.sub std.bigint.BigInt.mul
+                         std.bigint.BigInt.shl std.bigint.big_bit_op std.bigint.div_rem_signed''',
     'classes': '''Emitter.class_value Emitter.class_field Parser.class_definition Vm.class_instruction Vm.private_instruction
                   Parser.resolve_private Emitter.default_super Emitter.run_fields''',
     'decorators': '''Parser.decorators Parser.decorated_declaration Vm.decorate Vm.decorator_call Vm.run_initializers
