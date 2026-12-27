@@ -948,6 +948,24 @@ export function checkpointCases(hemobyte) {
         same([(await other).message, sent], ['the WebAssembly instance of this run failed', 0]);
     },
 
+    async 'a slow or failed after hook does not keep an answer out of the store'() {
+        for (const how of ['run', 'cell']) for (const slow of [false, true]) for (const wait of [0, 1]) {
+            let record = '', paid = 0;
+            const tools = { pay: () => { paid++; return slow ? sleep(1, paid) : paid; } }, hook = Promise.withResolvers(), told = Promise.withResolvers();
+            const write = text => { record += text; if (text.includes('"step":"answer"')) told.resolve(); };
+            const store = wait ? text => sleep(wait).then(() => write(text)) : write;
+            const start = (source, options) => how === 'run' ? new Sandbox().run(source, { tools, ...options }) : new Sandbox().session({ tools }).run(source, options);
+            const run = start('await pay(1); await pay(2)', { store, after: () => hook.promise }).catch(error => error);
+            // The answer is there while the hook still works, but the second call waits for the hook.
+            await Promise.race([told.promise, sleep(50)]);
+            hook.reject(new Error('bug'));
+            const error = await run;
+            same([error.code, error.cause.message, paid], ['host', 'bug', 1]);
+            // The corrected script gets the answer, and nobody pays again.
+            same([await start(how === 'run' ? 'return await pay(1)' : 'await pay(1)', { checkpoint: record }), paid], [1, 1]);
+        }
+    },
+
     async 'the store of the host has a call before its tool starts'() {
         for (const wait of [0, 1]) {
             const lines = [], seen = [], pay = id => (seen.push(lines.join('').includes(`"args":[${id}]`)), { receipt: id });
