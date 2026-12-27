@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- In Python, a `before` hook that catches cancellation can no longer start a tool after the run ends and cause a second payment on retry.
 - Python now stops the run and passes interruptions in host callbacks back to the caller instead of letting a tool run without approval.
 
 ## 0.1.5 preview (2026-12-26)

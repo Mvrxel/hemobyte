@@ -289,6 +289,7 @@ class Sandbox:
             raise ValueError('approve, answers and skip need the checkpoint that they are about')
         said = encode(decisions) if decisions else b''
         failure = []
+        ended = False
 
         def guarded(function, default=None):
             """No exception may enter the library. The first one ends the run."""
@@ -343,6 +344,8 @@ class Sandbox:
             except Exception as e:
                 moved.set()
                 raise NotStarted from e
+            if ended:      # `before` may have caught the cancellation.
+                return
             started.add(asyncio.current_task())
             moved.set()
             answer = {}
@@ -398,6 +401,7 @@ class Sandbox:
             if cell:
                 self._c.hb_decline(run)     # The script must not go on after its error.
             # No tool starts after the end of its run.
+            ended = True
             for task in early():
                 task.cancel()
                 self._c.hb_unsend(run, pending.pop(task))
@@ -420,6 +424,7 @@ class Sandbox:
                 raise failure[0]
             raise
         finally:
+            ended = True
             for task in pending:
                 task.cancel()
             (self._c.hb_cancel if cell else self._c.hb_release)(run)

@@ -371,6 +371,30 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         answers = {step['id']: step['value'] for step in steps if step['step'] == 'answer'}
         self.assertEqual((caught.exception.code, paid, answers), ('host', [1], {1: 1, 2: None}))
 
+        async def wait(call):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return
+
+        for kind in ('run', 'cell', 'store'):
+            with self.subTest(kind=kind):
+                paid, lines = [], []
+                tools = {'pay': paid.append}
+                options = {'store': lines.append} if kind == 'store' else {}
+                with self.box.session(tools) as session:
+                    run = session.run if kind == 'cell' else self.box.run
+                    if kind != 'cell':
+                        options['tools'] = tools
+                    with self.assertRaises(ScriptError) as caught:
+                        await run('await pay(1)', before=wait, seconds=0.015, **options)
+                    self.assertEqual(caught.exception.code, 'timeout')
+                    await asyncio.sleep(0)
+                    self.assertEqual(paid, [])
+                    record = ''.join(lines) or caught.exception.checkpoint
+                    await run('await pay(1)', checkpoint=record, **options)
+                    self.assertEqual(paid, [1])
+
     async def test_the_store_has_a_call_before_its_tool_and_keeps_a_good_run(self):
         record = []
 
