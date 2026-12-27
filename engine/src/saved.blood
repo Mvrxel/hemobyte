@@ -1,0 +1,1652 @@
+/// The state of a run as bytes. One function for each type names its parts in their order, and a Tape either writes or reads
+/// them there, so the two cannot differ. Ids stay as they are: several places keep one as a plain number.
+namespace hb
+
+/// The bytes are not what a Tape wrote, or name something that is not there.
+@derive(Copy, Eq, Show)
+struct Damaged {}
+
+/// The tables whose entries have ids, as places in Tape.live and Tape.first.
+const IN_OBJS: u64 = 0
+const IN_STRS: u64 = 1
+const IN_CELLS: u64 = 2
+const IN_SHAPES: u64 = 3
+const IN_PAIRS: u64 = 4
+const IN_WIDES: u64 = 5
+const IN_BIGS: u64 = 6
+const IN_MATCHERS: u64 = 7
+const IN_ATOMS: u64 = 8
+const IN_ARRAYS: u64 = 9
+const IN_FUNCS: u64 = 10
+const IN_BUILTINS: u64 = 11
+const IN_ITERS: u64 = 12
+const IN_COLLECTIONS: u64 = 13
+const IN_REGEXPS: u64 = 14
+const IN_REGISTRIES: u64 = 15
+const IN_GENERATORS: u64 = 16
+const IN_PROMISES: u64 = 17
+const IN_REACTIONS: u64 = 18
+const IN_BUFFERS: u64 = 19
+const IN_VIEWS: u64 = 20
+const IN_TEMPORALS: u64 = 21
+const IN_CODES: u64 = 22
+const IN_REALMS: u64 = 23
+const IN_MODULES: u64 = 24
+const IN_SCRIPTS: u64 = 25
+const TABLES: u64 = 26
+
+/// first: how many entries each table of the image has. Ids are written as the distance from there, so those of what the
+/// script made take a byte or two.
+/// room: how many more entries may be made while reading. memory: the bytes that the limits allow in all. short: whether they
+/// stopped the reading.
+struct Tape { loading: bool, bytes: Vec<u8>, at: u64 = 0, room: u64 = std.u64.MAX, memory: u64 = std.u64.MAX, short: bool = false, first: [u64; 26] = [0u64; 26], live: Vec<Vec<bool>> = [] }
+
+fn Tape.left(t: Tape) -> u64 { t.bytes.len() - t.at }
+
+/// Seven bits in each byte, the low ones first. There is one way to write a number.
+fn Tape.word(mut t: Tape, mut x: u64) fails { Damaged } {
+    if !t.loading {
+        let rest = x
+        while rest >= 128 { t.bytes.push((rest & 127).to_u8() | 128u8); rest = rest >> 7 }
+        t.bytes.push(rest.to_u8())
+        return
+    }
+    let value = 0u64
+    let shift = 0u64
+    loop {
+        if t.at == t.bytes.len() || shift > 63 { fail Damaged {} }
+        let b = t.bytes[t.at].to_u64()
+        t.at += 1
+        if shift == 63 && b > 1 || shift > 0 && b == 0 { fail Damaged {} }
+        value |= (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    x = value
+}
+/// Eight bytes, for bits that are rarely small.
+fn Tape.bits(mut t: Tape, mut x: u64) fails { Damaged } {
+    if !t.loading { t.bytes.push_u64_le(x); return }
+    if t.left() < 8 { fail Damaged {} }
+    x = std.bytes.load_u64_le(t.bytes, t.at)
+    t.at += 8
+}
+fn Tape.below(mut t: Tape, mut x: u64, end: u64) fails { Damaged } {
+    t.word(mut x)?
+    if x >= end { fail Damaged {} }
+}
+fn Tape.u32(mut t: Tape, mut x: u32) fails { Damaged } {
+    let wide = x.to_u64()
+    t.below(mut wide, 0x1_0000_0000)?
+    x = wide.to_u32()
+}
+fn Tape.u16(mut t: Tape, mut x: u16) fails { Damaged } {
+    let wide = x.to_u64()
+    t.below(mut wide, 0x1_0000)?
+    x = wide.to_u16()
+}
+fn Tape.u8(mut t: Tape, mut x: u8) fails { Damaged } {
+    if !t.loading { t.bytes.push(x); return }
+    if t.left() == 0 { fail Damaged {} }
+    x = t.bytes[t.at]
+    t.at += 1
+}
+fn Tape.flag(mut t: Tape, mut x: bool) fails { Damaged } {
+    let byte = if x { 1u8 } else { 0u8 }
+    t.u8(mut byte)?
+    if byte > 1 { fail Damaged {} }
+    x = byte == 1
+}
+/// Small numbers of either sign are short.
+@overflow(wrap) fn zigzag(x: i64) -> u64 { ((x << 1i64) ^ (x >> 63i64)).to_u64() }
+@overflow(wrap) fn unzigzag(x: u64) -> i64 { (x >> 1).to_i64() ^ (0i64 - (x & 1).to_i64()) }
+fn Tape.i64(mut t: Tape, mut x: i64) fails { Damaged } {
+    let z = zigzag(x)
+    t.word(mut z)?
+    x = unzigzag(z)
+}
+fn Tape.i32(mut t: Tape, mut x: i32) fails { Damaged } {
+    let wide = x.to_i64()
+    t.i64(mut wide)?
+    if wide < std.i32.MIN.to_i64() || wide > std.i32.MAX.to_i64() { fail Damaged {} }
+    x = wide.to_i32()
+}
+fn Tape.f64(mut t: Tape, mut x: f64) fails { Damaged } {
+    let raw = x.to_bits()
+    t.bits(mut raw)?
+    x = std.f64.from_bits(raw)
+}
+/// How many entries follow. Each takes at least `least` bytes, so a wrong number cannot ask for more memory than there are
+/// bytes.
+fn Tape.count(mut t: Tape, n: u64, least: u64) -> u64 fails { Damaged } {
+    let x = n
+    t.word(mut x)?
+    if t.loading && x > t.left() / least { fail Damaged {} }
+    x
+}
+fn Tape.block(mut t: Tape, mut b: Vec<u8>) fails { Damaged } {
+    let n = t.count(b.len(), 1)?
+    if !t.loading { t.bytes.push_bytes(b); return }
+    b = t.bytes[t.at..t.at + n].to_vec()
+    t.at += n
+}
+fn Tape.text(mut t: Tape, mut s: str) fails { Damaged } {
+    let b = std.bytes.of_str(s)
+    t.block(mut b)?
+    if t.loading { s = std.text.from_utf8(b) catch { _ => fail Damaged {} } }
+}
+
+// Ids
+
+/// Whether this id names a live entry.
+@inline fn Tape.has(t: Tape, table: u64, id: u64) -> bool { id < t.live[table].len() && t.live[table][id] }
+/// The id as its distance from the end of the image's table.
+fn Tape.near(t: Tape, table: u64, id: u32) -> u64 { zigzag(id.to_i64() - t.first[table].to_i64()) }
+fn Tape.far(t: Tape, table: u64, x: u64) -> u32 fails { Damaged } {
+    if x >= 0x2_0000_0000 { fail Damaged {} }
+    let id = unzigzag(x) + t.first[table].to_i64()
+    if id < 0 || id >= t.live[table].len().to_i64() || !t.live[table][id.to_u64()] { fail Damaged {} }
+    id.to_u32()
+}
+/// An id of a live entry. While writing, one of a dead entry is a mistake in the engine, and refusing it keeps a file from
+/// being made that nobody could read.
+fn Tape.id(mut t: Tape, table: u64, mut id: u32) fails { Damaged } {
+    if !t.loading && (!t.has(table, id.to_u64())) { fail Damaged {} }
+    let x = t.near(table, id)
+    t.word(mut x)?
+    if t.loading { id = t.far(table, x)? }
+}
+/// The same where NO_ID stands for none.
+fn Tape.maybe_id(mut t: Tape, table: u64, mut id: u32) fails { Damaged } {
+    let none = id == NO_ID
+    t.flag(mut none)?
+    if none { id = NO_ID } else { t.id(table, mut id)? }
+}
+/// The key of a property: an index, or the id of an atom. 0 is no key.
+fn Tape.key(mut t: Tape, mut k: Key) fails { Damaged } {
+    // The top bit goes last, so that atoms are short.
+    let x = (k.raw & ~INDEX_BIT).to_u64() * 2 + (k.raw >> 31).to_u64()
+    t.below(mut x, 0x1_0000_0000)?
+    k = Key { raw: (x >> 1).to_u32() | (if x & 1 == 1 { INDEX_BIT } else { 0u32 }) }
+    if k.raw != 0 && k.raw < INDEX_BIT && !t.has(IN_ATOMS, k.raw.to_u64()) { fail Damaged {} }
+}
+
+// Values. The low three bits say what the others are.
+
+const AS_MISC: u64 = 0
+const AS_INT: u64 = 1
+const AS_OBJ: u64 = 2
+const AS_STR: u64 = 3
+const AS_CELL: u64 = 4      // two more bits: a cell, a pair or a matcher
+const AS_SYM: u64 = 5
+const AS_BIG: u64 = 6       // two more bits: the number itself, a wide or a long one
+const AS_DOUBLE: u64 = 7    // its bits follow
+
+fn Tape.value(mut t: Tape, mut v: Value) fails { Damaged } {
+    let x = if t.loading { 0u64 } else { t.packed(v)? }
+    t.word(mut x)?
+    if x == AS_DOUBLE {
+        t.bits(mut v.raw)?
+        // The bits of another value, or of a NaN that no arithmetic makes, would be taken for an id.
+        if !v.is_double() || v.as_num() != v.as_num() && v.raw << 1 != 0xfff0_0000_0000_0000u64 { fail Damaged {} }
+        return
+    }
+    if t.loading { v = t.unpacked(x)? }
+}
+priv fn Tape.packed(t: Tape, v: Value) -> u64 fails { Damaged } {
+    if v.is_double() { return AS_DOUBLE }
+    let id = v.id()
+    match v.raw >> 48 {
+        TAG_INT => zigzag(v.as_int().to_i64()) << 3 | AS_INT
+        TAG_MISC => id.to_u64() << 3 | AS_MISC
+        TAG_OBJ => t.known(IN_OBJS, id)? << 3 | AS_OBJ
+        TAG_STR => t.known(IN_STRS, id)? << 3 | AS_STR
+        TAG_SYM => t.known(IN_ATOMS, id)? << 3 | AS_SYM
+        TAG_CELL => {
+            if v.raw & PAIR_BIT != 0 { t.known(IN_PAIRS, id)? << 5 | 1 << 3 | AS_CELL }
+            else if v.raw & MATCHER_BIT != 0 { t.known(IN_MATCHERS, id)? << 5 | 2 << 3 | AS_CELL }
+            else { t.known(IN_CELLS, id)? << 5 | AS_CELL }
+        }
+        _ => {
+            if v.is_tiny() { zigzag(v.tiny()) << 5 | AS_BIG }
+            else if v.is_long() { t.known(IN_BIGS, id)? << 5 | 2 << 3 | AS_BIG }
+            else { t.known(IN_WIDES, id)? << 5 | 1 << 3 | AS_BIG }
+        }
+    }
+}
+priv fn Tape.known(t: Tape, table: u64, id: u32) -> u64 fails { Damaged } {
+    if !t.has(table, id.to_u64()) { fail Damaged {} }
+    t.near(table, id)
+}
+priv fn Tape.unpacked(t: Tape, x: u64) -> Value fails { Damaged } {
+    let rest = x >> 3
+    match x & 7 {
+        AS_MISC => {
+            if rest > 5 && (rest < LATER_BIT || rest > LATER_BIT + 255) { fail Damaged {} }
+            Value { raw: TAG_MISC << 48 | rest }
+        }
+        AS_INT => {
+            if rest > 0xffff_ffff { fail Damaged {} }
+            Value.int(unzigzag(rest).to_i32())
+        }
+        AS_OBJ => Value { raw: TAG_OBJ << 48 | t.far(IN_OBJS, rest)?.to_u64() }
+        AS_STR => Value { raw: TAG_STR << 48 | t.far(IN_STRS, rest)?.to_u64() }
+        AS_SYM => Value { raw: TAG_SYM << 48 | t.far(IN_ATOMS, rest)?.to_u64() }
+        AS_CELL => match rest & 3 {
+            0 => Value { raw: TAG_CELL << 48 | t.far(IN_CELLS, rest >> 2)?.to_u64() }
+            1 => Value { raw: TAG_CELL << 48 | PAIR_BIT | t.far(IN_PAIRS, rest >> 2)?.to_u64() }
+            2 => Value { raw: TAG_CELL << 48 | MATCHER_BIT | t.far(IN_MATCHERS, rest >> 2)?.to_u64() }
+            _ => { fail Damaged {} }
+        }
+        AS_BIG => match rest & 3 {
+            0 => {
+                let v = Value.of_tiny(unzigzag(rest >> 2))
+                if v == HOLE { fail Damaged {} }
+                v
+            }
+            1 => Value { raw: TAG_BIG << 48 | WIDE_BIT | t.far(IN_WIDES, rest >> 2)?.to_u64() }
+            2 => Value { raw: TAG_BIG << 48 | t.far(IN_BIGS, rest >> 2)?.to_u64() }
+            _ => { fail Damaged {} }
+        }
+        _ => { fail Damaged {} }
+    }
+}
+fn Tape.values(mut t: Tape, mut vs: Vec<Value>) fails { Damaged } {
+    let n = t.count(vs.len(), 1)?
+    if t.loading { vs = Vec.filled(n, UNDEF) }
+    for v in mut vs { t.value(mut v)? }
+}
+
+// The entries of the heap
+
+/// What a table of the heap holds. blank is what a free entry looks like.
+trait Saved {
+    fn blank() -> Self
+    fn pass(mut x: Self, mut t: Tape) fails { Damaged }
+}
+
+fn Tape.list<T: Saved + std.Storable>(mut t: Tape, mut items: Vec<T>) fails { Damaged } {
+    let n = t.count(items.len(), 1)?
+    if t.loading { items = Vec.with_capacity(n); for _ in 0..n { items.push(Saved.blank<T>()) } }
+    for i in 0..n { items[i].pass(mut t)? }
+}
+
+/// The table that Obj.data of this class is a place in, or TABLES if the class has none.
+priv fn Class.table(c: Class) -> u64 {
+    match c {
+        .Object => IN_MODULES
+        .ShadowRealm => IN_REALMS
+        .Generator => IN_GENERATORS
+        .Promise => IN_PROMISES
+        .Array | .Arguments | .AsyncGenerator | .WeakRef | .Intl | .Job => IN_ARRAYS
+        .FinalizationRegistry => IN_REGISTRIES
+        .Function => IN_FUNCS
+        .Native => IN_BUILTINS
+        .Map | .Set | .WeakMap | .WeakSet => IN_COLLECTIONS
+        .Iterator => IN_ITERS
+        .RegExp => IN_REGEXPS
+        .Temporal => IN_TEMPORALS
+        .ArrayBuffer => IN_BUFFERS
+        .TypedArray | .DataView => IN_VIEWS
+        .Proxy => IN_PAIRS
+        .Error => IN_STRS
+        .Boolean | .Number | .String | .Symbol | .BigInt | .Date | .DisposableStack | .AsyncDisposableStack => IN_CELLS
+        // A host resource belongs to one process.
+        .Host | .Bound | .RawJSON | .ModuleSource => TABLES
+    }
+}
+
+impl Saved for Obj {
+    fn blank() -> Obj { Obj { shape: NO_ID, data: NO_ID, class: .Object, flags: 0u8, slots: [] } }
+    fn pass(mut o: Obj, mut t: Tape) fails { Damaged } {
+        let class = o.class.tag()
+        t.below(mut class, Class.values().len())?
+        o.class = Class.values()[class]
+        t.u8(mut o.flags)?
+        t.id(IN_SHAPES, mut o.shape)?
+        let table = o.class.table()
+        if table == TABLES { if t.loading { o.data = NO_ID } else if o.data != NO_ID { fail Damaged {} } }
+        else { t.maybe_id(table, mut o.data)? }
+        t.values(mut o.slots)?
+    }
+}
+
+impl Saved for Shape {
+    fn blank() -> Shape { Shape { proto: NULL, keys: [], flags: [], dictionary: false } }
+    fn pass(mut s: Shape, mut t: Tape) fails { Damaged } {
+        t.value(mut s.proto)?
+        t.flag(mut s.dictionary)?
+        let n = t.count(s.keys.len(), 2)?
+        if t.loading { s.keys = Vec.filled(n, DELETED); s.flags = Vec.filled(n, 0u8); s.seen = false; s.dead = 0 }
+        for i in 0..n {
+            t.key(mut s.keys[i])?
+            t.u8(mut s.flags[i])?
+            if t.loading && s.keys[i] == DELETED { s.dead += 1 }
+        }
+        // Powers of two, or 0 for no index. After many deletes it is larger than the keys need.
+        let size = if s.index.is_empty() { 0u64 } else { s.index.len().trailing_zeros() }
+        while !t.loading && 1u64 << size > n * 8 + 64 { size -= 1 }
+        t.below(mut size, 33)?
+        if !t.loading { return }
+        s.index = []
+        if size == 0 { return }
+        if 1u64 << size < n * 2 || 1u64 << size > n * 8 + 64 { fail Damaged {} }
+        s.index = Vec.filled(1u64 << size, 0u32)
+        for i in 0..n { if s.keys[i] != DELETED { s.link(i) } }
+    }
+}
+
+impl Saved for Func {
+    fn blank() -> Func { Func { code: NO_ID, native: 0u16, realm: 0u16, cells: [], this: UNDEF, target: UNDEF, bound: [], home: UNDEF } }
+    fn pass(mut f: Func, mut t: Tape) fails { Damaged } {
+        t.maybe_id(IN_CODES, mut f.code)?
+        t.u16(mut f.native)?
+        t.realm(mut f.realm)?
+        let n = t.count(f.cells.len(), 1)?
+        if t.loading { f.cells = Vec.filled(n, 0u32) }
+        for c in mut f.cells { t.id(IN_CELLS, mut c)? }
+        t.value(mut f.this)?
+        t.value(mut f.target)?
+        t.value(mut f.home)?
+        t.values(mut f.bound)?
+    }
+}
+fn Tape.realm(mut t: Tape, mut r: u16) fails { Damaged } {
+    let id = r.to_u32()
+    t.id(IN_REALMS, mut id)?
+    r = id.to_u16()
+}
+
+impl Saved for Builtin {
+    fn blank() -> Builtin { Builtin { native: 0u16, realm: 0u16, length: 0u32, name: UNDEF } }
+    fn pass(mut b: Builtin, mut t: Tape) fails { Damaged } {
+        t.u16(mut b.native)?
+        t.realm(mut b.realm)?
+        t.u32(mut b.length)?
+        t.value(mut b.name)?
+    }
+}
+impl Saved for Value {
+    fn blank() -> Value { UNDEF }
+    fn pass(mut v: Value, mut t: Tape) fails { Damaged } { t.value(mut v)? }
+}
+impl Saved for (Value, Value) {
+    fn blank() -> (Value, Value) { (UNDEF, UNDEF) }
+    fn pass(mut p: (Value, Value), mut t: Tape) fails { Damaged } { t.value(mut p.0)?; t.value(mut p.1)? }
+}
+/// The elements of an array.
+impl Saved for Vec<Value> {
+    fn blank() -> Vec<Value> { [] }
+    fn pass(mut vs: Vec<Value>, mut t: Tape) fails { Damaged } { t.values(mut vs)? }
+}
+impl Saved for Wide {
+    fn blank() -> Wide { Wide { a: 0u64, b: 0u64, c: 0u64, d: 0u64, s: 0u64 } }
+    fn pass(mut w: Wide, mut t: Tape) fails { Damaged } {
+        t.word(mut w.a)?; t.word(mut w.b)?; t.word(mut w.c)?; t.word(mut w.d)?; t.word(mut w.s)?
+    }
+}
+impl Saved for std.bigint.BigInt {
+    fn blank() -> std.bigint.BigInt { std.bigint.BigInt.zero() }
+    fn pass(mut x: std.bigint.BigInt, mut t: Tape) fails { Damaged } {
+        let digits = if t.loading { "" } else { x.to_str_radix(16) }
+        t.text(mut digits)?
+        if t.loading { x = std.bigint.BigInt.parse_radix(digits, 16) catch { _ => fail Damaged {} } }
+    }
+}
+impl Saved for Iter {
+    fn blank() -> Iter { Iter { target: UNDEF, serial: 0u64, index: 0u64, kind: 0u8 } }
+    fn pass(mut it: Iter, mut t: Tape) fails { Damaged } {
+        t.u8(mut it.kind)?
+        t.value(mut it.target)?
+        t.word(mut it.index)?
+        if it.kind != ENUM_SHAPE { t.word(mut it.serial)?; return }
+        let shape = it.serial.to_u32()
+        t.id(IN_SHAPES, mut shape)?
+        it.serial = shape.to_u64()
+    }
+}
+impl Saved for RegexpData {
+    fn blank() -> RegexpData { RegexpData { pattern: UNDEF, matcher: UNDEF } }
+    fn pass(mut r: RegexpData, mut t: Tape) fails { Damaged } {
+        t.value(mut r.pattern)?
+        t.value(mut r.matcher)?
+        t.realm(mut r.realm)?
+    }
+}
+impl Saved for Registration {
+    fn blank() -> Registration { Registration { target: UNDEF, held: UNDEF, token: UNDEF } }
+    fn pass(mut r: Registration, mut t: Tape) fails { Damaged } { t.value(mut r.target)?; t.value(mut r.held)?; t.value(mut r.token)? }
+}
+impl Saved for Registry {
+    fn blank() -> Registry { Registry {} }
+    fn pass(mut r: Registry, mut t: Tape) fails { Damaged } {
+        t.value(mut r.job)?
+        t.list(mut r.cells)?
+        t.below(mut r.ready, r.cells.len() + 1)?
+        t.flag(mut r.queued)?
+    }
+}
+/// Phase.Running cannot occur: nothing is saved while a frame is on the stack.
+impl Saved for Suspended {
+    fn blank() -> Suspended { Suspended {} }
+    fn pass(mut s: Suspended, mut t: Tape) fails { Damaged } {
+        let phase = match s.state { .Start => 0u64, .Yield => 1, .Done => 2, .Running => 3 }
+        t.below(mut phase, 3)?
+        s.state = match phase { 0 => Phase.Start, 1 => .Yield, _ => .Done }
+        if phase == 2 { if t.loading { s = Suspended {} }; return }
+        t.value(mut s.callee)?
+        t.id(IN_CODES, mut s.code)?
+        t.id(IN_OBJS, mut s.func)?
+        t.id(IN_FUNCS, mut s.data)?
+        t.realm(mut s.realm)?
+        t.u32(mut s.pc)?
+        t.u32(mut s.next)?
+        t.u32(mut s.size)?
+        t.u8(mut s.to)?
+        t.u8(mut s.kind)?
+        let live = t.count(s.live.to_u64(), 1)?
+        if live > s.size.to_u64() || s.size > MAX_REGS || s.to.to_u32() >= s.size || s.kind.to_u32() >= s.size { fail Damaged {} }
+        s.live = live.to_u32()
+        if t.loading { s.regs = Vec.filled(s.size.to_u64(), UNDEF) }
+        for i in 0..live { t.value(mut s.regs[i])? }
+    }
+}
+impl Saved for PromiseData {
+    fn blank() -> PromiseData { PromiseData {} }
+    fn pass(mut p: PromiseData, mut t: Tape) fails { Damaged } {
+        t.value(mut p.status)?
+        if p.status != UNDEF && p.status != TRUE && p.status != FALSE { fail Damaged {} }
+        t.value(mut p.result)?
+        let table = if p.status == UNDEF { IN_REACTIONS } else { IN_OBJS }
+        t.maybe_id(table, mut p.first)?
+        t.maybe_id(table, mut p.last)?
+        // Nothing wakes this function any more, so a collection may already have freed what it holds. See Heap.mark_reaction.
+        let task = if !t.loading && p.task != NO_ID && !t.has(IN_GENERATORS, p.task.to_u64()) { NO_ID } else { p.task }
+        t.maybe_id(IN_GENERATORS, mut task)?
+        if t.loading { p.task = task }
+        let marks = (if p.handled { 1u64 } else { 0u64 }) + (match p.turn { .Script => 0u64, .Open => 2, .Over => 4 })
+        t.below(mut marks, 6)?
+        p.handled = marks & 1 == 1
+        p.turn = if marks < 2 { HostTurn.Script } else if marks < 4 { .Open } else { .Over }
+    }
+}
+impl Saved for Reaction {
+    fn blank() -> Reaction { Reaction {} }
+    fn pass(mut r: Reaction, mut t: Tape) fails { Damaged } {
+        t.u8(mut r.kind)?
+        if r.kind > ON_REASON { fail Damaged {} }
+        t.realm(mut r.realm)?
+        t.maybe_id(IN_REACTIONS, mut r.next)?
+        t.value(mut r.source)?
+        t.value(mut r.child)?
+        t.value(mut r.yes)?
+        t.value(mut r.no)?
+    }
+}
+/// Bytes that another thread can see belong to the host.
+impl Saved for Buffer {
+    fn blank() -> Buffer { Buffer { bytes: [], max: NO_MAX, detached: false } }
+    fn pass(mut b: Buffer, mut t: Tape) fails { Damaged } {
+        if b.backing.is_some() { fail Damaged {} }
+        t.block(mut b.bytes)?
+        // One more than the largest length, or 0 for none.
+        let max = if b.max == NO_MAX { 0u64 } else { b.max + 1 }
+        t.below(mut max, MAX_BUFFER + 2)?
+        b.max = if max == 0 { NO_MAX } else { max - 1 }
+        t.flag(mut b.detached)?
+        t.flag(mut b.immutable)?
+        t.flag(mut b.shared)?
+        if b.bytes.len() > MAX_BUFFER || b.max < b.bytes.len() || b.detached && !b.bytes.is_empty() { fail Damaged {} }
+    }
+}
+impl Saved for View {
+    fn blank() -> View { View { buffer: UNDEF, offset: 0u64, length: 0u64, kind: .Bytes } }
+    fn pass(mut v: View, mut t: Tape) fails { Damaged } {
+        let kind = v.kind.tag()
+        t.below(mut kind, ViewKind.values().len())?
+        v.kind = ViewKind.values()[kind]
+        t.value(mut v.buffer)?
+        t.id(IN_BUFFERS, mut v.data)?
+        t.word(mut v.offset)?
+        let tracks = v.length == TRACKS
+        t.flag(mut tracks)?
+        if !tracks { t.word(mut v.length)? }
+        if v.offset > MAX_BUFFER || !tracks && v.length > MAX_BUFFER { fail Damaged {} }
+        if t.loading { if tracks { v.length = TRACKS }; v.end = if tracks { std.u64.MAX } else { v.offset + v.length * v.kind.width() } }
+    }
+}
+impl Saved for TemporalData {
+    fn blank() -> TemporalData { TemporalData { kind: T_INSTANT } }
+    fn pass(mut d: TemporalData, mut t: Tape) fails { Damaged } {
+        t.u8(mut d.kind)?
+        if d.kind < T_INSTANT || d.kind > T_ZONED { fail Damaged {} }
+        if d.kind == T_DURATION { for x in mut d.duration { t.f64(mut x)? }; return }
+        t.i32(mut d.iso.year)?; t.i32(mut d.iso.month)?; t.i32(mut d.iso.day)?
+        t.i32(mut d.iso.hour)?; t.i32(mut d.iso.minute)?; t.i32(mut d.iso.second)?
+        t.i32(mut d.iso.millisecond)?; t.i32(mut d.iso.microsecond)?; t.i32(mut d.iso.nanosecond)?
+        t.u8(mut d.iso.calendar)?
+        t.i64(mut d.epoch_ms)?
+        t.i32(mut d.sub_ms)?
+        t.value(mut d.zone)?
+        t.i64(mut d.offset_ns)?
+    }
+}
+
+// Code
+
+impl Saved for Capture {
+    fn blank() -> Capture { Capture { from_register: false, index: 0u32 } }
+    fn pass(mut c: Capture, mut t: Tape) fails { Damaged } { t.flag(mut c.from_register)?; t.u32(mut c.index)? }
+}
+impl Saved for Handler {
+    fn blank() -> Handler { Handler { start: 0u32, end: 0u32, target: 0u32, reg: 0u8 } }
+    fn pass(mut h: Handler, mut t: Tape) fails { Damaged } { t.u32(mut h.start)?; t.u32(mut h.end)?; t.u32(mut h.target)?; t.u8(mut h.reg)? }
+}
+impl Saved for Visible {
+    fn blank() -> Visible { Visible { name: 0u32, kind: .Var, at: Capture.blank() } }
+    fn pass(mut v: Visible, mut t: Tape) fails { Damaged } {
+        t.u32(mut v.name)?
+        let kind = v.kind.tag()
+        t.below(mut kind, Bk.values().len())?
+        v.kind = Bk.values()[kind]
+        v.at.pass(mut t)?
+        t.u32(mut v.element)?
+    }
+}
+impl Saved for EvalSite {
+    fn blank() -> EvalSite { EvalSite { names: [], args: NO_ID, owner: 0u32, script: false, strict: false } }
+    fn pass(mut e: EvalSite, mut t: Tape) fails { Damaged } {
+        t.list(mut e.names)?
+        t.u32(mut e.args)?
+        t.u32(mut e.owner)?
+        t.flag(mut e.script)?
+        t.flag(mut e.strict)?
+    }
+}
+impl Saved for Ins {
+    fn blank() -> Ins { Ins { op: .Move, a: 0u8, b: 0u8, c: 0u8, imm: 0i32 } }
+    fn pass(mut i: Ins, mut t: Tape) fails { Damaged } {
+        let op = i.op.tag().to_u8()
+        t.u8(mut op)?
+        if op.to_u64() >= Op.values().len() { fail Damaged {} }
+        i.op = Op.values()[op.to_u64()]
+        t.u8(mut i.a)?; t.u8(mut i.b)?; t.u8(mut i.c)?
+        t.i32(mut i.imm)?
+    }
+}
+impl Saved for Code {
+    fn blank() -> Code {
+        Code { ins: [], consts: [], children: [], captures: [], handlers: [], lines: [], name: UNDEF, script: 0u32, regs: 0u32, params: 0u32, length: 0u32, flags: 0u32 }
+    }
+    fn pass(mut c: Code, mut t: Tape) fails { Damaged } {
+        t.list(mut c.ins)?
+        t.values(mut c.consts)?
+        let n = t.count(c.children.len(), 1)?
+        if t.loading { c.children = Vec.filled(n, 0u32) }
+        for id in mut c.children { t.id(IN_CODES, mut id)? }
+        t.list(mut c.captures)?
+        t.list(mut c.handlers)?
+        let places = t.count(c.lines.len(), 2)?
+        if t.loading { c.lines = Vec.filled(places, (0u32, 0u32)) }
+        let before = (0i64, 0i64)
+        for line in mut c.lines {
+            let step = (line.0.to_i64() - before.0, line.1.to_i64() - before.1)
+            t.i64(mut step.0)?
+            t.i64(mut step.1)?
+            if step.0 < 0 || step.0 > 0xffff_ffff || step.1 < -0xffff_ffff || step.1 > 0xffff_ffff { fail Damaged {} }
+            before = (before.0 + step.0, before.1 + step.1)
+            if before.0 > 0xffff_ffff || before.1 < 0 || before.1 > 0xffff_ffff { fail Damaged {} }
+            line = (before.0.to_u32(), before.1.to_u32())
+        }
+        t.value(mut c.name)?
+        t.id(IN_SCRIPTS, mut c.script)?
+        t.u32(mut c.regs)?; t.u32(mut c.params)?; t.u32(mut c.length)?; t.u32(mut c.flags)?
+        t.u32(mut c.at)?; t.u32(mut c.source_at)?; t.u32(mut c.source_end)?
+        t.u32(mut c.first_site)?; t.u32(mut c.site_count)?
+        t.word(mut c.bytes)?
+        t.list(mut c.evals)?
+    }
+}
+impl Saved for Script {
+    fn blank() -> Script { Script { name: "", src: [] } }
+    fn pass(mut s: Script, mut t: Tape) fails { Damaged } { t.text(mut s.name)?; t.block(mut s.src)?; t.flag(mut s.generated)? }
+}
+
+// Tables
+
+/// Which entries are in use, as the lengths of runs that take turns: used, free, used and so on.
+priv fn Tape.runs(mut t: Tape, table: u64) fails { Damaged } {
+    let n = t.live[table].len()
+    if !t.loading {
+        // Free entries at the end are not worth a place.
+        while n > t.first[table] && !t.live[table][n - 1] { n -= 1 }
+        t.live[table].truncate(n)
+    }
+    t.word(mut n)?
+    // Nothing is allocated for a table that the memory limit has no room for.
+    if t.loading {
+        if n > t.room { t.short = true; fail Damaged {} }
+        t.room -= n
+        t.live[table] = Vec.with_capacity(n)
+    }
+    let at = 0u64
+    let used = true
+    while at < n {
+        let end = at
+        if !t.loading { while end < n && t.live[table][end] == used { end += 1 } }
+        let run = end - at
+        t.below(mut run, n - at + 1)?
+        if t.loading {
+            if run == 0 && at != 0 { fail Damaged {} }
+            for _ in 0..run { t.live[table].push(used) }
+        }
+        at += run
+        used = !used
+    }
+}
+
+/// Before the entries, a table has as many as it needs, and those in no use are blank.
+priv fn Tape.make_room<T: Saved + std.Storable>(t: Tape, table: u64, mut items: Vec<T>) {
+    if !t.loading { return }
+    for i in 0..std.num.min(items.len(), t.live[table].len()) { if !t.live[table][i] { items[i] = Saved.blank<T>() } }
+    if items.len() < t.live[table].len() { items.reserve(t.live[table].len() - items.len()) }
+    while items.len() < t.live[table].len() { items.push(Saved.blank<T>()) }
+}
+
+/// The entries that differ from those of the image, each after its distance from the one before, and all that came later.
+priv fn Tape.entries<T: Saved + std.Eq + std.Storable>(mut t: Tape, table: u64, mut items: Vec<T>, image: Vec<T>) fails { Damaged } {
+    t.make_room(table, mut items)
+    let at = 0u64
+    loop {
+        let next = at
+        if !t.loading { while next < image.len() && (!t.live[table][next] || items[next] == image[next]) { next += 1 } }
+        let step = next - at
+        t.below(mut step, image.len() - at + 1)?
+        next = at + step
+        if next == image.len() { break }
+        if !t.live[table][next] { fail Damaged {} }
+        items[next].pass(mut t)?
+        at = next + 1
+    }
+    for i in image.len()..t.live[table].len() { if t.live[table][i] { items[i].pass(mut t)? } }
+}
+
+/// The free list of a table that was read.
+priv fn free_ones(live: Vec<bool>) -> Vec<u32> {
+    let free: Vec<u32> = []
+    for i in 0..live.len() { if !live[i] { free.push(i.to_u32()) } }
+    free
+}
+priv fn Slots.read(mut s: Slots, live: Vec<bool>, color: u8) {
+    s.state = Vec.with_capacity(live.len())
+    for used in live { s.state.push(if used { color } else { 0u8 }) }
+    s.free = free_ones(live)
+}
+
+// The heap
+
+/// The place of each live matcher's pattern and flags. A literal's matcher replaces the flags among the constants of its
+/// function, and the instruction before it loads the pattern.
+priv fn Vm.matcher_patterns(vm: Vm) -> Vec<Value> {
+    let patterns = Vec.filled(vm.heap.matchers.len(), UNDEF)
+    for r in vm.heap.regexps { if r.matcher != UNDEF && r.pattern.is_str() { patterns[r.matcher.id().to_u64()] = r.pattern } }
+    for c in vm.codes {
+        for i in 1u64..c.ins.len() {
+            let load = c.ins[i - 1]
+            if c.ins[i].op != .NewRegExp || load.op != .LoadConst || load.a != c.ins[i].b { continue }
+            let matcher = c.consts[c.ins[i].imm.to_u64()]
+            if !matcher.is_str() { patterns[matcher.id().to_u64()] = c.consts[load.imm.to_u64()] }
+        }
+    }
+    patterns
+}
+
+priv fn Heap.pass_strings(mut h: Heap, mut t: Tape, image: Heap) fails { Damaged } {
+    let first = image.strs.len()
+    let n = t.live[IN_STRS].len()
+    if t.loading {
+        while h.strs.len() < n { h.strs.push(Str { len: 0u32, left: NO_ID, right: 0u32, key: 0u32 }); h.texts.push(Text.Latin1([])) }
+        for i in 0..first { if !t.live[IN_STRS][i] { h.texts[i] = Text.Latin1([]) } }
+    }
+    let at = 0u64
+    loop {
+        let next = at
+        if !t.loading { while next < first && (!t.live[IN_STRS][next] || !h.strs[next].is_rope() && h.texts[next] == image.texts[next]) { next += 1 } }
+        let step = next - at
+        t.below(mut step, first - at + 1)?
+        next = at + step
+        if next == first { break }
+        if !t.live[IN_STRS][next] { fail Damaged {} }
+        h.pass_string(mut t, next)?
+        at = next + 1
+    }
+    for i in first..n { if t.live[IN_STRS][i] { h.pass_string(mut t, i)? } }
+}
+/// The key, and what comparing keeps of the units, come back when something asks.
+priv fn Heap.pass_string(mut h: Heap, mut t: Tape, i: u64) fails { Damaged } {
+    let kind = if h.strs[i].is_rope() { 2u64 } else if h.texts[i] is .Utf16(_) { 1 } else { 0 }
+    // The length and the kind share a number, so a short string costs one byte beyond its units.
+    let head = h.strs[i].len.to_u64() * 3 + kind
+    t.below(mut head, (MAX_TEXT + 1) * 3)?
+    kind = head % 3
+    let len = head / 3
+    if kind == 2 {
+        let s = h.strs[i]
+        t.id(IN_STRS, mut s.left)?
+        t.id(IN_STRS, mut s.right)?
+        if t.loading { h.strs[i] = Str { len: len.to_u32(), left: s.left, right: s.right, key: 0u32 }; h.texts[i] = Text.Latin1([]) }
+        return
+    }
+    if !t.loading {
+        match h.texts[i] {
+            .Latin1(b) => t.bytes.push_bytes(b)
+            .Utf16(w) => { for u in w { t.bytes.push(u.to_u8()); t.bytes.push((u >> 8).to_u8()) } }
+        }
+        return
+    }
+    let size = if kind == 1 { len * 2 } else { len }
+    if size > t.left() { fail Damaged {} }
+    if kind == 0 { h.texts[i] = Text.Latin1(t.bytes[t.at..t.at + len].to_vec()) }
+    else {
+        let w: Vec<u16> = Vec.with_capacity(len)
+        let wide = false
+        for k in 0..len {
+            let u = t.bytes[t.at + k * 2].to_u16() | t.bytes[t.at + k * 2 + 1].to_u16() << 8
+            if u > 255 { wide = true }
+            w.push(u)
+        }
+        // Equal strings must have the same form.
+        if !wide { fail Damaged {} }
+        h.texts[i] = Text.Utf16(move w)
+    }
+    t.at += size
+    h.strs[i] = Str { len: len.to_u32(), left: NO_ID, right: 0u32, key: 0u32 }
+}
+
+/// Names from the first that is not pinned on, then descriptions of symbols and Symbol.for's names.
+priv fn Heap.pass_atoms(mut h: Heap, mut t: Tape) fails { Damaged } {
+    let from = h.pinned.to_u64()
+    if t.loading { while h.atoms.len() < t.live[IN_ATOMS].len() { h.atoms.push(UNDEF); h.atom_hash.push(0u32) } }
+    for a in from..t.live[IN_ATOMS].len() {
+        if !t.live[IN_ATOMS][a] { continue }
+        let v = if h.atoms[a].is_sym() { UNDEF } else { h.atoms[a] }
+        t.value(mut v)?
+        if !t.loading { continue }
+        if v == UNDEF { h.atoms[a] = Key { raw: a.to_u32() }.symbol(); continue }
+        if !v.is_str() || h.strs[v.id().to_u64()].is_rope() { fail Damaged {} }
+        let hash = h.string_hash(v)
+        if h.texts[v.id().to_u64()].array_index() is .Some(n) && n < INDEX_BIT || h.find_atom(h.texts[v.id().to_u64()], h.strs[v.id().to_u64()], hash).0 != 0 { fail Damaged {} }
+        h.atoms[a] = v
+        h.atom_hash[a] = hash
+        h.strs[v.id().to_u64()].key = a.to_u32()
+        // Only names that are in the index are found above.
+        if (a - from + 1) * 2 > h.atom_index.len() { h.index_atoms(h.atom_index.len() * 2) }
+        else {
+            let at = h.find_atom(h.texts[v.id().to_u64()], h.strs[v.id().to_u64()], hash).1
+            h.atom_index[at] = a.to_u32()
+        }
+    }
+    h.pass_symbols(mut t)?
+    h.pass_equal_names(mut t)?
+}
+/// Strings that have been a name, but another string is its spelling: they keep that one alive.
+priv fn Heap.pass_equal_names(mut h: Heap, mut t: Tape) fails { Damaged } {
+    let equal: Vec<u32> = []
+    if !t.loading {
+        for i in 0..t.live[IN_STRS].len() {
+            let k = h.strs[i].key
+            if t.live[IN_STRS][i] && k >= h.pinned && k < INDEX_BIT && !(h.atoms[k.to_u64()].is_str() && h.atoms[k.to_u64()].id().to_u64() == i) { equal.push(i.to_u32()) }
+        }
+    }
+    let n = t.count(equal.len(), 2)?
+    for i in 0..n {
+        let s = if t.loading { 0u32 } else { equal[i] }
+        t.id(IN_STRS, mut s)?
+        let key = Key { raw: h.strs[s.to_u64()].key }
+        t.key(mut key)?
+        if !t.loading { continue }
+        if key.raw >= INDEX_BIT || !h.atoms[key.raw.to_u64()].is_str() || h.texts[h.atoms[key.raw.to_u64()].id().to_u64()] != h.texts[s.to_u64()] { fail Damaged {} }
+        h.strs[s.to_u64()].key = key.raw
+    }
+}
+priv fn Heap.pass_symbols(mut h: Heap, mut t: Tape) fails { Damaged } {
+    let named: Vec<(u32, Value)> = []
+    // Entries of dead symbols stay until a collection.
+    if !t.loading { for id in h.symbols.text.keys_view() { if id >= h.pinned && t.has(IN_ATOMS, id.to_u64()) { named.push((id, h.symbols.text.lookup(id) ?? UNDEF)) } } }
+    let n = t.count(named.len(), 2)?
+    for i in 0..n {
+        let (id, text) = if t.loading { (0u32, UNDEF) } else { named[i] }
+        t.id(IN_ATOMS, mut id)?
+        t.value(mut text)?
+        if t.loading {
+            if !h.atoms[id.to_u64()].is_sym() || !text.is_str() { fail Damaged {} }
+            h.symbols.text.insert(id, text)
+        }
+    }
+    let shared: Vec<(u32, u32)> = []
+    if !t.loading { for i in 0..h.symbols.registry.len() { let id = h.symbols.registry.values_view()[i]; if t.has(IN_ATOMS, id.to_u64()) { shared.push((h.symbols.registry.keys_view()[i], id)) } } }
+    let m = t.count(shared.len(), 2)?
+    for i in 0..m {
+        let (name, id) = if t.loading { (0u32, 0u32) } else { shared[i] }
+        let key = Key { raw: name }
+        t.key(mut key)?
+        t.id(IN_ATOMS, mut id)?
+        if t.loading {
+            if !h.atoms[id.to_u64()].is_sym() { fail Damaged {} }
+            h.symbols.registry.insert(key.raw, id)
+            // Symbol.keyFor looks at the key of the description.
+            let name = h.symbols.text.lookup(id) ?? UNDEF
+            if !name.is_str() { fail Damaged {} }
+            h.strs[name.id().to_u64()].key = key.raw
+        }
+    }
+}
+
+/// Whether adding one property to the shape `from` gives the shape `to`.
+priv fn Heap.leads_to(h: Heap, from: u64, to: u64, k: Key, flags: u8) -> bool {
+    let n = h.shapes[from].keys.len()
+    if h.shapes[from].dictionary || h.shapes[to].dictionary || h.shapes[to].keys.len() != n + 1 || h.shapes[from].proto != h.shapes[to].proto { return false }
+    if h.shapes[to].keys[n] != k || h.shapes[to].flags[n] != flags { return false }
+    for i in 0..n { if h.shapes[from].keys[i] != h.shapes[to].keys[i] || h.shapes[from].flags[i] != h.shapes[to].flags[i] { return false } }
+    true
+}
+/// Both maps of shapes: which entries of the image are gone, by their distance from the one before, and which are new. That
+/// the shapes of an entry look right does not show that it is still there: their ids can have been used again.
+priv fn Heap.pass_shape_maps(mut h: Heap, mut t: Tape, image: Heap) fails { Damaged } {
+    let roots: Vec<(u64, u32)> = []
+    pass_gone(mut t, mut h.proto_shapes, image.proto_shapes, mut roots, false)?
+    let n = t.count(roots.len(), 2)?
+    for i in 0..n {
+        let (root, s) = if t.loading { (0u64, 0u32) } else { roots[i] }
+        t.id(IN_SHAPES, mut s)?
+        let group = root >> 32 & 0xffff
+        t.below(mut group, 0x1_0000)?
+        if t.loading { h.proto_shapes.insert(group << 32 | h.shapes[s.to_u64()].proto.raw, s) }
+    }
+    let edges: Vec<(u64, u32)> = []
+    pass_gone(mut t, mut h.transitions, image.transitions, mut edges, true)?
+    let m = t.count(edges.len(), 2)?
+    for i in 0..m {
+        let (from, to) = if t.loading { (0u32, 0u32) } else { ((edges[i].0 >> 36).to_u32(), edges[i].1) }
+        t.id(IN_SHAPES, mut from)?
+        t.id(IN_SHAPES, mut to)?
+        if t.loading {
+            let last = h.shapes[to.to_u64()].keys.len()
+            if last == 0 || from >= SHAPE_IDS || h.shapes[to.to_u64()].flags[last - 1] > 15 { fail Damaged {} }
+            h.transitions.insert(shape_edge(from, h.shapes[to.to_u64()].keys[last - 1], h.shapes[to.to_u64()].flags[last - 1]), to)
+        }
+    }
+    if !t.loading { return }
+    for i in 0..h.proto_shapes.len() {
+        let s = h.proto_shapes.values_view()[i].to_u64()
+        if !t.has(IN_SHAPES, s) || !h.is_root(h.proto_shapes.keys_view()[i], s) { fail Damaged {} }
+    }
+    for i in 0..h.transitions.len() {
+        let (edge, to) = (h.transitions.keys_view()[i], h.transitions.values_view()[i].to_u64())
+        if !t.has(IN_SHAPES, edge >> 36) || !t.has(IN_SHAPES, to) || !h.leads_to(edge >> 36, to, Key { raw: edge.to_u32() }, (edge >> 32 & 15).to_u8()) { fail Damaged {} }
+    }
+}
+/// While writing, an entry with a shape that nothing reaches counts as gone, and new gets what the image lacks.
+priv fn pass_gone(mut t: Tape, mut map: Map<u64, u32>, image: Map<u64, u32>, mut new: Vec<(u64, u32)>, edges: bool) fails { Damaged } {
+    let kept: Map<u64, u32> = Map.new()
+    let at = 0u64
+    loop {
+        let next = at
+        if !t.loading { while next < image.len() && map.lookup(image.keys_view()[next]) == .Some(image.values_view()[next]) && t.has(IN_SHAPES, image.values_view()[next].to_u64()) && (!edges || t.has(IN_SHAPES, image.keys_view()[next] >> 36)) { next += 1 } }
+        let step = next - at
+        t.below(mut step, image.len() - at + 1)?
+        next = at + step
+        if t.loading { for i in at..next { kept.insert(image.keys_view()[i], image.values_view()[i]) } }
+        if next == image.len() { break }
+        at = next + 1
+    }
+    if t.loading { map = move kept; return }
+    for i in 0..map.len() {
+        let (key, s) = (map.keys_view()[i], map.values_view()[i])
+        if t.has(IN_SHAPES, s.to_u64()) && (!edges || t.has(IN_SHAPES, key >> 36)) && image.lookup(key) != .Some(s) { new.push((key, s)) }
+    }
+}
+priv fn Heap.is_root(h: Heap, root: u64, s: u64) -> bool {
+    h.shapes[s].keys.is_empty() && !h.shapes[s].dictionary && root & ~0xffff_0000_0000u64 == h.shapes[s].proto.raw
+}
+
+/// Without the deleted entries. Heap.refill_collection does the rest once all keys are there.
+impl Saved for Collection {
+    fn blank() -> Collection { Collection.new() }
+    fn pass(mut c: Collection, mut t: Tape) fails { Damaged } {
+        t.word(mut c.serial)?
+        let n = t.count(c.size.to_u64(), 3)?
+        let last = 0u64
+        if t.loading {
+            c.entries = Vec.with_capacity(n)
+            for _ in 0..n {
+                let e = CollectionEntry { key: UNDEF, value: UNDEF, serial: 0, hash: 0, next: NO_ID }
+                t.value(mut e.key)?
+                t.value(mut e.value)?
+                t.word(mut e.serial)?
+                if e.key == HOLE || e.serial == 0 || e.serial > c.serial - last { fail Damaged {} }
+                last += e.serial
+                e.serial = last
+                c.entries.push(e)
+            }
+            c.size = n.to_u32()
+            return
+        }
+        for e in c.entries {
+            if e.key == HOLE { continue }
+            let (key, value, step) = (e.key, e.value, e.serial - last)
+            t.value(mut key)?
+            t.value(mut value)?
+            t.word(mut step)?
+            last = e.serial
+        }
+    }
+}
+
+// The machine
+
+/// Every intrinsic, in the order of Protos.values.
+fn Protos.each(mut p: Protos, f: (mut Value) -> ()) {
+    f(mut p.object); f(mut p.function); f(mut p.array); f(mut p.string); f(mut p.number); f(mut p.boolean); f(mut p.symbol); f(mut p.bigint); f(mut p.error); f(mut p.date); f(mut p.eval)
+    f(mut p.iterator); f(mut p.iterator_ctor); f(mut p.array_ctor); f(mut p.array_iterator); f(mut p.array_values); f(mut p.array_next); f(mut p.string_iterator); f(mut p.string_values); f(mut p.string_next)
+    f(mut p.iterator_helper); f(mut p.iterator_wrap); f(mut p.generator); f(mut p.generator_function); f(mut p.generator_next); f(mut p.async_generator); f(mut p.async_generator_function)
+    f(mut p.map); f(mut p.set); f(mut p.map_iterator); f(mut p.set_iterator); f(mut p.map_entries); f(mut p.map_next); f(mut p.set_values); f(mut p.set_next); f(mut p.weak_map); f(mut p.weak_set); f(mut p.weak_ref); f(mut p.finalization_registry); f(mut p.regexp); f(mut p.regexp_ctor); f(mut p.regexp_iterator)
+    f(mut p.array_buffer); f(mut p.array_buffer_ctor); f(mut p.shared_array_buffer); f(mut p.shared_array_buffer_ctor); f(mut p.data_view)
+    f(mut p.disposable_stack); f(mut p.async_disposable_stack); f(mut p.dom_exception); f(mut p.promise); f(mut p.promise_ctor); f(mut p.promise_then); f(mut p.promise_species); f(mut p.aggregate_error); f(mut p.async_function)
+    f(mut p.shadow_realm)
+    for v in mut p.errors { f(mut v) }
+    for v in mut p.typed { f(mut v) }
+    for v in mut p.typed_ctors { f(mut v) }
+    for v in mut p.temporal { f(mut v) }
+    for v in mut p.temporal_ctors { f(mut v) }
+    for v in mut p.intl { f(mut v) }
+}
+/// What was found out about shapes and prototypes is found again.
+priv fn Protos.forget(mut p: Protos) {
+    p.forget_shapes()
+    p.strict_callee = UNDEF
+    p.silent = NO_ID
+    p.typed_epoch = [NO_ID; 13]
+    p.promise_slots = PromiseSlots {}
+    p.array_epoch = NO_ID
+}
+
+/// Only the first realm has an image. Any other starts with nothing.
+priv fn Tape.protos(mut t: Tape, mut p: Protos, image: Protos) fails { Damaged } {
+    let before = image.values()
+    let now = p.values()
+    if t.loading { p.forget() }
+    // The number of each that differs, counted from the one before, and at the end how many are left.
+    let at = 0u64
+    loop {
+        let next = at
+        if !t.loading { while next < now.len() && now[next] == before[next] { next += 1 } }
+        let step = next - at
+        t.below(mut step, before.len() - at + 1)?
+        next = at + step
+        if next == before.len() { break }
+        let v = if t.loading { UNDEF } else { now[next] }
+        t.value(mut v)?
+        if t.loading { now[next] = v }
+        at = next + 1
+    }
+    if t.loading {
+        let i = 0u64
+        p.each { mut v => v = now[i]; i += 1 }
+    }
+    t.u8(mut p.late)?
+    if p.late > LATE_TEMPORAL | LATE_INTL { fail Damaged {} }
+    t.u32(mut p.gap)?
+}
+priv fn Tape.last_match(mut t: Tape, mut m: LastMatch) fails { Damaged } {
+    t.value(mut m.text)?
+    t.value(mut m.input)?
+    t.word(mut m.groups)?
+    for c in mut m.caps { t.u32(mut c)? }
+}
+priv fn Tape.lexicals(mut t: Tape, mut names: Map<u32, Lexical>) fails { Damaged } {
+    let n = t.count(names.len(), 3)?
+    if t.loading { names = Map.new() }
+    for i in 0..n {
+        let (key, l) = if t.loading { (0u32, Lexical { cell: 0u32, constant: false }) } else { (names.keys_view()[i], names.values_view()[i]) }
+        let k = Key { raw: key }
+        t.key(mut k)?
+        t.id(IN_CELLS, mut l.cell)?
+        t.flag(mut l.constant)?
+        if t.loading { names.insert(k.raw, l) }
+    }
+}
+priv fn Tape.format(mut t: Tape, mut f: ModuleFormat) fails { Damaged } {
+    let tag = f.tag()
+    t.below(mut tag, ModuleFormat.values().len())?
+    f = ModuleFormat.values()[tag]
+}
+priv fn Tape.module_ids(mut t: Tape, mut ids: Map<(str, ModuleFormat), u32>) fails { Damaged } {
+    let n = t.count(ids.len(), 3)?
+    if t.loading { ids = Map.new() }
+    for i in 0..n {
+        let (name, format, id) = if t.loading { ("", ModuleFormat.Script, 0u32) } else { let k = ids.keys_view()[i]; (k.0.clone(), k.1, ids.values_view()[i]) }
+        t.text(mut name)?
+        t.format(mut format)?
+        t.id(IN_MODULES, mut id)?
+        if t.loading { ids.insert((name, format), id) }
+    }
+}
+priv fn Tape.module(mut t: Tape, mut m: Module) fails { Damaged } {
+    t.text(mut m.id)?
+    t.format(mut m.format)?
+    t.value(mut m.entry)?
+    t.value(mut m.space)?
+    t.value(mut m.deferred_space)?
+    let n = t.count(m.deps.len(), 2)?
+    if t.loading { m.deps = Vec.filled(n, ModuleEdge { index: 0u32, phase: .Evaluation }) }
+    for e in mut m.deps {
+        t.id(IN_MODULES, mut e.index)?
+        let phase = e.phase.tag()
+        t.below(mut phase, 3)?
+        e.phase = match phase { 0 => ImportPhase.Evaluation, 1 => .Deferred, _ => .Source }
+    }
+    let bound = t.count(m.bindings.len(), 2)?
+    let bindings: Map<u32, u32> = Map.new()
+    for i in 0..bound {
+        let (key, cell) = if t.loading { (0u32, 0u32) } else { (m.bindings.keys_view()[i], m.bindings.values_view()[i]) }
+        let k = Key { raw: key }
+        t.key(mut k)?
+        t.id(IN_CELLS, mut cell)?
+        bindings.insert(k.raw, cell)
+    }
+    if t.loading { m.bindings = move bindings }
+    // Running and Halted belong to a turn that has not ended well.
+    let state = match m.state { .Ready => 0u64, .Waiting => 1, .Done => 2, .Thrown => 3, .Running(_) | .Halted(_) => 4 }
+    t.below(mut state, 4)?
+    m.state = match state { 0 => ModuleState.Ready, 1 => .Waiting, 2 => .Done, _ => .Thrown }
+    t.value(mut m.result)?
+    t.flag(mut m.main)?
+    t.value(mut m.meta)?
+    t.id(IN_MODULES, mut m.cycle)?
+    t.word(mut m.order)?
+    t.u32(mut m.waiting)?
+    let parents = t.count(m.parents.len(), 1)?
+    if t.loading { m.parents = Vec.filled(parents, 0u32) }
+    for p in mut m.parents { t.id(IN_MODULES, mut p)? }
+    t.value(mut m.completion)?
+    t.realm(mut m.realm)?
+}
+
+/// What the script can still get at, table by table, and how many bytes that is. Every weak reference counts as a strong one,
+/// and nothing is freed: a collection would clear WeakRefs, queue finalizers and drop the code that a pending call names, and
+/// a script can see all of that. Precondition: no frame is on the stack.
+fn Vm.reach(mut vm: Vm) -> (Vec<Vec<bool>>, u64) {
+    vm.heap.begin()
+    vm.heap.mark_all(vm.roots)
+    vm.mark_parts()
+    vm.heap.mark(vm.hint.error)
+    for i in 0..vm.heap.pending.len() { if vm.heap.pending[i].promise != UNDEF { let code = vm.heap.pending[i].code; vm.heap.mark_code(code) } }
+    let bytes = vm.heap.code_bytes + vec_bytes(vm.heap.handles) + vec_bytes(vm.heap.pending) + vec_bytes(vm.heap.resources) + vec_bytes(vm.heap.reactions)
+    let named = Vec.filled(vm.codes.len(), false)
+    let (weak, refs, registries) = (0u64, 0u64, 0u64)
+    loop {
+        bytes += vm.heap.trace(Waits {}, vm.codes, vm.realms, vm.modules)
+        while weak < vm.heap.marks.weak.len() {
+            let d = vm.heap.marks.weak[weak].to_u64()
+            for i in 0..vm.heap.collections[d].entries.len() { let e = vm.heap.collections[d].entries[i]; vm.heap.mark_all([e.key, e.value]) }
+            bytes += vm.heap.collections[d].heap_bytes()
+            weak += 1
+        }
+        while refs < vm.heap.marks.refs.len() { let v = vm.heap.arrays[vm.heap.marks.refs[refs].to_u64()][0]; vm.heap.mark(v); refs += 1 }
+        while registries < vm.heap.marks.registries.len() {
+            let d = vm.heap.marks.registries[registries].to_u64()
+            for i in 0..vm.heap.registries[d].cells.len() { let c = vm.heap.registries[d].cells[i]; vm.heap.mark_all([c.target, c.token]) }
+            registries += 1
+        }
+        for c in 0..vm.codes.len() {
+            if named[c] || !vm.heap.code_live(c.to_u32()) { continue }
+            named[c] = true
+            for s in vm.codes[c].first_site..vm.codes[c].first_site + vm.codes[c].site_count { let k = vm.sites[s.to_u64()].key; vm.heap.mark_key(k) }
+        }
+        if vm.heap.marks.gray.is_empty() { break }
+    }
+    vm.heap.marks.weak.clear()
+    vm.heap.marks.refs.clear()
+    vm.heap.marks.registries.clear()
+    bytes += (vm.heap.proto_shapes.len() + vm.heap.transitions.len() + vm.heap.symbols.text.len() + vm.heap.symbols.registry.len()) * MAP_BYTES
+    for m in vm.modules { bytes += m.heap_bytes() }
+    let live = vm.reached(named)
+    vm.heap.marks.settle()
+    (move live, bytes)
+}
+/// The colours of a marking that did not sweep. Garbage keeps the old colour, which the next marking uses again.
+priv fn Marks.settle(mut m: Marks) {
+    let color = m.color
+    m.objs.recolor(color); m.strs.recolor(color); m.cells.recolor(color); m.shapes.recolor(color); m.pairs.recolor(color)
+    m.wides.recolor(color); m.bigs.recolor(color); m.matchers.recolor(color); m.atoms.recolor(color)
+}
+priv fn Slots.recolor(mut s: Slots, color: u8) { for x in mut s.state { if x != 0u8 { x = color } } }
+priv fn Slots.colored(s: Slots, color: u8) -> Vec<bool> {
+    let live: Vec<bool> = Vec.with_capacity(s.state.len())
+    for x in s.state { live.push(x == color) }
+    live
+}
+/// An entry that belongs to one object is in use if that object is.
+priv fn Vm.reached(vm: Vm, codes: Vec<bool>) -> Vec<Vec<bool>> {
+    let h = vm.heap
+    let color = h.marks.color
+    let live: Vec<Vec<bool>> = [
+        h.marks.objs.colored(color), h.marks.strs.colored(color), h.marks.cells.colored(color), h.marks.shapes.colored(color), h.marks.pairs.colored(color)
+        h.marks.wides.colored(color), h.marks.bigs.colored(color), h.marks.matchers.colored(color), h.marks.atoms.colored(color)
+    ]
+    let sizes = vm.table_sizes()
+    for i in live.len()..TABLES { live.push(Vec.filled(sizes[i], false)) }
+    for i in 0..h.objs.len() {
+        if !live[IN_OBJS][i] || h.objs[i].data == NO_ID { continue }
+        let table = h.objs[i].class.table()
+        if table < IN_ARRAYS || table > IN_TEMPORALS { continue }
+        let d = h.objs[i].data.to_u64()
+        live[table][d] = true
+        if table != IN_PROMISES { continue }
+        if h.promises[d].status == UNDEF { h.reached_reactions(h.promises[d].first, mut live) }
+    }
+    h.reached_reactions(vm.jobs.head, mut live)
+    for i in 0..vm.realms.len() { live[IN_REALMS][i] = i == 0 || h.realm_live(i) }
+    for i in 0..vm.modules.len() { live[IN_MODULES][i] = vm.modules[i].entry != UNDEF && live[IN_REALMS][vm.modules[i].realm.to_u64()] }
+    for c in 0..codes.len() { if codes[c] { live[IN_CODES][c] = true; live[IN_SCRIPTS][vm.codes[c].script.to_u64()] = true } }
+    live
+}
+/// With the async functions that they wake.
+priv fn Heap.reached_reactions(h: Heap, first: u32, mut live: Vec<Vec<bool>>) {
+    let at = first
+    while at != NO_ID {
+        live[IN_REACTIONS][at.to_u64()] = true
+        let r = h.reactions[at.to_u64()]
+        if r.kind >= ON_AWAIT {
+            let task = h.promises[h.objs[r.child.id().to_u64()].data.to_u64()].task
+            if task != NO_ID { live[IN_GENERATORS][task.to_u64()] = true }
+        }
+        at = r.next
+    }
+}
+priv fn Vm.table_sizes(vm: Vm) -> [u64; 26] {
+    let h = vm.heap
+    [
+        h.objs.len(), h.strs.len(), h.cells.len(), h.shapes.len(), h.pairs.len(), h.wides.len(), h.bigs.len(), h.matchers.len(), h.atoms.len()
+        h.arrays.len(), h.funcs.len(), h.builtins.len(), h.iters.len(), h.collections.len(), h.regexps.len(), h.registries.len(), h.generators.len()
+        h.promises.len(), h.reactions.len(), h.buffers.len(), h.views.len(), h.temporals.len(), vm.codes.len(), vm.realms.len(), vm.modules.len(), vm.scripts.len()
+    ]
+}
+
+/// The letters of RE_D and the bits after it.
+priv fn regexp_letters(flags: u32) -> str {
+    let all = "dgimsuvy"
+    let out = ""
+    for i in 0..all.len() { if flags >> i.to_u32() & 1 == 1 { out.push(all[i..i + 1]) } }
+    out
+}
+/// Compiling again takes less room than what it makes. It costs the script nothing, which paid for it before.
+priv fn Vm.pass_matchers(mut vm: Vm, mut t: Tape) fails { Damaged } {
+    let patterns = if t.loading { [] } else { vm.matcher_patterns() }
+    if t.loading {
+        while vm.heap.matchers.len() < t.live[IN_MATCHERS].len() { vm.heap.matchers.push(Regexp.empty()) }
+        for i in 0..t.first[IN_MATCHERS] { if !t.live[IN_MATCHERS][i] { vm.heap.matchers[i] = Regexp.empty() } }
+    }
+    for i in t.first[IN_MATCHERS]..t.live[IN_MATCHERS].len() {
+        if !t.live[IN_MATCHERS][i] { continue }
+        let pattern = if t.loading { UNDEF } else { patterns[i] }
+        t.value(mut pattern)?
+        if !pattern.is_str() { fail Damaged {} }
+        let flags = vm.heap.matchers[i].flags
+        t.u32(mut flags)?
+        if !t.loading { continue }
+        if flags > 255 { fail Damaged {} }
+        let budget = RegexpBudget { work: PATTERN_WORK, room: t.memory }
+        let _ = vm.heap.string_hash(pattern)
+        let re = try Regexp.compile(vm.heap.flat(pattern), Text.Latin1(std.bytes.of_str(regexp_letters(flags))), mut budget)
+        vm.heap.matchers[i] = match move re { .Ok(r) => move r, .Err(_) => { t.short = budget.room == 0; fail Damaged {} } }
+    }
+}
+priv const PATTERN_WORK: u64 = 0x1000_0000
+
+priv fn Vm.pass_heap(mut vm: Vm, mut t: Tape, image: Heap) fails { Damaged } {
+    t.entries(IN_SHAPES, mut vm.heap.shapes, image.shapes)?
+    t.entries(IN_OBJS, mut vm.heap.objs, image.objs)?
+    vm.heap.pass_strings(mut t, image)?
+    t.entries(IN_CELLS, mut vm.heap.cells, image.cells)?
+    t.entries(IN_PAIRS, mut vm.heap.pairs, image.pairs)?
+    t.entries(IN_WIDES, mut vm.heap.wides, image.wides)?
+    t.entries(IN_BIGS, mut vm.heap.bigs, image.bigs)?
+    t.entries(IN_ARRAYS, mut vm.heap.arrays, image.arrays)?
+    t.entries(IN_FUNCS, mut vm.heap.funcs, image.funcs)?
+    t.entries(IN_BUILTINS, mut vm.heap.builtins, image.builtins)?
+    t.entries(IN_ITERS, mut vm.heap.iters, image.iters)?
+    t.entries(IN_COLLECTIONS, mut vm.heap.collections, image.collections)?
+    t.entries(IN_REGEXPS, mut vm.heap.regexps, image.regexps)?
+    t.entries(IN_REGISTRIES, mut vm.heap.registries, image.registries)?
+    t.entries(IN_GENERATORS, mut vm.heap.generators, image.generators)?
+    t.entries(IN_PROMISES, mut vm.heap.promises, image.promises)?
+    t.entries(IN_REACTIONS, mut vm.heap.reactions, image.reactions)?
+    t.entries(IN_BUFFERS, mut vm.heap.buffers, image.buffers)?
+    t.entries(IN_VIEWS, mut vm.heap.views, image.views)?
+    t.entries(IN_TEMPORALS, mut vm.heap.temporals, image.temporals)?
+    vm.pass_matchers(mut t)?
+    vm.heap.pass_atoms(mut t)?
+    vm.heap.pass_shape_maps(mut t, image)?
+    t.u32(mut vm.heap.proto_epoch)?
+    if t.loading { for d in 0..vm.heap.collections.len() { if t.live[IN_COLLECTIONS][d] && vm.heap.collections[d].index.is_empty() { vm.heap.refill_collection(d) } } }
+}
+
+priv fn Vm.pass_code(mut vm: Vm, mut t: Tape) fails { Damaged } {
+    t.make_room(IN_SCRIPTS, mut vm.scripts)
+    for i in 0..t.live[IN_SCRIPTS].len() { if t.live[IN_SCRIPTS][i] { vm.scripts[i].pass(mut t)? } }
+    t.make_room(IN_CODES, mut vm.codes)
+    for i in 0..t.live[IN_CODES].len() {
+        if !t.live[IN_CODES][i] { continue }
+        vm.codes[i].pass(mut t)?
+        let (from, n) = (vm.codes[i].first_site.to_u64(), vm.codes[i].site_count.to_u64())
+        if t.loading {
+            if n > t.left() || from < CODE_SITES || vm.codes[i].bytes == 0 { fail Damaged {} }
+            if from + n > t.room { t.short = true; fail Damaged {} }
+            while vm.sites.len() < from + n { vm.sites.push(NO_SITE) }
+            if !vm.codes[i].verify(from + n) { fail Damaged {} }
+        }
+        for s in from..from + n {
+            let key = vm.sites[s].key
+            t.key(mut key)?
+            if t.loading { vm.sites[s] = Site { key, ..NO_SITE } }
+        }
+    }
+}
+
+priv fn Vm.pass_calls(mut vm: Vm, mut t: Tape) fails { Damaged } {
+    let n = t.count(vm.heap.pending.len(), 2)?
+    if t.loading { vm.heap.pending = Vec.filled(n, PendingCall {}); vm.heap.free_pending = NO_ID; vm.heap.pending_count = 0 }
+    for i in 0..n {
+        t.value(mut vm.heap.pending[i].promise)?
+        t.u32(mut vm.heap.pending[i].gen)?
+        if vm.heap.pending[i].promise != UNDEF {
+            t.maybe_id(IN_CODES, mut vm.heap.pending[i].code)?
+            t.u32(mut vm.heap.pending[i].pc)?
+            if vm.class_of(vm.heap.pending[i].promise) != .Promise { fail Damaged {} }
+            if t.loading { vm.heap.pending_count += 1 }
+        } else if t.loading && vm.heap.pending[i].gen != std.u32.MAX { vm.heap.pending[i].next = vm.heap.free_pending; vm.heap.free_pending = i.to_u32() }
+    }
+}
+
+/// What the host holds. Its numbers for these values stay good.
+priv fn Vm.pass_handles(mut vm: Vm, mut t: Tape) fails { Damaged } {
+    let n = t.count(vm.heap.handles.len(), 2)?
+    if t.loading { vm.heap.handles = Vec.filled(n, Held { v: UNDEF, gen: 0u32, used: false }) }
+    for i in 0..n {
+        t.flag(mut vm.heap.handles[i].used)?
+        t.u32(mut vm.heap.handles[i].gen)?
+        if vm.heap.handles[i].used { t.value(mut vm.heap.handles[i].v)? }
+        else if t.loading && vm.heap.handles[i].gen != std.u32.MAX { vm.heap.free_handles.push(i.to_u32()) }
+    }
+}
+
+/// Precondition: no frame is on the stack, no job runs, and the running realm is the first.
+priv fn Vm.pass(mut vm: Vm, mut t: Tape, image: Vm) fails { Damaged } {
+    t.first = image.table_sizes()
+    if t.loading { t.live = Vec.filled(TABLES, []) }
+    for i in 0..TABLES {
+        t.runs(i)?
+        if t.live[i].len() < t.first[i] { fail Damaged {} }
+    }
+    vm.pass_heap(mut t, image.heap)?
+    vm.pass_code(mut t)?
+    // The running realm's parts are fields of the Vm.
+    t.protos(mut vm.protos, image.protos)?
+    t.value(mut vm.global_object)?
+    t.value(mut vm.thrower)?
+    t.last_match(mut vm.last_match)?
+    t.lexicals(mut vm.lexicals)?
+    t.module_ids(mut vm.module_ids)?
+    let blank = Protos.new()
+    blank.errors = Vec.filled(image.protos.errors.len(), NULL)
+    if t.loading { while vm.realms.len() < t.live[IN_REALMS].len() { vm.realms.push(Realm { protos: blank.clone() }) } }
+    for i in 1..t.live[IN_REALMS].len() {
+        if !t.live[IN_REALMS][i] { continue }
+        t.protos(mut vm.realms[i].protos, blank)?
+        t.value(mut vm.realms[i].global_object)?
+        t.value(mut vm.realms[i].thrower)?
+        t.last_match(mut vm.realms[i].last_match)?
+        t.lexicals(mut vm.realms[i].lexicals)?
+        t.module_ids(mut vm.realms[i].module_ids)?
+    }
+    if t.loading { while vm.modules.len() < t.live[IN_MODULES].len() { vm.modules.push(Module { id: "", format: .Script, entry: UNDEF, space: UNDEF, deps: [], cycle: 0u32, realm: 0u16 }) } }
+    for i in 0..t.live[IN_MODULES].len() { if t.live[IN_MODULES][i] { t.module(mut vm.modules[i])? } }
+    t.word(mut vm.module_order)?
+    t.values(mut vm.roots)?
+    t.maybe_id(IN_REACTIONS, mut vm.jobs.head)?
+    t.maybe_id(IN_REACTIONS, mut vm.jobs.tail)?
+    t.value(mut vm.jobs.rejected)?
+    t.value(mut vm.jobs.last_rejected)?
+    t.value(mut vm.kept)?
+    vm.pass_calls(mut t)?
+    vm.pass_handles(mut t)?
+    t.word(mut vm.fuel)?
+    t.word(mut vm.compile_fuel)?
+    t.word(mut vm.limits_met)?
+    t.bits(mut vm.random_state)?
+    let budget = match vm.call_budget { .Unlimited => 0u64, .Exceeded => 1, .Left(n) => n.to_u64() + 2 }
+    t.below(mut budget, 0x1_0000_0002)?
+    vm.call_budget = match budget { 0 => CallBudget.Unlimited, 1 => .Exceeded, _ => .Left((budget - 2).to_u32()) }
+    t.u32(mut vm.most_calls)?
+    t.f64(mut vm.web_origin)?
+    t.f64(mut vm.web_latest)?
+    t.flag(mut vm.has_dda)?
+    let features = t.count(vm.features.len(), 1)?
+    if t.loading { vm.features = Vec.filled(features, "") }
+    for x in mut vm.features { t.text(mut x)? }
+    let hosts = t.count(vm.host_realms.len(), 1)?
+    if t.loading { vm.host_realms = Vec.filled(hosts, 0u16) }
+    for r in mut vm.host_realms { t.realm(mut r)? }
+    vm.pass_missing(mut t, image)?
+    vm.pass_hint(mut t)?
+}
+/// What the names of other realms added to the image's.
+priv fn Vm.pass_missing(mut vm: Vm, mut t: Tape, image: Vm) fails { Damaged } {
+    let new: Vec<u64> = []
+    if !t.loading { for k in vm.missing.keys_view() { if image.missing.lookup(k) is .None && t.has(IN_OBJS, k >> 32) { new.push(k) } } }
+    let n = t.count(new.len(), 2)?
+    for i in 0..n {
+        let (id, k) = if t.loading { (0u32, Key { raw: 0u32 }) } else { ((new[i] >> 32).to_u32(), Key { raw: new[i].to_u32() }) }
+        t.id(IN_OBJS, mut id)?
+        t.key(mut k)?
+        if t.loading { vm.missing.insert(id.to_u64() << 32 | k.raw.to_u64(), true) }
+    }
+    let slow: Vec<u32> = []
+    if !t.loading { for i in 0..vm.missing_keys.len() { if vm.missing_keys[i] && !(i < image.missing_keys.len() && image.missing_keys[i]) && t.has(IN_ATOMS, i) { slow.push(i.to_u32()) } } }
+    let m = t.count(slow.len(), 1)?
+    for i in 0..m {
+        let k = Key { raw: if t.loading { 0u32 } else { slow[i] } }
+        t.key(mut k)?
+        if t.loading { if k.raw >= INDEX_BIT { fail Damaged {} }; vm.slow_key(k) }
+    }
+}
+priv fn Vm.pass_hint(mut vm: Vm, mut t: Tape) fails { Damaged } {
+    t.u32(mut vm.hint.left)?
+    t.value(mut vm.hint.error)?
+    let n = t.count(vm.hint.names.len(), 1)?
+    if t.loading { vm.hint.names = Vec.filled(n, "") }
+    for x in mut vm.hint.names { t.text(mut x)? }
+    t.place(mut vm.hint.place)?
+}
+priv fn Tape.place(mut t: Tape, mut place: Option<AgentLocation>) fails { Damaged } {
+    let placed = place.is_some()
+    t.flag(mut placed)?
+    if !placed { return }
+    let at = place.clone() ?? AgentLocation { source: "", line: 0u32, column: 0u32, truncated: false }
+    t.text(mut at.source)?
+    t.u32(mut at.line)?
+    t.u32(mut at.column)?
+    t.flag(mut at.truncated)?
+    if t.loading { place = .Some(move at) }
+}
+
+/// Precondition: no frame is on the stack and no job runs, as between two calls of AgentRun.pump.
+priv fn Vm.write(mut vm: Vm, mut t: Tape) fails { Damaged } {
+    if !vm.frames.is_empty() || vm.jobs.running || vm.realm != 0 || !vm.heap.waiters.entries.is_empty() { fail Damaged {} }
+    vm.heap.end_loans()
+    let (live, _) = vm.reach()
+    t.live = move live
+    let full = vm.full
+    t.flag(mut full)?
+    let limits = vm.limits
+    t.limits(mut limits)?
+    // The room that Vm.make_cell_room gave.
+    let extra = if limits.memory_bytes == 0 { 0u64 } else { vm.heap.limit - limits.memory_bytes }
+    t.word(mut extra)?
+    vm.pass(mut t, if full { FULL_VM } else { FIRST_VM })?
+}
+priv fn Tape.limits(mut t: Tape, mut l: Limits) fails { Damaged } {
+    t.word(mut l.memory_bytes)?
+    t.word(mut l.stack_slots)?
+    t.u32(mut l.native_depth)?
+    t.u32(mut l.pending_calls)?
+    t.word(mut l.steps)?
+    t.flag(mut l.code_from_strings)?
+    t.flag(mut l.intl)?
+    t.flag(mut l.halt_ends_turn)?
+    t.flag(mut l.web_globals)?
+    t.flag(mut l.typescript)?
+}
+/// The lower of two limits where 0 stands for none.
+priv fn least(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+/// What a run may use that had limits `own` and goes on under these. Whether it can be stopped is up to the new host.
+priv fn Limits.lower(l: Limits, own: Limits) -> Limits {
+    Limits {
+        memory_bytes: least(l.memory_bytes, own.memory_bytes), steps: least(l.steps, own.steps)
+        stack_slots: std.num.min(l.stack_slots, own.stack_slots), native_depth: std.num.min(l.native_depth, own.native_depth)
+        pending_calls: std.num.min(l.pending_calls, own.pending_calls), code_from_strings: l.code_from_strings && own.code_from_strings
+        intl: own.intl, halt_ends_turn: own.halt_ends_turn, web_globals: own.web_globals, typescript: own.typescript
+        interruptible: l.interruptible, gc_stress: l.gc_stress
+    }
+}
+
+/// The Vm that Vm.write had, apart from what it can find again. Nothing of the script runs.
+priv fn Vm.read(mut t: Tape, given: Limits) -> Vm fails { Damaged } {
+    let full = false
+    t.flag(mut full)?
+    let own = Limits {}
+    t.limits(mut own)?
+    let extra = 0u64
+    t.below(mut extra, MOST_CELL_ROOM + 1)?
+    if own.intl && !(HAS_INTL && given.intl) || full && !own.intl { t.short = own.intl; fail Damaged {} }
+    let limits = given.lower(own)
+    let vm = if full { Vm.intl_image(limits) } else { Vm.new(limits) }
+    if limits.memory_bytes != 0 { t.memory = limits.memory_bytes + extra; t.room = t.memory / 8; vm.heap.limit = t.memory }
+    vm.pass(mut t, if full { FULL_VM } else { FIRST_VM })?
+    vm.heap.take_places(t.live)
+    vm.free_scripts = free_ones(t.live[IN_SCRIPTS])
+    vm.free_realms = []
+    for i in free_ones(t.live[IN_REALMS]) { vm.free_realms.push(i.to_u16()) }
+    vm.find_free()
+    vm.heap.code_bytes = 0
+    for c in vm.codes { vm.heap.code_bytes += c.bytes }
+    for i in 0..vm.scripts.len() { if t.live[IN_SCRIPTS][i] { vm.heap.code_bytes += vm.scripts[i].heap_bytes() } }
+    // What was written is what the script can get at, no more and no less.
+    let (live, bytes) = vm.reach()
+    for i in 0..TABLES { if i != IN_CODES && live[i] != t.live[i] { fail Damaged {} } }
+    vm.heap.bytes = bytes
+    vm.heap.old_strs = vm.heap.strs.len() - vm.heap.marks.strs.free.len()
+    vm.heap.schedule()
+    // What was used counts against the lower limit.
+    vm.fuel = limits.fuel().saturating_sub(own.fuel().saturating_sub(vm.fuel))
+    vm.compile_fuel = limits.compile_fuel().saturating_sub(own.compile_fuel().saturating_sub(vm.compile_fuel))
+    if !vm.heap.has_room() { t.short = true; fail Damaged {} }
+    move vm
+}
+/// Free lists for the tables that were read.
+priv fn Heap.take_places(mut h: Heap, live: Vec<Vec<bool>>) {
+    let color = h.marks.color
+    h.marks.objs.read(live[IN_OBJS], color); h.marks.strs.read(live[IN_STRS], color); h.marks.cells.read(live[IN_CELLS], color)
+    h.marks.shapes.read(live[IN_SHAPES], color); h.marks.pairs.read(live[IN_PAIRS], color); h.marks.wides.read(live[IN_WIDES], color)
+    h.marks.bigs.read(live[IN_BIGS], color); h.marks.matchers.read(live[IN_MATCHERS], color); h.marks.atoms.read(live[IN_ATOMS], color)
+    // Entry 0 is no atom and never free.
+    if h.marks.atoms.free.len() > 0 && h.marks.atoms.free[0] == 0u32 { h.marks.atoms.free = h.marks.atoms.free.slice(1, h.marks.atoms.free.len()) }
+    h.free_arrays = free_ones(live[IN_ARRAYS]); h.free_funcs = free_ones(live[IN_FUNCS]); h.free_builtins = free_ones(live[IN_BUILTINS])
+    h.free_iters = free_ones(live[IN_ITERS]); h.free_collections = free_ones(live[IN_COLLECTIONS]); h.free_regexps = free_ones(live[IN_REGEXPS])
+    h.free_registries = free_ones(live[IN_REGISTRIES]); h.free_generators = free_ones(live[IN_GENERATORS]); h.free_promises = free_ones(live[IN_PROMISES])
+    h.free_buffers = free_ones(live[IN_BUFFERS]); h.free_views = free_ones(live[IN_VIEWS]); h.free_temporals = free_ones(live[IN_TEMPORALS])
+    h.free_reaction = NO_ID
+    for i in free_ones(live[IN_REACTIONS]) { h.reactions[i.to_u64()].next = h.free_reaction; h.free_reaction = i }
+}
+
+// A run
+
+/// Why a run has no bytes. Ended: it is over. HostState: it holds a resource of the host, shared memory or a wait of
+/// Atomics.waitAsync, which belong to this process. Engine: a mistake in hemobyte.
+@derive(Copy, Eq, Show)
+pub enum SaveError { Ended, HostState, Engine }
+/// Why bytes are refused. Damaged: they are not what AgentRun.save gave. OtherEngine: another version of hemobyte or one
+/// with other Intl data wrote them. Limits: the run needs more memory, or Intl, than these limits have.
+@derive(Copy, Eq, Show)
+pub enum LoadError { Damaged, OtherEngine, Limits }
+
+/// The bytes start with these four and STATE_ID. The hash of all that comes before it ends them.
+priv const MAGIC: u32 = 0x5362_6889u32
+priv const FRAME: u64 = 21
+/// Go up when a change to the engine gives the parts of a state another meaning without changing STATE_ID.
+priv const STATE_FORMAT: u64 = 1
+
+/// Names what the numbers in a state mean: the engine's version, its instructions and what the image has under which id.
+@budget(max_steps: 500000000, max_heap_allocs: 10000000)
+priv const STATE_ID: u64 = mix(FIRST_VM.heap.contents_id(), FULL_VM.heap.contents_id())
+@overflow(wrap)
+priv fn mix(sum: u64, x: u64) -> u64 { let y = (sum ^ x) * 0x9e37_79b9_7f4a_7c15u64; y ^ (y >> 29) }
+priv fn Heap.contents_id(h: Heap) -> u64 {
+    let sum = mix(STATE_FORMAT, std.hash.xxh64(std.bytes.of_str(VERSION), if HAS_INTL { 1u64 } else { 0u64 }))
+    for op in Op.values() { sum = mix(sum, std.hash.xxh64(std.bytes.of_str("$op"), 0)) }
+    // A build with other locales or zones has other rows under the same numbers.
+    sum = mix(sum, DATA_ID)
+    for s in h.shapes {
+        sum = mix(sum, s.proto.raw)
+        for i in 0..s.keys.len() { sum = mix(sum, s.keys[i].raw.to_u64() << 8 | s.flags[i].to_u64()) }
+    }
+    for o in h.objs {
+        sum = mix(mix(sum, o.shape.to_u64() << 32 | o.data.to_u64()), o.class.tag() << 8 | o.flags.to_u64())
+        for v in o.slots { sum = mix(sum, v.raw) }
+    }
+    for t in h.texts { if t is .Latin1(b) { sum = mix(sum, std.hash.xxh64(b, 0)) } }
+    for f in h.builtins { sum = mix(mix(sum, f.name.raw), f.native.to_u64() << 32 | f.length.to_u64()) }
+    for f in h.funcs { sum = mix(mix(sum, f.this.raw ^ f.target.raw), f.native.to_u64()) }
+    for p in h.pairs { sum = mix(mix(sum, p.0.raw), p.1.raw) }
+    for v in h.atoms { sum = mix(sum, v.raw) }
+    sum
+}
+
+/// The run as bytes, for AgentRun.load on this or another machine. This one goes on unchanged.
+/// Precondition: no call of pump or settle is running.
+pub fn AgentRun.save(mut run: AgentRun) -> Vec<u8> fails { SaveError } {
+    if run.realm.is_empty() || run.task.state is .Failed(_) && run.kept.is_none() || run.task.state is .Done(_) && run.kept.is_none() { fail SaveError.Ended }
+    if run.realm[0].holds_host_state() { fail SaveError.HostState }
+    let t = Tape.begin(IS_RUN)
+    try { run.realm[0].write(mut t)?; run.pass_task(mut t)? } catch { _ => fail SaveError.Engine }
+    t.seal()
+}
+/// A Vm without a run, for Vm.load. Numbers of handles and places of tickets are the same there.
+/// Precondition: no script and no job runs.
+pub fn Vm.save(mut vm: Vm) -> Vec<u8> fails { SaveError } {
+    if vm.holds_host_state() { fail SaveError.HostState }
+    let t = Tape.begin(IS_VM)
+    vm.write(mut t) catch { _ => fail SaveError.Engine }
+    t.seal()
+}
+
+priv const IS_RUN: u8 = 0
+priv const IS_VM: u8 = 1
+priv fn Tape.begin(kind: u8) -> Tape {
+    let t = Tape { loading: false, bytes: [] }
+    t.bytes.push_u32_le(MAGIC)
+    t.bytes.push_u64_le(STATE_ID)
+    t.bytes.push(kind)
+    move t
+}
+priv fn Tape.seal(move t: Tape) -> Vec<u8> {
+    let bytes = move t.bytes
+    let sum = std.hash.xxh64(bytes, 0)
+    bytes.push_u64_le(sum)
+    move bytes
+}
+/// The hash is right, and another run of this engine wrote it.
+priv fn Tape.open(bytes: [u8], kind: u8) -> Tape fails { LoadError } {
+    if bytes.len() < FRAME || std.bytes.load_u32_le(bytes, 0) != MAGIC { fail LoadError.Damaged }
+    let end = bytes.len() - 8
+    if std.hash.xxh64(bytes[0..end], 0) != std.bytes.load_u64_le(bytes, end) { fail LoadError.Damaged }
+    if std.bytes.load_u64_le(bytes, 4) != STATE_ID { fail LoadError.OtherEngine }
+    if bytes[12] != kind { fail LoadError.Damaged }
+    Tape { loading: true, bytes: bytes[0..end].to_vec(), at: 13 }
+}
+priv fn Vm.holds_host_state(vm: Vm) -> bool {
+    if !vm.heap.waiters.entries.is_empty() { return true }
+    for r in vm.heap.resources { if r.owner != NO_ID { return true } }
+    for i in 0..vm.heap.objs.len() {
+        if vm.heap.objs[i].class == .ArrayBuffer && vm.heap.marks.objs.state[i] != 0u8 && vm.heap.buffers[vm.heap.objs[i].data.to_u64()].backing.is_some() { return true }
+    }
+    false
+}
+
+/// Go on with a run from the bytes of AgentRun.save. Each limit is the lower one of these and the run's own, `max_calls` too,
+/// and what the run has used counts. The tools must be those of the run, under the same ids. Its open calls have new tickets, see AgentRun.ticket_at.
+///
+/// The hash finds damage, not forgery: load only what a host has kept where nobody else can write, or has signed.
+pub fn AgentRun.load(bytes: [u8], limits: Limits, max_calls: u32) -> AgentRun fails { LoadError } {
+    let t = Tape.open(bytes, IS_RUN)?
+    let read = try AgentRun.read(mut t, limits, max_calls)
+    match move read { .Ok(run) => move run, .Err(_) => { fail if t.short { LoadError.Limits } else { LoadError.Damaged } } }
+}
+/// The same for the bytes of Vm.save.
+pub fn Vm.load(bytes: [u8], limits: Limits) -> Vm fails { LoadError } {
+    let t = Tape.open(bytes, IS_VM)?
+    match move try Vm.read(mut t, limits) {
+        .Ok(vm) if t.left() == 0 => move vm
+        _ => { fail if t.short { LoadError.Limits } else { LoadError.Damaged } }
+    }
+}
+priv fn AgentRun.read(mut t: Tape, limits: Limits, max_calls: u32) -> AgentRun fails { Damaged } {
+    let realm: Vec<Vm> = Vec.with_capacity(1)
+    realm.push(Vm.read(mut t, limits)?)
+    let run = AgentRun { realm: move realm }
+    run.pass_task(mut t)?
+    if t.left() != 0 { fail Damaged {} }
+    let runs = run.task.state is .Ready | .Waiting(_)
+    if run.realm[0].call_budget is .Left(n) && runs {
+        let (own, most) = (run.realm[0].most_calls, std.num.min(max_calls, run.realm[0].most_calls))
+        if own < n { fail Damaged {} }
+        if own - n > most { t.short = true; fail Damaged {} }
+        run.realm[0].most_calls = most
+        run.realm[0].call_budget = .Left(most - (own - n))
+    }
+    if runs && run.realm[0].fuel == 0 { t.short = true; fail Damaged {} }
+    move run
+}
+priv fn AgentRun.pass_task(mut run: AgentRun, mut t: Tape) fails { Damaged } {
+    let kept = if run.kept is .Some(n) { n + 1 } else { 0u64 }
+    t.below(mut kept, run.realm[0].roots.len() + 2)?
+    run.kept = if kept == 0 { .None } else { .Some(kept - 1) }
+    t.flag(mut run.task.cell)?
+    t.value(mut run.task.root)?
+    let entered = run.task.entry.is_some()
+    t.flag(mut entered)?
+    if entered {
+        let e = if run.task.entry is .Some(e) { e } else { AgentEntry { cell: 0u32, input_slot: 0u64 } }
+        t.id(IN_CELLS, mut e.cell)?
+        t.below(mut e.input_slot, run.realm[0].roots.len())?
+        run.task.entry = .Some(e)
+    }
+    // Only a session is still there after an end.
+    let state = match run.task.state { .Ready => 0u64, .Waiting(_) => 1, .Done(_) => 2, .Failed(_) => 3 }
+    t.below(mut state, if run.kept.is_some() { 4 } else { 2 })?
+    if state == 2 {
+        let answer = if run.task.state is .Done(v) { v } else { UNDEF }
+        t.value(mut answer)?
+        run.task.state = .Done(answer)
+    } else if state == 3 { t.failure(mut run.task)? }
+    else if t.loading {
+        run.task.state = if state == 0 { AgentState.Ready } else { .Waiting(run.realm[0].pending_count()) }
+    }
+}
+priv fn Tape.failure(mut t: Tape, mut p: AgentProgress) fails { Damaged } {
+    let reason = match p.state { .Failed(.Cancelled) => 1u64, .Failed(.CallLimit) => 2, .Failed(.Steps) => 3, .Failed(.Stalled) => 4, _ => 0 }
+    t.below(mut reason, 5)?
+    let r = p.report.clone() ?? AgentFailureRecord { kind: .Engine, phase: .Wait, message: "" }
+    let (kind, phase) = (r.kind.tag(), r.phase.tag())
+    t.below(mut kind, AgentFailureKind.values().len())?
+    t.below(mut phase, AgentPhase.values().len())?
+    r.kind = AgentFailureKind.values()[kind]
+    r.phase = AgentPhase.values()[phase]
+    t.text(mut r.message)?
+    t.flag(mut r.truncated)?
+    t.place(mut r.location)?
+    t.text(mut r.error)?
+    let n = t.count(r.suggestions.len(), 1)?
+    if t.loading { r.suggestions = Vec.filled(n, "") }
+    for x in mut r.suggestions { t.text(mut x)? }
+    if t.loading { p.failed(move r, match reason { 1 => .Some(.Cancelled), 2 => .Some(.CallLimit), 3 => .Some(.Steps), 4 => .Some(.Stalled), _ => .None }) }
+}
+/// The place of a ticket among the open calls. It is the same in a run that was read, unlike the ticket.
+pub fn HostTicket.place(t: HostTicket) -> u32 { t.slot }
+pub fn AgentRun.ticket_at(run: AgentRun, place: u32) -> Option<HostTicket> {
+    if run.realm.is_empty() || place.to_u64() >= run.realm[0].heap.pending.len() { return .None }
+    let s = run.realm[0].heap.pending[place.to_u64()]
+    if s.promise == UNDEF { .None } else { .Some(HostTicket { vm: run.realm[0].heap.serial, slot: place, gen: s.gen }) }
+}

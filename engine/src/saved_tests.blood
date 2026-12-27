@@ -1,0 +1,240 @@
+/// A run that is written and read at each wait ends like one that is left alone.
+namespace saved_tests
+
+@derive(Copy)
+priv struct Request { arg: hb.Value, number: i32, ticket: hb.HostTicket }
+priv service Calls { fn take() -> Vec<Request>; fn log() -> str }
+
+priv layer Tools: hb.Host, Calls {
+    let open: std.sync.Mutex<Vec<Request>> = std.sync.Mutex.new(Vec.new<Request>())
+    let seen: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn now_ms() -> f64 { 1000.0 }
+    fn seed() -> u64 { 7 }
+    fn write(_stream: u8, bytes: [u8]) { seen.with { mut s => s.push(std.text.from_utf8_lossy(bytes)) } }
+    fn load(specifier: str, referrer: str) -> Option<Vec<u8>> {
+        match hb.module_id(specifier, referrer) {
+            "one" => .Some(b"export let n = await fetch(1); globalThis.order = (globalThis.order ?? '') + 'one,'; export const f = () => n++;")
+            "two" => .Some(b"import {n} from 'one'; globalThis.order = (globalThis.order ?? '') + 'two,'; export const m = n;")
+            _ => .None
+        }
+    }
+    fn call(mut vm: hb.Vm, _id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        let arg = vm.arg(c, 0)
+        if !arg.is_int() { fail vm.error(.Type, "expected an integer") }
+        seen.with { mut s => s.push("fetch(${arg.as_int()});") }
+        let (promise, ticket) = vm.host_pending()?
+        open.with { mut q => q.push(Request { arg, number: arg.as_int(), ticket }) }
+        promise
+    }
+    fn take() -> Vec<Request> { open.with { mut q => std.mem.take(mut q) } }
+    fn log() -> str { seen.with { mut s => std.mem.take(mut s) } }
+}
+priv const CALLS: u32 = 1000
+priv const TOOLS: [hb.AgentTool; 1] = [hb.AgentTool { name: "fetch", id: 1, length: 1 }]
+
+/// Write it and read it again, and take the new tickets of the open calls.
+priv fn moved(mut run: hb.AgentRun, limits: hb.Limits, mut open: Vec<Request>) -> Option<str> {
+    let bytes = run.save() catch { e => return .Some("cannot be written: $e") }
+    let next = hb.AgentRun.load(bytes, limits, CALLS) catch { e => return .Some("cannot be read: $e") }
+    let again = next.save() catch { e => return .Some("cannot be written again: $e") }
+    if again != bytes { return .Some("changed: ${bytes.len()} and ${again.len()} bytes") }
+    run = move next
+    for r in mut open { r.ticket = run.ticket_at(r.ticket.place()) ?? r.ticket }
+    .None
+}
+
+/// Answer all calls until the run ends. saves: write and read it at each wait. Some: what went wrong.
+priv fn drive(mut run: hb.AgentRun, limits: hb.Limits, saves: bool) -> Option<str> needs { hb.Host, Calls } {
+    let open: Vec<Request> = []
+    for _ in 0..200 {
+        while run.state() is .Ready { run.pump(100) }
+        if !(run.state() is .Waiting(_)) { break }
+        for r in Calls.take() { open.push(r) }
+        if saves && moved(mut run, limits, mut open) is .Some(wrong) { return .Some(wrong) }
+        // The last call is answered first, so that the order of answers is not that of the calls.
+        let r = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        run.settle(r.ticket) { mut vm =>
+            if r.number < 0 {
+                let e = vm.error(.Range, "refused ${r.number}")
+                if e is .Throw(v) { return .Ok(.Reject(v)) }
+                return .Err(e)
+            }
+            .Ok(.Resolve(hb.Value.int(r.number * 10)))
+        } catch { _ => return .Some("stale ticket") }
+    }
+    .None
+}
+priv fn ending(mut run: hb.AgentRun) -> str {
+    match run.state() {
+        .Done(_) => run.answer { (mut vm, v) -> str => let (kind, shown) = vm.portrait(v); "$kind $shown" } ?? "none"
+        .Failed(_) => {
+            let f = run.failure() ?? hb.AgentFailureRecord { kind: .Engine, phase: .Wait, message: "no report" }
+            let line = if f.location is .Some(at) { at.line } else { 0u32 }
+            "failed: ${f.kind} ${f.phase} ${f.error} ${f.message}, line $line ${f.suggestions}"
+        }
+        .Ready => "ready"
+        .Waiting(_) => "waiting"
+    }
+}
+
+/// How a script ends: its value or failure, what it called and the steps it left.
+priv fn outcome(src: str, limits: hb.Limits, saves: bool, module: bool) -> str needs { hb.Host, Calls } {
+    let run = if module { hb.AgentRun.start_module(limits, 50, TOOLS, std.bytes.of_str(src), "main", "default", .Null) }
+        else { hb.AgentRun.start(limits, 50, TOOLS, std.bytes.of_str(src), "task.js") }
+    if drive(mut run, limits, saves) is .Some(wrong) { return wrong }
+    let steps = if run.state() is .Done(_) { run.steps_left() } else { 0u64 }
+    "${ending(mut run)} | ${Calls.log()} | $steps"
+}
+
+priv fn same(mut bad: Vec<str>, name: str, src: str, module: bool = false, want: str = "") {
+    for stress in [false, true] {
+        let limits = hb.Limits { steps: 1_000_000, gc_stress: stress, web_globals: true }
+        let plain = provide { Tools } { outcome(src, limits, false, module) }
+        let saved = provide { Tools } { outcome(src, limits, true, module) }
+        if plain != saved || !plain.starts_with(want) { bad.push("$name, stress $stress: $plain, but saved: $saved") }
+    }
+}
+
+test "a run goes on from its bytes" {
+    let bad: Vec<str> = []
+    same(mut bad, "return", "(async () => { const a = await fetch(1); return a + await fetch(2) })()", false, "number 30")
+    same(mut bad, "all", "(async () => { const all = await Promise.all([1, 2, 3].map(fetch)); return all.join() })()", false, "string \"10,20,30\"")
+    same(mut bad, "race", "(async () => { const first = await Promise.race([fetch(1), fetch(2)]); await fetch(first); return first })()")
+    same(mut bad, "objects", r#"(async () => {
+            const orders = Array.from({length: 40}, (_, i) => ({id: i, name: "order " + i, tags: ["a", i % 3], total: i * 1.5}));
+            const index = new Map(orders.map(o => [o.name, o])); const seen = new Set(orders);
+            await fetch(1);
+            orders[3].total += 1; index.delete("order 5"); index.set("late", orders[0]); await fetch(2);
+            return [index.get("order 3") === orders[3], seen.has(orders[7]), index.size, [...index.keys()].pop(), JSON.stringify(orders).length].join();
+        })()"#)
+    same(mut bad, "closures", r#"(async () => {
+            class Counter { #n = 1; static made = 0; constructor() { Counter.made++ } next() { return this.#n++ } get n() { return this.#n } }
+            class Twice extends Counter { next() { super.next(); return super.next() } }
+            const c = new Twice(), add = (x => y => x + y + c.next())(100);
+            await fetch(1); const a = add(1); await fetch(2);
+            return [a, add(2), c.n, Counter.made, c instanceof Counter, c.constructor.name].join();
+        })()"#)
+    same(mut bad, "text", r#"(async () => {
+            let s = ""; for (let i = 0; i < 300; i++) s += "line " + i + "\n"; const wide = "zażółć gęślą jaźń 😀".repeat(3);
+            await fetch(1); s += wide; const key = "k" + s.length; const o = {[key]: 1}; await fetch(2);
+            return [s.length, s.slice(-10), Object.keys(o)[0] === key, wide.normalize("NFD").length].join("|");
+        })()"#)
+    same(mut bad, "numbers", "(async () => { const v = [-0, NaN, Infinity, 1e300, 2n ** 200n, -5n, 2n ** 60n, 0.1]; const r = Math.random(); await fetch(1); v.push(Math.random(), r); return v.map(x => Object.is(x, -0) ? '-0' : String(x)).join() })()")
+    same(mut bad, "regexp", r#"(async () => {
+            const words = /(?<word>\p{L}+)\s*/gu, literal = () => /b(c)/i; literal().exec("xBC"); const old = RegExp.$1;
+            words.exec("ala ma kota"); await fetch(1); const next = words.exec("ala ma kota").groups.word;
+            return [next, words.lastIndex, old, RegExp.$1, literal().test("bc"), RegExp.lastMatch].join();
+        })()"#)
+    same(mut bad, "generators", r#"(async () => {
+            function* count() { try { let i = 0; while (true) { const x = yield i++; if (x) i = x } } finally { log.push("closed") } } const log = [];
+            async function* slow() { for (const n of [1, 2, 3]) yield await fetch(n) } const g = count(); g.next(); g.next();
+            for await (const v of slow()) { log.push(v, g.next(v).value) } g.return(); return log.join();
+        })()"#)
+    same(mut bad, "iterators", r#"(async () => {
+            const m = new Map([[1, "a"], [2, "b"], [3, "c"]]); const it = m.entries(); it.next(); m.delete(2); const a = [5, 6, 7][Symbol.iterator](); a.next();
+            await fetch(1); m.set(4, "d"); const rest = [...it].join(); m.clear(); m.set(9, "z");
+            const keys = []; for (const k in {x: 1, y: 2, z: 3}) { keys.push(k); await fetch(2) } return [rest, a.next().value, keys].join("|");
+        })()"#)
+    same(mut bad, "symbols", "(async () => { const s = Symbol.for('app'), t = Symbol('own'), o = {[s]: 1, [t]: 2}; await fetch(1); return [Symbol.keyFor(s), Symbol.keyFor(t), Symbol.for('app') === s, o[t], o[Symbol.for('app')], t.description].join() })()")
+    same(mut bad, "errors", r#"(async () => {
+            const log = []; const p = fetch(-1); p.catch(() => log.push("handled")); const early = new RangeError("early", {cause: 5});
+            try { await fetch(-2) } catch (e) { log.push(e.message, e.stack.includes("task.js")) } await fetch(3); log.push(early.stack.split("\n").length, early.cause);
+            return log.join();
+        })()"#)
+    same(mut bad, "uncaught", "(async () => { await fetch(1); const data = {items: []}; await fetch(2); data.itms.push(1) })()", false, "failed")
+    same(mut bad, "weak", r#"(async () => {
+            const key = {}, m = new WeakMap([[key, "kept"]]), ref = new WeakRef(key), s = new WeakSet([key]);
+            await fetch(1); return [m.get(key), ref.deref() === key, s.has(key)].join();
+        })()"#)
+    same(mut bad, "bytes", r#"(async () => {
+            const b = new ArrayBuffer(16, {maxByteLength: 32}), u = new Uint8Array(b), f = new Float64Array(b, 8, 1), d = new DataView(b, 4); u[0] = 7; f[0] = 1.5;
+            await fetch(1); b.resize(24); u[20] = 9; return [u.length, u[0], f[0], d.byteLength, u[20]].join();
+        })()"#)
+    same(mut bad, "dates", "(async () => { const d = new Date(0), t = Temporal.PlainDate.from('2026-12-26'), z = new Intl.NumberFormat('pl'); await fetch(1); return [d.toISOString(), t.add({days: 7}), z.format(1234567.5)].join() })()")
+    same(mut bad, "late names", "(async () => { const spare = Array.from({length: 50}, (_, i) => ({i})); const I = globalThis['In' + 'tl']; await fetch(1); return new globalThis['Tem' + 'poral'].PlainDate(2026, 1, 2).toString() + new I.NumberFormat('en').format(12345) + spare.length })()")
+    same(mut bad, "proxies", "(async () => { const log = [], p = new Proxy({a: 1}, {get: (o, k) => { log.push(String(k)); return o[k] }}); const bound = function (x) { return this.a + x }.bind(p, 2); await fetch(1); return bound() + log.join() })()")
+    same(mut bad, "changed built-ins", "(async () => { Array.prototype.last = function () { return this[this.length - 1] }; delete Object.prototype.__lookupGetter__; Object.freeze(Math); JSON.extra = [1]; await fetch(1); return [[1, 2].last(), '__lookupGetter__' in {}, Object.isFrozen(Math), JSON.extra].join() })()")
+    same(mut bad, "dead shapes", r#"(async () => {
+            for (let i = 0; i < 3000; i++) { const o = {}; o["k" + i % 700] = i; o["m" + i % 50] = 1 } await fetch(1);
+            const made = []; for (let i = 0; i < 300; i++) { const o = {}; o["k" + i % 700] = i; o.z = 1; made.push(o) } await fetch(2); return made.map(o => Object.keys(o).length).reduce((a, b) => a + b);
+        })()"#)
+    same(mut bad, "eval", "(async () => { let x = 1; const f = eval('() => ++x'); const g = new Function('a', 'return a * 2'); await fetch(1); return [f(), x, g(4), f.toString()].join() })()")
+    same(mut bad, "realm", "(async () => { const r = new ShadowRealm(); r.evaluate('globalThis.n = 5; Array.prototype.x = 1'); await fetch(1); return [r.evaluate('n + [].x'), [].x].join() })()")
+    same(mut bad, "disposal", "(async () => { const log = []; { await using a = {async [Symbol.asyncDispose]() { log.push('a', await fetch(1)) }}; using b = {[Symbol.dispose]() { log.push('b') }}; await fetch(2) } return log.join() })()")
+    same(mut bad, "from async", "(async () => { async function* g() { yield 1; yield await fetch(2) } return (await Array.fromAsync(g(), async x => x + await fetch(3))).join() })()")
+    same(mut bad, "jobs", "(async () => { const log = []; const later = (n) => Promise.resolve().then(() => log.push(n)); fetch(1).then(() => { later('x'); later('y') }); await fetch(2); await fetch(3); return log.join() })()")
+    same(mut bad, "modules", "import {f, n} from 'one'; import {m} from 'two'; const late = import('two'); export default async () => { f(); await fetch(4); return [n, m, (await late).m, order].join() }", true)
+    same(mut bad, "never woken", r#"(async () => {
+            const log = [], stuck = (async () => { const big = Array(50).fill({}); await new Promise(() => {}); return big })();
+            const waits = (async () => { try { return await fetch(1) } finally { log.push("woken") } })();
+            for (let i = 0; i < 3000; i++) { void {i, text: "t" + i} } await fetch(2); stuck.then(() => log.push("no"));
+            for (let i = 0; i < 3000; i++) { void {i, text: "t" + i} } return [await waits, log, typeof stuck].join();
+        })()"#, false, "string \"10,woken,object\"")
+    same(mut bad, "deleted keys", r#"(async () => {
+            const sizes = []; for (const n of [40, 300, 5000]) { const o = {}; for (let i = 0; i < n; i++) o["f" + i] = i;
+                for (let i = 20; i < n; i++) delete o["f" + i]; await fetch(1); o.late = 1; sizes.push(Object.keys(o).length, o.f19, o.f20) }
+            return sizes.join();
+        })()"#, false, "string \"21,19,,21,19,,21,19,\"")
+    same(mut bad, "clock", "(async () => { const a = performance.now(); await fetch(1); return [a, performance.now(), Date.now()].join() })()")
+    assert bad == Vec.new<str>()
+}
+
+priv const CELLS: [str; 9] = [
+    "const a = await fetch(1); let box = {n: a, seen: new Map([[a, 'first']])}; class Row { #id = a; id() { return this.#id } } return a"
+    "box.n += await fetch(2); throw new RangeError('no ' + box.n)"
+    "fetch(-3).catch(e => { box.late = e.message }); fetch(4); return box.n"
+    "return boxes.n"
+    "await new Promise(() => {})"
+    "while (true) {}"
+    "for (let i = 0; i < 9; i++) await fetch(i)"
+    "let = 5"
+    "box.row = new Row(); return [box.n, box.late, box.seen.get(a), box.row.id(), a].join()"
+]
+priv fn session(limits: hb.Limits, saves: bool) -> str needs { hb.Host, Calls } {
+    let run = hb.AgentRun.open(limits, TOOLS)
+    let out = ""
+    for i in 0..CELLS.len() {
+        run.run_cell(6, 4, std.bytes.of_str(CELLS[i]), "cell$i.js")
+        if drive(mut run, limits, saves) is .Some(wrong) { return "$out$i $wrong" }
+        out.push("${ending(mut run)}, ${run.steps_left()} steps, ${run.limits_met()}\n")
+        let _ = Calls.take()
+        let none: Vec<Request> = []
+        if saves && moved(mut run, limits, mut none) is .Some(wrong) { return "$out$i ended, $wrong" }
+        out.push("${ending(mut run)}\n")
+    }
+    "$out${Calls.log()}"
+}
+test "a session goes on from its bytes, after any end of a cell" {
+    let limits = hb.Limits { steps: 100_000, memory_bytes: 8_388_608 }
+    let plain = provide { Tools } { session(limits, false) }
+    let saved = provide { Tools } { session(limits, true) }
+    assert plain.contains("string \"30,refused -3,first,10,10\"")
+    assert saved == plain
+}
+
+test "damaged and foreign bytes are refused" {
+    provide { Tools } {
+        let limits = hb.Limits { steps: 100_000, memory_bytes: 67_108_864 }
+        let run = hb.AgentRun.start(limits, 9, TOOLS, b"(async () => { const o = {a: [1, 2]}, m = new Map([['k', o]]); await fetch(1); return m.get('k').a })()", "task.js")
+        while run.state() is .Ready { run.pump(100) }
+        let bytes = run.save()?
+        for n in 0..bytes.len() { assert (try hb.AgentRun.load(bytes[0..n], limits, CALLS)) is .Err(.Damaged) }
+        for i in 0..bytes.len() {
+            for flip in [1u8, 0x80u8] {
+                bytes[i] = bytes[i] ^ flip
+                assert (try hb.AgentRun.load(bytes, limits, CALLS)) is .Err(.Damaged)
+                bytes[i] = bytes[i] ^ flip
+            }
+        }
+        assert (try hb.AgentRun.load(bytes, limits, CALLS)) is .Ok(_)
+        // Another engine has another id and a hash that is right.
+        bytes[4] = bytes[4] ^ 1
+        let end = bytes.len() - 8
+        bytes.put_u64_le(end, std.hash.xxh64(bytes[0..end], 0))
+        assert (try hb.AgentRun.load(bytes, limits, CALLS)) is .Err(.OtherEngine)
+        bytes[4] = bytes[4] ^ 1
+        bytes.put_u64_le(end, std.hash.xxh64(bytes[0..end], 0))
+        assert (try hb.AgentRun.load(bytes, hb.Limits { memory_bytes: 65_536 }, CALLS)) is .Err(.Limits)
+    }
+}

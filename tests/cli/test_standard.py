@@ -2,6 +2,7 @@
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +29,13 @@ class StandardModule(unittest.TestCase):
     def test_hemobyte_version(self):
         package = json.loads((BUILD.parent / 'wasm/package.json').read_text())
         self.check('--version', out=f"hemobyte {package['version']}\n")
+
+    def test_the_id_of_the_generated_tables_is_current(self):
+        # Another build would otherwise read a saved state with other tables.
+        sys.path.insert(0, str(BUILD.parent / 'tools'))
+        self.addCleanup(sys.path.pop, 0)
+        import data_id
+        self.assertEqual((data_id.SOURCE / 'data_id.blood').read_text(), data_id.text(data_id.SOURCE), 'run python3 tools/data_id.py')
 
     def test_yt_dlp_takes_it_for_a_qjs_command_line(self):
         # The pattern, the flags and the rules of yt-dlp 2026.12.12: it looks only at the start of the help, and any other

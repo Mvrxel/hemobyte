@@ -6,6 +6,7 @@ import shutil
 from functools import cache
 from pathlib import Path
 
+import data_id
 from intl_tags import ROOT, table
 from tzdata import table as array
 
@@ -286,6 +287,7 @@ def export(destination, requested):
         patterns(out, keep, 'unit', 'NUMBER_UNIT')
     lists(out, keep)
     collations(out, keep)
+    data_id.write(out)
     print('Installed:', ' '.join(sorted(available)))
     for folder in [SOURCE, out]:
         size = sum(p.stat().st_size for p in folder.glob('intl_*_data.blood'))
