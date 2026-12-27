@@ -20,6 +20,7 @@
 
 ### Faster
 
+- The npm package copies large locale tables into a WebAssembly instance only when it first uses them. Formatting a date no longer copies the names of currencies.
 - The npm package loads URL handling, text codecs and `structuredClone` on first use, not when installing the web globals.
 - Source checks, variable storage and forecasting, and `Vm.goOn` also load on demand from `extras.wasm`.
 - Saving and loading a state does not make the npm package carry the initial state of `Intl` and `Temporal` in `hemobyte.wasm`. It stays in `intl.wasm` until needed.

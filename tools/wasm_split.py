@@ -62,6 +62,7 @@ EXTRAS = {
 }
 CALLS = set(re.findall(r'\b(?:hb|blood)_\w+', ''.join(path.read_text() for path in Path(__file__).parents[1].glob('wasm/src/*.js'))))
 GAP = 16        # A segment costs about as much as so many bytes that nobody needs.
+LAZY = 64 * 1024
 
 
 class Reader:
@@ -156,8 +157,10 @@ def segments(body):
     return out
 
 
-def data_section(rows):
-    return number(len(rows)) + b''.join(b'\0\x41' + signed(at) + b'\x0b' + number(len(text)) + text for at, text in rows)
+def data_section(rows, pending=()):
+    active = b''.join(b'\0\x41' + signed(at) + b'\x0b' + number(len(text)) + text for at, text in rows)
+    passive = b''.join(b'\1' + number(len(text)) + text for _, text, _ in pending)
+    return number(len(rows) + len(pending)) + active + passive
 
 
 class Linked:
@@ -173,7 +176,11 @@ class Linked:
             reader.number()
         self.imports = Reader(body(2)).number()
         self.code = self.spans(body(10), lambda reader: None)
-        self.data = self.spans(body(11), lambda reader: (reader.number(), reader.byte(), reader.number(), reader.byte()))
+        self.segments = segments(body(11))
+        file_spans = self.spans(body(11), lambda reader: (reader.number(), reader.byte(), reader.number(), reader.byte()))
+        file_starts = [at for at, _ in file_spans]
+        self.readonly = set()
+        self.references = defaultdict(list)
         self.symbols = self.read_symbols()
         self.names = {index: name for kind, name, index, _, _ in self.symbols if kind == 0}
         self.public = self.read_exports()
@@ -183,14 +190,35 @@ class Linked:
         for at, target in self.relocations('reloc.CODE'):
             self.edges['f', bisect_right(starts, at) - 1 + self.imports].add(target)
         # Equal constants of several objects can share a place, so more than one symbol can own a pointer in them.
-        owners = sorted((self.data[segment][0] + at, size, i) for i, (kind, _, segment, at, size) in enumerate(self.symbols) if kind == 1 and size)
+        owners = sorted((self.segments[segment][0] + at, size, i) for i, (kind, _, segment, at, size) in enumerate(self.symbols) if kind == 1 and size)
+        self.exclusive = set()
+        end = 0
+        for j, (start, size, i) in enumerate(owners):
+            if start >= end and (j + 1 == len(owners) or start + size <= owners[j + 1][0]):
+                self.exclusive.add(i)
+            end = max(end, start + size)
         starts, longest = [row[0] for row in owners], max(row[1] for row in owners)
-        for at, target in self.relocations('reloc.DATA'):
-            found = [i for start, size, i in owners[bisect_right(starts, at - longest):bisect_right(starts, at)] if at < start + size]
+        # Only relocation sites count segment headers. Ownership and addends are in linear memory.
+        for file_at, target in self.relocations('reloc.DATA'):
+            segment = bisect_right(file_starts, file_at) - 1
+            offset = file_at - file_starts[segment]
+            if segment < 0 or offset >= file_spans[segment][1]:
+                raise ValueError('a pointer outside of every segment')
+            address = self.segments[segment][0] + offset
+            found = [i for start, size, i in owners[bisect_right(starts, address - longest):bisect_right(starts, address)] if address < start + size]
             if not found:
                 raise ValueError('a pointer outside of every constant')
             for i in found:
                 self.edges['d', i].add(target)
+        # An addend can put a reference to a neighbouring symbol inside an otherwise private table.
+        for i, refs in self.references.items():
+            _, _, segment, at, size = self.symbols[i]
+            for _, _, _, offset in refs:
+                if not 0 <= offset < size:
+                    target = self.segments[segment][0] + at + offset
+                    start, length, other = owners[bisect_right(starts, target) - 1]
+                    if start <= target < start + length:
+                        self.exclusive.discard(other)
 
     def body(self, kind, name=''):
         return next(body for k, n, body in self.sections if (k, n) == (kind, name))
@@ -210,9 +238,14 @@ class Linked:
         if reader.number() != 2:
             raise ValueError('unknown version of the linking section')
         while reader.at < len(reader.data):
-            table, end = reader.byte() == 8, reader.number()
+            section, end = reader.byte(), reader.number()
             end += reader.at
-            for _ in range(reader.number() if table else 0):
+            if section == 5:  # segment info
+                for i in range(reader.number()):
+                    if reader.text() == '.rodata':
+                        self.readonly.add(i)
+                    reader.number(), reader.number()
+            for _ in range(reader.number() if section == 8 else 0):
                 kind, flags = reader.byte(), reader.number()
                 missing = flags & 0x10
                 if kind == 1:
@@ -229,12 +262,14 @@ class Linked:
         reader.number()
         for _ in range(reader.number()):
             kind, at, index = reader.byte(), reader.number(), reader.number()
+            offset = 0
             if kind in (3, 4, 5, 8, 9, 11, 14, 15, 16, 17, 21, 22, 23):
-                reader.number(signed=True)
+                offset = reader.number(signed=True)
             symbol = self.symbols[index]
             if symbol[0] == 0:
                 yield at, ('f', symbol[2])
             elif symbol[0] == 1:
+                self.references[index].append((name, kind, at, offset))
                 yield at, ('d', index)
 
     def read_exports(self):
@@ -283,6 +318,95 @@ def partitions(module):
     return groups, wanted
 
 
+# A script that formats a date should not pay to copy all the currency names into its memory.
+# Leave large constants in the module until the first instruction that takes their address.
+# If a pointer lives in another constant, guard the address of that constant instead.
+def waiting(module, group, owners):
+    users = defaultdict(set)
+    for source, targets in module.edges.items():
+        for target in targets:
+            users[target].add(source)
+    code = module.body(10)
+    rows = module.segments
+    for kind, i in sorted(group):
+        if kind != 'd' or i not in module.exclusive:
+            continue
+        _, _, segment, at, size = module.symbols[i]
+        if size <= LAZY or segment not in module.readonly:
+            continue
+        if module.edges.get((kind, i)):
+            continue  # wasm-split can relocate pointers inside a table.
+        base, data = rows[segment]
+        text = data[at:at + size]
+        if not text[0] or bytes(GAP) in text:
+            continue  # Leave sparse tables to pieces().
+        refs = module.references[i]
+        sources = users[kind, i]
+        # A single R_WASM_MEMORY_ADDR_I32 in a private read-only descriptor, e.g. Rows.
+        if len(sources) == len(refs) == 1 and refs[0][:2] == ('reloc.DATA', 5) and not refs[0][3]:
+            source, = sources
+            if source not in group or source[1] not in module.exclusive:
+                continue
+            if module.symbols[source[1]][2] not in module.readonly:
+                continue
+            refs, sources = module.references[source[1]], users[source]
+        if not refs or not sources <= group or any(k != 'f' for k, _ in sources):
+            continue
+        # LLVM LangRef, Pointer Aliasing Rules: a load based only on another global cannot
+        # read this object. wasm-ld assigns neighbours after instruction selection; a merged
+        # global with overlapping symbols fails the exclusive test above.
+        # R_WASM_MEMORY_ADDR_SLEB, without an addend, on i32.const. Never guess from a numeric address.
+        if any(section != 'reloc.CODE' or reloc != 4 or offset or code[pos - 1] != 0x41
+               for section, reloc, pos, offset in refs):
+            continue
+        owners[segment][at:at + size] = bytes(size)
+        yield base + at, text, [pos - 1 for _, _, pos, _ in refs]
+
+
+def edit_code(parts, edit):
+    result = []
+    for kind, name, body in parts:
+        if kind == 10:
+            reader = Reader(body)
+            count = reader.number()
+            out = bytearray(number(count))
+            for _ in range(count):
+                size = reader.number()
+                start = reader.at
+                function = edit(start, reader.bytes(size))
+                out += number(len(function)) + function
+            body = bytes(out)
+        result.append((kind, name, body))
+    return result
+
+
+def guard(parts, tables):
+    # wasm-split keeps functions containing memory.init in the first module. Carry the relocation
+    # through it as i64.const <site>; drop and fill in the copy when the segment numbers are known.
+    sites = defaultdict(bytes)
+    for group in tables:
+        for index, (address, _, positions) in enumerate(group):
+            for pos in positions:
+                # The first byte is nonzero, read-only and initially zero. memory.init is all or nothing.
+                sites[pos] += (b'\x41' + signed(address) + b'\x2d\0\0\x45\x04\x40'
+                               + marker(pos, index) + b'\x0b')
+
+    def insert(start, function):
+        for pos in sorted((p for p in sites if start <= p < start + len(function)), reverse=True):
+            at = pos - start
+            function = function[:at] + sites.pop(pos) + function[at:]
+        return function
+
+    out = edit_code(parts, insert)
+    if sites:
+        raise ValueError('relocation outside a function')
+    return out
+
+
+def marker(pos, index):
+    return b'\x42' + signed(pos << 32 | index) + b'\x1a'
+
+
 def split(linked, engine, intl, extras):
     module = Linked(linked.read_bytes())
     defined = range(module.imports, module.imports + len(module.code))
@@ -293,7 +417,7 @@ def split(linked, engine, intl, extras):
         raise ValueError(f'a table of {largest:,} bytes would stay with the engine, so a function that is not in LATE uses it')
 
     # Equal constants can overlap. Keep a byte with the engine if more than one part uses it.
-    owners = [bytearray(size) for _, size in module.data]
+    owners = [bytearray(len(text)) for _, text in module.segments]
     for value, group in enumerate([needed, *groups.values()], 1):
         merge = bytes(value if old in (0, value) else 1 for old in range(256))
         for kind, i in group:
@@ -303,6 +427,8 @@ def split(linked, engine, intl, extras):
                 flags[at:at + size] = flags[at:at + size].translate(merge)
 
     keep = [part for part in module.sections if part[1] != 'linking' and not part[1].startswith('reloc.')]
+    tables = [[], *(list(waiting(module, group, owners)) for group in groups.values())]
+    keep = guard(keep, tables)
     with tempfile.TemporaryDirectory() as folder:
         whole, names, one, two = (Path(folder) / name for name in ['whole.wasm', 'names', 'one.wasm', 'two.wasm'])
         first, rest, symbols = keep, [], module.names
@@ -324,7 +450,7 @@ def split(linked, engine, intl, extras):
                 numbers = {line.split(':', 1)[1]: str(j) for j, line in enumerate(rows[imports:])}
                 symbols = {i: numbers[s] for i, s in symbols.items() if s in numbers}
     rows = segments(next(body for kind, _, body in first if kind == 11))
-    if [(at, len(text)) for at, text in rows] != [(at, len(text)) for at, text in segments(module.body(11))]:
+    if [(at, len(text)) for at, text in rows] != [(at, len(text)) for at, text in module.segments]:
         raise ValueError('wasm-split moved the data')
     parts = [[], [], []]
     for (at, text), flags in zip(rows, owners):
@@ -332,8 +458,8 @@ def split(linked, engine, intl, extras):
             parts[flags[run.start()] - 1] += pieces(at + run.start(), text[run.start():run.end()])
     parts[0] = combine(parts[0])
     modules = shared_table(first, rest, module.public)
-    for path, body, data in zip((engine, intl, extras), modules, parts):
-        path.write_bytes(join(with_data(body, data)))
+    for path, body, data, pending in zip((engine, intl, extras), modules, parts, tables):
+        path.write_bytes(join(with_data(body, data, pending)))
         print(f'{path}: {path.stat().st_size:,} bytes, {len(gzip.compress(path.read_bytes(), 9)):,} with gzip')
 
 
@@ -419,9 +545,22 @@ def combine(rows):
     return result
 
 
-def with_data(parts, rows):
+def with_data(parts, rows, pending):
     parts = [part for part in parts if part[0] not in (0, 11, 12)]
-    return parts + [(11, '', data_section(rows))]
+    if not pending:
+        return parts + [(11, '', data_section(rows))]
+    copies = {}
+    for index, (address, text, sites) in enumerate(pending):
+        for pos in sites:
+            copies[marker(pos, index)] = (b'\x41' + signed(address) + b'\x41\0\x41' + signed(len(text))
+                                          + b'\xfc\x08' + number(len(rows) + index) + b'\0')
+    pattern = re.compile(b'|'.join(map(re.escape, copies)))
+    parts = edit_code(parts, lambda _, body: pattern.sub(lambda match: copies.pop(match[0]), body))
+    if copies:
+        raise ValueError('wasm-split lost a table guard')
+    count = number(len(rows) + len(pending))
+    parts.insert(next(i for i, part in enumerate(parts) if part[0] == 10), (12, '', count))
+    return parts + [(11, '', data_section(rows, pending))]
 
 
 if __name__ == '__main__':
