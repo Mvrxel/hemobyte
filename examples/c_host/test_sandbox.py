@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import signal
+import tempfile
 import threading
 import time
 import unittest
@@ -278,6 +279,49 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await box.run(many, {'echo': later}), 40)
         with self.assertRaises(ValueError):
             await self.box.run('return 1', {'no name': None, '': None})
+
+    async def test_append_without_a_receipt(self):
+        for cell in (False, True):
+            for kind in ('run', 'idempotent', 'start'):
+                lines, keys = [], []
+
+                def append(key=None):
+                    if not key or key not in keys:
+                        file.write(b'paid\n')
+                        file.flush()
+                    keys.append(key)
+                    if len(keys) == 1:
+                        raise OSError('lost')
+                    return 42
+
+                tools = {'pay': {'run': Tool(append), 'idempotent': Tool(idempotent=append),
+                                 'start': Tool(start=append, wait=lambda job: job)}[kind]}
+
+                async def run(**decisions):
+                    box = Sandbox(LIBRARY)
+                    options = dict(store=lines.append, checkpoint=''.join(lines), **decisions)
+                    if cell:
+                        with box.session(tools) as session:
+                            return await session.run('await pay()', **options)
+                    return await box.run('return await pay()', tools, **options)
+
+                with tempfile.TemporaryFile('a+b') as file:
+                    with self.assertRaises(ScriptError) as lost:
+                        await run()
+                    self.assertEqual(lost.exception.code, 'host')
+                    if kind == 'run':
+                        with self.assertRaises(ScriptError) as refused:
+                            await Sandbox(LIBRARY).run('return await pay()', tools, checkpoint=''.join(lines))
+                        self.assertEqual(refused.exception.code, 'unknown_write')
+                        call = self.box.pending(''.join(lines))[0]
+                        self.assertEqual(call['reason'], 'unknown')
+                        self.assertEqual(await run(answers={call['id']: {'value': 42}}), 42)
+                        self.assertEqual(keys, [None])
+                    else:
+                        self.assertEqual(await run(), 42)
+                        self.assertEqual(keys, [json.loads(lines[0].splitlines()[0])['run'] + ':1'] * 2)
+                    file.seek(0)
+                    self.assertEqual(file.read(), b'paid\n')
 
     async def test_only_the_stored_lines_survive_a_crash(self):
         script = 'return [await pay(7), await pay(7)]'

@@ -49,6 +49,26 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         for (const s of [a, b, c, d, stale]) s.close();
     },
 
+    async 'session bytes require their own record, but decision ids name calls, not sessions'() {
+        const box = new Sandbox(), keys = [];
+        const tools = { pay: { approve: true, idempotent: key => keys.push(key) } };
+        const open = state => box.session({ tools, state, seed: 7 });
+        const a = open(), b = open(), source = 'await pay(1)';
+        const first = await rejected(a.run(source, { now: 100 }));
+        const second = await rejected(b.run(source, { now: 100 }));
+        const wrong = open(first.state), right = open(second.state);
+        const id = first.pending[0].id, approve = [id];
+        await fails(wrong.resume({ checkpoint: second.checkpoint, approve }), { reason: 'checkpoint' });
+        const other = await rejected(b.run('await pay(2)', { now: 100 }));
+        await fails(b.run('await pay(2)', { checkpoint: other.checkpoint, approve }), { name: 'TypeError', message: /no call/ });
+        same(await right.resume({ checkpoint: second.checkpoint, answers: { [id]: { value: 91 } } }), 91);
+        same(keys, []);
+        for (const { checkpoint } of [first, second]) await b.run(source, { checkpoint, approve });
+        same(keys[0] === keys[1], false);
+        same(keys, [first, second].map(e => JSON.parse(e.checkpoint.split('\n')[0]).run + ':1'));
+        for (const s of [a, b, wrong, right]) s.close();
+    },
+
     async 'session bytes do not send a write again after a crash'() {
         const box = new Sandbox(), paid = [];
         const tools = { pay: { approve: true, run(n) { paid.push(n); throw Error('lost'); } } };
