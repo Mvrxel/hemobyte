@@ -446,6 +446,22 @@ refs.summary.call(undefined, 'a.txt', 80);
 
 `Vm.load` takes the options of a new `Vm` and throws a `StateError` for a state that is damaged, too large or from another version. A hash finds damage, but no forgery, so load only what your own code has stored.
 
+**To prepare a template**, save after your common setup, before attaching permissions or data for any one run. Pass a `seed` on each load to start a new run instead of continuing the old one:
+
+```js
+const base = new Vm();
+const start = base.eval('Object.freeze(Array.prototype); (input) => input.map(x => x * 2)');
+const template = base.save({ start });
+base.free();
+
+const { vm, refs } = Vm.load(template, { seed: 42, steps: 100_000 });
+try { console.log(refs.start.call(undefined, [3, 7]).json()); } finally { vm.free(); }
+```
+
+Each load has its own heap, host functions, clock, time zone and interrupt. With `seed` (including zero), `Math.random` starts from that seed, `performance.now()` starts over and the new limits apply. Without `seed`, the random sequence and elapsed clock continue and limits can only decrease. Neither mode rewrites values already computed by the setup, including dates, random numbers and closed-over data.
+
+A template must have no paused script, queued jobs, pending host tickets or running cells. Use the same `webGlobals`, `typescript`, `codeFromStrings` and Intl setting as at setup. A mismatch throws `StateError` with reason `limits` before `functions` runs. All saved globals, including the presence or absence of `console`, stay as they were.
+
 | Option of `Vm` | |
 |---|---|
 | `steps`, `memoryBytes`, `stackSlots`, `nativeDepth` | As for `Sandbox`. Each new script or call gets all `steps`, 10¹² by default. `goOn` adds none |

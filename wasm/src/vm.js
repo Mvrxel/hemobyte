@@ -18,7 +18,7 @@ const UNPORTABLE = 8;                                                   // hbc_S
 const REFUSED = {                                                       // hbc_LoadStatus from 1 on
     damaged: 'this is not a state that a VM gave, or it is damaged',
     engine: 'another version of hemobyte saved this state',
-    limits: 'the VM needs more memory, or Intl, than these options allow',
+    limits: 'the VM needs more memory or Intl, or is not an idle template with these flags',
 };
 const STATE = Symbol('state');
 
@@ -93,7 +93,7 @@ export class Vm {
     #host;
     #end;                       // What ends every script that runs now: a StopError, or an exception of the host's code.
 
-    constructor({ module, intl, extras, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, pause, log, [STATE]: state, ...options } = {}) {
+    constructor({ module, intl, extras, seed, now = Date.now, timeZone = 'UTC', interrupt, pause, log, [STATE]: state, ...options } = {}) {
         for (const [name, hook] of Object.entries({ now, interrupt, pause, log })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
         const [limits, flags] = settings({ steps: 1e12, ...options, intl: intl !== false }, LIMITS, FLAGS);
         const engine = this.#engine = new Engine(module, intl, extras);
@@ -104,18 +104,22 @@ export class Vm {
         const zone = engine.call('blood_alloc', timeZone.length, 1) >>> 0, view = engine.view();
         encoder.encodeInto(timeZone, engine.memory().subarray(zone));
         [call, write, stop, clock, offset, this.#id].forEach((word, i) => view.setUint32(host + 4 * i, word, true));
+        const fresh = seed !== undefined;
+        if (!fresh) seed = Math.floor(Math.random() * 2 ** 53);
         view.setBigUint64(host + 24, BigInt.asUintN(64, BigInt(seed)), true);
         view.setUint32(host + 32, zone, true);
         view.setBigUint64(host + 40, BigInt(timeZone.length), true);
         view.setUint32(host + 48, pause ? ask : 0, true);
         view.setUint32(host + 52, failed, true);
+        view.setUint8(host + 56, state && fresh ? 1 : 0);
         if (state) this.#handle = this.#load(state, profile, host);
         else this.#handle = engine.call('hb_vm_new', profile, host);
         if (!this.#handle) throw new Error('the engine could not start a VM');
         this.global = this.#do(GLOBAL)[0];
         // Without a listener a script should not find that it can print. In any case, performance.now() counts from here.
-        if (state) this.#waiting = this.#do(MAY_WAIT)[1];
-        else this.eval(log ? '' : 'delete globalThis.console; delete globalThis.print');
+        if (!state) this.eval(log ? '' : 'delete globalThis.console; delete globalThis.print');
+        else if (!fresh) this.#waiting = this.#do(MAY_WAIT)[1];
+        else if (flags.webGlobals) this.eval('');
         Object.assign(this.#host, { interrupt, pause, log });
     }
 

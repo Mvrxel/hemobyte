@@ -664,6 +664,73 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(vm.eval('x'), 42);
     },
 
+    async 'vm: a seed starts independent runs from the same frozen template'() {
+        const original = new Vm({ seed: 3, webGlobals: true, now: () => 5000 });
+        original.global.set('ask', original.hostFunction('ask', () => 0));
+        // Visit prototypes and both halves of accessors without invoking them. Return a description we can
+        // compare after loading, including whether two properties still point at the same object.
+        const describe = original.eval(`(freeze => {
+            const ids = new Map(), objects = [], rows = [];
+            function id(value) {
+                if (Object(value) !== value) return String(value);
+                if (!ids.has(value)) { ids.set(value, objects.length); objects.push(value) }
+                return ids.get(value);
+            }
+            id(Array); id(Object.getPrototypeOf([][Symbol.iterator]()));
+            for (const object of objects) {
+                if (freeze) Object.freeze(object);
+                const props = Reflect.ownKeys(object).map(key => {
+                    const d = Object.getOwnPropertyDescriptor(object, key);
+                    return [String(key), d.enumerable, d.configurable, d.writable, id(d.value), id(d.get), id(d.set)];
+                });
+                rows.push([id(Object.getPrototypeOf(object)), Object.isExtensible(object), props]);
+            }
+            return JSON.stringify(rows);
+        })`);
+        const expected = describe.call(undefined, true);
+        const count = original.eval('Math.random(); let n = 0; () => ++n + ask()');
+        const state = original.save({ describe, count });
+        let now = 100, stop = false;
+        const a = Vm.load(state, { seed: 0, webGlobals: true, now: () => now, functions: () => () => 10, interrupt: () => stop });
+        now += 7;
+        same(a.refs.describe.call(undefined, false), expected);
+        same(a.refs.count.call(), 11);
+        a.vm.eval('globalThis.x = 1; Reflect.set(Array.prototype, "x", 2); Promise.resolve().then(() => ++x)');
+        const b = Vm.load(state, { seed: 8n, webGlobals: true, now: () => 20, timeZone: 'America/Los_Angeles', functions: () => () => 20 });
+        same(b.refs.count.call(), 21);
+        same(b.vm.eval('[typeof x, typeof [].x, Date.now(), performance.now(), new Date(0).getTimezoneOffset()]').json(), ['undefined', 'undefined', 20, 0, 480]);
+        same(a.vm.eval('[x, Date.now(), performance.now(), new Date(0).getTimezoneOffset()]').json(), [1, 107, 7, 0]);
+        for (const [vm, seed] of [[a.vm, 0], [b.vm, 8n]]) {
+            const draw = '[Math.random(), Math.random()].join()';
+            same(vm.eval(draw), new Vm({ seed }).eval(draw));
+        }
+        stop = true;
+        await broken(() => a.vm.eval('for (;;) {}'), { name: 'StopError' });
+        same(b.refs.count.call(), 22);
+    },
+
+    async 'vm: refuse a bad or busy template before binding a host function'() {
+        const vm = new Vm({ steps: 100000 });
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        const state = vm.save();
+        let bound = 0;
+        const refuse = (bytes, options = {}, reason = 'limits') => broken(
+            () => Vm.load(bytes, { seed: 7, functions: () => { bound++ }, ...options }), { name: 'StateError', reason });
+        await refuse(state.slice(0, -1), {}, 'damaged');
+        for (const flags of [{ webGlobals: true }, { intl: false }, { typescript: true }, { codeFromStrings: false }, { memoryBytes: 50000 }]) await refuse(state, flags);
+        const loop = 'for (let i = 0; i < 200000; i++); 42';
+        await broken(() => Vm.load(state, { seed: 0, steps: 1000 }).vm.eval(loop), { name: 'StopError' });
+        same(Vm.load(state, { seed: 0, steps: 1000000 }).vm.eval(loop), 42);
+        vm.eval('Promise.resolve().then(() => 1)');
+        await refuse(vm.save());
+        vm.runJobs();
+        vm.eval('Math.random(); ask(); Math.random()');
+        const parked = vm.save();
+        await refuse(parked);
+        same(bound, 0);
+        same(Vm.load(parked).vm.goOn(() => 1), vm.goOn(() => 1));
+    },
+
     async 'vm: a saved VM goes on in another one'() {
         const lines = [], log = line => lines.push(line);
         const vm = new Vm({ seed: 3, now: () => 5000, webGlobals: true, log }), calls = [];

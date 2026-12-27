@@ -416,6 +416,8 @@ A reference number belongs to its VM and to any VM loaded from that state; anoth
 
 `hb_vm_save` writes the whole VM as bytes, and `hb_vm_load` makes a VM of them, in which all handles keep their numbers. The VM that was saved goes on unchanged. Load only bytes that your own program has stored: their hash finds damage, but no forgery.
 
+Set `hbc_VmHost.fresh` on `hb_vm_load` to start from an idle template with the host's seed, a new origin for `performance.now()` and the profile's limits. The language and global flags must match. Leave it false to resume, including the saved random sequence and elapsed clock, with limits that can only decrease.
+
 Set `web_globals` in the profile to add `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`, also for runs. Clear `intl` to give scripts no `Intl` and no `Temporal`. The library keeps their tables. [Build it without them](../../docs/intl-subset.md#build-without-intl) if you never need them.
 
 ## Build for WebAssembly
