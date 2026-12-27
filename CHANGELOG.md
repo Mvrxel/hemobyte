@@ -8,6 +8,10 @@
 - **`suspend`**, an `AbortSignal` for `run` and `resume`, ends a waiting run as `paused` once the tools that have started are done.
 - **`Vm.save` and `Vm.load`** do the same for a bare VM, `hb_vm_save` and `hb_vm_load` in C.
 
+### Faster
+
+- Saving and loading a state does not make the npm package carry the initial state of `Intl` and `Temporal` in `hemobyte.wasm`. It stays in `intl.wasm` until needed.
+
 ### Changed, and may break your code
 
 - The first line of a checkpoint says version 2. 0.2 refuses records and saved sessions of 0.1, so finish those runs with 0.1.
