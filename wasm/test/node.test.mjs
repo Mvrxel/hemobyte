@@ -54,6 +54,32 @@ test('each extra works on first use without Intl', () => {
     assert.deepEqual(calls, ['extras']);
 });
 
+test('installing and freezing web globals leaves their implementations unloaded', () => {
+    const calls = [], options = { ...modules(calls), webGlobals: true };
+    for (const script of [
+        'Number(new URL("https://example.org/42").pathname.slice(1))',
+        'Number(new URLSearchParams("a=42").get("a"))',
+        'new TextEncoder().encode("*")[0]',
+        'new TextDecoder().decode().length + 42',
+        'structuredClone({ n: 42 }).n',
+    ]) {
+        for (const first of [false, true]) {
+            const vm = new Vm(options);
+            vm.eval('[URL, URLSearchParams, TextEncoder, TextDecoder, structuredClone].forEach(Object.freeze)');
+            assert.deepEqual(calls, []);
+            const format = () => assert.equal(vm.eval('(1.5).toLocaleString("de")'), '1,5');
+            if (first) format();
+            assert.equal(vm.eval(script), 42, script);
+            if (!first) format();
+            assert.deepEqual(calls.splice(0), first ? ['intl', 'extras'] : ['extras', 'intl']);
+            vm.free();
+        }
+        const vm = new Vm({ ...options, extras() { throw Error('unavailable'); } });
+        assert.throws(() => vm.eval(script), error => error.cause?.message === 'extras.wasm could not be loaded');
+        vm.free();
+    }
+});
+
 test('unchanged text, Latin accents and ordinary collation do not need extras', () => {
     const calls = [], vm = new Vm(modules(calls));
     assert.equal(vm.eval('"éřệ".normalize("NFD")'), 'éřệ'.normalize('NFD'));

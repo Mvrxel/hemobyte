@@ -548,6 +548,8 @@ const vm = new Vm({ module: load(engine), extras: () => extras ??= load(more), i
 
 **`extras.wasm` starts on first use.** It handles saving and loading states, type syntax, classes, decorators, generators, BigInt, typed arrays, ShadowRealm, weak references, iterator zip and parts of module loading and regular expressions. It also holds uncommon Unicode decompositions, the rule for Greek final sigma and most script and binary properties. Normalizing Latin accents or matching `\p{L}` needs only the engine.
 
+With `webGlobals: true`, using `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder` or `structuredClone` also starts `extras.wasm`. Looking up or freezing those globals does not.
+
 `extras.wasm` works without `intl.wasm`. Restoring a state made with the full Intl image needs all three modules. A build that is not split needs neither loader.
 
 If loading fails while a run pauses, the error still has its checkpoint, subject to the usual limit and `store` rules, but no `state`. If loading fails before `resume`, no tool runs. A failed load before `Vm.save` leaves the VM usable.

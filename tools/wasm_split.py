@@ -20,6 +20,10 @@ LATE = re.compile(r"""blood\$hb_hb\.(?!\w*_install[\$_])(
 )(\$|$)""", re.X)
 EXTRAS = {
     'state': 'hb_save_state hb_resume hb_resume_profile hb_resume_session hb_resume_cell hb_vm_save hb_vm_load hb_state_needs_intl',
+    # Installing or freezing the web globals does not call their implementations.
+    'URLs': 'Vm.web_url Vm.params_call',
+    'text codecs': 'Vm.web_text',
+    'structured clone': 'Vm.structured_clone',
     'buffers': '''Vm.quick_buffer Vm.quick_typed Vm.quick_typed_new atomics_call typed_call view_call buffer_call
                   shared_buffer_call uint8_base64 Heap.quick_view Heap.add_view Heap.attach_buffer Heap.detach_buffer
                   Heap.view_range quick_range ViewKind.typed_name show_typed''',
