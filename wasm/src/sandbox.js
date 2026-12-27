@@ -293,8 +293,8 @@ export class Run {
     #waking;                    // The state that this run goes on from.
     #arrived = [];
     #wake = () => {};
-    #stored;                    // A promise while the host's store works.
-    #torn = false;              // Whether it has failed. What comes later would leave a hole in the record.
+    #busy = {};                 // Promises while `store` and `after` work. A failed `after` must not keep answers out of the store.
+    #torn = false;              // Whether the store has failed. What comes later would leave a hole in the record.
     #deadline;
     #record;                    // The text of the checkpoint, once the handle is gone.
     #plan;                      // Writes only go into the record, and no tool gets them.
@@ -349,14 +349,11 @@ export class Run {
             return result;
         } catch (error) {
             try {
-                if ((this.#handle || this.#record !== undefined) && !this.#engine.broken && error instanceof ScriptError) await this.close(error);
+                if (error instanceof ScriptError) await this.close(error);
                 else this.#retract();
             } finally {
-                // Even a lost instance may have handed the host the receipt of a write.
-                if (this.#stored) await this.stored();
-                if (this.#failure && error instanceof Error && error.code !== 'host' && Object.isExtensible(error) && !('hostError' in error)) {
-                    Object.defineProperty(error, 'hostError', { value: new ScriptError('host', '', 0, 0, { cause: this.#failure.error }) });
-                }
+                // Answers can still be on their way into the store, even if the instance has failed.
+                await this.stored();
             }
             throw error;
         }
@@ -460,7 +457,8 @@ export class Run {
                 args = JSON.stringify(values);
             }
             const work = () => this.#work(this.#tools[tool], values, read, state, args);
-            const value = this.#stored ? this.#stored.then(work) : work();
+            const busy = Object.values(this.#busy);
+            const value = busy.length ? Promise.all(busy).then(work) : work();
             if (typeof value?.then !== 'function') return reply(RESOLVE, ...this.#lend(value));
             const call = this.#wait(value, read, state);
             if (state.request && !this.#tools[tool].start) this.#portable.add(call);
@@ -481,9 +479,10 @@ export class Run {
         if (this.#plan && !read) return preview(...args);
         // The hooks get arguments of their own, so that the tool always gets the ones in the record.
         const call = () => ({ tool: name, args: JSON.parse(text), read });
-        const tell = answer => { if (after) this.#chain(() => after({ ...call(), ...answer })); };
+        const tell = answer => { if (after) this.#chain('after', () => after({ ...call(), ...answer })); };
         const go = () => {
-            if (state.over) throw new Error('the run has ended');
+            // Without the instance nobody could record the answer.
+            if (state.over || this.#engine.broken) throw new Error('the run has ended');
             if (this.stopped()) throw new Pause();
             if (this.#asked) {
                 this.#late = true;
@@ -515,13 +514,13 @@ export class Run {
         // Even a synchronous start must return through the module before hb_job has a call number.
         const job = await ('job' in request ? request.job : tool.start(request.key, ...request.args));
         const cancel = () => tool.cancel?.(job);
-        if (this.#handle && !this.#engine.broken && !('job' in request)) {
+        if (this.#handle && !('job' in request)) {
             if (!this.#engine.call('hb_job', this.#handle, state.call, ...this.#lend(job))) throw new TypeError('the engine refused the job');
             await this.stored();
         }
         if (this.#aborted) await Promise.allSettled([Promise.resolve().then(cancel)]);
         // Neither a late start nor its cancellation is an answer for `after`.
-        if (this.#aborted || !this.#handle || this.#engine.broken) return new Promise(() => {});
+        if (this.#aborted || !this.#handle) return new Promise(() => {});
         this.#jobs.set(state.call, cancel);
         this.#portable.add(state.call);
         this.#wake();
@@ -564,7 +563,7 @@ export class Run {
     /** The host's store gets one text after the other, and a tool starts only after its call is stored. */
     store(text) {
         if (this.#torn) return;
-        this.#chain(() => {
+        this.#chain('store', () => {
             try {
                 return this.#options.store(text);
             } catch (error) {
@@ -574,17 +573,19 @@ export class Run {
         });
     }
 
-    #chain(work) {
+    /** One call of a function of the host waits for the one before. */
+    #chain(name, work) {
+        const busy = this.#busy;
         try {
-            const stored = this.#stored ? this.#stored.then(work) : work();
-            if (typeof stored?.then !== 'function') return;
-            const done = Promise.resolve(stored).then(() => { if (this.#stored === done) this.#stored = undefined; }, error => {
+            const value = busy[name] ? busy[name].then(work) : work();
+            if (typeof value?.then !== 'function') return;
+            const done = Promise.resolve(value).then(() => { if (busy[name] === done) delete busy[name]; }, error => {
                 this.#failure ??= { error };
                 this.#wake();
                 throw error;
             });
             done.catch(() => {});
-            this.#stored = done;
+            busy[name] = done;
         } catch (error) {
             this.#failure ??= { error };
         }
@@ -715,8 +716,11 @@ export class Run {
         return text && JSON.parse(text.slice(0, text.indexOf('\n'))).lost ? null : text;
     }
 
-    /** Resolves when `store` and `after` are done, or one of them has failed. */
-    async stored() { while (this.#stored && !this.#failure) await this.#stored.catch(() => {}); }
+    /** Resolves when `store` and `after` are done. After one of them has failed, its promise stays, and no tool starts. */
+    async stored() {
+        const failed = new Set();
+        for (let open; open = Object.values(this.#busy).find(promise => !failed.has(promise));) await open.catch(() => failed.add(open));
+    }
 
     #stop() {
         const { signal } = this.#options;

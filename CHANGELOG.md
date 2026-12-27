@@ -38,6 +38,9 @@
 
 ### Fixed
 
+- In npm, a run that ends because the host's code or the WebAssembly instance failed waits for a `store` that returns a promise. Before, a host that closed its store at once could lose the answer of a write that was made.
+- In npm, an `after` hook whose promise rejects no longer keeps the answer of a write out of `store`, and a slow one no longer delays it. Before, the next run could stop with `unknown_write`.
+- In npm, no tool starts after another run has broken the instance that both share, because nothing could record its answer.
 - In npm, a run waits for room under `pendingCalls` to send approved calls even after the script ends.
 - A run that is cancelled or out of time no longer starts approved calls that still waited for room, and it fails also if that happens in the last of them. In Python, no tool starts after the time limit, even if `store` or `before` took too long.
 - A session cell whose time runs out no longer ends well while an approved call has not gone out or a call waits for a person.

@@ -92,7 +92,7 @@ Three rules for your side, with the reasons in [the full description](https://he
 - Never show the checkpoint to the model or let a user edit it. It is a string with all arguments and answers, and an edited one can forge approvals. `console.log(error)` leaves it out.
 - If your process or the WebAssembly instance dies during a run, the record is lost, and a run from scratch repeats the writes. Pass a `store` to survive that.
 
-**`store` gets the record in pieces while the script runs**, and it has each call before the tool starts. It may return a promise. Then hemobyte keeps nothing, and the error has no `checkpoint`. This is also how you keep the record of a run that ended well:
+**`store` gets the record in pieces while the script runs**, and it has each call before the tool starts. It may return a promise, and a run waits for it before it ends, also with an error. With a `store`, hemobyte keeps nothing itself, and the error has no `checkpoint`. This is also how you keep the record of a run that ended well:
 
 ```js
 let checkpoint = '';
@@ -628,7 +628,7 @@ Node opens the files at the start, but reads `extras.wasm` and `intl.wasm` only 
 
 **In Node, a missing file throws from `new Sandbox`**, before any script runs. If a module cannot load in the middle of a script, the WebAssembly instance is lost. The script cannot catch the failure. Other runs in that instance fail too, and the next run gets a new instance.
 
-**The error has no checkpoint. Only a `store` can keep the record.** The run waits for outstanding store work before rejecting with an `Error` whose `cause` says why the module failed. If the store also failed, `error.hostError.cause` gives its exception. A write may have happened even if its receipt is missing. Check with the tool before retrying; never simply repeat the write.
+**The error has no checkpoint. Only a `store` can keep the record.** The run waits for outstanding store work before rejecting with an `Error` whose `cause` says why the module failed. A write may have happened even if its receipt is missing. Check with the tool before retrying; never simply repeat the write.
 
 ### Without Intl
 

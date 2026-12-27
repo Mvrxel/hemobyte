@@ -44,7 +44,7 @@ export function stateCases({ Pause, Sandbox, ScriptError, ToolError }) {
             const error = await run.catch(error => error);
             same([finished, error.message, error.cause?.message, error.checkpoint],
                 [true, 'the WebAssembly instance failed', `${part}.wasm could not be loaded`, undefined], path);
-            if (path === 'cell') same(error.hostError?.cause === failure, true);
+            if (path === 'cell') same(error.cause.cause.message, 'missing');
         }
     },
 
