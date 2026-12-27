@@ -11,6 +11,7 @@
 ### Faster
 
 - Saving and loading a state does not make the npm package carry the initial state of `Intl` and `Temporal` in `hemobyte.wasm`. It stays in `intl.wasm` until needed.
+- `Object.getOwnPropertyDescriptor` and `Object.getOwnPropertyDescriptors` take less time, for example when a script freezes all the built-ins.
 
 ### Changed, and may break your code
 
