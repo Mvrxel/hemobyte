@@ -70,9 +70,9 @@ fn Parser.function_until(mut p: Parser, flags: u32, name: u32, at: u32, params_e
     if params_end != NO_ID && p.tok.start != params_end { fail p.fail_at(p.tok.start, "expecting ')'") }
     p.advance()?
     if p.last_await != before { fail p.fail_at(p.last_await, "await in default expression") }
-    let duplicate = p.finish_params(f, mark)?
+    p.finish_params(f, mark)?
     let own_scope = p.open_body(f)
-    p.function_body(f, name, duplicate)?
+    p.function_body(f, name)?
     if own_scope { p.close() }
     p.close()
     p.fun = outer
@@ -114,16 +114,14 @@ fn Parser.open_body(mut p: Parser, f: u32) -> bool {
     true
 }
 
-/// Record stack[mark..] as f's parameters. Returns whether a name appears twice.
-fn Parser.finish_params(mut p: Parser, f: u32, mark: u64) -> bool fails { Diag } {
+/// Record stack[mark..] as f's parameters.
+fn Parser.finish_params(mut p: Parser, f: u32, mark: u64) fails { Diag } {
     if p.stack.len() - mark > 65534 { fail p.fail_at(p.tok.start, "too many arguments") }
     let length = 0u16
     let counting = true
     let simple = true
-    let names = 0u32
     for i in mark..p.stack.len() {
         let n = p.get(p.stack[i])
-        names += p.count_names(p.stack[i])
         if n.kind != .Ident { simple = false }
         if n.kind is .Default | .Rest { counting = false }
         if counting { length += 1u16 }
@@ -141,34 +139,15 @@ fn Parser.finish_params(mut p: Parser, f: u32, mark: u64) -> bool fails { Diag }
         let own = (fun.flags & (CF_ASYNC | CF_GENERATOR)) != 0u32
         fail p.fail_at(p.suspended, if own { "${word} in default expression" } else { "unexpected '${word}' keyword" })
     }
-    // Declaring a parameter again returns the old binding, so a duplicate leaves fewer bindings than names.
-    let duplicate = p.tree.scopes[fun.scope.to_u64()].count < names
     let setter = (fun.flags & CF_SETTER) != 0u32
     if (fun.flags & CF_GETTER) != 0u32 && count != 0u32 || setter && count != 1u32 { fail p.fail_at(p.prev_end - 1u32, "invalid number of arguments for getter or setter") }
     if setter {
         let first = p.get(p.tree.lists[list.to_u64()])
         if first.kind == .Rest { fail p.fail_at(first.at, "invalid number of arguments for getter or setter") }
     }
-    duplicate
 }
 
-/// How many names a parameter declares.
-fn Parser.count_names(p: Parser, id: u32) -> u32 {
-    let n = p.get(id)
-    match n.kind {
-        .Ident => 1u32
-        .Default | .Rest => p.count_names(n.a)
-        .Prop => p.count_names(n.b)
-        .ArrayPat | .ObjectPat => {
-            let sum = 0u32
-            for i in 0u32..n.b { sum += p.count_names(p.tree.lists[(n.a + i).to_u64()]) }
-            sum
-        }
-        _ => 0u32
-    }
-}
-
-fn Parser.function_body(mut p: Parser, f: u32, name: u32, duplicate: bool) fails { Diag } {
+fn Parser.function_body(mut p: Parser, f: u32, name: u32) fails { Diag } {
     let labels = std.mem.take(mut p.labels)
     let was_loop = p.in_loop
     let was_switch = p.in_switch
@@ -179,7 +158,7 @@ fn Parser.function_body(mut p: Parser, f: u32, name: u32, duplicate: bool) fails
     if !p.at(.LBrace) { p.skip_annotation()? }
     p.expect(.LBrace, "{")?
     let directive = p.directives()?
-    p.check_names(f, name, directive, duplicate)?
+    p.check_names(f, name, directive)?
     let mark = p.stack.len()
     let hoists = p.hoists.len()
     while !p.at(.RBrace) {
@@ -203,14 +182,14 @@ fn Parser.function_body(mut p: Parser, f: u32, name: u32, duplicate: bool) fails
 
 /// Check the function's name and parameters at the first token of its body, which decides whether they are strict code.
 /// `became` says that a "use strict" directive starts the body.
-fn Parser.check_names(mut p: Parser, f: u32, name: u32, became: bool, duplicate: bool) fails { Diag } {
+fn Parser.check_names(mut p: Parser, f: u32, name: u32, became: bool) fails { Diag } {
     let fun = p.tree.funs[f.to_u64()]
     if became && !fun.simple { fail p.fail_at(p.tok.start, "\"use strict\" not allowed in function with default or destructuring parameter") }
     let named = name != NO_ID && (fun.flags & (CF_METHOD | CF_GETTER | CF_SETTER | CF_CTOR)) == 0u32
     if p.strict && named && (name == T_EVAL || name == T_ARGUMENTS || p.strict_reserved(name)) { fail p.fail_at(p.tok.start, "invalid function name in strict code") }
     if became { p.strict_params(fun)? }
     // Only a plain sloppy function may repeat a parameter.
-    if duplicate && (p.strict || !fun.simple || (fun.flags & (CF_ARROW | CF_METHOD)) != 0u32) { fail p.fail_at(p.tok.start, "duplicate argument names not allowed in this context") }
+    if fun.duplicate_param && (p.strict || !fun.simple || (fun.flags & (CF_ARROW | CF_METHOD)) != 0u32) { fail p.fail_at(p.tok.start, "duplicate argument names not allowed in this context") }
     if became { p.tree.funs[f.to_u64()].flags = fun.flags | CF_STRICT }
 }
 
@@ -364,11 +343,11 @@ fn Parser.arrow(mut p: Parser, at: u32, m: Mark, is_async: bool) -> u32 fails { 
         p.declare_target(p.stack[i])?
         p.initialize_param(p.stack[i], if i + 1u64 < p.stack.len() { p.get(p.stack[i + 1u64]).at } else { p.tok.start }, false)
     }
-    let duplicate = p.finish_params(f, m.stack)?
+    p.finish_params(f, m.stack)?
     let own_scope = p.open_body(f)
     p.advance()?
-    if p.at(.LBrace) { p.function_body(f, NO_ID, duplicate)? }
-    else { p.check_names(f, NO_ID, false, duplicate)?; p.expression_body(f, p.tok.start)? }
+    if p.at(.LBrace) { p.function_body(f, NO_ID)? }
+    else { p.check_names(f, NO_ID, false)?; p.expression_body(f, p.tok.start)? }
     if own_scope { p.close() }
     p.close()
     p.fun = outer
