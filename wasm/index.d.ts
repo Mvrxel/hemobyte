@@ -306,6 +306,11 @@ export class Vm {
      * function, because no job may run before the script that waits.
      */
     runJobs(most?: number): boolean;
+    /**
+     * Takes up to 100 unhandled rejection reasons, oldest first. Large reasons come in smaller batches, so call until
+     * you get an empty array. Runs no jobs or script. A later catch still runs.
+     */
+    unhandled(): VmValue[];
     /** Collects garbage and returns how many bytes the values of the VM take. */
     collect(): number;
     /**

@@ -4,7 +4,7 @@ import { Engine, StateError, settings } from './sandbox.js';
 
 const LATER = 0, RETURN = 1, THROW = 2;                                 // hbc_AnswerKind
 const THROWN = 1, STOPPED = 2, BUSY = 3;                                // hbc_VmStatus
-const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER] = Array(17).keys();
+const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER, UNHANDLED] = Array(18).keys();
 const [W_UNDEFINED, W_NULL, W_FALSE, W_TRUE, W_NUMBER, W_TEXT, W_UNITS, W_BIGINT, W_BYTES, W_JSON, W_REF, W_ERROR] = Array(12).keys();
 const TYPES = ['object', 'symbol', 'function', 'array', 'promise'];
 const STATES = [undefined, 'pending', 'fulfilled', 'rejected'];
@@ -194,6 +194,9 @@ export class Vm {
         return this.#do(JOBS, BigInt(Math.min(most, MOST_JOBS)))[0];
     }
 
+    /** Takes up to 100 unhandled rejection reasons, oldest first, without running jobs. */
+    unhandled() { return this.#do(UNHANDLED); }
+
     /** Collects garbage and returns how many bytes the values of the VM take. */
     collect() { return this.#do(COLLECT)[0]; }
 
@@ -215,8 +218,16 @@ export class Vm {
         const result = this.#reply;
         if (status === STOPPED) this.#end ??= { error: new StopError(result[0]) };
         const end = this.#end;
-        if (!again) this.#end = undefined;
-        if (end) throw end.error;
+        if (end) {
+            // The caller gets the host error instead of this reply. FREE runs no script.
+            this.#end = undefined;
+            try {
+                if (status !== BUSY) for (const value of result) if (value instanceof Ref) this.#do(FREE, handleOf(value, this));
+            } finally {
+                if (again) this.#end = end;
+                throw end.error;
+            }
+        }
         if (status === BUSY) throw new Error('the VM is busy');
         if (status === THROWN) throw new GuestError(...result);
         return result;

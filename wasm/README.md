@@ -382,6 +382,8 @@ while (vm.runJobs(1000)) if (stopped()) break;
 result.outcome();                                               // { state: 'fulfilled', value: 42 }
 ```
 
+**`vm.unhandled()` returns the reasons of unhandled rejections**, oldest first and at most 100, as values like `outcome().value`. Large reasons come in smaller batches, so call until you get an empty array. It runs no jobs or script. Each reason it returns counts as handled. A later `catch` still runs. If memory runs out, the call throws and the first reason it could not write and those after it stay for the next call.
+
 **Primitive values cross as they are, and everything else stays inside behind a `Ref`.** A `Ref` has `get`, `set`, `call` and `construct`. `json()` copies plain data and `bytes()` a typed array. An object that you pass in is copied as JSON, a `Uint8Array` as bytes.
 
 **Free each `Ref` that you do not keep.** Every result and every argument of your functions is a new one, and it keeps its object alive until `free()` or until the VM is gone. `using` works too.

@@ -74,6 +74,11 @@ priv const DEFER: u32 = 13      // -> a promise that only SETTLE settles, twice
 priv const SETTLE: u32 = 14     // whether it is fulfilled, value or reason. Only the first one counts
 priv const REDEFER: u32 = 16    // -> a promise of an earlier DEFER, twice
 priv const KEEP: u32 = 15       // the values whose handles stay. All other handles are free after it
+priv const UNHANDLED: u32 = 17  // -> up to 100 rejection reasons, oldest first. What was written counts as handled.
+
+priv fn runs_script(op: u32) -> bool {
+    op == EVAL || op == GET || op == SET || op == CALL || op == NEW || op == JOBS || op == SETTLE
+}
 
 priv fn stopped(mut vm: hb.Vm, e: hb.EvalError) -> hb.Stop {
     match e {
@@ -109,6 +114,22 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
         let more = pump(mut vm, 0)?
         for _ in 0..id { if !more { break }; more = pump(mut vm, 1)? }
         return write_value(mut vm, hb.Value.bool(more), mut out)?
+    }
+    if op == UNHANDLED {
+        // On failure the host gets the error instead of the handles already written.
+        let refs: Vec<u64> = []
+        errdefer {
+            for at in refs {
+                let cursor = Cursor { at }
+                let _ = try vm.heap.release_handle(vm.heap.handle(cursor.u64(out.view_of())))
+            }
+        }
+        return vm.unhandled(100) { mut guest, reason => try {
+            let at = out.len()
+            write_value(mut guest, reason, mut out)?
+            if out.view_of()[at] == W_REF { refs.push(at + 1) }
+            out.len() < 1_048_576
+        } }?
     }
     if op == COLLECT { vm.collect(); return write_value(mut vm, hb.Value.num(vm.heap.bytes.to_f64()), mut out)? }
     // One handle is the host's to free, and the other for SETTLE.
@@ -151,20 +172,30 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
         JSON => put_block(mut out, W_TEXT, std.bytes.of_str(vm.snapshot_json(it, NO_LIMIT)?))
         BYTES => put_block(mut out, W_BYTES, vm.snapshot_bytes(it, std.u64.MAX)?)
         PROMISE => {
-            let (state, v) = vm.promise_outcome(it) ?? (0u8, hb.UNDEF)
+            let (state, v) = vm.promise_outcome(it, false) ?? (0u8, hb.UNDEF)
             write_value(mut vm, hb.Value.int(state.to_i32()), mut out)?
             write_value(mut vm, v, mut out)?
+            if state == 3 { let _ = vm.promise_outcome(it) }
         }
         _ => fail hb.Stop.Halt(.Internal)
     }
 }
 
-/// What a script threw, for the host. To look at an error can run code of the script, which can throw again.
-priv fn write_thrown(mut vm: hb.Vm, thrown: hb.Value, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
+/// An operation that runs no script must not run a getter to report its failure either.
+priv fn write_thrown(mut vm: hb.Vm, thrown: hb.Value, getters: bool, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
     vm.root(thrown)
     write_value(mut vm, thrown, mut out)?
+    errdefer {
+        if out.view_of()[0] == W_REF {
+            let cursor = Cursor { at: 1 }
+            let _ = try vm.heap.release_handle(vm.heap.handle(cursor.u64(out.view_of())))
+        }
+    }
     for k in [hb.K_NAME, hb.K_MESSAGE, hb.K_STACK] {
-        let v = if thrown.is_obj() { vm.get(thrown, k) catch { hb.Stop.Halt(h) => fail hb.Stop.Halt(h), _ => hb.UNDEF } } else { hb.UNDEF }
+        let v = if !thrown.is_obj() { hb.UNDEF }
+            else if getters { vm.get(thrown, k) catch { hb.Stop.Halt(h) => fail hb.Stop.Halt(h), _ => hb.UNDEF } }
+            else if vm.heap.find(thrown.id(), k) is .Some(p) && p.flags & hb.PF_ACCESSOR == 0 { p.value }
+            else { hb.UNDEF }
         write_value(mut vm, if v.is_str() { v } else { hb.UNDEF }, mut out)?
     }
 }
@@ -254,7 +285,7 @@ priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8]) -> Vm
         if done is .Err(.Throw(thrown)) {
             out.clear()
             status = .Thrown
-            done = try write_thrown(mut vm, thrown, mut out)
+            done = try write_thrown(mut vm, thrown, runs_script(op), mut out)
         }
         if done is .Err(stop) {
             out.clear()
