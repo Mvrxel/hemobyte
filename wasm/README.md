@@ -371,7 +371,7 @@ const summary = vm.eval('(path, most) => ({ path, start: readFile(path).slice(0,
 summary.call(undefined, 'a.txt', 80).json();                                       // { path: 'a.txt', start: '…' }
 ```
 
-**Everything runs at once and returns when it is done.** Nothing in `Vm` waits, so promises move only when you say so. `deferred()` makes a promise that you settle later, and `runJobs(most)` runs the queued jobs in slices, so that you can look at the clock in between:
+**Promises move only when you say so.** `deferred()` makes a promise that you settle later, and `runJobs(most)` runs the queued jobs in slices, so that you can look at the clock in between:
 
 ```js
 const answer = vm.deferred();
@@ -390,7 +390,31 @@ result.outcome();                                               // { state: 'ful
 
 An exception of the script arrives as a `GuestError` with its `name`, `message`, `stack` and `value`. What your function throws, the script can catch, and a `GuestError` that passes through your code is the same object again on the other side. When `interrupt` returns `true` or the `steps` run out, you get a `StopError`. No script can catch it, and a function of yours that does cannot keep the script around it alive.
 
-**Your functions answer at once.** They cannot be `async`: return the `promise` of a `deferred()` instead, and settle it later.
+**A host function can answer later without giving the script a promise.** Return `vm.wait()` and the script stands still at the call:
+
+```js
+let pending;
+vm.global.set('read', vm.hostFunction('read', path => {
+    if (!vm.mayWait) throw new TypeError('call read directly');
+    pending = readFile(path);
+    return vm.wait();
+}));
+let value = vm.eval('read("notes.txt").length');
+while (vm.waiting === 'answer') {
+    value = await pending.then(
+        text => vm.goOn(() => text),
+        error => vm.goOn(() => { throw error; }),
+    );
+}
+```
+
+Ask `vm.mayWait` **before** starting work. In a callback of `map`, for example, it is false. Returning `vm.wait()` then gives the script a `TypeError`, but the host function has already run. The script can catch what the answer function throws too.
+
+**`pause: () => performance.now() > until`** asks for a pause, for example in a loop. When `vm.waiting` is `'pause'`, move the deadline and call `vm.goOn()` without an answer.
+
+Check `vm.waiting` after `eval`, `call`, `runJobs` and `goOn`. They return `undefined` when the script stands still. `goOn` returns the result of the script or call, or finishes just the interrupted job: call `runJobs` again for the rest. `vm.giveUp()` stops the script like `interrupt`, without running `finally`.
+
+While the script stands still you can save it, collect garbage and keep using your `Ref`s, but not run script code. `eval`, `get`, `set`, `call`, `construct`, `runJobs` and settling a promise throw until `goOn` or `giveUp`. `Vm.load` restores `waiting` and the steps left.
 
 **`save()` gives the whole VM as bytes, and `Vm.load` goes on with it**, also in another process with the same version of hemobyte. Name the `Ref`s that you want back. Your functions do not travel, so `functions` returns each of them by its name:
 
@@ -405,8 +429,9 @@ refs.summary.call(undefined, 'a.txt', 80);
 
 | Option of `Vm` | |
 |---|---|
-| `steps`, `memoryBytes`, `stackSlots`, `nativeDepth` | As for `Sandbox`. Each call from your code gets all `steps`, 10¹² by default |
+| `steps`, `memoryBytes`, `stackSlots`, `nativeDepth` | As for `Sandbox`. Each new script or call gets all `steps`, 10¹² by default. `goOn` adds none |
 | `interrupt` | Asked every 1,024 steps. A turn of an empty loop is one step, and some built-ins take many at once, such as `repeat` for a long text. `true` stops the script |
+| `pause` | Asked like `interrupt`. While it says yes, the script pauses at the first place it can |
 | `now`, `seed`, `timeZone` | The clock, the numbers of `Math.random` and the zone of `Date`, `Intl` and `Temporal`. `Date.now`, a new seed and `'UTC'` by default |
 | `log` | Gets what the script prints. Without it there is no `console` |
 | `codeFromStrings`, `typescript`, `webGlobals` | As for `Sandbox` |

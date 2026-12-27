@@ -88,6 +88,7 @@ export class Engine {
             answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
             write: (id, stream, at, length) => on(id, run => stream ? run.write(stream, this.text(at, length)) : run.replied(at >>> 0, length)),
             stop: id => on(id, run => run.stopped()) ? 1 : 0,
+            pause: id => on(id, vm => vm.paused()) ? 1 : 0,
             mark: (id, tool, at, length) => on(id, run => run.mark(tool, this.text(at, length))),
             store: (id, at, length) => on(id, run => run.store(this.text(at, length))),
             call: (out, id, which, at, length, again, vm) => on(id, run => run.called(out, which, at >>> 0, length, again, vm)),

@@ -252,8 +252,8 @@ export class StateError extends Error {
 }
 
 /**
- * Limits and flags as for `Sandbox`. Each call from your code into the VM gets all `steps`, 1e12 by default. What a host
- * function runs in the VM shares those of the script that waits for it. The memory is for the VM as a whole.
+ * Limits and flags as for `Sandbox`. Each new script or call gets all `steps`, 1e12 by default. A host function and
+ * `goOn` share the steps of the script that waits. The memory is for the VM as a whole.
  */
 export interface VmOptions extends Pick<SandboxOptions, 'steps' | 'memoryBytes' | 'stackSlots' | 'nativeDepth' | 'codeFromStrings' | 'typescript' | 'webGlobals' | 'module' | 'intl'> {
     /** Makes `Math.random` repeat its numbers. */
@@ -264,6 +264,8 @@ export interface VmOptions extends Pick<SandboxOptions, 'steps' | 'memoryBytes' 
     timeZone?: string;
     /** Asked every 1,024 steps. Some built-ins take many steps at once, such as `repeat`. The script ends with a `StopError` once it returns `true`. */
     interrupt?: () => boolean;
+    /** Asked at every poll like `interrupt`. While it returns `true`, the script pauses at the first place it can. */
+    pause?: () => boolean;
     /** Gets every line that the script prints with `console`. Without it, scripts have neither `console` nor `print`. */
     log?: (line: string, stream: 'stdout' | 'stderr') => void;
 }
@@ -283,18 +285,31 @@ export interface Deferred {
 }
 
 /**
- * One JavaScript context in a WebAssembly instance of its own, for programs that build their own sandbox. Everything runs
- * at once and returns when it is done. It has no tools, runs, time limit or checkpoints: those are in `Sandbox`.
+ * One JavaScript context in a WebAssembly instance of its own, for programs that build their own sandbox.
+ * It has no tools, runs, time limit or checkpoints: those are in `Sandbox`.
  */
 export class Vm {
     constructor(options?: VmOptions);
     readonly global: Ref;
-    /** Runs a script and returns its completion value, as an indirect `eval` would. Does not run the jobs of promises. */
+    /** Runs a script and returns its completion value, as an indirect `eval` would. Does not run the jobs of promises. Returns `undefined` when `waiting` is set. */
     eval<T extends VmValue = VmValue>(source: string, name?: string): T;
+    /** Return this from a host function to answer later. If `mayWait` is false, the script gets a `TypeError` instead. */
+    wait(): symbol;
+    /** Whether this host function can wait. Ask before starting work. False outside a host function. */
+    readonly mayWait: boolean;
+    /** While set, `eval`, `call`, `runJobs` or `goOn` has returned `undefined` and the script stands still. `save` and `load` keep it so. */
+    readonly waiting: 'answer' | 'pause' | undefined;
+    /**
+     * Go on with the steps left. After a pause, pass nothing. For an answer, pass a function whose result or exception
+     * goes to the script. Returns the result of `eval` or `call`. For `runJobs`, finishes just that job. Check `waiting` again.
+     */
+    goOn(answer?: () => unknown): VmValue;
+    /** Stop the waiting script as `interrupt` would, without running `catch` or `finally`. */
+    giveUp(): void;
     /**
      * A function that runs `call` while the script waits. It can call back into the VM. What it throws, the script can catch.
      * It stays with the VM until the VM is gone. `call` owns each `Ref` that it gets, and has no `this`. It cannot be async:
-     * return the `promise` of `deferred` for an answer that comes later.
+     * return `wait()` or the `promise` of `deferred` for an answer that comes later.
      */
     hostFunction(name: string, call: (...args: any[]) => unknown): Ref;
     /** A promise for the script, and the two functions that settle it. What waits for it runs with the next jobs. */
@@ -305,7 +320,7 @@ export class Vm {
      * Runs up to `most` jobs of promises. Returns whether there are more. What a job throws goes nowhere. Throws in a host
      * function, because no job may run before the script that waits.
      */
-    runJobs(most?: number): boolean;
+    runJobs(most?: number): boolean | undefined;
     /**
      * Takes up to 100 unhandled rejection reasons, oldest first. Large reasons come in smaller batches, so call until
      * you get an empty array. Runs no jobs or script. A later catch still runs.
@@ -338,6 +353,7 @@ export class Ref {
     readonly type: 'object' | 'function' | 'array' | 'promise' | 'symbol';
     get<T extends VmValue = VmValue>(key: string | number | Ref): T;
     set(key: string | number | Ref, value: unknown): void;
+    /** Returns `undefined` when the VM's `waiting` is set. */
     call<T extends VmValue = VmValue>(self?: unknown, ...args: unknown[]): T;
     construct<T extends VmValue = VmValue>(...args: unknown[]): T;
     /** A copy as JSON has it. Runs no code of the script, so a getter or a `toJSON` makes it fail. */

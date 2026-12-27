@@ -56,6 +56,8 @@ Two rules differ in these runs, so that the script makes the writes of the plan 
 
 ## Go on in the middle of a script
 
+Only a bare `Vm` can also stand still in a synchronous call of the host or in a loop: `save` and `load` keep `waiting` and the steps left.
+
 **A run that pauses also gives a `state`: the script's variables, promises and place in the code, as bytes.** A process on another machine goes on from there and computes nothing again. The checkpoint comes along, because it has the calls with their arguments and answers:
 
 | | Checkpoint | State with its checkpoint |

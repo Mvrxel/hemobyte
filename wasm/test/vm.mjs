@@ -4,6 +4,115 @@ import { fails, same } from './check.mjs';
 const broken = (work, expected, what) => fails((async () => work())(), expected, what);
 
 export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
+    async 'vm: a host function can answer later, also in a second VM'() {
+        const vm = new Vm(), seen = [], point = vm.eval('({ x: 40 })');
+        let later = false;
+        vm.global.set('ask', vm.hostFunction('ask', () => {
+            seen.push(vm.mayWait);
+            return later ? vm.wait() : point;
+        }));
+        const f = vm.eval('() => ask().x + 2'), now = f.call();
+        same([now, vm.mayWait], [42, false]);
+        later = true;
+        same(f.call(), undefined);
+        same(vm.waiting, 'answer');
+        const { vm: next, refs } = Vm.load(vm.save({ point }));
+        same(next.waiting, 'answer');
+        same(next.goOn(() => refs.point), now);
+        same(next.eval('1 + 2'), 3);
+        vm.collect();
+        same(vm.goOn(() => point), now);
+        same(point.get('x'), 40);
+        vm.eval('try { ask() } catch (e) { e.message }');
+        same(vm.goOn(() => { throw new Error('no'); }), 'no');
+        await broken(() => vm.eval('[1].map(ask)'), { name: 'TypeError', message: /cannot wait here/ });
+        same(seen, [true, true, true, false]);
+        same(vm.waiting, undefined);
+    },
+
+    async 'vm: only operations that run no script work while it stands still'() {
+        const vm = new Vm(), f = vm.eval('(function F() {})'), d = vm.deferred();
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        same(vm.eval('var n = 0; try { ask() } finally { n++ }'), undefined);
+        for (const [name, work] of Object.entries({
+            eval: () => vm.eval('n++'), get: () => vm.global.get('n'), set: () => vm.global.set('n', 8),
+            call: () => f.call(), construct: () => f.construct(), runJobs: () => vm.runJobs(), settle: () => d.resolve(1),
+        })) await broken(work, { message: `${name}: the script stands still: goOn or giveUp first` });
+        const bad = () => { throw new Error('converted'); };
+        await broken(() => vm.eval({ toString: bad }), { message: /eval: the script stands still/ });
+        await broken(() => vm.runJobs({ valueOf: bad }), { message: /runJobs: the script stands still/ });
+        await broken(() => d.resolve({ toJSON: bad }), { message: /settle: the script stands still/ });
+        same(d.promise.outcome().state, 'pending');
+        same(vm.waiting, 'answer');
+        vm.giveUp();
+        same(vm.waiting, undefined);
+        same(vm.eval('n'), 0);
+        await broken(() => d.resolve({ toJSON: () => vm.eval('ask()') }), { message: /settle: the script stands still/ });
+        vm.giveUp();
+        d.resolve(2);
+        same(d.promise.outcome().value, 2);
+        vm.eval('ask()');
+        same(vm.waiting, 'answer');
+        vm.free();
+        same(vm.waiting, undefined);
+    },
+
+    async 'vm: reading JSON while waiting leaves room for the answer'() {
+        const vm = new Vm({ memoryBytes: 500000 });
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        const obj = vm.eval(`const s = 'x'.repeat(100000); var obj = { s: s+s }; let fill = new Uint8Array(130000); obj`);
+        vm.eval('try { ask()+1 } catch (e) { e.message }');
+        same(obj.json().s.length, 200000);
+        same(vm.goOn(() => 41), 42);
+    },
+
+    async 'vm: answering now or later gives no more steps'() {
+        for (const later of [false, true]) for (const mode of ['value', 'eval', 'call']) {
+            const vm = new Vm({ steps: 10 }), f = vm.eval('() => 1');
+            const answer = () => mode === 'eval' ? vm.eval('1') : mode === 'call' ? f.call() : 1;
+            let calls = 0;
+            vm.global.set('ask', vm.hostFunction('ask', () => { calls++; return later ? vm.wait() : answer(); }));
+            await broken(() => {
+                vm.eval('ask();'.repeat(40) + '42');
+                while (vm.waiting) vm.goOn(answer);
+            }, { name: 'StopError' }, mode);
+            same(calls > 0 && calls <= 10, true, `${mode}: ${calls} calls`);
+            vm.free();
+        }
+    },
+
+    async 'vm: going on finishes just the job that asked'() {
+        const vm = new Vm();
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        vm.eval('let order = []; Promise.resolve().then(() => order.push(ask())).then(() => order.push(2))');
+        same(vm.runJobs(), undefined);
+        same(vm.waiting, 'answer');
+        same(vm.goOn(() => vm.eval('1')), undefined);
+        same(vm.eval('order').json(), [1]);
+        same(vm.runJobs(), false);
+        same(vm.eval('order').json(), [1, 2]);
+    },
+
+    async 'vm: a pause in a loop gives no more steps'() {
+        const run = async mode => {
+            let polls = 0, vm = new Vm({ steps: 5000, pause: () => mode !== 'never' && ++polls === 3 });
+            const loop = () => vm.eval('var i = 0; while (i < 8000) i++');
+            if (mode === 'never') await broken(loop, { name: 'StopError' });
+            else {
+                same(loop(), undefined);
+                same(vm.waiting, 'pause');
+                if (mode === 'load') vm = Vm.load(vm.save(), { steps: 5000 }).vm;
+                same(vm.waiting, 'pause');
+                vm.collect();
+                await broken(() => vm.goOn(), { name: 'StopError' });
+            }
+            return vm.eval('i');
+        };
+        const steps = await run('never');
+        same(await run('pause'), steps);
+        same(await run('load'), steps);
+    },
+
     async 'vm: values cross in both directions'() {
         const vm = new Vm(), same2 = vm.hostFunction('same', value => value);
         const values = [undefined, null, true, false, 0, -0, 1.5, NaN, -Infinity, '', 'é🩸\u0000', '\ud800x', '😀\ud800', '\ud800😀x', 'a😀\udc00'.repeat(9e3), 2n ** 70n, -1n, 'x'.repeat(3e5)];

@@ -18,8 +18,9 @@ __attribute__((export_name("hb_again"))) uint32_t enter(again *again, void *vm, 
 FROM_HOST("call") void call(void *out, uint32_t host, uint32_t id, const uint8_t *args, size_t len, again *again, void *vm);
 FROM_HOST("now") double now(uint32_t host);
 FROM_HOST("zoneOffset") double zone_offset(uint32_t host, double epoch_ms);
+FROM_HOST("pause") int pause_vm(uint32_t host);
 
 __attribute__((export_name("hb_callback"))) void *callback(int which) {
-    static void *const all[] = {(void *)answer, (void *)write_line, (void *)stop, (void *)mark, (void *)store, (void *)call, (void *)now, (void *)zone_offset};
+    static void *const all[] = {(void *)answer, (void *)write_line, (void *)stop, (void *)mark, (void *)store, (void *)call, (void *)now, (void *)zone_offset, (void *)pause_vm};
     return all[which];
 }
