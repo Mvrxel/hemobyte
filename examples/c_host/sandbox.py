@@ -164,6 +164,7 @@ class Sandbox:
         c.hb_save_session.restype, c.hb_save_session.argtypes = Saving, [c_uint64, c_char_p, c_size_t]
         c.hb_restore_session.restype, c.hb_restore_session.argtypes = c_uint64, [c_char_p, c_size_t] * 2 + [POINTER(Profile)]
         c.hb_cancel.restype, c.hb_cancel.argtypes = c_bool, [c_uint64]
+        c.hb_decline.restype, c.hb_decline.argtypes = c_bool, [c_uint64]
         c.hb_release.restype, c.hb_release.argtypes = c_bool, [c_uint64]
         c.blood_last_trap_code.restype = c_int32
         self._local = threading.local()
@@ -288,14 +289,16 @@ class Sandbox:
             raise ValueError('approve, answers and skip need the checkpoint that they are about')
         said = encode(decisions) if decisions else b''
         failure = []
+        ended = False
 
         def guarded(function, default=None):
             """No exception may enter the library. The first one ends the run."""
             def call(_, *args):
                 try:
                     return function(*args)
-                except Exception as e:
-                    failure.append(e)
+                except BaseException as e:
+                    if not failure:
+                        failure.append(e)
                     return default
             return call
 
@@ -341,6 +344,8 @@ class Sandbox:
             except Exception as e:
                 moved.set()
                 raise NotStarted from e
+            if ended:      # `before` may have caught the cancellation.
+                return
             started.add(asyncio.current_task())
             moved.set()
             answer = {}
@@ -364,7 +369,7 @@ class Sandbox:
             epoch_ms=time.time_ns() // 1_000_000 if epoch_ms is None else epoch_ms,
             seed=random.getrandbits(53) if seed is None else seed,
             write=WRITE(guarded(lambda stream, at, size: log(text(at, size)) if log else None)),
-            stop=STOP(lambda _: bool(failure) or time.monotonic() > deadline),
+            stop=STOP(guarded(lambda: bool(failure) or time.monotonic() > deadline, True)),
             mark=MARK(guarded(mark, APPROVE)), store=STORE(guarded(keep)) if store else STORE(),
             checkpoint=old, checkpoint_len=len(old), decisions=said, decisions_len=len(said))
         run = start(context)
@@ -394,8 +399,9 @@ class Sandbox:
             return value
         except ScriptError as e:
             if cell:
-                self._c.hb_cancel(run)      # The script must not go on after its error.
+                self._c.hb_decline(run)     # The script must not go on after its error.
             # No tool starts after the end of its run.
+            ended = True
             for task in early():
                 task.cancel()
                 self._c.hb_unsend(run, pending.pop(task))
@@ -414,8 +420,11 @@ class Sandbox:
                     e.warning = 'No run can go on from this one: its calls and answers took more than checkpoint_bytes.'
                 else:
                     e.checkpoint, e.pending = record, self.pending(record)
+            if failure and not isinstance(failure[0], Exception):
+                raise failure[0]
             raise
         finally:
+            ended = True
             for task in pending:
                 task.cancel()
             (self._c.hb_cancel if cell else self._c.hb_release)(run)
@@ -488,6 +497,8 @@ class Sandbox:
                 return data if not name else None if name == 'undefined' else Opaque(name, data)
             else:
                 raise self._error(run, event, name, data, above)
+        if not isinstance(failure[0], Exception):
+            raise failure[0]
         raise ScriptError('host', 'a function of the host failed') from failure[0]
 
     def _settle(self, run, call, task):
@@ -545,12 +556,19 @@ class Session:
         on, with the names that got a value. The other options are those of `Sandbox.run`."""
         self._check()
         box, code = self._box, source.encode()
+        launched = []
 
         def start(context):
-            return self._handle if box._c.hb_run_cell(self._handle, code, len(code), byref(context)) else 0
+            # Save the result in C before a pending signal can interrupt a Python assignment.
+            launched.extend(map(box._c.hb_run_cell, [self._handle], [code], [len(code)], [byref(context)]))
+            return self._handle if any(launched) else 0
         self._running = True
         try:
             return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, None, before, after, cell=True, unhandled=unhandled)
+        except BaseException:
+            if any(launched):
+                box._c.hb_decline(self._handle)
+            raise
         finally:
             self._running = False
 

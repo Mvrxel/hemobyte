@@ -114,9 +114,11 @@ hb_release(session);
 
 **A cell that fails leaves the session usable**, with everything it did until then. Its open calls are dropped at once. A cell that does not fail ends only when all its calls are answered and the reactions have run, so a forgotten `await` still leaves a promise that the next cell can use. If the host cancels a cell that only waits for calls it does not need, the event is `Done` with its value.
 
+A cell that does not end well takes its waiting callbacks, promise reactions and queued generator requests with it. A promise that lost its only continuation stays pending, and a generator the cell left waiting does not go on. What it passed on through variables and callbacks registered with `FinalizationRegistry` stay.
+
 Steps, calls and the context count for each cell. The seed of the first cell counts for the whole session. Memory counts for the whole session. After `memory`, a cell still gets up to 64 KiB more, at most 1 MiB in all, so that it can let go of something. `line` and `column` of a failure are places in the source of that cell. If a function of an older cell threw, they are zero, and the message names the cell and the place.
 
-`hb_cancel` ends the running cell and `hb_release` the session.
+`hb_cancel` ends the running cell and `hb_release` the session. If you do not accept the value, call `hb_decline(session)` instead of `hb_cancel`, even after `Done`. It takes no cell number and always means the current or latest cell, so call it only if `hb_run_cell` returned true and before starting another cell.
 
 **A corrected cell goes on like a corrected run.** After a failure, `hb_checkpoint(session)` has the record of that cell. Set it as `checkpoint` in the context of the next one. `hb_failure(session)` has what the script may have meant, also names of earlier cells, until the next cell starts.
 

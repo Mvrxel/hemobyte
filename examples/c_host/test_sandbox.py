@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import signal
 import threading
 import unittest
 
@@ -348,6 +350,51 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.box.run(pull + 'return 1', tools, before=lambda call: None if call['read'] else later(1)), 1)
         self.assertEqual(seen[count:], [1])
 
+        # Both wake together. The failed hook must not give a tool that never ran an answer.
+        gate.clear()
+        paid = []
+
+        async def find():
+            asyncio.get_running_loop().call_soon(gate.set)
+            await gate.wait()
+            return 1
+
+        def failed(call):
+            if call['tool'] == 'find':
+                raise ValueError('after failed')
+
+        tools = {'find': Tool(find, read=True), 'pay': paid.append}
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run('await Promise.all([find(), pay(1)])', tools,
+                               before=lambda call: None if call['read'] else gate.wait(), after=failed)
+        steps = map(json.loads, caught.exception.checkpoint.splitlines())
+        answers = {step['id']: step['value'] for step in steps if step['step'] == 'answer'}
+        self.assertEqual((caught.exception.code, paid, answers), ('host', [1], {1: 1, 2: None}))
+
+        async def wait(call):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return
+
+        for kind in ('run', 'cell', 'store'):
+            with self.subTest(kind=kind):
+                paid, lines = [], []
+                tools = {'pay': paid.append}
+                options = {'store': lines.append} if kind == 'store' else {}
+                with self.box.session(tools) as session:
+                    run = session.run if kind == 'cell' else self.box.run
+                    if kind != 'cell':
+                        options['tools'] = tools
+                    with self.assertRaises(ScriptError) as caught:
+                        await run('await pay(1)', before=wait, seconds=0.015, **options)
+                    self.assertEqual(caught.exception.code, 'timeout')
+                    await asyncio.sleep(0)
+                    self.assertEqual(paid, [])
+                    record = ''.join(lines) or caught.exception.checkpoint
+                    await run('await pay(1)', checkpoint=record, **options)
+                    self.assertEqual(paid, [1])
+
     async def test_the_store_has_a_call_before_its_tool_and_keeps_a_good_run(self):
         record = []
 
@@ -363,6 +410,41 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ScriptError) as caught:
             await self.box.run(script, {'pay': self.fail}, store=full)
         self.assertEqual((caught.exception.code, str(caught.exception.__cause__)), ('host', 'disk full'))
+
+    async def test_interruptions_in_host_functions_stop_the_run(self):
+        for error in (KeyboardInterrupt, asyncio.CancelledError):
+            for where in ('approve', 'read', 'log', 'store', 'stop', 'tool'):
+                with self.subTest(error=error, where=where):
+                    interruption, calls = error(), []
+
+                    def stop(*args):
+                        raise interruption
+
+                    class Seconds(float):
+                        def __radd__(self, now):
+                            return Seconds(now + float(self))
+
+                        def __lt__(self, now):
+                            stop()
+
+                    ask = stop if where == 'tool' else lambda: calls.append('ask')
+                    marks = {where: stop} if where in ('approve', 'read') else {}
+                    tools = {'ask': Tool(ask, **marks), 'pay': calls.append}
+                    options = {where: stop} if where in ('log', 'store') else {}
+                    if where == 'stop':
+                        options['seconds'] = Seconds(5)
+                    source = 'console.log(1); await Promise.all([ask(), pay(2)]); 1'
+                    with self.assertRaises(error) as caught:
+                        await self.box.run(source, tools, **options)
+                    self.assertIs(caught.exception, interruption)
+                    if where != 'store':
+                        with self.box.session(tools) as session:
+                            await session.run('let done; const p = new Promise(r => done = r); 1')
+                            with self.assertRaises(error) as caught:
+                                await session.run('p.then(() => pay(1)); ' + source, **options)
+                            self.assertIs(caught.exception, interruption)
+                            await session.run('done(); 2')
+                    self.assertEqual(calls, [])
 
     async def test_names_of_a_script_that_does_not_run(self):
         names = self.box.names('const user = await find(input.id); if (user.age > Math.PI) remove(user); undefined', ['remove', 'find', 'other'])
@@ -410,6 +492,127 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         for t in threads:
             t.join()
         self.assertEqual(sorted(results), [[1, i] for i in range(4)])
+
+    async def test_only_good_cells_leave_work_waiting(self):
+        gate = 'let done; const p = new Promise(r => done = r); 1'
+        then = 'p.then(() => pay(1)); '
+        fail = "throw Error('x')"
+        for repeats in (0, 3):
+            for source, code, after, want in [
+                (then + fail, 'script', '', []),
+                ('(async () => { await p; pay(1) })(); ' + fail, 'script', '', []),
+                ('Promise.all([p]).then(() => pay(1)); ' + fail, 'script', '', []),
+                ('const q = new Promise(r => r(p)); await 0; ' + fail, 'script', 'q.then(() => pay(1)); 1', []),
+                (then + 'needsApproval(); 1', 'paused', '', []),
+                (then + 'bug(); 1', 'host', '', []),
+                (then + 'Promise.reject(1); 1', 'host', '', []),
+                (then + '1', '', '', [1]),
+                (then + 'hang(); 1', '', '', [1]),
+                (then + '1', '', 'refused', [1]),
+            ]:
+                with self.subTest(source=source, after=after, repeats=repeats):
+                    paid = []
+                    tools = {'pay': paid.append, 'needsApproval': Tool(lambda: 1, approve=True),
+                             'bug': lambda: 1 / 0, 'hang': lambda: asyncio.sleep(60)}
+                    session = self.box.session(tools)
+                    await session.run(gate)
+                    if code:
+                        with self.assertRaises(ScriptError) as caught:
+                            await session.run(source, unhandled=lambda e: 1 / 0)
+                        self.assertEqual(caught.exception.code, code)
+                    else:
+                        self.assertEqual(await session.run(source, seconds=0.05), 1)
+                    if after == 'refused':
+                        with self.assertRaises(ValueError):
+                            await session.run('1', checkpoint='{}')
+                        with self.assertRaises(ValueError):
+                            await session.run(' ' * 40000)
+                    elif after:
+                        await session.run(after)
+                    for _ in range(repeats):
+                        text = session.save()
+                        session.close()
+                        session = self.box.session(tools, saved=text)
+                    with session:
+                        self.assertEqual(await session.run('done(); 2'), 2)
+                        self.assertEqual(paid, want)
+                        if want:
+                            self.assertIn('pay', session.save().splitlines()[-1])
+
+    async def test_cells_keep_only_the_other_reactions_and_requests(self):
+        for before, bad, after, want in [
+            ('p.then(() => pay(0)); 1', 'p.then(() => pay(1))', 'p.then(() => pay(2));', [0, 2]),
+            ('const g = (async function* () { await p; yield 7; pay(1) })(); const first = g.next(); 1',
+             'g.next()', '', []),
+            ('1', 'p.catch(() => pay(1))', 'reject(3);', ['3']),
+        ]:
+            with self.subTest(bad=bad):
+                seen = []
+                with self.box.session({'pay': seen.append}) as session:
+                    await session.run('let done, reject; const p = new Promise((r, j) => { done = r; reject = j }); ' + before)
+                    with self.assertRaises(ScriptError):
+                        await session.run(bad + "; throw Error('x')")
+                    await session.run(after + 'done(); 2', unhandled=lambda e: seen.append(e.message))
+                    if bad == 'g.next()':
+                        self.assertEqual(await session.run('(await first).value'), 7)
+                    self.assertEqual(seen, want)
+        with self.box.session() as session:
+            await session.run('let n = 0, a, b; const p = new Promise(r => a = r), q = new Promise(r => b = r); p.then(() => q.then(() => n++)); 1')
+            with self.assertRaises(ScriptError):
+                await session.run("a(); await 0; throw Error('x')")
+            self.assertEqual(await session.run('b(); await 0; n'), 0)
+
+    async def test_cancelled_cell_loses_work_even_if_it_has_a_value(self):
+        started, paid = asyncio.Event(), []
+
+        async def ask():
+            started.set()
+            await asyncio.sleep(60)
+        with self.box.session({'ask': ask, 'pay': paid.append}) as session:
+            await session.run('let done; const p = new Promise(r => done = r); 1')
+            task = asyncio.create_task(session.run('p.then(() => pay(1)); ask(); 1'))
+            await started.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(await session.run('done(); 2'), 2)
+            self.assertEqual(paid, [])
+
+    async def test_cell_declined_when_cleanup_fails(self):
+        class Hang(asyncio.Future):
+            def cancel(self):
+                raise RuntimeError('cannot cancel')
+
+        paid = []
+        with self.box.session({'hang': Hang, 'pay': paid.append}) as session:
+            await session.run('let done; const p = new Promise(r => done = r); 1')
+            with self.assertRaisesRegex(RuntimeError, 'cannot cancel'):
+                await session.run('p.then(() => pay(1)); hang(); 1', seconds=0.015)
+            await session.run('p.then(() => pay(1)); 1')
+            await session.run('done(); 2')
+            self.assertEqual(paid, [1])
+
+    @unittest.skipUnless(hasattr(signal, 'setitimer'), 'needs SIGALRM')
+    async def test_cell_declined_when_interrupted_during_launch(self):
+        box = Sandbox(LIBRARY, data_nodes=30000, data_bytes=200000, json_bytes=200000)
+        paid = []
+
+        def interrupt(signum, frame):
+            raise KeyboardInterrupt
+
+        with box.session({'pay': paid.append}) as session:
+            await session.run('let done; const p = new Promise(r => done = r); p.then(() => pay(0)); 1')
+            previous = signal.signal(signal.SIGALRM, interrupt)
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    await session.run('const a = new Array(20000).fill(1); p.then(() => pay(1)); console.log(1); a',
+                                      log=lambda line: signal.setitimer(signal.ITIMER_REAL, 0.00005))
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous)
+            await session.run('p.then(() => pay(1)); 1')
+            await session.run('done(); 2')
+            self.assertEqual(paid, [0, 1])
 
     async def test_cells_of_a_session_share_their_names(self):
         lines = []

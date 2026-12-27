@@ -5,6 +5,34 @@ import { same, fails, sleep } from './check.mjs';
 const never = () => new Promise(() => {});
 
 export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
+    async 'only accepted cells leave work waiting'() {
+        const box = new Sandbox({ sourceBytes: 256 });
+        const bug = () => { throw new Error('bug') };
+        for (const repeats of [0, 3]) for (const [end, code, options] of [
+            ['throw Error("x")', 'script'], ['needsApproval(); 1', 'paused'], ['bug(); 1', 'host'],
+            ['Promise.reject(1); 1', 'host', { unhandled: bug }], ['never(); 1', '', { timeoutMs: 10 }], ['1', ''],
+        ]) {
+            const paid = [], tools = { pay: n => paid.push(n), needsApproval: { run: bug, approve: true }, bug, never };
+            let session = box.session({ tools });
+            await session.run('let done; const p = new Promise(r => done = r); 1');
+            const cell = session.run(`p.then(() => pay(1)); ${end}`, options);
+            if (code) await fails(cell, { code }, end);
+            else {
+                same(await cell, 1);
+                await fails(session.run('1', { checkpoint: '{}' }), { name: 'TypeError' });
+                await fails(session.run(' '.repeat(257)), { name: 'RangeError' });
+            }
+            for (let i = 0; i < repeats; i++) {
+                const saved = session.save();
+                session.close();
+                session = box.session({ tools, saved });
+            }
+            same(await session.run('done(); 2'), 2);
+            same(paid, code ? [] : [1], `${end} after ${repeats} restores`);
+            session.close();
+        }
+    },
+
     async 'cells see what earlier ones declared'() {
         const calls = [], find = async id => (calls.push(id), await sleep(1), { id, name: 'Ann' });
         const session = new Sandbox().session({ tools: { find } });

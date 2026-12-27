@@ -18,7 +18,13 @@
 
 - **If you load the WebAssembly modules yourself**, supply `extras: () => extrasModule` with `module` and `intl`, even with `intl: false`. `hemobyte/extras.wasm` holds the code for saved states and language features such as classes and BigInt. The default Node and Worker imports take care of this for you.
 - The WebAssembly modules keep Blood's trap codes but omit the source locations to save space. Build with `KEEP_TRAP_LOCATIONS=1` to keep them.
+- A session no longer runs the callbacks, promise reactions or generator requests a failed, cancelled or paused cell left waiting. Values passed through variables and `FinalizationRegistry` callbacks stay.
 - The first line of a checkpoint says version 2. 0.2 refuses records and saved sessions of 0.1, so finish those runs with 0.1.
+
+### Fixed
+
+- In Python, a `before` hook that catches cancellation can no longer start a tool after the run ends and cause a second payment on retry.
+- Python now stops the run and passes interruptions in host callbacks back to the caller instead of letting a tool run without approval.
 
 ## 0.1.5 preview (2026-12-26)
 
