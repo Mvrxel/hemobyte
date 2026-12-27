@@ -47,8 +47,12 @@ def share(ir):
         return prefix + f'  %bpgrh_{index} = call fastcc ptr @bytes_grow(ptr {vec}, i64 {width}, i64 {site}) noinline'
 
     result, count = PUSH.subn(replace, ir)
-    aligned = len(re.findall(r'^  %bpv_\d+ = call .*@blood\$std\.rt\.buf_grow_val_aligned\$', ir, re.M))
-    if count + aligned != ir.count('\nbp_alloc_') or len(targets) > 1:
+    # Count calls independently of labels and result names. Vector literals
+    # allocate from zero and have no header to reload. Aligned growth is a different callee.
+    calls = len(re.findall(r'\bcall\b.*@blood\$std\.rt\.buf_grow_val\b', ir))
+    literals = len(re.findall(r'^  %vlv_\d+ = call fastcc { i64, i64 } @blood\$std\.rt\.buf_grow_val\$\w+'
+                              r'\(i64 0, i64 \d+, i64 0, i64 \d+, i64 %rtsite_\d+\) noinline$', ir, re.M))
+    if count + literals != calls or len(targets) > 1:
         raise ValueError('unexpected Blood buffer growth code')
     if not count:
         return ir
@@ -74,9 +78,20 @@ define linkonce_odr hidden fastcc ptr @bytes_grow(ptr %vec, i64 %width, i64 %sit
 
 if __name__ == '__main__':
     args = sys.argv[1:]
-    if args[-1].endswith('.ll') and '--target=wasm32-unknown-unknown' in args:
-        ir = Path(args[-1]).read_text()
-        shared = share(ir)
-        if shared != ir:
-            sys.exit(subprocess.run(['clang-19', *args[:-2], '-x', 'ir', '-'], input=shared.encode()).returncode)
+    if args == ['--version']:
+        os.execvp('clang-19', ['clang-19', *args])
+    flags = '''-c -O2 -flto=thin -msimd128 -mbulk-memory -mmutable-globals -msign-ext -mnontrapping-fptoint
+               -ffp-contract=off -Wno-override-module -ffunction-sections -fdata-sections -Werror=frame-larger-than
+               --target=wasm32-unknown-unknown -o'''.split()
+    if args[:-3] != flags or not args[-3] or args[-2] != '--' or not args[-1].endswith('.ll'):
+        sys.exit(f'unexpected Blood clang arguments: {args}')
+    ir = Path(args[-1]).read_text()
+    # The library metadata starts directly with the triple, unlike ordinary units.
+    triple = 'target triple = "wasm32-unknown-unknown"\n'
+    if not (ir.startswith(triple + '@.fn_') or
+            ir.startswith('source_filename = "blood"\n') and '\n' + triple in ir):
+        sys.exit('expected Blood wasm32 IR')
+    shared = share(ir)
+    if shared != ir:
+        sys.exit(subprocess.run(['clang-19', *args[:-2], '-x', 'ir', '-'], input=shared.encode()).returncode)
     os.execvp('clang-19', ['clang-19', *args])
