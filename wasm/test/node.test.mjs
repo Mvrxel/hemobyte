@@ -22,8 +22,13 @@ test('typed comparator sort fits the default memory limit', async () => {
 });
 
 test('long BigInt operations stop within a call, before returning a value or writing a line', () => {
-    let polls = 0, deadline = Infinity, writes = 0;
-    const vm = new hemobyte.Vm({ interrupt: () => --polls === 0 || performance.now() >= deadline, log: () => writes++ });
+    let polls = 0, writes = 0, last = 0, longest = 0;
+    function sample() {
+        const now = performance.now();
+        longest = Math.max(longest, now - last);
+        last = now;
+    }
+    const vm = new hemobyte.Vm({ interrupt() { sample(); return --polls === 0; }, log: () => writes++ });
     try {
         // A divisor just below a power of two can leave only a few non-zero quotient blocks.
         vm.eval(`const a = BigInt('0x' + 'b4d3'.repeat(32760)), b = (1n << 1048416n) - 107n, digits = '9'.repeat(300000)`);
@@ -31,14 +36,19 @@ test('long BigInt operations stop within a call, before returning a value or wri
             'b.toString(3)', 'b+""', 'b==digits', 'console.log({b})', 'b.toLocaleString()',
             '(() => { for (let i = 0; i < 5000; ++i) if (!(b >> 300n << 200n)) return false })()']) {
             const f = vm.eval(`() => !!(${expr})`);
-            for (const timed of [false, true]) {
-                const start = performance.now();
-                polls = timed ? 0 : 6; // Past the checks at entry and when paying for the operation.
-                deadline = timed ? start + 10 : Infinity;
-                assert.throws(() => f.call(undefined), /interrupted/, expr);
-                deadline = Infinity;
-                assert.ok(performance.now() - start < 250, expr);
-            }
+            writes = 0;
+            polls = 6; // Past the checks at entry and when paying for the operation.
+            assert.throws(() => f.call(undefined), /interrupted/, expr);
+            assert.equal(writes, 0, expr);
+
+            // Include both ends. Even a machine that finishes before 10 ms must poll
+            // through the work: the shortest case splits a 524160-bit square three times.
+            polls = longest = 0;
+            last = performance.now();
+            f.call(undefined);
+            sample();
+            assert.ok(-polls >= 2 ** 3, `${expr}: only ${-polls} polls`);
+            assert.ok(longest < 250, `${expr}: ${longest} ms without a poll`);
             f.free();
         }
         for (const source of ['9'.repeat(300000) + 'n', `0x${'ac'.repeat(110000)}n`]) {
@@ -62,8 +72,9 @@ test('BigInt conversion uses actual width and compares long values in interrupti
     try {
         assert.equal(vm.eval(`const digits = '1' + '0'.repeat(1250000), x = 10n ** 1250000n;
             x == digits && x === BigInt(digits) && Number(x) === Infinity && x > 1 && 1 < x`), true);
-        vm.eval('const y = x + 1n, values = Array(1024).fill(x)');
+        vm.eval('const y = x + 1n, values = Array(1024).fill(x), frozen = Object.freeze({x}), desc = {value: y - 1n}');
         for (const expr of ['values.includes(y)', 'for (let i=0; i<1024; ++i) if (x === y) break',
+            'for (let i=0; i<1024; ++i) Object.defineProperty(frozen, "x", desc)',
             'for (let i=0; i<1024; ++i) if (x > y) break']) {
             polls = 20;
             assert.throws(() => vm.eval(expr), /interrupted/, expr);
@@ -71,7 +82,39 @@ test('BigInt conversion uses actual width and compares long values in interrupti
     } finally { vm.free(); }
 });
 
-test('name analysis skips key formatting; the compiler checks even discarded BigInt tokens', async () => {
+test('identity comparisons and invalid Temporal epochs do not scan or copy long BigInts', () => {
+    const memoryBytes = 12_000_000;
+    const vm = new hemobyte.Vm({ memoryBytes, steps: 1e9 });
+    try {
+        vm.eval('const x = 1n << 4193999n, equal = x + 0n, small = 1n << 500n');
+        const compare = vm.eval(`same => {
+            const v = same ? x : equal;
+            for (let i=0; i<1024; ++i) if (x < v || !(x <= v)) throw 1;
+        }`);
+        const epoch = vm.eval(`large => {
+            const v = large ? x : small;
+            for (let i=0; i<1024; ++i) {
+                try { new Temporal.Instant(v); throw 1 } catch (e) { if (!(e instanceof RangeError)) throw e }
+            }
+        }`);
+        // Relative to the same code on this machine. Take the best of several runs to ignore pauses.
+        function cost(f, arg) {
+            f.call(null, arg);
+            return Math.min(...Array.from({ length: 5 }, () => {
+                const start = performance.now();
+                f.call(null, arg);
+                return performance.now() - start;
+            }));
+        }
+        assert.ok(cost(compare, true) * 4 < cost(compare, false), 'identity should avoid the limb comparison');
+        assert.ok(cost(epoch, true) < cost(epoch, false) * 4, 'reject by width, not after a copy');
+        vm.eval(`const fill = new ArrayBuffer(${memoryBytes - vm.collect() - 16000})`);
+        assert.ok(memoryBytes - vm.collect() < 524288);
+        assert.throws(() => vm.eval('new Temporal.Instant(x)'), { name: 'RangeError', message: 'epochNanoseconds out of range' });
+    } finally { vm.free(); }
+});
+
+test('name analysis skips key formatting; the compiler checks even discarded BigInt tokens', async t => {
     const vm = new hemobyte.Vm(), box = new hemobyte.Sandbox({ steps: 1e9 });
     try {
         const source = `({0x${'a'.repeat(247000)}n: missing})`;
@@ -82,6 +125,9 @@ test('name analysis skips key formatting; the compiler checks even discarded Big
         for (const code of [`({${'9'.repeat(315653)}n: 1})`, `0x${'f'.repeat(262145)}n; 0`]) {
             assert.throws(() => vm.eval(code), /BigInt literal exceeds/);
         }
+        // Advance the host deadline on clock reads, not according to compiler speed.
+        let clock = 0;
+        t.mock.method(performance, 'now', () => ++clock);
         await assert.rejects(box.run(`return !!${'9'.repeat(300000)}n`, { timeoutMs: 30 }), { code: 'timeout' });
     } finally { vm.free(); }
 });
