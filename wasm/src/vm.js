@@ -83,10 +83,11 @@ export class Vm {
     #host;
     #end;                       // What ends every script that runs now: a StopError, or an exception of the host's code.
 
-    constructor({ module, intl, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, log, [STATE]: state, ...options } = {}) {
+    constructor({ module, intl, extras, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, log, [STATE]: state, ...options } = {}) {
         for (const [name, hook] of Object.entries({ now, interrupt, log })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
         const [limits, flags] = settings({ steps: 1e12, ...options, intl: intl !== false }, LIMITS, FLAGS);
-        const engine = this.#engine = new Engine(module, intl);
+        const engine = this.#engine = new Engine(module, intl, extras);
+        if (state) engine.loadState(state);
         this.#host = { now, zoneOffset: offsets(timeZone) };
         this.#id = engine.add(this);
         const profile = engine.profile(limits, flags), host = engine.rest;
@@ -149,6 +150,7 @@ export class Vm {
         if (!this.#engine) throw new Error('the VM is closed');
         if (this.#engine.busy) throw new Error('the VM is still running a script');
         const kept = Object.entries(refs).map(([name, ref]) => [name, String(handleOf(ref, this)), ref.type]);
+        this.#engine.loadState();
         const state = this.#engine.saving('hb_vm_save', this.#handle);
         if (typeof state === 'number') throw new Error(state === UNPORTABLE ? 'the VM shares memory with another thread' : 'the VM cannot be saved');
         const head = encoder.encode(JSON.stringify({ names: this.#names, kept })), bytes = new Uint8Array(8 + head.length + state.length);

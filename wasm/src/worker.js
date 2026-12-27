@@ -1,11 +1,12 @@
 import standard from '../hemobyte.wasm';
-// A Worker cannot load anything while a script waits on the stack, so the second part comes along. It starts on first use.
-import second from '../intl.wasm';
+// Workers compile all three modules ahead of time. Each late part starts on first use.
+import intl from '../intl.wasm';
+import extras from '../extras.wasm';
 import * as core from './core.js';
 
 export { GuestError, Opaque, Pause, Ref, ScriptError, StateError, StopError, ToolError } from './core.js';
 
-const modules = { module: standard, intl: () => second };
+const modules = { module: standard, intl: () => intl, extras: () => extras };
 
 export class Sandbox extends core.Sandbox {
     constructor(options) { super({ ...modules, ...options }); }

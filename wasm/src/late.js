@@ -1,34 +1,43 @@
-// hemobyte.wasm lacks what only Intl, Temporal and the locale methods need: tools/wasm_split.py moves that to intl.wasm.
-// In place of each function that leads there, the module imports a stub. The first stub that a script reaches loads the
-// second module into the memory and the function table of the instance, while the script waits on the stack.
-// Loading puts constants and functions into places that nothing else uses, the same ones every time.
-
-/** Start the module. `intl` returns the second one, as a WebAssembly.Module. With false, no script gets as far as a stub. */
-export function start(module, host, intl) {
-    const second = {
-        loaded: false,
-        load() {
-            if (this.loaded) return;
+// Each part replaces its stubs in a table of the engine while the script waits on the stack.
+// The table name includes the build, so a part from another build cannot start.
+export function start(module, host, intl, extras) {
+    function part(name, get) {
+        let loaded;
+        function load() {
+            if (loaded) return loaded;
+            const table = exports[Object.keys(exports).find(key => key.startsWith(name + ' '))];
+            if (!table) return; // An unsplit build.
             try {
-                new WebAssembly.Instance(intl(), { engine: exports });
+                const stub = table.get(0);
+                new WebAssembly.Instance(get(), { engine: exports });
+                if (table.get(0) === stub) throw new Error(`expected ${name}.wasm`);
             } catch (cause) {
-                throw new Error('intl.wasm could not be loaded', { cause });
+                throw new Error(`${name}.wasm could not be loaded`, { cause });
             }
-            this.loaded = true;
-        },
-    };
-    // The name of a stub is the place in the table where the second module puts the function.
-    const late = new Proxy({}, {
-        get(_, place) {
-            if (intl === undefined) throw new TypeError('this module needs the option intl, which can be false');
-            return (...args) => {
-                second.load();
-                return exports[table].get(+place)(...args);
-            };
-        },
-    });
-    const { exports } = new WebAssembly.Instance(module, { host, late });
-    // Its name contains the build, so that a second module from another one does not fit.
-    const table = Object.keys(exports).find(name => name.startsWith('late '));
-    return { exports, second };
+            loaded = table;
+            return table;
+        }
+        const stubs = new Proxy({}, {
+            get(_, place) {
+                if (typeof get !== 'function' && !(name === 'intl' && get === false)) {
+                    throw new TypeError(`this module needs the option ${name}` + (name === 'intl' ? ', which can be false' : ''));
+                }
+                return (...args) => load().get(+place)(...args);
+            },
+        });
+        return { stubs, load };
+    }
+    const locales = part('intl', intl), more = part('extras', extras);
+    const { exports } = new WebAssembly.Instance(module, { host, intl: locales.stubs, extras: more.stubs });
+
+    // Load before entering wasm so a failed save leaves the checkpoint and the running instance intact.
+    function loadState(state, run = false) {
+        more.load();
+        if (!state || intl === false) return;
+        // Tape.begin writes 13 bytes, then Vm.write writes the full-image flag. A run has a JSON header too.
+        // This is just a loading hint. The engine still checks the entire state before it runs anything.
+        const at = run && state.length >= 8 ? 8 + new DataView(state.buffer, state.byteOffset).getUint32(4, true) : 0;
+        if (state[at + 13] === 1) locales.load();
+    }
+    return { exports, loadState };
 }

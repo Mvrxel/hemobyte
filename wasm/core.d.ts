@@ -1,2 +1,2 @@
-/** The package without its modules, for a program that loads them itself. `Sandbox` and `Vm` then need `module` and `intl`. */
+/** With the package build, pass `module`, `extras` and `intl` to `Sandbox`, `Vm` and `Vm.load`. */
 export * from './index.js';

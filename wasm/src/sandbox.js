@@ -82,9 +82,9 @@ export class Engine {
     #data = 0;
     #seen;
 
-    constructor(module, intl) {
+    constructor(module, intl, extras) {
         const on = (id, call) => call(this.runs.get(id));
-        const { exports, second } = start(module, {
+        const { exports, loadState } = start(module, {
             answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
             write: (id, stream, at, length) => on(id, run => stream ? run.write(stream, this.text(at, length)) : run.replied(at >>> 0, length)),
             stop: id => on(id, run => run.stopped()) ? 1 : 0,
@@ -93,9 +93,9 @@ export class Engine {
             call: (out, id, which, at, length, again, vm) => on(id, run => run.called(out, which, at >>> 0, length, again, vm)),
             now: id => on(id, run => run.now()),
             zoneOffset: (id, ms) => on(id, run => run.zoneOffset(ms)),
-        }, intl);
+        }, intl, extras);
         this.exports = exports;
-        this.second = second;           // What only Intl, Temporal and the locale methods need.
+        this.loadState = loadState;
         this.call('__wasm_call_ctors');
         this.fixed = this.call('blood_alloc', EVENT_BYTES + PROFILE_BYTES + CONTEXT_BYTES + NAME_BYTES, 8) >>> 0;
         this.reserve(65536);
@@ -308,6 +308,7 @@ export class Run {
     start(script) {
         const engine = this.#engine, { input, now = Date.now(), seed = Math.floor(Math.random() * 2 ** 53), checkpoint, decisions, store } = this.#options;
         this.#waking = typeof script !== 'string';
+        if (this.#waking) engine.loadState(script, true);
         const spans = engine.lend(this.#waking ? script : this.wrap(script), json(input), JSON.stringify(grants(this.#tools, this.#plan)), checkpoint, decisions);
         if (!this.#waking && spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
         if (spans[3] > this.#limits.jsonBytes) throw new RangeError('the input is longer than jsonBytes');
@@ -593,6 +594,7 @@ export class Run {
 
     /** The run in the middle of its script, if it is there. This can give lines to the store. */
     #state() {
+        try { this.#engine.loadState(); } catch { return undefined; }
         const state = this.#engine.saving('hb_save_state', this.#handle);
         return typeof state === 'number' ? undefined : state;
     }
@@ -710,14 +712,16 @@ export function settings(options, limits = Object.keys(LIMITS), flags = Object.k
 export class Sandbox {
     #module;
     #intl;
+    #extras;
     #limits;
     #flags;
     #keepBytes;
     #engine;
 
-    constructor({ module, intl, keepBytes = 64 * 2 ** 20, ...limits } = {}) {
+    constructor({ module, intl, extras, keepBytes = 64 * 2 ** 20, ...limits } = {}) {
         this.#module = module;
         this.#intl = intl;
+        this.#extras = extras;
         this.#keepBytes = keepBytes;
         [this.#limits, this.#flags] = settings({ ...limits, intl: intl !== false });
     }
@@ -728,7 +732,7 @@ export class Sandbox {
         // The code of a cancelled request never goes on in a Worker, so other runs have to end what it left.
         if (grown || engine?.runs.size >= MOST_RUNS) for (const run of engine.runs.values()) if (run.expired) run.evict();
         // Memory that a module took once never goes back, so an idle instance that has grown makes room for a new one.
-        if (!engine || engine.broken || engine.runs.size >= MOST_RUNS || grown && !engine.runs.size) this.#engine = new Engine(this.#module, this.#intl);
+        if (!engine || engine.broken || engine.runs.size >= MOST_RUNS || grown && !engine.runs.size) this.#engine = new Engine(this.#module, this.#intl, this.#extras);
         return this.#engine;
     }
 
@@ -749,7 +753,7 @@ export class Sandbox {
     plan(script, options = {}) { return this.#use(options, run => run.complete(script), true); }
 
     /** What a session needs. It has an instance of its own, because it can stay for long and its memory never shrinks. */
-    parts() { return [new Engine(this.#module, this.#intl), this.#limits, this.#flags]; }
+    parts() { return [new Engine(this.#module, this.#intl, this.#extras), this.#limits, this.#flags]; }
 
     names(script, { tools } = {}) { return this.#use({ tools }, run => run.read(script)); }
 

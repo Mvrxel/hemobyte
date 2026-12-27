@@ -19,6 +19,7 @@ const config :Workerd.Config = (
             (name = "src/late.js", esModule = embed "../src/late.js"),
             (name = "hemobyte.wasm", wasm = embed "../hemobyte.wasm"),
             (name = "intl.wasm", wasm = embed "../intl.wasm"),
+            (name = "extras.wasm", wasm = embed "../extras.wasm"),
         ],
         compatibilityDate = "2026-12-01",
     ))],

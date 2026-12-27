@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# usage: tools/wasm.sh    Builds the npm package's modules: wasm/hemobyte.wasm and wasm/intl.wasm. See wasm/README.md.
+# usage: tools/wasm.sh    Builds the npm package's WebAssembly modules. See wasm/README.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -17,10 +17,14 @@ chmod +x build/wasm-ld
 rm -f build/linked.wasm     # Blood does not see a change of callbacks.o.
 BLOOD_WASM_LD=$root/build/wasm-ld blood build --release --opt 2 hemobyte-c \
     --target wasm32-unknown-unknown --emit cdylib -o build/linked.wasm
-python3 tools/wasm_split.py build/linked.wasm wasm/hemobyte.wasm wasm/intl.wasm
+modules=(wasm/hemobyte.wasm wasm/intl.wasm wasm/extras.wasm)
+python3 tools/wasm_split.py build/linked.wasm "${modules[@]}"
 # Inlining would make the frames of the recursive functions larger, and deep source would overflow the stack of the JavaScript engine.
-for file in wasm/hemobyte.wasm wasm/intl.wasm; do
+for file in "${modules[@]}"; do
+    # Do not undo the joining of nearby segments in the engine.
+    flags=()
+    if [[ $file == wasm/hemobyte.wasm ]]; then flags+=(--skip-pass=memory-packing); fi
     wasm-opt -Oz --all-features --always-inline-max-function-size=0 --flexible-inline-max-function-size=0 \
-        --one-caller-inline-max-function-size=0 "$file" -o "$file"
+        --one-caller-inline-max-function-size=0 "${flags[@]}" "$file" -o "$file"
 done
 ls -l wasm/*.wasm

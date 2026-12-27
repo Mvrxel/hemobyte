@@ -48,8 +48,10 @@ export interface SandboxOptions extends Limits {
     keepBytes?: number;
     /** Another build of the engine, as a WebAssembly.Module. */
     module?: object;
+    /** Returns the WebAssembly.Module of extras.wasm on first use, including when saving or loading state. */
+    extras?: () => object;
     /**
-     * Returns the second WebAssembly.Module of that build. Called when a script first needs Intl, Temporal or a locale method.
+     * Returns the WebAssembly.Module of intl.wasm when a script first needs Intl, Temporal or a locale method.
      * With `false`, scripts have no Intl and no Temporal, and nothing needs `intl.wasm`. The locale methods of numbers and dates
      * throw, and those of strings with a locale. Without a locale and options, `localeCompare` still sorts ASCII text.
      */
@@ -248,7 +250,7 @@ export class StateError extends Error {
  * Limits and flags as for `Sandbox`. Each call from your code into the VM gets all `steps`, 1e12 by default. What a host
  * function runs in the VM shares those of the script that waits for it. The memory is for the VM as a whole.
  */
-export interface VmOptions extends Pick<SandboxOptions, 'steps' | 'memoryBytes' | 'stackSlots' | 'nativeDepth' | 'codeFromStrings' | 'typescript' | 'webGlobals' | 'module' | 'intl'> {
+export interface VmOptions extends Pick<SandboxOptions, 'steps' | 'memoryBytes' | 'stackSlots' | 'nativeDepth' | 'codeFromStrings' | 'typescript' | 'webGlobals' | 'module' | 'intl' | 'extras'> {
     /** Makes `Math.random` repeat its numbers. */
     seed?: number | bigint;
     /** The clock of the script, in milliseconds since 1970. `Date.now` by default. */

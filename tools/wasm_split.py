@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Split hemobyte.wasm into the engine and what only Intl, Temporal and the locale methods need.
+"""wasm_split.py LINKED ENGINE INTL EXTRAS
 
-wasm_split.py LINKED ENGINE INTL: LINKED comes from wasm-ld with --emit-relocs. Its symbols and relocations say which
-functions and which constants nothing outside LATE reaches. Those go to INTL, a module that fills in the memory and the
-function table of a running engine. Every address stays as it is, so the parts together are the module that was linked, without what
-only those functions of the C library need that wasm/src never calls.
+Use symbols and relocations from wasm-ld --emit-relocs to move functions and constants that only one part reaches.
+Each part fills in the memory and function table of a running engine, at the original addresses.
 """
 import gzip
 import hashlib
@@ -16,11 +14,34 @@ from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 
-# The functions that lead from the engine to the second part, by a pattern over their whole name. Those that install Intl and
-# Temporal stay, so that a script can look at the objects or freeze them all and does not load the second part.
+# Keep the installers of Intl and Temporal so reading the objects or freezing them does not load the tables.
 LATE = re.compile(r"""blood\$hb_hb\.(?!\w*_install[\$_])(
     temporal_\w* | intl_\w* | dtf_\w* | IntlTag\.\w* | Vm\.(intl_\w* | temporal_\w* | number_locale_\w*)
 )(\$|$)""", re.X)
+EXTRAS = {
+    'state': 'hb_save_state hb_resume hb_resume_profile hb_vm_save hb_vm_load',
+    'buffers': '''Vm.quick_buffer Vm.quick_typed Vm.quick_typed_new atomics_call typed_call view_call buffer_call
+                  shared_buffer_call uint8_base64 Heap.quick_view Heap.add_view Heap.attach_buffer Heap.detach_buffer
+                  Heap.view_range quick_range ViewKind.typed_name show_typed''',
+    # Sandbox runs an ordinary script as the default export of a module.
+    'modules': '''Parser.import_clause Parser.module_request Parser.import_expression Parser.export_list Vm.data_entry
+                  Vm.make_namespace Vm.import_format Vm.ensure_module Vm.import_job Vm.import_meta Vm.defer_job
+                  Vm.eval_module Vm.dynamic_import module_source_call''',
+    'types': '''Parser.skip_annotation Parser.skip_generics Parser.erase_with Parser.skip_overload Parser.type_operand
+                Parser.no_name Parser.skip_as Parser.skip_heritage Parser.skip_return_type Parser.type_module_item
+                Parser.typed_item Parser.skip_field_type Parser.skip_call_types Parser.skip_class_member Parser.typed_param
+                Parser.skip_this Parser.skip_type_entry Parser.at_text Parser.at_typed_method Parser.erased_statement
+                Parser.skip_modifiers Parser.type_statement''',
+    'realms': 'shadow_call',
+    'bigints': '''Vm.big_arithmetic Heap.long_steps Heap.long_step Wide.from_big bigint_call big_parse bigint_convert
+                  Wide.to_big Heap.big_result Heap.let_go big_to_text big_cmp_num big_neg show_big std.bigint.big_to_str''',
+    'classes': '''Emitter.class_value Emitter.class_field Parser.class_definition Vm.class_instruction Vm.private_instruction
+                  Parser.resolve_private Emitter.default_super Emitter.run_fields''',
+    'decorators': '''Parser.decorators Parser.decorated_declaration Vm.decorate Vm.decorator_call Vm.run_initializers
+                     Parser.export_decorated Emitter.decorated_initializer''',
+    'generators': 'Vm.resume_generator generator_call Vm.generator_drain Vm.delegate Vm.new_generator',
+    'regexp': 'ReParser.class_v ReParser.modifiers ReParser.string_node ClassSet.string_property rx_escape',
+}
 CALLS = set(re.findall(r'\b(?:hb|blood)_\w+', ''.join(path.read_text() for path in Path(__file__).parents[1].glob('wasm/src/*.js'))))
 GAP = 16        # A segment costs about as much as so many bytes that nobody needs.
 
@@ -208,7 +229,8 @@ class Linked:
 
     def needed(self, late=()):
         """What the exports reach without a call of a late function."""
-        seen, todo = set(self.exports), list(self.exports)
+        seen = {e for e in self.exports if e[1] not in late}
+        todo = list(seen)
         while todo:
             for target in self.edges.get(todo.pop(), ()):
                 if target not in seen and not (target[0] == 'f' and target[1] in late):
@@ -217,61 +239,94 @@ class Linked:
         return seen
 
 
-def split(linked, engine, intl):
+def partitions(module):
+    wanted = module.needed()
+    functions = {i for kind, i in wanted if kind == 'f'}
+    by_name = defaultdict(set)
+    for i in functions:
+        name = module.names[i].removeprefix('blood$').removeprefix('hb_hb.').split('$')[0]
+        by_name[re.sub('_[0-9a-f]{20,}$', '', name)].add(i)
+    roots = {'intl': {i for i in functions if LATE.match(module.names[i])}, 'extras': set()}
+    if not roots['intl']:
+        raise ValueError('no reachable Intl functions')
+    for feature, names in EXTRAS.items():
+        for name in names.split():
+            if not by_name[name]:
+                raise ValueError(f'{feature}: missing or unreachable function {name}')
+            roots['extras'].update(by_name[name])
+    # Give each part its own entry points. Anything reachable from two parts stays with the engine.
+    groups = {name: wanted - module.needed(entries) for name, entries in roots.items()}
+    if groups['intl'] & groups['extras']:
+        raise ValueError('a late entry point is reachable only through another late part')
+    return groups, wanted
+
+
+def split(linked, engine, intl, extras):
     module = Linked(linked.read_bytes())
     defined = range(module.imports, module.imports + len(module.code))
-    late = {i for i in defined if LATE.match(module.names[i])}
-    needed, wanted = module.needed(late), module.needed()
-    moved = sorted(module.names[i] for i in defined if ('f', i) not in needed)
-    if not late or late & {i for kind, i in module.exports}:
-        raise ValueError('the late functions are missing or exported')
+    groups, wanted = partitions(module)
+    needed = wanted - set.union(*groups.values())
     largest = max(size for i, (kind, _, _, _, size) in enumerate(module.symbols) if ('d', i) in needed)
     if largest > 65536:
         raise ValueError(f'a table of {largest:,} bytes would stay with the engine, so a function that is not in LATE uses it')
 
-    # Bytes that belong only to constants of the second part leave the first, and those that nothing wants leave both.
-    gone = [bytearray(size) for _, size in module.data]
-    for value in (2, 1, 0):     # Equal constants can share bytes, and then the first part needs them.
-        for i, (kind, _, segment, at, size) in enumerate(module.symbols):
-            if kind == 1 and size and value == (0 if ('d', i) in needed else 1 if ('d', i) in wanted else 2):
-                gone[segment][at:at + size] = bytes([value]) * size
+    # Equal constants can overlap. Keep a byte with the engine if more than one part uses it.
+    owners = [bytearray(size) for _, size in module.data]
+    for value, group in enumerate([needed, *groups.values()], 1):
+        merge = bytes(value if old in (0, value) else 1 for old in range(256))
+        for kind, i in group:
+            if kind == 'd':
+                _, _, segment, at, size = module.symbols[i]
+                flags = owners[segment]
+                flags[at:at + size] = flags[at:at + size].translate(merge)
 
     keep = [part for part in module.sections if part[1] != 'linking' and not part[1].startswith('reloc.')]
     with tempfile.TemporaryDirectory() as folder:
         whole, names, one, two = (Path(folder) / name for name in ['whole.wasm', 'names', 'one.wasm', 'two.wasm'])
-        whole.write_bytes(join(keep))
-        names.write_text('\n'.join(moved))
-        subprocess.run(['wasm-split', whole, f'--split-funcs=@{names}', '--import-namespace=engine', '--placeholder-namespace=late',
-                        '-o1', one, '-o2', two], check=True)
-        first, second = sections(one.read_bytes()), sections(two.read_bytes())
+        first, rest, symbols = keep, [], module.names
+        # Binaryen 120's --multi-split leaves null table entries instead of importing placeholders.
+        key = hashlib.sha256(join(keep) + repr([sorted(g) for g in groups.values()]).encode()).hexdigest()[:16]
+        for index, (name, group) in enumerate(groups.items(), 1):
+            whole.write_bytes(join(first))
+            names.write_text('\n'.join(sorted(symbols[i] for i in defined if ('f', i) in group)))
+            subprocess.run(['wasm-split', whole, f'--split-funcs=@{names}', '--import-namespace=engine',
+                            f'--placeholder-namespace={name}', '--symbolmap', '-o1', one, '-o2', two], check=True)
+            first, late = name_table(sections(one.read_bytes()), sections(two.read_bytes()), index, name + ' ' + key)
+            rest.append(late)
+            if index < len(groups):
+                # -g would keep the names but put long Blood identifiers in the imports and exports too.
+                # Binaryen numbers anonymous functions from zero, not counting imports.
+                imports = Reader(next(body for kind, _, body in first if kind == 2)).number()
+                rows = Path(str(one) + '.symbols').read_text().splitlines()
+                numbers = {line.split(':', 1)[1]: str(j) for j, line in enumerate(rows[imports:])}
+                symbols = {i: numbers[s] for i, s in symbols.items() if s in numbers}
     rows = segments(next(body for kind, _, body in first if kind == 11))
     if [(at, len(text)) for at, text in rows] != [(at, len(text)) for at, text in segments(module.body(11))]:
         raise ValueError('wasm-split moved the data')
-    parts = [[], []]
-    for (at, text), flags in zip(rows, gone):
-        for run in re.finditer(rb'\x00+|\x01+', flags):
-            parts[flags[run.start()]] += pieces(at + run.start(), text[run.start():run.end()])
-    first, second = name_table(first, second, 'late ' + hashlib.sha256(module.body(10) + module.body(11)).hexdigest()[:16])
-    engine.write_bytes(join(with_data(first, parts[0])))
-    intl.write_bytes(join(with_data(second, parts[1])))
-    for path in (engine, intl):
+    parts = [[], [], []]
+    for (at, text), flags in zip(rows, owners):
+        for run in re.finditer(rb'\x01+|\x02+|\x03+', flags):
+            parts[flags[run.start()] - 1] += pieces(at + run.start(), text[run.start():run.end()])
+    parts[0] = combine(parts[0])
+    for path, body, data in zip((engine, intl, extras), [first, *rest], parts):
+        path.write_bytes(join(with_data(body, data)))
         print(f'{path}: {path.stat().st_size:,} bytes, {len(gzip.compress(path.read_bytes(), 9)):,} with gzip')
 
 
-def name_table(first, second, table):
+def name_table(first, second, index, table):
     """Name the table that wasm-split has added, for the stubs and later what replaces them. Only parts of one build fit."""
     reader = Reader(next(body for kind, _, body in first if kind == 7))
     _, old = reader.number(), None
     while reader.at < len(reader.data):
         name, start = reader.text(), reader.at
-        if (reader.byte(), reader.number()) == (1, 1):
+        if (reader.byte(), reader.number()) == (1, index):
             old, new = (number(len(text)) + text for text in (name.encode(), table.encode()))
             exports = reader.data[:start - len(old)] + new + reader.data[start:]
     if not old:
         raise ValueError('wasm-split exports no table for the stubs')
     imports, own = next(body for kind, _, body in second if kind == 2), number(6) + b'engine'
     if imports.count(own + old + b'\1') != 1:
-        raise ValueError('the second part does not import the table')
+        raise ValueError('a late part does not import the table')
     imports = imports.replace(own + old + b'\1', own + new + b'\1')
     return ([(kind, name, exports if kind == 7 else body) for kind, name, body in first],
             [(kind, name, imports if kind == 2 else body) for kind, name, body in second])
@@ -282,12 +337,27 @@ def pieces(at, text):
     return [(at + run.start(), run[0]) for run in re.finditer(rb'[^\0](?:\0{0,%d}[^\0])*' % (GAP - 1), text, re.S)]
 
 
+def combine(rows):
+    """Fewer segments to instantiate and fewer addresses to compress. Only the first module starts on zeroed memory."""
+    result = []
+    for at, text in rows:
+        if result:
+            start, previous = result[-1]
+            gap = at - start - len(previous)
+            if 0 <= gap <= 64:
+                previous.extend(bytes(gap))
+                previous.extend(text)
+                continue
+        result.append((at, bytearray(text)))
+    return result
+
+
 def with_data(parts, rows):
     parts = [part for part in parts if part[0] not in (0, 11, 12)]
     return parts + [(11, '', data_section(rows))]
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 5:
         sys.exit(__doc__)
     split(*map(Path, sys.argv[1:]))

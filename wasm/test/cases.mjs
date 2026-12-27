@@ -271,22 +271,22 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
             ['1.234,50\xa0€', '50%', '1970年1月1日木曜日', '12/31/1969, 7:00:00 PM', ['a', 'z', 'ä'], ['a', 'ä', 'z'], 'few', '2026-02-28', '1970-01-01T05:30:00+05:30[Asia/Kolkata]']);
     },
 
-    async 'the second module starts when a script first needs it, however it asks'() {
+    async 'Intl starts when a script first needs it, however it asks'() {
         const box = new Sandbox();
         same(await instances(async () => {
             same(await box.run(`return [new Date(0).toISOString(), (1.5).toFixed(2), 'b' < 'ä', 'x'.normalize('NFD'), /\\p{L}/u.test('ä'), 'a-1'.localeCompare('B')]`), ['1970-01-01T00:00:00.000Z', '1.50', true, 'x', true, -1]);
         }), 1);
-        for (const [script, value] of [
+        for (const [script, value, count = 2] of [
             ["new Intl.NumberFormat('de').format(1.5)", '1,5'], ["new (eval('In' + 'tl').NumberFormat)('de').format(1.5)", '1,5'], ["new Function('return Intl')().getCanonicalLocales('DE')", ['de']],
             ["String(globalThis[['Temp', 'oral'].join('')].PlainDate.from('2026-12-25'))", '2026-12-25'], ["Reflect.ownKeys(globalThis).includes('Intl') && new Intl.PluralRules('en').select(1)", 'one'],
-            ["new ShadowRealm().evaluate('new Intl.NumberFormat(`de`).format(1.5)')", '1,5'],
-            ["(1.5).toLocaleString('de')", '1,5'], ["(15n).toLocaleString('de')", '15'], ["[1.5].toLocaleString('de')", '1,5'], ["new Date(0).toLocaleDateString('de', { timeZone: 'UTC' })", '1.1.1970'],
+            ["new ShadowRealm().evaluate('new Intl.NumberFormat(`de`).format(1.5)')", '1,5', 3],
+            ["(1.5).toLocaleString('de')", '1,5'], ["(15n).toLocaleString('de')", '15', 3], ["[1.5].toLocaleString('de')", '1,5'], ["new Date(0).toLocaleDateString('de', { timeZone: 'UTC' })", '1.1.1970'],
             ["'ä'.localeCompare('b')", -1], ["'i'.toLocaleUpperCase('tr')", 'İ'], ["'I'.toLocaleLowerCase('tr')", 'ı'], ['String(new Date(0).toTemporalInstant())', '1970-01-01T00:00:00Z'],
         ]) {
             const fresh = new Sandbox(), made = await instances(async () => {
                 for (let i = 0; i < 3; i++) same(await fresh.run(`return ${script}`), value, script);
             });
-            same(made, 2, script);
+            same(made, count, script);
         }
     },
 
