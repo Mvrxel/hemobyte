@@ -818,6 +818,28 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(vm.eval('x'), 42);
     },
 
+    async 'vm: the loaded state needs room for the global handle too'() {
+        const original = new Vm();
+        original.eval('let bytes = new Uint8Array(100000); 0');
+        const state = original.save();
+        // Find the boundary without assuming a particular size for the built-ins.
+        let low = 100000, high = 500000;
+        while (low + 1 < high) {
+            const memoryBytes = Math.floor((low + high) / 2);
+            try {
+                Vm.load(state, { memoryBytes, seed: 1 }).vm.free();
+                high = memoryBytes;
+            } catch (error) {
+                same([error.name, error.reason], ['StateError', 'limits'], String(memoryBytes));
+                low = memoryBytes;
+            }
+        }
+        for (const seed of [undefined, 1]) {
+            await broken(() => Vm.load(state, { memoryBytes: low, seed }), { name: 'StateError', reason: 'limits' });
+            Vm.load(state, { memoryBytes: high, seed }).vm.free();
+        }
+    },
+
     async 'vm: a seed starts independent runs from the same frozen template'() {
         const original = new Vm({ seed: 3, webGlobals: true, now: () => 5000 });
         original.global.set('ask', original.hostFunction('ask', () => 0));
