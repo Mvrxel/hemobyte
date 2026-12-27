@@ -345,6 +345,18 @@ p.typescript = true;
 
 The parser then skips types in every source that you pass, also in those for `hb_names`, and runs the rest. It does not check them. Errors keep the line and column of the source as you passed it. The flag is false by default, and a prepared program keeps it for every run. `Sandbox('build/libhemobyte.so', typescript=True)` sets it in Python. Hosts that embed the engine in Blood set `typescript` in `hb.Limits`. The [npm package](../../wasm/README.md#run-typescript) lists what is refused, such as `enum`.
 
+### Go on in the middle of the script
+
+**While a run waits, and after `Paused` until you release it, `hb_save_state` writes its variables, promises and place in the code as bytes.** Another process on another machine goes on from there:
+
+```c
+hbc_Saving saving = hb_save_state(run, state, sizeof state);         // copies nothing if saving.len is larger
+context.checkpoint = record;                                         // hb_checkpoint, or your store, at that moment
+run = hb_resume(state, saving.len, tools, tools_len, &profile, &context);
+```
+
+The library, or the npm package, has to be of the same version, and the tools need the same names in the same order. Call `hb_save_state` before you take the checkpoint, because it can add lines to the record or to your store. `decisions` works as above, without `skip`. No limit gets higher than it was: `hb_resume_profile` says what `hb_resume` makes of your profile, if you check `json_bytes` or `pending_calls` yourself. If nothing can go on from the bytes, the first event is `Failed` with the name `state` and `{"reason":word,"message":text}`. Then nothing of the script has run, and the checkpoint is still good for a run from the top. [The rules](../../docs/checkpoint.md#go-on-in-the-middle-of-a-script) list the reasons and say what your store has to do. In Python, `e.state` has the bytes after `paused`, and `box.resume(e.state, tools, checkpoint=e.checkpoint)` goes on.
+
 ## Evaluate and call without a run
 
 A run has one entry function, tools and a record. A program that builds its own sandbox can take a bare VM instead:
@@ -358,6 +370,8 @@ hb_vm_free(vm);
 ```
 
 `hb_vm_do` performs one operation: evaluate a script, get or set a property, call or construct, make a function of the host, run queued jobs, settle a promise. [vm.blood](src/vm.blood) lists them, and [wire.blood](src/wire.blood) has the format of their values. A function of the host runs while the script waits. It gets `again`, which does what `hb_vm_do` does at other times. Each `hb_vm_do` gets all the `steps` of the profile. [vm.js](../../wasm/src/vm.js) wraps all this for JavaScript, and `bare_vm` in [test.c](test.c) shows it in C.
+
+`hb_vm_save` writes the whole VM as bytes, and `hb_vm_load` makes a VM of them, in which all handles keep their numbers. The VM that was saved goes on unchanged. Load only bytes that your own program has stored: their hash finds damage, but no forgery.
 
 Set `web_globals` in the profile to add `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`, also for runs. Clear `intl` to give scripts no `Intl` and no `Temporal`. The library keeps their tables. [Build it without them](../../docs/intl-subset.md#build-without-intl) if you never need them.
 

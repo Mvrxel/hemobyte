@@ -19,6 +19,8 @@ There is nothing to switch on. The [npm package](../wasm/README.md#fix-a-script-
 | A call that waits for a person | waits again, or goes out once it is approved. The script may change it or drop it |
 | A read | returns its recorded answer, if the script made the same writes before it and had the same ones answered. Otherwise it goes out again |
 
+**What a person said about a read outlives the run in which they said it.** An approval or a refusal holds until a script makes that call. A value from `answers` counts only for the attempt that it was given to, because a later one may come to the read after other writes. If that attempt ends before the read, the person is asked again. If a tool that waits changes from read to write or back, the call is another one: it gets a new id and needs its own approval.
+
 Two calls are the same if the tool and the arguments are equal. The order of the members in an object does not matter. The second of two equal calls gets the second answer.
 
 **A failed call keeps its error if a made or waiting write was called after the error arrived.** The script may have made that write because of the error, so it has to see it again.
@@ -50,6 +52,40 @@ After `skip` the script may take another path and send a write that it did not n
 
 Two rules differ in these runs, so that the script makes the writes of the plan again. Every read returns its recorded answer, also after a write. The clock stands still until the script has made all writes of the plan.
 
+## Go on in the middle of a script
+
+**A run that pauses also gives a `state`: the script's variables, promises and place in the code, as bytes.** A process on another machine goes on from there and computes nothing again. The checkpoint comes along, because it has the calls with their arguments and answers:
+
+| | Checkpoint | State with its checkpoint |
+|---|---|---|
+| Starts | at the top | in the middle, where the script waits |
+| The script | may be corrected | is the one that paused |
+| Good for | any run that failed or paused | a run that waits |
+| Version of hemobyte | later ones too, if the script does the same there | exactly the one that saved it |
+| Costs the work of the script | again | no |
+
+`resume(state, { checkpoint, tools })` in the npm package, `Sandbox.resume` in Python and `hb_resume` in C take both. `approve` and `answers` work as in a run from a checkpoint. **If a state is refused, nothing of the script has run, and the checkpoint is still good for a run from the top.**
+
+**A state is only good with exactly the checkpoint of its moment.** Going on adds a line to the record before anything goes out. So whoever comes later with the same state and the longer record gets `stale`, and the run from the top repeats no write. This protects you as far as the record does:
+
+- With a `store`, keep one record per run, and let only one process append to it at a time. Read it again right before you go on. Then a crash at any moment leaves either a state that is good, or one that is `stale` and a record that knows every call that went out.
+- Without a `store`, two processes that go on from the same two values know nothing of each other, and both send the next write. Take the state out of your database in the same step that reads it.
+- Between the answer of a service and the line in the store, a crash leaves a write that is `unknown`, as in any other run. Give payments a key of their own.
+
+| What was open | When the run goes on |
+|---|---|
+| A call that no tool had got, or whose tool threw a `Pause` | goes out |
+| A read without an answer | goes out again |
+| One of these, but its tool changed from read to write or back, or needs approval now | does not go out: the state is refused with `tools`, and a run from the top follows the new rules |
+| A write without an answer | needs `approve` or `answers`. Without them the run ends as `unknown_write`, and the state stays good |
+| A call that waits for a person | goes out if it is approved, and otherwise waits on |
+
+`Math.random()` goes on where it was. The clock never goes back, and it moves to the present with the first answer. Steps and calls that were used stay used, and each limit is the lower one of the old and the new host.
+
+**Who can read a state:** the same version of hemobyte with the same `Intl` data, whatever the machine and the package. Every other build answers `engine`, and damaged bytes `damaged`. The bytes start with a number that names the version, its instructions and its built-ins, and end with a hash. **The hash finds damage, but no forgery.** Someone who can write a state can make the engine do anything that it can do in your process, so keep it where only the host can write, or sign it.
+
+There is no state while a script runs, for a call whose tool gives a plain value, for a plan, for a run that has not yet repeated all writes that were made, or if a script shares memory with another thread.
+
 ## What tools and hosts have to do
 
 **Throw a `ToolError`, or answer with `hb_fail` or a rejection, only if nothing happened.** The record then says that the write was not made, and the next run sends it again. If a request timed out and the payment may have gone through, let another exception out, or do not answer in C. The write then counts as unknown, and the host is asked.
@@ -77,7 +113,8 @@ A checkpoint has one JSON object per line. A run only appends lines, so a store 
 | `step` | Meaning |
 |---|---|
 | `start` | The first line of the first run. It and `run` have `"plan":true` if no write went out |
-| `run` | Another run goes on from here, with the `decisions` of the host |
+| `run` | Another run starts at the top, with the `decisions` of the host |
+| `resume` | The same run goes on from its state, with the `decisions` of the host |
 | `call` | The script calls a tool, and the tool starts |
 | `queue`, `wait`, `plan` | The script calls a tool, but the tool has not started. After `wait` and `plan` a person has to agree first |
 | `sent`, `queued` | A call has gone to the tool after all, or came back before the tool did anything |

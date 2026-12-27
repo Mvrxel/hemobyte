@@ -263,7 +263,9 @@ An unapproved write pauses the run. Outside a plan, use `approve: true` to requi
 
 In TypeScript, a tool can throw `Pause` if it hasn't acted yet and needs to wait. The run ends with `paused` and a checkpoint. Resume from that checkpoint when the answer is ready, even in another process. hemobyte retries the paused call and reuses completed writes. [Example](wasm/README.md#pause-a-run-and-go-on-later)
 
-Python and C follow the same rules and read the same checkpoints. [All rules](docs/checkpoint.md) · [TypeScript](wasm/README.md#fix-a-script-and-continue) · [C](examples/c_host/README.md#continue-a-run-from-its-record)
+**The script can also go on in the middle.** `error.state` holds its variables and its place in the code, usually in a few kilobytes, and `sandbox.resume(state, { checkpoint, tools })` continues there on any machine with the same version of hemobyte. The checkpoint still decides what went out, so no completed write is sent twice. [Example](wasm/README.md#go-on-in-the-middle-of-the-script)
+
+Python and C follow the same rules and read the same checkpoints and states. [All rules](docs/checkpoint.md) · [TypeScript](wasm/README.md#fix-a-script-and-continue) · [C](examples/c_host/README.md#continue-a-run-from-its-record)
 
 ## Run one cell after another
 

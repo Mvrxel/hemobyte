@@ -1,5 +1,17 @@
 # Release notes
 
+## 0.2.0 preview (unreleased)
+
+### New
+
+- **A paused script goes on in the middle, on another machine if you like.** `error.state` has its variables, promises and place in the code as bytes, and `Sandbox.resume(state, { checkpoint, tools })` continues there. The npm package on any platform and the C library of the same version read each other's states. Limits, approvals, pending calls, the clock and `Math.random` go on where they were. A state that is damaged, stale or from another version is refused with a `StateError`, and the checkpoint stays good for a run from the top or a corrected script. See [the rules](docs/checkpoint.md#go-on-in-the-middle-of-a-script). It is `Sandbox.resume` in Python, `hb_save_state` and `hb_resume` in C, and `AgentRun.save` and `AgentRun.load` in Blood.
+- **`suspend`**, an `AbortSignal` for `run` and `resume`, ends a waiting run as `paused` once the tools that have started are done.
+- **`Vm.save` and `Vm.load`** do the same for a bare VM, `hb_vm_save` and `hb_vm_load` in C.
+
+### Changed, and may break your code
+
+- The first line of a checkpoint says version 2. 0.2 refuses records and saved sessions of 0.1, so finish those runs with 0.1.
+
 ## 0.1.5 preview (2026-12-26)
 
 **This release lets a coding agent such as pi run its code mode on hemobyte without building an engine of its own.** The experimental [port of pi](https://github.com/Mvrxel/pi-hemobyte) passes all 311 of its code mode tests on the npm package.
