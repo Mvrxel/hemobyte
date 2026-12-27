@@ -243,7 +243,9 @@ Each call counts as a write unless you mark the tool `read: true`. On replay, he
 | `warning` and no checkpoint | Stop and check the bank's records. Exceeding the default 8 MiB record limit discards the checkpoint. Passing `undefined` starts a new run. |
 | `checkpoint_limit` | A call needs approval but its record is too large to save. Check earlier writes before starting over. |
 
-For real payments, save the record in a durable `store` and give the provider a stable idempotency key for each refund. With a `store`, resume from the saved record instead of `error.checkpoint`. [Walk through the example](docs/refunds.md) · [Replay rules](docs/checkpoint.md)
+For real payments, save the record in a durable `store` and resume from it instead of `error.checkpoint`. **If the provider takes idempotency keys, write the tool as `{ idempotent: (key, order) => ... }`.** Each call gets its own key, and a retry after a crash sends the same one. For long jobs, use `start` and `wait`. [Writes with keys and jobs](wasm/README.md#writes-with-keys-and-jobs)
+
+[Walk through the example](docs/refunds.md) · [Replay rules](docs/checkpoint.md)
 
 ### See what a script would do first
 
@@ -279,7 +281,7 @@ await session.run("users.length") // 12
 
 Cells support top-level `await` and can redeclare names. Each cell returns its last expression. **An error leaves the session open.** Retry the corrected cell with `error.checkpoint` as you would a script. Step and call limits apply per cell. The memory limit applies to the whole session.
 
-`session.save()` returns a string you can load in another process. It rebuilds the session by replaying the cells with recorded replies, without calling the tools again. [TypeScript](wasm/README.md#run-one-cell-after-another) · [Python and C](examples/c_host/README.md#run-one-cell-after-another)
+`session.snapshot()` returns the session as bytes. Another process with the same version of hemobyte opens them without running a cell again. `session.save()` returns a string that also works after an update: it replays the cells with recorded replies, without calling the tools again. [TypeScript](wasm/README.md#run-one-cell-after-another) · [Python and C](examples/c_host/README.md#run-one-cell-after-another)
 
 ## Run TypeScript
 
