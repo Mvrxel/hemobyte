@@ -362,7 +362,7 @@ export class Vm {
     wait(): symbol;
     /** Whether this host function can wait. Ask before starting work. False outside a host function. */
     readonly mayWait: boolean;
-    /** While set, the script stands still. `eval`, `call`, `runJobs` and `goOn` return `undefined`, as does the `promise` field of `evalCell`. `save` and `load` keep it so. */
+    /** When a script first stands still, `eval`, `call`, `runJobs` or `goOn` returns `undefined`, as does the `promise` field of `evalCell`. `save` and `load` preserve the wait. */
     readonly waiting: 'answer' | 'pause' | undefined;
     /**
      * Go on with the steps left. After a pause, pass nothing. For an answer, pass a function whose result or exception
@@ -377,13 +377,13 @@ export class Vm {
      * return `wait()` or the `promise` of `deferred` for an answer that comes later.
      */
     hostFunction(name: string, call: (...args: any[]) => unknown): Ref;
-    /** A promise for the script, and the two functions that settle it. What waits for it runs with the next jobs. */
+    /** A promise for the script. You can settle it while waiting for an answer, not during a pause. What waits for it runs with the next jobs. */
     deferred(): Deferred;
     /** New functions for a promise that `deferred` made, perhaps before the VM was saved. The first use of any of them counts. */
     deferred(old: Ref): Deferred;
     /**
      * Runs up to `most` jobs of promises. Returns whether there are more. What a job throws goes nowhere. Throws in a host
-     * function, because no job may run before the script that waits.
+     * function or during a pause. While waiting for an answer, jobs use the steps left and cannot wait or pause again.
      */
     runJobs(most?: number): boolean | undefined;
     /**

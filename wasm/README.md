@@ -471,9 +471,28 @@ Ask `vm.mayWait` **before** starting work. In a callback of `map`, for example, 
 
 **`pause: () => performance.now() > until`** asks for a pause, for example in a loop. When `vm.waiting` is `'pause'`, move the deadline and call `vm.goOn()` without an answer.
 
-Check `vm.waiting` after `eval`, `call`, `runJobs` and `goOn`. They return `undefined` when the script stands still. `goOn` returns the result of the script or call, or finishes just the interrupted job: call `runJobs` again for the rest. `vm.giveUp()` stops the script like `interrupt`, without running `finally`.
+Check `vm.waiting` after `eval`, `call`, `runJobs` and `goOn`. The operation that stops at a call or a pause returns `undefined`. `goOn` returns the result of the script or call, or finishes just the interrupted job: call `runJobs` again for the rest. `vm.giveUp()` stops the script like `interrupt`, without running `finally`.
 
-While the script stands still you can save it, collect garbage and keep using your `Ref`s, but not run script code. `eval`, `evalCell`, `get`, `set`, `call`, `construct`, `runJobs` and settling a promise throw until `goOn` or `giveUp`. `Vm.load` restores `waiting` and the steps left.
+While the script stands still you can save it and collect garbage. `eval`, `evalCell`, `get`, `set`, `call` and `construct` throw until `goOn` or `giveUp`. `Vm.load` restores `waiting` and the steps left.
+
+**While waiting for an answer, but not during a pause, you can settle deferreds and run jobs.** For example, a synchronous function can wait for a promise in its arguments:
+
+```js
+let pending;
+vm.global.set('twice', vm.hostFunction('twice', promise => {
+    if (!vm.mayWait) throw new TypeError('call twice directly');
+    pending = promise;
+    return vm.wait();
+}));
+vm.eval('twice((async () => { await null; return 21 })())');
+while (pending.outcome().state === 'pending' && vm.runJobs(1)) {}
+const answer = pending.outcome();
+pending.free();
+if (answer.state === 'fulfilled') vm.goOn(() => answer.value * 2);  // 42
+else vm.giveUp();
+```
+
+`runJobs` still returns whether more jobs wait. These jobs share the steps left and cannot pause or wait again. They can change what the waiting script sees. A stop also ends the waiting script if both belong to the same cell or neither belongs to a cell.
 
 **`save()` gives the whole VM as bytes, and `Vm.load` goes on with it**, also in another process with the same version of hemobyte. Name the `Ref`s that you want back. Your functions do not travel, so `functions` returns each of them by its name:
 

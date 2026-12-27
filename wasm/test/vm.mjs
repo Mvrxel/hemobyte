@@ -277,20 +277,32 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(vm.waiting, undefined);
     },
 
-    async 'vm: only operations that run no script work while it stands still'() {
-        const vm = new Vm(), f = vm.eval('(function F() {})'), d = vm.deferred();
+    async 'vm: a pause refuses even jobs and settlement before converting their arguments'() {
+        let pause = false;
+        const vm = new Vm({ pause: () => pause }), f = vm.eval('(function F() {})'), d = vm.deferred();
         vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
         same(vm.eval('var n = 0; try { ask() } finally { n++ }'), undefined);
-        for (const [name, work] of Object.entries({
+        const refused = {
             eval: () => vm.eval('n++'), get: () => vm.global.get('n'), set: () => vm.global.set('n', 8),
-            call: () => f.call(), construct: () => f.construct(), runJobs: () => vm.runJobs(), settle: () => d.resolve(1),
-        })) await broken(work, { message: `${name}: the script stands still: goOn or giveUp first` });
+            call: () => f.call(), construct: () => f.construct(),
+        };
+        for (const kind of ['answer', 'pause']) {
+            if (kind === 'pause') {
+                vm.giveUp();
+                pause = true;
+                vm.eval('for (;;);');
+                pause = false;
+                Object.assign(refused, { runJobs: () => vm.runJobs(), settle: () => d.resolve(1) });
+            }
+            same(vm.waiting, kind);
+            for (const [name, work] of Object.entries(refused)) await broken(work, { message: `${name}: the script stands still: goOn or giveUp first` });
+        }
         const bad = () => { throw new Error('converted'); };
         await broken(() => vm.eval({ toString: bad }), { message: /eval: the script stands still/ });
         await broken(() => vm.runJobs({ valueOf: bad }), { message: /runJobs: the script stands still/ });
         await broken(() => d.resolve({ toJSON: bad }), { message: /settle: the script stands still/ });
         same(d.promise.outcome().state, 'pending');
-        same(vm.waiting, 'answer');
+        same(vm.waiting, 'pause');
         vm.giveUp();
         same(vm.waiting, undefined);
         same(vm.eval('n'), 0);
@@ -302,6 +314,120 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(vm.waiting, 'answer');
         vm.free();
         same(vm.waiting, undefined);
+    },
+
+    async 'vm: a constructor waits for the promise in its arguments'() {
+        const vm = new Vm();
+        let pending, add;
+        vm.global.set('sum', vm.hostFunction('sum', (p, n) => {
+            if (!vm.mayWait) throw Error('cannot wait');
+            pending = p;
+            add = n;
+            return vm.wait();
+        }));
+        vm.eval('class Sum { constructor(a,b) { this.total = sum(a,b) } } new Sum((async () => { await null; return 1 })(), 2).total + 1');
+        same([vm.waiting, pending.outcome().state], ['answer', 'pending']);
+        same(vm.runJobs(), false);
+        same([vm.waiting, pending.outcome().value], ['answer', 1]);
+        same(vm.goOn(() => pending.outcome().value + add), 4);
+    },
+
+    async 'vm: a nested promise settles across a save and a second wait'() {
+        const vm = new Vm(), d = vm.deferred(), held = [];
+        let pending, n;
+        vm.global.set('later', vm.hostFunction('later', x => { n = x; return d.promise; }));
+        vm.global.set('keep', vm.hostFunction('keep', obj => {
+            pending = obj.get('n');
+            return vm.wait();
+        }));
+        vm.eval('let order = []; try { keep({ f: () => 1, n: later(1) }); order.push(1); keep({}) } catch (e) { order.push(e.message) } finally { order.push(3) }');
+        same(vm.runJobs(), false);
+        const { vm: next, refs } = Vm.load(vm.save({ pending }), { functions: () => () => next.wait() });
+        next.deferred(refs.pending).resolve(n + 1);
+        same(next.runJobs(), false);
+        same(next.goOn(() => { held.push({ n: refs.pending.outcome().value }); }), undefined);
+        same(held, [{ n: 2 }]);
+        same(next.waiting, 'answer');
+        const failure = next.deferred();
+        failure.reject(new Error('no'));
+        next.goOn(() => { throw failure.promise.outcome().value; });
+        same(next.eval('order').json(), [1, 'no', 3]);
+        same(pending.outcome().state, 'pending');
+        vm.giveUp();
+        same(vm.eval('order').json(), []);
+    },
+
+    async 'vm: a then getter and jobs can call the host but cannot wait or pause again'() {
+        let pause = false;
+        const vm = new Vm({ pause: () => pause }), d = vm.deferred(), events = [];
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        vm.global.set('check', vm.hostFunction('check', where => {
+            vm.collect();
+            events.push([where, vm.mayWait, vm.currentCell, vm.eval('++n')]);
+            for (const op of [() => vm.goOn(() => 0), () => vm.giveUp(), () => vm.runJobs(), () => vm.save()]) {
+                try { op(); events.push('not refused'); } catch {}
+            }
+        }));
+        const thenable = vm.eval(`var n=0; ({get then(){check('get'); return ok=>{check('then');ok(9)}}})`);
+        const other = vm.evalCell(`await gate; for(let i=0;i<3000;i++); check('job'); try { ask() } catch(e) { e.name }`, { bindings: { gate: d.promise } });
+        const waiting = vm.evalCell('ask() + n');
+        pause = true;
+        d.resolve(thenable);
+        same([vm.waiting, vm.currentCell, vm.runJobs(1), vm.runJobs()], ['answer', waiting.cell, true, false]);
+        same(events, [['get', false, 0, 1], ['then', false, 0, 2], ['job', false, other.cell, 3]]);
+        same([vm.cells, vm.currentCell, other.promise.outcome().value], [[waiting.cell], waiting.cell, 'TypeError']);
+        pause = false;
+        same(vm.goOn(() => 39).outcome().value, 42);
+    },
+
+    async 'vm: a stop while waiting ends only the work of the owner that ran'() {
+        for (const reason of ['steps', 'log', 'interrupt']) for (const owner of ['same', 'other', 'none']) {
+            let stop = false;
+            const vm = new Vm({ steps: 3000, interrupt: () => stop, log() { throw Error('log failed'); } });
+            vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+            const job = `Promise.resolve().then(() => { ${reason === 'steps' ? 'while(true){}' : 'print(1)'} });`;
+            if (owner === 'other') vm.evalCell(job + 'await new Promise(()=>{})');
+            if (owner === 'none') vm.eval(job + 'ask()');
+            else vm.evalCell((owner === 'same' ? job : '') + 'ask()');
+            stop = reason === 'interrupt';
+            await broken(() => vm.runJobs(), reason === 'log' ? { message: 'log failed' } : { name: 'StopError' });
+            stop = false;
+            if (owner === 'other') {
+                same([vm.waiting, vm.currentCell, vm.cells], ['answer', 2, [2]]);
+                if (reason === 'steps') vm.dropCell(2);
+                else same(vm.goOn(() => 42).outcome().value, 42);
+            }
+            same([vm.waiting, vm.currentCell, vm.cells], [undefined, 0, []]);
+        }
+    },
+
+    async 'vm: a halt in the then getter belongs to no cell'() {
+        for (const cell of [false, true]) {
+            const vm = new Vm({ log() { throw Error('no log'); } }), d = vm.deferred();
+            vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+            const thenable = vm.eval('({get then() { print(1) }})');
+            if (cell) vm.evalCell('ask()');
+            else vm.eval('ask()');
+            await broken(() => d.resolve(thenable), { message: 'no log' });
+            same(vm.waiting, cell ? 'answer' : undefined);
+            if (cell) same(vm.goOn(() => 42).outcome().value, 42);
+        }
+    },
+
+    async 'vm: other jobs leave the place of an answer that throws unchanged'() {
+        const answer = () => { throw new Error('boom'); };
+        const run = later => {
+            const vm = new Vm();
+            vm.global.set('ask', vm.hostFunction('ask', () => later ? vm.wait() : answer()));
+            try {
+                vm.eval('Promise.resolve().then(() => 1);\nfunction f(){ ask() }\nf()', 'where.js');
+                vm.runJobs();
+                vm.goOn(answer);
+            } catch (e) { return e.stack; }
+        };
+        const now = run(false);
+        same(now.includes('where.js:2:'), true);
+        same(run(true), now);
     },
 
     async 'vm: reading JSON while waiting leaves room for the answer'() {

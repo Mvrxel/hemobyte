@@ -119,6 +119,7 @@ pub struct Vm {
     jobs: Jobs = Jobs {}
     cells: Vec<RunningCell> = [], last_cell: u8 = 0
     parked: Option<Parked> = .None
+    aside: Vec<Aside> = []
     mask: u64 = std.u64.MAX   // zero while the host asks for a pause, so the window gives back every call and Poll
     nothing: Value = UNDEF  // an object that no script can reach, whose slot 0 stays undefined, see Site
     kept: Value = UNDEF     // WeakRef targets until the script and its queued jobs finish
@@ -413,7 +414,7 @@ fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value needs
 }
 
 fn Vm.clear_kept_if_idle(mut vm: Vm) {
-    if vm.kept != UNDEF && vm.top == 0 && !vm.jobs.running && vm.jobs.head == NO_ID { vm.kept = UNDEF }
+    if vm.kept != UNDEF && vm.top == 0 && !vm.jobs.running && vm.jobs.head == NO_ID && vm.aside.is_empty() { vm.kept = UNDEF }
 }
 
 /// Scripts run each time. A module name identifies one instance and outcome in this Vm.
@@ -1114,25 +1115,35 @@ fn Vm.mark_parts(mut vm: Vm, variables: bool = true, host: bool = true) {
         vm.heap.mark(c.promise)
         for key in c.names { vm.heap.mark_key(key) }
     }
-    let end = std.num.min(vm.high, vm.stack.len())
-    vm.high = vm.top
-    for f in vm.frames {
-        // A caller can have more registers than its callee, and writes to them without raising high.
-        vm.high = std.num.max(vm.high, f.base.to_u64() + vm.codes[f.code.to_u64()].regs.to_u64())
-        if f.func != NO_ID { vm.heap.mark(Value { raw: (TAG_OBJ << 48u64) | f.func.to_u64() }) }
-        vm.heap.mark(f.new_target)
-        vm.heap.mark_code(f.code)
-    }
-    if vm.parked is .Some(p) { vm.heap.mark(p.outer) }
-    let live = if vm.is_parked() { vm.high } else { vm.top }
-    for i in live..end { vm.stack[i] = UNDEF }
-    vm.heap.mark_all(vm.stack[0u64..live])
+    vm.heap.mark_stack(vm.codes, vm.frames, mut vm.stack, vm.top, mut vm.high, vm.parked)
+    for a in mut vm.aside { a.mark(mut vm.heap, vm.codes) }
     mark_realm_parts(mut vm.heap, vm.protos, vm.global_object, vm.thrower, vm.lexicals, vm.last_match, vm.module_ids, vm.modules, variables)
     vm.heap.mark_realm(0u16)
     for r in vm.host_realms { vm.heap.mark_realm(r) }
     vm.heap.mark(vm.kept)
     vm.heap.mark(vm.nothing)
     vm.jobs.mark(mut vm.heap)
+}
+
+priv fn Aside.mark(mut a: Aside, mut h: Heap, codes: [Code]) {
+    h.mark_stack(codes, a.frames, mut a.stack, a.top, mut a.high, .Some(a.call))
+    if a.current != NO_ID { h.mark_reaction(h.reactions[a.current.to_u64()]) }
+}
+
+priv fn Heap.mark_stack(mut h: Heap, codes: [Code], frames: [Frame], mut stack: Vec<Value>, top: u64, mut high: u64, parked: Option<Parked>) {
+    let end = std.num.min(high, stack.len())
+    high = top
+    for f in frames {
+        // A caller can have more registers than its callee, and writes to them without raising high.
+        high = std.num.max(high, f.base.to_u64() + codes[f.code.to_u64()].regs.to_u64())
+        if f.func != NO_ID { h.mark(object_value(f.func)) }
+        h.mark(f.new_target)
+        h.mark_code(f.code)
+    }
+    if parked is .Some(p) { h.mark(p.outer) }
+    let live = if parked.is_some() { high } else { top }
+    for i in live..end { stack[i] = UNDEF }
+    h.mark_all(stack[0u64..live])
 }
 
 fn Protos.forget_shapes(mut p: Protos) {

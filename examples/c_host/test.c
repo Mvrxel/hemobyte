@@ -2302,11 +2302,24 @@ static void bare_vm(void) {
     state[200] ^= 1;
     CHECK(hb_vm_load(state, saving.len, &p, &host).status == hbc_LoadStatus_Damaged);
     desk.wait = true;
-    CHECK(vm_eval(vm, "twice(20) + 1") == hbc_VmStatus_Parked);
+    CHECK(hb_vm_do(vm, 13, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 20);
+    uint64_t deferred;
+    memcpy(&deferred, desk.reply.bytes + 11, 8);
+    Values gate = {0}, reply = {0};
+    put_text(&gate, true, "gate");
+    memcpy(gate.bytes + gate.len, desk.reply.bytes, 9);
+    CHECK(hb_vm_do(vm, 2, global, gate.bytes, gate.len + 9) == hbc_VmStatus_Value);
+    CHECK(vm_eval(vm, "var delta = 0; gate.then(n => delta = n); twice(20) + delta") == hbc_VmStatus_Parked);
     CHECK(desk.reply.len == 11 && !memcmp(desk.reply.bytes + 5, "answer", 6));
-    const uint32_t refused[] = {0, 1, 2, 3, 4, 6, 14, 21};
+    const uint32_t refused[] = {0, 1, 2, 3, 4, 21};
     for (size_t i = 0; i < sizeof refused / sizeof *refused; i++)
         CHECK(hb_vm_do(vm, refused[i], 0, NULL, 0) == hbc_VmStatus_Parked);
+    reply.bytes[reply.len++] = 3;
+    put_number(&reply, 1);
+    CHECK(hb_vm_do(vm, 14, deferred, reply.bytes, reply.len) == hbc_VmStatus_Value);
+    CHECK(hb_vm_do(vm, 6, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
+    CHECK(hb_vm_do(vm, 6, 1, NULL, 0) == hbc_VmStatus_Value && desk.reply.bytes[0] == 2);
+    CHECK(hb_vm_do(vm, 20, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 12);
     saving = hb_vm_save(vm, state, sizeof state);
     CHECK(saving.status == hbc_SaveStatus_Saved);
     loading = hb_vm_load(state, saving.len, &p, &host);
@@ -2324,6 +2337,8 @@ static void bare_vm(void) {
     desk.pause = true;
     CHECK(vm_eval(vm, "for (;;);") == hbc_VmStatus_Parked);
     CHECK(desk.reply.len == 10 && !memcmp(desk.reply.bytes + 5, "pause", 5));
+    CHECK(hb_vm_do(vm, 6, 1, NULL, 0) == hbc_VmStatus_Parked);
+    CHECK(hb_vm_do(vm, 14, deferred, reply.bytes, reply.len) == hbc_VmStatus_Parked);
     desk.pause = false;
     CHECK(hb_vm_do(vm, 18, 0, NULL, 0) == hbc_VmStatus_Stopped);
     CHECK(vm_cell(vm, "let n = 0; await 0; n = twice(amount)") == hbc_VmStatus_Value);

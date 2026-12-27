@@ -165,6 +165,7 @@ export class Vm {
 
     goOn(answer) {
         if (!this.#waiting) throw new Error('no script is waiting');
+        if (this.#engine.busy) throw new Error('the VM is still running a script');
         if (this.#waiting === 'answer' ? typeof answer !== 'function' : answer !== undefined) {
             throw new TypeError(this.#waiting === 'answer' ? 'goOn needs an answer function' : 'a pause takes no answer');
         }
@@ -175,6 +176,7 @@ export class Vm {
     }
 
     giveUp() {
+        if (this.#waiting && this.#engine.busy) throw new Error('the VM is still running a script');
         if (this.#waiting) this.#do(GIVE_UP);
         this.#waiting = undefined;
     }
@@ -279,8 +281,10 @@ export class Vm {
     }
     [Symbol.dispose ?? Symbol('dispose')]() { this.free(); }
 
-    #checkWaiting(op) {
-        if (this.#waiting && NAMES[op]) throw new Error(`${NAMES[op]}: the script stands still: goOn or giveUp first`);
+    #checkWaiting(op, started = false) {
+        if (!this.#waiting || this.#again || !NAMES[op]) return;
+        if (!started && this.#waiting === 'answer' && (op === JOBS || op === SETTLE)) return;
+        throw new Error(`${NAMES[op]}: the script stands still: goOn or giveUp first`);
     }
 
     #do(op, id = 0n, values = [], texts = false) {
@@ -290,8 +294,11 @@ export class Vm {
         const again = this.#again;
         // A function of the host cannot hide from the script around it that it has to stop.
         if (again && this.#end) throw this.#end.error;
+        const waiting = this.#waiting;
         if (op === JOBS) id = BigInt(Math.min(id, MOST_JOBS));
         const [at, length] = this.#write(values, texts);
+        // Converting an argument could itself have started a waiting script.
+        if (waiting !== this.#waiting) this.#checkWaiting(op, true);
         const status = again ? engine.call('hb_again', ...again, op, id, at, BigInt(length)) : engine.call('hb_vm_do', this.#handle, op, id, at, length);
         const result = this.#reply;
         if (status === STOPPED) this.#end ??= { error: new StopError(result[0]) };
@@ -301,6 +308,8 @@ export class Vm {
             this.#end = undefined;
             try {
                 if (status === PARKED) this.#do(GIVE_UP);
+                // A stopped job also ends a waiting call of the same cell, but not one of another cell.
+                if (!again && waiting && (op === JOBS || op === SETTLE)) this.#waiting = this.#do(MAY_WAIT)[1];
                 if (status !== BUSY) for (const value of result) if (value instanceof Ref) this.#do(FREE, handleOf(value, this));
             } finally {
                 if (again) this.#end = end;
@@ -309,7 +318,6 @@ export class Vm {
         }
         if (status === BUSY) throw new Error('the VM is busy');
         if (status === PARKED) {
-            this.#checkWaiting(op); // Converting an argument could itself have started a waiting script.
             this.#waiting = result[0];
             return result.slice(1);
         }
