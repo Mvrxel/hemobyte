@@ -556,7 +556,9 @@ Only lexical strings can leave, not properties of `globalThis`. The forecast can
 
 ## Names from browsers and Node
 
-`webGlobals: true` adds `queueMicrotask`, `atob`, `btoa`, `performance.now()` and `DOMException` without its old constants such as `ABORT_ERR`, for `Sandbox` and `Vm`. `performance.now()` follows the clock of the script, which stands still in a `Sandbox` between answers of tools. They are off by default, because they are not part of ECMAScript.
+`webGlobals: true` adds `structuredClone`, `queueMicrotask`, `atob`, `btoa`, `performance.now()` and `DOMException` without its old constants such as `ABORT_ERR`, for `Sandbox` and `Vm`. `performance.now()` follows the clock of the script, which stands still in a `Sandbox` between answers of tools. They are off by default, because they are not part of ECMAScript.
+
+`structuredClone` copies cycles and shared references. It does not share buffers or support `transfer`.
 
 ## Languages, time zones and currencies
 

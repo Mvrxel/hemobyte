@@ -6,12 +6,14 @@ priv const QUEUE: u8 = 1
 priv const DECODE: u8 = 2
 priv const ENCODE: u8 = 3
 priv const NOW: u8 = 4
+priv const CLONE: u8 = 5
 /// The names that have a code. It is their place here, and codes without a name of their own are empty.
 priv const DOM_CODES: str = ",IndexSizeError,,HierarchyRequestError,WrongDocumentError,InvalidCharacterError,,NoModificationAllowedError,NotFoundError,NotSupportedError,InUseAttributeError,InvalidStateError,SyntaxError,InvalidModificationError,NamespaceError,InvalidAccessError,,TypeMismatchError,SecurityError,NetworkError,AbortError,URLMismatchError,QuotaExceededError,TimeoutError,InvalidNodeTypeError,DataCloneError"
 
-/// Adds queueMicrotask, atob, btoa, performance and DOMException. Limits.web_globals does it for the runs of an agent.
+/// Limits.web_globals installs these for the runs of an agent.
 pub fn Vm.add_web_globals(mut vm: Vm) fails { Stop } {
     let g = vm.global_object
+    vm.native(g, "structuredClone", 1, WEB | CLONE.to_u16())?
     vm.native(g, "queueMicrotask", 1, WEB | QUEUE.to_u16())?
     vm.native(g, "atob", 1, WEB | DECODE.to_u16())?
     vm.native(g, "btoa", 1, WEB | ENCODE.to_u16())?
@@ -30,9 +32,13 @@ pub fn Vm.add_web_globals(mut vm: Vm) fails { Stop } {
 /// performance.now() counts from the first script.
 fn Vm.start_clock(mut vm: Vm) needs { hb.Host } fails { Stop } { if vm.web_origin.is_nan() { vm.web_origin = vm.host_now()? } }
 
+// On Error objects this bit distinguishes DOM exceptions even with a derived prototype.
+const OF_DOM_EXCEPTION: u8 = 8
+
 /// Precondition: message and name are strings.
-priv fn Vm.dom_exception(mut vm: Vm, proto: Value, message: Value, name: Value) -> Value fails { Stop } {
+fn Vm.dom_exception(mut vm: Vm, proto: Value, message: Value, name: Value) -> Value fails { Stop } {
     let e = vm.new_object(.Error, proto)?
+    vm.heap.objs[e.id().to_u64()].flags |= OF_DOM_EXCEPTION
     vm.root(e)
     let (code, i) = (0i32, 0i32)
     for known in DOM_CODES.split(",") {
@@ -46,11 +52,11 @@ priv fn Vm.dom_exception(mut vm: Vm, proto: Value, message: Value, name: Value) 
     e
 }
 
-priv fn Vm.bad_character(mut vm: Vm, message: str) -> Stop {
+fn Vm.web_error(mut vm: Vm, message: str, kind: str = "InvalidCharacterError") -> Stop {
     let made = try {
         let text = vm.new_text(.Latin1(std.bytes.of_str(message)))?
         vm.root(text)
-        let name = vm.new_text(.Latin1(b"InvalidCharacterError"))?
+        let name = vm.new_text(.Latin1(std.bytes.of_str(kind)))?
         vm.root(name)
         let proto = vm.protos.dom_exception
         vm.dom_exception(proto, text, name)?
@@ -87,7 +93,7 @@ fn web_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { S
             let seen = 0u64
             let enabled = vm.limits.interruptible
             let read = uint8_base64(vm.text(s), false, .Loose, MAX_BUFFER, mut bytes, mut seen) { enabled && Host.cancelled() } catch { _ => fail vm.cancel_turn() }
-            if read is .None { fail vm.bad_character("the text is not valid base64") }
+            if read is .None { fail vm.web_error("the text is not valid base64") }
             vm.new_text(.Latin1(move bytes))?
         }
         ENCODE => {
@@ -99,11 +105,12 @@ fn web_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { S
             let bytes: Vec<u8> = Vec.with_capacity(n)
             for i in 0..n {
                 let u = vm.text(s).unit(i)
-                if u > 255 { fail vm.bad_character("btoa takes characters up to U+00FF only") }
+                if u > 255 { fail vm.web_error("btoa takes characters up to U+00FF only") }
                 bytes.push(u.to_u8())
             }
             vm.new_text(.Latin1(std.bytes.of_str(std.enc.base64_str(bytes, .Standard))))?
         }
+        CLONE => vm.structured_clone(arg, vm.arg(c, 1))?
         NOW => {
             // The clock of a host can run backwards.
             let now = vm.host_now()? - vm.web_origin

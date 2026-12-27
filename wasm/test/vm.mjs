@@ -724,6 +724,35 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         await broken(() => next.deferred(next.global), { name: 'TypeError', message: /did not make this promise/ });
     },
 
+    async 'vm: structuredClone copies a graph, not a tree'() {
+        same(new Vm().eval('typeof structuredClone'), 'undefined');
+        const vm = new Vm({ webGlobals: true });
+        vm.eval(`const a = [,1,,], bytes = new Uint8Array([4,5,6]), rx = /x/gi;
+            rx.lastIndex = 3;
+            const obj = { a, bytes, rx, view: new DataView(bytes.buffer,1), map:new Map([[a,new Set([a])]]),
+                e:new TypeError('bad',{cause:a}), get z(){ return a }, [Symbol()]:1 };
+            obj.self = obj; const b = structuredClone(obj); bytes[1]=8`);
+        const { vm: next } = Vm.load(vm.save(), { webGlobals: true });
+        same(next.eval(`[b.self===b,b!==obj,b.a!==a,b.a.length,0 in b.a,b.a[1],2 in b.a,b.z===b.a,
+            b.bytes.buffer===b.view.buffer,b.view.getUint8(0),b.map.get(b.a).has(b.a),
+            b.e instanceof TypeError,b.e.message,b.e.cause===b.a,b.rx,b.rx.lastIndex].join()`),
+            'true,true,true,3,false,1,false,true,true,5,true,true,bad,true,/x/gi,0');
+        same(next.eval(`structuredClone([new Date(123),Object(1),Object(true),Object('s'),Object(7n),-0,undefined])
+            .map(x=>Object.is(x,-0)?'-0':x?.valueOf()).join()`), '123,1,true,s,7,-0,');
+        same(next.eval(`[()=>1, Symbol(), Promise.resolve(), new WeakMap(), new Proxy({},{})].map(x=>{
+            try { structuredClone(x) } catch(e) { return e instanceof DOMException && e.name==='DataCloneError' && e.code===25 }
+        }).every(Boolean)`), true);
+        same(next.eval(`try { structuredClone(0,{transfer:[]}) } catch(e) { e.name }`), 'TypeError');
+        same(next.eval(`class NotFound extends TypeError {}
+            let reads = 0;
+            const renamed = Object.defineProperty(new Error(), 'name', {get(){reads++;return 'RangeError'}});
+            const other = Object.assign(new TypeError(), {name:'NotFound'});
+            const dom = structuredClone(new DOMException('late','AbortError'));
+            [structuredClone(new NotFound()) instanceof TypeError, structuredClone(renamed) instanceof RangeError,
+             reads, structuredClone(other).constructor === Error, dom instanceof DOMException, dom.name, dom.message, dom.code].join()`),
+            'true,true,1,true,true,AbortError,late,20');
+    },
+
     async 'vm: the web globals are there on request'() {
         const plain = new Vm().eval('[typeof queueMicrotask, typeof atob, typeof btoa, typeof performance, typeof DOMException].join()');
         same(plain, 'undefined,undefined,undefined,undefined,undefined');
