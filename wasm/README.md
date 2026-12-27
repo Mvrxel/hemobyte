@@ -6,7 +6,7 @@
 npm install hemobyte
 ```
 
-Both WebAssembly modules come with the package. Save this as `price.mjs` and run `node price.mjs`. The script can look up one price. The host keeps the rest of the catalog.
+All three WebAssembly modules come with the package. Save this as `price.mjs` and run `node price.mjs`. The script can look up one price. The host keeps the rest of the catalog.
 
 ```js
 import { Sandbox, ScriptError, ToolError } from 'hemobyte';
@@ -398,18 +398,23 @@ refs.summary.call(undefined, 'a.txt', 80);
 
 A `Vm` has a WebAssembly instance of its own, 1.2 MB of memory. It has no time limit, tools, checkpoints or repair hints.
 
-**To load the modules yourself**, import `hemobyte/core`. It has the same classes and reads no files. The package exports `hemobyte/hemobyte.wasm` and `hemobyte/intl.wasm`. In a single-file executable of Bun, for example:
+**To load the modules yourself**, import `hemobyte/core`. It has the same classes and reads no files. Give `Vm`, `Vm.load` and `Sandbox` the modules of the same build. Both loaders must return a compiled module synchronously, while the script waits. In a single-file executable of Bun, for example:
 
 ```js
 import { readFileSync } from 'node:fs';
 import engine from 'hemobyte/hemobyte.wasm' with { type: 'file' };
+import more from 'hemobyte/extras.wasm' with { type: 'file' };
 import tables from 'hemobyte/intl.wasm' with { type: 'file' };
 import { Vm } from 'hemobyte/core';
 
 const load = file => new WebAssembly.Module(readFileSync(file));
-let second;
-const vm = new Vm({ module: load(engine), intl: () => second ??= load(tables) });
+let extras, intl;
+const vm = new Vm({ module: load(engine), extras: () => extras ??= load(more), intl: () => intl ??= load(tables) });
 ```
+
+**`extras.wasm` starts on first use.** It handles saving and loading states, type syntax, classes, decorators, generators, BigInt, typed arrays, ShadowRealm and parts of module loading and regular expressions. It works without `intl.wasm`. Restoring a state made with the full Intl image needs both. A build that is not split needs neither loader.
+
+If loading fails while a run pauses, the error still has its checkpoint, subject to the usual limit and `store` rules, but no `state`. If loading fails before `resume`, no tool runs. A failed load before `Vm.save` leaves the VM usable.
 
 ## Names from browsers and Node
 
@@ -425,13 +430,11 @@ const vm = new Vm({ module: load(engine), intl: () => second ??= load(tables) })
 |---|---:|---:|
 | memory of one WebAssembly instance | 1.2 MB | 10.6 MB |
 | first run of a Node process, with loading | 29 ms | 55 ms |
-| download, with gzip | 1.3 MB | 3.6 MB |
+| download, with gzip | 1.4 MB | 3.7 MB |
 
-`npm install` always gets both modules, but Node reads `intl.wasm` only when a script needs it. V8 then keeps a copy of the module, which takes another 10 MB once per process. **The first use counts against the `timeoutMs` of its run.**
+Node opens the files at the start, but reads `extras.wasm` and `intl.wasm` only on first use. V8 keeps a copy of each compiled module once per process. **The first use counts against the `timeoutMs` of its run.**
 
-**In Node, a missing `intl.wasm` throws from `new Sandbox`**, before any script runs. If the module cannot start later, for example because the process has no memory left, the run rejects with an `Error` whose `cause` says why. The script cannot catch it. Other runs in the same WebAssembly instance fail too, and the next run gets a new instance.
-
-With your own build, pass both modules: `new Sandbox({ module, intl: () => second })`. A `module` that is not split needs no `intl`.
+**In Node, a missing file throws from `new Sandbox`**, before any script runs. If a module cannot start in the middle of a script, the run rejects with an `Error` whose `cause` says why. The script cannot catch it. Other runs in the same WebAssembly instance fail too, and the next run gets a new instance. There is no in-memory checkpoint after such a failure. Use a durable `store` for writes and never repeat them blindly.
 
 ### Without Intl
 
@@ -439,16 +442,17 @@ With your own build, pass both modules: `new Sandbox({ module, intl: () => secon
 
 ```js
 import engine from 'hemobyte/hemobyte.wasm';
+import extras from 'hemobyte/extras.wasm';
 import { Sandbox } from 'hemobyte/core';
 
-const sandbox = new Sandbox({ module: engine, intl: false });
+const sandbox = new Sandbox({ module: engine, extras: () => extras, intl: false });
 ```
 
 ## In a Worker
 
 **Set `steps`.** The clock of a deployed Worker stands still while code runs, so `timeoutMs` cannot end a loop there. It still ends a script that waits. The local runtime takes about 7 ms per million steps on our machine. Keep the limit well below the [CPU time](https://developers.cloudflare.com/workers/platform/limits/) of your plan, because Cloudflare ends the whole request there.
 
-An isolate has 128 MB for everything. The engine takes about 1.2 MB of it, and with `Intl` 11 MB. V8 also keeps both modules from the start, 13 MB, whether a script uses `Intl` or not. Memory that a WebAssembly instance took never goes back to the system. The sandbox therefore starts a new instance when an idle one has more than `keepBytes`, by default 64 MiB. Lower that and `memoryBytes` if you need the room yourself.
+An isolate has 128 MB for everything. The engine takes about 1.2 MB of it, and with `Intl` 11 MB. V8 also keeps all three compiled modules from the start, whether a script uses them or not. Memory that a WebAssembly instance took never goes back to the system. The sandbox therefore starts a new instance when an idle one has more than `keepBytes`, by default 64 MiB. Lower that and `memoryBytes` if you need the room yourself.
 
 **On the Free plan, warm the sandbox up outside of `fetch`.** A request has [10 ms of CPU time](https://developers.cloudflare.com/workers/platform/limits/#cpu-time) there, and Cloudflare only tolerates it if a Worker goes over that now and then. The first run of an isolate takes 20 ms, because V8 compiles the engine as it goes. The first use of `Intl` takes another 14 ms, although `intl.wasm` is compiled already. Code outside of `fetch` has one second instead:
 
@@ -461,7 +465,7 @@ Cloudflare allows no timers and no network calls out there. This script needs ne
 
 After this, the first run in a request took 2.5 ms, and the first price in German 5 ms. We measured all of this in Cloudflare's local runtime, not in a deployed Worker.
 
-Your upload contains both modules, 12.8 MB together, or 3.3 MB [without Intl](#without-intl). Cloudflare allows 64 MiB on every plan, measured before compression.
+Your upload contains three modules, 13.3 MB together, or 3.9 MB [without Intl](#without-intl). Cloudflare allows 64 MiB on every plan, measured before compression.
 
 ## What is missing
 
@@ -482,7 +486,8 @@ There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give th
 | 300,000 turns of a loop | 4.3 ms | 12.7 ms |
 | first run of a process, with loading | 31 ms | 26 ms |
 | memory of a run that waits for a tool | 148 KiB | 90 KiB |
-| engine, with gzip | 1.3 MB | 0.2 MB |
+| engine, with gzip | 1.15 MB | 0.2 MB |
+| `extras.wasm`, with gzip | 0.3 MB | |
 | `intl.wasm`, with gzip | 2.3 MB | |
 
 ## Build and test
