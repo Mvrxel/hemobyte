@@ -21,6 +21,18 @@ test('typed comparator sort fits the default memory limit', async () => {
     assert.equal(await box.run('return new Uint8Array(1350000).sort((a,b)=>a-b).length'), 1_350_000);
 });
 
+test('a stopped argument decode releases the earlier byte argument before retry', () => {
+    let stop = false;
+    const vm = new hemobyte.Vm({ memoryBytes: 4_000_000, interrupt: () => stop });
+    try {
+        const f = vm.eval('bytes => bytes.byteLength'), data = new Uint8Array(2_100_000);
+        stop = true;
+        assert.throws(() => f.call(null, data, 1n << 8000n), /interrupted/);
+        stop = false;
+        assert.equal(f.call(null, data, 1n << 8000n), data.length);
+    } finally { vm.free(); }
+});
+
 test('narrow BigInt results fit without scratch for a full-width result', () => {
     const memoryBytes = 8_000_000, vm = new hemobyte.Vm({ memoryBytes });
     try {
@@ -36,6 +48,32 @@ test('narrow BigInt results fit without scratch for a full-width result', () => 
             assert.equal(vm.eval(`${name} % 3n`), n % 3n);
             assert.equal(vm.eval(`${name} & 255n`), n & 255n);
             assert.equal(vm.eval(`${name} >> 899999n`), n >> 899999n);
+        }
+    } finally { vm.free(); }
+});
+
+test('BigInt scratch fits the live buffers, not a multiple of the widest operand', () => {
+    const memoryBytes = 4_000_000, vm = new hemobyte.Vm({ memoryBytes });
+    try {
+        vm.eval(`let fill; const x = -((1n << 900000n) - 1n), a = (1n << 131072n) - 1n,
+            b = a - 12n, c = 1n << 65536n, s = '9'.repeat(39452), opposite = -x`);
+        const fill = vm.eval('n => { fill = n ? new ArrayBuffer(n) : null }');
+        // Compile before filling. Consume the result in the guest so the host
+        // wire does not add decimal formatting to the operation under test.
+        for (const [free, expressions] of [
+            [8_000, ['x < a', 'Number(x) < 0', 'x >> 899999n', 'x % 7n === 0n', 'x + opposite === 0n']],
+            [90_000, ['a / c', 'a % c', 'a.toString(16)']],
+            [120_000, ['x + a', 'x - a', 'x | a', 'x ^ a', '~x', '-x', 'x << 1n',
+                'BigInt.asIntN(65,x)', 'BigInt.asUintN(65,x)', 'a * b', 'BigInt(s)']],
+            [160_000, ['a ** 2n', 'a.toString(10)']],
+            [200_000, ['(x & ((1n << 65n) - 1n)) === 1n', 'a.toString(3)']],
+        ]) for (const expr of expressions) {
+            const run = vm.eval(`() => !!(${expr})`);
+            fill.call(null, memoryBytes - vm.collect() - free);
+            vm.collect();
+            assert.equal(run.call(), true, expr);
+            fill.call(null, 0);
+            run.free();
         }
     } finally { vm.free(); }
 });
@@ -231,7 +269,11 @@ test('a BigInt operation needs room for scratch even if its result is discarded'
     const vm = new hemobyte.Vm({ memoryBytes: 1048576, intl: false });
     try {
         vm.eval('const x = (1n << 490000n) - 1n');
-        assert.throws(() => vm.eval('!!(x*x)'), /out of memory/);
+        const square = vm.eval('() => !!(x*x)');
+        assert.equal(square.call(), true);
+        // Enough for the 122,504-byte result, not for the live split products.
+        vm.eval(`const fill = new ArrayBuffer(${1048576 - vm.collect() - 250_000})`);
+        assert.throws(() => square.call(), /out of memory/);
         assert.equal(vm.eval('x > 0n'), true);
     } finally { vm.free(); }
 });
@@ -249,6 +291,13 @@ test('BigInt split products, quotients and radix blocks agree with Node', () => 
     }
     try {
         const product = vm.eval('(a,b) => a*b'), div = vm.eval('(a,b) => a/b'), rem = vm.eval('(a,b) => a%b');
+        // A negative shift can round into a new high limb. The two adjacent
+        // results have the same width when shifted one more bit.
+        const shift = vm.eval('x => x >> 64n');
+        for (const tail of [-1n, 0n, 1n, 1n << 63n]) {
+            const x = -(1n << 24576n) + (1n << 64n) + tail;
+            assert.equal(shift.call(undefined, x), x >> 64n);
+        }
         for (const words of [383, 384, 385, 767, 768, 769, 1535, 1536, 1537]) {
             const a = random(words), mask = (1n << BigInt(64 * words)) - 1n;
             for (const b of [random(words), -mask, mask + 1n]) {

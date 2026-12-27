@@ -139,7 +139,7 @@ pub fn Vm.loose_eq(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fai
         if y.is_obj() { y = vm.to_primitive(y, 0u8)?; continue }
         if x.is_big() && y.is_str() { match vm.text_to_big(y)? { .Some(n) => { y = n; continue }, .None => return false } }
         if x.is_str() && y.is_big() { match vm.text_to_big(x)? { .Some(n) => { x = n; continue }, .None => return false } }
-        if x.is_big() || y.is_big() { return (x.is_num() || y.is_num()) && vm.numeric_order(x, y) is .Some(.Equal) }
+        if x.is_big() || y.is_big() { return (x.is_num() || y.is_num()) && vm.numeric_order(x, y)? is .Some(.Equal) }
         if x.is_num() && y.is_str() { return x.as_num() == vm.to_number(y)? }
         if x.is_str() && y.is_num() { return vm.to_number(x)? == y.as_num() }
         return false
@@ -301,7 +301,7 @@ fn Heap.big_compare_steps(h: Heap, a: Value, b: Value) -> u64 {
 fn Vm.ordered(mut vm: Vm, x: Value, y: Option<Value>, or_equal: bool) -> bool needs { hb.Host } fails { Stop } {
     let .Some(v) = y else { return false }
     if x.is_long() && v.is_long() { vm.poll_steps(vm.heap.big_compare_steps(x, v))? }
-    match vm.numeric_order(x, v) { .Some(.Less) => true, .Some(.Equal) => or_equal, _ => false }
+    match vm.numeric_order(x, v)? { .Some(.Less) => true, .Some(.Equal) => or_equal, _ => false }
 }
 fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { hb.Host } fails { Stop } {
     if a.is_str() && b.is_str() { return vm.join(a, b)? }
@@ -391,9 +391,13 @@ fn Vm.unary(mut vm: Vm, op: Op, v: Value, step: i32) -> Value needs { hb.Host } 
     if op == .Inc { return vm.big_arithmetic(.Add, x, Value.of_tiny(step.to_i64()))? }
     // std.bigint decides about the size of a long one as QuickJS does for these two.
     if !x.is_long() { return if op == .Neg { vm.big_arithmetic(.Sub, ZERO_BIG, x)? } else { vm.big_arithmetic(.Xor, x, Value.of_tiny(-1i64))? } }
-    vm.big_scratch(vm.heap.big_words(x) * 32)?
-    let r = if op == .Neg { try big_neg(vm.heap.bigs[x.id().to_u64()]) } else { try big_not(vm.heap.bigs[x.id().to_u64()]) }
-    match r { .Ok(n) => vm.new_big(n.clone())?, .Err(e) => { fail vm.error(.Range, e.message()) } }
+    // One magnitude, plus a possible carry for ~. Transfer it instead of cloning it.
+    let bytes = vm.heap.big_words(x) * 8
+    vm.big_scratch(if op == .Neg { byte_buffer(bytes) } else { big_buffer(bytes + 8) })?
+    let r = try {
+        if op == .Neg { big_neg(vm.heap.bigs[x.id().to_u64()])? } else { big_not(vm.heap.bigs[x.id().to_u64()])? }
+    } catch { e => fail vm.error(.Range, e.message()) }
+    vm.new_big(move r)?
 }
 
 /// The number that a number or short string converts to. Nothing else converts without a look at what it is.
@@ -447,16 +451,20 @@ fn Vm.big_arithmetic(mut vm: Vm, op: Op, x: Value, y: Value) -> Value needs { hb
     let enabled = vm.limits.interruptible
     vm.heap.checked_result(op, x, y) { enabled && Host.cancelled() } catch { Full {} => fail vm.full(), e => fail vm.big_failure(e) }
 }
-priv fn Heap.compare_number(h: Heap, x: Value, n: f64) -> Option<std.Ordering> {
-    if x.is_long() { big_cmp_num(h.bigs[x.id().to_u64()], n) } else { big_cmp_num(h.big(x), n) }
+priv fn Vm.compare_number(mut vm: Vm, x: Value, n: f64) -> Option<std.Ordering> fails { Stop } {
+    if x.is_long() {
+        if !vm.heap.fits(number_scratch(n)) && vm.heap.bigs[x.id().to_u64()].to_f64() == n { fail vm.full() }
+        return big_cmp_num(vm.heap.bigs[x.id().to_u64()], n)
+    }
+    big_cmp_num(vm.heap.big(x), n)
 }
 /// The order of two numeric values, .None when one is NaN.
-fn Vm.numeric_order(vm: Vm, x: Value, y: Value) -> Option<std.Ordering> {
+fn Vm.numeric_order(mut vm: Vm, x: Value, y: Value) -> Option<std.Ordering> fails { Stop } {
     if x.is_big() && y.is_big() { return .Some(vm.heap.big_order(x, y)) }
     // A Number holds each tiny one.
-    if x.is_big() && !x.is_tiny() { return vm.heap.compare_number(x, y.as_num()) }
+    if x.is_big() && !x.is_tiny() { return vm.compare_number(x, y.as_num())? }
     if y.is_big() && !y.is_tiny() {
-        return match vm.heap.compare_number(y, x.as_num()) { .Some(.Less) => .Some(.Greater), .Some(.Greater) => .Some(.Less), o => o }
+        return match vm.compare_number(y, x.as_num())? { .Some(.Less) => .Some(.Greater), .Some(.Greater) => .Some(.Less), o => o }
     }
     let p = if x.is_big() { x.tiny().to_f64() } else { x.as_num() }
     let q = if y.is_big() { y.tiny().to_f64() } else { y.as_num() }
