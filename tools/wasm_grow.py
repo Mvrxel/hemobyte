@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 
@@ -148,35 +149,46 @@ def direct_cow(ir):
         store, retain = m.groups()
         return m[0].replace(store + retain, retain + store)
 
-    # Keep the interpreter loop's code generation, including the typed
-    # array store inlined into it. Changing the cold copies here also
-    # slows down dispatch on paths that never copy a buffer.
-    hot = list(re.finditer(r'^define .*@blood\$hb_hb\.(?:window|Heap\.loop_store)\$[\s\S]*?^}', ir, re.M))
-    kept = 0
+    # Count the symbols independently of indentation and line breaks. A
+    # definition missed by the strict body matcher must never be renamed.
+    result, bodies = COW_BODY.subn(publish, ir)
+    if bodies != len(re.findall(r'\bdefine\s+[^@]*@__blood_buf_cow', ir)):
+        raise ValueError('unexpected Blood buffer copy helper')
 
     def write(m):
-        nonlocal kept
-        if any(fn.start() < m.start() < fn.end() for fn in hot):
-            kept += 1
-            return m[0]
         prefix, op, index, vec, _, _, _, call, args = m.groups()
         return prefix + f'  %{op}c_{index}cd = {call}{vec}{args}'
 
-    result, writes = COW_WRITE.subn(write, ir)
-    result, bodies = COW_BODY.subn(publish, result)
-    if bodies != len(re.findall(r'^define .*@__blood_buf_cow', ir, re.M)):
-        raise ValueError('unexpected Blood buffer copy helper')
-    # All other callers still use private temporaries. Each occurs only in
-    # its alloca, two stores, the call and the load, so moving the store in
-    # the helper is invisible to them too.
-    calls = len(re.findall(r'\bcall\b.*@__blood_buf_cow', ir))
-    temp = r'%(?:bcc|boc|bslc|btc|stbc|cwc)_\d+_?ct\b'
-    others = len(re.findall(r'call ptr @__blood_buf_cow_t_Buf_\w+\(ptr nonnull ' + temp, ir))
-    direct = r'%b[fs]c_\d+ct\b'
-    slot = ' = alloca { ptr, i64, i64 }, align 8'
-    if (writes + others != calls or len(re.findall(temp, ir)) != 5 * others or
-            len(re.findall(temp + slot, ir)) != others or len(re.findall(direct, result)) != writes + 4 * kept or
-            len(re.findall(direct + slot, result)) != writes):
+    calls = 0
+
+    def caller(m):
+        nonlocal calls
+        fn = m[0]
+        if '@__blood_buf_cow' not in fn:
+            return fn
+        # Each temporary is local to one function. It occurs only in its
+        # alloca, two stores, the call and the load, so moving the store in
+        # the helper is invisible even at sites we leave alone.
+        temp = r'%(?:b[fs]c|bcc|boc|bslc|btc|stbc|cwc)_\d+_?ct\b'
+        slots = re.findall('(' + temp + r') = alloca { ptr, i64, i64 }, align 8', fn)
+        args = re.findall(r'call ptr @__blood_buf_cow_t_Buf_\w+\(ptr nonnull (' + temp + ')', fn)
+        names = set(slots)
+        if (len(slots) != len(names) or Counter(args) != Counter(slots) or
+                Counter(re.findall(temp, fn)) != Counter(slots * 5)):
+            raise ValueError('unexpected Blood buffer copy site')
+        calls += len(args)
+        changed, writes = COW_WRITE.subn(write, fn)
+        if writes != sum(name.startswith(('%bfc_', '%bsc_')) for name in slots):
+            raise ValueError('unexpected Blood buffer copy site')
+        # Keep the interpreter loop and its inlined typed array store fast
+        # even on paths that never copy a buffer.
+        if re.match(r'define .*@blood\$hb_hb\.(?:window|Heap\.loop_store)\$', fn):
+            return fn
+        return changed
+
+    result = re.sub(r'^define .*?^}', caller, result, flags=re.M | re.S)
+    declarations = len(re.findall(r'\bdeclare\s+[^@]*@__blood_buf_cow', ir))
+    if bodies + declarations + calls != ir.count('@__blood_buf_cow'):
         raise ValueError('unexpected Blood buffer copy site')
     # Rename the comdats too. A stale, unverified helper must not link.
     return re.sub(r'([@$])__blood_buf_cow_t_Buf_', r'\1bytes_cow_', result)
