@@ -1,5 +1,83 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import * as hemobyte from 'hemobyte';
+import { Sandbox, Vm } from 'hemobyte/core';
 import { cases } from './cases.mjs';
 
 for (const [name, run] of Object.entries(cases(hemobyte))) test(name, run);
+
+function modules(calls) {
+    const read = name => new WebAssembly.Module(readFileSync(new URL(import.meta.resolve(`hemobyte/${name}.wasm`))));
+    const late = name => () => { calls.push(name); return read(name) };
+    return { module: read('hemobyte'), extras: late('extras'), intl: late('intl') };
+}
+
+test('each extra works on first use without Intl', () => {
+    const calls = [], options = modules(calls);
+    assert.throws(() => new Vm({ ...options, extras: undefined }), /needs the option extras/);
+    for (const [script, value, typescript = false] of [
+        ['new Uint8Array([42])[0]', 42],
+        ['const n: number = 42; n', 42, true],
+        ['new ShadowRealm().evaluate("6 * 7")', 42],
+        ['Number(6n * 7n)', 42],
+        ['class C { #x = 42; read() { return this.#x } }; new C().read()', 42],
+        ['@((C) => { C.x = 42 }) class C {}; C.x', 42],
+        ['(function* () { yield 42 })().next().value', 42],
+        ['/[[a-z]&&[x]]/v.test("x")', true],
+        ['import("missing").catch(() => { globalThis.result = 42 })', 42],
+    ]) {
+        const vm = new Vm({ ...options, typescript });
+        assert.deepEqual(calls, []);
+        const answer = vm.eval(script);
+        while (vm.runJobs()) {}
+        assert.equal(answer?.type === 'promise' ? vm.global.get('result') : answer, value, script);
+        assert.deepEqual(calls.splice(0), ['extras'], script);
+        vm.free();
+    }
+    const limited = new Vm({ ...options, intl: false, steps: 1000 });
+    assert.throws(() => limited.eval('new Uint8Array(500000).map(x => x + 1)'), hemobyte.StopError);
+    assert.equal(limited.eval('Number(42n)'), 42);
+    assert.deepEqual(calls, ['extras']);
+});
+
+test('each VM has its own tables and can load the two parts in either order', async () => {
+    const calls = [], options = modules(calls);
+    const box = new Sandbox(options);
+    assert.equal(await box.run('return await find(42)', { tools: { find: x => x } }), 42);
+    const plain = new Vm(options);
+    assert.equal(plain.eval('new WeakRef({ x: 42 }).deref().x'), 42);
+    assert.equal(plain.eval('Iterator.zip([[4], [2]]).next().value.join("")'), '42');
+    assert.deepEqual(calls, []);
+    const a = new Vm(options), b = new Vm(options);
+    const number = vm => assert.equal(vm.eval('Number(42n)'), 42);
+    const format = vm => assert.equal(vm.eval('(1.5).toLocaleString("de")'), '1,5');
+    number(a); format(b); format(a); number(b);
+    format(a); number(b);
+    assert.deepEqual(calls, ['extras', 'intl', 'intl', 'extras']);
+});
+
+test('only a state made from the full image needs both parts', async () => {
+    for (const full of [false, true]) {
+        const calls = [], options = modules(calls);
+        const code = (full ? 'Intl.getCanonicalLocales(); ' : '') + 'return await ask()';
+        const ask = () => { throw new hemobyte.Pause() };
+        const { state, checkpoint } = await new Sandbox(options).run(code, { tools: { ask } }).catch(error => error);
+        assert.deepEqual(calls.splice(0), full ? ['intl', 'extras'] : ['extras']);
+        assert.equal(await new Sandbox(options).resume(state, { checkpoint, tools: { ask: () => 42 } }), 42);
+        assert.deepEqual(calls, full ? ['extras', 'intl'] : ['extras']);
+    }
+});
+
+test('save and load an ordinary VM in different processes without Intl', () => {
+    const calls = [], vm = new Vm(modules(calls));
+    vm.eval('globalThis.x = 41');
+    const input = vm.save();
+    assert.deepEqual(calls, ['extras']);
+    const child = `import { Vm } from 'hemobyte'; import { readFileSync } from 'node:fs';
+        const { vm } = Vm.load(readFileSync(0), { intl: () => { throw Error('unexpected Intl') } });
+        console.log(vm.eval('++x'));`;
+    const cwd = new URL('..', import.meta.url);
+    assert.equal(execFileSync(process.execPath, ['--input-type=module', '-e', child], { cwd, input, encoding: 'utf8' }), '42\n');
+});

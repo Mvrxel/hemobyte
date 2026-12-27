@@ -117,10 +117,10 @@ if (mode === 'first') {
     add('first run of a process, ms', ...both(name => median(Array.from({ length: 15 }, () => child('first', name)))), 1);
     add('waiting run, KiB', ...both(name => median(Array.from({ length: 5 }, () => child('memory', name))) / 1024));
     const require = createRequire(import.meta.url);
-    const [engine, intl, quickjs] = [...['hemobyte', 'intl'].map(name => fileURLToPath(new URL(`../${name}.wasm`, import.meta.url))), require.resolve('@jitl/quickjs-wasmfile-release-sync/wasm')].map(file => readFileSync(file));
+    const [engine, extras, intl, quickjs] = [...['hemobyte', 'extras', 'intl'].map(name => fileURLToPath(new URL(`../${name}.wasm`, import.meta.url))), require.resolve('@jitl/quickjs-wasmfile-release-sync/wasm')].map(file => readFileSync(file));
     for (const [what, size] of [['', file => file.length], [' with gzip', file => gzipSync(file, { level: 9 }).length]]) {
         add(`engine${what}, kB`, size(engine) / 1000, size(quickjs) / 1000);
-        add(`engine and intl.wasm${what}, kB`, (size(engine) + size(intl)) / 1000, size(quickjs) / 1000);
+        add(`all modules${what}, kB`, (size(engine) + size(extras) + size(intl)) / 1000, size(quickjs) / 1000);
     }
     console.table(table);
 }

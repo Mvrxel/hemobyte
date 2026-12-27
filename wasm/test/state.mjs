@@ -22,6 +22,33 @@ export function stateCases({ Pause, Sandbox, ScriptError, ToolError }) {
         return { by, log, total: rows.get(1).total, count: count.next(10).value, word: words.exec('one two')[1], lucky, next: Math.random(), start, end: Date.now() - start }`;
 
     return {
+    async 'a failed load on pause leaves the checkpoint and the instance usable'() {
+        let writes = 0, loads = 0;
+        const box = new Sandbox({ extras: () => { loads++; throw new Error('no room') } });
+        const code = 'await pay(10); return await ask()', pay = () => ++writes;
+        const error = await box.run(code, { tools: { pay, ask: pause } }).catch(error => error);
+        same([error.code, !!error.state, !!error.checkpoint, writes, loads], ['paused', false, true, 1, 1]);
+        same(await box.run(code, { checkpoint: error.checkpoint, tools: { pay, ask: () => 42 } }), 42);
+        same([writes, loads], [1, 1]);
+    },
+
+    async 'a missing module stops resume before any tool and leaves other runs alone'() {
+        for (const name of ['extras', 'intl']) {
+            const code = (name === 'intl' ? 'Intl.getCanonicalLocales(); ' : '') + 'return await ask()';
+            const { state, checkpoint } = await stop(new Sandbox().run(code, { tools: { ask: pause } }));
+            const box = new Sandbox({ [name]: () => { throw new Error('no room') } });
+            const gate = Promise.withResolvers(), waiting = box.run('return await wait()', { tools: { wait: () => gate.promise } });
+            let calls = 0;
+            try {
+                await fails(box.resume(state, { checkpoint, tools: { ask: () => ++calls } }),
+                    { name: 'Error', message: `${name}.wasm could not be loaded`, cause: { message: 'no room' } });
+            } finally {
+                gate.resolve(42);
+            }
+            same([await waiting, calls], [42, 0]);
+        }
+    },
+
     async 'a paused run goes on in the middle, and ends like one that never paused'() {
         const input = { ids: [1, 2, 3] };
         const tools = (calls, agree) => ({ price: id => { calls.push(id); return sleep(1, id * 100) }, agree: async question => { calls.push(question); return agree(question) } });

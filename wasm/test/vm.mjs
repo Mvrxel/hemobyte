@@ -211,6 +211,18 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same([cause.message, cause.cause.message], ['intl.wasm could not be loaded', 'nothing needs it']);
     },
 
+    async 'vm: a missing module prevents saving and loading but does not stop the VM'() {
+        const options = { extras: () => { throw new Error('no room') } };
+        const failure = { name: 'Error', message: 'extras.wasm could not be loaded', cause: { message: 'no room' } };
+        const vm = new Vm(options);
+        vm.eval('globalThis.x = 41');
+        await broken(() => vm.save(), failure);
+        same(vm.eval('++x'), 42);
+        const saved = new Vm().save();
+        await broken(() => Vm.load(saved, options), failure);
+        same(vm.eval('x'), 42);
+    },
+
     async 'vm: a saved VM goes on in another one'() {
         const lines = [], log = line => lines.push(line);
         const vm = new Vm({ seed: 3, now: () => 5000, webGlobals: true, log }), calls = [];
