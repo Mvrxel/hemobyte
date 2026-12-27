@@ -26,6 +26,9 @@ test('each extra works on first use without Intl', () => {
         ['@((C) => { C.x = 42 }) class C {}; C.x', 42],
         ['(function* () { yield 42 })().next().value', 42],
         ['/[[a-z]&&[x]]/v.test("x")', true],
+        [String.raw`/\p{Script=Greek}/u.test("α")`, true],
+        [String.raw`/\p{scx=Latn}/u.test("A")`, true],
+        [String.raw`/\p{Emoji}/u.test("🚲")`, true],
         ['"ﬃ".normalize("NFKD")', 'ffi'],
         ['"Å".normalize("NFC")', 'Å'],
         ['import("missing").catch(() => { globalThis.result = 42 })', 42],
@@ -49,6 +52,8 @@ test('unchanged text, Latin accents and ordinary collation do not need extras', 
     assert.equal(vm.eval('"éřệ".normalize("NFD")'), 'éřệ'.normalize('NFD'));
     assert.equal(vm.eval('"ﬃ".normalize("NFD")'), 'ﬃ');
     assert.equal(vm.eval('"ά가🚲日".normalize()'), 'ά가🚲日');
+    assert.equal(vm.eval(String.raw`/\p{Script=Latin}\p{M}\p{N}\p{L}/u.test("a\u03012é")`), true);
+    assert.equal(vm.eval(String.raw`/\p{sc=Latn}\p{Soft_Dotted}/u.test("Ai")`), true);
     assert.deepEqual(calls, []);
     assert.equal(vm.eval('new Intl.Collator("fr").compare("é", "e\\u0301")'), 0);
     assert.equal(vm.eval('new Intl.NumberFormat("en").format(1234)'), '1,234');

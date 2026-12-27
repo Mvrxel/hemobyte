@@ -283,16 +283,28 @@ def main():
                     sets.append(edges(each))
                 cells.append(sets.index(edges(each)) * 2 + 1)
         starts.append(len(cells))
-    data, offsets = [], [0]
+    # Preserve set numbers, including references from other sets. A common set must not refer
+    # to a rare one, even when that would save a few bytes in the encoding.
+    categories, binary, scripts = lines
+    common = len(categories) + 3  # also Any, ASCII and Assigned
+    soft = len(categories) + BINARY.index('Soft_Dotted') + 3
+    latin = scripts.index('Latin Latn')
+    data, other, spans = [], [], []
     for i, points in enumerate(sets):
-        data += encode(points, sets[:i])
-        offsets.append(len(data))
+        keep = i < common or i in (soft, len(categories) + len(binary) + latin)
+        target = data if keep else other
+        at = len(target)
+        target += encode(points, sets[:min(i, common) if keep else i])
+        assert len(target) < 32768
+        spans.append((not keep) << 31 | at << 16 | len(target))
     for name, doc, group in zip(('CATEGORIES', 'BINARY', 'SCRIPTS'), ('General categories', 'Binary properties', 'Scripts'), lines):
         out.append(f'/// {doc}, one set for each line, with their aliases.\nconst UNICODE_{name}: str = "' + '\\n'.join(group) + '"\n')
     out.append('/// How many of each there are. The sets of UNICODE_SETS come in this order, then Script_Extensions, then those of strings.\n'
                + ''.join(f'const UNICODE_{name}_LEN: u64 = {len(group)}\n' for name, group in zip(('CATEGORIES', 'BINARY', 'SCRIPTS'), lines)))
+    out.append(f'/// The script Latin (Latn).\nconst UNICODE_LATIN: u64 = {latin}\n')
     out.append(table('UNICODE_SETS', 'Each set: a count, that many earlier sets, and the distances between its remaining edges, all as varints.', 'u8', data, '{}'))
-    out.append(table('UNICODE_SET_AT', 'Where each set starts in UNICODE_SETS.', 'u32', offsets, '{}'))
+    out.append(table('UNICODE_OTHER_SETS', 'Uncommon sets in the same encoding.', 'u8', other, '{}'))
+    out.append(table('UNICODE_SET_AT', 'Table (1 bit), start (15 bits) and end (16 bits) of each set.', 'u32', spans))
     out.append(f'/// Properties of strings, in the order of UNICODE_STRING_AT. RGI_Emoji is all of them.\nconst UNICODE_STRING_NAMES: str = "' + '\\n'.join(STRINGS) + '"\n')
     out.append(table('UNICODE_STRINGS', 'Rows of a length and that many positions: twice a character, or twice a set plus one.', 'u32', cells))
     out.append(table('UNICODE_STRING_AT', 'Where the rows of each property of strings start.', 'u32', starts, '{}'))
