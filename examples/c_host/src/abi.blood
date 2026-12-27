@@ -298,8 +298,17 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
 /// Short buffers report the required sizes without copying or consuming anything.
 @export("hb_next") pub fn next(handle: u64, mut name: [u8], mut data: [u8]) -> Event {
     let entry = 0u32
-    let event = lend(handle) { mut run, watch =>
-        if watch.stopped() { let _ = run.session.cancel() }
+    let event = provide { std.Unsafe } { provide { Callbacks } { lend(handle) { mut run, watch =>
+        if watch.stopped() || run.session.done() && Desk.stop(run.session.context) { let _ = run.session.cancel() }
+        else if run.session.active.is_some() && run.session.record[0].log.resumed {
+            match run.owner {
+                .Single(c) => { run.session.drain(c, watch); run.session.deliver(c, finish_once) }
+                .Prepared(id) => { let _ = borrow(id) { mut p =>
+                    run.session.drain(p.config, watch)
+                    run.session.deliver_prepared(p.config, mut p.image)
+                } }
+            }
+        }
         let .Some(msg) = run.session.messages.front() else {
             return Event { kind: if run.session.active.is_some() { Kind.Waiting } else { Kind.Closed } }
         }
@@ -314,7 +323,7 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
         }
         let _ = run.session.messages.pop_front()
         move e
-    }
+    } } }
     if entry != 0 { provide { std.Unsafe } { provide { Callbacks } {
         let _ = lend(handle) { mut run, _ => run.owner.pulled(mut run.session, entry) }
     } } }
@@ -336,7 +345,7 @@ priv fn put(mut to: [u8], text: str) {
     provide { std.Unsafe } { provide { Callbacks } { deliver(handle, call, .Fail, message, .None) } }
 }
 
-/// No tool got this call after all, so a later run may make it again. The script never gets an answer to it: end this run.
+/// No tool got this call. The next hb_next can use its place to send another.
 @export("hb_unsend") pub fn unsend(handle: u64, call: u32) -> bool {
     provide { std.Unsafe } { provide { Callbacks } { lend(handle) { mut run, _ => match run.owner {
         .Single(c) => run.session.unsend(c, call)
@@ -351,9 +360,11 @@ priv fn put(mut to: [u8], text: str) {
 
 priv fn deliver(handle: u64, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
     let accepted = lend(handle) { mut run, watch =>
-        if data.len() > run.session.json_bytes { return false }
+        let limit = run.session.json_bytes
+        if data.len() > limit && !(kind is .Fail) { return false }
         if watch.stopped() { let _ = run.session.cancel() }
-        run.owner.reply(mut run.session, watch, call, kind, data, epoch_ms)
+        let n = if data.len() > limit { message_end(data, limit) } else { data.len() }
+        run.owner.reply(mut run.session, watch, call, kind, data[0u64..n], epoch_ms)
     }
     accepted ?? false
 }

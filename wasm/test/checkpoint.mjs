@@ -32,6 +32,139 @@ function bank(createRuntime, { refund, ...options } = {}) {
 export function checkpointCases(hemobyte) {
     const { Sandbox, ScriptError, ToolError } = hemobyte, createRuntime = runs(hemobyte);
     return {
+    async 'approved calls at the pending limit go out in the same attempt'() {
+        for (const script of ['pay(1); pay(2); pay(3); return 7', 'return await Promise.race([pay(1), pay(2), pay(3)])']) {
+            const paid = [], pay = { approve: true, run: n => { paid.push(n); return sleep(1, n) } };
+            const { run } = createRuntime({ tools: { pay }, pendingCalls: 1 });
+            const first = await run(script);
+            const approve = first.pending.map(p => p.id);
+            same(approve.length, 3);
+            const result = await run(script, { checkpoint: first.checkpoint, approve });
+            same([result.status, paid], ['done', [1, 2, 3]], script);
+        }
+    },
+
+    async 'approved writes wait for room after the script ends'() {
+        const paid = [], pay = { approve: true, run: async n => paid.push(n) };
+        const { run } = createRuntime({ tools: { pay }, pendingCalls: 1 });
+        const script = 'pay(1); pay(2); return 7', first = await run(script);
+        const options = { checkpoint: first.checkpoint, approve: first.pending.map(p => p.id) };
+        for (const hook of ['before', 'store']) {
+            paid.length = 0;
+            const result = await run(script, { ...options, [hook]: () => sleep(5) });
+            same([result.status, result.value, paid], ['done', 7, [1, 2]], hook);
+        }
+        paid.length = 0;
+        const stop = new AbortController();
+        stop.abort();
+        const paused = await run(script, { ...options, approve: options.approve.slice(0, 1), suspend: stop.signal });
+        same([paused.status, paused.pending.map(p => p.args), paid], ['paused', [[2]], []]);
+        const late = await run(script, { ...options, before: () => new Promise(() => {}), timeoutMs: 30 });
+        same([late.error.code, late.pending, paid], ['timeout', [], []]);
+        same([(await run(script, { checkpoint: late.checkpoint })).value, paid], [7, [1, 2]]);
+    },
+
+    async 'an unawaited read frees room for an approved write'() {
+        const paid = [], pay = { approve: true, run: async n => paid.push(n) };
+        const read = { read: true, run: () => sleep(5, 1) };
+        const { run } = createRuntime({ tools: { read, pay }, pendingCalls: 1 });
+        const script = 'read(); pay(2); return 7', first = await run(script);
+        const options = { checkpoint: first.checkpoint, approve: first.pending.map(p => p.id) };
+        const result = await run(script, options);
+        same([result.status, result.value, paid], ['done', 7, [2]]);
+        paid.length = 0;
+        const slow = { read: true, run: () => new Promise(() => {}) };
+        const late = await run(script, { ...options, timeoutMs: 30, tools: { read: slow, pay } });
+        same([late.error.code, late.pending, paid], ['timeout', [], []]);
+        const stop = new AbortController();
+        const waiting = run(script, { ...options, suspend: stop.signal });
+        stop.abort();
+        const paused = await waiting;
+        same([paused.status, !!paused.checkpoint, !!paused.error.state, paid], ['paused', true, false, []]);
+        same([(await run(script, { checkpoint: late.checkpoint })).value, paid], [7, [2]]);
+    },
+
+    async 'a fixed read cannot take a write before a pause'() {
+        const paid = [], read = o => Object.keys(o)[0] === 'b';
+        const pay = { read, run: o => read(o) ? 'read' : `payment ${paid.push(o)}` };
+        const tools = { pay, gate: { approve: true, run: () => 1 } }, { run, box } = createRuntime({ tools });
+        const first = await run('await pay({a:1,b:2}); throw Error("oops")');
+        const source = 'const x = await pay({b:2,a:1}); await gate(); return [x, await pay({a:1,b:2})]';
+        const fixed = { checkpoint: first.checkpoint, tools: { ...tools, pay: { ...pay, read: true } } };
+        const next = await run(source, fixed);
+        same(next.error.code, 'different_write');
+        const paused = await run(source, { ...fixed, skip: next.error.made.map(m => m.id) });
+        const value = await box.resume(paused.error.state, { tools, checkpoint: paused.checkpoint, approve: paused.pending.map(p => p.id) });
+        same([value, paid.length], [['read', 'payment 1'], 1]);
+    },
+
+    async 'a refusal belongs to the write and not an equal read'() {
+        const paid = [], read = o => Object.keys(o)[0] === 'b';
+        const pay = { read, run: o => { if (read(o)) return 'read'; if (paid.push(o) === 1) throw Error('lost'); return 'paid' } };
+        const { run } = createRuntime({ tools: { pay } });
+        const first = await run('await pay({a:1,b:2})');
+        const next = await run('return await Promise.all([pay({b:2,a:1}), pay({a:1,b:2})].map(p => p.catch(e => e.message)))',
+            { checkpoint: first.checkpoint, answers: { [first.pending[0].id]: { error: 'denied' } } });
+        same([next.value, paid.length], [['read', 'denied'], 1]);
+    },
+
+    async 'an approval belongs to the write and not an equal read'() {
+        const read = o => Object.keys(o)[0] === 'b';
+        const pay = { read, approve: o => !read(o), run: o => read(o) ? 'read' : 'paid' };
+        const { run } = createRuntime({ tools: { pay } });
+        const first = await run('await pay({a:1,b:2})');
+        const next = await run('return [await pay({b:2,a:1}), await pay({a:1,b:2})]',
+            { checkpoint: first.checkpoint, approve: first.pending.map(p => p.id) });
+        same([next.status, next.value], ['done', ['read', 'paid']]);
+    },
+
+    async 'changing a write to a read leaves the made write to repeat'() {
+        const pay = { run: () => 1 }, { run } = createRuntime({ tools: { pay } });
+        const first = await run('await pay(); throw Error("oops")');
+        for (const approve of [false, () => false]) {
+            const next = await run('return await pay()', { checkpoint: first.checkpoint, tools: { pay: { ...pay, read: true, approve } } });
+            same(next.error?.code, 'different_write');
+        }
+    },
+
+    async 'a read marked per call cannot take the answer of an equal write'() {
+        const paid = [], reads = [], read = o => Object.keys(o)[0] === 'b';
+        const pay = { read, run: o => read(o) ? (reads.push(o), 'read') : `payment ${paid.push(o)}` };
+        const tools = { pay, gate: { approve: true, run: () => 1 } }, { run, box } = createRuntime({ tools });
+        const first = await run('await pay({a:1,b:2}); await pay({b:2,a:1}); throw Error("oops")');
+        const source = 'const x = await pay({b:2,a:1}); await gate(); return [x, await pay({a:1,b:2})]';
+        const missing = await run(source, { checkpoint: first.checkpoint });
+        same([missing.error.code, paid.length, reads.length], ['different_write', 1, 2]);
+        // With skip the script may wait at the gate before repeating the write.
+        const paused = await run(source, { checkpoint: first.checkpoint, skip: missing.error.made.map(m => m.id) });
+        const value = await box.resume(paused.error.state, { tools, checkpoint: paused.checkpoint, approve: paused.pending.map(p => p.id) });
+        same([value, paid.length, reads.length], [['read', 'payment 1'], 1, 3]);
+    },
+
+    async 'a held read marked per call leaves an equal write to repeat'() {
+        const read = o => Object.keys(o)[0] === 'b';
+        const { run } = createRuntime({ tools: { pay: { read, approve: read, run: () => 1 } } });
+        const first = await run('await Promise.all([pay({b:2,a:1}), pay({a:1,b:2})])');
+        const next = await run('return await pay({b:2,a:1})', { checkpoint: first.checkpoint, approve: first.pending.map(p => p.id) });
+        same(next.error?.code, 'different_write');
+    },
+
+    async 'a read value given to an attempt without calls expires'() {
+        const { run } = createRuntime({ tools: { get: { read: true, approve: true, run: () => 42 } } });
+        const script = 'return await get()', first = await run(script);
+        const next = await run('throw Error("no call")', { checkpoint: first.checkpoint, answers: { [first.pending[0].id]: { value: 5 } } });
+        const last = await run(script, { checkpoint: next.checkpoint });
+        same([last.status, last.pending.length], ['paused', 1]);
+    },
+
+    async 'the id distinguishes a read from a write on another branch'() {
+        const tools = { pay: { read: true, approve: true, run: () => 1 } }, { run, box } = createRuntime({ tools });
+        const { checkpoint } = await box.plan('return 0', { tools, now: 100 });
+        const script = 'return await pay(1)', read = await run(script, { checkpoint });
+        const write = await run(script, { checkpoint, tools: { pay: { approve: true, run: () => 1 } } });
+        same(read.pending[0].id !== write.pending[0].id, true);
+    },
+
     async 'a corrected script goes on without repeating a write'() {
         for (const later of [false, true]) {
             const { runtime, paid, reads } = bank(createRuntime, later ? { refund: async (pay, order) => (await sleep(1), pay(order)) } : {});

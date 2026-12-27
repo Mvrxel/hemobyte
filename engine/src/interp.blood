@@ -471,7 +471,7 @@ pub fn window(mut vm: Vm, mask: u64) -> u32 {
 
 /// Run until the frame above `floor` returns or suspends at Await, GeneratorStart or Yield. A generator that an instruction
 /// here steps suspends into that instruction's frame instead, and so does an async function that one here calls.
-fn Vm.run(mut vm: Vm, floor: u64) -> Value needs { hb.Host } fails { Stop } {
+fn Vm.run(mut vm: Vm, floor: u64, move again: bool = false) -> Value needs { hb.Host } fails { Stop } {
     if vm.depth >= vm.limits.native_depth {
         vm.frames.truncate(floor)
         fail vm.too_deep()
@@ -479,14 +479,16 @@ fn Vm.run(mut vm: Vm, floor: u64) -> Value needs { hb.Host } fails { Stop } {
     vm.depth += 1u32
     let mark = vm.roots.len()
     loop {
-        match try vm.drive() {
+        match try vm.drive(again) {
             .Ok(v) => { vm.depth -= 1u32; return v }
             .Err(s) => {
                 // An instruction that fails may leave its roots. Those before mark belong to natives still running.
                 vm.roots.truncate(mark)
+                if s is .Halt(.Parked) { vm.heap.end_loans(); vm.depth -= 1u32; fail s }
                 let caught = vm.unwind(s, floor)
                 vm.heap.end_loans()
                 if !caught { vm.depth -= 1u32; fail s }
+                again = false
             }
         }
     }
@@ -537,11 +539,11 @@ fn Vm.unwind(mut vm: Vm, s: Stop, floor: u64) -> bool {
     false
 }
 
-fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
+fn Vm.drive(mut vm: Vm, again: bool = false) -> Value needs { hb.Host } fails { Stop } {
     vm.poll()?
-    let mask = if vm.limits.interruptible { POLL_MASK } else { std.u64.MAX }
+    if again { vm.mask = if vm.limits.interruptible { POLL_MASK } else { std.u64.MAX } }
     loop {
-        let pc = Host.window(mut vm, mask)
+        let pc = Host.window(mut vm, vm.mask)
         let last = vm.frames.len() - 1u64
         vm.frames[last].pc = pc
         let f = vm.frames[last]
@@ -552,7 +554,7 @@ fn Vm.drive(mut vm: Vm) -> Value needs { hb.Host } fails { Stop } {
         vm.top = base + vm.codes[code].regs.to_u64()
         match i.op {
             .Call | .CallSpread | .CallApply => {
-                if vm.fuel & POLL_MASK == 0 { vm.poll_tick()? } else { vm.fuel -= 1u64 }
+                if vm.fuel & vm.mask == 0 { vm.pause_tick()? } else { vm.fuel -= 1u64 }
                 let at = base + i.b.to_u64()
                 let argc = if i.op == .CallSpread { vm.spread_out(at)? } else { i.c.to_u32() }
                 // The last argument of CallApply may be a placeholder.

@@ -4,10 +4,13 @@
 
 ### New
 
+- **[Check a script before the first call](wasm/README.md#check-a-script-before-the-first-call).** `Sandbox.check` and `Session.check` in npm and Python report parse errors, unknown names, writes to constants and likely missing `await`s. Opt in on `run` to stop before any tool runs. In C, use `hb_check` and `hb_check_cell`.
 - **A paused script goes on in the middle, on another machine if you like.** `error.state` has its variables, promises and place in the code as bytes, and `Sandbox.resume(state, { checkpoint, tools })` continues there. The npm package on any platform and the C library of the same version read each other's states. Limits, approvals, pending calls, the clock and `Math.random` go on where they were. A state that is damaged, stale or from another version is refused with a `StateError`, and the checkpoint stays good for a run from the top or a corrected script. See [the rules](docs/checkpoint.md#go-on-in-the-middle-of-a-script). It is `Sandbox.resume` in Python, `hb_save_state` and `hb_resume` in C, and `AgentRun.save` and `AgentRun.load` in Blood.
 - **`suspend`**, an `AbortSignal` for `run` and `resume`, ends a waiting run as `paused` once the tools that have started are done.
 - **`unhandled`**, an option beside `log`, reports the unhandled rejections known when the script ended well, oldest first and at most 100. It is `unhandled` in Python, `hb_unhandled` in C and `AgentRun.unhandled` in Blood.
 - **`Vm.save` and `Vm.load`** do the same for a bare VM, `hb_vm_save` and `hb_vm_load` in C.
+- **A bare `Vm` can wait in a synchronous call or pause in a loop.** Return `vm.wait()` from a host function or give the VM a `pause` callback. `vm.goOn()` continues with the steps left, even after `save` and `load`.
+- **`vm.unhandled()`** in npm returns up to 100 unhandled rejection reasons at a time, oldest first, without running jobs or script.
 
 ### Faster
 
@@ -18,11 +21,21 @@
 
 - **If you load the WebAssembly modules yourself**, supply `extras: () => extrasModule` with `module` and `intl`, even with `intl: false`. `hemobyte/extras.wasm` holds the code for saved states and language features such as classes and BigInt. The default Node and Worker imports take care of this for you.
 - The WebAssembly modules keep Blood's trap codes but omit the source locations to save space. Build with `KEEP_TRAP_LOCATIONS=1` to keep them.
+- Call ids now distinguish reads from writes. Get the new ids from `pending` before approving calls.
+- A read no longer takes the answer of a write. If you mark a previous write as a read, use `skip` for the write or the run ends with `different_write`.
 - A session no longer runs the callbacks, promise reactions or generator requests a failed, cancelled or paused cell left waiting. Values passed through variables and `FinalizationRegistry` callbacks stay.
 - The first line of a checkpoint says version 2. 0.2 refuses records and saved sessions of 0.1, so finish those runs with 0.1.
 
 ### Fixed
 
+- In npm, a run waits for room under `pendingCalls` to send approved calls even after the script ends.
+- A run that is cancelled or out of time no longer starts approved calls that still waited for room, and it fails also if that happens in the last of them. In Python, no tool starts after the time limit, even if `store` or `before` took too long.
+- A session cell whose time runs out no longer ends well while an approved call has not gone out or a call waits for a person.
+- A restored session no longer gives a script an answer that came after its cell was stopped.
+- In Python, a run fails if `before` fails for a call that the script did not await. Before, it could end well although the tool never got the call.
+- In npm, a run whose signal is aborted, or whose hook has failed, says so instead of `paused`.
+- A call whose tool threw a `Pause`, or that `hb_unsend` gave back, no longer counts under `pendingCalls`. Other calls could fail for lack of room, although their tools had run.
+- An error message of a tool that is longer than `jsonBytes` is cut. Before, the run could wait until its time limit.
 - In Python, a `before` hook that catches cancellation can no longer start a tool after the run ends and cause a second payment on retry.
 - Python now stops the run and passes interruptions in host callbacks back to the caller instead of letting a tool run without approval.
 

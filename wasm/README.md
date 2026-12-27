@@ -165,13 +165,32 @@ await sandbox.names('const user = await find(input.id); if (user.age > Math.PI) 
 
 **The list is a hint, no security check.** A script can reach a tool without writing its name, as in `eval('rem' + 'ove(1)')` or `globalThis['rem' + 'ove'](1)`, and `names` cannot know that. Check a call when it happens, in the tool.
 
+## Check a script before the first call
+
+```js
+await sandbox.check('await fnd(1)', { tools: { find } });
+// [{ severity: 'error', kind: 'name', message: "ReferenceError: 'fnd' is not defined", line: 1, column: 7, suggestions: ['find'] }]
+await sandbox.run(script, { tools, check: true });
+```
+
+`check` reads the source without running it. It gives up to 100 problems in source order. With `check: true`, `run` rejects before starting if it finds an error, with code `check` and the list in `error.problems`. Warnings alone do not stop a run. `await session.check(source)` and `session.run(source, { check: true })` also see declarations of earlier cells. Check only between cells.
+
+| Kind | What to look at |
+| --- | --- |
+| `syntax` | The first parse error, alone. |
+| `name` | An unknown name outside `typeof name`. A warning if globals may be added or a later cell could supply it to a function. |
+| `const` | A write to a constant. |
+| `await` | A direct tool call discarded, spread, iterated, destructured, interpolated, used in math or comparison, or read like a result. Warning only. |
+
+An error means the check expects a throw if execution gets there and sees no way for the script to catch it or define the name. An empty list is no guarantee: the check does not follow aliases, run generated code or know what arguments a tool accepts.
+
 ## Plan first, then apply
 
 **`plan` runs a script without its writes.** Reads are real. Each write goes into a list instead of to your tool, and a person can look at the list before anything happens:
 
 ```js
 const plan = await sandbox.plan(script, { input, tools });
-// plan.writes: [{ id: '2-5d1c07ab', tool: 'refund', args: [{ id: 17, cents: 500 }], reason: 'approval' }]
+// plan.writes: [{ id: '2-6c9cecec', tool: 'refund', args: [{ id: 17, cents: 500 }], reason: 'approval' }]
 if (await askPerson(plan.writes)) {
     await sandbox.run(script, { input, tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) });
 }
@@ -199,7 +218,7 @@ await sandbox.run(script, {
 });
 ```
 
-`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run**, and the script can catch the error. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
+`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run**, and the script can catch the error. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. If the script did not await a call and its tool still runs at the end, `after` comes later, and nobody hears of its errors. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
 
 Any other exception in a hook ends the run with the code `host`. The record stays right: after a failed `before` the call counts as not made, and after a failed `after` as made.
 
@@ -263,7 +282,7 @@ session.close();
 
 A cell that does not end well takes its waiting callbacks, promise reactions and queued generator requests with it. A promise that lost its only continuation stays pending, and a generator the cell left waiting does not go on. What it passed on through variables and callbacks registered with `FinalizationRegistry` stay.
 
-A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value.
+A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value unless a call still waits for room or approval.
 
 One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed`, `store` and `suspend`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
 
@@ -371,7 +390,7 @@ const summary = vm.eval('(path, most) => ({ path, start: readFile(path).slice(0,
 summary.call(undefined, 'a.txt', 80).json();                                       // { path: 'a.txt', start: '…' }
 ```
 
-**Everything runs at once and returns when it is done.** Nothing in `Vm` waits, so promises move only when you say so. `deferred()` makes a promise that you settle later, and `runJobs(most)` runs the queued jobs in slices, so that you can look at the clock in between:
+**Promises move only when you say so.** `deferred()` makes a promise that you settle later, and `runJobs(most)` runs the queued jobs in slices, so that you can look at the clock in between:
 
 ```js
 const answer = vm.deferred();
@@ -382,13 +401,39 @@ while (vm.runJobs(1000)) if (stopped()) break;
 result.outcome();                                               // { state: 'fulfilled', value: 42 }
 ```
 
+**`vm.unhandled()` returns the reasons of unhandled rejections**, oldest first and at most 100, as values like `outcome().value`. Large reasons come in smaller batches, so call until you get an empty array. It runs no jobs or script. Each reason it returns counts as handled. A later `catch` still runs. If memory runs out, the call throws and the first reason it could not write and those after it stay for the next call.
+
 **Primitive values cross as they are, and everything else stays inside behind a `Ref`.** A `Ref` has `get`, `set`, `call` and `construct`. `json()` copies plain data and `bytes()` a typed array. An object that you pass in is copied as JSON, a `Uint8Array` as bytes.
 
 **Free each `Ref` that you do not keep.** Every result and every argument of your functions is a new one, and it keeps its object alive until `free()` or until the VM is gone. `using` works too.
 
 An exception of the script arrives as a `GuestError` with its `name`, `message`, `stack` and `value`. What your function throws, the script can catch, and a `GuestError` that passes through your code is the same object again on the other side. When `interrupt` returns `true` or the `steps` run out, you get a `StopError`. No script can catch it, and a function of yours that does cannot keep the script around it alive.
 
-**Your functions answer at once.** They cannot be `async`: return the `promise` of a `deferred()` instead, and settle it later.
+**A host function can answer later without giving the script a promise.** Return `vm.wait()` and the script stands still at the call:
+
+```js
+let pending;
+vm.global.set('read', vm.hostFunction('read', path => {
+    if (!vm.mayWait) throw new TypeError('call read directly');
+    pending = readFile(path);
+    return vm.wait();
+}));
+let value = vm.eval('read("notes.txt").length');
+while (vm.waiting === 'answer') {
+    value = await pending.then(
+        text => vm.goOn(() => text),
+        error => vm.goOn(() => { throw error; }),
+    );
+}
+```
+
+Ask `vm.mayWait` **before** starting work. In a callback of `map`, for example, it is false. Returning `vm.wait()` then gives the script a `TypeError`, but the host function has already run. The script can catch what the answer function throws too.
+
+**`pause: () => performance.now() > until`** asks for a pause, for example in a loop. When `vm.waiting` is `'pause'`, move the deadline and call `vm.goOn()` without an answer.
+
+Check `vm.waiting` after `eval`, `call`, `runJobs` and `goOn`. They return `undefined` when the script stands still. `goOn` returns the result of the script or call, or finishes just the interrupted job: call `runJobs` again for the rest. `vm.giveUp()` stops the script like `interrupt`, without running `finally`.
+
+While the script stands still you can save it, collect garbage and keep using your `Ref`s, but not run script code. `eval`, `get`, `set`, `call`, `construct`, `runJobs` and settling a promise throw until `goOn` or `giveUp`. `Vm.load` restores `waiting` and the steps left.
 
 **`save()` gives the whole VM as bytes, and `Vm.load` goes on with it**, also in another process with the same version of hemobyte. Name the `Ref`s that you want back. Your functions do not travel, so `functions` returns each of them by its name:
 
@@ -403,8 +448,9 @@ refs.summary.call(undefined, 'a.txt', 80);
 
 | Option of `Vm` | |
 |---|---|
-| `steps`, `memoryBytes`, `stackSlots`, `nativeDepth` | As for `Sandbox`. Each call from your code gets all `steps`, 10¹² by default |
+| `steps`, `memoryBytes`, `stackSlots`, `nativeDepth` | As for `Sandbox`. Each new script or call gets all `steps`, 10¹² by default. `goOn` adds none |
 | `interrupt` | Asked every 1,024 steps. A turn of an empty loop is one step, and some built-ins take many at once, such as `repeat` for a long text. `true` stops the script |
+| `pause` | Asked like `interrupt`. While it says yes, the script pauses at the first place it can |
 | `now`, `seed`, `timeZone` | The clock, the numbers of `Math.random` and the zone of `Date`, `Intl` and `Temporal`. `Date.now`, a new seed and `'UTC'` by default |
 | `log` | Gets what the script prints. Without it there is no `console` |
 | `codeFromStrings`, `typescript`, `webGlobals` | As for `Sandbox` |

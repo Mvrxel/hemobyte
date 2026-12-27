@@ -73,6 +73,10 @@ test('each VM has its own tables and can load the two parts in either order', as
     const calls = [], options = modules(calls);
     const box = new Sandbox(options);
     assert.equal(await box.run('return await find(42)', { tools: { find: x => x } }), 42);
+    assert.deepEqual(await box.check('return await find(42)', { tools: { find: x => x } }), []);
+    const session = box.session();
+    assert.deepEqual(await session.check('let x = 42'), []);
+    session.close();
     assert.deepEqual(calls, []);
     const a = new Vm(options), b = new Vm(options);
     const number = vm => assert.equal(vm.eval('Number(42n)'), 42);

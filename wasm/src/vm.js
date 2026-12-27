@@ -2,9 +2,11 @@
 // side, and wire.blood next to it has the format of all values.
 import { Engine, StateError, settings } from './sandbox.js';
 
-const LATER = 0, RETURN = 1, THROW = 2;                                 // hbc_AnswerKind
-const THROWN = 1, STOPPED = 2, BUSY = 3;                                // hbc_VmStatus
-const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER] = Array(17).keys();
+const LATER = 0, RETURN = 1, THROW = 2, STARTED = 6;                    // hbc_AnswerKind
+const THROWN = 1, STOPPED = 2, BUSY = 3, PARKED = 4;                    // hbc_VmStatus
+const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER, UNHANDLED, GO, GIVE_UP, MAY_WAIT] = Array(21).keys();
+const NAMES = { [EVAL]: 'eval', [GET]: 'get', [SET]: 'set', [CALL]: 'call', [NEW]: 'construct', [JOBS]: 'runJobs', [SETTLE]: 'settle' };
+const WAIT = Symbol('wait'), ANSWER = 0xffffffff;
 const [W_UNDEFINED, W_NULL, W_FALSE, W_TRUE, W_NUMBER, W_TEXT, W_UNITS, W_BIGINT, W_BYTES, W_JSON, W_REF, W_ERROR] = Array(12).keys();
 const TYPES = ['object', 'symbol', 'function', 'array', 'promise'];
 const STATES = [undefined, 'pending', 'fulfilled', 'rejected'];
@@ -78,39 +80,65 @@ export class Vm {
     #handle;
     #again;                     // During a function of the host, what does the work of hb_vm_do.
     #reply;
+    #waiting;
+    #answer;
     #functions = [];
     #names = [];                // Of these functions.
     #host;
     #end;                       // What ends every script that runs now: a StopError, or an exception of the host's code.
 
-    constructor({ module, intl, extras, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, log, [STATE]: state, ...options } = {}) {
-        for (const [name, hook] of Object.entries({ now, interrupt, log })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
+    constructor({ module, intl, extras, seed = Math.floor(Math.random() * 2 ** 53), now = Date.now, timeZone = 'UTC', interrupt, pause, log, [STATE]: state, ...options } = {}) {
+        for (const [name, hook] of Object.entries({ now, interrupt, pause, log })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
         const [limits, flags] = settings({ steps: 1e12, ...options, intl: intl !== false }, LIMITS, FLAGS);
         const engine = this.#engine = new Engine(module, intl, extras);
         this.#host = { now, zoneOffset: offsets(timeZone) };
         this.#id = engine.add(this);
         const profile = engine.profile(limits, flags), host = engine.rest;
-        const [write, stop, call, clock, offset] = [1, 2, 5, 6, 7].map(which => engine.call('hb_callback', which));
+        const [write, stop, call, clock, offset, ask] = [1, 2, 5, 6, 7, 8].map(which => engine.call('hb_callback', which));
         const zone = engine.call('blood_alloc', timeZone.length, 1) >>> 0, view = engine.view();
         encoder.encodeInto(timeZone, engine.memory().subarray(zone));
         [call, write, stop, clock, offset, this.#id].forEach((word, i) => view.setUint32(host + 4 * i, word, true));
         view.setBigUint64(host + 24, BigInt.asUintN(64, BigInt(seed)), true);
         view.setUint32(host + 32, zone, true);
         view.setBigUint64(host + 40, BigInt(timeZone.length), true);
+        view.setUint32(host + 48, pause ? ask : 0, true);
         if (state) this.#handle = this.#load(state, profile, host);
         else this.#handle = engine.call('hb_vm_new', profile, host);
         if (!this.#handle) throw new Error('the engine could not start a VM');
         this.global = this.#do(GLOBAL)[0];
-        if (state) return void Object.assign(this.#host, { interrupt, log });
         // Without a listener a script should not find that it can print. In any case, performance.now() counts from here.
-        this.eval(log ? '' : 'delete globalThis.console; delete globalThis.print');
-        Object.assign(this.#host, { interrupt, log });
+        if (state) this.#waiting = this.#do(MAY_WAIT)[1];
+        else this.eval(log ? '' : 'delete globalThis.console; delete globalThis.print');
+        Object.assign(this.#host, { interrupt, pause, log });
     }
 
     static { perform = (vm, ...args) => vm.#do(...args); }
 
     /** Runs a script and returns its completion value, as an indirect `eval` would. */
-    eval(source, name = 'script.js') { return this.#do(EVAL, 0n, [String(source), String(name)], true)[0]; }
+    eval(source, name = 'script.js') { return this.#do(EVAL, 0n, [source, name], true)[0]; }
+
+    get mayWait() { return !!this.#again && this.#do(MAY_WAIT)[0]; }
+    get waiting() { return this.#waiting; }
+    wait() {
+        if (!this.#again) throw new TypeError('return wait() from a host function');
+        return WAIT;
+    }
+
+    goOn(answer) {
+        if (!this.#waiting) throw new Error('no script is waiting');
+        if (this.#waiting === 'answer' ? typeof answer !== 'function' : answer !== undefined) {
+            throw new TypeError(this.#waiting === 'answer' ? 'goOn needs an answer function' : 'a pause takes no answer');
+        }
+        this.#waiting = undefined;
+        this.#answer = answer;
+        try { return this.#do(GO, BigInt(ANSWER))[0]; }
+        finally { this.#answer = undefined; }
+    }
+
+    giveUp() {
+        if (this.#waiting) this.#do(GIVE_UP);
+        this.#waiting = undefined;
+    }
 
     /**
      * A function that runs `call` while the script waits. It can call back into the VM. What it throws, the script can catch.
@@ -193,8 +221,11 @@ export class Vm {
     /** Runs up to `most` jobs of promises. Returns whether there are more. What a job throws goes nowhere. */
     runJobs(most = MOST_JOBS) {
         if (this.#again) throw new Error('jobs cannot run while a script waits for the host');
-        return this.#do(JOBS, BigInt(Math.min(most, MOST_JOBS)))[0];
+        return this.#do(JOBS, most)[0];
     }
+
+    /** Takes up to 100 unhandled rejection reasons, oldest first, without running jobs. */
+    unhandled() { return this.#do(UNHANDLED); }
 
     /** Collects garbage and returns how many bytes the values of the VM take. */
     collect() { return this.#do(COLLECT)[0]; }
@@ -203,23 +234,44 @@ export class Vm {
     free() {
         if (this.#engine?.busy) throw new Error('the VM is still running a script');
         this.#engine = undefined;
+        this.#waiting = undefined;
     }
     [Symbol.dispose ?? Symbol('dispose')]() { this.free(); }
 
+    #checkWaiting(op) {
+        if (this.#waiting && NAMES[op]) throw new Error(`${NAMES[op]}: the script stands still: goOn or giveUp first`);
+    }
+
     #do(op, id = 0n, values = [], texts = false) {
+        this.#checkWaiting(op);
         const engine = this.#engine;
         if (!engine) throw new Error('the VM is closed');
         const again = this.#again;
         // A function of the host cannot hide from the script around it that it has to stop.
         if (again && this.#end) throw this.#end.error;
+        if (op === JOBS) id = BigInt(Math.min(id, MOST_JOBS));
         const [at, length] = this.#write(values, texts);
         const status = again ? engine.call('hb_again', ...again, op, id, at, BigInt(length)) : engine.call('hb_vm_do', this.#handle, op, id, at, length);
         const result = this.#reply;
         if (status === STOPPED) this.#end ??= { error: new StopError(result[0]) };
         const end = this.#end;
-        if (!again) this.#end = undefined;
-        if (end) throw end.error;
+        if (end) {
+            // The caller gets the host error instead of this reply. FREE runs no script.
+            this.#end = undefined;
+            try {
+                if (status === PARKED) this.#do(GIVE_UP);
+                if (status !== BUSY) for (const value of result) if (value instanceof Ref) this.#do(FREE, handleOf(value, this));
+            } finally {
+                if (again) this.#end = end;
+                throw end.error;
+            }
+        }
         if (status === BUSY) throw new Error('the VM is busy');
+        if (status === PARKED) {
+            this.#checkWaiting(op); // Converting an argument could itself have started a waiting script.
+            this.#waiting = result[0];
+            return [];
+        }
         if (status === THROWN) throw new GuestError(...result);
         return result;
     }
@@ -230,11 +282,15 @@ export class Vm {
 
     called(out, which, at, length, again, vm) {
         if (this.#end) return this.#engine.answer(out, LATER);
-        const engine = this.#engine, outer = this.#again, call = this.#functions[which];
+        const answer = (which >>> 0) === ANSWER;
+        const engine = this.#engine, outer = this.#again, call = answer ? this.#answer : this.#functions[which];
         this.#again = [again, vm];
         let kind = RETURN, value;
         try {
-            value = this.#write([call(...this.#read(at, length))]);
+            const reply = call(...this.#read(at, length));
+            if (reply === WAIT && answer) throw new TypeError('an answer cannot wait');
+            if (reply === WAIT) { kind = STARTED; value = []; }
+            else value = this.#write([reply]);
         } catch (error) {
             if (engine.broken) this.#end ??= { error };
             kind = THROW;
@@ -256,6 +312,7 @@ export class Vm {
 
     write(stream, text) { this.#try(() => this.#host.log?.(text.replace(/\n$/, ''), stream === 2 ? 'stderr' : 'stdout')); }
     stopped() { return this.#try(() => this.#host.interrupt?.() === true) ?? true; }
+    paused() { return this.#try(() => this.#host.pause?.() === true) ?? true; }
     zoneOffset(ms) { return this.#try(() => this.#host.zoneOffset(ms)) ?? 0; }
     now() { return this.#try(() => +this.#host.now()) ?? 0; }
 
@@ -273,6 +330,7 @@ export class Vm {
         // This can run code of the host, which may use the VM. The rest cannot.
         let most = 0;
         const parts = values.map(value => {
+            if (texts) value = String(value);
             const part = texts ? new Text(value.isWellFormed() ? value : wtf8(value)) : this.#part(value);
             most += part instanceof Text ? 5 + part.most : 16;
             return part;

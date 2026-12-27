@@ -147,6 +147,63 @@ export const sessionCases = ({ Opaque, Pause, Sandbox, ToolError }) => ({
         same(await session.run('[a, b, c]'), [1, 2, 4]);
     },
 
+    async 'a saved cell with skip repeats only the answers it received'() {
+        let paid = 0;
+        const box = new Sandbox(), tools = { pay: async () => (++paid, 7) };
+        const { checkpoint } = await rejected(box.run('await pay(); throw 1', { tools }));
+        const { made } = await rejected(box.run('return 1', { tools, checkpoint }));
+        for (const call of ['answer = await pay()', 'pay()']) {
+            const session = box.session({ tools });
+            await fails(session.run(`let answer = 0; ${call}; throw 2`, { checkpoint, skip: made.map(m => m.id) }), { code: 'script' });
+            const restored = box.session({ tools, saved: session.save() });
+            same([await restored.run('answer'), paid], [call === 'pay()' ? 0 : 7, 1]);
+            restored.close();
+            session.close();
+        }
+    },
+
+    async 'a stop between approved payments leaves a cell that can be repeated'() {
+        const box = new Sandbox({ pendingCalls: 1 }), source = 'pay(1); pay(2); return 7';
+        for (const where of ['abort', 'timeout', 'after', 'approve']) {
+            const paid = [], control = new AbortController();
+            const tools = { pay: { approve(n) {
+                if (where === 'approve' && n === 2 && paid.length) control.abort();
+                return true;
+            }, run(n) {
+                if (n === 1 && where === 'abort') control.abort();
+                if (n === 1 && where === 'timeout') for (const end = performance.now() + 50; performance.now() < end;);
+                return paid.push(n);
+            } } };
+            const session = box.session({ tools }), first = await rejected(session.run(source));
+            const after = where === 'after' ? () => { throw Error('after') } : undefined;
+            const script = where === 'approve' ? `await ${source}` : 'let seen = 0; pay(1).then(() => seen++); pay(2); return 7';
+            const stopped = await rejected(session.run(script, { checkpoint: first.checkpoint, approve: first.pending.map(p => p.id),
+                signal: control.signal, timeoutMs: 30, after }));
+            same([stopped.code, paid], [where === 'after' ? 'host' : where === 'timeout' ? 'timeout' : 'aborted', [1]], where);
+            const saved = session.save(), other = box.session({ tools, saved });
+            same(other.save(), saved, where);
+            if (where !== 'approve') same(await other.run('seen'), 0, where);
+            same([await other.run(script, { checkpoint: stopped.checkpoint }), paid], [7, [1, 2]], where);
+        }
+    },
+
+    async 'a cancelled cell cannot forget a held payment or a question'() {
+        const box = new Sandbox({ pendingCalls: 1 }), source = 'pay(1); pay(2); return 7';
+        for (const count of [2, 1]) {
+            const paid = [], tools = { pay: { approve: true, run(n) { paid.push(n); return n === 1 ? never() : n } } };
+            const session = box.session({ tools }), first = await rejected(session.run(source));
+            const stopped = await rejected(session.run(source, { checkpoint: first.checkpoint,
+                approve: first.pending.slice(0, count).map(p => p.id), timeoutMs: 20 }));
+            same([stopped.code, stopped.pending.map(p => p.reason), paid], ['timeout', count === 2 ? ['unknown'] : ['unknown', 'approval'], [1]]);
+            const saved = session.save(), page = JSON.parse(saved.trim().split('\n').at(-1));
+            same([page.end, page.dropped], ['done ', true]);
+            const other = box.session({ tools, saved });
+            const value = await other.run(source, { checkpoint: stopped.checkpoint, answers: { [stopped.pending[0].id]: { value: 1 } },
+                approve: stopped.pending.slice(1).map(p => p.id) });
+            same([value, paid], [7, [1, 2]]);
+        }
+    },
+
     async 'an error in a cell knows the names of earlier cells'() {
         const session = new Sandbox().session({ tools: { search: () => ({ items: [1] }) } });
         await session.run('const customers = [1]; const page = await search(1); function older(row) { return row.id.name }');

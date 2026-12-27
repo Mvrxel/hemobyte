@@ -14,21 +14,24 @@ layer Capture(config: Config, context: RunContext, watch: Watch): hb.Host, Outbo
     fn cancelled() -> bool {
         let stop = watch.poll() || Desk.stop(context)
         // A session repeats its cells, and has to stop them in the same place.
-        if config.session { record.try_with { mut r => r[0].polled(stop) } ?? stop } else { stop }
+        if config.session || context.checkpoint_len != 0 || !context.store.is_null() {
+            record.try_with { mut r => r[0].polled(stop || r[0].stopping) } ?? stop
+        } else { stop }
     }
     fn swap_record(mut other: Vec<Record>) { let _ = record.try_with { mut r => std.mem.swap(mut r, mut other) } }
     fn write(stream: u8, bytes: [u8]) { Desk.write(context, stream, bytes) }
     fn load(specifier: str, referrer: str) -> Option<Vec<u8>> { config.files.load(specifier, referrer) }
     fn calls_are_checkpoints() -> bool { config.vm is .None }
+    fn pauses() -> bool { config.vm is .Some(h) && !h.pause.is_null() && Desk.stop(RunContext { host: h.host, stop: h.pause }) }
     fn now_ms() -> f64 { if config.vm is .Some(host) { Desk.now(host) } else { context.epoch_ms.to_f64() } }
     fn time_zone() -> str { if config.vm is .Some(host) && host.time_zone_len != 0 { Desk.text(host.time_zone, host.time_zone_len) } else { "UTC" } }
     fn zone_offset(epoch_ms: f64) -> f64 { if config.vm is .Some(host) { Desk.zone_offset(host, epoch_ms) } else { 0.0 } }
     fn monotonic_ms() -> u64 { 0 } // Wall time may run backwards. The adapter has no timer driver.
     fn seed() -> u64 { context.seed }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
-        if config.vm is .Some(host) { return call_out(mut vm, host, id, c)? }
+        if config.vm is .Some(host) { return call_out(mut vm, host, id, .Some(c))? }
         let args = vm.snapshot_args_json(c, config.data)?
-        let result: Option<Result<hb.Value, hb.Stop>> = record.try_with { mut r => try r[0].call(mut vm, config, context, id, move args) }
+        let result: Option<Result<hb.Value, hb.Stop>> = record.try_with { mut r => try r[0].call(mut vm, config, context, watch, id, move args) }
         match move result { .Some(answer) => answer?, .None => fail hb.Stop.Halt(.Internal) }
     }
 }
@@ -141,7 +144,7 @@ fn Session.start(c: Config, watch: Watch, input: [u8], context: RunContext) -> S
         Outbox.swap_record(mut s.record)
         let task = hb.AgentRun.start_module_with(limits, c.policy.max_calls.to_u32(), c.tools, c.files.source(),
                                                  c.files.entry, c.files.export_name, hb.JsonText { text: input }, c.data)
-        s.advance(c, move task)
+        s.advance(c, watch, move task)
     }
     s.follow(c, watch)
     s.deliver(c, finish_once)
@@ -179,10 +182,11 @@ fn Session.follow(mut s: Session, c: Config, watch: Watch) needs { Desk } {
             }
             .Differ => { task.abort(); s.finish(s.record[0].different()); s.keep(move task) }
             .Release => {
-                s.record[0].release(c, s.context)
-                if s.record[0].last_word.take() is .Some(message) { task.abort(); s.finish(move message); s.keep(move task); return }
+                s.record[0].release(c, s.context, watch)
                 s.enqueue(c)
+                if s.record[0].last_word.take() is .Some(message) { task.abort(); s.finish(move message); s.keep(move task); return }
                 s.active = .Some(move task)
+                if s.record[0].stopping { let _ = s.cancel(); return }
             }
             .Answer(i) => {
                 let (due, kind, data, time) = s.record[0].take_due(i, s.context.epoch_ms)
@@ -196,7 +200,7 @@ fn Session.follow(mut s: Session, c: Config, watch: Watch) needs { Desk } {
                             .None => { let .Throw(e) = vm.too_many_pending() else { return .Ok(.Keep) }; .Reject(e) }
                         }
                     } }
-                    s.advance(c, move task)
+                    s.advance(c, watch, move task)
                 }
             }
         }
@@ -210,17 +214,21 @@ fn Session.start_prepared(c: Config, mut image: hb.AgentProgram, watch: Watch, i
     provide { Capture(c, context, watch) } {
         Outbox.swap_record(mut s.record)
         let task = image.start_module_with(c.policy.max_calls.to_u32(), hb.JsonText { text: input }, c.data)
-        s.advance(c, move task)
+        s.advance(c, watch, move task)
     }
     s.follow(c, watch)
-    s.deliver(c) { move run, limits => recycle(mut image, move run, limits) }
+    s.deliver_prepared(c, mut image)
     move s
+}
+
+fn Session.deliver_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram) {
+    s.deliver(c) { move run, limits => recycle(mut image, move run, limits) }
 }
 
 fn Session.reply_prepared(mut s: Session, c: Config, mut image: hb.AgentProgram, watch: Watch, call: u32, kind: AnswerKind,
                           data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
     let valid = s.reply(c, watch, call, kind, data, epoch_ms)
-    s.deliver(c) { move run, limits => recycle(mut image, move run, limits) }
+    s.deliver_prepared(c, mut image)
     valid
 }
 
@@ -247,17 +255,22 @@ priv fn Session.close_call(mut s: Session, call: u32) {
     s.open -= 1
 }
 
+/// The script has its value, but calls may still wait for room.
+fn Session.done(s: Session) -> bool { s.active is .Some(task) && task.state() is .Done(_) }
+
 /// `data` is JSON, or for .Fail the message. Session.deliver has to follow.
 fn Session.reply(mut s: Session, c: Config, watch: Watch, call: u32, kind: AnswerKind, data: [u8], epoch_ms: Option<i64>) -> bool needs { Desk } {
     let .Some(open) = s.open_call(call) else { return false }
     let before = s.context.epoch_ms
     // A store and the record of a run that has ended get nothing back, and a session has to repeat all that its VM did.
-    if (s.record[0].log.stored || s.active.is_none() || !s.book.is_empty()) && !readable(kind, data) { return false }
-    let .Some(task) = s.active.take() else {
+    let ended = s.active.is_none() || s.done()
+    if (s.record[0].log.stored || ended || !s.book.is_empty()) && !readable(kind, data) { return false }
+    if ended {
         s.close_call(call)
         s.record[0].answer(c, s.context, open.entry, kind, data, .None)
         return true
     }
+    let .Some(task) = s.active.take() else { return false }
     // A stale ticket cannot change the snapshot. Settlement itself can reenter JS, whose calls come after the answer.
     if !s.record[0].plans(open.entry) { s.context.epoch_ms = s.record[0].clock(before, epoch_ms) }
     s.record[0].answer(c, s.context, open.entry, kind, data, if s.context.epoch_ms != before { .Some(s.context.epoch_ms) } else { .None })
@@ -287,7 +300,7 @@ fn Session.reply(mut s: Session, c: Config, watch: Watch, call: u32, kind: Answe
             task.abort()
             s.finish(failure("script", "invalid internal ticket"))
             s.keep(move task)
-        } else { s.advance(c, move task) }
+        } else { s.advance(c, watch, move task) }
     }
     s.follow(c, watch)
     valid
@@ -305,6 +318,7 @@ fn readable(kind: AnswerKind, data: [u8]) -> bool { kind is .Fail || (try std.js
 
 fn Session.cancel(mut s: Session) -> bool {
     let .Some(task) = s.active.take() else { return false }
+    if task.state() is .Done(_) { s.finish(failure("cancelled")); return true }
     task.abort()
     if !s.book.is_empty() { s.end_cell(move task); return true }
     s.finish(run_failure(task))
@@ -352,7 +366,9 @@ fn Session.finish(mut s: Session, move message: Message) {
     if !s.record.is_empty() && !s.record[0].follows_calls() { for call in s.idle() { s.record[0].log.mark(.Queued, call) } }
     if !s.book.is_empty() { s.close_page(message) }
     s.messages.clear()
-    let last = if end_attempt(s.context.attempt) { failure("cancelled") } else { move message }
+    // A cancelled cell can already have its value, but not have sent or asked about every call.
+    let incomplete = !s.book.is_empty() && message.kind is .Done && (!s.record[0].held.is_empty() || s.record[0].waiting != 0)
+    let last = if end_attempt(s.context.attempt) || incomplete { failure("cancelled") } else { move message }
     if !(last.kind is .Done) { s.unhandled = "" }
     if last.kind is .Failed { s.repair = if last.repair is .Some(r) { std.json.encode(r.view()) } else { std.json.encode(Repair {}) } }
     s.messages.push_back(move last)
@@ -360,12 +376,15 @@ fn Session.finish(mut s: Session, move message: Message) {
 }
 
 /// Leaves a run that is done in `active` for Session.deliver.
-fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun) needs { hb.Host, Outbox, Desk } {
+fn Session.advance(mut s: Session, c: Config, watch: Watch, move task: hb.AgentRun) needs { hb.Host, Outbox, Desk } {
     while task.state() is .Ready { task.pump(16) }
     Outbox.swap_record(mut s.record)
     if s.record[0].log.stored { s.record[0].log.flush(c, s.context) }
     let last: Option<Message> = .None
-    if s.record[0].strict && !(task.state() is .Waiting(_)) { last = s.record[0].verdict(c, s.context, task.state() is .Done(_)) }
+    if s.record[0].ended { last = s.record[0].last_word.take() }
+    else if s.record[0].strict && task.state() is .Done(_) && (s.context.answer.is_null() || s.record[0].held.is_empty()) {
+        last = s.record[0].verdict(c, s.context, watch)
+    }
     // Also at the end of a script: some tools may have started, and the log has to know which calls no tool got.
     s.enqueue(c)
     if last is .Some(message) { s.finish(move message); s.keep(move task); return }
@@ -374,9 +393,18 @@ fn Session.advance(mut s: Session, c: Config, move task: hb.AgentRun) needs { hb
     s.active = .Some(move task)
 }
 
+/// hb_next can use room that hb_unsend gave back, also while the script waits.
+fn Session.drain(mut s: Session, c: Config, watch: Watch) needs { Desk } {
+    if s.done() {
+        let last = s.record[0].verdict(c, s.context, watch)
+        s.enqueue(c)
+        if last is .Some(message) { s.active = .None; s.finish(move message) }
+    } else { s.follow(c, watch) }
+    if s.done() && (s.record[0].stopping || Desk.stop(s.context)) { let _ = s.cancel() }
+}
+
 fn Session.deliver(mut s: Session, c: Config, complete: (move hb.AgentRun, hb.DataLimits) -> Option<Message>) {
-    let done = if s.active is .Some(task) { task.state() is .Done(_) } else { false }
-    if !done { return }
+    if !s.done() || !s.record[0].held.is_empty() { return }
     let .Some(task) = s.active.take() else { return }
     s.keep_unhandled(task, c.files.entry)
     s.finish(complete(move task, c.data) ?? failure("script", "missing result"))

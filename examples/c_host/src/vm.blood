@@ -5,8 +5,9 @@ namespace hbc
 /// Functions of the host, each optional. They get `host` first and run on the VM's thread while it waits.
 ///
 /// `call` runs function `id` with a list of values. Until it returns, `again(vm, op, id, data, len)` does for this VM what
-/// hb_vm_do does at other times. Return and Throw take one value, and every other answer ends the script. `write` gets what the
-/// script prints with 1 for stdout or 2 for stderr, and with 0 the reply to hb_vm_do and to `again`. `stop` is asked at least
+/// hb_vm_do does at other times. Return and Throw take one value. Started waits for GO without a number or buffer.
+/// Other answers end the script. `write` gets what the script prints with 1 for stdout or 2 for stderr, and with 0 the
+/// reply to hb_vm_do and to `again`. `stop` is asked at least
 /// every 1,024 steps whether to end the script. `now` gives Unix milliseconds, and `zone_offset` how many
 /// milliseconds the clocks are ahead of UTC at such a time. `time_zone` is the name of that zone for Intl and Temporal. It stays
 /// the host's, for as long as the VM lives.
@@ -21,12 +22,13 @@ pub struct VmHost {
     host: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
     seed: u64 = 1
     time_zone: std.ffi.Ptr<u8> = std.ffi.Ptr.null<u8>(), time_zone_len: u64 = 0
+    pause: std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> bool> = std.ffi.CFn.null()
 }
 
 /// Busy: no VM has this handle now.
 @repr(C, u32)
 @derive(Copy)
-pub enum VmStatus { Value, Thrown, Stopped, Busy }
+pub enum VmStatus { Value, Thrown, Stopped, Busy, Parked }
 
 struct Guest { vm: hb.Vm, host: VmHost }
 // The handle names a list of one, see abi.blood.
@@ -40,14 +42,16 @@ priv fn VmHost.config(h: VmHost) -> Config {
 fn VmHost.context(h: VmHost) -> RunContext { RunContext { seed: h.seed, write: h.write, stop: h.stop, host: h.host } }
 
 /// What a function of the host gives to the script.
-fn call_out(mut vm: hb.Vm, host: VmHost, id: u32, c: hb.Call) -> hb.Value needs { Desk } fails { hb.Stop } {
+fn call_out(mut vm: hb.Vm, host: VmHost, id: u32, call: Option<hb.Call>) -> hb.Value needs { Desk } fails { hb.Stop } {
     let args = std.bytes.Bytes.new()
-    for i in 0u32..c.argc { write_value(mut vm, vm.arg(c, i), mut args)? }
+    if call is .Some(c) { for i in 0u32..c.argc { write_value(mut vm, vm.arg(c, i), mut args)? } }
     let data: Vec<u8> = []
     // The host has its frames on the same stack. With those of wasm/src/vm.js, the way out and back takes that of six native calls.
     vm.depth += 4u32
-    defer { vm.depth -= 4u32 }
-    let kind = Desk.call(host, id, args.view_of(), mut data) { op, id, data => operate(mut vm, host, op, id, data) }
+    let kind = Desk.call(host, id, args.view_of(), mut data) { op, id, data => operate(mut vm, host, op, id, data, call) }
+    vm.depth -= 4u32
+    if kind is .Started && call is .Some(c) { fail vm.park(c) }
+    if data.is_empty() && kind is .Return | .Throw { fail hb.Stop.Halt(.Internal) }
     let r = Cursor {}
     match kind {
         .Return => read_value(mut vm, data, mut r)?
@@ -74,6 +78,14 @@ priv const DEFER: u32 = 13      // -> a promise that only SETTLE settles, twice
 priv const SETTLE: u32 = 14     // whether it is fulfilled, value or reason. Only the first one counts
 priv const REDEFER: u32 = 16    // -> a promise of an earlier DEFER, twice
 priv const KEEP: u32 = 15       // the values whose handles stay. All other handles are free after it
+priv const UNHANDLED: u32 = 17  // -> up to 100 rejection reasons, oldest first. What was written counts as handled.
+priv const GO: u32 = 18         // ask function `id` for the answer if needed, and go on
+priv const GIVE_UP: u32 = 19    // interrupt the script that stands still
+priv const MAY_WAIT: u32 = 20   // -> whether this function may wait, then "answer" or "pause" if standing still
+
+priv fn runs_script(op: u32) -> bool {
+    op == EVAL || op == GET || op == SET || op == CALL || op == NEW || op == JOBS || op == SETTLE
+}
 
 priv fn stopped(mut vm: hb.Vm, e: hb.EvalError) -> hb.Stop {
     match e {
@@ -97,10 +109,11 @@ priv fn pump(mut vm: hb.Vm, most: u32) -> bool needs { hb.Host } fails { hb.Stop
 priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
     let r = Cursor {}
     if op == EVAL {
+        if vm.fuel == 0 { fail hb.Stop.Halt(.Steps) }
         let source = r.block(data)
         let name = std.text.from_utf8_lossy(r.block(data))
         // A script that waits for the host shares its steps with what runs meanwhile.
-        let steps = std.mem.replace(mut vm.limits.steps, std.num.max(vm.fuel, 1))
+        let steps = std.mem.replace(mut vm.limits.steps, vm.fuel)
         defer { vm.limits.steps = steps }
         let v = vm.eval(move source, name, false) catch { e => fail stopped(mut vm, e) }
         return write_value(mut vm, v, mut out)?
@@ -109,6 +122,22 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
         let more = pump(mut vm, 0)?
         for _ in 0..id { if !more { break }; more = pump(mut vm, 1)? }
         return write_value(mut vm, hb.Value.bool(more), mut out)?
+    }
+    if op == UNHANDLED {
+        // On failure the host gets the error instead of the handles already written.
+        let refs: Vec<u64> = []
+        errdefer {
+            for at in refs {
+                let cursor = Cursor { at }
+                let _ = try vm.heap.release_handle(vm.heap.handle(cursor.u64(out.view_of())))
+            }
+        }
+        return vm.unhandled(100) { mut guest, reason => try {
+            let at = out.len()
+            write_value(mut guest, reason, mut out)?
+            if out.view_of()[at] == W_REF { refs.push(at + 1) }
+            out.len() < 1_048_576
+        } }?
     }
     if op == COLLECT { vm.collect(); return write_value(mut vm, hb.Value.num(vm.heap.bytes.to_f64()), mut out)? }
     // One handle is the host's to free, and the other for SETTLE.
@@ -144,33 +173,42 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
         SETTLE => { let list = read_all(mut vm, data, mut r)?; vm.settle_promise(it, list[0] == hb.TRUE, list[1])? }
         CALL => {
             let list = read_all(mut vm, data, mut r)?
-            let v = vm.enter(it, list[0], list[1..])?
+            let v = vm.enter_open(it, list[0], list[1..])?
             write_value(mut vm, v, mut out)?
         }
         NEW => { let list = read_all(mut vm, data, mut r)?; let v = vm.construct(it, it, list)?; write_value(mut vm, v, mut out)? }
         JSON => put_block(mut out, W_TEXT, std.bytes.of_str(vm.snapshot_json(it, NO_LIMIT)?))
         BYTES => put_block(mut out, W_BYTES, vm.snapshot_bytes(it, std.u64.MAX)?)
         PROMISE => {
-            let (state, v) = vm.promise_outcome(it) ?? (0u8, hb.UNDEF)
+            let (state, v) = vm.promise_outcome(it, false) ?? (0u8, hb.UNDEF)
             write_value(mut vm, hb.Value.int(state.to_i32()), mut out)?
             write_value(mut vm, v, mut out)?
+            if state == 3 { let _ = vm.promise_outcome(it) }
         }
         _ => fail hb.Stop.Halt(.Internal)
     }
 }
 
-/// What a script threw, for the host. To look at an error can run code of the script, which can throw again.
-priv fn write_thrown(mut vm: hb.Vm, thrown: hb.Value, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
+/// An operation that runs no script must not run a getter to report its failure either.
+priv fn write_thrown(mut vm: hb.Vm, thrown: hb.Value, getters: bool, mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
     vm.root(thrown)
     write_value(mut vm, thrown, mut out)?
+    errdefer {
+        if out.view_of()[0] == W_REF {
+            let cursor = Cursor { at: 1 }
+            let _ = try vm.heap.release_handle(vm.heap.handle(cursor.u64(out.view_of())))
+        }
+    }
     for k in [hb.K_NAME, hb.K_MESSAGE, hb.K_STACK] {
-        let v = if thrown.is_obj() { vm.get(thrown, k) catch { hb.Stop.Halt(h) => fail hb.Stop.Halt(h), _ => hb.UNDEF } } else { hb.UNDEF }
+        let v = if !thrown.is_obj() { hb.UNDEF }
+            else if getters { vm.get(thrown, k) catch { hb.Stop.Halt(h) => fail hb.Stop.Halt(h), _ => hb.UNDEF } }
+            else if vm.heap.find(thrown.id(), k) is .Some(p) && p.flags & hb.PF_ACCESSOR == 0 { p.value }
+            else { hb.UNDEF }
         write_value(mut vm, if v.is_str() { v } else { hb.UNDEF }, mut out)?
     }
 }
 
-/// Zero if the profile is refused or no handle is left. Only its limits and flags for code count. Each hb_vm_do gets all the
-/// `steps`, and shares them with every `again` before it returns.
+/// Zero if the profile is refused or no handle is left. Each operation shares its steps with every `again` and GO.
 @export("hb_vm_new") pub fn new_vm(profile: Profile, host: VmHost) -> u64 {
     let p = profile.checked() ?? return 0
     let vm = hb.Vm.new(p.vm_limits(host))
@@ -180,7 +218,7 @@ priv fn write_thrown(mut vm: hb.Vm, thrown: hb.Value, mut out: std.bytes.Bytes) 
 priv fn Profile.vm_limits(p: Profile, host: VmHost) -> hb.Limits {
     let limits = p.options.limits
     hb.Limits { memory_bytes: limits.memory_bytes, stack_slots: limits.stack_slots, native_depth: limits.native_depth.to_u32()
-                steps: limits.steps, pending_calls: 0, interruptible: !host.stop.is_null()
+                steps: limits.steps, pending_calls: 0, interruptible: !host.stop.is_null() || !host.pause.is_null()
                 code_from_strings: p.code_from_strings, typescript: p.typescript, web_globals: p.web_globals, intl: p.intl }
 }
 priv fn vm_handle(move vm: hb.Vm, host: VmHost) -> u64 {
@@ -233,7 +271,7 @@ pub struct Loading { status: LoadStatus, vm: u64 = 0 }
         .Claimed(pair) => {
             let (lease, guest) = move pair
             let host = guest[0].host
-            guest[0].vm.fuel = guest[0].vm.limits.steps
+            if !guest[0].vm.is_parked() { guest[0].vm.fuel = guest[0].vm.limits.steps }
             let status = provide { std.Unsafe } { provide { Callbacks } { operate(mut guest[0].vm, host, op, id, data) } }
             std.hot.box_restore(move lease, move guest)
             status
@@ -242,7 +280,7 @@ pub struct Loading { status: LoadStatus, vm: u64 = 0 }
     }
 }
 
-priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8]) -> VmStatus needs { Desk } {
+priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8], call: Option<hb.Call> = .None) -> VmStatus needs { Desk } {
     let context = host.context()
     let out = std.bytes.Bytes.new()
     let status = VmStatus.Value
@@ -250,21 +288,35 @@ priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8]) -> Vm
     defer Watch.close(move watch)
     provide { Capture(host.config(), context, watch) } {
         let mark = vm.roots.len()
-        let done = try perform(mut vm, op, id, data, mut out)
+        let done: Result<(), hb.Stop> = if vm.is_parked() && (runs_script(op) || op == GO && id > 0xffff_ffff) { .Err(.Halt(.Parked)) }
+        else if op == GIVE_UP { vm.give_up(); .Ok(()) }
+        else if op == MAY_WAIT {
+            out.push_byte(if call is .Some(c) && vm.may_wait(c) { W_TRUE } else { W_FALSE })
+            .Ok(())
+        } else if op == GO {
+            match (try vm.go_on { mut guest => try call_out(mut guest, host, id.to_u32(), .None) }) {
+                .Ok(v) => try write_value(mut vm, v, mut out)
+                .Err(e) => .Err(stopped(mut vm, e))
+            }
+        } else { try perform(mut vm, op, id, data, mut out) }
         if done is .Err(.Throw(thrown)) {
             out.clear()
             status = .Thrown
-            done = try write_thrown(mut vm, thrown, mut out)
+            done = try write_thrown(mut vm, thrown, runs_script(op) || op == GO, mut out)
         }
         if done is .Err(stop) {
             out.clear()
             match stop {
+                .Halt(.Parked) => { status = .Parked }
                 .Halt(h) => { status = .Stopped; put_block(mut out, W_TEXT, std.bytes.of_str(vm.describe(.Halted(h)))) }
                 // No room is left even for the error.
                 .Throw(_) => { out.push_byte(W_UNDEFINED); for text in ["InternalError", "out of memory"] { put_block(mut out, W_TEXT, std.bytes.of_str(text)) } }
             }
         }
         vm.roots.truncate(mark)
+    }
+    if (status is .Parked || op == MAY_WAIT) && vm.parked is .Some(p) {
+        put_block(mut out, W_TEXT, std.bytes.of_str(if p.kind == .Answer { "answer" } else { "pause" }))
     }
     Desk.write(context, 0, out.view_of())
     status

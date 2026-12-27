@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import threading
+import time
 import unittest
 
 from sandbox import Opaque, Sandbox, ScriptError, StateError, Tool, ToolError
@@ -40,6 +41,9 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lines, ['found 3\n'])
         self.assertEqual(await self.box.run('return price(1)', tools), 'π1')
         self.assertIsNone(await self.box.run('', {}))
+        box = Sandbox(LIBRARY, json_bytes=256)
+        script = 'try { await refuse() } catch (e) { return [e.message.length, e.message.slice(-1)] }'
+        self.assertEqual(await box.run(script, {'refuse': lambda: refuse('水' * 300)}), [85, '水'])
 
     async def test_errors_name_the_place_in_the_script(self):
         helper = 'const load = async id => {\n  const row = await find(id);\n  return row.items.length\n};\nreturn load(1)'
@@ -234,6 +238,48 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.box.run('return 1', tools, checkpoint='{}')
 
+    async def test_checkpoint_keeps_reads_and_writes_apart(self):
+        async def run(script, **options):
+            try:
+                return await self.box.run(script, tools, **options)
+            except ScriptError as e:
+                return e
+
+        def read(o):
+            return next(iter(o)) == 'b'
+
+        def pay(o):
+            calls.append(next(iter(o)))
+            return len(calls)
+
+        for held in (False, True):
+            with self.subTest(held=held):
+                calls = []
+                tools = {'pay': Tool(pay, read=read, approve=read if held else False)}
+                if held:
+                    first = await run('await Promise.all([pay({b:2,a:1}), pay({a:1,b:2})])')
+                    last = await run('return await pay({b:2,a:1})', checkpoint=first.checkpoint, approve=[first.pending[0]['id']])
+                    self.assertEqual((getattr(last, 'code', last), calls), ('different_write', ['a']))
+                else:
+                    first = await run('await pay({a:1,b:2}); await pay({b:2,a:1}); throw Error("oops")')
+                    last = await run('return [await pay({b:2,a:1}), await pay({a:1,b:2})]', checkpoint=first.checkpoint)
+                    self.assertEqual((last, calls), ([3, 1], ['a', 'b', 'b']))
+
+        with self.subTest('a value given to an attempt without calls'):
+            tools = {'get': Tool(lambda: 42, read=True, approve=True)}
+            first = await run('return await get()')
+            other = await run('throw Error("no call")', checkpoint=first.checkpoint, answers={first.pending[0]['id']: {'value': 5}})
+            last = await run('return await get()', checkpoint=other.checkpoint)
+            self.assertEqual(getattr(last, 'code', last), 'paused')
+
+        with self.subTest('ids on different branches'):
+            tools = {'pay': Tool(pay, read=True, approve=True)}
+            plan = await self.box.plan('return 0', tools, epoch_ms=100)
+            first = await run('return await pay(1)', checkpoint=plan.checkpoint)
+            tools = {'pay': Tool(pay, approve=True)}
+            other = await run('return await pay(1)', checkpoint=plan.checkpoint)
+            self.assertNotEqual(first.pending[0]['id'], other.pending[0]['id'])
+
     async def test_a_paused_script_goes_on_in_the_middle(self):
         script = '''const rows = new Map([[1, 'one']]), lucky = Math.random(); let seen = 0;
             for (const id of input.ids) { rows.set(id, await find(id)); seen++; print(id) }
@@ -395,6 +441,48 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
                     await run('await pay(1)', checkpoint=record, **options)
                     self.assertEqual(paid, [1])
 
+    async def test_no_tool_starts_after_the_deadline(self):
+        for where in ('store', 'before'):
+            with self.subTest(where=where):
+                paid, lines = [], []
+                tools, script = {'pay': Tool(paid.append, approve=True)}, 'await pay(1)'
+                with self.assertRaises(ScriptError) as first:
+                    await self.box.run(script, tools)
+
+                def wait(call):
+                    if where == 'store':
+                        lines.append(call)
+                        if '"sent"' not in call:
+                            return
+                    time.sleep(0.03)
+
+                old = first.exception.checkpoint
+                with self.assertRaises(ScriptError) as stopped:
+                    await self.box.run(script, tools, checkpoint=old, approve=[first.exception.pending[0]['id']],
+                                       seconds=0.015, **{where: wait})
+                self.assertEqual((stopped.exception.code, paid), ('timeout', []))
+                record = stopped.exception.checkpoint or old + ''.join(lines)
+                await self.box.run(script, tools, checkpoint=record)
+                self.assertEqual(paid, [1])
+
+    async def test_an_unawaited_write_times_out_in_before_after_the_result(self):
+        paid, lines = [], []
+        tools = {'pay': paid.append, 'find': Tool(lambda: 1, read=True)}
+        script = 'pay(1); await find(); return 7'
+
+        async def slow(call):
+            if not call['read']:
+                await asyncio.sleep(0.008)
+                time.sleep(0.06)
+
+        with self.assertRaises(ScriptError) as stopped:
+            await self.box.run(script, tools, seconds=0.03, before=slow, store=lines.append)
+        record = ''.join(lines)
+        self.assertEqual((stopped.exception.code, paid, self.box.pending(record)), ('timeout', [], []))
+        # The recorded find answers immediately, so wait for the write itself on retry.
+        self.assertEqual(await self.box.run('await pay(1); await find(); return 7', tools, checkpoint=record), 7)
+        self.assertEqual(paid, [1])
+
     async def test_the_store_has_a_call_before_its_tool_and_keeps_a_good_run(self):
         record = []
 
@@ -445,6 +533,49 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIs(caught.exception, interruption)
                             await session.run('done(); 2')
                     self.assertEqual(calls, [])
+
+    async def test_check_before_a_run_or_a_cell(self):
+        paid = []
+        tools = {'pay': paid.append}
+        source = 'await pay(1);\npy(2); pay(3); const x=1; x++'
+        problems = self.box.check(source, tools)
+        self.assertEqual([p['kind'] for p in problems], ['name', 'await', 'const'])
+        self.assertEqual((problems[0]['line'], problems[0]['column'], problems[0]['suggestions']), (2, 1, ['pay']))
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run(source, tools, check=True)
+        self.assertEqual((caught.exception.code, caught.exception.problems, paid), ('check', problems, []))
+        with self.box.session(tools) as session:
+            await session.run('const a = 1')
+            self.assertEqual(session.check('await pay(a)'), [])
+            self.assertEqual(await session.run('await pay(a); a++; a', check=True), 2)
+            self.assertEqual(paid, [1])
+
+    async def test_check_counts_against_the_deadline(self):
+        box = Sandbox(LIBRARY, source_bytes=250000)
+        paid = []
+        tools = {'pay': paid.append}
+        source = ' ' * 180000 + 'typeof nope;return await pay(1);' + 'nope;' * 100
+        with box.session(tools) as session:
+            for run, args in [(box.run, (tools,)), (session.run, ())]:
+                with self.assertRaises(ScriptError) as caught:
+                    await run(source, *args, seconds=.0001, check=True)
+                self.assertEqual((caught.exception.code, caught.exception.checkpoint, paid), ('timeout', None, []))
+
+    async def test_check_charges_only_the_problem_lists_it_needs(self):
+        box = Sandbox(LIBRARY, memory_bytes=200000)
+        self.assertEqual(box.check('1;' * 550 + '7'), [])
+
+    async def test_check_has_room_for_the_next_cell(self):
+        with Sandbox(LIBRARY, memory_bytes=300000).session() as session:
+            await session.run('let keep=new Uint8Array(180000);1')
+            self.assertEqual(await session.run('1;' * 100 + '7', check=True), 7)
+
+    async def test_check_reports_setup_errors_as_the_run_does(self):
+        for name in ('NaN', 'Infinity', 'undefined'):
+            tools = {name: lambda: 1}
+            expected = await self.fails('return 1', tools)
+            self.assertEqual(expected[0], 'script')
+            self.assertEqual(await self.fails('return 1', tools, check=True), expected)
 
     async def test_names_of_a_script_that_does_not_run(self):
         names = self.box.names('const user = await find(input.id); if (user.age > Math.PI) remove(user); undefined', ['remove', 'find', 'other'])

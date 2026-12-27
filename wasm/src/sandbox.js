@@ -88,6 +88,7 @@ export class Engine {
             answer: (out, id, tool, at, length) => on(id, run => run.answer(out, tool, this.text(at, length))),
             write: (id, stream, at, length) => on(id, run => stream ? run.write(stream, this.text(at, length)) : run.replied(at >>> 0, length)),
             stop: id => on(id, run => run.stopped()) ? 1 : 0,
+            pause: id => on(id, vm => vm.paused()) ? 1 : 0,
             mark: (id, tool, at, length) => on(id, run => run.mark(tool, this.text(at, length))),
             store: (id, at, length) => on(id, run => run.store(this.text(at, length))),
             call: (out, id, which, at, length, again, vm) => on(id, run => run.called(out, which, at >>> 0, length, again, vm)),
@@ -129,6 +130,26 @@ export class Engine {
         for (const name in limits) view.setBigUint64(profile + 8 * LIMITS[name][0], BigInt(limits[name]), true);
         for (const name in FLAGS) view.setUint8(profile + FLAGS[name][0], flags[name] ? 1 : 0);
         return profile;
+    }
+
+    /** Read a separate, one-event handle. A cell check must not consume the session's events. */
+    check(source, limits, flags, names, session, reject = false) {
+        const spans = session ? this.lend(source) : this.lend(HEAD + source + TAIL, JSON.stringify(names));
+        if (spans[1] > limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
+        const handle = session ? this.call('hb_check_cell', session, ...spans)
+            : this.call('hb_check', ...spans, this.profile(limits, flags));
+        if (!handle) throw new TypeError('the engine refused the check');
+        try {
+            const { kind, name, data } = this.next(handle);
+            if (kind === FAILED) throw new ScriptError(name, JSON.parse(data));
+            const problems = JSON.parse(data);
+            if (!session) for (const p of problems) p.line = Math.max(0, p.line - 1);
+            const first = reject && problems.find(p => p.severity === 'error');
+            if (first) throw Object.assign(new ScriptError('check', first.message, first.line, first.column), { problems });
+            return problems;
+        } finally {
+            this.call('hb_release', handle);
+        }
     }
 
     /** The next event of a run or a session. */
@@ -297,7 +318,7 @@ export class Run {
                     this.#retract();
                     break;
                 }
-                if (!this.#arrived.length) await this.#arrival();
+                if (!this.#arrived.length && !this.stopped()) await this.#arrival();
                 if (this.stopped()) this.#stop();
                 for (const settled of this.#arrived.splice(0)) this.#reply(settled);
             }
@@ -356,6 +377,10 @@ export class Run {
         return own;
     }
 
+    check(script) {
+        this.#engine.check(script, this.#limits, this.#flags, this.#tools.map(t => t.name), undefined, true);
+    }
+
     /** Only read the script, for the names in it. */
     read(script) {
         const spans = this.#engine.lend(HEAD + script + TAIL, JSON.stringify(this.#tools.map(({ name }) => name)));
@@ -407,7 +432,7 @@ export class Run {
         const reply = (...answer) => this.#engine.answer(out, ...answer);
         // Without room for another promise the engine throws into the script, and the tool must not run.
         this.#late ||= this.#asked;
-        if (this.#failure || this.#asked || this.#open >= this.#limits.pendingCalls) return reply(LATER);
+        if (this.stopped() || this.#asked || this.#open >= this.#limits.pendingCalls) return reply(LATER);
         const state = { started: false };
         let read = false;
         try {
@@ -435,6 +460,7 @@ export class Run {
         const tell = answer => { if (after) this.#chain(() => after({ ...call(), ...answer })); };
         const go = () => {
             if (state.over) throw new Error('the run has ended');
+            if (this.stopped()) throw new Pause();
             if (this.#asked) {
                 this.#late = true;
                 throw new Pause();
@@ -547,11 +573,20 @@ export class Run {
         for (;;) {
             // Before hb_next hands out calls that no tool will get.
             if (this.#failure) this.#stop();
-            // The calls that came after the host's wish to suspend stay in the engine.
-            const waits = this.#asked && this.#engine.next(this.#handle, false).kind === CALL;
-            const { kind, name, data, line, column } = waits ? { kind: WAITING } : this.#engine.next(this.#handle);
+            // hb_next can send held calls, whose answers can replace the buffer for the result.
+            // Look without taking a call. A pause has no text, so even this read takes it.
+            let event;
+            if (this.#options.checkpoint || this.#asked || this.stopped()) {
+                const peek = this.#engine.next(this.#handle, false);
+                if (peek.kind === CALL) event = { kind: WAITING };
+                else if (peek.kind === PAUSED || peek.kind === WAITING) event = peek;
+            }
+            const { kind, name, data, line, column } = event ?? this.#engine.next(this.#handle);
             if (kind === DONE) return this.value(data, name);
-            if (kind === PAUSED) throw new ScriptError('paused');
+            if (kind === PAUSED) {
+                if (this.#failure || this.#options.signal?.aborted) this.#stop();
+                throw new ScriptError('paused');
+            }
             if (kind === FAILED) {
                 if (name === 'cancelled') this.#stop();
                 const said = JSON.parse(data), { message, ...facts } = typeof said === 'string' ? { message: said } : said;
@@ -562,7 +597,7 @@ export class Run {
                 throw Object.assign(new ScriptError(name, message, Math.max(line - above, 0), line > above ? column : 0, this.#details()), facts);
             }
             if (kind !== WAITING) throw new Error('the engine lost the run');
-            if (!this.#arrived.length) {
+            if (!this.#arrived.length && !this.stopped()) {
                 if (this.#asked) this.#retract();
                 if ((this.#paused || this.#asked) && !this.#open) throw await this.#pause();
                 await this.#arrival();
@@ -769,7 +804,13 @@ export class Sandbox {
         return this.#engine;
     }
 
-    run(script, options = {}) { return this.#use(options, run => run.complete(String(script))); }
+    run(script, { check, ...options } = {}) {
+        return this.#use(options, run => {
+            const source = String(script);
+            if (check) run.check(source);
+            return run.complete(source);
+        });
+    }
 
     /** Goes on in the middle of a script, from the `state` and the `checkpoint` of an error with the code `paused`. */
     async resume(state, { input, seed, skip, ...options } = {}) {
@@ -789,6 +830,11 @@ export class Sandbox {
     parts() { return [new Engine(this.#module, this.#intl, this.#extras), this.#limits, this.#flags]; }
 
     names(script, { tools } = {}) { return this.#use({ tools }, run => run.read(script)); }
+
+    async check(script, { tools = {} } = {}) {
+        if (this.#engine?.busy) await null;
+        return this.#ready().check(script, this.#limits, this.#flags, Object.keys(tools));
+    }
 
     async #use(options, work, plan) {
         // A tool can start another run. That one waits until the module has left the stack.

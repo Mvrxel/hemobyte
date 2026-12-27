@@ -24,3 +24,240 @@ pub fn free_names(move src: Vec<u8>, name: str, limits: Limits) -> Vec<str> fail
     names.sort()
     move names
 }
+
+@derive(std.Json)
+pub struct Problem {
+    severity: str = "error", kind: str, message: str, line: u32, column: u32, suggestions: Vec<str> = []
+}
+
+/// Check a module in the same realm that would run it, without loading code or calling a tool.
+pub fn check_source(move src: Vec<u8>, limits: Limits, tools: [AgentTool], plain: Set<str> = Set.new()) -> Vec<Problem> fails { AgentFailure } {
+    // As for a session: look_global recognizes lazy globals without making the host load Intl.
+    let realm = agent_realm(limits, tools, []) catch { record => fail AgentFailure.Script(move record.message) }
+    realm[0].check_tree(move src, Goal { module: true }, plain)?
+}
+
+/// Precondition: the session is idle. In particular, do not intern the names of the source in its heap.
+pub fn AgentRun.check_cell(mut run: AgentRun, move src: Vec<u8>, plain: Set<str> = Set.new()) -> Vec<Problem> fails { AgentFailure } {
+    assert run.is_session() && (run.task.state is .Done(_) | .Failed(_))
+    run.realm[0].check_tree(move src, Goal { strict: true, awaits: true, cell: true, returns: true }, plain)?
+}
+
+priv fn Vm.spelling(vm: Vm, t: Text) -> Key {
+    let s = t.record()
+    let (raw, _) = vm.heap.find_atom(t, s, t.content_hash(s))
+    Key { raw }
+}
+
+priv fn spelling_text(t: Text) -> str {
+    let out = std.bytes.Bytes.new()
+    t.push_utf8(mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@derive(Copy, Eq)
+priv enum Use { Other, Typeof, Called, Argument, Member(u32), Write(u32), Logical, Promise }
+
+priv fn promise_method(t: Text) -> bool { text_is(t, "then") || text_is(t, "catch") || text_is(t, "finally") }
+
+priv fn Tree.field(tree: Tree, n: Node) -> u32 {
+    if n.kind == .Member { return n.b }
+    if n.kind == .Index {
+        let key = tree.nodes[n.b.to_u64()]
+        if key.kind == .Str { return key.a }
+    }
+    NO_ID
+}
+
+priv fn calls_now(t: Text) -> bool {
+    for name in ["map", "flatMap", "forEach", "filter", "reduce", "reduceRight", "some", "every", "find", "findIndex", "findLast", "findLastIndex", "sort", "toSorted"] {
+        if text_is(t, name) { return true }
+    }
+    false
+}
+
+/// Parents follow their operands in the parser's arena. Walk backwards so a use can tell its operand about itself.
+priv fn Vm.check_tree(mut vm: Vm, move src: Vec<u8>, goal: Goal, plain: Set<str>) -> Vec<Problem> fails { AgentFailure } {
+    let fuel = vm.limits.compile_fuel()
+    if src.len() > fuel { fail AgentFailure.Steps }
+    fuel -= src.len()
+    let goal = goal
+    goal.typescript = vm.limits.typescript
+    let room = vm.heap.limit - std.num.min(vm.heap.limit, vm.heap.bytes + src.len())
+    if goal.cell { room = std.num.max(room, CELL_ROOM) }
+    let tree = parse_program(src.clone(), goal, NO_ID, room, vm.limits.native_depth, .None, mut fuel) catch { d => {
+        if d.kind == .Steps { fail AgentFailure.Steps }
+        if d.kind == .Limit { fail AgentFailure.Script(d.shown()) }
+        let (line, column) = line_col(src, d.at, [])
+        return [Problem { kind: "syntax", message: d.shown(), line, column }]
+    } }
+    let fixed = tree.nodes.len() * std.mem.size_of<Use>() + tree.texts.len()
+    if fixed > tree.room { fail AgentFailure.Script(out_of_memory().shown()) }
+    let uses: Vec<Use> = Vec.filled(tree.nodes.len(), .Other)
+    let probed: Vec<bool> = Vec.filled(tree.texts.len(), false)
+    let caught: Vec<(u32, u32)> = []
+    let functions: Vec<u32> = []
+    // Only the two functions in `export default async input => (await (async input => {...})(input)) ?? null`
+    // are the host's entry, not callbacks. Awaiting a function value does not call it.
+    let entry = NO_ID
+    let wrapper = NO_ID
+    for item in tree.links.exports {
+        let .DefaultExpr(id) = item.source else { continue }
+        if tree.nodes[id.to_u64()].kind != .Func { break }
+        entry = id
+        let f = tree.funs[tree.nodes[id.to_u64()].a.to_u64()]
+        if f.body_count != 1 { break }
+        let ret = tree.nodes[tree.lists[f.body.to_u64()].to_u64()]
+        if ret.kind != .Return || ret.a == NO_ID { break }
+        let value = tree.nodes[ret.a.to_u64()]
+        if value.kind != .Logical || value.op != .QQ { break }
+        let left = tree.nodes[value.a.to_u64()]
+        if left.kind != .Await { break }
+        let call = tree.nodes[left.a.to_u64()]
+        if call.kind == .Call { wrapper = call.a }
+    }
+    // The session awaits the last non-empty completion. Declarations leave it alone.
+    let result = NO_ID
+    if goal.cell {
+        let body = tree.funs[0]
+        let count = body.body_count
+        while count > 0 {
+            count -= 1
+            let id = tree.lists[(body.body + count).to_u64()]
+            if tree.nodes[id.to_u64()].kind is .Empty | .Var | .FuncDecl | .ClassDecl | .Using { continue }
+            result = id
+            break
+        }
+    }
+    let found: Vec<(u32, u32)> = []
+    let dynamic = false
+    let handles = false
+    let i = tree.nodes.len()
+    loop {
+        if vec_bytes(caught) + vec_bytes(functions) + vec_bytes(found) > tree.room - fixed { fail AgentFailure.Script(out_of_memory().shown()) }
+        if i == 0 { break }
+        i -= 1
+        let n = tree.nodes[i]
+        match n.kind {
+            .Try if n.b != NO_ID => caught.push((n.at, tree.nodes[n.b.to_u64()].at))
+            .Func | .FuncDecl => { if i.to_u32() != entry && i.to_u32() != wrapper { functions.push(i.to_u32()) } }
+            .This if goal.cell && !(uses[i] is .Member(_)) => {
+                if n.b == NO_ID || tree.scopes[tree.binds[n.b.to_u64()].scope.to_u64()].func == 0 { dynamic = true }
+            }
+            .Unary if n.op == .KTypeof => uses[n.a.to_u64()] = .Typeof
+            .Unary if n.op is .Plus | .Minus | .Tilde => uses[n.a.to_u64()] = .Promise
+            .Binary if !(n.op is .EqEqEq | .NeEq | .KIn | .KInstanceof) => { uses[n.a.to_u64()] = .Promise; uses[n.b.to_u64()] = .Promise }
+            .Tagged => uses[n.b.to_u64()] = .Argument
+            .Template if uses[i] != .Argument => { for j in n.a..n.a + n.b { uses[tree.lists[j.to_u64()].to_u64()] = .Promise } }
+            .Assign if n.op is .AmpAmpAssign | .PipePipeAssign | .QQAssign => uses[n.a.to_u64()] = .Logical
+            .Assign | .Update | .ForIn | .ForOf => {
+                // As in emit_assign: compound stores and updates throw at the operator, reads at the name.
+                let op = n.kind == .Update || n.kind == .Assign && n.op != .Assign
+                uses[n.a.to_u64()] = .Write(if op { n.at } else { tree.nodes[n.a.to_u64()].at })
+                let pattern = n.kind == .Assign && n.b != NO_ID && (tree.nodes[n.a.to_u64()].kind is .ArrayPat | .ObjectPat)
+                if n.kind == .ForOf || pattern { uses[n.b.to_u64()] = .Promise }
+            }
+            .ArrayPat | .ObjectPat => {
+                for j in n.a..n.a + n.b {
+                    let id = tree.lists[j.to_u64()]
+                    let item = tree.nodes[id.to_u64()]
+                    let target = if item.kind == .Prop { item.b } else { id }
+                    uses[target.to_u64()] = .Write(tree.nodes[target.to_u64()].at)
+                }
+            }
+            .Default | .Rest => uses[n.a.to_u64()] = .Write(tree.nodes[n.a.to_u64()].at)
+            .Expr | .Spread => { if i.to_u32() != result { uses[n.a.to_u64()] = .Promise } }
+            .Member | .Index => {
+                let base = tree.nodes[n.a.to_u64()]
+                let field = tree.field(n)
+                let write = uses[i] is .Write(_) | .Logical
+                if base.kind == .This || base.kind == .Ident && base.b == NO_ID && text_is(tree.texts[base.a.to_u64()], "globalThis") {
+                    if write || field != NO_ID && (text_is(tree.texts[field.to_u64()], "eval") || text_is(tree.texts[field.to_u64()], "Function")) { dynamic = true }
+                }
+                if uses[i] == .Argument && field != NO_ID && text_is(tree.texts[field.to_u64()], "prototype") && base.kind == .Ident && base.b == NO_ID && text_is(tree.texts[base.a.to_u64()], "Object") { dynamic = true }
+                if write && (base.kind is .Member | .Index) { uses[n.a.to_u64()] = .Argument }
+                else { uses[n.a.to_u64()] = if base.kind == .Call && (field == NO_ID || !promise_method(tree.texts[field.to_u64()])) { .Promise } else { .Member(field) } }
+            }
+            .Call | .New => {
+                let f = tree.nodes[n.a.to_u64()]
+                uses[n.a.to_u64()] = .Called
+                let field = tree.field(f)
+                if field != NO_ID {
+                    let method = tree.texts[field.to_u64()]
+                    if text_is(method, "catch") || text_is(method, "allSettled") || n.c >= 2 && text_is(method, "then") { handles = true }
+                }
+                for j in n.b..n.b + n.c {
+                    let arg = tree.lists[j.to_u64()].to_u64()
+                    let kind = tree.nodes[arg].kind
+                    if kind is .Member | .Index { uses[arg] = .Argument }
+                    if kind == .Func && j == n.b && field != NO_ID && calls_now(tree.texts[field.to_u64()]) { uses[arg] = .Called }
+                }
+                if n.kind != .Call || uses[i] != .Promise || f.kind != .Ident || f.b != NO_ID { continue }
+                let t = tree.texts[f.a.to_u64()]
+                let k = vm.spelling(t)
+                if k.raw != 0 && vm.look_global(k, goal.cell) is .Found(v) && vm.is_tool(v) && !plain.contains(spelling_text(t)) { found.push((n.at, i.to_u32())) }
+            }
+            .Ident => {
+                let write = n.flags & NF_WRITE != 0 && uses[i] != .Logical
+                if n.b != NO_ID {
+                    let bind = tree.binds[n.b.to_u64()]
+                    if write && bind.kind == .Const && n.at >= bind.at { found.push((if uses[i] is .Write(pos) { pos } else { n.at }, i.to_u32())) }
+                    continue
+                }
+                let t = tree.texts[n.a.to_u64()]
+                if text_is(t, "eval") || text_is(t, "Function") || text_is(t, "globalThis") && !(uses[i] is .Member(_)) { dynamic = true }
+                if uses[i] == .Typeof { probed[n.a.to_u64()] = true; continue }
+                let k = vm.spelling(t)
+                if vm.look_global(k, goal.cell) is .Missing { found.push((n.at, i.to_u32())) }
+            }
+            _ => {}
+        }
+    }
+    found.sort_by_key { item => item.0 }
+    let out: Vec<Problem> = []
+    let left = vm.hint.left
+    vm.hint.left = HINT_NAMES
+    let cursor = 0u64
+    let line = 1u32
+    let column = 1u32
+    for (at, id) in found {
+        if out.len() == 100 { break }
+        let n = tree.nodes[id.to_u64()]
+        let usage = uses[id.to_u64()]
+        let constant = n.kind == .Ident && n.b != NO_ID
+        // As in line_col, only LF advances the line, and columns count code points.
+        for b in src[cursor..at.to_u64()] {
+            if b == '\n' { line += 1; column = 1 }
+            else if b & 0xc0 != 0x80 { column += 1 }
+        }
+        cursor = at.to_u64()
+        if n.kind == .Call {
+            let tool = spelling_text(tree.texts[tree.nodes[n.a.to_u64()].a.to_u64()])
+            out.push(Problem { kind: "await", severity: "warning", message: "'$tool' returns a promise; did you mean to await it?", line, column })
+            continue
+        }
+        let name = spelling_text(tree.texts[n.a.to_u64()])
+        let k = vm.spelling(tree.texts[n.a.to_u64()])
+        // Feature tests and deliberate catches are common. Do not prevent the host from running them.
+        let guarded = !constant && (dynamic || probed[n.a.to_u64()])
+        for (start, end) in caught { if start <= at && at < end { guarded = true; break } }
+        // A callback may run under a catch elsewhere, or in a later cell that declares the name.
+        if !guarded && (handles || !caught.is_empty() || goal.cell && !constant) {
+            for index in functions {
+                let f = tree.nodes[index.to_u64()]
+                if at < f.at || at >= tree.funs[f.a.to_u64()].end { continue }
+                if handles || !caught.is_empty() || uses[index.to_u64()] != .Called { guarded = true; break }
+            }
+        }
+        let severity = if guarded { "warning" } else { "error" }
+        if constant {
+            out.push(Problem { kind: "const", severity: move severity, message: "TypeError: '$name' is read-only", line, column })
+        } else {
+            let inner = if usage is .Member(field) && field != NO_ID { vm.spelling(tree.texts[field.to_u64()]) } else { Key { raw: 0 } }
+            let suggestions = vm.suggest_global(name, usage == .Called, inner)
+            out.push(Problem { kind: "name", severity: move severity, message: "ReferenceError: ${vm.undefined_message(k, name)}", line, column, suggestions: move suggestions })
+        }
+    }
+    vm.hint.left = left
+    move out
+}

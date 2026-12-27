@@ -4,6 +4,58 @@ fn free(src: str) -> str fails { hb.EvalError } {
     std.text.join(hb.free_names(std.bytes.of_str(src), "test.mjs", hb.Limits {})?, " ")
 }
 
+test "check source finds names, writes and promises without running the module" {
+    let tools = [hb.AgentTool { name: "find", id: 0 }]
+    for (src, want) in [
+        ("typeof x; typeof (y); typeof z.x", "name 1:30")
+        ("'😀'; a; β;\n'π'; γ", "name 1:6 name 1:9 name 2:6")
+        ("const n = 0;\nn++; ++n; [n]=[]; ({n}=o)", "const 2:2 const 2:6 const 2:12 const 2:21 name 2:24")
+        ("const x=0; for(x of []){}", "const 1:16")
+        ("find().x; find(); await find(); find().then(f)", "await 1:5 await 1:15 name 1:45")
+        ("for(const x of find()) {}\n[...find()]", "await 1:20 await 2:9")
+        ("find()['catch'](Math.abs); find().finally(Math.abs); const f = find; f().x", "")
+        ("const {id} = find();\nlet [x] = find();\n[x] = find()", "await 1:18 await 2:15 await 3:11")
+        ("for (const {id} of []) {}", "")
+        (r#"`${find()}`; String.raw`${find()}`"#, "await 1:8")
+        ("1 + find() < find();\n-find(); find() == 2", "await 1:9 await 1:18 await 2:6 await 2:14")
+        ("if (find()) Math.abs(find()); find() === find(); find() !== 0; find() && find() || 1; find() ?? 0", "")
+        ("missing;\nconst = 2", "syntax 2:7")
+        ("x; let x; f(); function f({find = Math.abs} = {}) { find().x; a; var a }", "")
+        ("try {} catch (find) { find() } class A { f(){ return A } } lab: for (;;) break lab", "")
+        ("const {x = find()} = {}; ({x, y})", "name 1:31")
+        ("delete globalThis.x; Math.max(1, 2); Intl; Temporal", "")
+    ] {
+        let list = hb.check_source(std.bytes.of_str(src), hb.Limits {}, tools)?
+        let got: Vec<str> = []
+        for p in list { got.push("${p.kind} ${p.line}:${p.column}") }
+        std.test.assert_eq(src, std.text.join(got, " "), want)
+    }
+}
+
+test "check source allows a script to create a name or catch an error" {
+    for (src, want) in [
+        (r#"globalThis.eval("var q=12"); q"#, "warning")
+        (r#"globalThis.Function("globalThis.k=9")(); k"#, "warning")
+        (r#"const m=globalThis.eval; m("var z=8"); z"#, "warning")
+        ("Object.prototype.hello=5; hello", "warning")
+        ("Object.assign(Object.prototype, {hello: 5}); hello", "warning")
+        ("Object.prototype.hasOwnProperty.call({}, 'x'); x", "error")
+        ("function f(){return missing} try {f()} catch(e){}", "warning")
+        ("const f = await (()=>absent); try {f()} catch(e){}", "warning")
+        ("const f = await (()=>{const x=2;x++}); try {f()} catch(e){}", "warning")
+        ("const f = await (async()=>absent); f().catch(()=>1)", "warning")
+        ("export default async input => (await (async input => {try {} catch(e){} missing})(input)) ?? null", "error")
+        ("await Promise.resolve().then(()=>missing).catch(()=>1)", "warning")
+        ("Promise.resolve().then(()=>missing, ()=>1)", "warning")
+        ("Promise.allSettled([Promise.resolve().then(()=>missing)])", "warning")
+        ("Promise.resolve().catch(()=>1); missing", "error")
+    ] {
+        let list = hb.check_source(std.bytes.of_str(src), hb.Limits {}, [])?
+        assert list.len() == 1
+        std.test.assert_eq(src, list[0].severity, want)
+    }
+}
+
 test "free names are the ones that no scope around their use declares" {
     for (src, want) in [
         ("", "")

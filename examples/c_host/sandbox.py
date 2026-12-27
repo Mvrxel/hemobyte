@@ -72,7 +72,7 @@ class ToolError(Exception):
 
 
 class NotStarted(Exception):
-    """`before` failed, so the tool never got the call."""
+    """`before` failed or ran out of time, so the tool never got the call."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -91,7 +91,7 @@ class ScriptError(Exception):
     `state` lets `Sandbox.resume` go on in the middle of the same script. `warning` says why there is no checkpoint. `kind` is
     the class of the error, such as TypeError or ToolError, and `suggestions` lists what the script may have meant. For
     different_write, `facts` has the writes that were made and the one that the script tried."""
-    checkpoint = pending = warning = state = None
+    checkpoint = pending = warning = state = problems = None
 
     def __init__(self, code, message='', line=0, column=0, facts=None, kind='', suggestions=()):
         super().__init__(f'{message or code} (line {line}, column {column})' if line else message or code)
@@ -148,6 +148,8 @@ class Sandbox:
         c.hb_start_profile_with_context.restype = c_uint64
         c.hb_start_profile_with_context.argtypes = [c_char_p, c_size_t] * 3 + [POINTER(Profile), POINTER(Context)]
         c.hb_names.restype, c.hb_names.argtypes = c_uint64, [c_char_p, c_size_t] * 2 + [POINTER(Profile)]
+        c.hb_check.restype, c.hb_check.argtypes = c_uint64, c.hb_names.argtypes
+        c.hb_check_cell.restype, c.hb_check_cell.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
         c.hb_next.restype, c.hb_next.argtypes = Event, [c_uint64, c_char_p, c_size_t, c_char_p, c_size_t]
         c.hb_reply.restype, c.hb_reply.argtypes = c_bool, [c_uint64, c_uint32, c_bool, c_char_p, c_size_t]
         c.hb_fail.restype, c.hb_fail.argtypes = c_bool, [c_uint64, c_uint32, c_char_p, c_size_t]
@@ -232,7 +234,7 @@ class Sandbox:
         return json.loads(calls)
 
     async def run(self, script, tools, input=None, *, seconds=5.0, log=None, epoch_ms=None, seed=None,
-                  checkpoint='', approve=(), answers=None, skip=(), store=None, before=None, after=None, unhandled=None, _plan=False):
+                  checkpoint='', approve=(), answers=None, skip=(), store=None, before=None, after=None, unhandled=None, check=False, _plan=False):
         """Run `script`, the body of an async function with the parameter `input`, and return what it returns.
 
         `tools` maps names to functions, async or not, or to a Tool. `log` gets each line of console output.
@@ -248,11 +250,14 @@ class Sandbox:
         and at most 100. For asynchronous work, collect the errors and process them after `run`."""
         self._enter()
         tools = as_tools(tools)
+        deadline = time.monotonic() + seconds if check else None
+        if check:
+            self._reject(self.check(script, tools))
         source, arg, grants = as_module(script), encode(input), as_grants(tools, _plan)
 
         def start(context):
             return self._c.hb_start_profile_with_context(source, len(source), arg, len(arg), grants, len(grants), byref(self._profile), byref(context))
-        return await self._perform(start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store, before, after, _plan, unhandled=unhandled)
+        return await self._perform(start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store, before, after, _plan, unhandled=unhandled, deadline=deadline)
 
     async def resume(self, state, tools, *, checkpoint, seconds=5.0, log=None, epoch_ms=None, approve=(), answers=None, store=None, before=None, after=None, unhandled=None):
         """Go on in the middle of a script that ended as `paused`, also in another process or on another machine.
@@ -278,11 +283,14 @@ class Sandbox:
         return Session(self, as_tools(tools), seed, saved)
 
     async def _perform(self, start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store=None,
-                       before=None, after=None, _plan=False, cell=False, unhandled=None):
+                       before=None, after=None, _plan=False, cell=False, unhandled=None, deadline=None):
         """Run what `start` gives a context to: a script, or a cell of a session."""
         if unhandled is not None and (not callable(unhandled) or inspect.iscoroutinefunction(unhandled)):
             raise TypeError('unhandled must be a synchronous function')
-        deadline = time.monotonic() + seconds
+        if deadline is None:
+            deadline = time.monotonic() + seconds
+        elif time.monotonic() >= deadline:
+            raise ScriptError('timeout')
         old = checkpoint.encode()
         decisions = {k: v for k, v in (('approve', list(approve)), ('answers', answers), ('skip', list(skip))) if v}
         if decisions and not checkpoint:
@@ -346,6 +354,9 @@ class Sandbox:
                 raise NotStarted from e
             if ended:      # `before` may have caught the cancellation.
                 return
+            if time.monotonic() > deadline:
+                moved.set()
+                raise NotStarted
             started.add(asyncio.current_task())
             moved.set()
             answer = {}
@@ -389,6 +400,9 @@ class Sandbox:
                     await asyncio.wait_for(moved.wait(), deadline - time.monotonic())
                 except TimeoutError:
                     raise ScriptError('timeout') from None
+            for task in list(pending):
+                if before and task.done() and task not in started:
+                    self._settle(run, pending.pop(task), task)
             if _plan:
                 record = self._text(self._c.hb_checkpoint, run)
                 if json.loads(record.partition('\n')[0]).get('lost'):
@@ -437,6 +451,27 @@ class Sandbox:
         self._enter()
         source, names = as_module(script), encode(list(tools))
         run = self._c.hb_names(source, len(source), names, len(names), byref(self._profile))
+        return self._inspection(run)
+
+    def check(self, script, tools=()):
+        """Read a script for problems without running it or calling a tool."""
+        self._enter()
+        source, names = as_module(script), encode(list(tools))
+        run = self._c.hb_check(source, len(source), names, len(names), byref(self._profile))
+        problems = self._inspection(run)
+        for p in problems:
+            p['line'] = max(0, p['line'] - 1)
+        return problems
+
+    @staticmethod
+    def _reject(problems):
+        for p in problems:
+            if p['severity'] == 'error':
+                error = ScriptError('check', p['message'], p['line'], p['column'])
+                error.problems = problems
+                raise error
+
+    def _inspection(self, run):
         if not run:
             raise ValueError('the script, the tool names or the limits were refused')
         try:
@@ -475,6 +510,9 @@ class Sandbox:
             if failure:
                 break
             if event.kind == CALL:
+                if time.monotonic() > deadline:     # The store has just seen this call.
+                    self._c.hb_unsend(run, event.call)
+                    raise ScriptError('timeout')
                 try:
                     value = work(name, data)
                 except ToolError as e:
@@ -508,6 +546,8 @@ class Sandbox:
             return self._fail(run, call, e)
         except NotStarted as e:
             self._c.hb_unsend(run, call)
+            if e.__cause__ is None:
+                raise ScriptError('timeout') from None
             raise ScriptError('host', 'a function of the host failed') from e.__cause__
         except Exception as e:
             raise ScriptError('host', 'a function of the host failed') from e
@@ -549,13 +589,22 @@ class Session:
             self.close()
             raise ValueError(f'cannot restore the session: {data}')
 
-    async def run(self, source, *, seconds=5.0, log=None, epoch_ms=None, checkpoint='', approve=(), answers=None, skip=(), before=None, after=None, unhandled=None):
+    def check(self, source):
+        """Check against the current names, without changing the session."""
+        self._check()
+        code = source.encode()
+        return self._box._inspection(self._box._c.hb_check_cell(self._handle, code, len(code)))
+
+    async def run(self, source, *, seconds=5.0, log=None, epoch_ms=None, checkpoint='', approve=(), answers=None, skip=(), before=None, after=None, unhandled=None, check=False):
         """Run a cell and return its last expression or what it returns.
 
         A value that JSON cannot hold comes as None for `undefined`, or as an `Opaque`. After an exception the session goes
         on, with the names that got a value. The other options are those of `Sandbox.run`."""
         self._check()
         box, code = self._box, source.encode()
+        deadline = time.monotonic() + seconds if check else None
+        if check:
+            box._reject(self.check(source))
         launched = []
 
         def start(context):
@@ -564,7 +613,7 @@ class Session:
             return self._handle if any(launched) else 0
         self._running = True
         try:
-            return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, None, before, after, cell=True, unhandled=unhandled)
+            return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, None, before, after, cell=True, unhandled=unhandled, deadline=deadline)
         except BaseException:
             if any(launched):
                 box._c.hb_decline(self._handle)

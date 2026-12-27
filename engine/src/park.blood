@@ -1,0 +1,152 @@
+/// A run of the interpreter that can go on without the Blood stack that started it.
+namespace hb
+
+@derive(Copy, Eq)
+pub enum Waiting { Answer, Again }
+@derive(Copy, Eq)
+pub enum Operation { Eval, Call, Jobs }
+@derive(Copy)
+pub struct Parked {
+    kind: Waiting, operation: Operation, depth: u32
+    to: u32 = NO_ID, outer: Value = UNDEF
+}
+
+pub fn Vm.is_parked(vm: Vm) -> bool { vm.parked.is_some() }
+fn Vm.can_open(vm: Vm) -> bool { vm.top == 0 && vm.frames.is_empty() && !vm.is_parked() && vm.realm == 0 && vm.depth == 0 }
+
+/// Only frames whose caller is the interpreter itself can go on together.
+fn Vm.may_stand(vm: Vm) -> bool {
+    if vm.realm != 0 || vm.frames.is_empty() || vm.frames[0].flags != (FF_ENTRY | FF_OPEN) { return false }
+    for n in 1u64..vm.frames.len() {
+        let flags = vm.frames[n].flags
+        if flags != 0 && flags != FF_NEW && flags != FF_ASYNC { return false }
+        let f = vm.frames[n - 1]
+        if !(vm.codes[f.code.to_u64()].ins[f.pc.to_u64()].op is .Call | .CallSpread | .CallApply | .New | .NewSpread | .SuperCall) { return false }
+    }
+    true
+}
+
+/// Ask before starting work that needs an answer later. A forwarded call's arguments lie elsewhere.
+pub fn Vm.may_wait(vm: Vm, c: Call) -> bool {
+    if vm.is_parked() || !vm.may_stand() { return false }
+    let f = vm.frames[vm.frames.len() - 1]
+    let i = vm.codes[f.code.to_u64()].ins[f.pc.to_u64()]
+    i.op is .Call | .CallSpread | .New && c.base == f.base + i.b.to_u32() + 2
+}
+
+/// From Host.call: `fail vm.park(c)`.
+pub fn Vm.park(mut vm: Vm, c: Call) -> Stop {
+    if !vm.may_wait(c) { return vm.error(.Type, "this call cannot wait here. Call the function directly from a script or a loop") }
+    let f = vm.frames[vm.frames.len() - 1]
+    vm.stand_still(.Answer, f.base + vm.codes[f.code.to_u64()].ins[f.pc.to_u64()].a.to_u32())
+}
+
+fn Vm.pause_tick(mut vm: Vm) needs { hb.Host } fails { Stop } {
+    if vm.mask == 0 && vm.depth <= 2 && vm.may_stand() {
+        let last = vm.frames.len() - 1
+        vm.frames[last].pc = vm.frames[last].pc.wrapping_sub(1u32)
+        fail vm.stand_still(.Again, NO_ID)
+    }
+    vm.poll_tick()?
+}
+
+priv fn Vm.stand_still(mut vm: Vm, kind: Waiting, to: u32) -> Stop {
+    let operation = if vm.jobs.running { Operation.Jobs } else if vm.frames[0].func == NO_ID { Operation.Eval } else { Operation.Call }
+    vm.parked = .Some(Parked { kind, operation, depth: vm.depth, to })
+    Stop.Halt(.Parked)
+}
+
+/// Vm.enter for a caller that can take Halt.Parked. Look at the actual function, not the target of a bound call or proxy.
+pub fn Vm.enter_open(mut vm: Vm, f: Value, this: Value, args: [Value]) -> Value needs { hb.Host } fails { Stop } {
+    if !vm.can_open() || vm.class_of(f) != .Function || vm.realm_of(f) != 0 { return vm.enter(f, this, args)? }
+    let code = vm.closure_code(f)
+    if code == NO_ID && vm.native_of(f) != ASYNC_CALL { return vm.enter(f, this, args)? }
+    let at = vm.lay_out(f, this, args)?
+    let argc = args.len().to_u32()
+    let result = try {
+        vm.tick()?
+        if code == NO_ID { vm.run_native(ASYNC_CALL, at, argc, UNDEF, true)? } else {
+            vm.push_frame(code, f.id(), at, argc, FF_ENTRY | FF_OPEN, UNDEF)?
+            vm.run(0)?
+        }
+    }
+    if !vm.is_parked() { vm.top = 0; vm.clear_kept_if_idle() }
+    result?
+}
+
+/// Finish the native call at its original depth. Its step and the host's call budget are already paid.
+priv fn Vm.answer_call(mut vm: Vm, answer: (mut Vm) -> Result<Value, Stop>) -> Value needs { hb.Host } fails { Stop } {
+    vm.safe_point()?
+    let mark = vm.roots.len()
+    let r = answer(mut vm)
+    if Host.calls_are_checkpoints() { vm.poll()? }
+    vm.after_native(mark, r)?
+}
+
+/// Finish just the interrupted operation (one job for pump_jobs). Can stand still again. A pause needs no answer.
+pub fn Vm.go_on(mut vm: Vm, answer: (mut Vm) -> Result<Value, Stop>) -> Value needs { hb.Host } fails { EvalError } {
+    let p = vm.parked ?? fail EvalError.Halted(.Internal)
+    vm.parked = .None
+    let mark = vm.roots.len()
+    defer { vm.roots.truncate(mark) }
+    if p.outer != UNDEF { vm.root(p.outer) }
+    vm.depth = p.depth
+    vm.jobs.running = p.operation == .Jobs
+    let result: Result<Value, Stop> = .Ok(UNDEF)
+    if p.kind == .Answer {
+        let r = try vm.answer_call(answer)
+        vm.depth -= 1
+        match r {
+            .Ok(v) => { vm.stack[p.to.to_u64()] = v }
+            .Err(e) => { if !vm.unwind(e, 0) { result = .Err(e) }; vm.heap.end_loans() }
+        }
+    }
+    vm.depth -= 1
+    if result is .Ok(_) { result = try vm.run(0, p.kind == .Again) }
+    if vm.parked is .Some(next) {
+        vm.parked = .Some(Parked { outer: p.outer, ..next })
+        vm.depth = 0
+        vm.jobs.running = false
+        fail EvalError.Halted(.Parked)
+    }
+    match result { .Ok(v) | .Err(.Throw(v)) => vm.root(v), _ => {} }
+    if p.outer != UNDEF {
+        result = match try vm.async_after(p.outer, 0, 0, result) { .Ok(_) => .Ok(p.outer), .Err(e) => .Err(e) }
+        // An async wrapper entered as a native. Keep the result rooted until the reaction is done too.
+        if vm.depth != 0 { result = try vm.after_native(vm.roots.len(), result) }
+    }
+    vm.top = 0
+    vm.depth = 0
+    if vm.jobs.running {
+        let r = vm.heap.reactions[vm.jobs.current.to_u64()]
+        if r.kind == ON_CALL {
+            result = match try vm.promise_reacted(r, result) { .Ok(_) => .Ok(UNDEF), .Err(e) => .Err(e) }
+        }
+        vm.end_current()
+        if !(result is .Err(.Halt(_))) { result = .Ok(UNDEF) }
+    }
+    if result is .Err(.Halt(_)) && p.operation != .Call { vm.end_turn() }
+    vm.clear_kept_if_idle()
+    match result { .Ok(v) => v, .Err(s) => fail eval_stop(s) }
+}
+
+priv fn Vm.end_current(mut vm: Vm) {
+    vm.heap.drop_reaction(vm.jobs.current)
+    vm.jobs.current = NO_ID
+    vm.jobs.running = false
+}
+
+/// Interrupt without running a handler or the rest of a reaction.
+pub fn Vm.give_up(mut vm: Vm) {
+    let p = vm.parked ?? return
+    vm.parked = .None
+    vm.depth = p.depth
+    let stop = vm.cancel_turn()
+    let _ = vm.unwind(stop, 0)
+    if p.outer != UNDEF { vm.heap.end_task(vm.job_data(p.outer)) }
+    if p.operation == .Jobs { vm.end_current() }
+    vm.depth = 0
+    vm.top = 0
+    vm.end_turn()
+    vm.clear_kept_if_idle()
+}

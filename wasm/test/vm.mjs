@@ -4,6 +4,115 @@ import { fails, same } from './check.mjs';
 const broken = (work, expected, what) => fails((async () => work())(), expected, what);
 
 export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
+    async 'vm: a host function can answer later, also in a second VM'() {
+        const vm = new Vm(), seen = [], point = vm.eval('({ x: 40 })');
+        let later = false;
+        vm.global.set('ask', vm.hostFunction('ask', () => {
+            seen.push(vm.mayWait);
+            return later ? vm.wait() : point;
+        }));
+        const f = vm.eval('() => ask().x + 2'), now = f.call();
+        same([now, vm.mayWait], [42, false]);
+        later = true;
+        same(f.call(), undefined);
+        same(vm.waiting, 'answer');
+        const { vm: next, refs } = Vm.load(vm.save({ point }));
+        same(next.waiting, 'answer');
+        same(next.goOn(() => refs.point), now);
+        same(next.eval('1 + 2'), 3);
+        vm.collect();
+        same(vm.goOn(() => point), now);
+        same(point.get('x'), 40);
+        vm.eval('try { ask() } catch (e) { e.message }');
+        same(vm.goOn(() => { throw new Error('no'); }), 'no');
+        await broken(() => vm.eval('[1].map(ask)'), { name: 'TypeError', message: /cannot wait here/ });
+        same(seen, [true, true, true, false]);
+        same(vm.waiting, undefined);
+    },
+
+    async 'vm: only operations that run no script work while it stands still'() {
+        const vm = new Vm(), f = vm.eval('(function F() {})'), d = vm.deferred();
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        same(vm.eval('var n = 0; try { ask() } finally { n++ }'), undefined);
+        for (const [name, work] of Object.entries({
+            eval: () => vm.eval('n++'), get: () => vm.global.get('n'), set: () => vm.global.set('n', 8),
+            call: () => f.call(), construct: () => f.construct(), runJobs: () => vm.runJobs(), settle: () => d.resolve(1),
+        })) await broken(work, { message: `${name}: the script stands still: goOn or giveUp first` });
+        const bad = () => { throw new Error('converted'); };
+        await broken(() => vm.eval({ toString: bad }), { message: /eval: the script stands still/ });
+        await broken(() => vm.runJobs({ valueOf: bad }), { message: /runJobs: the script stands still/ });
+        await broken(() => d.resolve({ toJSON: bad }), { message: /settle: the script stands still/ });
+        same(d.promise.outcome().state, 'pending');
+        same(vm.waiting, 'answer');
+        vm.giveUp();
+        same(vm.waiting, undefined);
+        same(vm.eval('n'), 0);
+        await broken(() => d.resolve({ toJSON: () => vm.eval('ask()') }), { message: /settle: the script stands still/ });
+        vm.giveUp();
+        d.resolve(2);
+        same(d.promise.outcome().value, 2);
+        vm.eval('ask()');
+        same(vm.waiting, 'answer');
+        vm.free();
+        same(vm.waiting, undefined);
+    },
+
+    async 'vm: reading JSON while waiting leaves room for the answer'() {
+        const vm = new Vm({ memoryBytes: 500000 });
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        const obj = vm.eval(`const s = 'x'.repeat(100000); var obj = { s: s+s }; let fill = new Uint8Array(130000); obj`);
+        vm.eval('try { ask()+1 } catch (e) { e.message }');
+        same(obj.json().s.length, 200000);
+        same(vm.goOn(() => 41), 42);
+    },
+
+    async 'vm: answering now or later gives no more steps'() {
+        for (const later of [false, true]) for (const mode of ['value', 'eval', 'call']) {
+            const vm = new Vm({ steps: 10 }), f = vm.eval('() => 1');
+            const answer = () => mode === 'eval' ? vm.eval('1') : mode === 'call' ? f.call() : 1;
+            let calls = 0;
+            vm.global.set('ask', vm.hostFunction('ask', () => { calls++; return later ? vm.wait() : answer(); }));
+            await broken(() => {
+                vm.eval('ask();'.repeat(40) + '42');
+                while (vm.waiting) vm.goOn(answer);
+            }, { name: 'StopError' }, mode);
+            same(calls > 0 && calls <= 10, true, `${mode}: ${calls} calls`);
+            vm.free();
+        }
+    },
+
+    async 'vm: going on finishes just the job that asked'() {
+        const vm = new Vm();
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        vm.eval('let order = []; Promise.resolve().then(() => order.push(ask())).then(() => order.push(2))');
+        same(vm.runJobs(), undefined);
+        same(vm.waiting, 'answer');
+        same(vm.goOn(() => vm.eval('1')), undefined);
+        same(vm.eval('order').json(), [1]);
+        same(vm.runJobs(), false);
+        same(vm.eval('order').json(), [1, 2]);
+    },
+
+    async 'vm: a pause in a loop gives no more steps'() {
+        const run = async mode => {
+            let polls = 0, vm = new Vm({ steps: 5000, pause: () => mode !== 'never' && ++polls === 3 });
+            const loop = () => vm.eval('var i = 0; while (i < 8000) i++');
+            if (mode === 'never') await broken(loop, { name: 'StopError' });
+            else {
+                same(loop(), undefined);
+                same(vm.waiting, 'pause');
+                if (mode === 'load') vm = Vm.load(vm.save(), { steps: 5000 }).vm;
+                same(vm.waiting, 'pause');
+                vm.collect();
+                await broken(() => vm.goOn(), { name: 'StopError' });
+            }
+            return vm.eval('i');
+        };
+        const steps = await run('never');
+        same(await run('pause'), steps);
+        same(await run('load'), steps);
+    },
+
     async 'vm: values cross in both directions'() {
         const vm = new Vm(), same2 = vm.hostFunction('same', value => value);
         const values = [undefined, null, true, false, 0, -0, 1.5, NaN, -Infinity, '', 'é🩸\u0000', '\ud800x', '😀\ud800', '\ud800😀x', 'a😀\udc00'.repeat(9e3), 2n ** 70n, -1n, 'x'.repeat(3e5)];
@@ -20,6 +129,10 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         await broken(() => vm.eval('x => x').call(undefined, () => {}), { name: 'TypeError', message: /hostFunction/ });
         await broken(() => new Vm().global.set('x', vm.eval('({})')), { name: 'TypeError', message: /another VM/ });
         await broken(() => vm.eval('({ get x() { return 1 } })').json(), { name: 'TypeError' });
+        const cycle = vm.eval(`let ran = 0; const a = []; a.push(a);
+            Object.defineProperty(TypeError.prototype, 'name', { get() { ran++; return 'oops' } }); a`);
+        await broken(() => cycle.json(), { name: 'Error', message: /circular reference/ });
+        same(vm.eval('ran'), 0);
     },
 
     async 'vm: scripts share one global scope, and objects stay until they are freed'() {
@@ -51,6 +164,7 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         await broken(() => vm.eval('let x = ;', 'bad.js'), { name: 'SyntaxError', stack: /bad\.js/ });
         await broken(() => vm.eval('throw 5'), { name: 'Error', message: '5', value: 5 });
         await broken(() => vm.eval('throw { get name() { throw 1 }, message: 2 }'), { message: 'the script threw an object' });
+        await broken(() => vm.eval('throw new class extends Error { get name() { return "Mine" } }'), { name: 'Mine' });
         vm.global.set('bad', vm.hostFunction('bad', () => { throw new RangeError('host says no') }));
         same(vm.eval('try { bad() } catch (e) { [e instanceof RangeError, e.message, bad.name].join() }'), 'true,host says no,bad');
         vm.global.set('through', vm.hostFunction('through', f => f.call()));
@@ -125,6 +239,76 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(settled.outcome().value, true);
     },
 
+    async 'vm: unhandled gives reasons once, without running jobs or reading properties'() {
+        const vm = new Vm();
+        vm.eval(`let ran = 0;
+            const first = Promise.reject(42), late = Promise.reject(2), error = new Error('no');
+            Object.defineProperty(error, 'message', { get() { ran++; return 'no' } });
+            Promise.reject(error);
+            late.catch(() => ran++)`);
+        const reasons = vm.unhandled();
+        same([reasons.length, reasons[0], reasons[1] instanceof Ref, vm.eval('ran')], [2, 42, true, 0]);
+        same(vm.eval('e => e === error').call(undefined, reasons[1]), true);
+        same(vm.unhandled(), []);
+        vm.eval('first.catch(n => ran += n)');
+        vm.runJobs();
+        same(vm.eval('ran'), 43);
+        vm.global.set('take', vm.hostFunction('take', () => vm.unhandled()[0]));
+        same(vm.eval('Promise.reject("inside"); take()'), 'inside');
+    },
+
+    async 'vm: unhandled takes a hundred at a time and saves the rest'() {
+        const vm = new Vm();
+        vm.eval('for (let i = 0; i < 103; i++) Promise.reject(i)');
+        same(vm.unhandled(), Array.from({ length: 100 }, (_, i) => i));
+        const { vm: next } = Vm.load(vm.save());
+        next.collect();
+        same(next.unhandled(), [100, 101, 102]);
+        same(next.unhandled(), []);
+        next.eval(`const s = 'x'.repeat(100000), rope = s + s;
+            for (let i = 0; i < 13; i++) Promise.reject(rope)`);
+        same(Array.from({ length: 4 }, () => next.unhandled().length), [6, 6, 1, 0]);
+    },
+
+    async 'vm: a getter that runs out of steps leaves no handle to the error'() {
+        const vm = new Vm({ steps: 1e5 });
+        await broken(() => vm.eval(`throw new class extends Error {
+            get name() { globalThis.leaked = new WeakRef(this); for (;;); }
+        }`), { name: 'StopError' });
+        vm.eval('0'); // End the turn that kept the target alive.
+        vm.collect();
+        same(vm.eval('leaked.deref()'), undefined);
+    },
+
+    async 'vm: reading rejected strings in a host function leaves the script its memory'() {
+        const vm = new Vm({ memoryBytes: 500000 });
+        vm.global.set('take', vm.hostFunction('take', () => vm.unhandled().map(s => s.length).join()));
+        same(vm.eval(`const s = 'x'.repeat(35000), kept = [];
+            for (let i = 0; i < 5; i++) kept.push(Promise.reject((s+s)+(s+s)));
+            const lengths = take(); new ArrayBuffer(50000); lengths`), '140000,140000,140000,140000,140000');
+    },
+
+    async 'vm: unhandled frees lost handles and leaves the first unwritten reason'() {
+        const vm = new Vm({ memoryBytes: 500000 });
+        const p = vm.eval(`let ran = 0;
+            Object.defineProperty(InternalError.prototype, 'name', { get() { ran++; return 'oops' } });
+            Promise.reject(new Uint8Array(100000)); Promise.reject({ n: 1 }); Promise.reject(2);
+            const fill = new Uint8Array(265000); Promise.resolve({})`);
+        const rejected = vm.eval('Promise.reject({ n: 3 })');
+        // Leave one handle for the first reason, but none for the second.
+        vm.collect();
+        let last;
+        await broken(() => { for (;;) last = p.outcome().value }, { name: 'InternalError', message: 'out of memory' });
+        await broken(() => rejected.outcome(), { name: 'InternalError', message: 'out of memory' });
+        const before = vm.collect();
+        last.free();
+        await broken(() => vm.unhandled(), { name: 'Error', message: 'out of memory' });
+        same(vm.collect() < before - 90000, true);
+        same(vm.eval('ran'), 0);
+        const rest = vm.unhandled();
+        same([rest.length, rest[0].get('n'), rest[1], rest[2]?.get('n')], [3, 1, 2, 3]);
+    },
+
     async 'vm: a script stops when the host says so or its limits end'() {
         let asked = 0;
         const vm = new Vm({ interrupt: () => ++asked > 50 });
@@ -157,6 +341,16 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         failed.global.set('one', failed.hostFunction('one', () => { calls++; }));
         await broken(() => failed.eval('console.log(1); one()'), { name: 'Error', message: 'a bug' });
         same(calls, 0, 'calls of the host after it threw');
+        const source = `throw new class extends Error {
+            get name() { globalThis.leaked = new WeakRef(this); console.log(1) }
+        }`;
+        failed.global.set('inside', failed.hostFunction('inside', () => failed.eval(source)));
+        for (const script of [source, 'inside()']) {
+            await broken(() => failed.eval(script), { name: 'Error', message: 'a bug' });
+            failed.eval('0');
+            failed.collect();
+            same(failed.eval('leaked.deref()'), undefined, script);
+        }
         const stopped = new Vm({ steps: 1e5 }), loop = stopped.eval('n => { while (n--); return 1 }');
         for (let i = 0; i < 5; i++) same(loop.call(undefined, 6e4), 1, 'each call has all steps');
         let evals = 0;

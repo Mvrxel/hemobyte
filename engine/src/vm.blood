@@ -48,6 +48,7 @@ const SHARE_AFTER: u32 = 32u32
 pub struct Frame { code: u32, func: u32, data: u32, base: u32, pc: u32, flags: u32, new_target: Value }
 pub const FF_NEW: u32 = 1u32        // called by construct_at
 const FF_ENTRY: u32 = 2u32      // called from Blood, which wants the result
+const FF_OPEN: u32 = 16u32     // the caller knows how to go on without its Blood stack
 pub const FF_STEP: u32 = 4u32       // for the instruction that its caller's pc names: the generator in new_target or, without one, a method the loop called
 pub const FF_ASYNC: u32 = 8u32      // the frame of an async function that a call entered and that settles the promise in new_target
 
@@ -117,6 +118,8 @@ pub struct Vm {
     depth: u32         // nested interpreter entries, native calls and bound calls on the Blood stack
     random_state: u64 = 0
     jobs: Jobs = Jobs {}
+    parked: Option<Parked> = .None
+    mask: u64 = std.u64.MAX   // zero while the host asks for a pause, so the window gives back every call and Poll
     nothing: Value = UNDEF  // an object that no script can reach, whose slot 0 stays undefined, see Site
     kept: Value = UNDEF     // WeakRef targets until the script and its queued jobs finish
     call_budget: CallBudget = .Unlimited, most_calls: u32 = 0
@@ -158,6 +161,8 @@ pub service Host {
     fn calls_are_checkpoints() -> bool { true }
     /// Read a host-owned flag or deadline. Do not block or enter the VM.
     fn cancelled() -> bool { false }
+    /// Asked at every poll. While it says yes, the script stands still at the first place where it can.
+    fn pauses() -> bool { false }
     /// Zero is the main agent. Workers 1..63 park on a persistent wake signal.
     fn worker_id() -> u64 { 0 }
     fn main_can_block() -> bool { false }
@@ -293,6 +298,7 @@ pub fn Vm.from_image(image: Vm, limits: Limits) -> Vm {
     vm.heap.make_room()
     vm.heap.serial = std.sync.next_unique_id()
     vm.limits = limits
+    if limits.interruptible { vm.mask = POLL_MASK }
     vm.limits.intl = HAS_INTL && limits.intl
     if !vm.limits.intl { vm.forget_late() }
     vm.fuel = limits.fuel()
@@ -404,7 +410,7 @@ fn Vm.begin_eval(mut vm: Vm) needs { hb.Host } fails { EvalError } {
     vm.hint.left = HINT_NAMES
 }
 fn Vm.end_eval(mut vm: Vm, move result: Result<Value, EvalError>) -> Value fails { EvalError } {
-    if result is .Err(.Halted(_)) { vm.end_turn() }
+    if result is .Err(.Halted(h)) && h != .Parked { vm.end_turn() }
     vm.clear_kept_if_idle()
     result?
 }
@@ -426,14 +432,16 @@ pub fn Vm.eval_as(mut vm: Vm, move src: Vec<u8>, name: str, goal: Goal) -> Value
     if goal.cell { vm.open_script_names() }
     let result = if goal.module { try vm.eval_module(move src, name) } else {
         let (entry, _) = vm.compile_source(move src, name, goal)?
-        if goal.awaits { try vm.run_awaiting(entry) } else { try vm.run_script(entry) }
+        if goal.awaits { try vm.run_awaiting(entry) } else { try vm.run_script(entry, !goal.cell && vm.can_open()) }
     }
     vm.end_eval(move result)?
 }
 fn eval_stop(s: Stop) -> EvalError {
     match s { .Throw(v) => .Thrown(v), .Halt(h) => .Halted(h) }
 }
-fn Vm.run_script(mut vm: Vm, entry: u32) -> Value needs { hb.Host } fails { EvalError } { vm.run_program(entry, UNDEF) catch { s => fail eval_stop(s) } }
+fn Vm.run_script(mut vm: Vm, entry: u32, open: bool = false) -> Value needs { hb.Host } fails { EvalError } {
+    vm.run_program(entry, UNDEF, open) catch { s => fail eval_stop(s) }
+}
 /// The entry has CF_ASYNC, so its closure is an async function.
 fn Vm.run_awaiting(mut vm: Vm, entry: u32) -> Value needs { hb.Host } fails { EvalError } {
     let f = vm.new_closure(entry, NO_ID, 0u64) catch { s => fail eval_stop(s) }
@@ -457,6 +465,7 @@ pub fn Vm.describe(mut vm: Vm, e: EvalError) -> str {
             .Steps => out.push_str("InternalError: interrupted")
             .Unsupported { id } => { out.push_str("UnsupportedError: "); out.push_str(vm.features[id.to_u64()]) }
             .Internal => out.push_str("InternalError: engine error")
+            .Parked => out.push_str("InternalError: the script stands still")
         }
     }
     std.text.from_utf8_lossy(out.view_of())
@@ -470,6 +479,7 @@ pub fn Vm.error_value(mut vm: Vm, e: EvalError) -> Value fails { Stop } {
         .Halted(.Steps) => vm.error_object("interrupted")?
         .Halted(.Unsupported { id }) => vm.error_object("unsupported: ${vm.features[id.to_u64()]}")?
         .Halted(.Internal) => vm.error_object("engine error")?
+        .Halted(.Parked) => vm.error_object("the script stands still")?
     }
 }
 priv fn Vm.error_object(mut vm: Vm, msg: str, kind: ErrKind = .Internal) -> Value fails { Stop } {
@@ -814,6 +824,7 @@ fn Vm.poll(mut vm: Vm) needs { hb.Host } fails { Stop } {
     if !vm.limits.interruptible { return }
     Host.yield_agent()
     if Host.cancelled() { fail vm.cancel_turn() }
+    vm.mask = if Host.pauses() { 0 } else { POLL_MASK }
 }
 
 @cold fn Vm.cancel_turn(mut vm: Vm) -> Stop {
@@ -1050,19 +1061,7 @@ fn Vm.slow_key(mut vm: Vm, k: Key) {
 pub fn Vm.collect(mut vm: Vm) {
     vm.agent_site = .None // code and promise ids can be reused after collection
     vm.regexp_seen = RegexpSeen {}
-    let end = std.num.min(std.num.max(vm.high, vm.top), vm.stack.len())
-    for i in vm.top..end { vm.stack[i] = UNDEF }
-    vm.high = vm.top
     vm.heap.begin()
-    vm.heap.mark_all(vm.stack[0u64..vm.top])
-    vm.heap.mark_all(vm.roots)
-    for f in vm.frames {
-        // A caller can have more registers than its callee, and writes to them without raising high.
-        vm.high = std.num.max(vm.high, f.base.to_u64() + vm.codes[f.code.to_u64()].regs.to_u64())
-        if f.func != NO_ID { vm.heap.mark(Value { raw: (TAG_OBJ << 48u64) | f.func.to_u64() }) }
-        vm.heap.mark(f.new_target)
-        vm.heap.mark_code(f.code)
-    }
     vm.mark_parts()
     // Shape ids can be reused, and these must not keep names alive.
     if vm.share_after == 0u32 { for s in 0u64..vm.shared.len() { vm.shared[s] = NO_SITE } }
@@ -1088,8 +1087,22 @@ pub fn Vm.collect(mut vm: Vm) {
     for i in 0u64..vm.calls.len() { vm.calls[i] = std.u64.MAX }
 }
 
-/// The roots that are neither on the stack nor in vm.roots.
+/// Common roots of a collection and a saved state.
 fn Vm.mark_parts(mut vm: Vm) {
+    vm.heap.mark_all(vm.roots)
+    let end = std.num.min(vm.high, vm.stack.len())
+    vm.high = vm.top
+    for f in vm.frames {
+        // A caller can have more registers than its callee, and writes to them without raising high.
+        vm.high = std.num.max(vm.high, f.base.to_u64() + vm.codes[f.code.to_u64()].regs.to_u64())
+        if f.func != NO_ID { vm.heap.mark(Value { raw: (TAG_OBJ << 48u64) | f.func.to_u64() }) }
+        vm.heap.mark(f.new_target)
+        vm.heap.mark_code(f.code)
+    }
+    if vm.parked is .Some(p) { vm.heap.mark(p.outer) }
+    let live = if vm.is_parked() { vm.high } else { vm.top }
+    for i in live..end { vm.stack[i] = UNDEF }
+    vm.heap.mark_all(vm.stack[0u64..live])
     mark_realm_parts(mut vm.heap, vm.protos, vm.global_object, vm.thrower, vm.lexicals, vm.last_match, vm.module_ids, vm.modules)
     vm.heap.mark_realm(0u16)
     for r in vm.host_realms { vm.heap.mark_realm(r) }
