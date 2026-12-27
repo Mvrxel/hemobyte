@@ -1854,8 +1854,17 @@ static void sessions(void) {
     context.checkpoint_len = 5;
     CHECK(hb_run_cell(s, BYTES("n = 0"), &context));
     expect(s, hbc_Kind_Failed, "checkpoint", NULL);
+    repair_is(s, "{\"kind\":\"\",\"suggestions\":[]}");
+    static const uint8_t lost[] = "{\"step\":\"start\",\"version\":2,\"seed\":\"1\",\"now\":5}\n"
+        "{\"step\":\"queue\",\"id\":1,\"tool\":\"ask\",\"args\":[7]}\n{\"step\":\"sent\",\"id\":1}\n";
+    context.checkpoint = lost;
+    context.checkpoint_len = sizeof lost - 1;
+    CHECK(hb_run_cell(s, BYTES("await ask(7)"), &context));
+    expect(s, hbc_Kind_Failed, "unknown_write", NULL);
+    repair_is(s, "{\"kind\":\"\",\"suggestions\":[]}");
     context.checkpoint_len = 0;
     cell(s, "n", hbc_Kind_Done, "", "8");
+    CHECK(hb_failure(s, data, sizeof data) == 0);
 
     context.attempt = hb_new_attempt();
     CHECK(hb_interrupt(context.attempt));

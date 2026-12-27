@@ -311,8 +311,10 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(lost.exception.code, 'host')
                     if kind == 'run':
                         with self.assertRaises(ScriptError) as refused:
-                            await Sandbox(LIBRARY).run('return await pay()', tools, checkpoint=''.join(lines))
-                        self.assertEqual(refused.exception.code, 'unknown_write')
+                            await run()
+                        e = refused.exception
+                        self.assertEqual((e.code, e.kind, e.suggestions), ('unknown_write', '', []))
+                        self.assertIn('pay()', e.message)
                         call = self.box.pending(''.join(lines))[0]
                         self.assertEqual(call['reason'], 'unknown')
                         self.assertEqual(await run(answers={call['id']: {'value': 42}}), 42)
