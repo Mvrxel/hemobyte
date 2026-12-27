@@ -420,6 +420,18 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         same((await Promise.all(runs)).every((value, i) => value === i + 1), true);
     },
 
+    async 'a UUID is the same argument on a repeat'() {
+        const box = new Sandbox({ webGlobals: true, intl: false });
+        const script = 'return await write(crypto.randomUUID())';
+        const calls = [], tools = { write: { approve: true, run(id) { calls.push(id); return id } } };
+        const paused = await box.run(script, { tools }).catch(e => e);
+        const id = await box.run(script, { tools, checkpoint: paused.checkpoint, approve: paused.pending.map(p => p.id) });
+        same(calls, [id]);
+        const names = ['structuredClone', 'TextEncoder', 'TextDecoder', 'crypto'];
+        same(await box.check(names.join(';')), []);
+        same((await box.names(names.join(';'))).globals.sort(), names.sort());
+    },
+
     async 'the clock and the random numbers come from the host'() {
         const box = new Sandbox(), script = 'return [Date.now(), new Date().toISOString(), Math.random()]';
         const [now, text, random] = await box.run(script, { now: 1e12 + 0.5, seed: 7 });

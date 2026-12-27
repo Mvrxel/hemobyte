@@ -161,8 +161,8 @@ class Sandbox:
 
     def __init__(self, library=Path(__file__).with_name('libhemobyte.so'), **limits):
         """`limits` are fields of the C profile, such as steps=10_000_000, code_from_strings=False, typescript=True or
-        web_globals=True for queueMicrotask, atob, btoa, performance.now and DOMException. intl=False gives scripts no Intl and no
-        Temporal, and the locale methods of numbers and dates throw."""
+        web_globals=True for the web names listed in the README. intl=False gives scripts no Intl and no Temporal,
+        and the locale methods of numbers and dates throw."""
         c = self._c = ctypes.CDLL(library)
         c.hb_default_profile.restype = c.hb_native_profile.restype = Profile
         c.hb_start_profile_with_context.restype = c_uint64

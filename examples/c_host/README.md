@@ -430,7 +430,7 @@ A reference number belongs to its VM and to any VM loaded from that state; anoth
 
 `hb_vm_save` writes the whole VM as bytes, and `hb_vm_load` makes a VM of them, in which all handles keep their numbers. The VM that was saved goes on unchanged. Load only bytes that your own program has stored: their hash finds damage, but no forgery.
 
-Set `web_globals` in the profile to add `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`, also for runs. Clear `intl` to give scripts no `Intl` and no `Temporal`. The library keeps their tables. [Build it without them](../../docs/intl-subset.md#build-without-intl) if you never need them.
+Set `web_globals` in the profile to add [the web names](../../wasm/README.md#names-from-browsers-and-node), including `structuredClone`, `TextEncoder`, `TextDecoder` and `crypto.randomUUID` (not for secrets), also for runs. Clear `intl` to give scripts no `Intl` and no `Temporal`. The library keeps their tables. [Build it without them](../../docs/intl-subset.md#build-without-intl) if you never need them.
 
 ## Build for WebAssembly
 

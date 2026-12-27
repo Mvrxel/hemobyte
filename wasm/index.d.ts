@@ -42,7 +42,7 @@ export interface SandboxOptions extends Limits {
      * that says what to write instead: `enum`, `namespace` with values, parameter properties and `<T>value`. False by default.
      */
     typescript?: boolean;
-    /** Adds `structuredClone` (no transfer), `TextEncoder` and `TextDecoder` (UTF-8),
+    /** Adds `structuredClone` (no transfer), `TextEncoder` and `TextDecoder` (UTF-8), `crypto.randomUUID` (not secret),
      * `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`. False by default. */
     webGlobals?: boolean;
     /** An idle WebAssembly instance whose memory is larger than this is replaced. 64 MiB by default. */

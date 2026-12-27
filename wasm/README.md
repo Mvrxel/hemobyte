@@ -562,6 +562,8 @@ Only lexical strings can leave, not properties of `globalThis`. The forecast can
 
 `TextEncoder` and `TextDecoder` handle UTF-8 only. With `stream: true`, a decoder keeps an incomplete character across calls, even across `save` and `load`.
 
+`crypto.randomUUID()` draws from the same sequence as `Math.random()`. Replaying a script from its checkpoint gives the same IDs. **These IDs are predictable. Never use them as secrets.** There is no `crypto.getRandomValues`.
+
 ## Languages, time zones and currencies
 
 **`Intl`, `Temporal` and the locale methods load automatically.** `(1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' })` gives `1.234,50 €`. Coverage varies by API: `Intl.DisplayNames` has English and French names. For example, a region lookup for `DE` in Polish can return the code `DE` instead of `Niemcy`.

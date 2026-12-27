@@ -786,6 +786,22 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
             `new TextEncoder().encode('x'.repeat(8*1024*1024)).length`), 8*1024*1024);
     },
 
+    async 'vm: a cloned value, decoder and UUID sequence survive a pause'() {
+        same(new Vm().eval('typeof crypto'), 'undefined');
+        const options = { webGlobals: true, seed: 12, intl: false };
+        const vm = new Vm(options);
+        same(vm.eval('typeof crypto.getRandomValues'), 'undefined');
+        vm.global.set('stop', vm.hostFunction('stop', () => vm.wait()));
+        vm.eval(`const id = crypto.randomUUID(), d = new TextDecoder(), bytes = structuredClone(new Uint8Array([172]));
+            d.decode(new Uint8Array([226,130]),{stream:true}); stop(); [id, d.decode(bytes), crypto.randomUUID()].join()`);
+        const { vm: next } = Vm.load(vm.save(), options);
+        const result = next.goOn(() => 0);
+        same(vm.goOn(() => 0), result);
+        const [first, value, second] = result.split(',');
+        same([value, first !== second], ['€', true]);
+        for (const id of [first,second]) same(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(id), true);
+    },
+
     async 'vm: the web globals are there on request'() {
         const plain = new Vm().eval('[typeof queueMicrotask, typeof atob, typeof btoa, typeof performance, typeof DOMException].join()');
         same(plain, 'undefined,undefined,undefined,undefined,undefined');
