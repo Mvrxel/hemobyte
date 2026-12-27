@@ -14,6 +14,10 @@
 - A session no longer runs the callbacks, promise reactions or generator requests a failed, cancelled or paused cell left waiting. Values passed through variables and `FinalizationRegistry` callbacks stay.
 - The first line of a checkpoint says version 2. 0.2 refuses records and saved sessions of 0.1, so finish those runs with 0.1.
 
+### Fixed
+
+- Python now stops the run and passes interruptions in host callbacks back to the caller instead of letting a tool run without approval.
+
 ## 0.1.5 preview (2026-12-26)
 
 **This release lets a coding agent such as pi run its code mode on hemobyte without building an engine of its own.** The experimental [port of pi](https://github.com/Mvrxel/pi-hemobyte) passes all 311 of its code mode tests on the npm package.

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import signal
 import threading
@@ -349,6 +350,27 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.box.run(pull + 'return 1', tools, before=lambda call: None if call['read'] else later(1)), 1)
         self.assertEqual(seen[count:], [1])
 
+        # Both wake together. The failed hook must not give a tool that never ran an answer.
+        gate.clear()
+        paid = []
+
+        async def find():
+            asyncio.get_running_loop().call_soon(gate.set)
+            await gate.wait()
+            return 1
+
+        def failed(call):
+            if call['tool'] == 'find':
+                raise ValueError('after failed')
+
+        tools = {'find': Tool(find, read=True), 'pay': paid.append}
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run('await Promise.all([find(), pay(1)])', tools,
+                               before=lambda call: None if call['read'] else gate.wait(), after=failed)
+        steps = map(json.loads, caught.exception.checkpoint.splitlines())
+        answers = {step['id']: step['value'] for step in steps if step['step'] == 'answer'}
+        self.assertEqual((caught.exception.code, paid, answers), ('host', [1], {1: 1, 2: None}))
+
     async def test_the_store_has_a_call_before_its_tool_and_keeps_a_good_run(self):
         record = []
 
@@ -364,6 +386,41 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ScriptError) as caught:
             await self.box.run(script, {'pay': self.fail}, store=full)
         self.assertEqual((caught.exception.code, str(caught.exception.__cause__)), ('host', 'disk full'))
+
+    async def test_interruptions_in_host_functions_stop_the_run(self):
+        for error in (KeyboardInterrupt, asyncio.CancelledError):
+            for where in ('approve', 'read', 'log', 'store', 'stop', 'tool'):
+                with self.subTest(error=error, where=where):
+                    interruption, calls = error(), []
+
+                    def stop(*args):
+                        raise interruption
+
+                    class Seconds(float):
+                        def __radd__(self, now):
+                            return Seconds(now + float(self))
+
+                        def __lt__(self, now):
+                            stop()
+
+                    ask = stop if where == 'tool' else lambda: calls.append('ask')
+                    marks = {where: stop} if where in ('approve', 'read') else {}
+                    tools = {'ask': Tool(ask, **marks), 'pay': calls.append}
+                    options = {where: stop} if where in ('log', 'store') else {}
+                    if where == 'stop':
+                        options['seconds'] = Seconds(5)
+                    source = 'console.log(1); await Promise.all([ask(), pay(2)]); 1'
+                    with self.assertRaises(error) as caught:
+                        await self.box.run(source, tools, **options)
+                    self.assertIs(caught.exception, interruption)
+                    if where != 'store':
+                        with self.box.session(tools) as session:
+                            await session.run('let done; const p = new Promise(r => done = r); 1')
+                            with self.assertRaises(error) as caught:
+                                await session.run('p.then(() => pay(1)); ' + source, **options)
+                            self.assertIs(caught.exception, interruption)
+                            await session.run('done(); 2')
+                    self.assertEqual(calls, [])
 
     async def test_names_of_a_script_that_does_not_run(self):
         names = self.box.names('const user = await find(input.id); if (user.age > Math.PI) remove(user); undefined', ['remove', 'find', 'other'])

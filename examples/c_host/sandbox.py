@@ -295,8 +295,9 @@ class Sandbox:
             def call(_, *args):
                 try:
                     return function(*args)
-                except Exception as e:
-                    failure.append(e)
+                except BaseException as e:
+                    if not failure:
+                        failure.append(e)
                     return default
             return call
 
@@ -365,7 +366,7 @@ class Sandbox:
             epoch_ms=time.time_ns() // 1_000_000 if epoch_ms is None else epoch_ms,
             seed=random.getrandbits(53) if seed is None else seed,
             write=WRITE(guarded(lambda stream, at, size: log(text(at, size)) if log else None)),
-            stop=STOP(lambda _: bool(failure) or time.monotonic() > deadline),
+            stop=STOP(guarded(lambda: bool(failure) or time.monotonic() > deadline, True)),
             mark=MARK(guarded(mark, APPROVE)), store=STORE(guarded(keep)) if store else STORE(),
             checkpoint=old, checkpoint_len=len(old), decisions=said, decisions_len=len(said))
         run = start(context)
@@ -415,6 +416,8 @@ class Sandbox:
                     e.warning = 'No run can go on from this one: its calls and answers took more than checkpoint_bytes.'
                 else:
                     e.checkpoint, e.pending = record, self.pending(record)
+            if failure and not isinstance(failure[0], Exception):
+                raise failure[0]
             raise
         finally:
             for task in pending:
@@ -489,6 +492,8 @@ class Sandbox:
                 return data if not name else None if name == 'undefined' else Opaque(name, data)
             else:
                 raise self._error(run, event, name, data, above)
+        if not isinstance(failure[0], Exception):
+            raise failure[0]
         raise ScriptError('host', 'a function of the host failed') from failure[0]
 
     def _settle(self, run, call, task):
