@@ -76,7 +76,7 @@ export class ScriptError extends Error {
 export class Engine {
     runs = new Map();
     broken = false;
-    busy = 0;                   // The calls into the module that are on the stack.
+    busy = 0;                   // Calls into the module or its state loaders on the stack.
     #count = 0;
     #room = 0;
     #data = 0;
@@ -193,7 +193,15 @@ export class Engine {
     pending(checkpoint) {
         const bytes = encoder.encode(checkpoint), at = this.call('blood_alloc', bytes.length + 1, 8) >>> 0;
         this.memory().set(bytes, at);
-        const calls = this.copy('hb_pending', at, bytes.length);
+        // Unlike run(), pending() is synchronous even inside a loader. Do not reuse its caller's buffer.
+        let calls;
+        if (this.busy) {
+            const size = Number(this.call('hb_pending', at, bytes.length, 0, 0));
+            const out = this.call('blood_alloc', size + 1, 8) >>> 0;
+            this.call('hb_pending', at, bytes.length, out, size);
+            calls = this.text(out, size);
+            this.call('blood_free', out, size + 1);
+        } else calls = this.copy('hb_pending', at, bytes.length);
         this.call('blood_free', at, bytes.length + 1);
         if (!calls) throw new TypeError('this is not a checkpoint that a run can start from');
         return JSON.parse(calls);
@@ -222,12 +230,14 @@ export class Engine {
     /** Copy strings and bytes next to each other. Returns the address and length of each. */
     lend(...texts) {
         const parts = texts.map(text => typeof text === 'string' ? encoder.encode(text) : text);
-        let [at] = this.reserve(parts.reduce((sum, part) => sum + part.length, 0));
+        // Even a length getter on the caller's Uint8Array must run before we borrow the buffer.
+        const lengths = parts.map(part => Number(part.length));
+        let [at] = this.reserve(lengths.reduce((sum, length) => sum + length, 0));
         const memory = this.memory();
-        return parts.flatMap(part => {
+        return parts.flatMap((part, i) => {
             memory.set(part, at);
-            at += part.length;
-            return [at - part.length, part.length];
+            at += lengths[i];
+            return [at - lengths[i], lengths[i]];
         });
     }
 }
@@ -312,6 +322,7 @@ export class Run {
     start(script) {
         const engine = this.#engine, { input, now = Date.now(), seed = Math.floor(Math.random() * 2 ** 53), checkpoint, decisions, store } = this.#options;
         this.#waking = typeof script !== 'string';
+        const clock = BigInt(Math.trunc(now)), random = BigInt.asUintN(64, BigInt(seed));
         const spans = engine.lend(this.#waking ? script : this.wrap(script), json(input), JSON.stringify(grants(this.#tools, this.#plan)), checkpoint, decisions);
         if (this.#waking) engine.loadState(spans[0], spans[1], true);
         if (!this.#waking && spans[1] > this.#limits.sourceBytes) throw new RangeError('the script is longer than sourceBytes');
@@ -320,8 +331,8 @@ export class Run {
         const profile = engine.profile(this.#limits, this.#flags), context = engine.rest;
         const callbacks = [0, 1, 2, 3, 4].map(which => engine.call('hb_callback', which));
         const view = engine.view();
-        view.setBigInt64(context, BigInt(Math.trunc(now)), true);
-        view.setBigUint64(context + 8, BigInt.asUintN(64, BigInt(seed)), true);
+        view.setBigInt64(context, clock, true);
+        view.setBigUint64(context + 8, random, true);
         view.setBigUint64(context + 16, 0n, true);
         callbacks.slice(0, 3).forEach((callback, i) => view.setUint32(context + 24 + 4 * i, callback, true));
         view.setUint32(context + 36, this.#id, true);
@@ -748,6 +759,8 @@ export class Sandbox {
 
     /** The instance for the next run. The runs in an older one keep it until they end. */
     #ready() {
+        // A synchronous pending() inside a loader must not evict the run on the stack.
+        if (this.#engine?.busy) return this.#engine;
         const engine = this.#engine, grown = engine?.size > this.#keepBytes;
         // The code of a cancelled request never goes on in a Worker, so other runs have to end what it left.
         if (grown || engine?.runs.size >= MOST_RUNS) for (const run of engine.runs.values()) if (run.expired) run.evict();

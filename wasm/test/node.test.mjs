@@ -94,6 +94,27 @@ test('only a state made from the full image needs both parts', async () => {
     }
 });
 
+for (const part of ['extras', 'intl']) test(`a nested resume in the ${part} loader cannot replace the first state`, async () => {
+    const options = modules([]), load = options[part];
+    const prefix = part === 'intl' ? 'Intl.getCanonicalLocales(); ' : '';
+    const pause = n => new Sandbox(options).run(`${prefix}return ${n}+await ask()`, {
+        tools: { ask() { throw new hemobyte.Pause() } }, seed: 1, now: 0,
+    }).catch(error => error);
+    const first = await pause(1), second = await pause(2);
+    assert.equal(first.state.length, second.state.length);
+    let nested, started = false;
+    const box = new Sandbox({ ...options, [part]() {
+        if (!started) {
+            started = true;
+            assert.deepEqual(box.pending(second.checkpoint), second.pending);
+            nested = resume(second);
+        }
+        return load();
+    } });
+    const resume = ({ state, checkpoint }) => box.resume(state, { checkpoint, tools: { ask: () => 40 } });
+    assert.deepEqual([await resume(first), await nested], [41, 42]);
+});
+
 test('save and load an ordinary VM in different processes without Intl', () => {
     const calls = [], vm = new Vm(modules(calls));
     vm.eval('globalThis.x = 41');

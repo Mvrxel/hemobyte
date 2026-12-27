@@ -36,8 +36,14 @@ export function start(module, host, intl, extras) {
 
     // Load outside Engine.call so a failed save leaves the checkpoint and the running instance intact.
     function loadState(at, length, run = false) {
-        more.load();
-        if (length && intl !== false && this.call('hb_state_needs_intl', at, length, run)) locales.load();
+        // A loader can start another run. It must wait until resume has consumed the borrowed bytes.
+        this.busy++;
+        try {
+            more.load();
+            if (length && intl !== false && this.call('hb_state_needs_intl', at, length, run)) locales.load();
+        } finally {
+            this.busy--;
+        }
     }
     return { exports, loadState };
 }
