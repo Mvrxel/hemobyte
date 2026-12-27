@@ -46,6 +46,93 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.fails('const = 1'))[2:], (1, 7))
         self.assertEqual(await self.fails('await new Promise(() => {})'), ('stalled', '', 0, 0))
 
+    async def test_rejections_that_nobody_handled(self):
+        told = []
+
+        def unhandled(e):
+            told.append((e.message, e.kind, e.line, e.column))
+        script = "try { eval('let =') } catch (e) { Promise.reject(e) }\nreturn 1"
+        self.assertEqual(await self.box.run(script, {}, unhandled=unhandled), 1)
+        self.assertEqual(told, [("SyntaxError: 'let' is a reserved identifier", 'SyntaxError', 0, 0)])
+        told.clear()
+        tools = {'refuse': refuse, 'wait': later}
+        script = 'refuse("a");\nrefuse("b").catch(() => {});\nreturn await wait(1)'
+        self.assertEqual(await self.box.run(script, tools, unhandled=unhandled), 1)
+        self.assertEqual(told, [('Error: a', 'ToolError', 1, 7)])
+        told.clear()
+        self.assertEqual(await self.box.run('refuse("late"); return 2', tools, unhandled=unhandled), 2)
+        self.assertEqual(told, [])
+        self.assertEqual((await self.fails('Promise.reject(1); throw 2', unhandled=unhandled))[0], 'script')
+        self.assertEqual(told, [])
+        self.assertEqual((await self.fails('Promise.reject(1)', unhandled=lambda e: 1 / 0))[0], 'host')
+        with self.box.session({'refuse': refuse}) as session:
+            self.assertEqual(await session.run('refuse("c"); 2', unhandled=unhandled), 2)
+        self.assertEqual(told, [('Error: c', 'ToolError', 1, 7)])
+
+        seen = []
+
+        def broken(e):
+            seen.append(e.message)
+            if e.message == '2':
+                raise ValueError('bug')
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run('Promise.reject(1); Promise.reject(2); Promise.reject(3)', {}, unhandled=broken)
+        self.assertEqual((caught.exception.code, str(caught.exception.__cause__)), ('host', 'bug'))
+        self.assertEqual(seen, ['1', '2'])
+
+    async def test_unhandled_does_not_start_a_dropped_call(self):
+        paid, told = [], []
+
+        async def pay():
+            paid.append(True)
+
+        def unhandled(error):
+            told.append(error.message)
+            loop = asyncio.get_running_loop()
+            done = loop.create_future()
+            loop.call_soon(done.set_result, None)
+            return done
+        tools = {'pay': pay, 'gate': lambda: 42}
+        script = 'Promise.reject(1); pay(); return await gate()'
+        self.assertEqual(await self.box.run(script, tools, unhandled=unhandled), 42)
+        await asyncio.sleep(0)
+        self.assertEqual((told, paid), (['1'], []))
+
+    async def test_unhandled_is_checked_before_a_tool_runs(self):
+        calls = []
+        for invalid in (False, later):
+            with self.assertRaises(TypeError):
+                await self.box.run('await pay(1)', {'pay': calls.append}, unhandled=invalid)
+        self.assertEqual(calls, [])
+
+    async def test_unhandled_reads_only_a_bounded_first_frame(self):
+        told = []
+        await self.box.run('''function f() { Promise.reject(new Error('no')) }
+            for (const n of [1000, 2048]) {
+                Object.defineProperty(f, 'name', {value: '水'.repeat(n)});
+                f();
+            }''', {}, unhandled=told.append)
+        self.assertEqual([e.line for e in told], [1, 0])
+
+    async def test_unhandled_leaves_rope_memory_for_the_next_cell(self):
+        with Sandbox(LIBRARY, memory_bytes=500000).session(seed=1) as session:
+            await session.run('''const ropes = [], p = '水'.repeat(249);
+                for (let i = 0; i < 100; i++) ropes.push(p + (p + i));
+                for (let i = 0; i < 200; i++) Promise.reject(i < 100 ? ropes[i] : 0); 0''')
+            self.assertEqual(await session.run('new ArrayBuffer(300000).byteLength'), 300000)
+
+    async def test_resume_reports_an_earlier_rejection_once(self):
+        tools = {'pay': Tool(lambda: 1, approve=True)}
+        told = []
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run('const e = new Error("before");\nPromise.reject(e); return await pay()', tools, unhandled=told.append)
+        pause = caught.exception
+        self.assertEqual((pause.code, told), ('paused', []))
+        value = await self.box.resume(pause.state, tools, checkpoint=pause.checkpoint,
+                                      approve=[pause.pending[0]['id']], unhandled=told.append)
+        self.assertEqual(value, 1)
+        self.assertEqual([(e.message, e.line) for e in told], [('Error: before', 1)])
+
     async def test_errors_have_a_kind_and_suggestions(self):
         for script, expected in [
             ('const page = await find(1);\nreturn page.itms.map(x => x)', ('TypeError', 2, ['page.items'])),

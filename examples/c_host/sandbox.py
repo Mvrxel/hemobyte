@@ -152,6 +152,7 @@ class Sandbox:
         c.hb_reply.restype, c.hb_reply.argtypes = c_bool, [c_uint64, c_uint32, c_bool, c_char_p, c_size_t]
         c.hb_fail.restype, c.hb_fail.argtypes = c_bool, [c_uint64, c_uint32, c_char_p, c_size_t]
         c.hb_failure.restype, c.hb_failure.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
+        c.hb_unhandled.restype, c.hb_unhandled.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
         c.hb_unsend.restype, c.hb_unsend.argtypes = c_bool, [c_uint64, c_uint32]
         c.hb_checkpoint.restype, c.hb_checkpoint.argtypes = c_uint64, [c_uint64, c_char_p, c_size_t]
         c.hb_pending.restype, c.hb_pending.argtypes = c_uint64, [c_char_p, c_size_t, c_char_p, c_size_t]
@@ -196,6 +197,15 @@ class Sandbox:
         self._c.hb_failure(run, data, size)
         return json.loads(data.raw)
 
+    def _tell(self, run, unhandled, above):
+        for told in json.loads(self._text(self._c.hb_unhandled, run) or '[]'):
+            line = max(told['line'] - above, 0)
+            error = ScriptError('script', told['message'], line, told['column'] if line else 0, kind=told['kind'], suggestions=told['suggestions'])
+            try:
+                unhandled(error)
+            except Exception as e:
+                raise ScriptError('host', 'a function of the host failed') from e
+
     def _text(self, function, *args):
         size = function(*args, None, 0)
         data = ctypes.create_string_buffer(size + 1)
@@ -221,7 +231,7 @@ class Sandbox:
         return json.loads(calls)
 
     async def run(self, script, tools, input=None, *, seconds=5.0, log=None, epoch_ms=None, seed=None,
-                  checkpoint='', approve=(), answers=None, skip=(), store=None, before=None, after=None, _plan=False):
+                  checkpoint='', approve=(), answers=None, skip=(), store=None, before=None, after=None, unhandled=None, _plan=False):
         """Run `script`, the body of an async function with the parameter `input`, and return what it returns.
 
         `tools` maps names to functions, async or not, or to a Tool. `log` gets each line of console output.
@@ -231,16 +241,19 @@ class Sandbox:
         before the call that it is about goes out, and then the error has no checkpoint.
 
         `before` and `after`, async or not, get a dict with `tool`, `args` and `read` for each call that a tool gets, and
-        `after` also `value` or `error`. A ToolError in `before` rejects the call, and the tool does not run."""
+        `after` also `value` or `error`. A ToolError in `before` rejects the call, and the tool does not run.
+
+        `unhandled` is called synchronously for each unhandled rejection known when the script ended well, oldest first
+        and at most 100. For asynchronous work, collect the errors and process them after `run`."""
         self._enter()
         tools = as_tools(tools)
         source, arg, grants = as_module(script), encode(input), as_grants(tools, _plan)
 
         def start(context):
             return self._c.hb_start_profile_with_context(source, len(source), arg, len(arg), grants, len(grants), byref(self._profile), byref(context))
-        return await self._perform(start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store, before, after, _plan)
+        return await self._perform(start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store, before, after, _plan, unhandled=unhandled)
 
-    async def resume(self, state, tools, *, checkpoint, seconds=5.0, log=None, epoch_ms=None, approve=(), answers=None, store=None, before=None, after=None):
+    async def resume(self, state, tools, *, checkpoint, seconds=5.0, log=None, epoch_ms=None, approve=(), answers=None, store=None, before=None, after=None, unhandled=None):
         """Go on in the middle of a script that ended as `paused`, also in another process or on another machine.
 
         `state` and `checkpoint` are those of the error, and with a `store` the checkpoint is what the store has. `tools` has
@@ -257,15 +270,17 @@ class Sandbox:
 
         def start(context):
             return self._c.hb_resume(state, len(state), grants, len(grants), byref(box._profile), byref(context))
-        return await box._perform(start, tools, seconds, log, epoch_ms, 0, checkpoint, approve, answers, (), store, before, after)
+        return await box._perform(start, tools, seconds, log, epoch_ms, 0, checkpoint, approve, answers, (), store, before, after, unhandled=unhandled)
 
     def session(self, tools=(), *, seed=None, saved=None):
         """A `Session` with these tools, for code that runs one cell after another. `saved` is what `Session.save` returned."""
         return Session(self, as_tools(tools), seed, saved)
 
     async def _perform(self, start, tools, seconds, log, epoch_ms, seed, checkpoint, approve, answers, skip, store=None,
-                       before=None, after=None, _plan=False, cell=False):
+                       before=None, after=None, _plan=False, cell=False, unhandled=None):
         """Run what `start` gives a context to: a script, or a cell of a session."""
+        if unhandled is not None and (not callable(unhandled) or inspect.iscoroutinefunction(unhandled)):
+            raise TypeError('unhandled must be a synchronous function')
         deadline = time.monotonic() + seconds
         old = checkpoint.encode()
         decisions = {k: v for k, v in (('approve', list(approve)), ('answers', answers), ('skip', list(skip))) if v}
@@ -369,12 +384,14 @@ class Sandbox:
                     await asyncio.wait_for(moved.wait(), deadline - time.monotonic())
                 except TimeoutError:
                     raise ScriptError('timeout') from None
-            if not _plan:
-                return value
-            record = self._text(self._c.hb_checkpoint, run)
-            if json.loads(record.partition('\n')[0]).get('lost'):
-                raise ScriptError('checkpoint_limit', 'the plan takes more than checkpoint_bytes')
-            return Plan(self.pending(record), value, record)
+            if _plan:
+                record = self._text(self._c.hb_checkpoint, run)
+                if json.loads(record.partition('\n')[0]).get('lost'):
+                    raise ScriptError('checkpoint_limit', 'the plan takes more than checkpoint_bytes')
+                value = Plan(self.pending(record), value, record)
+            if unhandled is not None:
+                self._tell(run, unhandled, 0 if cell else 1)
+            return value
         except ScriptError as e:
             if cell:
                 self._c.hb_cancel(run)      # The script must not go on after its error.
@@ -521,7 +538,7 @@ class Session:
             self.close()
             raise ValueError(f'cannot restore the session: {data}')
 
-    async def run(self, source, *, seconds=5.0, log=None, epoch_ms=None, checkpoint='', approve=(), answers=None, skip=(), before=None, after=None):
+    async def run(self, source, *, seconds=5.0, log=None, epoch_ms=None, checkpoint='', approve=(), answers=None, skip=(), before=None, after=None, unhandled=None):
         """Run a cell and return its last expression or what it returns.
 
         A value that JSON cannot hold comes as None for `undefined`, or as an `Opaque`. After an exception the session goes
@@ -533,7 +550,7 @@ class Session:
             return self._handle if box._c.hb_run_cell(self._handle, code, len(code), byref(context)) else 0
         self._running = True
         try:
-            return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, None, before, after, cell=True)
+            return await box._perform(start, self._tools, seconds, log, epoch_ms, self._seed, checkpoint, approve, answers, skip, None, before, after, cell=True, unhandled=unhandled)
         finally:
             self._running = False
 

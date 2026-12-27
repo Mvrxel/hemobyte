@@ -195,7 +195,22 @@ static void details(void) {
     CHECK(hb_failure(h, text, sizeof text) == sizeof expected - 1 && !memcmp(text, expected, sizeof expected - 1));
     CHECK(hb_release(h) && !hb_failure(h, text, sizeof text));
     h = start("export default () => 1");
-    CHECK(!hb_failure(h, text, sizeof text) && hb_release(h));
+    CHECK(!hb_failure(h, text, sizeof text) && !hb_unhandled(h, text, sizeof text) && hb_release(h));
+
+    /* Rejections that nobody handled, once the run has ended well. */
+    uint8_t list[128];
+    const char ignored[] = "[{\"message\":\"Error: no\",\"line\":2,\"column\":6,\"kind\":\"ToolError\",\"suggestions\":[]}]";
+    h = start("export default async () => {\n  ask(); await ask(); return 1 }");
+    uint32_t first = expect(h, hbc_Kind_Call, "ask", "[]"), second = expect(h, hbc_Kind_Call, "ask", "[]");
+    CHECK(hb_fail(h, first, BYTES("no")) && !hb_unhandled(h, list, sizeof list) && hb_reply(h, second, false, BYTES("1")));
+    list[0] = 'x';
+    CHECK(hb_unhandled(h, list, sizeof ignored - 2) == sizeof ignored - 1 && list[0] == 'x');
+    expect(h, hbc_Kind_Done, "", "1");
+    CHECK(hb_unhandled(h, list, sizeof list) == sizeof ignored - 1 && !memcmp(list, ignored, sizeof ignored - 1) && hb_release(h));
+
+    h = start("export default () => { Promise.reject(1); return 1n }");
+    expect(h, hbc_Kind_Failed, "script", NULL);
+    CHECK(!hb_unhandled(h, list, sizeof list) && hb_release(h));
 }
 
 /* Where a script failed, and how it sees the failure of a tool. */
@@ -1906,6 +1921,22 @@ static void saved_sessions(void) {
         CHECK(hb_release(t));
     }
     CHECK(hb_release(s));
+
+    s = hb_open_session(BYTES("[]"), &p);
+    cell(s, "Promise.reject(42);2", hbc_Kind_Done, "", "2");
+    saved = hb_save_session(s, text, sizeof text);
+    CHECK(saved.status == hbc_SaveStatus_Saved && saved.len < sizeof text && hb_release(s));
+    t = restore(text, saved.len, "[]", p);
+    expect(t, hbc_Kind_Closed, "", "");
+    CHECK(!hb_unhandled(t, NULL, 0) && hb_release(t));
+
+    text[saved.len] = 0;
+    char *source = strstr((char *)text, "Promise.reject(42);2");
+    CHECK(source);
+    memcpy(source, "Promise.reject(43);3", sizeof "Promise.reject(43);3" - 1);
+    t = restore(text, saved.len, "[]", p);
+    expect(t, hbc_Kind_Failed, "restore", NULL);
+    CHECK(!hb_unhandled(t, NULL, 0) && hb_release(t));
 
     p.checkpoint_bytes = 200;
     s = hb_open_session(BYTES("[\"ask\"]"), &p);
