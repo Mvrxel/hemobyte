@@ -2165,6 +2165,31 @@ static hbc_VmStatus vm_cell(uint64_t vm, const char *source) {
     return hb_vm_do(vm, 21, 0, program.bytes, program.len);
 }
 
+static double vm_now(uint8_t *host) { return ((Desk *)host)->calls; }
+
+static void template_clock(void) {
+    Desk desk = {.calls = 100};
+    hbc_Profile p = hb_default_profile();
+    p.web_globals = true;
+    hbc_VmHost host = {.now = vm_now, .write = vm_write, .host = (uint8_t *)&desk};
+    uint64_t vm = hb_vm_new(&p, &host), clock;
+    CHECK(vm_eval(vm, "() => performance.now()") == hbc_VmStatus_Value);
+    memcpy(&clock, desk.reply.bytes + 1, 8);
+    static uint8_t state[1 << 16];
+    hbc_Saving saved = hb_vm_save(vm, state, sizeof state);
+    CHECK(saved.status == hbc_SaveStatus_Saved && saved.len <= sizeof state && hb_vm_free(vm));
+    host.fresh = true;
+    hbc_Loading load = hb_vm_load(state, saved.len, &p, &host);
+    CHECK(load.status == hbc_LoadStatus_Loaded);
+    const uint8_t receiver = 0; /* undefined */
+    for (int i = 0; i < 2; i++) {
+        desk.calls += 7;
+        CHECK(hb_vm_do(load.vm, 3, clock, &receiver, 1) == hbc_VmStatus_Value);
+        CHECK(number(desk.reply.bytes, desk.reply.len) == i * 7);
+    }
+    CHECK(hb_vm_free(load.vm));
+}
+
 static void bare_vm(void) {
     Desk desk = {.calls = 0};
     hbc_Profile p = hb_default_profile();
@@ -2333,6 +2358,7 @@ int main(void) {
     sessions();
     saved_sessions();
     bare_vm();
+    template_clock();
     uint64_t h = start("export default () => { ask(); throw Error('no'); }");
     expect(h, hbc_Kind_Failed, "script", NULL);
     CHECK(hb_release(h));

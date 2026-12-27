@@ -458,7 +458,7 @@ const { vm, refs } = Vm.load(template, { seed: 42, steps: 100_000 });
 try { console.log(refs.start.call(undefined, [3, 7]).json()); } finally { vm.free(); }
 ```
 
-Each load has its own heap, host functions, clock, time zone and interrupt. With `seed` (including zero), `Math.random` starts from that seed, `performance.now()` starts over and the new limits apply. Without `seed`, the random sequence and elapsed clock continue and limits can only decrease. Neither mode rewrites values already computed by the setup, including dates, random numbers and closed-over data.
+Each load has its own heap, host functions, clock, time zone and interrupt. With `seed` (including zero), `Math.random` starts from that seed, `performance.now()` counts from the first script or call and the new limits apply. Without `seed`, the random sequence and elapsed clock continue and limits can only decrease. Neither mode rewrites values already computed by the setup, including dates, random numbers and closed-over data.
 
 A template must have no paused script, queued jobs, unhandled rejections, pending host tickets or running cells. Use the same `webGlobals`, `typescript`, `codeFromStrings` and Intl setting as at setup. A mismatch throws `StateError` with reason `limits` before `functions` runs. All saved globals, including the presence or absence of `console`, stay as they were.
 

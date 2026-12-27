@@ -116,10 +116,9 @@ export class Vm {
         else this.#handle = engine.call('hb_vm_new', profile, host);
         if (!this.#handle) throw new Error('the engine could not start a VM');
         this.global = this.#do(GLOBAL)[0];
-        // Without a listener a script should not find that it can print. In any case, performance.now() counts from here.
+        // New VMs start the clock here. A template starts it on the first script or call.
         if (!state) this.eval(log ? '' : 'delete globalThis.console; delete globalThis.print');
         else if (!fresh) this.#waiting = this.#do(MAY_WAIT)[1];
-        else if (flags.webGlobals) this.eval('');
         Object.assign(this.#host, { interrupt, pause, log });
     }
 

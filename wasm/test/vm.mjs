@@ -692,14 +692,15 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         const state = original.save({ describe, count });
         let now = 100, stop = false;
         const a = Vm.load(state, { seed: 0, webGlobals: true, now: () => now, functions: () => () => 10, interrupt: () => stop });
-        now += 7;
+        now = 101; // The first call starts the clock, not the load.
         same(a.refs.describe.call(undefined, false), expected);
+        now += 7;
         same(a.refs.count.call(), 11);
         a.vm.eval('globalThis.x = 1; Reflect.set(Array.prototype, "x", 2); Promise.resolve().then(() => ++x)');
         const b = Vm.load(state, { seed: 8n, webGlobals: true, now: () => 20, timeZone: 'America/Los_Angeles', functions: () => () => 20 });
         same(b.refs.count.call(), 21);
         same(b.vm.eval('[typeof x, typeof [].x, Date.now(), performance.now(), new Date(0).getTimezoneOffset()]').json(), ['undefined', 'undefined', 20, 0, 480]);
-        same(a.vm.eval('[x, Date.now(), performance.now(), new Date(0).getTimezoneOffset()]').json(), [1, 107, 7, 0]);
+        same(a.vm.eval('[x, Date.now(), performance.now(), new Date(0).getTimezoneOffset()]').json(), [1, 108, 7, 0]);
         for (const [vm, seed] of [[a.vm, 0], [b.vm, 8n]]) {
             const draw = '[Math.random(), Math.random()].join()';
             same(vm.eval(draw), new Vm({ seed }).eval(draw));
