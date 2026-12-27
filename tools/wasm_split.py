@@ -48,6 +48,8 @@ EXTRAS = {
     'properties': 'other_edges script_index',
     'weak references': 'weak_ref_call registry_call',
     'iterator zip': 'Vm.iterator_zip Vm.zip_close_all',
+    # Backreferences and Greek final sigma, not ordinary case-insensitive character classes.
+    'case rules': 'canonicalize string_cased_neighbor',
 }
 CALLS = set(re.findall(r'\b(?:hb|blood)_\w+', ''.join(path.read_text() for path in Path(__file__).parents[1].glob('wasm/src/*.js'))))
 GAP = 16        # A segment costs about as much as so many bytes that nobody needs.

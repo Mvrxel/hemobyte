@@ -34,6 +34,8 @@ test('each extra works on first use without Intl', () => {
         ['new WeakRef({ x: 42 }).deref().x', 42],
         ['new FinalizationRegistry(() => {}).unregister({})', false],
         ['Iterator.zip([[4], [2]]).next().value.join("")', '42'],
+        [String.raw`/(é)\1/iu.test('éÉ')`, true],
+        ['"ΟΣ".toLowerCase()', 'ος'],
         ['import("missing").catch(() => { globalThis.result = 42 })', 42],
     ]) {
         const vm = new Vm({ ...options, typescript });
