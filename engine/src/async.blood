@@ -28,12 +28,13 @@ fn Vm.async_closure(mut vm: Vm, body: Value) -> Value fails { Stop } {
 
 /// The generic way in, for calls that enter_native does not take. `this`, arguments and the public callee are already in
 /// place. The body starts synchronously and even a throw from a parameter initializer rejects the promise.
-fn Vm.async_call(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
+fn Vm.async_call(mut vm: Vm, c: Call, open: bool = false) -> Value needs { hb.Host } fails { Stop } {
     let outer = vm.promise_new()?
     vm.root(outer)
     let top = vm.top
     let floor = vm.frames.len()
     if (try vm.start_frame(c)) is .Err(e) { vm.promise_failure(outer, e)?; return outer }
+    if open { vm.frames[floor].flags = FF_ENTRY | FF_OPEN }
     vm.async_run(outer, floor, top)?
     outer
 }
@@ -41,8 +42,16 @@ fn Vm.async_call(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } 
 /// Only the async entry frame can yield here. A nested async call settles its own promise, and synchronous callees have
 /// returned by the time we reach Await.
 priv fn Vm.async_run(mut vm: Vm, outer: Value, floor: u64, top: u64) needs { hb.Host } fails { Stop } {
+    let r = try vm.run(floor)
+    if r is .Err(.Halt(.Parked)) {
+        if vm.parked is .Some(p) { vm.parked = .Some(Parked { outer, ..p }) }
+        fail Stop.Halt(.Parked)
+    }
+    vm.async_after(outer, floor, top, r)?
+}
+fn Vm.async_after(mut vm: Vm, outer: Value, floor: u64, top: u64, r: Result<Value, Stop>) needs { hb.Host } fails { Stop } {
     defer { vm.frames.truncate(floor); vm.top = top; vm.high = std.num.max(vm.high, top) }
-    let value = vm.run(floor) catch { e => {
+    let value = match r { .Ok(v) => v, .Err(e) => {
         if e is .Throw(_) { vm.agent_rejection(outer) }
         vm.async_failure(outer, e)?
         return
@@ -90,7 +99,8 @@ fn Vm.async_resume(mut vm: Vm, r: Reaction) needs { hb.Host } fails { Stop } {
     let value = if r.kind == ON_AWAIT { vm.promise_result(r.source) } else { r.yes }
     let d = vm.heap.promises[vm.job_data(outer)].task.to_u64()
     assert vm.heap.generators[d].state == .Yield
-    vm.wake(d, FF_ENTRY, UNDEF, value, C_NORMAL) catch { e => { vm.async_failure(outer, e)?; return } }
+    let flags = if vm.can_open() { FF_ENTRY | FF_OPEN } else { FF_ENTRY }
+    vm.wake(d, flags, UNDEF, value, C_NORMAL) catch { e => { vm.async_failure(outer, e)?; return } }
     if !ok && !vm.unwind(Stop.Throw(value), floor) {
         vm.agent_rejection(outer)
         vm.async_failure(outer, Stop.Throw(value))?

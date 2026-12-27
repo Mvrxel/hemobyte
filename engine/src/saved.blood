@@ -426,13 +426,13 @@ impl Saved for Registry {
         t.flag(mut r.queued)?
     }
 }
-/// Phase.Running cannot occur: nothing is saved while a frame is on the stack.
+/// A running task has its registers on the stack but needs room to take them back at the next await.
 impl Saved for Suspended {
     fn blank() -> Suspended { Suspended {} }
     fn pass(mut s: Suspended, mut t: Tape) fails { Damaged } {
         let phase = match s.state { .Start => 0u64, .Yield => 1, .Done => 2, .Running => 3 }
-        t.below(mut phase, 3)?
-        s.state = match phase { 0 => Phase.Start, 1 => .Yield, _ => .Done }
+        t.below(mut phase, 4)?
+        s.state = match phase { 0 => Phase.Start, 1 => .Yield, 2 => .Done, _ => .Running }
         if phase == 2 { if t.loading { s = Suspended {} }; return }
         t.value(mut s.callee)?
         t.id(IN_CODES, mut s.code)?
@@ -445,6 +445,7 @@ impl Saved for Suspended {
         t.u8(mut s.to)?
         t.u8(mut s.kind)?
         let live = t.count(s.live.to_u64(), 1)?
+        if phase == 3 && live != 0 { fail Damaged {} }
         if live > s.size.to_u64() || s.size > MAX_REGS || s.to.to_u32() >= s.size || s.kind.to_u32() >= s.size { fail Damaged {} }
         s.live = live.to_u32()
         if t.loading { s.regs = Vec.filled(s.size.to_u64(), UNDEF) }
@@ -1076,10 +1077,9 @@ priv fn Tape.module(mut t: Tape, mut m: Module) fails { Damaged } {
 
 /// What the script can still get at, table by table, and how many bytes that is. Every weak reference counts as a strong one,
 /// and nothing is freed: a collection would clear WeakRefs, queue finalizers and drop the code that a pending call names, and
-/// a script can see all of that. Precondition: no frame is on the stack.
+/// a script can see all of that. Precondition: no script is running.
 fn Vm.reach(mut vm: Vm) -> (Vec<Vec<bool>>, u64) {
     vm.heap.begin()
-    vm.heap.mark_all(vm.roots)
     vm.mark_parts()
     vm.heap.mark(vm.hint.error)
     for i in 0..vm.heap.pending.len() { if vm.heap.pending[i].promise != UNDEF { let code = vm.heap.pending[i].code; vm.heap.mark_code(code) } }
@@ -1148,6 +1148,7 @@ priv fn Vm.reached(vm: Vm, codes: Vec<bool>) -> Vec<Vec<bool>> {
         if h.promises[d].status == UNDEF { h.reached_reactions(h.promises[d].first, mut live) }
     }
     h.reached_reactions(vm.jobs.head, mut live)
+    h.reached_reactions(vm.jobs.current, mut live)
     for i in 0..vm.realms.len() { live[IN_REALMS][i] = i == 0 || h.realm_live(i) }
     for i in 0..vm.modules.len() { live[IN_MODULES][i] = vm.modules[i].entry != UNDEF && live[IN_REALMS][vm.modules[i].realm.to_u64()] }
     for c in 0..codes.len() { if codes[c] { live[IN_CODES][c] = true; live[IN_SCRIPTS][vm.codes[c].script.to_u64()] = true } }
@@ -1283,7 +1284,85 @@ priv fn Vm.pass_handles(mut vm: Vm, mut t: Tape) fails { Damaged } {
     }
 }
 
-/// Precondition: no frame is on the stack, no job runs, and the running realm is the first.
+/// The program counter of a pause is just before the instruction that did not run.
+priv fn Vm.pass_parked(mut vm: Vm, mut t: Tape) fails { Damaged } {
+    let parked = vm.is_parked()
+    t.flag(mut parked)?
+    if !parked {
+        if t.loading { for s in vm.heap.generators { if s.state == .Running { fail Damaged {} } } }
+        return
+    }
+    let p = vm.parked ?? Parked { kind: .Answer, operation: .Eval, depth: 0 }
+    let again = p.kind == .Again
+    t.flag(mut again)?
+    t.value(mut p.outer)?
+    t.maybe_id(IN_REACTIONS, mut vm.jobs.current)?
+    t.word(mut vm.top)?
+    let high = t.count(vm.high, 1)?
+    if vm.top > high { fail Damaged {} }
+    if high > vm.limits.stack_slots { t.short = true; fail Damaged {} }
+    if high > vm.stack.len() { vm.grow(high) catch { _ => fail Damaged {} } }
+    for i in 0..high { t.value(mut vm.stack[i])? }
+    let count = t.count(vm.frames.len(), 6)?
+    if count == 0 { fail Damaged {} }
+    let base = 0u64
+    for n in 0..count {
+        let f = if t.loading { Frame { code: 0, func: NO_ID, data: 0, base: 0, pc: 0, flags: 0, new_target: UNDEF } } else { vm.frames[n] }
+        t.id(IN_CODES, mut f.code)?
+        t.maybe_id(IN_OBJS, mut f.func)?
+        t.u32(mut f.base)?
+        t.u32(mut f.pc)?
+        t.u32(mut f.flags)?
+        t.value(mut f.new_target)?
+        if !t.loading { continue }
+        if f.func != NO_ID && vm.heap.objs[f.func.to_u64()].class != .Function { fail Damaged {} }
+        f.data = vm.func_data(f.func).to_u32()
+        if f.base.to_u64() <= base { fail Damaged {} }
+        base = f.base.to_u64()
+        let code = f.code.to_u64()
+        let pc = if n + 1 == count && again { f.pc.wrapping_add(1u32) } else { f.pc }
+        if pc.to_u64() >= vm.codes[code].ins.len() || !vm.runs_here(f.code) { fail Damaged {} }
+        if base + vm.codes[code].regs.to_u64() > (if n + 1 == count { vm.top } else { high }) { fail Damaged {} }
+        if base + WINDOW > vm.limits.stack_slots { t.short = true; fail Damaged {} }
+        if base + WINDOW > vm.stack.len() { vm.grow(base + WINDOW) catch { _ => fail Damaged {} } }
+        vm.frames.push(f)
+    }
+    if !t.loading { return }
+    if !vm.may_stand() { fail Damaged {} }
+    let last = vm.frames[count - 1]
+    let ins: [Ins] = vm.codes[last.code.to_u64()].ins
+    if again {
+        if !(ins[last.pc.wrapping_add(1u32).to_u64()].op is .Poll | .Call | .CallApply | .CallSpread) { fail Damaged {} }
+        p.kind = .Again
+    } else {
+        let i = ins[last.pc.to_u64()]
+        if !(i.op is .Call | .CallSpread | .New) { fail Damaged {} }
+        p.to = last.base + i.a.to_u32()
+        if p.to.to_u64() >= vm.top { fail Damaged {} }
+    }
+    let first = vm.frames[0]
+    p.operation = if vm.jobs.current != NO_ID { Operation.Jobs } else if first.func == NO_ID { Operation.Eval } else { Operation.Call }
+    if p.outer != UNDEF && vm.class_of(p.outer) != .Promise { fail Damaged {} }
+    let task = NO_ID
+    if p.operation == .Jobs {
+        let r = vm.heap.reactions[vm.jobs.current.to_u64()]
+        if r.next != NO_ID || r.realm != 0 { fail Damaged {} }
+        if r.kind >= ON_AWAIT {
+            if p.outer == UNDEF || r.child != p.outer { fail Damaged {} }
+            task = vm.heap.promises[vm.job_data(p.outer)].task
+            if task == NO_ID { fail Damaged {} }
+            let d = task.to_u64()
+            if vm.heap.generators[d].state != .Running || vm.heap.generators[d].code != first.code || vm.heap.generators[d].size != vm.codes[first.code.to_u64()].regs { fail Damaged {} }
+        } else if r.kind != ON_CALL { fail Damaged {} }
+    }
+    for d in 0..vm.heap.generators.len() { if vm.heap.generators[d].state == .Running && d != task.to_u64() { fail Damaged {} } }
+    p.depth = if again { 1u32 } else { 2u32 }
+    if p.outer != UNDEF && task == NO_ID { p.depth += 1 }
+    if p.depth > vm.limits.native_depth { t.short = true; fail Damaged {} }
+    vm.parked = .Some(p)
+}
+
+/// Precondition: no script runs and the running realm is the first.
 priv fn Vm.pass(mut vm: Vm, mut t: Tape, image: Vm) fails { Damaged } {
     t.first = image.table_sizes()
     if t.loading { t.live = Vec.filled(TABLES, []) }
@@ -1319,6 +1398,7 @@ priv fn Vm.pass(mut vm: Vm, mut t: Tape, image: Vm) fails { Damaged } {
     t.u8(mut vm.heap.owner)?
     t.maybe_id(IN_REACTIONS, mut vm.jobs.head)?
     t.maybe_id(IN_REACTIONS, mut vm.jobs.tail)?
+    vm.pass_parked(mut t)?
     t.value(mut vm.jobs.rejected)?
     t.value(mut vm.jobs.last_rejected)?
     t.value(mut vm.kept)?
@@ -1384,9 +1464,9 @@ priv fn Tape.place(mut t: Tape, mut place: Option<AgentLocation>) fails { Damage
     if t.loading { place = .Some(move at) }
 }
 
-/// Precondition: no frame is on the stack and no job runs, as between two calls of AgentRun.pump.
+/// A script may stand still, but not run.
 priv fn Vm.write(mut vm: Vm, mut t: Tape) fails { Damaged } {
-    if !vm.frames.is_empty() || vm.jobs.running || vm.realm != 0 || !vm.heap.waiters.entries.is_empty() { fail Damaged {} }
+    if !vm.frames.is_empty() && !vm.is_parked() || vm.jobs.running || vm.realm != 0 || !vm.heap.waiters.entries.is_empty() { fail Damaged {} }
     vm.heap.end_loans()
     let (live, _) = vm.reach()
     t.live = move live
@@ -1488,7 +1568,7 @@ pub enum LoadError { Damaged, OtherEngine, Limits }
 priv const MAGIC: u32 = 0x5362_6889u32
 priv const FRAME: u64 = 21
 /// Go up when a change to the engine gives the parts of a state another meaning without changing STATE_ID.
-priv const STATE_FORMAT: u64 = 2
+priv const STATE_FORMAT: u64 = 3
 
 /// Names what the numbers in a state mean: the engine's version, its instructions and what the image has under which id.
 @budget(max_steps: 500000000, max_heap_allocs: 10000000)

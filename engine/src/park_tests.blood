@@ -1,0 +1,233 @@
+/// Compare each turn and each job, not just the value at the end.
+namespace park_tests
+
+priv service Desk {
+    fn set(waits: bool, pauses: bool)
+    fn take() -> i32
+    fn log() -> str
+}
+priv layer Slow: hb.Host, Desk {
+    let waits: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let pause: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let asked: std.sync.Atomic<i32> = std.sync.Atomic.new(0i32)
+    let seen: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn set(w: bool, p: bool) { waits.store(w, .Relaxed); pause.store(p, .Relaxed) }
+    fn take() -> i32 { asked.load(.Relaxed) }
+    fn log() -> str { seen.with { mut s => std.mem.take(mut s) } }
+    fn pauses() -> bool { pause.load(.Relaxed) }
+    fn now_ms() -> f64 { 1000.0 }
+    fn seed() -> u64 { 7 }
+    fn load(_specifier: str, _referrer: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, bytes: [u8]) { seen.with { mut s => s.push(std.text.from_utf8_lossy(bytes)) } }
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id == 2 { pause.store(true, .Relaxed); return hb.UNDEF }
+        let n = vm.arg(c, 0)
+        let x = if n.is_int() { n.as_int() } else { 0i32 }
+        seen.with { mut s => s.push("ask($x);") }
+        if waits.load(.Relaxed) {
+            asked.store(x, .Relaxed)
+            fail vm.park(c)
+        }
+        answer(mut vm, x)?
+    }
+}
+
+priv fn answer(mut vm: hb.Vm, n: i32) -> hb.Value fails { hb.Stop } {
+    if n < 0 { fail vm.error(.Range, "refused $n") }
+    if n == 99 {
+        let key = vm.key_of("reply")?
+        if vm.heap.find(vm.global_object.id(), key) is .Some(p) { return p.value }
+    }
+    hb.Value.int(n * 10)
+}
+
+priv fn through(mut vm: hb.Vm, move r: Result<hb.Value, hb.EvalError>, save: bool, mut stops: u32) -> Result<hb.Value, hb.EvalError> needs { hb.Host, Desk } {
+    while r is .Err(.Halted(.Parked)) {
+        assert vm.is_parked() && vm.depth == 0
+        assert (try vm.pump_jobs(1)) is .Err(_)
+        stops += 1
+        assert stops < 10000
+        if save {
+            let bytes = vm.save() catch { _ => { assert false; return move r } }
+            let next = hb.Vm.load(bytes, vm.limits) catch { _ => { assert false; return move r } }
+            vm = move next
+        }
+        vm.collect()
+        let n = Desk.take()
+        r = try vm.go_on { mut guest => try answer(mut guest, n) }
+    }
+    move r
+}
+
+priv fn outcome(src: str, limits: hb.Limits, waits: bool, pauses: bool, save: bool, call: bool = false) -> (str, u32) {
+    provide { Slow } {
+        let vm = hb.Vm.new(limits)
+        vm.host_fn("ask", 1, 1) catch { _ => return ("no host function", 0u32) }
+        Desk.set(waits, pauses)
+        let stops = 0u32
+        let first = try vm.eval(std.bytes.of_str(src), "park.js", false)
+        if call && first is .Ok(f) {
+            first = match try vm.enter_open(f, hb.UNDEF, [hb.Value.int(2)]) {
+                .Ok(v) => .Ok(v), .Err(.Throw(v)) => .Err(.Thrown(v)), .Err(.Halt(h)) => .Err(.Halted(h))
+            }
+        }
+        let shown = match through(mut vm, move first, save, mut stops) {
+            .Ok(v) => vm.inspect(v)
+            .Err(e) => vm.describe(e)
+        }
+        shown.push(" | ${vm.fuel} ${Desk.log()}")
+        for _ in 0..100 {
+            match try vm.pump_jobs(1) {
+                .Ok(s) => { if s.ran == 0 { break } }
+                .Err(.Halted(.Parked)) => {
+                    let r = through(mut vm, .Err(.Halted(.Parked)), save, mut stops)
+                    if r is .Err(e) { shown.push(" job: ${vm.describe(e)}"); break }
+                }
+                .Err(e) => { shown.push(" job: ${vm.describe(e)}"); break }
+            }
+            shown.push(" | ${vm.fuel} ${Desk.log()}")
+        }
+        assert !vm.is_parked() && vm.depth == 0 && vm.frames.is_empty() && vm.top == 0
+        let _ = try vm.unhandled(100) { mut guest, v => shown.push(" rejected ${guest.describe(.Thrown(v))}"); .Ok(true) }
+        Desk.set(false, false)
+        let last = match try vm.eval(b"String(globalThis.out ?? '')", "end.js", false) { .Ok(v) => vm.inspect(v), .Err(e) => vm.describe(e) }
+        ("$shown $last", stops)
+    }
+}
+
+priv fn same(mut bad: Vec<str>, name: str, src: str, want: str, pause: bool = false, call: bool = false) {
+    for stress in [false, true] { compare(mut bad, name, src, want, stress, pause, call) }
+}
+priv fn compare(mut bad: Vec<str>, name: str, src: str, want: str, stress: bool, pause: bool, call: bool) {
+    let limits = hb.Limits { steps: 3_000_000, gc_stress: stress, interruptible: true }
+    let (plain, _) = outcome(src, limits, false, false, false, call)
+    if !plain.contains(want) { bad.push("$name: $plain") }
+    for save in [false, true] {
+        let (got, stops) = outcome(src, limits, !pause, pause, save, call)
+        if got != plain || stops == 0 { bad.push("$name, stress $stress, save $save, stops $stops:\n$plain\nbut\n$got") }
+    }
+}
+
+test "standing in a call leaves the expression, arguments, handlers and completion value in place" {
+    let bad: Vec<str> = []
+    same(mut bad, "expression", "ask(1) + ask(2) * ask(3)", "610")
+    same(mut bad, "nested calls", "const f = (a, b) => a + ask(b); const g = n => n ? f(g(n - 1), n) : 0; g(5)", "150")
+    same(mut bad, "loop", "let s = 0; for (const x of [1, 2, 3]) { s += ask(x); if (s > 25) break } for (const k in {a: 1, b: 2}) s += ask(k.length); s", "50")
+    same(mut bad, "caught", "const log = []; for (const n of [1, -1, 2]) try { log.push(ask(n)) } catch (e) { log.push(e.message, e instanceof RangeError) } finally { log.push(ask(0)) } log.join()", "10,0,refused -1,true,0,20,0")
+    same(mut bad, "not caught", "function deep() { return ask(-4) }\ndeep()", "refused -4")
+    same(mut bad, "constructor", "class A { constructor(n) { this.a = n + ask(1) } } class B extends A { constructor() { super(ask(2)); this.b = ask(3) } } const o = new B(); o.a + o.b", "60")
+    same(mut bad, "destructuring", r#"const { a = ask(1), b: { c = ask(2) } = {} } = {}; const [x = ask(3), ...y] = [undefined, ask(4)]; `${a} ${c} ${x} ${y}`"#, "10 20 30 40")
+    same(mut bad, "spread", "function f(x) { return ask(...[x,2,3]) + arguments[2] } f(4,5,6)", "46")
+    same(mut bad, "template", r#"const o = {tag(s,n) {return ask(n)}}; if (true) {o.tag`a${2}` + o?.tag?.(null,3)}"#, "50")
+    same(mut bad, "called", "x => ask(x) + ask(1)", "30", false, true)
+    for error in bad { std.test.fail_msg(error) }
+}
+
+test "standing in an async function or a handler finishes just its job" {
+    let bad: Vec<str> = []
+    same(mut bad, "async function", "var out = []; const f = async n => { out.push(ask(n)); await null; out.push(ask(n + 1)); try { ask(-1) } catch (e) { out.push(e.message) } await null; return ask(7) }; f(1).then(x => out.push(x, ask(8))); out.push('sync'); 1", "10,sync,20,refused -1,70,80")
+    same(mut bad, "two at once", "var out = []; const f = async n => { for (let i = 0; i < 3; i++) { out.push(n + ask(i)); await i } }; f('a'); f('b'); 1", "a0,b0,a10,b10,a20,b20")
+    same(mut bad, "handlers", "var out = []; Promise.resolve(1).then(x => ask(x)).then(async x => { out.push(x, ask(2)); await 0; out.push(ask(3)); return ask(-5) }).catch(e => { out.push(e.message, ask(4)); throw e }); 1", "10,20,30,refused -5,40")
+    same(mut bad, "returns promise", "var out = []; Promise.resolve(-2).then(Math.abs).then(x => Promise.resolve(ask(x))).then(x => out.push(x)); 1", "20")
+    same(mut bad, "answer", "var out = [], reply = {get then(){out.push('then');return ok => ok(1)}}; Promise.resolve().then(() => ask(99)).then(x => out.push(x)); 1", "then,1")
+    same(mut bad, "error answer", "var reply = Error('a reply'); Promise.resolve().then(() => {throw ask(99)}); 1", "rejected Error: a reply")
+    same(mut bad, "called", "var out = []; async n => { out.push(ask(n)); await 0; out.push(ask(3)); throw Error('lost') }", "20,30", false, true)
+    for error in bad { std.test.fail_msg(error) }
+}
+
+test "standing at a poll goes on even if the host always asks for a pause" {
+    provide { Slow } {
+        let vm = hb.Vm.new(hb.Limits { interruptible: true })
+        vm.host_fn("pause", 0, 2)?
+        let _ = vm.eval(b"[1].map(() => pause())", "map.js", false)?
+        Desk.set(false, false)
+        assert vm.eval(b"Math.abs(-2)", "next.js", false)? == hb.Value.int(2)
+    }
+    let bad: Vec<str> = []
+    same(mut bad, "recursion", "function f(n){return n ? 1 + f(n-1) : 0} f(1200)", "1200", true)
+    same(mut bad, "built-in", "let s = 0; for (let i=0;i<8;i++) s += [1,2,3].map(x=>x+1)[1]; s", "24", true)
+    same(mut bad, "generator", "function* g(){ let i=0; while(i<3000)i++; yield i } const n=g().next().value; ask(1)+n", "3010", true)
+    same(mut bad, "jobs", "var out = 0; const f = async () => { await 1; for (let i=0;i<3000;i++) out++ }; f(); 1", "3000", true)
+    for error in bad { std.test.fail_msg(error) }
+}
+
+test "standing in a loop of constructors" {
+    let bad: Vec<str> = []
+    // A collection at every new needs fewer laps, but still has to cross several poll boundaries.
+    for (n, stress) in [(100000u32, false), (2048u32, true)] {
+        compare(mut bad, "construct", "function C() {} let i = 0; for (; i < $n; i++) new C(); i", "$n", stress, true, false)
+    }
+    for error in bad { std.test.fail_msg(error) }
+}
+
+test "standing is refused wherever a caller on the native stack would have to go on" {
+    let message = "TypeError: this call cannot wait here. Call the function directly from a script or a loop"
+    for src in [
+        "[1].map(x => ask(x))", "[2,1].sort((a,b) => ask(a)-b)", "ask.call(null,1)", "ask.apply(null,[1])", "ask.bind(null,1)()",
+        "({get x(){return ask(1)}}).x", "[...{[Symbol.iterator](){return ask(1)}}]", "for(const x of {[Symbol.iterator](){return this},next(){return ask(1)}}){}",
+        "(function*(){yield ask(1)})().next()", "String({toString(){return ask(1)}})", "new Proxy({},{get(){return ask(1)}}).x", "eval('ask(1)')"
+    ] {
+        let (got, stops) = outcome("var out = []; for(let i=0;i<10;i++) try { $src } catch(e){out.push(String(e))} out.length===10 && out.every(x=>x===out[0]) ? out[0] : 'wrong'", hb.Limits {}, true, false, false)
+        if stops != 0 || !got.starts_with("\"$message\"") { std.test.fail_msg("$src: $got") }
+    }
+    for src in ["Promise.resolve().finally(()=>ask(1))", "Promise.resolve({then(){ask(1)}})", "Promise.resolve().then(Math.abs).then(ask)"] {
+        let (got, stops) = outcome("$src; 1", hb.Limits {}, true, false, false)
+        if stops != 0 || !got.contains(message) { std.test.fail_msg("$src: $got") }
+    }
+}
+
+test "giving up while standing does not enter a catch or finally or finish a handler" {
+    provide { Slow } {
+        for ends in [false, true] {
+            for (pause, job, src) in [
+                (false, false, "f()"), (true, false, "while(true){}"), (false, true, "(async()=>{await 1; f()})()"),
+                (false, true, "Promise.resolve().then(f).then(()=>out++,()=>out++)")
+            ] {
+                let limits = hb.Limits { interruptible: true, halt_ends_turn: ends, gc_stress: true }
+                let vm = hb.Vm.new(limits)
+                vm.host_fn("ask", 1, 1)?
+                Desk.set(true, false)
+                let prefix = "var out=0; function f(){try{ask(1)}catch(e){out++}finally{out++}}; function later(){Promise.resolve().then(()=>out+=10)};"
+                let _ = vm.eval(std.bytes.of_str(prefix), "setup.js", false)?
+                if !job { let _ = vm.eval(b"later()", "later.js", false)? }
+                Desk.set(true, pause)
+                let code = if job { "$src; later()" } else { "try{$src}finally{out++}" }
+                let r = try vm.eval(std.bytes.of_str(code), "a.js", false)
+                if job { assert r is .Ok(_); assert (try vm.pump_jobs(1)) is .Err(.Halted(.Parked)) }
+                else { assert r is .Err(.Halted(.Parked)) }
+                let state = vm.save()?
+                vm = hb.Vm.load(state, limits)?
+                vm.give_up()
+                assert vm.cancelled && !vm.is_parked() && vm.depth == 0
+                Desk.set(false, false)
+                vm.collect()
+                vm.run_jobs()?
+                assert vm.eval(b"out", "b.js", false)? == hb.Value.int(if ends { 0 } else { 10 })
+            }
+        }
+    }
+}
+
+test "an answer while standing can enter the Vm, collect, throw and exhaust its steps" {
+    provide { Slow } {
+        let vm = hb.Vm.new(hb.Limits { steps: 1000, gc_stress: true })
+        vm.host_fn("ask", 1, 1)?
+        Desk.set(true, false)
+        assert (try vm.eval(b"let n=1; try {n += ask(1)} catch(e){n+=e} n", "a.js", false)) is .Err(.Halted(.Parked))
+        let state = vm.save()?
+        assert (try hb.Vm.load(state, hb.Limits { native_depth: 1 })) is .Err(.Limits)
+        assert (try hb.Vm.load(state, hb.Limits { stack_slots: 8 })) is .Err(.Limits)
+        let x = vm.go_on { mut guest => provide { Slow } {
+            let f = guest.eval(b"x=>x+1", "answer.js", false) catch { _ => return .Err(.Halt(.Internal)) }
+            guest.root(f)
+            guest.collect()
+            let v = guest.call(f, hb.UNDEF, [hb.Value.int(5)]) catch { e => return .Err(e) }
+            .Err(.Throw(v))
+        } }?
+        assert x == hb.Value.int(7)
+        assert (try vm.eval(b"ask(2)", "b.js", false)) is .Err(.Halted(.Parked))
+        let r = try vm.go_on { mut guest => try { while true { guest.tick()? }; hb.UNDEF } }
+        assert r is .Err(.Halted(.Steps)) && vm.fuel == 0
+        assert vm.eval(b"n", "c.js", false)? == hb.Value.int(7)
+    }
+}
