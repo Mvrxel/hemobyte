@@ -21,6 +21,194 @@ test('typed comparator sort fits the default memory limit', async () => {
     assert.equal(await box.run('return new Uint8Array(1350000).sort((a,b)=>a-b).length'), 1_350_000);
 });
 
+test('long BigInt operations stop within a call, before returning a value or writing a line', () => {
+    let polls = 0, deadline = Infinity, writes = 0;
+    const vm = new hemobyte.Vm({ interrupt: () => --polls === 0 || performance.now() >= deadline, log: () => writes++ });
+    try {
+        // A divisor just below a power of two can leave only a few non-zero quotient blocks.
+        vm.eval(`const a = BigInt('0x' + 'b4d3'.repeat(32760)), b = (1n << 1048416n) - 107n, digits = '9'.repeat(300000)`);
+        for (const expr of ['a*a', 'b/a', 'b%a', '3n**661416n', 'BigInt(digits)', 'b.toString()',
+            'b.toString(3)', 'b+""', 'b==digits', 'console.log({b})', 'b.toLocaleString()',
+            '(() => { for (let i = 0; i < 5000; ++i) if (!(b >> 300n << 200n)) return false })()']) {
+            const f = vm.eval(`() => !!(${expr})`);
+            for (const timed of [false, true]) {
+                const start = performance.now();
+                polls = timed ? 0 : 6; // Past the checks at entry and when paying for the operation.
+                deadline = timed ? start + 10 : Infinity;
+                assert.throws(() => f.call(undefined), /interrupted/, expr);
+                deadline = Infinity;
+                assert.ok(performance.now() - start < 250, expr);
+            }
+            f.free();
+        }
+        for (const source of ['9'.repeat(300000) + 'n', `0x${'ac'.repeat(110000)}n`]) {
+            polls = 6;
+            assert.throws(() => vm.eval(source), /interrupted/);
+        }
+        const large = -(1n << 600000n);
+        vm.global.set('give', vm.hostFunction('give', () => { polls = 1; return large; }));
+        vm.global.set('arm', vm.hostFunction('arm', () => { polls = 1; }));
+        assert.throws(() => vm.eval('!!give()'), /interrupted/);
+        assert.throws(() => vm.eval('let ran = false; Promise.resolve().then(() => ran = true); arm(); b'), /interrupted/);
+        vm.runJobs();
+        assert.equal(vm.eval('ran'), false);
+        assert.equal(writes, 0);
+    } finally { vm.free(); }
+});
+
+test('BigInt conversion uses actual width and compares long values in interruptible work', () => {
+    let polls = 0;
+    const vm = new hemobyte.Vm({ steps: 1e9, memoryBytes: 128 * 2 ** 20, interrupt: () => --polls === 0 });
+    try {
+        assert.equal(vm.eval(`const digits = '1' + '0'.repeat(1250000), x = 10n ** 1250000n;
+            x == digits && x === BigInt(digits) && Number(x) === Infinity && x > 1 && 1 < x`), true);
+        vm.eval('const y = x + 1n, values = Array(1024).fill(x)');
+        for (const expr of ['values.includes(y)', 'for (let i=0; i<1024; ++i) if (x === y) break',
+            'for (let i=0; i<1024; ++i) if (x > y) break']) {
+            polls = 20;
+            assert.throws(() => vm.eval(expr), /interrupted/, expr);
+        }
+    } finally { vm.free(); }
+});
+
+test('name analysis skips key formatting; the compiler checks even discarded BigInt tokens', async () => {
+    const vm = new hemobyte.Vm(), box = new hemobyte.Sandbox({ steps: 1e9 });
+    try {
+        const source = `({0x${'a'.repeat(247000)}n: missing})`;
+        const start = performance.now();
+        assert.deepEqual(vm.reaches(source), ['missing']);
+        assert.equal((await box.check(source))[0].kind, 'name');
+        assert.ok(performance.now() - start < 500);
+        for (const code of [`({${'9'.repeat(315653)}n: 1})`, `0x${'f'.repeat(262145)}n; 0`]) {
+            assert.throws(() => vm.eval(code), /BigInt literal exceeds/);
+        }
+        await assert.rejects(box.run(`return !!${'9'.repeat(300000)}n`, { timeoutMs: 30 }), { code: 'timeout' });
+    } finally { vm.free(); }
+});
+
+test('failed wire batches release handles and keep undelivered rejections in order', () => {
+    let stop = false;
+    const vm = new hemobyte.Vm({ interrupt: () => stop });
+    try {
+        vm.global.set('take', vm.hostFunction('take', assert.fail));
+        const before = vm.collect();
+        vm.eval(`for (let i=0; i<40; i++) {
+            try { take({data:'x'.repeat(30000)}, 1n<<1048576n) } catch (e) { if (!(e instanceof RangeError)) throw e }
+        }`);
+        assert.ok(vm.collect() - before < 100000);
+        vm.eval('Promise.reject(1); Promise.reject(1n<<1048576n); Promise.reject(2); Promise.reject(1n<<100000n); void 0');
+        stop = true;
+        assert.throws(() => vm.unhandled(), /interrupted/);
+        stop = false;
+        const [first, error, last, big] = vm.unhandled().map(r => r.reason);
+        assert.deepEqual([first, last, big], [1, 2, 1n << 100000n]);
+        assert.equal(error.get('name'), 'RangeError');
+        assert.match(error.get('message'), /1048576 bits/);
+        error.free();
+        assert.deepEqual(vm.unhandled(), []);
+    } finally { vm.free(); }
+});
+
+test('BigInts can grow inside a VM but not in literals or across the decimal wire', () => {
+    const vm = new hemobyte.Vm();
+    const refusal = { name: 'RangeError', message: /1048576 bits; send it as a string/ };
+    try {
+        const max = (1n << 1048576n) - 1n;
+        vm.global.set('max', max);
+        assert.equal(vm.eval('max'), max);
+        assert.throws(() => vm.global.set('max', max + 1n), refusal);
+        assert.equal(vm.eval('max + 1n === BigInt("0x1" + "0".repeat(262144))'), true);
+        assert.throws(() => vm.eval(`0x1${'0'.repeat(262144)}n`), /BigInt literal exceeds/);
+        let calls = 0;
+        vm.global.set('take', vm.hostFunction('take', () => ++calls));
+        vm.eval('const wide = max + 1n');
+        for (const source of ['wide', 'throw wide', 'take(wide)']) assert.throws(() => vm.eval(source), refusal);
+        assert.equal(calls, 0);
+        assert.equal(vm.eval('wide.toString(16)'), '1' + '0'.repeat(262144));
+    } finally { vm.free(); }
+});
+
+test('oversized BigInts fail before loading Intl and after NumberFormat coerces an argument', () => {
+    const calls = [], vm = new Vm(modules(calls));
+    const refusal = { name: 'RangeError', message: /Intl limit of 1048576 bits/ };
+    try {
+        vm.eval('const wide = 1n << 1048576n');
+        assert.throws(() => vm.eval('wide.toLocaleString()'), refusal);
+        assert.equal(calls.includes('intl'), false);
+        vm.eval('const f = new Intl.NumberFormat("en")');
+        for (const expr of ['f.format(wide)', 'f.formatToParts(Object(wide))',
+            'f.formatRange(1, wide)', 'f.formatRangeToParts({valueOf: () => wide}, 2)']) {
+            assert.throws(() => vm.eval(expr), refusal);
+        }
+    } finally { vm.free(); }
+});
+
+test('BigInts on both sides of the wire limit and at the arithmetic limit survive save, resume and replay', async () => {
+    const values = '[1n << 1048511n, 1n << 1048575n, 1n << 1048576n, (-2n) ** 4194303n]';
+    const check = `numbers.every((n, i) => n === ${values}[i])`;
+    const vm = new hemobyte.Vm();
+    try {
+        vm.eval(`const numbers = ${values}`);
+        const restored = hemobyte.Vm.load(vm.save()).vm;
+        try { assert.equal(restored.eval(check), true); } finally { restored.free(); }
+    } finally { vm.free(); }
+    const box = new hemobyte.Sandbox();
+    const code = `const numbers = ${values}; await ask(); return ${check}`;
+    const pause = await box.run(code, { tools: { ask() { throw new hemobyte.Pause(); } } }).catch(e => e);
+    assert.equal(pause.code, 'paused');
+    assert.ok(pause.state && pause.checkpoint);
+    const options = { checkpoint: pause.checkpoint, tools: { ask: () => 42 } };
+    assert.equal(await box.resume(pause.state, options), true);
+    assert.equal(await box.run(code, options), true);
+});
+
+test('a BigInt operation needs room for scratch even if its result is discarded', () => {
+    const vm = new hemobyte.Vm({ memoryBytes: 1048576, intl: false });
+    try {
+        vm.eval('const x = (1n << 490000n) - 1n');
+        assert.throws(() => vm.eval('!!(x*x)'), /out of memory/);
+        assert.equal(vm.eval('x > 0n'), true);
+    } finally { vm.free(); }
+});
+
+test('BigInt split products, quotients and radix blocks agree with Node', () => {
+    const vm = new hemobyte.Vm();
+    let seed = 0x51a17;
+    function random(words) {
+        let x = 0n;
+        for (let i = 0; i < words * 2; i++) {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            x = (x << 32n) | BigInt(seed);
+        }
+        return x;
+    }
+    try {
+        const product = vm.eval('(a,b) => a*b'), div = vm.eval('(a,b) => a/b'), rem = vm.eval('(a,b) => a%b');
+        for (const words of [383, 384, 385, 767, 768, 769, 1535, 1536, 1537]) {
+            const a = random(words), mask = (1n << BigInt(64 * words)) - 1n;
+            for (const b of [random(words), -mask, mask + 1n]) {
+                assert.equal(product.call(undefined, a, b), a * b);
+                for (const x of [-a * b, -a * b + 1n, a * b - 1n]) {
+                    assert.equal(div.call(undefined, x, b), x / b);
+                    assert.equal(rem.call(undefined, x, b), x % b);
+                }
+            }
+        }
+        const parse = vm.eval('s => BigInt(s)'), format = vm.eval('(n,r) => n.toString(r)');
+        for (const width of [4095, 4096, 4097, 8191, 8192, 8193, 16384]) {
+            for (const n of [10n ** BigInt(width), -BigInt('1' + '0'.repeat(width) + '37'), random(810)]) {
+                assert.equal(parse.call(undefined, String(n)), n);
+                for (const radix of [3, 10, 16, 36]) assert.equal(format.call(undefined, n, radix), n.toString(radix));
+            }
+        }
+        const x = random(1600);
+        vm.eval(`const x = 0x${x.toString(16)}n`);
+        assert.equal(vm.eval(`({0x${x.toString(16)}n:42})[x]`), 42);
+        const next = hemobyte.Vm.load(vm.save()).vm;
+        try { assert.equal(next.eval('x'), x); } finally { next.free(); }
+    } finally { vm.free(); }
+});
+
 function modules(calls) {
     const read = name => new WebAssembly.Module(readFileSync(new URL(import.meta.resolve(`hemobyte/${name}.wasm`))));
     const late = name => () => { calls.push(name); return read(name) };

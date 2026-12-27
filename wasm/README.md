@@ -370,7 +370,9 @@ Treat the string like a checkpoint. It holds all your data, and whoever edits it
 
 `checkpointBytes` bounds the record of the calls, which `memoryBytes` does not count. A run whose record gets longer goes on, but nothing can continue it. If it fails, its error has a `warning` instead of a `checkpoint`.
 
-**`timeoutMs` and `steps` also end a long call of a built-in function.** The sandbox checks the time at least every 1,024 steps, and a built-in takes a step for each 64 characters, elements or properties that it works on. We ran 298 hostile scripts with values of up to 64 MB. The slowest ended 83 ms after its limit. Turning a BigInt of a million bits into text takes longer, 1.6 s here, and nothing can stop it halfway. If you run scripts from people you do not trust, also use a low `memoryBytes`, and a process or Worker that you can end.
+**BigInt arithmetic and `BigInt(string)`** allow up to 65,536 64-bit words, including the sign. Source literals still have a 16,384-word limit. `Intl`, `toLocaleString()` and the bare `Vm` host interface accept at most 1,048,576 bits of magnitude (16,384 words). To send a larger integer to the host, call `.toString()` in the script and send the digits instead.
+
+**`timeoutMs` and `steps` also end a long call of a built-in function.** The sandbox checks the time at least every 1,024 steps, and a built-in takes a step for each 64 characters, elements or properties that it works on. We ran 298 hostile scripts with values of up to 64 MB. The slowest ended 83 ms after its limit. Long BigInt calculations and conversions check for interruption inside the engine. The host's own conversions cannot be interrupted. If you run scripts from people you do not trust, also use a low `memoryBytes`, and a process or Worker that you can end.
 
 ## Keep large IDs exact
 
@@ -441,7 +443,7 @@ while (vm.runJobs(1000)) if (stopped()) break;
 result.outcome();                                               // { state: 'fulfilled', value: 42 }
 ```
 
-**`vm.unhandled()` returns unhandled rejections as `{ reason, cell }`**, oldest first and at most 100. `reason` is a value like `outcome().value`. `cell` is 0 outside a cell or after its number was reused. Large reasons come in smaller batches, so call until you get an empty array. It runs no jobs or script. Each reason it returns counts as handled. A later `catch` still runs. If memory runs out, the call throws and the first reason it could not write and those after it stay for the next call.
+**`vm.unhandled()` returns unhandled rejections as `{ reason, cell }`**, oldest first and at most 100. `reason` is a value like `outcome().value`. A BigInt too large for the host is reported as a `Ref` to a `RangeError` in that entry. `cell` is 0 outside a cell or after its number was reused. Large reasons come in smaller batches, so call until you get an empty array. It runs no jobs or script. Each reason it returns counts as handled. A later `catch` still runs. If the call throws while preparing the batch, the whole batch stays for the next call.
 
 **Primitive values cross as they are, and everything else stays inside behind a `Ref`.** A `Ref` has `get`, `set`, `call` and `construct`. `json()` copies plain data and `bytes()` a typed array. An object that you pass in is copied as JSON, a `Uint8Array` as bytes.
 
