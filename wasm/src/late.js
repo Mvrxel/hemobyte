@@ -34,14 +34,10 @@ export function start(module, host, intl, extras) {
     const locales = part('intl', intl), more = part('extras', extras);
     const { exports } = new WebAssembly.Instance(module, { host, intl: locales.stubs, extras: more.stubs });
 
-    // Load before entering wasm so a failed save leaves the checkpoint and the running instance intact.
-    function loadState(state, run = false) {
+    // Load outside Engine.call so a failed save leaves the checkpoint and the running instance intact.
+    function loadState(at, length, run = false) {
         more.load();
-        if (!state || intl === false) return;
-        // Tape.begin writes 13 bytes, then Vm.write writes the full-image flag. A run has a JSON header too.
-        // This is just a loading hint. The engine still checks the entire state before it runs anything.
-        const at = run && state.length >= 8 ? 8 + new DataView(state.buffer, state.byteOffset).getUint32(4, true) : 0;
-        if (state[at + 13] === 1) locales.load();
+        if (length && intl !== false && this.call('hb_state_needs_intl', at, length, run)) locales.load();
     }
     return { exports, loadState };
 }

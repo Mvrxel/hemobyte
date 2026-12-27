@@ -148,6 +148,9 @@ export function stateCases({ Pause, Sandbox, ScriptError, ToolError }) {
         const { state, checkpoint } = first, refused = (reason, state, options, sandbox = new Sandbox()) =>
             fails(sandbox.resume(state, { tools, checkpoint, ...options }), { name: 'StateError', reason }, reason);
         calls.length = 0;
+        const full = await stop(new Sandbox().run('Intl.getCanonicalLocales(); return await ask()', { tools }));
+        const noIntl = new Sandbox({ intl: () => { throw new Error('unexpected Intl') } });
+        await refused('damaged', full.state.slice(0, -1), { checkpoint: full.checkpoint }, noIntl);
         const later = await stop(new Sandbox().resume(state, { checkpoint, tools: { ...tools, ask: async () => pause() } }));
         await refused('stale', state, { checkpoint: later.checkpoint });
         await refused('checkpoint', later.state, {});

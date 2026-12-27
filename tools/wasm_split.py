@@ -19,7 +19,7 @@ LATE = re.compile(r"""blood\$hb_hb\.(?!\w*_install[\$_])(
     temporal_\w* | intl_\w* | dtf_\w* | IntlTag\.\w* | Vm\.(intl_\w* | temporal_\w* | number_locale_\w*)
 )(\$|$)""", re.X)
 EXTRAS = {
-    'state': 'hb_save_state hb_resume hb_resume_profile hb_vm_save hb_vm_load',
+    'state': 'hb_save_state hb_resume hb_resume_profile hb_vm_save hb_vm_load hb_state_needs_intl',
     'buffers': '''Vm.quick_buffer Vm.quick_typed Vm.quick_typed_new atomics_call typed_call view_call buffer_call
                   shared_buffer_call uint8_base64 Heap.quick_view Heap.add_view Heap.attach_buffer Heap.detach_buffer
                   Heap.view_range quick_range ViewKind.typed_name show_typed''',

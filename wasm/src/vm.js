@@ -87,7 +87,6 @@ export class Vm {
         for (const [name, hook] of Object.entries({ now, interrupt, log })) if (hook !== undefined && typeof hook !== 'function') throw new TypeError(`${name} must be a function`);
         const [limits, flags] = settings({ steps: 1e12, ...options, intl: intl !== false }, LIMITS, FLAGS);
         const engine = this.#engine = new Engine(module, intl, extras);
-        if (state) engine.loadState(state);
         this.#host = { now, zoneOffset: offsets(timeZone) };
         this.#id = engine.add(this);
         const profile = engine.profile(limits, flags), host = engine.rest;
@@ -183,6 +182,7 @@ export class Vm {
     #load(state, profile, host) {
         const engine = this.#engine, at = engine.call('blood_alloc', state.length, 8) >>> 0;
         engine.memory().set(state, at);
+        engine.loadState(at, state.length);
         engine.call('hb_vm_load', engine.fixed, at, state.length, profile, host);
         engine.call('blood_free', at, state.length);
         const reason = Object.keys(REFUSED)[engine.view().getUint32(engine.fixed, true) - 1];
