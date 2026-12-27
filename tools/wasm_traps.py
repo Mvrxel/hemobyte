@@ -12,7 +12,7 @@ def skip_operand(reader, op):
     """Instruction lengths for the wasm32 features emitted by the build. Reject unfamiliar encodings."""
     if op in (0, 1, 5, 11, 15, 26, 27) or 0x45 <= op <= 0xc4:
         return  # control, drop, select and numeric operations
-    if op in (2, 3, 4, 12, 13, 16, 0x3f, 0x40, 0x41, 0x42) or 0x20 <= op <= 0x26:
+    if op in (2, 3, 4, 12, 13, 16, 0x14, 0x3f, 0x40, 0x41, 0x42, 0xd0, 0xd2) or 0x20 <= op <= 0x26:
         reader.number()  # block type, index or integer constant
     elif op == 14:  # br_table
         for _ in range(reader.number() + 1):
@@ -23,7 +23,7 @@ def skip_operand(reader, op):
         reader.bytes(4 if op == 0x43 else 8)
     elif op == 0xfc:
         kind = reader.number()
-        if kind == 10:  # memory.copy
+        if kind in (8, 10):  # memory.init or memory.copy
             reader.number(), reader.number()
         elif kind == 11:  # memory.fill
             reader.number()

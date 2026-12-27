@@ -13,6 +13,7 @@ const styles = [undefined, {}, { style: 'currency', currency: 'USD' }, { style: 
     { maximumFractionDigits: 0 }, { minimumIntegerDigits: 4, useGrouping: false }, { notation: 'compact' }, { notation: 'compact', compactDisplay: 'long' },
     { notation: 'scientific' }, { maximumSignificantDigits: 3 }, { style: 'unit', unit: 'kilometer-per-hour' }, { style: 'unit', unit: 'megabyte', unitDisplay: 'long' },
     { signDisplay: 'always' }, { style: 'currency' }, { style: 'nonsense' }];
+print((1).toLocaleString('en', { style: 'currency', currency: 'CAD', currencyDisplay: 'narrowSymbol' }));
 for (const n of numbers) for (const style of styles) print(n, shown(() => n.toLocaleString(pick(languages), style)));
 for (const n of [0n, -5n, 12345678901234567890n]) print(shown(() => n.toLocaleString()), shown(() => n.toLocaleString(pick(languages), { style: 'currency', currency: 'GBP' })));
 
