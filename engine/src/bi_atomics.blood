@@ -57,7 +57,7 @@ fn Heap.cancel_waiters(mut h: Heap) {
     h.waiters = AtomicWaiters {}
 }
 
-enum Wake { Expired(u64), Notify(Value, u64, u64), Shared(u64, u64, u64, u64) }
+enum Wake { Expired(u64), Notify(Value, u64, u64), Shared(u64, u64, u64, u64), Drop(u8) }
 
 // Check newest first: if a remote notify races this sweep, seeing a later
 // wake means we will also see all earlier wakes at the same byte address.
@@ -77,13 +77,20 @@ priv fn Vm.check_shared_waits(mut vm: Vm, now: u64) needs { hb.Host } {
 
 /// Settle in list order, without allocating or running handlers. Promise
 /// reactions join the ordinary job FIFO at the point of notification.
-fn Vm.wake_waiters(mut vm: Vm, wake: Wake) -> u64 {
+fn Vm.wake_waiters(mut vm: Vm, wake: Wake) -> u64 needs { hb.Host } {
     let kept = 0u64
     vm.heap.waiters.earliest = 0
     for i in 0u64..vm.heap.waiters.entries.len() {
         let w = vm.heap.waiters.entries[i]
         let woken = i - kept
         let status = match wake {
+            .Drop(cell) if vm.heap.promises[vm.job_data(w.promise)].owner == cell => {
+                if w.ticket is .Shared(t) && vm.heap.buffers[vm.heap.buffer_id(w.buffer)].backing is .Some(id) {
+                    let _ = poll_wait(id, t, true)
+                }
+                if !(w.ticket is .Local) { vm.heap.waiters.shared -= 1 }
+                continue
+            }
             .Expired(now) => match w.ticket {
                 .Ready(ok) => if ok { vm.heap.waiters.ok } else { vm.heap.waiters.timed_out }
                 .Local if w.deadline != 0 && w.deadline <= now => vm.heap.waiters.timed_out
@@ -165,6 +172,8 @@ priv fn Vm.atomic_wait(mut vm: Vm, c: Call, view: View, i: u64, op: AtomicOp) ->
     }
     vm.heap.waiters.ok = ok
     vm.heap.waiters.timed_out = timed_out
+    let d = vm.job_data(promise)
+    vm.heap.promises[d].owner = vm.heap.owner
     vm.heap.waiters.entries.push(AtomicWait { buffer: view.buffer, at, promise, deadline, ticket })
     vm.heap.waiters.track(deadline)
     result

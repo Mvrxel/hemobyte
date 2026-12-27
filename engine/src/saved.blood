@@ -465,10 +465,11 @@ impl Saved for PromiseData {
         let task = if !t.loading && p.task != NO_ID && !t.has(IN_GENERATORS, p.task.to_u64()) { NO_ID } else { p.task }
         t.maybe_id(IN_GENERATORS, mut task)?
         if t.loading { p.task = task }
-        let marks = (if p.handled { 1u64 } else { 0u64 }) + (match p.turn { .Script => 0u64, .Open => 2, .Over => 4 })
-        t.below(mut marks, 6)?
+        let marks = (if p.handled { 1u64 } else { 0u64 }) + (match p.turn { .Script => 0u64, .Open => 2, .Over => 4 }) + p.owner.to_u64() * 6
+        t.below(mut marks, 256 * 6)?
         p.handled = marks & 1 == 1
-        p.turn = if marks < 2 { HostTurn.Script } else if marks < 4 { .Open } else { .Over }
+        p.owner = (marks / 6).to_u8()
+        p.turn = if marks % 6 < 2 { HostTurn.Script } else if marks % 6 < 4 { .Open } else { .Over }
     }
 }
 impl Saved for Reaction {
@@ -1111,6 +1112,7 @@ fn Vm.reach(mut vm: Vm) -> (Vec<Vec<bool>>, u64) {
     vm.heap.marks.refs.clear()
     vm.heap.marks.registries.clear()
     bytes += (vm.heap.proto_shapes.len() + vm.heap.transitions.len() + vm.heap.symbols.text.len() + vm.heap.symbols.registry.len()) * MAP_BYTES
+    bytes += vm.cell_bytes()
     for m in vm.modules { bytes += m.heap_bytes() }
     let live = vm.reached(named)
     vm.heap.marks.settle()
@@ -1295,6 +1297,8 @@ priv fn Vm.pass_parked(mut vm: Vm, mut t: Tape) fails { Damaged } {
     let p = vm.parked ?? Parked { kind: .Answer, operation: .Eval, depth: 0 }
     let again = p.kind == .Again
     t.flag(mut again)?
+    if vm.last_cell != 0 { t.u8(mut p.cell)?; if p.cell > vm.last_cell { fail Damaged {} } }
+    if p.cell != 0 { t.bits(mut p.reserved)? }
     t.value(mut p.outer)?
     t.maybe_id(IN_REACTIONS, mut vm.jobs.current)?
     t.word(mut vm.top)?
@@ -1396,6 +1400,23 @@ priv fn Vm.pass(mut vm: Vm, mut t: Tape, image: Vm) fails { Damaged } {
     t.word(mut vm.module_order)?
     t.values(mut vm.roots)?
     t.u8(mut vm.heap.owner)?
+    t.u8(mut vm.last_cell)?
+    if vm.last_cell != 0 {
+        let count = t.count(vm.cells.len(), 3)?
+        if count > vm.last_cell.to_u64() || vm.heap.owner > vm.last_cell { fail Damaged {} }
+        let seen: Set<u8> = Set.new()
+        for i in 0..count {
+            if t.loading { vm.cells.push(RunningCell { number: 0, promise: UNDEF, names: [] }) }
+            t.u8(mut vm.cells[i].number)?
+            let id = vm.cells[i].number
+            if id == 0 || id > vm.last_cell || !seen.insert(id) { fail Damaged {} }
+            t.value(mut vm.cells[i].promise)?
+            if vm.class_of(vm.cells[i].promise) != .Promise { fail Damaged {} }
+            let n = t.count(vm.cells[i].names.len(), 1)?
+            if t.loading { vm.cells[i].names = Vec.filled(n, Key { raw: 0 }) }
+            for k in mut vm.cells[i].names { t.key(mut k)? }
+        }
+    }
     t.maybe_id(IN_REACTIONS, mut vm.jobs.head)?
     t.maybe_id(IN_REACTIONS, mut vm.jobs.tail)?
     vm.pass_parked(mut t)?
@@ -1404,6 +1425,10 @@ priv fn Vm.pass(mut vm: Vm, mut t: Tape, image: Vm) fails { Damaged } {
     t.value(mut vm.kept)?
     vm.pass_calls(mut t)?
     vm.pass_handles(mut t)?
+    if vm.parked is .Some(p) && p.reserved != std.u64.MAX {
+        let held = vm.heap.held(vm.heap.handle(p.reserved)) catch { _ => fail Damaged {} }
+        if held != UNDEF { fail Damaged {} }
+    }
     t.word(mut vm.fuel)?
     t.word(mut vm.compile_fuel)?
     t.word(mut vm.limits_met)?

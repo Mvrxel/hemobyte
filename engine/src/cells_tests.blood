@@ -1,0 +1,364 @@
+namespace cells_tests
+
+priv layer Host: hb.Host {
+    fn seed() -> u64 { 1 }
+    fn now_ms() -> f64 { 0.0 }
+    fn load(_s: str, _r: str) -> Option<Vec<u8>> { .None }
+    fn write(_stream: u8, _bytes: [u8]) {}
+    fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
+        if id == 2 { fail vm.park(c) }
+        if id == 3 { let (promise, _) = vm.host_pending()?; return promise }
+        hb.Value.int(vm.current_cell().to_i32())
+    }
+}
+
+priv fn fresh(stress: bool) -> hb.Vm fails { hb.Stop } {
+    let vm = hb.Vm.new(hb.Limits { gc_stress: stress, steps: 100000, pending_calls: 8 })
+    vm.host_fn("who", 0, 1)?
+    vm.host_fn("ask", 0, 2)?
+    vm.host_fn("later", 0, 3)?
+    move vm
+}
+
+priv fn again(mut vm: hb.Vm) fails { hb.SaveError, hb.LoadError } {
+    vm.collect()
+    let state = vm.save()?
+    vm = hb.Vm.load(state, vm.limits)?
+    vm.collect()
+}
+
+priv fn drain(mut vm: hb.Vm) needs { hb.Host } fails { hb.SaveError, hb.LoadError, hb.EvalError } {
+    loop {
+        again(mut vm)?
+        if !vm.pump_jobs(1)?.more { break }
+    }
+    assert vm.current_cell() == 0
+}
+
+test "bare cells: each wakes the other and jobs belong to their makers" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let (one, _) = vm.eval_cell(b"let wake, order = [who()]; const p = new Promise(r => wake = r); await p; order.push(who()); release(); 11", "one", [])?
+            again(mut vm)?
+            let (two, _) = vm.eval_cell(b"let release; p.then(() => order.push(who())); wake(); await new Promise(r => release = r); await { then(r) { order.push(who()); r() } }; order.push(who()); 22", "two", [])?
+            assert one == 1 && two == 2
+            drain(mut vm)?
+            assert vm.promise_outcome(vm.cells[0].promise) == .Some((2u8, hb.Value.int(11)))
+            assert vm.promise_outcome(vm.cells[1].promise) == .Some((2u8, hb.Value.int(22)))
+            assert vm.eval(b"order.join() === '1,1,2,2,2' && who() === 0", "end", false)? == hb.TRUE
+            vm.reap_cells()
+            assert vm.cells.is_empty()
+        }
+    }
+}
+
+test "bare cells: declarations are refused at the name before anything runs" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let (one, _) = vm.eval_cell(b"let wake; const fixed = 4; let result = 3; await new Promise(r => wake = r); const late = result;", "first", [])?
+            let _ = vm.eval_cell(b"const before = 2; 0", "old", [])?
+            again(mut vm)?
+            for (src, col) in [("let result", 5u32), ("var result", 5), ("const result = 2", 7), ("function result() {}", 10), ("class result {}", 7), ("let [result] = []", 6), ("var {a: result} = {}", 9), ("{ var result }", 7)] {
+                let refused = try vm.eval_cell(std.bytes.of_str("result++;\n$src"), "next", [])
+                assert refused is .Err(.Compile(d, place)) && d.kind == .Syntax && d.msg == "'result' belongs to a cell that is still running" && place.line == 2 && place.column == col
+            }
+            assert (try vm.eval_cell(b"let =", "bad", [])) is .Err(.Compile(_, _))
+            assert (try vm.eval(b"before = 3", "old", false)) is .Err(.Thrown(_))
+            assert vm.eval(b"result", "check", false)? == hb.Value.int(3)
+            let _ = vm.eval_cell(b"result++; wake();", "wake", [])?
+            assert (try vm.eval(b"fixed = 1", "check", false)) is .Err(.Thrown(_))
+            assert (try vm.eval_cell(b"let late", "late", [])) is .Err(.Compile(_, _))
+            drain(mut vm)?
+            assert vm.eval(b"late", "check", false)? == hb.Value.int(4)
+            let (two, p) = vm.eval_cell(b"let result; throw 7", "throw", [])?
+            assert two == one && vm.promise_outcome(p) == .Some((3u8, hb.Value.int(7)))
+            let (three, _) = vm.eval_cell(b"let result; await later()", "drop", [])?
+            vm.drop_cell(three)
+            let (_, done) = vm.eval_cell(b"const result = 9; result", "again", [])?
+            assert vm.promise_outcome(done) == .Some((2u8, hb.Value.int(9)))
+        }
+    }
+}
+
+test "bare cells: private bindings are mutable captures and declarations shadow them" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let _ = vm.eval_cell(b"function first() { return ++x } x += 2; await 0; first()", "a", [("x", hb.Value.int(10))])?
+            again(mut vm)?
+            let _ = vm.eval_cell(b"let second = () => x++; await 0; second()", "b", [("x", hb.Value.int(20))])?
+            drain(mut vm)?
+            assert vm.eval(b"typeof x === 'undefined' && first() === 14 && second() === 21", "check", false)? == hb.TRUE
+            let (_, p) = vm.eval_cell(b"const x = 3; first() + x", "c", [("x", hb.Value.int(100))])?
+            assert vm.promise_outcome(p) == .Some((2u8, hb.Value.int(18)))
+            let object = vm.eval(b"({ value: 10 })", "object", false)?
+            let _ = vm.eval_cell(b"const more = () => ++box.value; await 0; more()", "object", [("box", object)])?
+            drain(mut vm)?
+            assert vm.eval(b"more()", "after", false)? == hb.Value.int(12)
+        }
+    }
+}
+
+test "bare cells: dropping the middle of three leaves the queue, tickets and generator in order" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let _ = vm.eval_cell(b"let log = [], wake; const p = new Promise(r => wake = r), g = (async function* () { await p; yield who(); yield who() })(); later(); await 0; log.push(who()); log.push((await g.next()).value)", "a", [])?
+            let _ = vm.pump_jobs(1)?
+            let (_, dropped) = vm.eval_cell(b"later(); p.then(() => log.push(99)); g.next(); await 0; log.push(98)", "b", [])?
+            vm.root(dropped)
+            let _ = vm.eval_cell(b"later(); const last = g.next(); wake(); await 0; log.push(who()); log.push((await last).value)", "c", [])?
+            again(mut vm)?
+            assert vm.pending_count() == 3
+            vm.drop_cell(2)
+            assert vm.pending_count() == 2
+            drain(mut vm)?
+            assert vm.promise_outcome(vm.roots[vm.roots.len() - 1]) == .Some((1u8, hb.UNDEF))
+            assert vm.eval(b"log.join() === '1,3,1,3'", "check", false)? == hb.TRUE
+        }
+    }
+}
+
+test "bare cells: giving up the first generator request closes it for those behind" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let _ = vm.eval_cell(b"let wake, ran = false; const g = (async function* () { await new Promise(r => wake = r); ran = true; yield 1 })(); await g.next()", "a", [])?
+            let _ = vm.eval_cell(b"const done = (await g.next()).done", "b", [])?
+            again(mut vm)?
+            vm.drop_cell(1)
+            let _ = vm.eval(b"wake()", "wake", false)?
+            drain(mut vm)?
+            assert vm.eval(b"done && !ran", "check", false)? == hb.TRUE
+        }
+    }
+}
+
+test "bare cells: a thenable cannot settle a dropped cell with a resolver it kept" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let (_, p) = vm.eval_cell(b"let finish; return { then(r) { finish = r } }", "a", [])?
+            vm.root(p)
+            drain(mut vm)?
+            vm.drop_cell(1)
+            again(mut vm)?
+            let _ = vm.eval(b"finish(1)", "b", false)?
+            assert vm.promise_outcome(vm.roots[vm.roots.len() - 1]) == .Some((1u8, hb.UNDEF))
+        }
+    }
+}
+
+test "bare cells: all 255 numbers can be waiting and the smallest free one goes next" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            for n in 1u32..256 { assert vm.eval_cell(b"await new Promise(() => {})", "cell", [])?.0 == n.to_u8() }
+            again(mut vm)?
+            assert (try vm.eval_cell(b"1", "full", [])) is .Err(.Thrown(_))
+            vm.drop_cell(41)
+            vm.drop_cell(7)
+            assert vm.eval_cell(b"await 0", "next", [])?.0 == 7
+            assert vm.eval_cell(b"1", "last", [])?.0 == 41
+        }
+    }
+}
+
+test "bare cells: numbers are reused without adopting old handlers and rejections" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let _ = vm.eval_cell(b"let wake, seen, reject; new Promise(r => wake = r).then(() => seen = who()); new Promise((_, r) => reject = r); Promise.reject(1); 1", "one", [])?
+            for _ in 0..300 { assert vm.eval_cell(b"1", "again", [])?.0 == 1 }
+            let _ = vm.eval_cell(b"wake(); await 0; Promise.reject(2); 2", "next", [])?
+            let _ = vm.eval_cell(b"await 0; reject(3)", "last", [])?
+            drain(mut vm)?
+            assert vm.eval(b"seen", "check", false)? == hb.Value.int(0)
+            again(mut vm)?
+            let seen: Vec<(u8, i32)> = []
+            vm.unhandled_cells(100) { mut _vm, cell, reason => seen.push((cell, reason.as_int())); .Ok(true) }?
+            assert seen.len() == 3 && seen[0] == (0u8, 1i32) && seen[1] == (1u8, 2i32) && seen[2] == (2u8, 3i32)
+        }
+    }
+}
+
+test "bare cells: direct eval sees the declaration before the binding" {
+    provide { Host } {
+        for stress in [false, true] {
+            for (src, expected) in [
+                ("let foo=2;eval('foo')", 2i32), ("let foo=3;eval('foo=4');foo", 4),
+                ("var foo=3;eval('foo')", 3), ("const foo=3;eval('foo=4');foo", 0),
+                ("const foo=3;function read(){return eval('foo')}await 0; read()", 3),
+                ("function foo(){return 3};eval('typeof foo') === 'function' ? 1 : 2", 1)
+            ] {
+                let vm = fresh(stress)?
+                let _ = vm.eval_cell(std.bytes.of_str(src), "cell", [("foo", hb.Value.int(42))])?
+                drain(mut vm)?
+                let (status, value) = vm.promise_outcome(vm.cells[0].promise) ?? (0u8, hb.UNDEF)
+                if expected == 0 { assert status == 3 }
+                else { assert status == 2 && value == hb.Value.int(expected) }
+            }
+        }
+    }
+}
+
+test "bare cells: the host owns work made while a cell stands still" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let f = vm.eval(b"() => log.push(who())", "job", false)?
+            vm.root(f)
+            assert (try vm.eval_cell(b"var log=[]; ask()", "cell", [])) is .Err(.Halted(.Parked))
+            again(mut vm)?
+            let d = vm.host_settled(.Keep)?
+            vm.root(d)
+            let (p, ticket) = vm.host_pending()?
+            vm.root(p)
+            vm.queue_job(f, [])?
+            vm.drop_cell(1)
+            vm.settle_promise(d, true, hb.TRUE)?
+            vm.host_settle(ticket, .Resolve(hb.TRUE))?
+            drain(mut vm)?
+            for v in [d, p] { assert vm.promise_outcome(v) == .Some((2u8, hb.TRUE)) }
+            assert vm.eval(b"log.join() === '0'", "check", false)? == hb.TRUE
+        }
+    }
+}
+
+test "bare cells: dropping a waiter leaves the next notification to the next cell" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let _ = vm.eval_cell(b"let x=new Int32Array(new SharedArrayBuffer(4)); await Atomics.waitAsync(x,0,0).value; 1", "one", [])?
+            let (_, p) = vm.eval_cell(b"await Atomics.waitAsync(x,0,0).value; 2", "two", [])?
+            vm.drop_cell(1)
+            vm.collect()
+            assert vm.eval(b"Atomics.notify(x,0,1)", "notify", false)? == hb.Value.int(1)
+            let _ = vm.pump_jobs(1)?
+            assert vm.promise_outcome(p) == .Some((2u8, hb.Value.int(2)))
+            let (three, _) = vm.eval_cell(b"await Atomics.waitAsync(x,0,0,25).value", "three", [])?
+            assert vm.next_wait_deadline() == .Some(25u64)
+            vm.drop_cell(three)
+            assert vm.next_wait_deadline().is_none()
+            again(mut vm)?
+        }
+    }
+}
+
+test "bare cells: refusal keeps the fuel, names, numbers and old rejections" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let _ = vm.eval_cell(b"const fixed=1; Promise.reject(23); 0", "first", [])?
+            vm.fuel = 9
+            assert (try vm.eval_cell(b"let =", "syntax", [])) is .Err(.Compile(_, _))
+            assert vm.fuel == 9 && vm.cells.len() == 1
+            let depth = vm.limits.native_depth
+            vm.limits.native_depth = 0
+            assert (try vm.eval_cell(b"1", "depth", [])) is .Err(_)
+            vm.limits.native_depth = depth
+            assert vm.fuel == 9 && vm.cells.len() == 1
+            assert (try vm.eval(b"fixed=2", "check", false)) is .Err(.Thrown(_))
+            let owner = 0u8
+            vm.unhandled_cells(1) { mut _vm, n, _ => owner = n; .Ok(false) }?
+            assert owner == 1
+        }
+    }
+}
+
+test "bare cells: a standing job can be dropped after its cell settled" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let _ = vm.eval_cell(b"let log=[]; Promise.resolve().then(()=>{ask();log.push(who())}); 1", "cell", [])?
+            assert (try vm.pump_jobs(1)) is .Err(.Halted(.Parked))
+            again(mut vm)?
+            vm.drop_cell(1)
+            assert !vm.is_parked()
+            assert vm.eval(b"log.length", "check", false)? == hb.Value.int(0)
+        }
+    }
+}
+
+test "bare cells: a halt ends only the cell whose code ran" {
+    provide { Host } {
+        for stress in [false, true] {
+            for src in ["", "await 0;", "ask();"] {
+                let vm = fresh(stress)?
+                let _ = vm.eval_cell(b"await later()", "one", [])?
+                vm.limits.steps = 100
+                let r = try vm.eval_cell(std.bytes.of_str("${src}later(); while(true){}"), "two", [])
+                if src == "" { assert r is .Err(.Halted(.Steps)) }
+                else if src == "await 0;" { assert (try vm.pump_jobs(1)) is .Err(.Halted(.Steps)) }
+                else { assert (try vm.go_on { mut _vm => .Ok(hb.TRUE) }) is .Err(.Halted(.Steps)) }
+                assert vm.pending_count() == 1 && vm.cells.len() == 1 && vm.cells[0].number == 1
+                again(mut vm)?
+                vm.drop_cell(1)
+                assert vm.pending_count() == 0
+            }
+        }
+    }
+}
+
+test "bare cells: a halt outside a cell leaves its tickets and the next generator request alone" {
+    provide { Host } {
+        let vm = fresh(true)?
+        let _ = vm.eval_cell(b"await later()", "ticket", [])?
+        assert (try vm.eval(b"later(); while(true){}", "stop", false)) is .Err(.Halted(.Steps))
+        assert vm.pending_count() == 1
+        let (_, first) = vm.eval_cell(b"const g=(async function*(){await 0; yield 1; while(true){} })(); (await g.next()).value", "one", [])?
+        let _ = vm.eval(b"g.next()", "two", false)?
+        let (_, third) = vm.eval_cell(b"(await g.next()).done", "three", [])?
+        vm.fuel = 100
+        assert (try vm.pump_jobs(10)) is .Err(.Halted(.Steps))
+        vm.fuel = 1000
+        let _ = vm.pump_jobs(10)?
+        assert vm.promise_outcome(first) == .Some((2u8, hb.Value.int(1)))
+        assert vm.promise_outcome(third) == .Some((2u8, hb.TRUE))
+    }
+}
+
+test "bare cells: a halt in the next generator request leaves the first and third cells alone" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            let (_, first) = vm.eval_cell(b"const g=(async function*(){await 0; yield 1; while(true){} })(); (await g.next()).value", "one", [])?
+            let _ = vm.eval_cell(b"await g.next()", "two", [])?
+            let (_, third) = vm.eval_cell(b"(await g.next()).done", "three", [])?
+            vm.fuel = 100
+            assert (try vm.pump_jobs(10)) is .Err(.Halted(.Steps))
+            assert vm.cells.len() == 2 && vm.cells[0].number == 1 && vm.cells[1].number == 3
+            vm.fuel = 1000
+            drain(mut vm)?
+            assert vm.promise_outcome(first) == .Some((2u8, hb.Value.int(1)))
+            assert vm.promise_outcome(third) == .Some((2u8, hb.TRUE))
+        }
+    }
+}
+
+test "bare cells: a standing cell goes on with its owner or gives up alone" {
+    provide { Host } {
+        for stress in [false, true] {
+            let vm = fresh(stress)?
+            assert (try vm.eval_cell(b"let n = ask(); await 0; n += ask() + who(); n", "a", [])) is .Err(.Halted(.Parked))
+            again(mut vm)?
+            assert vm.current_cell() == 1
+            let _ = vm.go_on { mut guest => .Ok(hb.Value.int(guest.current_cell().to_i32())) }?
+            assert vm.current_cell() == 0
+            assert (try vm.pump_jobs(1)) is .Err(.Halted(.Parked))
+            again(mut vm)?
+            assert vm.current_cell() == 1
+            let _ = vm.go_on { mut guest => .Ok(hb.Value.int(guest.current_cell().to_i32())) }?
+            assert vm.promise_outcome(vm.cells[0].promise) == .Some((2u8, hb.Value.int(3)))
+            let _ = vm.eval_cell(b"await 0; n++", "b", [])?
+            assert (try vm.eval_cell(b"let value = ask(); n += 100", "c", [])) is .Err(.Halted(.Parked))
+            again(mut vm)?
+            vm.drop_cell(2)
+            assert !vm.is_parked() && vm.current_cell() == 0
+            drain(mut vm)?
+            assert vm.eval(b"n", "check", false)? == hb.Value.int(4)
+        }
+    }
+}

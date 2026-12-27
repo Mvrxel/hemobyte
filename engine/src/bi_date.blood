@@ -231,22 +231,28 @@ priv fn date_legacy(t: Text) -> Option<(f64, bool)> {
     .Some(if offset is .Some(minutes) { (time_clip(t) - minutes.to_f64() * 60000.0, false) } else { (t, true) })
 }
 
-priv fn date_parse(t: Text) -> f64 needs { hb.Host } {
+priv fn date_read(t: Text) -> Option<(f64, bool)> {
     // Both QuickJS parsers inspect at most 127 input code units.
-    let read = if parse_iso(t) is .Some(read) { Option.Some(read) } else if t.len() > 127 { date_legacy(t.slice(0, 127)) } else { date_legacy(t) }
-    let .Some((epoch, local)) = read else { return std.f64.NAN }
-    if local { time_clip(date_from_local(epoch)) } else { epoch }
+    if parse_iso(t) is .Some(read) { Option.Some(read) } else if t.len() > 127 { date_legacy(t.slice(0, 127)) } else { date_legacy(t) }
+}
+fn Vm.date_parse(mut vm: Vm, s: Value) -> f64 needs { hb.Host } fails { Stop } {
+    let .Some((epoch, local)) = date_read(vm.text(s)) else { return std.f64.NAN }
+    if local { time_clip(vm.date_from_local(epoch)?) } else { epoch }
 }
 
 /// A local time that the clocks skip counts on from before, and one that they show twice is the earlier one.
-priv fn date_from_local(t: f64) -> f64 needs { hb.Host } {
+priv fn Vm.date_from_local(mut vm: Vm, t: f64) -> f64 needs { hb.Host } fails { Stop } {
     if !(t.abs() <= DATE_LIMIT + 86400000.0) { return std.f64.NAN }
-    let before = date_offset(t - 86400000.0)
-    let after = date_offset(t + 86400000.0)
-    if before != after && date_offset(t - before) != before && date_offset(t - after) == after { t - after } else { t - before }
+    let before = vm.date_offset(t - 86400000.0)?
+    let after = vm.date_offset(t + 86400000.0)?
+    if before != after && vm.date_offset(t - before)? != before && vm.date_offset(t - after)? == after { t - after } else { t - before }
 }
 /// The host only knows the times that a Date can have.
-priv fn date_offset(t: f64) -> f64 needs { hb.Host } { Host.zone_offset(t.clamp(-DATE_LIMIT, DATE_LIMIT)) }
+priv fn Vm.date_offset(mut vm: Vm, t: f64) -> f64 needs { hb.Host } fails { Stop } {
+    let offset = Host.zone_offset(t.clamp(-DATE_LIMIT, DATE_LIMIT))
+    if Host.failed() { fail vm.cancel_turn() }
+    offset
+}
 
 priv fn date_components(mut vm: Vm, c: Call) -> f64 needs { hb.Host } fails { Stop } {
     let args: [f64; 7] = [0.0; 7]
@@ -260,21 +266,21 @@ priv fn date_components(mut vm: Vm, c: Call) -> f64 needs { hb.Host } fails { St
 
 priv fn date_construct(mut vm: Vm, c: Call) -> Value needs { hb.Host } fails { Stop } {
     if c.new_target == UNDEF {
-        return vm.new_text(date_string(Host.now_ms(), 9))?
+        return vm.new_text(vm.date_string(vm.host_now()?, 9)?)?
     }
     vm.root(c.new_target)
     let t = if c.argc == 0 {
-        Host.now_ms()
+        vm.host_now()?
     } else if c.argc == 1 {
         let v = vm.arg(c, 0)
         if v.is_obj() && vm.class_of(v) == .Date {
             vm.unbox(v).as_num()
         } else {
             let p = vm.to_primitive(v, 0)?
-            if p.is_str() { date_parse(vm.text(p)) }
+            if p.is_str() { vm.date_parse(p)? }
             else { vm.root(p); vm.to_number(p)? }
         }
-    } else { date_from_local(date_components(mut vm, c)?) }
+    } else { vm.date_from_local(date_components(mut vm, c)?)? }
     // GetPrototypeFromConstructor runs after argument conversion, including its side effects.
     let fallback = vm.protos.date
     let proto = vm.new_proto(c.new_target, fallback)?
@@ -336,7 +342,7 @@ priv fn date_set_fields(mut vm: Vm, c: Call, old: f64, field: u8, legacy: bool, 
         if y >= 0.0 && y < 100.0 { args[0] = y + 1900.0 }
     }
     if old.is_nan() && field != 0 { return Value.num(std.f64.NAN) }
-    let .Some(f) = local_fields(if old.is_nan() { 0.0 } else if local { old + Host.zone_offset(old) } else { old }) else { return Value.num(std.f64.NAN) }
+    let .Some(f) = local_fields(if old.is_nan() { 0.0 } else if local { old + vm.date_offset(old)? } else { old }) else { return Value.num(std.f64.NAN) }
     let a: [f64; 7] = [f.year.to_f64(), f.month.to_f64(), f.day.to_f64(), f.hour.to_f64(),
         f.minute.to_f64(), f.second.to_f64(), f.millisecond.to_f64()]
     // The first parameter is required. Omitting it is equivalent to supplying undefined.
@@ -344,7 +350,7 @@ priv fn date_set_fields(mut vm: Vm, c: Call, old: f64, field: u8, legacy: bool, 
     let day = make_day(a[0], a[1], a[2])
     let time = make_time(a[3], a[4], a[5], a[6])
     let t = make_date(day, time)
-    date_store(mut vm, c.this, if local { date_from_local(t) } else { t })
+    date_store(mut vm, c.this, if local { vm.date_from_local(t)? } else { t })
 }
 
 priv fn date_two(mut out: std.bytes.Bytes, n: i32) {
@@ -352,8 +358,8 @@ priv fn date_two(mut out: std.bytes.Bytes, n: i32) {
     out.push_byte('0' + (n % 10).to_u8())
 }
 
-priv fn date_string(t: f64, index: u8) -> Text needs { hb.Host } {
-    let offset = if index == 8 || t.is_nan() { 0.0 } else { Host.zone_offset(t) }
+priv fn Vm.date_string(mut vm: Vm, t: f64, index: u8) -> Text needs { hb.Host } fails { Stop } {
+    let offset = if index == 8 || t.is_nan() { 0.0 } else { vm.date_offset(t)? }
     let .Some(f) = local_fields(t + offset) else { return .Latin1(std.bytes.of_str("Invalid Date")) }
     let out = std.bytes.Bytes.with_capacity(36)
     let has_time = index != 10
@@ -400,11 +406,11 @@ priv fn date_string(t: f64, index: u8) -> Text needs { hb.Host } {
 pub fn date_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
     match index {
         0 => { return date_construct(mut vm, c)? }
-        1 => { return Value.num(time_clip(Host.now_ms())) }
+        1 => { return Value.num(time_clip(vm.host_now()?)) }
         2 => {
             let v = vm.arg(c, 0)
             let s = vm.to_string(v)?
-            return Value.num(date_parse(vm.text(s)))
+            return Value.num(vm.date_parse(s)?)
         }
         3 => { return Value.num(time_clip(date_components(mut vm, c)?)) }
         7 => { return date_json(mut vm, c.this)? }
@@ -417,7 +423,7 @@ pub fn date_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
     let local = index >= DATE_LOCAL
     let index = if local { index - DATE_LOCAL } else { index }
     if index >= DATE_GET && index < DATE_SET {
-        let .Some(f) = local_fields(if local && !t.is_nan() { t + Host.zone_offset(t) } else { t }) else { return value }
+        let .Some(f) = local_fields(if local && !t.is_nan() { t + vm.date_offset(t)? } else { t }) else { return value }
         let fields: [i32; 8] = [f.year, f.month, f.day, f.hour, f.minute, f.second, f.millisecond, f.weekday]
         return Value.int(fields[(index - DATE_GET).to_u64()])
     }
@@ -436,10 +442,10 @@ pub fn date_call(mut vm: Vm, index: u8, c: Call) -> Value needs { hb.Host } fail
             let .Some(iso) = date_to_iso(t) else { fail vm.error(.Range, "Date value is NaN") }
             vm.new_text(move iso)?
         }
-        8 | 9 | 10 | 11 => vm.new_text(date_string(t, index))?
+        8 | 9 | 10 | 11 => vm.new_text(vm.date_string(t, index)?)?
         12 | 13 | 14 => Host.intl(mut vm, DATE_BASE | index.to_u16(), c)?
-        15 => if t.is_nan() { value } else { Value.num(0.0 - Host.zone_offset(t) / 60000.0) }
-        31 => if !t.is_nan() && local_fields(t + Host.zone_offset(t)) is .Some(f) { Value.int(f.year - 1900) } else { value }
+        15 => if t.is_nan() { value } else { Value.num(0.0 - vm.date_offset(t)? / 60000.0) }
+        31 => if !t.is_nan() && local_fields(t + vm.date_offset(t)?) is .Some(f) { Value.int(f.year - 1900) } else { value }
         32 => date_set_fields(mut vm, c, t, 0, true, true)?
         _ => fail vm.unsupported("Date")
     }

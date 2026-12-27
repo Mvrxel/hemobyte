@@ -129,9 +129,10 @@ pub fn Vm.queue_job(mut vm: Vm, f: Value, move args: Vec<Value>) fails { Stop } 
 }
 
 priv fn Vm.run_job(mut vm: Vm) needs { hb.Host } fails { Stop } {
-    vm.tick()?
     let at = vm.jobs.head
     let r = vm.heap.reactions[at.to_u64()]
+    if vm.last_cell != 0 { vm.set_cell(r.owner) }
+    vm.tick()?
     vm.jobs.head = r.next
     if r.next == NO_ID { vm.jobs.tail = NO_ID }
     vm.jobs.current = at
@@ -177,7 +178,11 @@ pub fn Vm.pump_jobs(mut vm: Vm, max_jobs: u32) -> JobSlice needs { hb.Host } fai
     let mark = vm.roots.len()
     let ran = 0u32
     vm.jobs.running = true
-    defer { vm.jobs.running = false; vm.clear_kept_if_idle() }
+    defer {
+        if vm.last_cell != 0 { vm.set_cell(0) }
+        vm.jobs.running = false
+        vm.clear_kept_if_idle()
+    }
     loop {
         // A deadline makes a timeout eligible. JS and already queued reactions
         // can still notify the waiter before the timeout runs, as in QuickJS.
@@ -193,7 +198,11 @@ pub fn Vm.pump_jobs(mut vm: Vm, max_jobs: u32) -> JobSlice needs { hb.Host } fai
         if result is .Err(stop) {
             match stop {
                 .Throw(v) => { fail EvalError.Thrown(v) }
-                .Halt(h) => { vm.end_turn(); fail EvalError.Halted(h) }
+                .Halt(h) => {
+                    let cell = vm.current_cell()
+                    if cell != 0 { vm.stop_cell(cell) } else { vm.end_turn() }
+                    fail EvalError.Halted(h)
+                }
             }
         }
         ran += 1
@@ -203,11 +212,17 @@ pub fn Vm.pump_jobs(mut vm: Vm, max_jobs: u32) -> JobSlice needs { hb.Host } fai
 
 /// A reason counts as handled once written. Return false to stop after this reason.
 pub fn Vm.unhandled(mut vm: Vm, most: u32, write: (mut Vm, Value) -> Result<bool, Stop>) fails { Stop } {
+    vm.unhandled_cells(most) { mut guest, _, reason => write(mut guest, reason) }?
+}
+
+/// As unhandled, with the number of the cell that rejected the promise.
+pub fn Vm.unhandled_cells(mut vm: Vm, most: u32, write: (mut Vm, u8, Value) -> Result<bool, Stop>) fails { Stop } {
     for _ in 0u32..most {
         let p = vm.jobs.rejected
         if p == UNDEF { break }
         let reason = vm.promise_result(p)
-        let more = write(mut vm, reason)?
+        let owner = vm.heap.promises[vm.job_data(p)].owner
+        let more = write(mut vm, owner, reason)?
         vm.promise_handled(p)
         if !more { break }
     }

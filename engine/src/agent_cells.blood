@@ -83,43 +83,70 @@ pub fn AgentRun.drop_work(mut run: AgentRun) {
     if run.is_session() && run.task.state is .Done(_) { run.realm[0].drop_work() }
 }
 
-fn Vm.drop_work(mut vm: Vm) {
-    vm.drop_turn()
+fn Vm.drop_work(mut vm: Vm, cell: u8 = 0, promise: Value = UNDEF) {
+    let owner = if cell == 0 { vm.heap.owner } else { cell }
+    if vm.last_cell == 0 { vm.drop_turn() } else {
+        if owner == 0 { vm.discard_cleanups() }
+        let p = vm.jobs.rejected
+        while p != UNDEF {
+            let data = vm.heap.promises[vm.job_data(p)]
+            if data.owner == owner { vm.promise_handled(p) }
+            p = if data.last == NO_ID { UNDEF } else { object_value(data.last) }
+        }
+        for i in 0..vm.heap.pending.len() {
+            let p = vm.heap.pending[i].promise
+            if p != UNDEF && vm.heap.promises[vm.job_data(p)].owner == owner { vm.heap.release_pending(i.to_u32()) }
+        }
+        let (head, tail) = vm.heap.without_owner(vm.jobs.head, owner, promise)
+        vm.jobs.head = head
+        vm.jobs.tail = tail
+        vm.clear_kept_if_idle()
+    }
     for i in 0..vm.heap.promises.len() {
         // On a rejected promise these links are object ids, not reactions.
         if vm.heap.promises[i].status != UNDEF { continue }
-        let at = vm.heap.promises[i].first
-        let last = NO_ID
-        while at != NO_ID {
-            let next = vm.heap.reactions[at.to_u64()].next
-            if vm.heap.reactions[at.to_u64()].owner == vm.heap.owner {
-                if last == NO_ID { vm.heap.promises[i].first = next }
-                else { vm.heap.reactions[last.to_u64()].next = next }
-                vm.heap.drop_reaction(at)
-            } else { last = at }
-            at = next
-        }
+        // A deferred made outside a cell may wake other cells. Drop its reactions for this owner only.
+        if cell != 0 && vm.heap.promises[i].owner == cell && vm.heap.promises[i].turn == .Open { vm.heap.promises[i].turn = .Over }
+        let (first, last) = vm.heap.without_owner(vm.heap.promises[i].first, owner, promise)
+        vm.heap.promises[i].first = first
         vm.heap.promises[i].last = last
         if last == NO_ID { vm.heap.promises[i].handled = false }
     }
-    vm.cell_requests(false)
+    vm.cell_requests(false, owner, promise)
 }
 
-/// The head is already running or waiting for its reaction. Only requests behind it can be withdrawn.
-priv fn Vm.cell_requests(mut vm: Vm, reset: bool) {
+priv fn Heap.without_owner(mut h: Heap, head: u32, owner: u8, promise: Value) -> (u32, u32) {
+    let first = head
+    let at = first
+    let last = NO_ID
+    while at != NO_ID {
+        let r = h.reactions[at.to_u64()]
+        if r.owner == owner || promise != UNDEF && r.child == promise {
+            if last == NO_ID { first = r.next } else { h.reactions[last.to_u64()].next = r.next }
+            h.drop_reaction(at)
+        } else { last = at }
+        at = r.next
+    }
+    (first, last)
+}
+
+/// The head is already waiting for its reaction. In a session only requests behind it can be withdrawn.
+fn Vm.cell_requests(mut vm: Vm, reset: bool, owner: u8 = 0, promise: Value = UNDEF) {
     for i in 0..vm.heap.objs.len() {
+        if promise != UNDEF && vm.heap.objs[i].class == .Function { vm.heap.forget_resolver(vm.heap.objs[i].data.to_u64(), promise) }
         if vm.heap.objs[i].class != .AsyncGenerator { continue }
         let d = vm.heap.objs[i].data.to_u64()
         let request = vm.heap.arrays[d][0]
+        let head = request
         let last = UNDEF
         while request != UNDEF {
             let q = vm.job_data(request)
             let tag = vm.heap.arrays[q][2].as_int()
             let next = vm.heap.arrays[q][0]
-            if reset { vm.heap.arrays[q][2] = Value.int(tag & 255) }
-            else if last != UNDEF && tag >> 8 == vm.heap.owner.to_i32() {
-                let prev = vm.job_data(last)
-                vm.heap.arrays[prev][0] = next
+            if reset && (owner == 0 || tag >> 8 == owner.to_i32()) { vm.heap.arrays[q][2] = Value.int(tag & 255) }
+            else if !reset && (last != UNDEF || vm.last_cell != 0) && tag >> 8 == owner.to_i32() {
+                if last == UNDEF { vm.heap.arrays[d][0] = next }
+                else { let prev = vm.job_data(last); vm.heap.arrays[prev][0] = next }
                 request = next
                 continue
             }
@@ -127,6 +154,20 @@ priv fn Vm.cell_requests(mut vm: Vm, reset: bool) {
             request = next
         }
         vm.heap.arrays[d][1] = last
+        let first = vm.heap.arrays[d][0]
+        if head == first { continue }
+        // Nothing can resume the abandoned frame. Run the remaining requests on a closed generator, never inside drop_cell.
+        vm.heap.arrays[d].truncate(2)
+        if first != UNDEF {
+            let q = vm.job_data(head)
+            vm.heap.arrays[q][0] = UNDEF
+            vm.heap.arrays[q][1] = vm.job_kind(JOB_ASYNC_GENERATOR)
+            vm.heap.arrays[q][2] = UNDEF
+            vm.heap.arrays[q][3] = object_value(i.to_u32())
+            vm.append_job(head)
+            let tag = vm.heap.arrays[vm.job_data(first)][2].as_int()
+            vm.heap.reactions[vm.jobs.tail.to_u64()].owner = (tag >> 8).to_u8()
+        }
     }
 }
 
