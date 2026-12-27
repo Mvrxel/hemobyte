@@ -560,6 +560,8 @@ Only lexical strings can leave, not properties of `globalThis`. The forecast can
 
 `structuredClone` copies cycles and shared references. It does not share buffers or support `transfer`.
 
+`URL` and `URLSearchParams` share a live query, even across `save` and `load`. Host names must be ASCII. Use an `xn--` name for an international domain; the VM does not convert it for you. Paths, queries and fragments can contain Unicode.
+
 `TextEncoder` and `TextDecoder` handle UTF-8 only. With `stream: true`, a decoder keeps an incomplete character across calls, even across `save` and `load`.
 
 `crypto.randomUUID()` draws from the same sequence as `Math.random()`. Replaying a script from its checkpoint gives the same IDs. **These IDs are predictable. Never use them as secrets.** There is no `crypto.getRandomValues`.
@@ -614,7 +616,7 @@ Your upload contains both modules, 12.8 MB together, or 3.3 MB [without Intl](#w
 
 ## What is missing
 
-There is no `fetch`, `setTimeout`, `URL` or `Buffer`. Give the script a tool instead, or a function of the host in a `Vm`.
+There is no `fetch`, `setTimeout` or `Buffer`. Give the script a tool instead, or a function of the host in a `Vm`.
 
 ## Compared with quickjs-emscripten
 

@@ -802,6 +802,82 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         for (const id of [first,second]) same(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(id), true);
     },
 
+    async 'vm: URL resolves a base and keeps its components on restore'() {
+        same(new Vm().eval('typeof URL'), 'undefined');
+        const options = { intl: false, webGlobals: true };
+        const vm = new Vm(options);
+        const parse = vm.eval('URL.parse');
+        for (const [input, base, href] of [
+            ['../%2e/a b?one=1#x', 'https://EXAMPLE.org:443/a/b/c', 'https://example.org/a/a%20b?one=1#x'],
+            ['http://user:p@ss@0x7f.1:80', undefined, 'http://user:p%40ss@127.0.0.1/'],
+            ['http://[::ffff:192.0.2.128]/', undefined, 'http://[::ffff:c000:280]/'],
+            ['file://localhost/c|/../foo', undefined, 'file:///c:/foo'],
+            ['https://XN--FA-HIA.DE/?#', undefined, 'https://xn--fa-hia.de/?#'],
+            ['http://[::1::2]', undefined, null], ['https://example.org:65536', undefined, null],
+        ]) {
+            const url = parse.call(undefined, input, base);
+            same(url === null ? null : url.get('href'), href, input);
+            url?.free();
+        }
+        same(vm.eval(`try { new URL('https://é.test') } catch(e) { e instanceof TypeError && /ASCII/.test(e.message) }`), true);
+        vm.eval(`const u = new URL('https://a:b@EXAMPLE.org:8000/a?b#c')`);
+        const { vm: next } = Vm.load(vm.save(), options);
+        same(next.eval(`[u instanceof URL,u.origin,u.host,u.username,u.password,u.pathname,u.search,u.hash,JSON.stringify(u)].join()`),
+            'true,https://example.org:8000,example.org:8000,a,b,/a,?b,#c,"https://a:b@example.org:8000/a?b#c"');
+        same(next.eval(`URL.canParse('xyz','https://example.org') && !URL.canParse('xyz')`), true);
+        same(next.eval('u').json(), 'https://a:b@example.org:8000/a?b#c');
+        const changed = next.eval(`let calls = 0; u.toJSON = () => ++calls; u`);
+        await broken(() => changed.json(), { name: 'TypeError', message: /toJSON/ });
+        same(next.eval('calls'), 0);
+        same(next.eval(`const t = new URL('http://h/p?q#f'), params = t.searchParams;
+            t.search='\\n'; const empty=t.href; t.search='\\n?a=1'; const query=t.href;
+            t.hash='\\t'; const blank=t.href; t.hash='\\n#a'; [empty, query, [...params], blank, t.href]`).json(),
+            ['http://h/p?#f','http://h/p??a=1#f',[['?a','1']],'http://h/p??a=1#','http://h/p??a=1##a']);
+        await broken(() => new Vm({ ...options, steps: 5000 }).eval(`new URL('https://example.org/'+'a'.repeat(100000))`), {message:/interrupted/});
+        let left = Infinity;
+        const stop = new Vm({ ...options, interrupt: () => --left === 0 });
+        stop.eval(`const u=new URL('http://h/?a=1'), p=u.searchParams`);
+        for (const poll of [1,2]) {
+            stop.global.set('arm', stop.hostFunction('arm', () => { left = poll; }));
+            await broken(() => stop.eval(`arm(); u.search='?b=2'`), {message:/interrupted/});
+            same(stop.eval('[u.href,String(p)].join()'), 'http://h/?a=1,a=1');
+        }
+    },
+
+    async 'vm: URL and its live search parameters keep a half-read iterator'() {
+        const options = { intl: false, webGlobals: true };
+        const vm = new Vm(options);
+        same(new Vm().eval('typeof URLSearchParams'), 'undefined');
+        same(vm.eval(`const u = new URL('http://example.org/?z=3&a=1&a=2'), p = u.searchParams;
+            p.sort(); const it = p.entries(); it.next().value.join()`), 'a,1');
+        same(vm.eval(`[u,p].map(x=>{try {structuredClone(x)} catch(err) {return err.message}}).join()`),
+            'cannot clone a URL,cannot clone a URLSearchParams');
+        const { vm: next } = Vm.load(vm.save(), options);
+        same(next.eval(`p.append('x', ' +'); [p===u.searchParams, [...it], u.href]`).json(),
+            [true, [['a','2'],['z','3'],['x',' +']], 'http://example.org/?a=1&a=2&z=3&x=+%2B']);
+        same(next.eval(`u.search = 'b=x&b=y&b=z'; p.delete('b','y'); [p.size,p.getAll('b'),p.has('b','x'),p.has('b','y')]`).json(), [2,['x','z'],true,false]);
+        same(next.eval(`u.href='https://example.net/?q=a+b';u.host='EXAMPLE.COM:443';u.pathname='a/../c d';
+            p.set('q',p.get('q')+'!'); [p===u.searchParams,u.href].join()`), 'true,https://example.com/c%20d?q=a+b%21');
+        same(next.eval(`const copy = new URLSearchParams(p), pairs = new URLSearchParams([['a','1'],['a','2']]);
+            const seen=[];pairs.forEach((v,k,self)=>{seen.push(k+v); if(v==='1')self.append('b','3')});
+            [String(copy),String(new URLSearchParams({x:'~'})),seen,[...pairs.keys()],[...pairs.values()]]`).json(),
+            ['q=a+b%21','x=%7E',['a1','a2','b3'],['a','a','b'],['1','2','3']]);
+        same(next.eval(`[['ab','cd'],[['a','b'],'cd'],{[Symbol()]:1}].every(input=>{
+            try { new URLSearchParams(input) } catch(e) { return e instanceof TypeError }
+        })`), true);
+        same(next.eval(`String(new URLSearchParams({'\\ud800':1,b:2,'\\ud801':3}))`), '%EF%BF%BD=3&b=2');
+        same(next.eval(`const log = [], record = new Proxy({get a(){delete this.c;return 1}, b:2, c:3}, {
+            getOwnPropertyDescriptor(t,k){log.push('desc '+k);return Reflect.getOwnPropertyDescriptor(t,k)},
+            get(t,k){if(typeof k==='string')log.push('get '+k);return t[k]}
+        }); [String(new URLSearchParams(record)),log.join()]`).json(), ['a=1&b=2','desc a,get a,desc b,get b,desc c']);
+        for (const script of [`new URL('https://example.org/').search = s`, `new URLSearchParams(s)`, `p.append('x',s)`]) {
+            const source = `const s='x'.repeat(100000), p=new URLSearchParams(); ${script}; 1`;
+            await broken(() => new Vm({ ...options, steps: 5000 }).eval(source), {message:/interrupted/});
+            await broken(() => new Vm({ ...options, memoryBytes: 400000 }).eval(source), {message:/out of memory/});
+            same(new Vm({ ...options, memoryBytes: 4000000 }).eval(source), 1);
+        }
+    },
+
     async 'vm: the web globals are there on request'() {
         const plain = new Vm().eval('[typeof queueMicrotask, typeof atob, typeof btoa, typeof performance, typeof DOMException].join()');
         same(plain, 'undefined,undefined,undefined,undefined,undefined');
