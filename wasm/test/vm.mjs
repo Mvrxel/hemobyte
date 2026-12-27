@@ -689,12 +689,13 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
             const lengths = take(); new ArrayBuffer(50000); lengths`), '140000,140000,140000,140000,140000');
     },
 
-    async 'vm: unhandled frees lost handles and leaves the first unwritten reason'() {
+    async 'vm: unhandled frees lost handles and keeps the entire undelivered batch'() {
         const vm = new Vm({ memoryBytes: 500000 });
         const p = vm.eval(`let ran = 0;
             Object.defineProperty(InternalError.prototype, 'name', { get() { ran++; return 'oops' } });
             Promise.reject(new Uint8Array(100000)); Promise.reject({ n: 1 }); Promise.reject(2);
-            const fill = new Uint8Array(265000); Promise.resolve({})`);
+            Promise.resolve({})`);
+        const fill = vm.eval('new Uint8Array(265000)');
         const rejected = vm.eval('Promise.reject({ n: 3 })');
         // Leave one handle for the first reason, but none for the second.
         vm.collect();
@@ -703,11 +704,19 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         await broken(() => rejected.outcome(), { name: 'InternalError', message: 'out of memory' });
         const before = vm.collect();
         last.free();
-        await broken(() => vm.unhandled(), { name: 'Error', message: 'out of memory' });
-        same(vm.collect() < before - 90000, true);
+        const error = await (async () => vm.unhandled())().catch(e => e);
+        same([error.name, error.message], ['Error', 'out of memory']);
+        // The returned handle went to the error, but the list still owns the first reason.
+        error.value.free();
+        p.outcome().value.free();
+        same(vm.collect() > before - 90000, true);
+        fill.free();
+        vm.collect();
         same(vm.eval('ran'), 0);
         const rest = vm.unhandled().map(r => r.reason);
-        same([rest.length, rest[0].get('n'), rest[1], rest[2]?.get('n')], [3, 1, 2, 3]);
+        same([rest.length, rest[0].bytes().length, rest[1].get('n'), rest[2], rest[3]?.get('n')], [4, 100000, 1, 2, 3]);
+        for (const reason of rest) reason.free?.();
+        same(vm.collect() < before - 355000, true);
     },
 
     async 'vm: a script stops when the host says so or its limits end'() {

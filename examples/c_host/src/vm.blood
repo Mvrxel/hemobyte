@@ -54,7 +54,9 @@ fn VmHost.context(h: VmHost) -> RunContext { RunContext { seed: h.seed, write: h
 fn call_out(mut vm: hb.Vm, host: VmHost, id: u32, call: Option<hb.Call>) -> hb.Value needs { Desk } fails { hb.Stop } {
     let args = std.bytes.Bytes.new()
     if call is .Some(c) {
-        for i in 0u32..c.argc { write_checked(mut vm, vm.arg(c, i), mut args, std.u64.MAX) { Desk.stop(host.context()) }? }
+        let batch = WireBatch {}
+        errdefer { batch.rollback(mut vm) }
+        for i in 0u32..c.argc { batch.write(mut vm, vm.arg(c, i), mut args) { Desk.stop(host.context()) }? }
     }
     let data: Vec<u8> = []
     // The host has its frames on the same stack. With those of wasm/src/vm.js, the way out and back takes that of six native calls.
@@ -212,19 +214,14 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
         return write_value(mut vm, hb.Value.bool(more), mut out)?
     }
     if op == UNHANDLED {
-        // On failure the host gets the error instead of the handles already written.
-        let refs: Vec<u64> = []
-        errdefer {
-            for at in refs {
-                let cursor = Cursor { at }
-                let _ = try vm.heap.release_handle(vm.heap.handle(cursor.u64(out.view_of())))
-            }
-        }
+        let batch = WireBatch {}
+        errdefer { batch.rollback(mut vm) }
         return vm.unhandled_cells(100) { mut guest, cell, reason => try {
             put_cell(mut out, cell)
-            let at = out.len()
-            write_value(mut guest, reason, mut out)?
-            if out.view_of()[at] == W_REF { refs.push(at + 1) }
+            batch.write(mut guest, reason, mut out) { hb.Host.cancelled() } catch {
+                hb.Stop.Throw(e) if reason.is_big() => batch.write(mut guest, e, mut out) { hb.Host.cancelled() }?
+                _ => ?
+            }
             out.len() < 1_048_576
         } }?
     }
@@ -234,7 +231,9 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
         let p = if op == DEFER { vm.host_settled(.Keep)? } else { vm.heap.held(vm.heap.handle(id)) catch { _ => fail vm.error(.Type, "this value was already freed") } }
         if !vm.host_settles(p) { fail vm.error(.Type, "the host did not make this promise") }
         vm.root(p)
-        write_value(mut vm, p, mut out)?
+        let batch = WireBatch {}
+        errdefer { batch.rollback(mut vm) }
+        batch.write(mut vm, p, mut out) { hb.Host.cancelled() }?
         return write_value(mut vm, p, mut out)?
     }
     if op == GLOBAL { return write_value(mut vm, vm.global_object, mut out)? }
@@ -408,6 +407,7 @@ priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8], call:
     let watch = Watch {}
     defer Watch.close(move watch)
     provide { Capture(host.config(handle), context, watch) } {
+        vm.cancelled = false
         let mark = vm.roots.len()
         let allowed = (op == JOBS || op == SETTLE) && vm.parked is .Some(p) && p.kind == .Answer
         let done: Result<(), hb.Stop> = if vm.is_parked() && !allowed && (runs_script(op) || op == TAKE_OUT || op == PUT_BACK || op == GO && id > 0xffff_ffff) { .Err(.Halt(.Parked)) }
@@ -437,7 +437,8 @@ priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8], call:
                 .Halt(.Parked) => { status = .Parked }
                 .Halt(h) => {
                     // Calls and getters, including those reporting a throw, can halt outside an eval or job boundary.
-                    if vm.last_cell != 0 && vm.depth == 0 && (status is .Thrown || op == GET || op == SET || op == CALL || op == NEW || op == SETTLE) { vm.end_turn() }
+                    if vm.cancelled && (runs_script(op) || op == GO) { let _ = vm.cancel_turn() }
+                    else if vm.last_cell != 0 && vm.depth == 0 && (status is .Thrown || op == GET || op == SET || op == CALL || op == NEW || op == SETTLE) { vm.end_turn() }
                     status = .Stopped
                     put_block(mut out, W_TEXT, std.bytes.of_str(vm.describe(.Halted(h))))
                 }
