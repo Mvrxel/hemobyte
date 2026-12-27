@@ -26,6 +26,43 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         }
     },
 
+    async 'vm: interrupted input is retryable without withdrawing a turn'() {
+        const big = 1n << 8000n;
+        for (const op of ['get', 'set', 'call', 'construct', 'bindings', 'resolve', 'reject', 'resolveParked', 'answer', 'throw']) {
+            let stop = false;
+            const vm = new Vm({ interrupt: () => stop });
+            try {
+                const gate = vm.deferred(), global = vm.global;
+                global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+                const f = vm.eval('let hits = 0; function F(a,b) { hits++; } F');
+                const cell = vm.evalCell('try { await gate; 1 } catch { 2 }', { bindings: { gate: gate.promise } });
+                vm.eval('Promise.reject(9); Promise.resolve().then(() => hits++)');
+                if (['resolveParked', 'answer', 'throw'].includes(op)) vm.evalCell('try { !!ask() } catch (e) { !!e }');
+                const run = {
+                    get: () => global.get(big), set: () => global.set('v', big),
+                    call: () => f.call(undefined, { a: 1 }, big), construct: () => f.construct({ a: 1 }, big),
+                    bindings: () => vm.evalCell('hits++; !!v', { bindings: { v: big } }),
+                    resolve: () => gate.resolve(big), reject: () => gate.reject(big), resolveParked: () => gate.resolve(big),
+                    answer: () => vm.goOn(() => big), throw: () => vm.goOn(() => { throw big; }),
+                }[op];
+                const waiting = vm.waiting;
+                stop = true;
+                await broken(run, { name: 'StopError' }, op);
+                stop = false;
+                same([vm.waiting, gate.promise.outcome().state], [waiting, 'pending'], op);
+                const result = run();
+                if (op === 'answer' || op === 'throw') same(result.outcome().value, true, op);
+                if (op === 'resolveParked') same(vm.goOn(() => 1).outcome().value, true);
+                if (op === 'set') same(global.get('v') === big, true);
+                if (!['resolve', 'reject', 'resolveParked'].includes(op)) gate.resolve(0);
+                vm.runJobs();
+                same(cell.promise.outcome().value, op === 'reject' ? 2 : 1, op);
+                same(vm.eval('hits'), ['call', 'construct', 'bindings'].includes(op) ? 2 : 1, op);
+                same(vm.unhandled(), [{ reason: 9, cell: 0 }], op);
+            } finally { vm.free(); }
+        }
+    },
+
     async 'vm: stopping a cell preserves ordinary callbacks and rejections'() {
         for (const op of ['evalCell', 'runJobs', 'goOn']) {
             let stop = false;

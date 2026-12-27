@@ -3,7 +3,7 @@
 import { Engine, StateError, settings } from './sandbox.js';
 
 const LATER = 0, RETURN = 1, THROW = 2, STARTED = 6;                    // hbc_AnswerKind
-const THROWN = 1, STOPPED = 2, BUSY = 3, PARKED = 4;                    // hbc_VmStatus
+const VALUE = 0, THROWN = 1, STOPPED = 2, BUSY = 3, PARKED = 4;         // hbc_VmStatus
 const [EVAL, GET, SET, CALL, NEW, FUNCTION, JOBS, FREE, JSON_TEXT, BYTES, PROMISE, COLLECT, GLOBAL, DEFER, SETTLE, KEEP, REDEFER, UNHANDLED, GO, GIVE_UP, MAY_WAIT,
     EVAL_CELL, DROP_CELL, CELL, CELLS, VARIABLES, VARIABLE, REACHES, TAKE_OUT, PUT_BACK, HOLDS, ERROR_INFO] = Array(32).keys();
 const NAMES = { [EVAL]: 'eval', [EVAL_CELL]: 'evalCell', [GET]: 'get', [SET]: 'set', [CALL]: 'call', [NEW]: 'construct', [JOBS]: 'runJobs', [SETTLE]: 'settle',
@@ -214,17 +214,15 @@ export class Vm {
     deferred(old) {
         const again = old !== undefined, [made, own] = again ? this.#do(REDEFER, handleOf(old, this)) : this.#do(DEFER), promise = again ? old : made, handle = handleOf(own, this);
         if (again) made.free();
-        let open = true;
+        const receipt = { accepted: false };
+        let busy = false;
         const settle = ok => value => {
-            if (!open) return;
-            open = false;               // A `then` that the engine looks up can already come back here.
+            if (busy || receipt.accepted) return;
+            busy = true;                // A `then` that the engine looks up can already come back here.
             try {
-                this.#do(SETTLE, handle, [ok, value]);
-            } catch (error) {
-                open = !(error instanceof StopError);       // The value cannot go into the VM.
-                throw error;
-            }
-            own.free();
+                this.#do(SETTLE, handle, [ok, value], false, receipt);
+                own.free();
+            } finally { busy = false; }
         };
         return { promise, resolve: settle(true), reject: settle(false) };
     }
@@ -305,7 +303,7 @@ export class Vm {
         throw new Error(`${NAMES[op]}: the script stands still: goOn or giveUp first`);
     }
 
-    #do(op, id = 0n, values = [], texts = false) {
+    #do(op, id = 0n, values = [], texts = false, receipt) {
         this.#checkWaiting(op);
         const engine = this.#engine;
         if (!engine) throw new Error('the VM is closed');
@@ -329,12 +327,20 @@ export class Vm {
             finally { this.#again = again; }
         } else status = engine.call('hb_vm_do', this.#handle, op, id, at, length);
         const result = this.#reply;
+        if (status === STOPPED && result[1] === false) {
+            if (op === GO) this.#waiting = 'answer';
+            const error = this.#end?.error ?? new StopError(result[0]);
+            this.#end = undefined;
+            throw error;
+        }
+        if (receipt) receipt.accepted = status === VALUE || status === STOPPED;
         if (status === STOPPED) this.#end ??= { error: new StopError(result[0]) };
         const end = this.#end;
         if (end) {
             // The caller gets the host error instead of this reply. FREE runs no script.
             this.#end = undefined;
             try {
+                if (receipt?.accepted) this.#do(FREE, id);
                 if (status === PARKED) this.#do(GIVE_UP);
                 // A stopped job also ends a waiting call of the same cell, but not one of another cell.
                 if (!again && waiting && (op === JOBS || op === SETTLE)) this.#waiting = this.#do(MAY_WAIT)[1];

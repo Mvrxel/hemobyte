@@ -2295,8 +2295,39 @@ static void interrupted_cell(void) {
     }
 }
 
+static void interrupted_input(void) {
+    Desk desk = {0};
+    hbc_Profile p = hb_default_profile();
+    hbc_VmHost host = {.write = vm_write, .stop = vm_failed, .host = (uint8_t *)&desk};
+    uint64_t vm = hb_vm_new(&p, &host), global, resolver;
+    CHECK(hb_vm_do(vm, 12, 0, NULL, 0) == hbc_VmStatus_Value);
+    memcpy(&global, desk.reply.bytes + 1, 8);
+    CHECK(hb_vm_do(vm, 13, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 20);
+    memcpy(&resolver, desk.reply.bytes + 11, 8);
+    Values gate = {0};
+    put_text(&gate, true, "gate");
+    memcpy(gate.bytes + gate.len, desk.reply.bytes, 9);
+    CHECK(hb_vm_do(vm, 2, global, gate.bytes, gate.len + 9) == hbc_VmStatus_Value);
+    CHECK(vm_eval(vm, "let hits=0; Promise.reject(9); Promise.resolve().then(()=>hits++)") == hbc_VmStatus_Value);
+    CHECK(vm_cell(vm, "if (await gate) hits+=10") == hbc_VmStatus_Value);
+    /* SETTLE(true, BigInt('9'.repeat(4096))). */
+    uint8_t input[6 + 4096] = {3, 7, 0, 16};
+    memset(input + 6, '9', 4096);
+    desk.failed = true;
+    CHECK(hb_vm_do(vm, 14, resolver, input, sizeof input) == hbc_VmStatus_Stopped);
+    CHECK(desk.reply.len > 5 && desk.reply.bytes[desk.reply.len - 1] == 2);
+    desk.failed = false;
+    CHECK(hb_vm_do(vm, 14, resolver, input, sizeof input) == hbc_VmStatus_Value);
+    CHECK(hb_vm_do(vm, 6, 10, NULL, 0) == hbc_VmStatus_Value);
+    CHECK(vm_eval(vm, "hits") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 11);
+    CHECK(hb_vm_do(vm, 17, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 18);
+    CHECK(number(desk.reply.bytes + 9, 9) == 9);
+    CHECK(hb_vm_free(vm));
+}
+
 static void bare_vm(void) {
     interrupted_cell();
+    interrupted_input();
     Desk desk = {.calls = 0};
     hbc_Profile p = hb_default_profile();
     hbc_VmHost host = {.call = vm_call, .write = vm_write, .pause = vm_pause, .host = (uint8_t *)&desk, .seed = 1};

@@ -401,6 +401,8 @@ hb_vm_free(vm);
 
 If `write` for console output, `now`, `zone_offset` or `pause` fails, set a flag and return normally. Have `hbc_VmHost.failed` take the flag and return true to stop the script there. A host function cannot start or drop a cell or use KEEP through `again`.
 
+`Stopped` returns a message. A `false` after the message means the VM was interrupted reading the arguments, before the operation began. You may repeat it, including SETTLE or GO. For GO, `call` will be asked for the answer again. An interruption during a script instead ends its turn; do not replay its effects.
+
 Return `Started` from `call` to answer later, or return true from `pause` at each poll until the script can pause. In a bare VM `Started` needs neither a call number nor a buffer. `hb_vm_do` returns `Parked` with the text `answer` or `pause`. While the script stands still, EVAL, EVAL_CELL, GET, SET, CALL and NEW return the same without running. JOBS and SETTLE can run during `answer`, not `pause`, with the steps left and without another wait or pause.
 
 | Operation | What it does |

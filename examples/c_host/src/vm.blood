@@ -68,7 +68,12 @@ fn call_out(mut vm: hb.Vm, host: VmHost, id: u32, call: Option<hb.Call>) -> hb.V
     let r = Cursor {}
     match kind {
         .Return | .Throw => {
-            let v = read_checked(mut vm, data, mut r) { Desk.stop(host.context()) }?
+            let v = read_checked(mut vm, data, mut r) { Desk.stop(host.context()) } catch {
+                // GO has not delivered its answer. An inline host call, by contrast,
+                // belongs to the script that is already running.
+                hb.Stop.Halt(.Steps) if call is .None => fail hb.Stop.Halt(.Parked)
+                _ => ?
+            }
             if kind is .Throw { fail hb.Stop.Throw(v) }
             v
         }
@@ -138,7 +143,7 @@ priv fn pump(mut vm: hb.Vm, most: u32) -> bool needs { hb.Host } fails { hb.Stop
     match try vm.pump_jobs(most) { .Ok(slice) => slice.more, .Err(.Thrown(_)) => pump(mut vm, 0)?, .Err(e) => fail stopped(mut vm, e) }
 }
 
-priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.Bytes) needs { hb.Host } fails { hb.Stop } {
+priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.Bytes, mut started: bool) needs { hb.Host } fails { hb.Stop } {
     let r = Cursor {}
     if op == CURRENT_CELL { return put_cell(mut out, vm.current_cell()) }
     if op == CELLS { for n in vm.running_cells() { put_cell(mut out, n) }; return }
@@ -194,6 +199,7 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
             }
             // The cell may spend the last byte. Its promise still has to reach the host.
             let reserved = (vm.heap.retain(hb.UNDEF) catch { _ => fail vm.error(.Internal, "out of memory") }).to_bits()
+            started = true
             let (number, promise) = vm.eval_cell(move source, name, bindings) catch { e => {
                 if vm.parked is .Some(p) { vm.parked = .Some(hb.Parked { reserved, ..p }) }
                 else { let _ = try vm.heap.release_handle(vm.heap.handle(reserved)) }
@@ -205,10 +211,12 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
         // A script that waits for the host shares its steps with what runs meanwhile.
         let steps = std.mem.replace(mut vm.limits.steps, vm.fuel)
         defer { vm.limits.steps = steps }
+        started = true
         let v = vm.eval(move source, name, false) catch { e => fail stopped(mut vm, e) }
         return write_value(mut vm, v, mut out)?
     }
     if op == JOBS {
+        started = true
         let more = pump(mut vm, 0)?
         for _ in 0..id { if !more { break }; more = pump(mut vm, 1)? }
         return write_value(mut vm, hb.Value.bool(more), mut out)?
@@ -256,18 +264,20 @@ priv fn perform(mut vm: hb.Vm, op: u32, id: u64, data: [u8], mut out: std.bytes.
     if vm.parked is .Some(p) && id == p.reserved { fail vm.error(.Type, "this value was already freed") }
     if op == FREE { let _ = try vm.heap.release_handle(move handle); return }
     let it = vm.heap.held(handle) catch { _ => fail vm.error(.Type, "this value was already freed") }
+    // Decode the entire message before letting any of its operations touch a turn.
+    // A script can call the host and overwrite `data` from this point on.
+    let list = if runs_script(op) { read_all(mut vm, data, mut r)? } else { [] }
+    started = true
     match op {
         ERROR_INFO => error_info(mut vm, it, op, mut out)?
-        // From here on a script can run, and what it calls in the host may write over `data`.
-        GET => { let list = read_all(mut vm, data, mut r)?; let k = vm.to_key(list[0])?; let v = vm.get(it, k)?; write_value(mut vm, v, mut out)? }
-        SET => { let list = read_all(mut vm, data, mut r)?; let k = vm.to_key(list[0])?; vm.set(it, k, list[1], true)? }
-        SETTLE => { let list = read_all(mut vm, data, mut r)?; vm.settle_promise(it, list[0] == hb.TRUE, list[1])? }
+        GET => { let k = vm.to_key(list[0])?; let v = vm.get(it, k)?; write_value(mut vm, v, mut out)? }
+        SET => { let k = vm.to_key(list[0])?; vm.set(it, k, list[1], true)? }
+        SETTLE => vm.settle_promise(it, list[0] == hb.TRUE, list[1])?
         CALL => {
-            let list = read_all(mut vm, data, mut r)?
             let v = vm.enter_open(it, list[0], list[1..])?
             write_value(mut vm, v, mut out)?
         }
-        NEW => { let list = read_all(mut vm, data, mut r)?; let v = vm.construct(it, it, list)?; write_value(mut vm, v, mut out)? }
+        NEW => { let v = vm.construct(it, it, list)?; write_value(mut vm, v, mut out)? }
         JSON => put_block(mut out, W_TEXT, vm.snapshot_json_bytes(it, NO_LIMIT)?)
         BYTES => put_block(mut out, W_BYTES, vm.snapshot_bytes(it, std.u64.MAX)?)
         PROMISE => {
@@ -409,6 +419,7 @@ priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8], call:
     provide { Capture(host.config(handle), context, watch) } {
         vm.cancelled = false
         let mark = vm.roots.len()
+        let started = false
         let allowed = (op == JOBS || op == SETTLE) && vm.parked is .Some(p) && p.kind == .Answer
         let done: Result<(), hb.Stop> = if vm.is_parked() && !allowed && (runs_script(op) || op == TAKE_OUT || op == PUT_BACK || op == GO && id > 0xffff_ffff) { .Err(.Halt(.Parked)) }
         else if vm.depth != 0 && (op == TAKE_OUT || op == PUT_BACK || op == REACHES || op == HOLDS) { .Err(vm.error(.Type, "operation requires an idle VM")) }
@@ -417,15 +428,17 @@ priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8], call:
             out.push_byte(if call is .Some(c) && vm.may_wait(c) { W_TRUE } else { W_FALSE })
             .Ok(())
         } else if op == GO {
+            started = true
             let reserved = if vm.parked is .Some(p) { p.reserved } else { std.u64.MAX }
             match (try vm.go_on { mut guest => try call_out(mut guest, host, id.to_u32(), .None) }) {
                 .Ok(v) => try write_value(mut vm, v, mut out, reserved)
                 .Err(e) => {
+                    if vm.cancelled && vm.is_parked() { started = false }
                     if reserved != std.u64.MAX && !vm.is_parked() { let _ = try vm.heap.release_handle(vm.heap.handle(reserved)) }
                     .Err(stopped(mut vm, e))
                 }
             }
-        } else { try perform(mut vm, op, id, data, mut out) }
+        } else { try perform(mut vm, op, id, data, mut out, mut started) }
         if done is .Err(.Throw(thrown)) {
             out.clear()
             status = .Thrown
@@ -438,10 +451,13 @@ priv fn operate(mut vm: hb.Vm, host: VmHost, op: u32, id: u64, data: [u8], call:
                 .Halt(h) => {
                     // Calls and getters, including those reporting a throw, can halt outside an eval or job boundary.
                     // A cell either never started or withdrew its own work before returning.
-                    if vm.cancelled && op != EVAL_CELL && (runs_script(op) || op == GO) { vm.end_turn() }
-                    else if vm.last_cell != 0 && vm.depth == 0 && (status is .Thrown || op == GET || op == SET || op == CALL || op == NEW || op == SETTLE) { vm.end_turn() }
+                    if started {
+                        if vm.cancelled && op != EVAL_CELL && (runs_script(op) || op == GO) { vm.end_turn() }
+                        else if vm.last_cell != 0 && vm.depth == 0 && (status is .Thrown || op == GET || op == SET || op == CALL || op == NEW || op == SETTLE) { vm.end_turn() }
+                    }
                     status = .Stopped
                     put_block(mut out, W_TEXT, std.bytes.of_str(vm.describe(.Halted(h))))
+                    if !started && vm.cancelled { out.push_byte(W_FALSE) }
                 }
                 // No room is left even for the error.
                 .Throw(_) => { out.push_byte(W_UNDEFINED); for text in ["InternalError", "out of memory"] { put_block(mut out, W_TEXT, std.bytes.of_str(text)) } }
