@@ -104,17 +104,21 @@ export class Engine {
 
     /** An exception in here leaves the memory in any state, so no run may go on. */
     call(name, ...args) {
-        if (this.broken) throw new Error('the WebAssembly instance of this run failed');
+        this.whole();
         this.busy++;
         try {
             return this.exports[name](...args);
         } catch (error) {
             this.broken = true;
+            // The other runs wait for answers that nobody can record any more.
+            for (const run of this.runs.values()) run.wake?.();
             throw new Error('the WebAssembly instance failed', { cause: error });
         } finally {
             this.busy--;
         }
     }
+
+    whole() { if (this.broken) throw new Error('the WebAssembly instance of this run failed'); }
 
     add(run) {
         do this.#count = this.#count % 0x7fffffff + 1; while (this.runs.has(this.#count));
@@ -275,7 +279,8 @@ export class Run {
     #early = new Set();         // and the states of the ones whose tool has not started.
     #portable = new Set();      // Calls that can move to another process without an answer.
     #jobs = new Map();          // What to cancel if the host gives up for good.
-    #aborted = false;           // Also for a start that finishes after the run.
+    #aborted = false;           // Whether open jobs are cancelled, also one whose start finishes after the run.
+    #closed = false;            // The host hears how the run ended, so nothing more goes to its store.
     #paused = false;            // Whether a tool threw a Pause.
     #late = false;              // Whether a tool did not start because the host had asked to suspend.
     #ended = false;             // A pause after Done has only a checkpoint, not a waiting script.
@@ -320,21 +325,24 @@ export class Run {
                     this.#retract();
                     break;
                 }
+                this.#engine.whole();
                 if (!this.#arrived.length && !this.stopped()) await this.#arrival();
                 if (this.stopped()) this.#stop();
                 for (const settled of this.#arrived.splice(0)) this.#reply(settled);
             }
-            await this.stored();
-            if (this.#failure) this.#stop();
+            while (this.#working) await this.stored();
+            if (this.#failure || this.#options.signal?.aborted) this.#stop();
             // The script did not need these, but the next run has to make them.
             if (this.#late) throw await this.#pause();
             let result = value;
             if (this.#plan) {
+                this.#engine.whole();
                 const checkpoint = this.#checkpoint();
                 if (!checkpoint) throw new ScriptError('checkpoint_limit', 'the plan takes more than checkpointBytes');
                 result = { writes: this.#engine.pending(checkpoint).filter(call => call.reason === 'approval'), value, checkpoint };
             }
             if (this.#options.unhandled) this.#tell();
+            this.#closed = true;
             return result;
         } catch (error) {
             try {
@@ -342,7 +350,8 @@ export class Run {
                 else this.#retract();
             } finally {
                 // Answers can still be on their way into the store, even if the instance has failed.
-                await this.stored();
+                while (this.#working) await this.#drain();
+                this.#closed = true;
             }
             throw error;
         }
@@ -500,13 +509,15 @@ export class Run {
         // Even a synchronous start must return through the module before hb_job has a call number.
         const job = await ('job' in request ? request.job : tool.start(request.key, ...request.args));
         const cancel = () => tool.cancel?.(job);
-        if (this.#handle && !('job' in request)) {
+        // If nobody can record the job any more, the next run calls start with the same key.
+        const open = () => this.#handle && !this.#closed && !this.#engine.broken;
+        if (open() && !('job' in request)) {
             if (!this.#engine.call('hb_job', this.#handle, state.call, ...this.#lend(job))) throw new TypeError('the engine refused the job');
             await this.stored();
         }
         if (this.#aborted) await Promise.allSettled([Promise.resolve().then(cancel)]);
         // Neither a late start nor its cancellation is an answer for `after`.
-        if (this.#aborted || !this.#handle) return new Promise(() => {});
+        if (this.#aborted || !open()) return new Promise(() => {});
         this.#jobs.set(state.call, cancel);
         this.#portable.add(state.call);
         this.#wake();
@@ -549,31 +560,30 @@ export class Run {
     /** The host's store gets one text after the other, and a tool starts only after its call is stored. */
     store(text) {
         if (this.#torn) return;
-        this.#chain('store', () => {
-            try {
-                return this.#options.store(text);
-            } catch (error) {
-                this.#torn = true;
-                throw error;
-            }
-        });
+        this.#chain('store', () => this.#options.store(text));
     }
 
     /** One call of a function of the host waits for the one before. */
     #chain(name, work) {
         const busy = this.#busy;
+        const fail = error => {
+            this.#failure ??= { error };
+            this.#torn ||= name === 'store';
+            this.#wake();
+        };
         try {
             const value = busy[name] ? busy[name].then(work) : work();
             if (typeof value?.then !== 'function') return;
-            const done = Promise.resolve(value).then(() => { if (busy[name] === done) delete busy[name]; }, error => {
-                this.#failure ??= { error };
-                this.#wake();
+            const free = () => { if (busy[name] === done) delete busy[name]; };
+            const done = Promise.resolve(value).then(free, error => {
+                fail(error);
+                free();
                 throw error;
             });
             done.catch(() => {});
             busy[name] = done;
         } catch (error) {
-            this.#failure ??= { error };
+            fail(error);
         }
     }
 
@@ -652,7 +662,8 @@ export class Run {
     /** Only paused calls are left. The next run makes them again, from the record. */
     async #pause() {
         await this.stored();
-        if (this.#failure) this.#stop();
+        if (this.#failure || this.#options.signal?.aborted) this.#stop();
+        this.#engine.whole();
         const who = this.#asked ? 'the host' : 'a tool';
         if (this.#checkpoint() !== null) return new ScriptError('paused', `${who} paused the run`);
         return new ScriptError('checkpoint_limit', `${who} paused the run, but the record took more than checkpointBytes, so no run can go on from it`);
@@ -661,20 +672,14 @@ export class Run {
     /** After a failure, writes that are still open may tell what became of them. Then the error gets what the next run needs. */
     async close(error) {
         this.#retract();
-        this.#aborted = error.code === 'aborted';
-        if (this.#aborted && this.#jobs.size) {
-            const done = Promise.allSettled([...this.#jobs.values()].map(async cancel => cancel()));
-            const limit = Promise.withResolvers();
-            const timer = setTimeout(limit.resolve, Math.min(this.#deadline - performance.now(), 2 ** 31 - 1));
-            await Promise.race([done, limit.promise]);
-            clearTimeout(timer);
-        }
+        await this.#cancel();
         while (this.#writes.size > this.#portable.size && !this.expired && !this.#options.signal?.aborted) {
+            this.#engine.whole();
             if (!this.#arrived.length) await this.#arrival();
             for (const settled of this.#arrived.splice(0)) this.#reply(settled);
         }
         const state = error.code === 'paused' && !this.#ended && this.#state();
-        await this.stored();
+        await this.#drain();
         // It holds data and can be forged, so it stays out of logs.
         if (state && !this.#failure) Object.defineProperty(error, 'state', { value: state });
         const checkpoint = this.#checkpoint();
@@ -684,6 +689,20 @@ export class Run {
         } else if (checkpoint === null) {
             error.warning = 'No run can go on from this one: its calls and answers took more than checkpointBytes.';
         }
+    }
+
+    /** Once the host has given up, each open job is cancelled, and only once. */
+    async #cancel() {
+        if (!this.#options.signal?.aborted) return;
+        this.#aborted = true;
+        const jobs = [...this.#jobs.values()];
+        this.#jobs.clear();
+        if (!jobs.length) return;
+        const done = Promise.allSettled(jobs.map(async cancel => cancel()));
+        const limit = Promise.withResolvers();
+        const timer = setTimeout(limit.resolve, Math.min(this.#deadline - performance.now(), 2 ** 31 - 1));
+        await Promise.race([done, limit.promise]);
+        clearTimeout(timer);
     }
 
     /** The run in the middle of its script, if it is there. This can give lines to the store. */
@@ -701,11 +720,22 @@ export class Run {
         return text && JSON.parse(text.slice(0, text.indexOf('\n'))).lost ? null : text;
     }
 
-    /** Resolves when `store` and `after` are done. After one of them has failed, its promise stays, and no tool starts. */
-    async stored() {
-        const failed = new Set();
-        for (let open; open = Object.values(this.#busy).find(promise => !failed.has(promise));) await open.catch(() => failed.add(open));
+    /** What `store` or `after` still does. */
+    get #working() { return Object.values(this.#busy)[0]; }
+
+    /** Resolves when they are done. A start() can add a line before the caller goes on, so an end has to look again. */
+    async stored() { while (this.#working) await this.#working.catch(() => {}); }
+
+    /** The same for an end with an error. The host can still give up while its store works. */
+    async #drain() {
+        do {
+            await this.stored();
+            await this.#cancel();
+        } while (this.#working);
     }
+
+    /** Another run has broken the instance. */
+    wake() { this.#wake(); }
 
     #stop() {
         const { signal } = this.#options;
