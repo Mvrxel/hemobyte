@@ -4,14 +4,18 @@
 
 ### New
 
+- **Session snapshots.** `session.snapshot()` saves bytes between cells. Open them with `sandbox.session({ tools, state })` without replaying the cells. For the state of a paused cell, use `session.resume` or `session.drop`. Python has the same methods. In C use `hb_save_state`, `hb_resume_session`, `hb_resume_cell` and `hb_cancel`.
+- **`webGlobals`** adds `URL` with ASCII hosts, live `URLSearchParams`, `structuredClone` without transfer, `TextEncoder` and `TextDecoder` for UTF-8, and repeatable `crypto.randomUUID()` for IDs, not secrets.
 - **[Check a script before the first call](wasm/README.md#check-a-script-before-the-first-call).** `Sandbox.check` and `Session.check` in npm and Python report parse errors, unknown names, writes to constants and likely missing `await`s. Opt in on `run` to stop before any tool runs. In C, use `hb_check` and `hb_check_cell`.
 - **A paused script goes on in the middle, on another machine if you like.** `error.state` has its variables, promises and place in the code as bytes, and `Sandbox.resume(state, { checkpoint, tools })` continues there. The npm package on any platform and the C library of the same version read each other's states. Limits, approvals, pending calls, the clock and `Math.random` go on where they were. A state that is damaged, stale or from another version is refused with a `StateError`, and the checkpoint stays good for a run from the top or a corrected script. See [the rules](docs/checkpoint.md#go-on-in-the-middle-of-a-script). It is `Sandbox.resume` in Python, `hb_save_state` and `hb_resume` in C, and `AgentRun.save` and `AgentRun.load` in Blood.
-- **`suspend`**, an `AbortSignal` for `run` and `resume`, ends a waiting run as `paused` once the tools that have started are done.
+- **[Writes with keys and jobs](docs/checkpoint.md#open-calls).** In npm and Python, `idempotent` retries a write with its original key. For a durable job, `start` gets the key and `wait` gets the recorded job, even in another process. In C use `"keyed":true` and `hb_job`.
+- **`suspend`** for `run` and `resume` ends a waiting run as `paused` after `run` and `start`, without waiting for `idempotent` or `wait`. It is an `AbortSignal` in npm and an `asyncio.Event` in Python.
 - **`unhandled`**, an option beside `log`, reports the unhandled rejections known when the script ended well, oldest first and at most 100. It is `unhandled` in Python, `hb_unhandled` in C and `AgentRun.unhandled` in Blood.
 - **`Vm.save` and `Vm.load`** do the same for a bare VM, `hb_vm_save` and `hb_vm_load` in C.
 - **Prepare a VM once** and pass `seed` to `Vm.load` to start independent runs from the same idle template. Each gets its own random sequence, elapsed clock and limits. Without `seed`, loading still continues the saved run. In C, rebuild with the new `hbc_VmHost` and set `fresh` for a template.
-- **A bare `Vm` can wait in a synchronous call or pause in a loop.** Return `vm.wait()` from a host function or give the VM a `pause` callback. `vm.goOn()` continues with the steps left, even after `save` and `load`.
+- **A bare `Vm` can wait in a synchronous call or pause in a loop.** Return `vm.wait()` from a host function or give the VM a `pause` callback. While waiting for an answer you can settle promises and run jobs. `vm.goOn()` continues with the steps left, even after `save` and `load`.
 - **`vm.evalCell()`** starts a script with `await` whose names stay. Several cells can wait at once in one VM.
+- **[Keep idle strings outside the VM](wasm/README.md#keep-long-strings-of-idle-variables-elsewhere)** between cells, for both lexical names and writable, configurable properties of `globalThis`.
 - **`vm.unhandled()`** in npm returns up to 100 unhandled rejections as `{ reason, cell }` at a time, oldest first, without running jobs or script.
 
 ### Faster
@@ -23,6 +27,8 @@
 
 - **If you load the WebAssembly modules yourself**, supply `extras: () => extrasModule` with `module` and `intl`, even with `intl: false`. `hemobyte/extras.wasm` holds the code for saved states and language features such as classes and BigInt. The default Node and Worker imports take care of this for you.
 - The WebAssembly modules keep Blood's trap codes but omit the source locations to save space. Build with `KEEP_TRAP_LOCATIONS=1` to keep them.
+- Rebuild C hosts: `hbc_RunContext` now ends with `run_id` and `run_id_len`. `pending` can also list `running` calls, which take no decisions.
+- `hbc_RunContext.answer` takes a final `bool read`, and `hbc_Event` ends with the same flag for `Call`. npm and Python use the record's decision instead of asking `read` again, so a planned write cannot become a real call.
 - Call ids now distinguish reads from writes. Get the new ids from `pending` before approving calls.
 - A read no longer takes the answer of a write. If you mark a previous write as a read, use `skip` for the write or the run ends with `different_write`.
 - A session no longer runs the callbacks, promise reactions or generator requests a failed, cancelled or paused cell left waiting. Values passed through variables and `FinalizationRegistry` callbacks stay.

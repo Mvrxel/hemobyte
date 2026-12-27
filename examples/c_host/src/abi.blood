@@ -7,7 +7,7 @@ pub enum Kind { Invalid, Call, Done, Failed, Waiting, Closed, Paused }
 /// Paused ends a run when nothing can go on before a person has approved a call: see hb_pending.
 /// A failure has the one-based line and column in the source where the script threw, or zeros if that is unknown.
 @repr(C)
-pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 = 0, line: u32 = 0, column: u32 = 0 }
+pub struct Event { kind: Kind, call: u32 = 0, name_len: u64 = 0, data_len: u64 = 0, line: u32 = 0, column: u32 = 0, read: bool = false }
 
 /// A link error is a normal run handle with one Failed event. Never own both.
 @repr(C)
@@ -16,7 +16,9 @@ pub struct Preparation { program: u64 = 0, failure: u64 = 0 }
 
 /// Each start copies its own clock, initial random seed and optional interruption token. The functions are optional and
 /// get `host` first. Every tool call goes to `answer`, with the tool's index among the grants and the arguments as a JSON
-/// array. `write` gets each line that the script prints, with 1 for stdout or 2 for stderr. `stop` is asked whether to cancel
+/// array. With "keyed" it gets {key,args,job?} instead. Its last argument is the read flag of the call, as in a Call event.
+/// Give each new record a fresh UUID in `run_id`.
+/// `write` gets each line that the script prints, with 1 for stdout or 2 for stderr. `stop` is asked whether to cancel
 /// the run, at every entry and job and after 1,024 steps at the latest. `mark` says for one call of a tool with "ask" whether
 /// it is a read (1) and whether a person has to approve it (2). `store` gets every line of the checkpoint as soon as it is
 /// written, and then hb_checkpoint has nothing.
@@ -28,7 +30,7 @@ pub struct Preparation { program: u64 = 0, failure: u64 = 0 }
 @derive(Copy)
 pub struct RunContext {
     epoch_ms: i64 = 0, seed: u64 = 1, attempt: u64 = 0
-    answer: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, u32, std.ffi.Ptr<u8>, std.ffi.CSize) -> Answer> = std.ffi.CFn.null()
+    answer: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, u32, std.ffi.Ptr<u8>, std.ffi.CSize, bool) -> Answer> = std.ffi.CFn.null()
     write: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, u32, std.ffi.Ptr<u8>, std.ffi.CSize)> = std.ffi.CFn.null()
     stop: std.ffi.CFn<fn(std.ffi.MutPtr<u8>) -> bool> = std.ffi.CFn.null()
     host: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null<u8>()
@@ -36,6 +38,7 @@ pub struct RunContext {
     store: std.ffi.CFn<fn(std.ffi.MutPtr<u8>, std.ffi.Ptr<u8>, std.ffi.CSize)> = std.ffi.CFn.null()
     checkpoint: std.ffi.Ptr<u8> = std.ffi.Ptr.null<u8>(), checkpoint_len: u64 = 0
     decisions: std.ffi.Ptr<u8> = std.ffi.Ptr.null<u8>(), decisions_len: u64 = 0
+    run_id: std.ffi.Ptr<u8> = std.ffi.Ptr.null<u8>(), run_id_len: u64 = 0
 }
 
 fn valid_epoch(ms: i64) -> bool { ms >= -hb.T_LIMIT_MS && ms <= hb.T_LIMIT_MS }
@@ -313,7 +316,7 @@ priv fn run_prepared(program: u64, input: [u8], context: RunContext) -> u64 need
             return Event { kind: if run.session.active.is_some() { Kind.Waiting } else { Kind.Closed } }
         }
         let call = if msg.ticket.is_some() { run.session.delivered + 1 } else { 0u32 }
-        let e = Event { kind: msg.kind, call, name_len: msg.name.len(), data_len: msg.data.len(), line: msg.line, column: msg.column }
+        let e = Event { kind: msg.kind, call, name_len: msg.name.len(), data_len: msg.data.len(), line: msg.line, column: msg.column, read: msg.read }
         if name.len() < e.name_len || data.len() < e.data_len { return move e }
         put(mut name, msg.name)
         put(mut data, msg.data)
@@ -338,6 +341,14 @@ priv fn put(mut to: [u8], text: str) {
 
 @export("hb_reply") pub fn reply(handle: u64, call: u32, reject: bool, json: [u8]) -> bool {
     provide { std.Unsafe } { provide { Callbacks } { deliver(handle, call, if reject { .Reject } else { .Resolve }, json, .None) } }
+}
+
+/// Record the job of an open keyed call before waiting for its answer. Does not settle the promise.
+@export("hb_job") pub fn job(handle: u64, call: u32, json: [u8]) -> bool {
+    provide { std.Unsafe } { provide { Callbacks } { lend(handle) { mut run, _ => match run.owner {
+        .Single(c) => run.session.job(c, call, json)
+        .Prepared(id) => borrow(id) { mut p => run.session.job(p.config, call, json) } ?? false
+    } } ?? false } }
 }
 
 /// Rejects the call with an Error that has this message, as a failing function of the script's language would.

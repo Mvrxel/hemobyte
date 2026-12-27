@@ -98,6 +98,15 @@ priv fn same(mut bad: Vec<str>, name: str, src: str, module: bool = false, want:
 
 test "a run goes on from its bytes" {
     let bad: Vec<str> = []
+    same(mut bad, "live search parameters", r#"(async () => {
+        let u = new URL('https://example.org/?name=a&name=b'), p = u.searchParams;
+        const it = p.values(); it.next(); u = null;
+        await fetch(1);
+        p.append('name','c'); const values = [...it].join();
+        u = new URL('https://example.org/'); p = u.searchParams; p.set('x','+'); p = null;
+        await fetch(2);
+        return [values, u.search, u.searchParams.get('x')].join('|')
+    })()"#, false, "string \"b,c|?x=%2B|+\"")
     same(mut bad, "return", "(async () => { const a = await fetch(1); return a + await fetch(2) })()", false, "number 30")
     same(mut bad, "all", "(async () => { const all = await Promise.all([1, 2, 3].map(fetch)); return all.join() })()", false, "string \"10,20,30\"")
     same(mut bad, "race", "(async () => { const first = await Promise.race([fetch(1), fetch(2)]); await fetch(first); return first })()")
@@ -219,6 +228,41 @@ test "a session goes on from its bytes, after any end of a cell" {
     let saved = provide { Tools } { session(limits, true) }
     assert plain.contains("string \"30,refused -3,first,10,10\"")
     assert saved == plain
+}
+
+test "a session opens with exactly enough memory for its live heap" {
+    provide { Tools } {
+        let limits = hb.Limits { memory_bytes: 8_388_608 }
+        let run = hb.AgentRun.open(limits, TOOLS)
+        run.run_cell(6, 4, b"let u = new Uint8Array(1000000); 1", "first")
+        let bytes = run.save()?
+        let copy = hb.AgentRun.load(bytes, limits, CALLS)?
+        let used = copy.answer { (mut vm, _) -> u64 => vm.heap.bytes } ?? 0u64
+        assert used >= 1_000_000
+        assert (try hb.AgentRun.load(bytes, hb.Limits { memory_bytes: used - 1 }, CALLS)) is .Err(.Limits)
+        for stress in [false, true] {
+            let full = hb.AgentRun.load(bytes, hb.Limits { memory_bytes: used, gc_stress: stress }, CALLS)?
+            full.run_cell(6, 4, b"new Uint8Array(1000000)", "second")
+            assert full.failure() is .Some(f) && f.kind == .Limit && f.message == "InternalError: out of memory"
+            full.run_cell(6, 4, b"u = null; 42", "third")
+            assert ending(mut full) == "number 42"
+        }
+    }
+}
+
+test "a fresh load needs only the live heap under its new limit" {
+    provide { Tools } {
+        let limits = hb.Limits { memory_bytes: 8_388_608 }
+        let vm = hb.Vm.new(limits)
+        let _ = vm.eval(b"let data = new Uint8Array(1000000)", "setup", false)?
+        let bytes = vm.save()?
+        let copy = hb.Vm.load(bytes, limits, true)?
+        let used = copy.heap.bytes
+        assert used >= 1_000_000 && used < limits.memory_bytes
+        assert (try hb.Vm.load(bytes, hb.Limits { memory_bytes: used - 1 }, true)) is .Err(.Limits)
+        let full = hb.Vm.load(bytes, hb.Limits { memory_bytes: used }, true)?
+        assert full.heap.bytes == used && full.heap.limit == used
+    }
 }
 
 test "damaged and foreign bytes are refused" {

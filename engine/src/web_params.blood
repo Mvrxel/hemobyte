@@ -1,0 +1,222 @@
+namespace hb
+
+// Slots: owner URL or undefined, then a private array of alternating names and values.
+const PARAMS: u8 = 131
+const PARAM_ITER: u8 = 132
+
+fn Vm.install_params(mut vm: Vm, url: Value, base: u16) fails { Stop } {
+    let proto = vm.web_class("URLSearchParams", base)?
+    let getter = vm.native_with("get searchParams", 0, base+15, proto)?
+    let key = vm.key_of("searchParams")?
+    let _ = vm.heap.put_accessor(url.id(), key, getter, UNDEF, PF_CONFIG) catch { _ => fail vm.full() }
+    let iter = vm.new_object(.Object, vm.protos.iterator)?
+    vm.native(iter, "next", 0, base+14)?
+    vm.tag(iter, "URLSearchParams Iterator")?
+    vm.accessor(proto, "size", base+1, .None)?
+    let names = ["append", "delete", "get", "getAll", "has", "set", "sort", "toString", "forEach", "keys", "values", "entries"]
+    for i in 0..names.len() {
+        let op = i+2
+        let arity = if op == 2 || op == 7 { 2u32 } else if op <= 7 || op == 10 { 1u32 } else { 0u32 }
+        let f = if op >= 11 { vm.native_with(names[i], arity, base+op.to_u16(), iter)? } else { vm.native_value(names[i], arity, base+op.to_u16())? }
+        vm.constant(proto, names[i], f, PF_METHOD)?
+        if op == 13 { vm.symbol_value(proto, K_ITERATOR, f, PF_METHOD)? }
+    }
+}
+
+priv fn Vm.param_text(mut vm: Vm, bytes: [u8]) -> Value fails { Stop } {
+    let s = std.text.from_utf8_lossy(bytes)
+    vm.new_text(Text.compact(std.utf16.utf8_to_utf16(s)))?
+}
+
+priv fn Vm.usv(mut vm: Vm, value: Value) -> Value needs { hb.Host } fails { Stop } {
+    let bytes = vm.url_input(value, false)?
+    let v = vm.param_text(bytes)?
+    vm.root(v)
+    v
+}
+
+fn Vm.param_list(mut vm: Vm, s: Value) -> Value needs { hb.Host } fails { Stop } {
+    let bytes = vm.url_input(s, false)?
+    let pairs: Vec<Value> = []
+    let i = if bytes.len() > 0 && bytes[0] == '?' { 1u64 } else { 0u64 }
+    while i < bytes.len() {
+        if bytes[i] == '&' { i += 1; continue }
+        vm.poll_tick()?
+        if !vm.heap.fits(pairs.len()*16+32) { fail vm.full() }
+        for part in 0u64..2 {
+            let start = i
+            let last = i
+            while i < bytes.len() && bytes[i] != '&' && !(part == 0 && bytes[i] == '=') {
+                let b = bytes[i]; i += 1
+                if b == '+' { b = 32 }
+                else if b == '%' && i+2 <= bytes.len() && std.enc.hex_nibble(bytes[i]) is .Some(a) && std.enc.hex_nibble(bytes[i+1]) is .Some(c) {
+                    b = a*16+c; i += 2
+                }
+                bytes[last] = b; last += 1
+            }
+            pairs.push(vm.param_text(bytes[start..last])?)
+            if part == 0 && i < bytes.len() && bytes[i] == '=' { i += 1 }
+        }
+    }
+    vm.new_array(move pairs)?
+}
+
+priv fn Vm.param_source(mut vm: Vm, value: Value) -> Value needs { hb.Host } fails { Stop } {
+    if value == UNDEF { return vm.new_array([])? }
+    if !value.is_obj() { return vm.param_list(value)? }
+    let method = vm.iter_method(value)?
+    let pairs: Vec<Value> = []
+    if method == UNDEF {
+        vm.heap.key_holders += 1
+        defer { vm.heap.key_holders -= 1 }
+        // Web IDL records keep the first position and the last value of a converted key.
+        let record = vm.heap.add_collection(.Map, NULL) catch { _ => fail vm.full() }
+        vm.root(record)
+        let d = vm.job_data(record)
+        for key in vm.own_keys(value, 3)? {
+            vm.poll_tick()?
+            let .Some(prop) = object_own_desc(mut vm, value, key)? else { continue }
+            if prop.flags & PF_ENUM == 0 { continue }
+            let name = vm.usv(vm.key_value(key)?)?
+            let item = vm.usv(vm.get(value, key)?)?
+            vm.heap.collection_put(d, name, item) catch { _ => fail vm.full() }
+        }
+        for entry in vm.heap.collections[d].entries {
+            if !vm.heap.fits(pairs.len()*32+64) { fail vm.full() }
+            pairs.push(entry.key); pairs.push(entry.value)
+        }
+    } else {
+        let it = vm.iter_open_with(value, method)?
+        while vm.iter_next(it)? is .Some(item) {
+            vm.poll_tick()?
+            if !vm.heap.fits(pairs.len()*32+64) { fail vm.full() }
+            let mark = vm.roots.len()
+            vm.root(item)
+            try {
+                if !item.is_obj() { fail vm.error(.Type, "expected a pair") }
+                let inner = vm.iter_open(item)?
+                for j in 0u64..2 {
+                    let .Some(v) = vm.iter_next(inner)? else { fail vm.error(.Type, "expected a pair") }
+                    pairs.push(vm.usv(v)?)
+                }
+                if vm.iter_next(inner)?.is_some() { vm.iter_close(inner)?; fail vm.error(.Type, "expected a pair") }
+            } catch { e => fail vm.iter_close_throw(it, e) }
+            vm.roots.truncate(mark)
+            vm.root(pairs[pairs.len()-2]); vm.root(pairs[pairs.len()-1])
+        }
+    }
+    vm.new_array(move pairs)?
+}
+
+priv fn Vm.param_data(vm: Vm, d: u64) -> u64 { vm.job_data(vm.heap.arrays[d][2]) }
+
+priv fn Vm.form(mut vm: Vm, list: Value, query: bool) -> Vec<u8> needs { hb.Host } fails { Stop } {
+    let id = vm.job_data(list)
+    let out: Vec<u8> = []
+    for i in 0..vm.heap.arrays[id].len() {
+        vm.poll_tick()?
+        if i != 0 { out.push(if i%2 == 1 { 61u8 } else { 38u8 }) } else if query { out.push('?') }
+        let bytes = vm.url_input(vm.heap.arrays[id][i], false)?
+        if !vm.heap.fits(out.len()+bytes.len()*3) { fail vm.full() }
+        percent(mut out, bytes, "form")
+    }
+    out
+}
+
+fn Vm.params_call(mut vm: Vm, op: u8, c: Call) -> Value needs { hb.Host } fails { Stop } {
+    let a = vm.arg(c,0)
+    let b = vm.arg(c,1)
+    if op == 0 {
+        let proto = vm.web_proto(c)?
+        vm.root(proto)
+        let list = vm.param_source(a)?
+        return vm.new_intl(PARAMS, proto, [UNDEF, list])?
+    }
+    if op == 15 {
+        let url = vm.web_slots(c.this, URL_BRAND)?
+        if vm.heap.arrays[url][14] == UNDEF {
+            let proto = vm.heap.funcs[vm.func_data(c.callee.id())].this
+            let list = vm.param_list(vm.heap.arrays[url][10])?
+            let params = vm.new_intl(PARAMS, proto, [c.this, list])?
+            vm.heap.arrays[url][14] = params
+        }
+        return vm.heap.arrays[url][14]
+    }
+    if op == 14 {
+        let iter = vm.web_slots(c.this, PARAM_ITER)?
+        let d = vm.job_data(vm.heap.arrays[iter][1])
+        let index = vm.heap.arrays[iter][2].as_int().to_u64()
+        let id = vm.param_data(d)
+        if index >= vm.heap.arrays[id].len() { return vm.iter_result(UNDEF, true)? }
+        let key = vm.heap.arrays[id][index]
+        let val = vm.heap.arrays[id][index+1]
+        let item = match vm.heap.arrays[iter][3].as_int() { 11 => key, 12 => val, _ => vm.new_array([key,val])? }
+        vm.heap.arrays[iter][2] = Value.count(index+2)
+        return vm.iter_result(item, false)?
+    }
+    let d = vm.web_slots(c.this, PARAMS)?
+    if op >= 11 {
+        let proto = vm.heap.funcs[vm.func_data(c.callee.id())].this
+        return vm.new_intl(PARAM_ITER, proto, [c.this, Value.int(0), Value.int(op.to_i32())])?
+    }
+    if op == 10 {
+        if !vm.is_callable(a) { fail vm.error(.Type, "expected a function") }
+        let i = 0u64
+        loop {
+            let id = vm.param_data(d)
+            if i >= vm.heap.arrays[id].len() { return UNDEF }
+            vm.poll_tick()?
+            let _ = vm.call(a, b, [vm.heap.arrays[id][i+1], vm.heap.arrays[id][i], c.this])?
+            i += 2
+        }
+    }
+    if op == 1 { return Value.count(vm.heap.arrays[vm.param_data(d)].len()/2) }
+    if op == 9 { return vm.new_text(.Latin1(vm.form(vm.heap.arrays[d][2], false)?))? }
+    let two = op == 2 || op == 7
+    if op < 8 && c.argc == 0 || two && c.argc < 2 { fail vm.error(.Type, "missing parameter") }
+    let name = if op < 8 { vm.usv(a)? } else { UNDEF }
+    let value = if two || (op == 3 || op == 6) && b != UNDEF { vm.usv(b)? } else { UNDEF }
+    let id = vm.param_data(d)
+    let n = vm.heap.arrays[id].len()
+    if op != 4 && op != 6 && !vm.heap.fits(n*24+16) { fail vm.full() }
+    let out: Vec<Value> = []
+    if op == 8 {
+        let order: Vec<u64> = [i*2 for i in 0..n/2]
+        order.sort_by { x,y =>
+            vm.poll_tick()?
+            let p = vm.heap.arrays[id][x]
+            let q = vm.heap.arrays[id][y]
+            vm.pay_compare(p,q,false)?
+            let cmp = vm.heap.flat(p).cmp(vm.heap.flat(q))
+            if cmp < 0 || cmp == 0 && x < y { std.Ordering.Less } else if cmp == 0 && x == y { .Equal } else { .Greater }
+        }?
+        for i in order { out.push(vm.heap.arrays[id][i]); out.push(vm.heap.arrays[id][i+1]) }
+    } else {
+        let found = false
+        for j in 0..n/2 {
+            vm.poll_tick()?
+            let i = j*2
+            let key = vm.heap.arrays[id][i]
+            let v = vm.heap.arrays[id][i+1]
+            if op != 2 && vm.strict_op(key, name)? && (op == 7 || value == UNDEF || vm.strict_op(v, value)?) {
+                if op == 4 { return v }
+                if op == 6 { return TRUE }
+                if op == 5 { out.push(v) }
+                if op == 7 && !found { out.push(name); out.push(value) }
+                found = true
+            } else if two || op == 3 { out.push(key); out.push(v) }
+        }
+        if op == 4 { return NULL }
+        if op == 6 { return FALSE }
+        if two && !found { out.push(name); out.push(value) }
+    }
+    let list = vm.new_array(move out)?
+    if op == 5 { return list }
+    let owner = vm.heap.arrays[d][1]
+    if owner != UNDEF {
+        let query = vm.form(list, true)?
+        vm.url_query(vm.job_data(owner), move query)?
+    }
+    vm.heap.arrays[d][2] = list
+    UNDEF
+}

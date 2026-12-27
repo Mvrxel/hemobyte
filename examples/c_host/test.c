@@ -675,7 +675,8 @@ static void raised_limits(void) {
 typedef struct { char log[256]; size_t len; } Ledger;
 
 /* Tools by index: later, price, deny, find, refuse, broken, huge, crash. Only `later` waits for hb_next. */
-static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)read;
     static uint8_t json[40]; /* Overwritten by each answer, so the library must have read the last one. */
     static uint8_t huge[65537];
     Ledger *ledger = (Ledger *)host;
@@ -757,8 +758,8 @@ static void at_once(void) {
     CHECK(hb_release(h));
 }
 
-static hbc_Answer count_call(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
-    (void)tool, (void)args, (void)len;
+static hbc_Answer count_call(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)tool, (void)args, (void)len, (void)read;
     ++*host;
     return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
 }
@@ -790,8 +791,8 @@ static void no_handle_left(void) {
     CHECK(hb_release_program(prep.program));
 }
 
-static hbc_Answer begin(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
-    (void)args, (void)len;
+static hbc_Answer begin(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)args, (void)len, (void)read;
     uint64_t first = UINT64_C(1) << 31;
     if (tool == 0) return (hbc_Answer){hbc_AnswerKind_Started, NULL, first + (*host)++};
     if (tool == 1) return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
@@ -825,7 +826,8 @@ static void started(void) {
 typedef struct { char log[256]; size_t len; char stored[2048]; size_t stored_len; bool closed; uint64_t attempt; } Shop;
 
 /* Tools by index: find (a read), buy, pay (needs an approval), later, price (a plain value). */
-static hbc_Answer shop(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
+static hbc_Answer shop(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)read;
     Shop *s = (Shop *)host;
     s->len += snprintf(s->log + s->len, sizeof s->log - s->len, "%u%.*s ", tool, (int)len, args);
     if (tool == 3) return (hbc_Answer){hbc_AnswerKind_Later, NULL, 0};
@@ -839,6 +841,12 @@ static uint32_t shop_mark(uint8_t *host, uint32_t tool, const uint8_t *args, siz
     (void)host;
     CHECK(tool == 1);
     return len == 3 && args[1] == '0' ? 1 : len > 3 && args[1] != '"' && args[2] != ',' ? 2 : 0;
+}
+
+static hbc_Answer queue_buy(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    CHECK(tool == 1 && len == 3 && read == (args[1] == '0'));
+    ++*host;
+    return (hbc_Answer){.kind = hbc_AnswerKind_Later};
 }
 
 static void shop_store(uint8_t *host, const uint8_t *text, size_t len) {
@@ -895,6 +903,23 @@ static const char *asked(const char *checkpoint) {
 static void checkpoints(void) {
     Shop s;
     char first[2048], next[2048], decisions[128];
+    const char *deploy = "export default () => deploy(1)", *keyed = "[{\"name\":\"deploy\",\"keyed\":true}]";
+    hbc_RunContext context = {.run_id = (const uint8_t *)"abc", .run_id_len = 3};
+    uint64_t job = shopping(deploy, keyed, &context, 0);
+    uint32_t number = expect(job, hbc_Kind_Call, "deploy", "{\"key\":\"abc:1\",\"args\":[1]}");
+    CHECK(!hb_job(job, number, BYTES("{")) && !hb_job(job, number + 1, BYTES("1")));
+    CHECK(hb_job(job, number, BYTES("null")) && !hb_job(job, number, BYTES("2")));
+    expect(job, hbc_Kind_Waiting, "", "");
+    keep(job, first, sizeof first);
+    CHECK(strstr(asked(first), "\"job\":null,\"reason\":\"running\""));
+    context.checkpoint = (const uint8_t *)first;
+    context.checkpoint_len = strlen(first);
+    job = shopping(deploy, keyed, &context, 0);
+    number = expect(job, hbc_Kind_Call, "deploy", "{\"key\":\"abc:1\",\"args\":[1],\"job\":null,\"retry\":true}");
+    CHECK(!hb_job(job, number, BYTES("3")) && hb_reply(job, number, false, BYTES("4")));
+    expect(job, hbc_Kind_Done, "", "4");
+    CHECK(hb_release(job));
+
     uint64_t h = recorded(&s, "export default async () => { await find(1); await buy(2, Math.random()); throw 1 }", "", "");
     CHECK(!strncmp(s.log, "0[1] 1[2,0.", 11));
     expect(h, hbc_Kind_Failed, "script", "\"1\"");
@@ -1115,6 +1140,15 @@ static void checkpoints(void) {
     hbc_RunContext ctx = from(&s, "", "");
     ctx.mark = shop_mark, ctx.store = shop_store;
     static const char ask_buy[] = "[\"find\",{\"name\":\"buy\",\"ask\":true}]";
+    uint8_t count = 0, tool[8], args[8];
+    hbc_RunContext queued = {.mark = shop_mark, .answer = queue_buy, .host = &count};
+    h = shopping("export default () => Promise.all([buy(0), buy(1)])", ask_buy, &queued, 0);
+    CHECK(count == 2);
+    for (int i = 0; i < 2; i++) {
+        hbc_Event call = hb_next(h, tool, sizeof tool, args, sizeof args);
+        CHECK(call.kind == hbc_Kind_Call && call.read == (i == 0) && args[1] == '0' + i);
+    }
+    CHECK(hb_release(h));
     h = shopping("export default async () => { await buy(0); await buy(1); await buy(10) }", ask_buy, &ctx, 0);
     expect(h, hbc_Kind_Paused, "", "");
     CHECK(!strcmp(s.log, "1[0] 1[1] ") && !hb_checkpoint(h, NULL, 0) && hb_release(h));
@@ -1837,8 +1871,17 @@ static void sessions(void) {
     context.checkpoint_len = 5;
     CHECK(hb_run_cell(s, BYTES("n = 0"), &context));
     expect(s, hbc_Kind_Failed, "checkpoint", NULL);
+    repair_is(s, "{\"kind\":\"\",\"suggestions\":[]}");
+    static const uint8_t lost[] = "{\"step\":\"start\",\"version\":2,\"seed\":\"1\",\"now\":5}\n"
+        "{\"step\":\"queue\",\"id\":1,\"tool\":\"ask\",\"args\":[7]}\n{\"step\":\"sent\",\"id\":1}\n";
+    context.checkpoint = lost;
+    context.checkpoint_len = sizeof lost - 1;
+    CHECK(hb_run_cell(s, BYTES("await ask(7)"), &context));
+    expect(s, hbc_Kind_Failed, "unknown_write", NULL);
+    repair_is(s, "{\"kind\":\"\",\"suggestions\":[]}");
     context.checkpoint_len = 0;
     cell(s, "n", hbc_Kind_Done, "", "8");
+    CHECK(hb_failure(s, data, sizeof data) == 0);
 
     context.attempt = hb_new_attempt();
     CHECK(hb_interrupt(context.attempt));
@@ -1865,8 +1908,8 @@ static void sessions(void) {
 static bool third_poll(uint8_t *host) { return ++*host == 3; }
 static void drop_line(uint8_t *host, const uint8_t *text, size_t len) { (void)host, (void)text, (void)len; }
 
-static hbc_Answer no_json(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
-    (void)host, (void)tool, (void)args, (void)len;
+static hbc_Answer no_json(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)host, (void)tool, (void)args, (void)len, (void)read;
     return (hbc_Answer){.kind = hbc_AnswerKind_Resolve, .data = (const uint8_t *)"{", .data_len = 1};
 }
 
@@ -1874,6 +1917,41 @@ static uint64_t restore(const uint8_t *text, size_t len, const char *tools, hbc_
     uint64_t s = hb_restore_session(text, len, (const uint8_t *)tools, strlen(tools), &p);
     CHECK(s != 0);
     return s;
+}
+
+static void session_states(void) {
+    hbc_Profile p = hb_default_profile();
+    const char *tools = "[{\"name\":\"pay\",\"approve\":true}]";
+    uint64_t s = hb_open_session((const uint8_t *)tools, strlen(tools), &p);
+    cell(s, "let n = 1; const next = () => ++n; n", hbc_Kind_Done, "", "1");
+    CHECK(state_of(s) == hbc_SaveStatus_Saved && hb_release(s));
+    s = hb_resume_session(saved.bytes, saved.len, (const uint8_t *)tools, strlen(tools), &p);
+    expect(s, hbc_Kind_Closed, "", "");
+    cell(s, "next() + await pay(n)", hbc_Kind_Paused, "", "");
+    CHECK(state_of(s) == hbc_SaveStatus_Saved);
+    copy(s, saved.record, sizeof saved.record);
+    CHECK(hb_decline(s));
+    cell(s, "n", hbc_Kind_Done, "", "2");
+    CHECK(hb_release(s));
+    hbc_RunContext ctx = {0};
+    for (int drop = 0; drop < 2; drop++) {
+        s = hb_resume_session(saved.bytes, saved.len, (const uint8_t *)tools, strlen(tools), &p);
+        expect(s, hbc_Kind_Waiting, "", "");
+        CHECK(!hb_run_cell(s, BYTES("next()"), &ctx) && !hb_check_cell(s, BYTES("n")));
+        if (drop) CHECK(hb_cancel(s));
+        else {
+            const char *decision = decide("{\"value\":40}");
+            ctx.checkpoint = (const uint8_t *)saved.record;
+            ctx.checkpoint_len = strlen(saved.record);
+            ctx.decisions = (const uint8_t *)decision;
+            ctx.decisions_len = strlen(decision);
+            CHECK(hb_resume_cell(s, &ctx));
+            expect(s, hbc_Kind_Done, "", "42");
+        }
+        CHECK(!hb_resume_cell(s, &ctx));
+        cell(s, "next()", hbc_Kind_Done, "", "3");
+        CHECK(hb_save_session(s, NULL, 0).status == hbc_SaveStatus_Unrepeatable && hb_release(s));
+    }
 }
 
 /* Save a session, and go on in another one. */
@@ -2233,7 +2311,7 @@ static void bare_vm(void) {
     CHECK(hb_vm_save(vm, NULL, 0).len == saving.len && hb_vm_save(0, NULL, 0).status != hbc_SaveStatus_Saved);
     hbc_Loading loading = hb_vm_load(state, saving.len, &p, &host);
     CHECK(loading.status == hbc_LoadStatus_Loaded && loading.vm && loading.vm != vm);
-    CHECK(hb_vm_do(loading.vm, 25, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 20 && desk.reply.bytes[19] == 3);
+    CHECK(hb_vm_do(loading.vm, 25, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 21 && desk.reply.bytes[19] == 3 && desk.reply.bytes[20] == 2);
     CHECK(hb_vm_do(loading.vm, 27, 0, page.bytes + 1, page.len - 1) == hbc_VmStatus_Value && desk.reply.len == page.len);
     CHECK(vm_cell(loading.vm, "pages") == hbc_VmStatus_Value);
     uint64_t refused_cell;
@@ -2241,6 +2319,12 @@ static void bare_vm(void) {
     CHECK(hb_vm_do(loading.vm, 10, refused_cell, NULL, 0) == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 3);
     CHECK(hb_vm_do(loading.vm, 29, 0, page.bytes, page.len + 7) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
     CHECK(vm_eval(loading.vm, "pages.charCodeAt(0)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 0xd800);
+    CHECK(vm_eval(loading.vm, "globalThis.pages=pages") == hbc_VmStatus_Value);
+    CHECK(hb_vm_do(loading.vm, 26, 1, page.bytes, page.len) == hbc_VmStatus_Value && desk.reply.len == 7 && desk.reply.bytes[6] == 0xd8);
+    CHECK(hb_vm_do(loading.vm, 28, 1, page.bytes, page.len + 7) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
+    CHECK(hb_vm_do(loading.vm, 25, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 42 && desk.reply.bytes[40] == 3 && desk.reply.bytes[41] == 3);
+    CHECK(hb_vm_do(loading.vm, 29, 1, page.bytes, page.len + 7) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
+    CHECK(vm_eval(loading.vm, "globalThis.pages.charCodeAt(0)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 0xd800);
     CHECK(vm_eval(vm, "turn()") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 2);
     CHECK(vm_eval(loading.vm, "turn() + twice(1)") == hbc_VmStatus_Value && number(desk.reply.bytes, desk.reply.len) == 5);
     CHECK(hb_vm_do(loading.vm, 1, global, set.bytes, set.len - 1) == hbc_VmStatus_Value && desk.reply.bytes[0] == 10);
@@ -2249,11 +2333,24 @@ static void bare_vm(void) {
     state[200] ^= 1;
     CHECK(hb_vm_load(state, saving.len, &p, &host).status == hbc_LoadStatus_Damaged);
     desk.wait = true;
-    CHECK(vm_eval(vm, "twice(20) + 1") == hbc_VmStatus_Parked);
+    CHECK(hb_vm_do(vm, 13, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 20);
+    uint64_t deferred;
+    memcpy(&deferred, desk.reply.bytes + 11, 8);
+    Values gate = {0}, reply = {0};
+    put_text(&gate, true, "gate");
+    memcpy(gate.bytes + gate.len, desk.reply.bytes, 9);
+    CHECK(hb_vm_do(vm, 2, global, gate.bytes, gate.len + 9) == hbc_VmStatus_Value);
+    CHECK(vm_eval(vm, "var delta = 0; gate.then(n => delta = n); twice(20) + delta") == hbc_VmStatus_Parked);
     CHECK(desk.reply.len == 11 && !memcmp(desk.reply.bytes + 5, "answer", 6));
-    const uint32_t refused[] = {0, 1, 2, 3, 4, 6, 14, 21};
+    const uint32_t refused[] = {0, 1, 2, 3, 4, 21};
     for (size_t i = 0; i < sizeof refused / sizeof *refused; i++)
         CHECK(hb_vm_do(vm, refused[i], 0, NULL, 0) == hbc_VmStatus_Parked);
+    reply.bytes[reply.len++] = 3;
+    put_number(&reply, 1);
+    CHECK(hb_vm_do(vm, 14, deferred, reply.bytes, reply.len) == hbc_VmStatus_Value);
+    CHECK(hb_vm_do(vm, 6, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.bytes[0] == 3);
+    CHECK(hb_vm_do(vm, 6, 1, NULL, 0) == hbc_VmStatus_Value && desk.reply.bytes[0] == 2);
+    CHECK(hb_vm_do(vm, 20, 0, NULL, 0) == hbc_VmStatus_Value && desk.reply.len == 12);
     saving = hb_vm_save(vm, state, sizeof state);
     CHECK(saving.status == hbc_SaveStatus_Saved);
     loading = hb_vm_load(state, saving.len, &p, &host);
@@ -2271,6 +2368,8 @@ static void bare_vm(void) {
     desk.pause = true;
     CHECK(vm_eval(vm, "for (;;);") == hbc_VmStatus_Parked);
     CHECK(desk.reply.len == 10 && !memcmp(desk.reply.bytes + 5, "pause", 5));
+    CHECK(hb_vm_do(vm, 6, 1, NULL, 0) == hbc_VmStatus_Parked);
+    CHECK(hb_vm_do(vm, 14, deferred, reply.bytes, reply.len) == hbc_VmStatus_Parked);
     desk.pause = false;
     CHECK(hb_vm_do(vm, 18, 0, NULL, 0) == hbc_VmStatus_Stopped);
     CHECK(vm_cell(vm, "let n = 0; await 0; n = twice(amount)") == hbc_VmStatus_Value);
@@ -2356,6 +2455,7 @@ int main(void) {
     run_context();
     interruption();
     sessions();
+    session_states();
     saved_sessions();
     bare_vm();
     template_clock();

@@ -1,0 +1,125 @@
+namespace hb
+
+/// A private Map charges the identity table to the heap and keeps both sides alive across getters.
+fn Vm.structured_clone(mut vm: Vm, value: Value, options: Value) -> Value needs { hb.Host } fails { Stop } {
+    if options != UNDEF && options != NULL {
+        if !options.is_obj() || vm.get(options, vm.key_of("transfer")?)? != UNDEF { fail vm.error(.Type, "structuredClone does not support transfer") }
+    }
+    let seen = vm.heap.add_collection(.Map, NULL) catch { _ => fail vm.full() }
+    vm.root(seen)
+    vm.heap.key_holders += 1
+    defer { vm.heap.key_holders -= 1 }
+    vm.clone_item(value, vm.job_data(seen))?
+}
+
+priv fn Vm.clone_item(mut vm: Vm, v: Value, seen: u64) -> Value needs { hb.Host } fails { Stop } {
+    if v.is_sym() { fail vm.web_error("cannot clone a Symbol", "DataCloneError") }
+    if !v.is_obj() { return v }
+    if vm.heap.collection_get(seen, v) is .Some(found) { return found }
+    if vm.native_calls_left() == 0 { fail vm.too_deep() }
+    vm.depth += 1
+    defer { vm.depth -= 1 }
+    vm.poll_tick()?
+    let class = vm.class_of(v)
+    let d = vm.job_data(v)
+    let dom = class == .Error && vm.heap.objs[v.id().to_u64()].flags & OF_DOM_EXCEPTION != 0
+    let copy = match class {
+        .Object if d == NO_ID.to_u64() && vm.heap.objs[v.id().to_u64()].flags & OF_MODULE == 0 => vm.new_object(.Object, vm.protos.object)?
+        .Array => vm.new_array([])?
+        .Boolean | .String | .Number | .BigInt | .Date => {
+            let proto = match class { .Boolean => vm.protos.boolean, .String => vm.protos.string, .Number => vm.protos.number, .BigInt => vm.protos.bigint, _ => vm.protos.date }
+            vm.box_value(class, proto, vm.unbox(v))?
+        }
+        .RegExp => {
+            let r = vm.heap.regexps[d]
+            rx_new(mut vm, vm.protos.regexp, r.pattern, r.matcher)?
+        }
+        .Map | .Set => vm.heap.add_collection(class, if class == .Map { vm.protos.map } else { vm.protos.set }) catch { _ => fail vm.full() }
+        .ArrayBuffer => {
+            if vm.heap.buffers[d].shared { fail vm.web_error("cannot clone a SharedArrayBuffer", "DataCloneError") }
+            if vm.heap.buffers[d].detached { fail vm.web_error("cannot clone a detached ArrayBuffer", "DataCloneError") }
+            let n = vm.heap.buffers[d].bytes.len()
+            vm.poll_bulk(n, 8)?
+            if !vm.heap.fits(n) { fail vm.full() }
+            let bytes = vm.heap.buffers[d].bytes.clone()
+            let b = vm.heap.attach_buffer(vm.protos.array_buffer, move bytes) catch { _ => fail vm.full() }
+            let to = vm.heap.buffer_id(b)
+            vm.heap.buffers[to].max = vm.heap.buffers[d].max
+            b
+        }
+        .TypedArray | .DataView => {
+            if vm.heap.view_range(v).is_none() { fail vm.web_error("cannot clone an out-of-bounds view", "DataCloneError") }
+            let view = vm.heap.views[d]
+            let buffer = vm.clone_item(view.buffer, seen)?
+            let proto = if class == .DataView { vm.protos.data_view } else { vm.protos.typed[view.kind.typed_index()] }
+            vm.heap.add_view(class, proto, View { buffer, ..view }) catch { _ => fail vm.full() }
+        }
+        .Error => {
+            vm.root(v)
+            let name = vm.get(v, K_NAME)?
+            if dom {
+                let kind = vm.to_string(name)?
+                vm.root(kind)
+                let message = vm.to_string(vm.get(v, K_MESSAGE)?)?
+                vm.dom_exception(vm.protos.dom_exception, message, kind)?
+            } else {
+                let target = vm.protos.error
+                // HTML recognizes only the six standard native error names, without coercion.
+                if name.is_str() {
+                    let t = vm.text(name)
+                    for i in 1u64..7 {
+                        if text_is(t, ERROR_NAMES[i]) { target = vm.protos.errors[i]; break }
+                    }
+                }
+                let e = vm.new_object(.Error, target)?
+                vm.heap.objs[e.id().to_u64()].data = vm.heap.objs[v.id().to_u64()].data
+                e
+            }
+        }
+        _ => {
+            let kind = if class == .Intl { vm.heap.slot_class(d) } else if vm.is_callable(v) { "Function" } else { std.text.show(class).strip_prefix("Class.") ?? "object" }
+            fail vm.web_error("cannot clone a $kind", "DataCloneError")
+        }
+    }
+    vm.heap.collection_put(seen, v, copy) catch { _ => fail vm.full() }
+    if class == .Object || class == .Array {
+        if class == .Array { vm.set(copy, K_LENGTH, vm.get(v, K_LENGTH)?, true)? }
+        let keys = vm.own_keys(v, 5)?
+        let bytes = keys.cap() * std.mem.size_of<Key>()
+        if !vm.heap.fits(bytes) { fail vm.full() }
+        vm.heap.limit -= bytes
+        defer { vm.heap.limit += bytes }
+        for key in keys {
+            vm.poll_tick()?
+            if vm.own(v.id(), key)?.is_none() { continue }
+            let item = vm.get(v, key)?
+            vm.put(copy, key, vm.clone_item(item, seen)?, PF_DATA)?
+        }
+    } else if class == .Map || class == .Set {
+        // A getter in a key or value can change the collection. Snapshot its entries first.
+        let n = vm.heap.collections[d].entries.len()
+        vm.poll_bulk(n)?
+        let bytes = n * 2 * std.mem.size_of<Value>()
+        if !vm.heap.fits(bytes) { fail vm.full() }
+        vm.heap.limit -= bytes
+        defer { vm.heap.limit += bytes }
+        let mark = vm.roots.len()
+        defer { vm.roots.truncate(mark) }
+        for e in vm.heap.collections[d].entries { if e.key != HOLE { vm.roots.push(e.key); vm.roots.push(e.value) } }
+        let to = vm.job_data(copy)
+        for i in 0..(vm.roots.len() - mark) / 2 {
+            vm.poll_tick()?
+            let key = vm.clone_item(vm.roots[mark + 2*i], seen)?
+            let value = vm.clone_item(vm.roots[mark + 2*i + 1], seen)?
+            vm.heap.collection_put(to, key, value) catch { _ => fail vm.full() }
+        }
+    } else if class == .Error && !dom {
+        for key in [K_MESSAGE, vm.key_of("cause")?] {
+            if vm.own(v.id(), key)? is .Some(p) && p.flags & PF_ACCESSOR == 0 {
+                let value = if key == K_MESSAGE { vm.to_string(p.value)? } else { vm.clone_item(p.value, seen)? }
+                vm.put(copy, key, value, PF_METHOD)?
+            }
+        }
+    }
+    copy
+}

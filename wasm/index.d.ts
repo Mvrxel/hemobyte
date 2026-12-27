@@ -42,7 +42,9 @@ export interface SandboxOptions extends Limits {
      * that says what to write instead: `enum`, `namespace` with values, parameter properties and `<T>value`. False by default.
      */
     typescript?: boolean;
-    /** Adds `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`. False by default. */
+    /** Adds `URL` (ASCII hosts), `URLSearchParams`, `structuredClone` (no transfer),
+     * `TextEncoder` and `TextDecoder` (UTF-8), `crypto.randomUUID` (not secret),
+     * `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`. False by default. */
     webGlobals?: boolean;
     /** An idle WebAssembly instance whose memory is larger than this is replaced. 64 MiB by default. */
     keepBytes?: number;
@@ -61,16 +63,30 @@ export interface SandboxOptions extends Limits {
 /** Gets copies of the script's arguments. The script gets a promise of what it returns. */
 export type ToolFunction = (...args: any[]) => unknown;
 
-/** A function, or a function with what the sandbox should know about its calls. */
-export type Tool = ToolFunction | {
+/** A function, or exactly one of `run`, `idempotent` and `start` with `wait`. */
+export type Tool = ToolFunction | ({
+    /** A person has to agree to the call before it goes out. */
+    approve?: boolean | ((...args: any[]) => boolean);
+    /** The answer of a write in `Sandbox.plan`, where no write goes out. Must not change anything. `null` by default. */
+    preview?: ToolFunction;
+} & ({
     run: ToolFunction;
     /** The call changes nothing, so it may go out twice. False by default, which makes it a write. */
     read?: boolean | ((...args: any[]) => boolean);
-    /** A person has to agree to the call before it goes out. */
-    approve?: boolean | ((...args: any[]) => boolean);
-    /** The answer of a write in `Sandbox.plan`, where `run` is not called. Must not change anything. `null` by default. */
-    preview?: ToolFunction;
-};
+    idempotent?: never; start?: never; wait?: never; cancel?: never;
+} | {
+    /** A write that can go out again with the same key. The service must return the same answer without repeating the effect. */
+    idempotent: (key: string, ...args: any[]) => unknown;
+    run?: never; read?: never; start?: never; wait?: never; cancel?: never;
+} | {
+    /** Start a job and return it as JSON. The same key must give the same job, even after a crash. */
+    start: (key: string, ...args: any[]) => unknown;
+    /** Get the answer of a recorded job, possibly many times. A `ToolError` is final; any other error leaves the job open. */
+    wait: (job: any) => unknown;
+    /** Called once per open job on `signal` only. Calls start together, errors are ignored and the run waits at most until its deadline. */
+    cancel?: (job: any) => unknown;
+    run?: never; read?: never; idempotent?: never;
+}));
 
 /** A call that was made, or that a script tried to make. */
 export interface Call {
@@ -78,10 +94,12 @@ export interface Call {
     args: any[];
 }
 
-/** A call that needs a decision: a person has to agree, or nobody knows whether it happened. */
+/** A call that needs a decision or is still running. A running call accepts `answers`, not `approve`. */
 export interface PendingCall extends Call {
     id: string;
-    reason: 'approval' | 'unknown';
+    reason: 'approval' | 'unknown' | 'running';
+    /** For `running`, the job returned by `start`, if recorded. */
+    job?: any;
 }
 
 /** A call that a tool gets. */
@@ -118,7 +136,7 @@ export interface RunOptions {
     signal?: AbortSignal;
     /**
      * Lets the run go on later, for example because this process has to end. No tool starts after it is aborted. The run
-     * waits for the ones that have started and ends with the `code` `paused`, unless the script ends without another call.
+     * waits for `run` and `start`, not `idempotent` or `wait`, and ends as `paused` unless the script ends without another call.
      */
     suspend?: AbortSignal;
     /** How long the run may take, including the time in which it waits. 5000 by default. */
@@ -133,11 +151,11 @@ export interface RunOptions {
     approve?: string[];
     /** Answers for pending calls that do not go out, by id. */
     answers?: Record<string, { value: unknown } | { error: string }>;
-    /** Ids of writes that were made, but that the script may leave out or replace. They stay made. */
+    /** Ids of made or open writes that the script may leave out or replace. They stay in the record. */
     skip?: string[];
     /** Gets the record of the run in pieces, each call before its tool starts. Then the error has no `checkpoint`. */
     store?: (text: string) => void | Promise<void>;
-    /** Runs before each call of a tool, which waits for it. A `ToolError` rejects the call, and the tool does not run. */
+    /** Runs before each call. A `ToolError` rejects a first call but stops a retry with `host`, leaving it open. */
     before?: (call: ToolCall) => unknown;
     /** Runs after each call of a tool, with what it returned or threw. */
     after?: (call: ToolCall & { value?: any; error?: any }) => unknown;
@@ -176,7 +194,7 @@ export class Sandbox {
      * that you approve, and pauses at any other. Rejects like `run` if the script fails.
      */
     plan(script: string, options?: Omit<RunOptions, 'store' | 'check'>): Promise<Plan>;
-    /** The calls of a checkpoint that need a decision. */
+    /** The calls of a checkpoint that need a decision or are still running. */
     pending(checkpoint: string): PendingCall[];
     /** Opens a sandbox that stays, for one cell of code after another. */
     session(options?: SessionOptions): Session;
@@ -189,6 +207,8 @@ export interface SessionOptions {
     seed?: number | bigint;
     /** What `save` returned. Its cells run again, but no call goes out. Throws if a cell does not do the same again. */
     saved?: string;
+    /** Instead of `saved`: bytes from `snapshot()` or a paused cell. Use the same tools in the same order. */
+    state?: Uint8Array;
 }
 
 /** Cells run one after another and see what earlier ones declared, as in a notebook. */
@@ -200,8 +220,14 @@ export interface Session {
      * comes as `undefined` or an `Opaque`. After a rejection, the session goes on with the names that got a value.
      * Rejects at once while another cell runs.
      */
-    run(source: string, options?: Omit<RunOptions, 'input' | 'tools' | 'seed' | 'store'>): Promise<any>;
-    /** Everything that `Sandbox.session` needs to go on from here, also in another process. Throws while a cell runs. */
+    run(source: string, options?: Omit<RunOptions, 'input' | 'tools' | 'seed'>): Promise<any>;
+    /** Continue the waiting cell with the checkpoint of its state and the decisions for its calls. */
+    resume(options: Omit<RunOptions, 'input' | 'tools' | 'seed' | 'skip' | 'check'> & { checkpoint: string }): Promise<any>;
+    /** Give up the waiting cell so another can run. */
+    drop(): void;
+    /** The session between cells, as bytes for this version of hemobyte. No cell runs again. */
+    snapshot(): Uint8Array;
+    /** Text for replay in another version. Not available after opening a state or using a store. */
     save(): string;
     /** Lets go of the memory. Throws while a cell runs. */
     close(): void;
@@ -227,7 +253,7 @@ export class Pause extends Error {}
 export class ScriptError extends Error {
     /** After `host` and `aborted`, `cause` is what your code threw or the reason of the signal. */
     readonly code: 'script' | 'steps' | 'memory' | 'call_limit' | 'stalled' | 'timeout' | 'host' | 'aborted' | 'paused'
-        | 'different_write' | 'unknown_write' | 'checkpoint_limit' | 'check';
+        | 'different_write' | 'unknown_write' | 'tool_answer' | 'checkpoint_limit' | 'check';
     readonly problems?: Problem[];
     /**
      * The built-in class of what the script threw, such as `'TypeError'`, or the one that its own class extends. `'ToolError'`
@@ -246,7 +272,7 @@ export class ScriptError extends Error {
     readonly checkpoint?: string;
     /** After `paused`: what `resume` needs besides the checkpoint. Holds all data of the script. Not enumerable. */
     readonly state?: Uint8Array;
-    /** The calls of the checkpoint that need a decision. Empty if the run only waits for tools. */
+    /** The calls of the checkpoint that need a decision or are still running. */
     readonly pending?: PendingCall[];
     /** Why there is no checkpoint. */
     readonly warning?: string;
@@ -322,23 +348,23 @@ export class Vm {
     readonly currentCell: number;
     /** Numbers of cells whose promises still wait. A later cell can reuse a number. */
     readonly cells: number[];
-    /** Top-level lexical strings, including those kept outside the VM. Length counts UTF-16 units. */
-    variables(): { name: string; length: number; out: boolean }[];
-    /** The string in memory, or undefined. Never reads a property of the global object. */
-    variable(name: string): string | undefined;
-    /** Names a cell could reach, or true for all. Without source, what is reachable between cells. */
+    /** Lexical strings and writable, configurable own global strings, including those out. Length counts UTF-16 units. */
+    variables(): { name: string; length: number; out: boolean; global?: true }[];
+    /** The string in memory, or undefined. Pass true for a property of globalThis instead of a lexical name. */
+    variable(name: string, global?: boolean): string | undefined;
+    /** Names a cell could reach, or true for all. Each covers both kinds. Without source, what is reachable between cells. */
     reaches(source?: string): string[] | true;
     /** Remove the string only if it still equals the value the host stored. */
-    takeOut(name: string, value: string): boolean;
+    takeOut(name: string, value: string, global?: boolean): boolean;
     /** Restore the stored string only if the variable is still out. */
-    putBack(name: string, value: string): boolean;
+    putBack(name: string, value: string, global?: boolean): boolean;
     /** For each reference, whether the script still holds it without the host's handles. */
     holds(refs: readonly Ref[]): boolean[];
     /** Return this from a host function to answer later. If `mayWait` is false, the script gets a `TypeError` instead. */
     wait(): symbol;
     /** Whether this host function can wait. Ask before starting work. False outside a host function. */
     readonly mayWait: boolean;
-    /** While set, the script stands still. `eval`, `call`, `runJobs` and `goOn` return `undefined`, as does the `promise` field of `evalCell`. `save` and `load` keep it so. */
+    /** When a script first stands still, `eval`, `call`, `runJobs` or `goOn` returns `undefined`, as does the `promise` field of `evalCell`. `save` and `load` preserve the wait. */
     readonly waiting: 'answer' | 'pause' | undefined;
     /**
      * Go on with the steps left. After a pause, pass nothing. For an answer, pass a function whose result or exception
@@ -353,13 +379,13 @@ export class Vm {
      * return `wait()` or the `promise` of `deferred` for an answer that comes later.
      */
     hostFunction(name: string, call: (...args: any[]) => unknown): Ref;
-    /** A promise for the script, and the two functions that settle it. What waits for it runs with the next jobs. */
+    /** A promise for the script. You can settle it while waiting for an answer, not during a pause. What waits for it runs with the next jobs. */
     deferred(): Deferred;
     /** New functions for a promise that `deferred` made, perhaps before the VM was saved. The first use of any of them counts. */
     deferred(old: Ref): Deferred;
     /**
      * Runs up to `most` jobs of promises. Returns whether there are more. What a job throws goes nowhere. Throws in a host
-     * function, because no job may run before the script that waits.
+     * function or during a pause. While waiting for an answer, jobs use the steps left and cannot wait or pause again.
      */
     runJobs(most?: number): boolean | undefined;
     /**

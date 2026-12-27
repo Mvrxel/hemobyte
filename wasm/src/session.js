@@ -1,8 +1,8 @@
 // A sandbox that stays: one cell of source after another runs in the same VM. The rules are in
 // examples/c_host/src/cells.blood and engine/src/agent_cells.blood.
-import { Run, Sandbox as Base, grants, toolList } from './sandbox.js';
+import { Run, Sandbox as Base, StateError, grants, toolList } from './sandbox.js';
 
-const FAILED = 3;                                                       // hbc_Kind
+const FAILED = 3, WAITING = 4;                                          // hbc_Kind
 const TOO_LARGE = 3;                                                    // hbc_SaveStatus
 
 /** The value of a cell that JSON cannot hold, such as a function: its `typeof`, and what `console.log` would show. */
@@ -18,16 +18,18 @@ class Cell extends Run {
     #session;
     #launched = false;
 
-    constructor(engine, session, limits, flags, options) {
+    constructor(engine, session, limits, flags, options, resume) {
         super(engine, limits, flags, options);
         this.#engine = engine;
         this.#session = session;
+        this.resume = resume;
     }
 
     wrap(source) { return source; }
     get linesAbove() { return 0; }
     launch(at, length, ...rest) {
-        if (!this.#engine.call('hb_run_cell', this.#session, at, length, rest.at(-1))) throw new Error('the engine refused the cell');
+        const started = this.resume ? this.resume(rest.at(-1)) : this.#engine.call('hb_run_cell', this.#session, at, length, rest.at(-1));
+        if (!started) throw new Error('the engine refused the cell');
         this.#launched = true;
         return this.#session;
     }
@@ -41,7 +43,7 @@ class Cell extends Run {
     }
     /** Answers that still come belong into the record, but the script must not go on after its error. */
     close(error) {
-        this.decline();
+        if (error.code !== 'paused') this.decline();
         return super.close(error);
     }
 }
@@ -53,26 +55,45 @@ export class Session {
     #options;                   // What all cells have in common.
     #handle;
     #running = false;
+    #waiting;
 
-    constructor([engine, limits, flags], { tools = {}, seed = Math.floor(Math.random() * 2 ** 53), saved, ...unknown } = {}) {
+    constructor([engine, limits, flags], { tools = {}, seed = Math.floor(Math.random() * 2 ** 53), saved, state, ...unknown } = {}) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
         if (saved !== undefined && typeof saved !== 'string') throw new TypeError('saved must be the string that save() gave');
+        if (state !== undefined && (!(state instanceof Uint8Array) || saved !== undefined)) throw new TypeError('give state as a Uint8Array instead of saved');
         this.#engine = engine;
         this.#limits = limits;
         this.#flags = flags;
         this.#options = { tools: { ...tools }, seed };
         const names = JSON.stringify(grants(toolList(tools)));
-        this.#handle = saved === undefined
-            ? engine.call('hb_open_session', ...engine.lend(names), engine.profile(limits, flags))
-            : engine.call('hb_restore_session', ...engine.lend(saved, names), engine.profile(limits, flags));
+        const profile = engine.profile(limits, flags);
+        if (state) {
+            const spans = engine.lend(state, names);
+            engine.loadState(spans[0], spans[1], true);
+            this.#limits = { ...limits };
+            this.#handle = engine.call('hb_resume_session', ...spans, engine.lower(this.#limits, profile, spans));
+        } else this.#handle = saved === undefined
+            ? engine.call('hb_open_session', ...engine.lend(names), profile)
+            : engine.call('hb_restore_session', ...engine.lend(saved, names), profile);
         if (!this.#handle) throw new TypeError('the engine refused the names of the tools');
         const { kind, data } = engine.next(this.#handle);
-        if (kind === FAILED) throw new Error(`cannot restore the session: ${JSON.parse(data)}`);
+        if (kind === FAILED) {
+            this.close();
+            const error = JSON.parse(data);
+            if (state) throw new StateError(error.reason, error.message);
+            throw new Error(`cannot restore the session: ${error}`);
+        }
+        this.#waiting = kind === WAITING;
+    }
+
+    #ready(waiting = false) {
+        if (!this.#handle) throw new Error('the session is closed');
+        if (this.#running) throw new Error('the session is still running another cell');
+        if (this.#waiting !== waiting) throw new Error(waiting ? 'no cell is waiting' : 'resume or drop the waiting cell first');
     }
 
     async check(source) {
-        if (!this.#handle) throw new Error('the session is closed');
-        if (this.#running) throw new Error('the session is still running another cell');
+        this.#ready();
         // A loader called by the parser must not start another cell on this instance.
         this.#running = true;
         try {
@@ -82,15 +103,33 @@ export class Session {
         }
     }
 
-    async run(source, { log, unhandled, signal, timeoutMs, now, checkpoint, approve, answers, skip, before, after, check, ...unknown } = {}) {
+    async run(source, { skip, check, ...options } = {}) {
+        this.#ready();
+        if (typeof source !== 'string') throw new TypeError('a cell needs source text');
+        return this.#cell(source, options, skip, check);
+    }
+
+    async resume(options = {}) {
+        this.#ready(true);
+        if (!options.checkpoint) throw new TypeError('a state needs the checkpoint that came with it');
+        return this.#cell('', options);
+    }
+
+    drop() {
+        this.#ready(true);
+        if (!this.#engine.call('hb_cancel', this.#handle)) throw new Error('the engine lost the cell');
+        this.#waiting = false;
+    }
+
+    async #cell(source, { log, unhandled, signal, suspend, timeoutMs, now, checkpoint, approve, answers, store, before, after, ...unknown }, skip, check) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
-        if (!this.#handle) throw new Error('the session is closed');
-        if (this.#running) throw new Error('the session is still running another cell');
-        const options = { ...this.#options, log, unhandled, signal, timeoutMs, now, checkpoint, approve, answers, skip, before, after };
-        const cell = new Cell(this.#engine, this.#handle, this.#limits, this.#flags, options);
+        const options = { ...this.#options, log, unhandled, signal, suspend, timeoutMs, now, checkpoint, approve, answers, store, skip, before, after };
+        const cell = new Cell(this.#engine, this.#handle, this.#limits, this.#flags, options, this.#waiting && (context => {
+            this.#waiting = !this.#engine.call('hb_resume_cell', this.#handle, context);
+            return !this.#waiting;
+        }));
         this.#running = true;
         try {
-            source = String(source);
             if (check) this.#engine.check(source, this.#limits, this.#flags, undefined, this.#handle, true);
             return await cell.complete(source);
         } catch (error) {
@@ -102,12 +141,25 @@ export class Session {
         }
     }
 
+    snapshot() {
+        this.#ready();
+        this.#running = true;
+        try {
+            this.#engine.loadState();
+            const state = this.#engine.saving('hb_save_state', this.#handle);
+            if (typeof state === 'number') throw new Error('cannot take a snapshot of this session');
+            return state;
+        } finally {
+            this.#running = false;
+        }
+    }
+
     save() {
-        if (!this.#handle) throw new Error('the session is closed');
         if (this.#running) throw new Error('cannot save the session: it is still running a cell');
+        this.#ready();
         const saved = this.#engine.saving('hb_save_session', this.#handle);
         if (saved === TOO_LARGE) throw new Error('cannot save the session: its cells, calls and answers took more than checkpointBytes');
-        if (typeof saved === 'number') throw new Error('the engine lost the session');
+        if (typeof saved === 'number') throw new Error('cannot repeat this session from text; use snapshot()');
         return new TextDecoder('utf-8', { ignoreBOM: true }).decode(saved);
     }
 

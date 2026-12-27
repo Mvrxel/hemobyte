@@ -140,6 +140,34 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(next.evalCell('a').promise.outcome().value, 'A'.repeat(20000));
     },
 
+    async 'vm: idle global strings keep their place across cells and a cold start'() {
+        for (const cold of [false, true]) {
+            let vm = new Vm();
+            const pages = 'p'.repeat(65536);
+            same(vm.evalCell('Object.keys(globalThis)').promise.outcome().value.json(), []);
+            const first = vm.evalCell(`globalThis.n=1; globalThis.pages='p'.repeat(65536)`).promise;
+            same(first.outcome().value, pages);
+            first.free();
+            same(vm.evalCell('n += 1; [n, typeof missing]').promise.outcome().value.json(), [2, 'undefined']);
+            same(vm.evalCell('1').promise.outcome().value, 1);
+            same(vm.reaches().includes('pages'), false);
+            same(vm.variable('pages', true), pages);
+            same(vm.takeOut('pages', pages, true), true);
+            if (cold) {
+                const state = vm.save();
+                same(state.length < pages.length, true);
+                vm = Vm.load(state).vm;
+            }
+            same(vm.variables(), [{ name: 'pages', length: pages.length, out: true, global: true }]);
+            const source = '[typeof missing, globalThis.n += 1, n, pages.length, Object.keys(globalThis)]';
+            same(vm.reaches(source).includes('pages'), true);
+            same(vm.putBack('pages', pages, true), true);
+            same(vm.evalCell(source).promise.outcome().value.json(), ['undefined', 3, 3, pages.length, ['n', 'pages']]);
+            vm.evalCell(`let pages='short'; 0`);
+            same([vm.variable('pages'), vm.variable('pages', true)], ['short', pages]);
+        }
+    },
+
     async 'vm: idle strings leave and come back, while host handles alone do not keep a value in use'() {
         const vm = new Vm(), text = 'x\ud800';
         vm.evalCell(`let pages='x\\ud800', read=()=>pages, body={}; 0`);
@@ -277,20 +305,32 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(vm.waiting, undefined);
     },
 
-    async 'vm: only operations that run no script work while it stands still'() {
-        const vm = new Vm(), f = vm.eval('(function F() {})'), d = vm.deferred();
+    async 'vm: a pause refuses even jobs and settlement before converting their arguments'() {
+        let pause = false;
+        const vm = new Vm({ pause: () => pause }), f = vm.eval('(function F() {})'), d = vm.deferred();
         vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
         same(vm.eval('var n = 0; try { ask() } finally { n++ }'), undefined);
-        for (const [name, work] of Object.entries({
+        const refused = {
             eval: () => vm.eval('n++'), get: () => vm.global.get('n'), set: () => vm.global.set('n', 8),
-            call: () => f.call(), construct: () => f.construct(), runJobs: () => vm.runJobs(), settle: () => d.resolve(1),
-        })) await broken(work, { message: `${name}: the script stands still: goOn or giveUp first` });
+            call: () => f.call(), construct: () => f.construct(),
+        };
+        for (const kind of ['answer', 'pause']) {
+            if (kind === 'pause') {
+                vm.giveUp();
+                pause = true;
+                vm.eval('for (;;);');
+                pause = false;
+                Object.assign(refused, { runJobs: () => vm.runJobs(), settle: () => d.resolve(1) });
+            }
+            same(vm.waiting, kind);
+            for (const [name, work] of Object.entries(refused)) await broken(work, { message: `${name}: the script stands still: goOn or giveUp first` });
+        }
         const bad = () => { throw new Error('converted'); };
         await broken(() => vm.eval({ toString: bad }), { message: /eval: the script stands still/ });
         await broken(() => vm.runJobs({ valueOf: bad }), { message: /runJobs: the script stands still/ });
         await broken(() => d.resolve({ toJSON: bad }), { message: /settle: the script stands still/ });
         same(d.promise.outcome().state, 'pending');
-        same(vm.waiting, 'answer');
+        same(vm.waiting, 'pause');
         vm.giveUp();
         same(vm.waiting, undefined);
         same(vm.eval('n'), 0);
@@ -302,6 +342,120 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         same(vm.waiting, 'answer');
         vm.free();
         same(vm.waiting, undefined);
+    },
+
+    async 'vm: a constructor waits for the promise in its arguments'() {
+        const vm = new Vm();
+        let pending, add;
+        vm.global.set('sum', vm.hostFunction('sum', (p, n) => {
+            if (!vm.mayWait) throw Error('cannot wait');
+            pending = p;
+            add = n;
+            return vm.wait();
+        }));
+        vm.eval('class Sum { constructor(a,b) { this.total = sum(a,b) } } new Sum((async () => { await null; return 1 })(), 2).total + 1');
+        same([vm.waiting, pending.outcome().state], ['answer', 'pending']);
+        same(vm.runJobs(), false);
+        same([vm.waiting, pending.outcome().value], ['answer', 1]);
+        same(vm.goOn(() => pending.outcome().value + add), 4);
+    },
+
+    async 'vm: a nested promise settles across a save and a second wait'() {
+        const vm = new Vm(), d = vm.deferred(), held = [];
+        let pending, n;
+        vm.global.set('later', vm.hostFunction('later', x => { n = x; return d.promise; }));
+        vm.global.set('keep', vm.hostFunction('keep', obj => {
+            pending = obj.get('n');
+            return vm.wait();
+        }));
+        vm.eval('let order = []; try { keep({ f: () => 1, n: later(1) }); order.push(1); keep({}) } catch (e) { order.push(e.message) } finally { order.push(3) }');
+        same(vm.runJobs(), false);
+        const { vm: next, refs } = Vm.load(vm.save({ pending }), { functions: () => () => next.wait() });
+        next.deferred(refs.pending).resolve(n + 1);
+        same(next.runJobs(), false);
+        same(next.goOn(() => { held.push({ n: refs.pending.outcome().value }); }), undefined);
+        same(held, [{ n: 2 }]);
+        same(next.waiting, 'answer');
+        const failure = next.deferred();
+        failure.reject(new Error('no'));
+        next.goOn(() => { throw failure.promise.outcome().value; });
+        same(next.eval('order').json(), [1, 'no', 3]);
+        same(pending.outcome().state, 'pending');
+        vm.giveUp();
+        same(vm.eval('order').json(), []);
+    },
+
+    async 'vm: a then getter and jobs can call the host but cannot wait or pause again'() {
+        let pause = false;
+        const vm = new Vm({ pause: () => pause }), d = vm.deferred(), events = [];
+        vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+        vm.global.set('check', vm.hostFunction('check', where => {
+            vm.collect();
+            events.push([where, vm.mayWait, vm.currentCell, vm.eval('++n')]);
+            for (const op of [() => vm.goOn(() => 0), () => vm.giveUp(), () => vm.runJobs(), () => vm.save()]) {
+                try { op(); events.push('not refused'); } catch {}
+            }
+        }));
+        const thenable = vm.eval(`var n=0; ({get then(){check('get'); return ok=>{check('then');ok(9)}}})`);
+        const other = vm.evalCell(`await gate; for(let i=0;i<3000;i++); check('job'); try { ask() } catch(e) { e.name }`, { bindings: { gate: d.promise } });
+        const waiting = vm.evalCell('ask() + n');
+        pause = true;
+        d.resolve(thenable);
+        same([vm.waiting, vm.currentCell, vm.runJobs(1), vm.runJobs()], ['answer', waiting.cell, true, false]);
+        same(events, [['get', false, 0, 1], ['then', false, 0, 2], ['job', false, other.cell, 3]]);
+        same([vm.cells, vm.currentCell, other.promise.outcome().value], [[waiting.cell], waiting.cell, 'TypeError']);
+        pause = false;
+        same(vm.goOn(() => 39).outcome().value, 42);
+    },
+
+    async 'vm: a stop while waiting ends only the work of the owner that ran'() {
+        for (const reason of ['steps', 'log', 'interrupt']) for (const owner of ['same', 'other', 'none']) {
+            let stop = false;
+            const vm = new Vm({ steps: 3000, interrupt: () => stop, log() { throw Error('log failed'); } });
+            vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+            const job = `Promise.resolve().then(() => { ${reason === 'steps' ? 'while(true){}' : 'print(1)'} });`;
+            if (owner === 'other') vm.evalCell(job + 'await new Promise(()=>{})');
+            if (owner === 'none') vm.eval(job + 'ask()');
+            else vm.evalCell((owner === 'same' ? job : '') + 'ask()');
+            stop = reason === 'interrupt';
+            await broken(() => vm.runJobs(), reason === 'log' ? { message: 'log failed' } : { name: 'StopError' });
+            stop = false;
+            if (owner === 'other') {
+                same([vm.waiting, vm.currentCell, vm.cells], ['answer', 2, [2]]);
+                if (reason === 'steps') vm.dropCell(2);
+                else same(vm.goOn(() => 42).outcome().value, 42);
+            }
+            same([vm.waiting, vm.currentCell, vm.cells], [undefined, 0, []]);
+        }
+    },
+
+    async 'vm: a halt in the then getter belongs to no cell'() {
+        for (const cell of [false, true]) {
+            const vm = new Vm({ log() { throw Error('no log'); } }), d = vm.deferred();
+            vm.global.set('ask', vm.hostFunction('ask', () => vm.wait()));
+            const thenable = vm.eval('({get then() { print(1) }})');
+            if (cell) vm.evalCell('ask()');
+            else vm.eval('ask()');
+            await broken(() => d.resolve(thenable), { message: 'no log' });
+            same(vm.waiting, cell ? 'answer' : undefined);
+            if (cell) same(vm.goOn(() => 42).outcome().value, 42);
+        }
+    },
+
+    async 'vm: other jobs leave the place of an answer that throws unchanged'() {
+        const answer = () => { throw new Error('boom'); };
+        const run = later => {
+            const vm = new Vm();
+            vm.global.set('ask', vm.hostFunction('ask', () => later ? vm.wait() : answer()));
+            try {
+                vm.eval('Promise.resolve().then(() => 1);\nfunction f(){ ask() }\nf()', 'where.js');
+                vm.runJobs();
+                vm.goOn(answer);
+            } catch (e) { return e.stack; }
+        };
+        const now = run(false);
+        same(now.includes('where.js:2:'), true);
+        same(run(true), now);
     },
 
     async 'vm: reading JSON while waiting leaves room for the answer'() {
@@ -816,6 +970,162 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         await broken(() => next.deferred(refs.b), { name: 'TypeError', message: /already freed/ });
         await broken(() => new Vm().deferred(next.global), { name: 'TypeError', message: /another VM/ });
         await broken(() => next.deferred(next.global), { name: 'TypeError', message: /did not make this promise/ });
+    },
+
+    async 'vm: structuredClone copies a graph, not a tree'() {
+        same(new Vm().eval('typeof structuredClone'), 'undefined');
+        const vm = new Vm({ webGlobals: true });
+        vm.eval(`const a = [,1,,], bytes = new Uint8Array([4,5,6]), rx = /x/gi;
+            rx.lastIndex = 3;
+            const obj = { a, bytes, rx, view: new DataView(bytes.buffer,1), map:new Map([[a,new Set([a])]]),
+                e:new TypeError('bad',{cause:a}), get z(){ return a }, [Symbol()]:1 };
+            obj.self = obj; const b = structuredClone(obj); bytes[1]=8`);
+        const { vm: next } = Vm.load(vm.save(), { webGlobals: true });
+        same(next.eval(`[b.self===b,b!==obj,b.a!==a,b.a.length,0 in b.a,b.a[1],2 in b.a,b.z===b.a,
+            b.bytes.buffer===b.view.buffer,b.view.getUint8(0),b.map.get(b.a).has(b.a),
+            b.e instanceof TypeError,b.e.message,b.e.cause===b.a,b.rx,b.rx.lastIndex].join()`),
+            'true,true,true,3,false,1,false,true,true,5,true,true,bad,true,/x/gi,0');
+        same(next.eval(`structuredClone([new Date(123),Object(1),Object(true),Object('s'),Object(7n),-0,undefined])
+            .map(x=>Object.is(x,-0)?'-0':x?.valueOf()).join()`), '123,1,true,s,7,-0,');
+        same(next.eval(`[()=>1, Symbol(), Promise.resolve(), new WeakMap(), new Proxy({},{})].map(x=>{
+            try { structuredClone(x) } catch(e) { return e instanceof DOMException && e.name==='DataCloneError' && e.code===25 }
+        }).every(Boolean)`), true);
+        same(next.eval(`try { structuredClone(0,{transfer:[]}) } catch(e) { e.name }`), 'TypeError');
+        same(next.eval(`class NotFound extends TypeError {}
+            let reads = 0;
+            const renamed = Object.defineProperty(new Error(), 'name', {get(){reads++;return 'RangeError'}});
+            const other = Object.assign(new TypeError(), {name:'NotFound'});
+            const dom = structuredClone(new DOMException('late','AbortError'));
+            [structuredClone(new NotFound()) instanceof TypeError, structuredClone(renamed) instanceof RangeError,
+             reads, structuredClone(other).constructor === Error, dom instanceof DOMException, dom.name, dom.message, dom.code].join()`),
+            'true,true,1,true,true,AbortError,late,20');
+    },
+
+    async 'vm: UTF-8 streams can stop inside a character'() {
+        same(new Vm().eval('[typeof TextEncoder,typeof TextDecoder].join()'), 'undefined,undefined');
+        const options = { intl: false, webGlobals: true };
+        const vm = new Vm(options);
+        same(vm.eval(`const e = new TextEncoder(), d = new TextDecoder(' UTF8 '), a = new Uint8Array(5);
+            e.encode('x\\ud800🌳').join()`), '120,239,191,189,240,159,140,179');
+        same(vm.eval(`e.encodeInto('x🌳b',a)`).json(), {read:3,written:5});
+        same(vm.eval(`e.encodeInto('x🌳b',a.subarray(1))`).json(), {read:1,written:1});
+        same(vm.eval(`a.join()`), '120,120,159,140,179');
+        same(vm.eval(`const decode = (...a) => d.decode(new Uint8Array(a), {stream:true}); decode(239,187)`), '');
+        same(vm.eval('decode(191,240,159)'), '');
+        const { vm: next } = Vm.load(vm.save(), options);
+        same(next.eval(`decode(140,179)+d.decode()`), '🌳');
+        same(next.eval(`[[224,128,128],[193,97],[240,144,128],[237,160,128],[239,187,191,97]]
+            .map(a=>d.decode(new Uint8Array(a).buffer)).join()`), '���,�a,�,���,a');
+        same(next.eval(`new TextDecoder('utf-8',{ignoreBOM:true}).decode(new DataView(e.encode('\\ufeffa').buffer))`), '\ufeffa');
+        same(next.eval(`try { new TextDecoder(undefined,{fatal:true}).decode(new Uint8Array([194])) } catch(e){e.name}`), 'TypeError');
+        same(next.eval(`try { new TextDecoder('latin1') } catch(e){ e.name + ':' + e.message }`), 'RangeError:TextDecoder supports only UTF-8');
+        same(next.eval(`const fatal = new TextDecoder('utf-8',{fatal:true});
+            [true,false].map(stream=>{
+                fatal.decode(e.encode('a'),{stream:true});
+                try { fatal.decode(new Uint8Array([255]),{stream}) } catch {}
+                return fatal.decode(e.encode('\\ufeffC'));
+            }).join()`), 'C,C');
+        same(next.eval(`const buf = new ArrayBuffer(4), view = new DataView(buf), bytes = new Uint8Array(buf);
+            buf.transfer(); [d.decode(buf),d.decode(view),d.decode(bytes),e.encodeInto('abc',bytes)]`).json(),
+            ['', '', '', {read:0,written:0}]);
+        same(next.eval(`[e,d].map(x=>{try {structuredClone(x)} catch(err) {return err.message}}).join()`),
+            'cannot clone a TextEncoder,cannot clone a TextDecoder');
+        same(new Vm({...options, memoryBytes:32*1024**2, steps:10000000}).eval(
+            `new TextEncoder().encode('x'.repeat(8*1024*1024)).length`), 8*1024*1024);
+    },
+
+    async 'vm: a cloned value, decoder and UUID sequence survive a pause'() {
+        same(new Vm().eval('typeof crypto'), 'undefined');
+        const options = { webGlobals: true, seed: 12, intl: false };
+        const vm = new Vm(options);
+        same(vm.eval('typeof crypto.getRandomValues'), 'undefined');
+        vm.global.set('stop', vm.hostFunction('stop', () => vm.wait()));
+        vm.eval(`const id = crypto.randomUUID(), d = new TextDecoder(), bytes = structuredClone(new Uint8Array([172]));
+            d.decode(new Uint8Array([226,130]),{stream:true}); stop(); [id, d.decode(bytes), crypto.randomUUID()].join()`);
+        const state = vm.save();
+        await broken(() => Vm.load(state, options), { name: 'StateError', reason: 'limits' });
+        const { vm: next } = Vm.load(state, { webGlobals: true, intl: false });
+        const result = next.goOn(() => 0);
+        same(vm.goOn(() => 0), result);
+        const [first, value, second] = result.split(',');
+        same([value, first !== second], ['€', true]);
+        for (const id of [first,second]) same(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(id), true);
+    },
+
+    async 'vm: URL resolves a base and keeps its components on restore'() {
+        same(new Vm().eval('typeof URL'), 'undefined');
+        const options = { intl: false, webGlobals: true };
+        const vm = new Vm(options);
+        const parse = vm.eval('URL.parse');
+        for (const [input, base, href] of [
+            ['../%2e/a b?one=1#x', 'https://EXAMPLE.org:443/a/b/c', 'https://example.org/a/a%20b?one=1#x'],
+            ['http://user:p@ss@0x7f.1:80', undefined, 'http://user:p%40ss@127.0.0.1/'],
+            ['http://[::ffff:192.0.2.128]/', undefined, 'http://[::ffff:c000:280]/'],
+            ['file://localhost/c|/../foo', undefined, 'file:///c:/foo'],
+            ['https://XN--FA-HIA.DE/?#', undefined, 'https://xn--fa-hia.de/?#'],
+            ['http://[::1::2]', undefined, null], ['https://example.org:65536', undefined, null],
+        ]) {
+            const url = parse.call(undefined, input, base);
+            same(url === null ? null : url.get('href'), href, input);
+            url?.free();
+        }
+        same(vm.eval(`try { new URL('https://é.test') } catch(e) { e instanceof TypeError && /ASCII/.test(e.message) }`), true);
+        vm.eval(`const u = new URL('https://a:b@EXAMPLE.org:8000/a?b#c')`);
+        const { vm: next } = Vm.load(vm.save(), options);
+        same(next.eval(`[u instanceof URL,u.origin,u.host,u.username,u.password,u.pathname,u.search,u.hash,JSON.stringify(u)].join()`),
+            'true,https://example.org:8000,example.org:8000,a,b,/a,?b,#c,"https://a:b@example.org:8000/a?b#c"');
+        same(next.eval(`URL.canParse('xyz','https://example.org') && !URL.canParse('xyz')`), true);
+        same(next.eval('u').json(), 'https://a:b@example.org:8000/a?b#c');
+        const changed = next.eval(`let calls = 0; u.toJSON = () => ++calls; u`);
+        await broken(() => changed.json(), { name: 'TypeError', message: /toJSON/ });
+        same(next.eval('calls'), 0);
+        same(next.eval(`const t = new URL('http://h/p?q#f'), params = t.searchParams;
+            t.search='\\n'; const empty=t.href; t.search='\\n?a=1'; const query=t.href;
+            t.hash='\\t'; const blank=t.href; t.hash='\\n#a'; [empty, query, [...params], blank, t.href]`).json(),
+            ['http://h/p?#f','http://h/p??a=1#f',[['?a','1']],'http://h/p??a=1#','http://h/p??a=1##a']);
+        await broken(() => new Vm({ ...options, steps: 5000 }).eval(`new URL('https://example.org/'+'a'.repeat(100000))`), {message:/interrupted/});
+        let left = Infinity;
+        const stop = new Vm({ ...options, interrupt: () => --left === 0 });
+        stop.eval(`const u=new URL('http://h/?a=1'), p=u.searchParams`);
+        for (const poll of [1,2]) {
+            stop.global.set('arm', stop.hostFunction('arm', () => { left = poll; }));
+            await broken(() => stop.eval(`arm(); u.search='?b=2'`), {message:/interrupted/});
+            same(stop.eval('[u.href,String(p)].join()'), 'http://h/?a=1,a=1');
+        }
+    },
+
+    async 'vm: URL and its live search parameters keep a half-read iterator'() {
+        const options = { intl: false, webGlobals: true };
+        const vm = new Vm(options);
+        same(new Vm().eval('typeof URLSearchParams'), 'undefined');
+        same(vm.eval(`const u = new URL('http://example.org/?z=3&a=1&a=2'), p = u.searchParams;
+            p.sort(); const it = p.entries(); it.next().value.join()`), 'a,1');
+        same(vm.eval(`[u,p].map(x=>{try {structuredClone(x)} catch(err) {return err.message}}).join()`),
+            'cannot clone a URL,cannot clone a URLSearchParams');
+        const { vm: next } = Vm.load(vm.save(), options);
+        same(next.eval(`p.append('x', ' +'); [p===u.searchParams, [...it], u.href]`).json(),
+            [true, [['a','2'],['z','3'],['x',' +']], 'http://example.org/?a=1&a=2&z=3&x=+%2B']);
+        same(next.eval(`u.search = 'b=x&b=y&b=z'; p.delete('b','y'); [p.size,p.getAll('b'),p.has('b','x'),p.has('b','y')]`).json(), [2,['x','z'],true,false]);
+        same(next.eval(`u.href='https://example.net/?q=a+b';u.host='EXAMPLE.COM:443';u.pathname='a/../c d';
+            p.set('q',p.get('q')+'!'); [p===u.searchParams,u.href].join()`), 'true,https://example.com/c%20d?q=a+b%21');
+        same(next.eval(`const copy = new URLSearchParams(p), pairs = new URLSearchParams([['a','1'],['a','2']]);
+            const seen=[];pairs.forEach((v,k,self)=>{seen.push(k+v); if(v==='1')self.append('b','3')});
+            [String(copy),String(new URLSearchParams({x:'~'})),seen,[...pairs.keys()],[...pairs.values()]]`).json(),
+            ['q=a+b%21','x=%7E',['a1','a2','b3'],['a','a','b'],['1','2','3']]);
+        same(next.eval(`[['ab','cd'],[['a','b'],'cd'],{[Symbol()]:1}].every(input=>{
+            try { new URLSearchParams(input) } catch(e) { return e instanceof TypeError }
+        })`), true);
+        same(next.eval(`String(new URLSearchParams({'\\ud800':1,b:2,'\\ud801':3}))`), '%EF%BF%BD=3&b=2');
+        same(next.eval(`const log = [], record = new Proxy({get a(){delete this.c;return 1}, b:2, c:3}, {
+            getOwnPropertyDescriptor(t,k){log.push('desc '+k);return Reflect.getOwnPropertyDescriptor(t,k)},
+            get(t,k){if(typeof k==='string')log.push('get '+k);return t[k]}
+        }); [String(new URLSearchParams(record)),log.join()]`).json(), ['a=1&b=2','desc a,get a,desc b,get b,desc c']);
+        for (const script of [`new URL('https://example.org/').search = s`, `new URLSearchParams(s)`, `p.append('x',s)`]) {
+            const source = `const s='x'.repeat(100000), p=new URLSearchParams(); ${script}; 1`;
+            await broken(() => new Vm({ ...options, steps: 5000 }).eval(source), {message:/interrupted/});
+            await broken(() => new Vm({ ...options, memoryBytes: 400000 }).eval(source), {message:/out of memory/});
+            same(new Vm({ ...options, memoryBytes: 4000000 }).eval(source), 1);
+        }
     },
 
     async 'vm: the web globals are there on request'() {

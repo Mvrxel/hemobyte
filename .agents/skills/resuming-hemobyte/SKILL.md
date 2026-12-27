@@ -20,10 +20,11 @@ In Python use `await box.plan(script, tools, input)` and `await box.run(script, 
 - `script` after a write: fix the source and run from the failed run's checkpoint with the same input and tools. Execution starts at line one. Preserve the completed calls, arguments, order and count. A second identical call is a separate write.
 - `paused`: inspect pending calls. `reason: 'approval'` needs a decision. An empty list can mean a tool paused before doing anything. Resume that call when the tool is ready.
 - `unknown_write` or `reason: 'unknown'`: the provider may have committed a write even though its reply was lost. Look it up by the host's operation ID. If confirmed, supply the actual result via `answers: { [call.id]: { value: receipt } }` with the checkpoint. Approving the call would send it again. Leave unresolved outcomes pending.
+- `reason: 'running'`: a tool with a key (`idempotent`, or `start` and `wait`) has no answer yet. Run again from the record. The retry sends the same key, or only waits for the recorded job. Do not approve it.
 - `different_write`: compare the attempted call with completed writes (`error.made` and `error.tried` in JS, `error.facts` in Python). Restore the original calls. `skip` cannot undo a write.
 - `checkpoint_limit`, a missing record or a failed restore: reconcile with the provider. Do not fall back to a fresh run.
 
-Throw `ToolError` only when the tool definitely had no effect. A later run can retry it. Let an ambiguous failure propagate as a host exception. For crash recovery, persist each `store` chunk in order before acknowledging it. With `store`, reconstruct the record from storage, not the error. Give the provider a stable idempotency key for each logical operation.
+Throw `ToolError` only when the tool definitely had no effect. A later run can retry it. Let an ambiguous failure propagate as a host exception. For crash recovery, persist each `store` chunk in order before acknowledging it. With `store`, reconstruct the record from storage, not the error. If the provider takes idempotency keys, use `{ idempotent: (key, ...args) => ... }` so that a retry sends the same key.
 
 ## Test the repair without an external service
 

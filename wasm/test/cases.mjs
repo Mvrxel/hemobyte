@@ -420,6 +420,18 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         same((await Promise.all(runs)).every((value, i) => value === i + 1), true);
     },
 
+    async 'a UUID is the same argument on a repeat'() {
+        const box = new Sandbox({ webGlobals: true, intl: false });
+        const script = 'return await write(crypto.randomUUID())';
+        const calls = [], tools = { write: { approve: true, run(id) { calls.push(id); return id } } };
+        const paused = await box.run(script, { tools }).catch(e => e);
+        const id = await box.run(script, { tools, checkpoint: paused.checkpoint, approve: paused.pending.map(p => p.id) });
+        same(calls, [id]);
+        const names = ['structuredClone', 'TextEncoder', 'TextDecoder', 'crypto', 'URL', 'URLSearchParams'];
+        same(await box.check(names.join(';')), []);
+        same((await box.names(names.join(';'))).globals.sort(), names.sort());
+    },
+
     async 'the clock and the random numbers come from the host'() {
         const box = new Sandbox(), script = 'return [Date.now(), new Date().toISOString(), Math.random()]';
         const [now, text, random] = await box.run(script, { now: 1e12 + 0.5, seed: 7 });
@@ -517,9 +529,16 @@ const sandboxCases = ({ Sandbox, ScriptError, ToolError }) => ({
         same(await new Sandbox().run('return [typeof queueMicrotask, typeof btoa, typeof performance, typeof DOMException]'), Array(4).fill('undefined'));
         const script = "return [atob(btoa('a')), performance.now(), new DOMException('', 'AbortError').code, await new Promise(done => queueMicrotask(() => done('later')))]";
         same(await new Sandbox({ webGlobals: true }).run(script), ['a', 0, 20, 'later']);
+        const lines = [];
+        await new Sandbox({ webGlobals: true }).run(`const u = new URL('https://example.org/?x=a+b');
+            console.log(new TextEncoder(), new TextDecoder(), u, u.searchParams)`, { log: t => lines.push(t) });
+        same(lines, ['TextEncoder {  } TextDecoder {  } URL { href: "https://example.org/?x=a+b" } URLSearchParams { size: 1 }']);
         const session = new Sandbox({ webGlobals: true }).session();
         same(await session.run("btoa('b')"), 'Yg==');
+        same(await session.run("new URL('https://EXAMPLE.org')"), 'https://example.org/');
         session.close();
+        same(await new Sandbox({ webGlobals: true }).run(`const u = new URL('https://EXAMPLE.org');
+            return [await echo(u), u]`, { tools: { echo: x => x } }), ['https://example.org/', 'https://example.org/']);
     },
 
     async 'a wrong option is an error'() {

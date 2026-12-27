@@ -69,6 +69,10 @@ When testing a local build, [load the matching library](../../docs/quickstart.md
 
 If `e.code == 'script'` and `e.checkpoint` is present, pass it to `run` with the corrected script to [reuse recorded writes](#continue-a-run-from-its-record). Without a record, stop and check which writes took effect. Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person. `box.plan` does a dry run, and `before` and `after` see each call of a tool.
 
+For a service that remembers keys, use `Tool(idempotent=pay)` or `Tool(start=deploy, wait=result, cancel=cancel)`. `pay` and `deploy` get the key before the script's arguments. The same key must give the same answer or JSON job without repeating the effect. `result(job)` can run many times without changing anything. A `ToolError` from it is final. Other errors leave the job open.
+
+`run` and `resume` take `asyncio.Event` objects, also in a session. Set `suspend` to pause a waiting run after `start`, without waiting for `result` or `pay`. Set `signal` to end it as `aborted` and call the optional `cancel(job)` for each open job.
+
 Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
 
 `box.names(script, ['search', 'remove'])` gives [the names that a script uses](#see-what-a-script-uses-before-it-runs) before it runs, as in `{'tools': ['search'], 'globals': ['Math']}`.
@@ -97,6 +101,8 @@ with box.session({'search': search}) as session:
     await session.run('rows.length')     # 12
     text = session.save()                # box.session({'search': search}, saved=text) goes on from here
 ```
+
+For the same version, `box.session(tools, state=session.snapshot())` goes on without replaying any cell. If a cell pauses, open `box.session(tools, state=error.state)` and call `await later.resume(checkpoint=error.checkpoint, approve=ids)` on that session, or `later.drop()` to give up the cell. With `store`, use its latest checkpoint instead.
 
 ## Run one cell after another
 
@@ -127,6 +133,10 @@ Steps, calls and the context count for each cell. The seed of the first cell cou
 **A corrected cell goes on like a corrected run.** After a failure, `hb_checkpoint(session)` has the record of that cell. Set it as `checkpoint` in the context of the next one. `hb_failure(session)` has what the script may have meant, also names of earlier cells, until the next cell starts.
 
 ### Save a session
+
+**For the same version**, use `hb_save_state` between cells or while one waits, before `hb_decline`. Open the bytes with `hb_resume_session(state, len, tools, tools_len, &profile)` and the same tool names in order. `hb_next` gives `Closed` between cells, `Failed` on refusal or `Waiting` once for a waiting cell. After `Waiting`, another `hb_next` gives `Closed`, but you must still use `hb_resume_cell(session, &context)` with [the matching checkpoint and decisions](../../docs/checkpoint.md#go-on-in-the-middle-of-a-script), or `hb_cancel` to drop the cell. A refusal leaves the bytes good for a new attempt. Keep the bytes where only the host can write.
+
+**For another version**, save text. This is not available after opening bytes or using a store.
 
 ```c
 hbc_Saving saved = hb_save_session(session, buffer, sizeof buffer);  /* larger than the buffer: nothing was copied */
@@ -206,7 +216,7 @@ The list neither adds nor removes grants. Authorize each `Call` separately. If t
 A tool that only looks something up need not go through `hb_next`. Give the context a function and a pointer of your choice, and every tool call goes there first:
 
 ```c
-static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t args_len) {
+static hbc_Answer answer(uint8_t *host, uint32_t tool, const uint8_t *args, size_t args_len, bool read) {
     Prices *prices = (Prices *)host;
     if (tool != 0) return (hbc_Answer){hbc_AnswerKind_Later};
     find_price(prices, args, args_len); /* writes JSON to prices->data */
@@ -217,7 +227,7 @@ hbc_RunContext context = {.seed = 42, .answer = answer, .host = (uint8_t *)&pric
 uint64_t run = hb_start_profile_with_context(source, len, input, input_len, tools, tools_len, &profile, &context);
 ```
 
-`tool` is the index of the tool in the JSON array of names, and `args` holds the JSON array of arguments. Both pointers are valid only during the call. The library reads your JSON before the script goes on, so one buffer can serve every answer.
+`tool` is the index of the tool in the JSON array of names, and `args` holds the JSON array of arguments. `read` says whether the record counts this call as a read. A `Call` from `hb_next` has the same `read` flag. Both pointers are valid only during the call. The library reads your JSON before the script goes on, so one buffer can serve every answer.
 
 | Kind | The script gets |
 | --- | --- |
@@ -253,18 +263,22 @@ run = hb_start_profile_with_context(fixed, fixed_len, input, input_len, tools, t
 | Code | Meaning |
 | --- | --- |
 | `different_write` | The script leaves out or changes a write that was made. The payload is an object with `message`, `made`, `tried` and `hint` |
-| `unknown_write` | A write has no answer, so nobody knows whether it happened. No script ran |
+| `unknown_write` | A write without a key has no answer, so nobody knows whether it happened. No script ran |
 | `checkpoint` | The checkpoint or the decisions cannot be used. No script ran |
 | `checkpoint_limit` | A call waits for a person, but the record took more than `checkpoint_bytes` |
-| `tool_answer` | Your `answer` function gave something that is not JSON, in a run from a checkpoint |
+| `tool_answer` | An invalid tool answer, a missing run id or a keyed write whose tool no longer takes a key |
 
-`Paused` ends a run in which nothing can go on before a person has agreed to a call. `hb_pending` lists the calls that need you, as an array of `{"id","tool","args","reason"}`. The reason is `approval` or `unknown`. It works after a failure too. Pass your decisions as `decisions` in the context of the next start:
+**For a write with a key**, grant `{"name":"pay","keyed":true}` and supply a fresh UUID as `run_id` and `run_id_len` in `hbc_RunContext` for each new record. The checkpoint keeps that UUID. Both `answer` and `Call` get `{"key":"<uuid>:1","args":[...]}` instead of the array. The service must remember the key and give the same answer or job on a retry. With `"retry":true`, refusing to send the call is not an answer: the first request may have gone through. Marks and previews still get the array.
+
+**For a job**, call `hb_job(handle, call, json, len)` once after starting it, outside the callback. It returns false for an invalid job or call. It gives the job to `store` without settling the promise. Once stored, ask for the result and use `hb_reply` or `hb_fail` as usual. If the call already has a `job` member, even `null`, ask only for its result. See [open calls](../../docs/checkpoint.md#open-calls).
+
+`Paused` ends a run in which nothing can go on before a person has agreed to a call. `hb_pending` lists open calls as an array of `{"id","tool","args","reason"}`. A keyed call without an answer has reason `running`, with `job` if recorded. It accepts `answers`, not `approve`. Pass `decisions` in the context of the next start:
 
 ```json
 {"approve": ["3-09b840c0"], "answers": {"5-1f0c9a2e": {"value": {"receipt": 7}}, "6-77d1b0c4": {"error": "Ann said no"}}, "skip": []}
 ```
 
-`approve` sends a call, also one with an unknown outcome. `answers` gives the script an answer without sending it. `skip` names made writes that the script may leave out.
+`approve` sends a call, also one with an unknown outcome. `answers` gives the script an answer without sending it. `skip` names made or open keyed writes that the script may leave out.
 
 A tool with `"ask":true` lets your `mark` function decide for each call. It returns 1 for a read, 2 for a call that needs a person, and 0 for any other write. A tool whose first call in a run answers with `Return` or `Throw` keeps doing so. If a run from a checkpoint can call such a tool for the first time, say `"plain":true`.
 
@@ -387,7 +401,7 @@ hb_vm_free(vm);
 
 If `write` for console output, `now`, `zone_offset` or `pause` fails, set a flag and return normally. Have `hbc_VmHost.failed` take the flag and return true to stop the script there. A host function cannot start or drop a cell or use KEEP through `again`.
 
-Return `Started` from `call` to answer later, or return true from `pause` at each poll until the script can pause. In a bare VM `Started` needs neither a call number nor a buffer. `hb_vm_do` returns `Parked` with the text `answer` or `pause`. While the script stands still, EVAL, EVAL_CELL, GET, SET, CALL, NEW, JOBS and SETTLE return the same without running. Nothing adds steps.
+Return `Started` from `call` to answer later, or return true from `pause` at each poll until the script can pause. In a bare VM `Started` needs neither a call number nor a buffer. `hb_vm_do` returns `Parked` with the text `answer` or `pause`. While the script stands still, EVAL, EVAL_CELL, GET, SET, CALL and NEW return the same without running. JOBS and SETTLE can run during `answer`, not `pause`, with the steps left and without another wait or pause.
 
 | Operation | What it does |
 |---|---|
@@ -399,7 +413,7 @@ Return `Started` from `call` to answer later, or return true from `pause` at eac
 | 22 DROP_CELL | Give up the waiting cell with number `id`. Its promise stays pending |
 | 23 CELL | The cell whose code runs or stands still, or 0 outside a cell. Also available from `stop` and `pause` |
 | 24 CELLS | The numbers of cells whose promises still wait |
-| 25 VARIABLES | Triples of name, UTF-16 length and whether the string is out |
+| 25 VARIABLES | Groups of name, UTF-16 length, whether the string is out and whether it is a global property |
 | 26 VARIABLE | Tagged UTF-8 name. Returns the string in memory or undefined |
 | 27 REACHES | Optional source as an untagged block. Returns names or true for all |
 | 28 TAKE_OUT | Tagged UTF-8 name and string. True if it removed this exact string |
@@ -407,6 +421,7 @@ Return `Started` from `call` to answer later, or return true from `pause` at eac
 | 30 HOLDS | References. Returns a boolean per reference, ignoring the host's handles |
 | 31 ERROR_INFO | Reference `id`. Returns name, message and original stack without getters; missing fields are undefined |
 
+For 26, 28 and 29 use `id` 0 for a lexical name or 1 for a writable, configurable own data property of `globalThis`. A name from 27 covers both.
 Use 27–30 between turns, not from `again`. Only 28 and 29 are refused while parked. Serialize storage and restoration between cells, and keep the original UTF-16 units, even lone surrogates.
 Save the key for each text with the VM, never overwrite a text, and delete it only when no live or saved VM needs it.
 
@@ -418,11 +433,11 @@ A reference number belongs to its VM and to any VM loaded from that state; anoth
 
 Set `hbc_VmHost.fresh` on `hb_vm_load` to start from an idle template with the host's seed, a new origin for `performance.now()` and the profile's limits. The language and global flags must match. Leave it false to resume, including the saved random sequence and elapsed clock, with limits that can only decrease.
 
-Set `web_globals` in the profile to add `queueMicrotask`, `atob`, `btoa`, `performance.now` and `DOMException`, also for runs. Clear `intl` to give scripts no `Intl` and no `Temporal`. The library keeps their tables. [Build it without them](../../docs/intl-subset.md#build-without-intl) if you never need them.
+Set `web_globals` in the profile to add [the web names](../../wasm/README.md#names-from-browsers-and-node), including `structuredClone`, `TextEncoder`, `TextDecoder` and `crypto.randomUUID` (not for secrets), also for runs. Clear `intl` to give scripts no `Intl` and no `Temporal`. The library keeps their tables. [Build it without them](../../docs/intl-subset.md#build-without-intl) if you never need them.
 
 ## Build for WebAssembly
 
-The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. The package cuts it in two and drops the functions that it never calls. A host of your own can take the whole one, `build/linked.wasm`. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 80 and an `hbc_Event` 32.
+The [npm package](../../wasm/README.md) runs this host in Node and Cloudflare Workers. `tools/wasm.sh` builds its module, which exports the same functions as the library. The package cuts it in three and drops the functions that it never calls. A host of your own can take the whole one, `build/linked.wasm`. In 32-bit memory a pointer has 4 bytes, so an `hbc_Answer` has 16, an `hbc_RunContext` 96 and an `hbc_Event` 40.
 
 A WebAssembly table takes only functions of a module, so the module brings its own. `hb_callback(0)`, `(1)` and `(2)` give their addresses for `answer`, `write` and `stop`, and higher numbers those for an `hbc_VmHost`. They call the imports `host.answer`, `host.write` and `host.stop`, with `host` from the context as an integer first. [callbacks.c](../../wasm/callbacks.c) has their signatures, and [sandbox.js](../../wasm/src/sandbox.js) shows their use.
 

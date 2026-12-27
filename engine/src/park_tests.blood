@@ -21,6 +21,7 @@ priv layer Slow: hb.Host, Desk {
     fn write(_stream: u8, bytes: [u8]) { seen.with { mut s => s.push(std.text.from_utf8_lossy(bytes)) } }
     fn call(mut vm: hb.Vm, id: u32, c: hb.Call) -> hb.Value fails { hb.Stop } {
         if id == 2 { pause.store(true, .Relaxed); return hb.UNDEF }
+        if id == 3 { vm.collect(); return hb.Value.bool(vm.may_wait(c)) }
         let n = vm.arg(c, 0)
         let x = if n.is_int() { n.as_int() } else { 0i32 }
         seen.with { mut s => s.push("ask($x);") }
@@ -44,7 +45,7 @@ priv fn answer(mut vm: hb.Vm, n: i32) -> hb.Value fails { hb.Stop } {
 priv fn through(mut vm: hb.Vm, move r: Result<hb.Value, hb.EvalError>, save: bool, mut stops: u32) -> Result<hb.Value, hb.EvalError> needs { hb.Host, Desk } {
     while r is .Err(.Halted(.Parked)) {
         assert vm.is_parked() && vm.depth == 0
-        assert (try vm.pump_jobs(1)) is .Err(_)
+        if vm.parked is .Some(p) && p.kind == .Again { assert (try vm.pump_jobs(1)) is .Err(.Halted(.Parked)) }
         stops += 1
         assert stops < 10000
         if save {
@@ -133,6 +134,48 @@ test "standing in an async function or a handler finishes just its job" {
     same(mut bad, "error answer", "var reply = Error('a reply'); Promise.resolve().then(() => {throw ask(99)}); 1", "rejected Error: a reply")
     same(mut bad, "called", "var out = []; async n => { out.push(ask(n)); await 0; out.push(ask(3)); throw Error('lost') }", "20,30", false, true)
     for error in bad { std.test.fail_msg(error) }
+}
+
+test "standing in a job keeps its frame, reaction and result alive through other jobs" {
+    provide { Slow } {
+        for job in ["Promise.resolve().then(f)", "(async()=>{await 0; return f()})()"] {
+            let limits = hb.Limits { gc_stress: true, interruptible: true }
+            let vm = hb.Vm.new(limits)
+            vm.host_fn("ask", 1, 1)?
+            vm.host_fn("check", 0, 3)?
+            Desk.set(true, false)
+            let src = "var out=[]; function f(){const o={n:2}; try{return ask(1)+o.n}finally{out.push(3)}} $job.then(n=>out.push(n)); Promise.resolve().then(()=>out.push(check())).then(()=>out.push(1))"
+            let _ = vm.eval(std.bytes.of_str(src), "job.js", false)?
+            assert (try vm.pump_jobs(1)) is .Err(.Halted(.Parked))
+            let fuel = vm.fuel
+            assert vm.pump_jobs(1)?.more && vm.fuel < fuel && vm.is_parked()
+            let bytes = vm.save()?
+            vm = hb.Vm.load(bytes, limits)?
+            assert !vm.pump_jobs(1)?.more && vm.is_parked()
+            vm.collect()
+            assert vm.go_on { mut guest => try answer(mut guest, 4) }? == hb.UNDEF
+            vm.run_jobs()?
+            assert vm.eval(b"out.join() === 'false,1,3,42'", "end.js", false)? == hb.TRUE
+        }
+    }
+}
+
+test "standing in a call lets a host ticket settle and run its then getter" {
+    provide { Slow } {
+        let vm = hb.Vm.new(hb.Limits { gc_stress: true })
+        vm.host_fn("ask", 1, 1)?
+        vm.host_fn("check", 0, 3)?
+        Desk.set(true, false)
+        let (promise, ticket) = vm.host_pending()?
+        vm.root(promise)
+        let value = vm.eval(b"({get then(){const n=check()?0:42;return ok=>ok(n)}})", "then.js", false)?
+        vm.root(value)
+        assert (try vm.eval(b"ask(0)", "call.js", false)) is .Err(.Halted(.Parked))
+        vm.host_settle(ticket, .Resolve(value))?
+        vm.run_jobs()?
+        assert vm.is_parked() && vm.promise_outcome(promise) is .Some((2, v)) && v == hb.Value.int(42)
+        vm.give_up()
+    }
 }
 
 test "standing at a poll goes on even if the host always asks for a pause" {

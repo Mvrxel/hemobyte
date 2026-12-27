@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import signal
+import tempfile
 import threading
 import time
 import unittest
@@ -29,6 +30,93 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
             await self.box.run(script, dict(tools), **options)
         e = caught.exception
         return e.code, e.message, e.line, e.column
+
+    async def test_session_state(self):
+        paid = []
+        tools = {'pay': Tool(lambda n: paid.append(n) or n, approve=True)}
+        with self.box.session(tools) as first:
+            await first.run('let n = 1; function next() { return ++n }')
+            state = first.snapshot()
+        with self.assertRaises(StateError):
+            self.box.session(tools, state=state[:-1])
+        with self.box.session(tools, state=state) as second:
+            with self.assertRaisesRegex(RuntimeError, 'snapshot'):
+                second.save()
+            with self.assertRaises(ScriptError) as caught:
+                await second.run('const receipt = await pay(next()); receipt')
+            e = caught.exception
+            self.assertEqual((e.code, await second.run('n')), ('paused', 2))
+        with self.box.session(tools, state=e.state) as later:
+            for operation in (later.snapshot, later.save, lambda: later.check('1')):
+                with self.assertRaisesRegex(RuntimeError, 'waiting'):
+                    operation()
+            later.drop()
+            self.assertEqual(await later.run('next()'), 3)
+        with self.box.session(tools, state=e.state) as later:
+            with self.assertRaises(ScriptError) as refused:
+                await later.resume(checkpoint=e.checkpoint, answers={e.pending[0]['id']: {'error': 'denied'}})
+            self.assertEqual((refused.exception.code, refused.exception.line, paid), ('script', 1, []))
+            self.assertEqual(await later.run('n'), 2)
+        with self.box.session(tools, state=e.state) as later:
+            self.assertEqual(await later.resume(checkpoint=e.checkpoint, approve=[e.pending[0]['id']]), 2)
+            self.assertEqual((paid, await later.run('receipt + next()')), ([2], 5))
+
+    async def test_session_ends_while_suspending(self):
+        suspend, paid, errors = asyncio.Event(), [], []
+
+        async def pay(n):
+            paid.append(n)
+            suspend.set()
+            return await later(10 * n)
+
+        with self.box.session({'pay': pay}) as s:
+            await s.run('let n = 1')
+            value = await s.run('n++; Promise.reject(23); n + await pay(7)', suspend=suspend, unhandled=errors.append)
+            self.assertEqual((value, paid, await s.run('n')), (72, [7], 2))
+            self.assertEqual([error.message for error in errors], ['23'])
+
+    async def test_session_times_out_with_a_late_call(self):
+        suspend, paid = asyncio.Event(), []
+
+        async def tick():
+            suspend.set()
+            await later(None)
+
+        with self.box.session({'slow': asyncio.Future, 'tick': tick, 'pay': paid.append}) as s:
+            with self.assertRaises(ScriptError) as caught:
+                await s.run('slow(); (async () => { await tick(); pay(7) })(); 42', suspend=suspend, seconds=0.1)
+            e = caught.exception
+            self.assertEqual((e.code, e.state, paid), ('paused', None, []))
+            self.assertIn('"tool":"pay"', e.checkpoint)
+            self.assertTrue(s.snapshot())
+
+    async def test_session_suspends_a_keyed_write(self):
+        suspend, keys, lines = asyncio.Event(), [], []
+
+        async def pay(key):
+            keys.append(key)
+            if len(keys) == 1:
+                suspend.set()
+                await asyncio.Future()
+            return 42
+
+        tools = {'pay': Tool(idempotent=pay)}
+        with self.box.session(tools) as first, self.assertRaises(ScriptError) as caught:
+            await first.run('Promise.reject(23); await pay()', store=lines.append, suspend=suspend)
+        e = caught.exception
+        self.assertEqual(e.code, 'paused')
+        with self.box.session(tools, state=e.state) as later:
+            errors = []
+            self.assertEqual(await later.resume(checkpoint=''.join(lines), store=lines.append, unhandled=errors.append), 42)
+            self.assertEqual([error.message for error in errors], ['23'])
+            self.assertEqual(keys, [keys[0], keys[0]])
+            self.assertEqual(await later.run('await pay()', unhandled=errors.append), 42)
+            self.assertEqual(len(errors), 1)
+            self.assertNotEqual(keys[0].split(':')[0], keys[2].split(':')[0])
+        with self.box.session(tools, state=e.state) as stale:
+            with self.assertRaises(StateError) as refused:
+                await stale.resume(checkpoint=''.join(lines))
+            self.assertEqual((refused.exception.reason, await stale.run('1')), ('stale', 1))
 
     async def test_values_tools_and_console(self):
         lines = []
@@ -192,6 +280,213 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.box.run('return 1', {'no name': None, '': None})
 
+    async def test_append_without_a_receipt(self):
+        for cell in (False, True):
+            for kind in ('run', 'idempotent', 'start'):
+                lines, keys = [], []
+
+                def append(key=None):
+                    if not key or key not in keys:
+                        file.write(b'paid\n')
+                        file.flush()
+                    keys.append(key)
+                    if len(keys) == 1:
+                        raise OSError('lost')
+                    return 42
+
+                tools = {'pay': {'run': Tool(append), 'idempotent': Tool(idempotent=append),
+                                 'start': Tool(start=append, wait=lambda job: job)}[kind]}
+
+                async def run(**decisions):
+                    box = Sandbox(LIBRARY)
+                    options = dict(store=lines.append, checkpoint=''.join(lines), **decisions)
+                    if cell:
+                        with box.session(tools) as session:
+                            return await session.run('await pay()', **options)
+                    return await box.run('return await pay()', tools, **options)
+
+                with tempfile.TemporaryFile('a+b') as file:
+                    with self.assertRaises(ScriptError) as lost:
+                        await run()
+                    self.assertEqual(lost.exception.code, 'host')
+                    if kind == 'run':
+                        with self.assertRaises(ScriptError) as refused:
+                            await run()
+                        e = refused.exception
+                        self.assertEqual((e.code, e.kind, e.suggestions), ('unknown_write', '', []))
+                        self.assertIn('pay()', e.message)
+                        call = self.box.pending(''.join(lines))[0]
+                        self.assertEqual(call['reason'], 'unknown')
+                        self.assertEqual(await run(answers={call['id']: {'value': 42}}), 42)
+                        self.assertEqual(keys, [None])
+                    else:
+                        self.assertEqual(await run(), 42)
+                        self.assertEqual(keys, [json.loads(lines[0].splitlines()[0])['run'] + ':1'] * 2)
+                    file.seek(0)
+                    self.assertEqual(file.read(), b'paid\n')
+
+    async def test_only_the_stored_lines_survive_a_crash(self):
+        script = 'return [await pay(7), await pay(7)]'
+        for kind in ('run', 'idempotent', 'start'):
+            for cut in range(1, 20):
+                bank, lines = {}, []
+
+                def send(key, n):
+                    self.assertEqual(n, 7)
+                    return bank.setdefault(key, len(bank) + 1)
+
+                def store(text):
+                    for line in text.splitlines(True):
+                        if len(lines) == cut:
+                            raise OSError('crash')
+                        lines.append(line)
+
+                if kind == 'run':
+                    pay = Tool(lambda n: send(len(bank), n))
+                elif kind == 'idempotent':
+                    pay = Tool(idempotent=send)
+                else:
+                    pay = Tool(start=send, wait=lambda job: job)
+                tools = {'pay': pay}
+                try:
+                    await self.box.run(script, tools, store=store)
+                except ScriptError as e:
+                    self.assertEqual(e.code, 'host')
+                    self.assertIsInstance(e.__cause__, OSError)
+                if len(lines) < cut:
+                    break
+                record, decisions = ''.join(lines), {}
+                for call in self.box.pending(record):
+                    if call['reason'] == 'unknown':
+                        self.assertEqual(kind, 'run')
+                        decisions['answers'] = {call['id']: {'value': len(bank)}}
+                self.assertEqual(await Sandbox(LIBRARY).run('const fixed = true; ' + script, tools, checkpoint=record, **decisions), [1, 2])
+                self.assertEqual(len(bank), 2)
+            else:
+                self.fail('did not reach the end of the record')
+
+    async def test_keys_survive_a_retry_but_not_another_cell(self):
+        keys = []
+
+        def pay(key, n):
+            keys.append(key)
+            if len(keys) < 3:
+                raise OSError('lost')
+            return n
+        tools = {'pay': Tool(idempotent=pay)}
+        script = 'return await pay(7)'
+        plan = await self.box.plan(script, tools)
+        self.assertEqual((keys, len(plan.writes)), ([], 1))
+        checkpoint = ''
+        for _ in range(2):
+            with self.assertRaises(ScriptError) as caught:
+                await self.box.run(script, tools, checkpoint=checkpoint)
+            self.assertEqual(caught.exception.code, 'host')
+            checkpoint = caught.exception.checkpoint
+        with self.assertRaises(ScriptError) as denied:
+            await self.box.run(script, tools, checkpoint=checkpoint, before=lambda call: refuse('no'))
+        self.assertEqual((denied.exception.code, denied.exception.pending), ('host', self.box.pending(checkpoint)))
+        self.assertEqual(await self.box.run(script, tools, checkpoint=checkpoint), 7)
+        self.assertEqual(keys, [keys[0]] * 3)
+        with self.box.session(tools, seed=3) as session:
+            for _ in range(2):
+                self.assertEqual(await session.run('await pay(7)', epoch_ms=123), 7)
+        self.assertNotEqual(keys[-2], keys[-1])
+        for options in ({'run': pay, 'idempotent': pay}, {'idempotent': pay, 'read': True}, {'start': pay}, {'wait': pay}):
+            with self.assertRaises(ValueError):
+                Tool(**options)
+
+    async def test_a_job_survives_suspension_and_failed_waits(self):
+        started, cancelled, lines = [], [], []
+        suspend, signal = asyncio.Event(), asyncio.Event()
+        script = 'return await deploy(7)'
+
+        async def start(key, n):
+            started.append(key)
+            suspend.set()
+            return await later({'id': n})
+
+        def tools(wait):
+            return {'deploy': Tool(start=start, wait=wait, cancel=cancelled.append)}
+        with self.assertRaises(ScriptError) as caught:
+            await self.box.run(script, tools(self.fail), suspend=suspend, store=lines.append)
+        e = caught.exception
+        record = ''.join(lines)
+        self.assertEqual((e.code, self.box.pending(record)[0]['job']), ('paused', {'id': 7}))
+        with self.assertRaises(ScriptError) as denied:
+            await self.box.resume(e.state, tools(self.fail), checkpoint=record, before=lambda call: refuse('no'))
+        self.assertEqual((denied.exception.code, denied.exception.pending), ('host', self.box.pending(record)))
+        with self.assertRaises(ScriptError) as caught:
+            await Sandbox(LIBRARY).resume(e.state, tools(lambda job: 1 / 0), checkpoint=record)
+        self.assertEqual(caught.exception.code, 'host')
+        checkpoint = caught.exception.checkpoint
+        self.assertEqual(await self.box.run(script, tools(lambda job: job['id']), checkpoint=checkpoint), 7)
+        self.assertEqual((await self.fails(script, tools(lambda job: asyncio.Future()), checkpoint=checkpoint, seconds=.02))[0], 'timeout')
+        self.assertEqual(cancelled, [])
+
+        async def wait(job):
+            signal.set()
+            await asyncio.Future()
+        self.assertEqual((await self.fails(script, tools(wait), checkpoint=checkpoint, signal=signal))[0], 'aborted')
+        self.assertEqual((len(started), cancelled), (1, [{'id': 7}]))
+
+    async def test_a_late_job_is_cancelled_only_on_signal(self):
+        for abort in (True, False):
+            signal, cancelled, after = asyncio.Event(), [], []
+
+            async def start(key):
+                if abort:
+                    signal.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    return 7
+            tools = {'pay': Tool(start=start, wait=self.fail, cancel=cancelled.append)}
+            code, *_ = await self.fails('return pay()', tools, signal=signal, seconds=.05, after=after.append)
+            await asyncio.sleep(0)
+            self.assertEqual((code, cancelled, after), ('aborted', [7], []) if abort else ('timeout', [], []))
+
+    async def test_a_slow_store_leaves_the_job_open(self):
+        lines, waited = [], []
+
+        def store(line):
+            lines.append(line)
+            if '"job"' in line:
+                time.sleep(.06)
+        tools = {'pay': Tool(start=lambda key: 7, wait=waited.append)}
+        code, *_ = await self.fails('return pay()', tools, seconds=.03, store=store)
+        checkpoint = ''.join(lines)
+        self.assertEqual((code, waited, self.box.pending(checkpoint)[0]['job']), ('timeout', [], 7))
+        plan = await self.box.plan('return pay()', tools, checkpoint=checkpoint)
+        self.assertEqual((plan.writes, self.box.pending(plan.checkpoint)), ([], self.box.pending(checkpoint)))
+        with self.assertRaises(ScriptError) as full:
+            await Sandbox(LIBRARY, pending_calls=0).run('return pay()', tools, checkpoint=checkpoint)
+        self.assertEqual((full.exception.code, full.exception.pending), ('script', self.box.pending(checkpoint)))
+
+    async def test_cancel_starts_all_jobs_and_waits_only_until_the_deadline(self):
+        signal, seen = asyncio.Event(), []
+
+        async def wait(n):
+            if n == 2:
+                signal.set()
+            await asyncio.Future()
+
+        async def cancel(n):
+            seen.append(n)
+            if n == 2:
+                raise OSError('offline')
+            await asyncio.Future()
+        tools = {'pay': Tool(start=lambda key, n: n, wait=wait, cancel=cancel)}
+        run = self.fails('return Promise.all([pay(1),pay(2)])', tools, signal=signal, seconds=.1)
+        self.assertEqual(((await asyncio.wait_for(run, 1))[0], seen), ('aborted', [1, 2]))
+
+    async def test_no_random_id_without_a_key(self):
+        async def record():
+            with self.assertRaises(ScriptError) as caught:
+                await self.box.run('await pay(); throw 1', {'pay': lambda: 1}, epoch_ms=1, seed=1)
+            return caught.exception.checkpoint
+        self.assertEqual(await record(), await record())
+
     async def test_a_corrected_script_goes_on(self):
         paid = []
 
@@ -330,6 +625,34 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
             await self.box.resume(caught.exception.state, tools, checkpoint=''.join(disk), approve=approve, store=store)
         self.assertEqual((failed.exception.code, str(failed.exception.__cause__), paid), ('host', 'disk full', []))
         self.assertEqual((self.box.pending(''.join(disk)), await self.box.run(script, tools, checkpoint=''.join(disk)), paid), ([], 1, [1]))
+
+    async def test_a_plan_does_not_ask_again_whether_a_write_is_a_read(self):
+        paid, marks = [], []
+
+        def read(n):
+            marks.append(n)
+            return len(marks) > 1
+
+        tools = {'pay': Tool(paid.append, read=read, preview=lambda n: 'preview')}
+        plan = await self.box.plan('return await pay(7)', tools)
+        self.assertEqual((paid, marks, plan.value, len(plan.writes)), ([], [7], 'preview', 1))
+
+    async def test_read_and_approve_each_get_their_own_arguments(self):
+        marks, hooks = [], []
+
+        def read(x):
+            marks.append(x['n'])
+            x['n'] += 1
+            return True
+
+        def approve(x):
+            marks.append(x['n'])
+            x['n'] += 1
+            return False
+
+        with self.box.session({'echo': Tool(lambda x: x['n'], read=read, approve=approve)}) as session:
+            value = await session.run('await echo({n:1})', before=lambda call: hooks.append(call['read']))
+        self.assertEqual((value, marks, hooks), (1, [1, 1], [True]))
 
     async def test_a_plan_and_a_run_that_makes_exactly_its_writes(self):
         sent, read = [], []

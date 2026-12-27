@@ -139,16 +139,20 @@ export class Vm {
     get cells() { return this.#do(CELLS); }
     variables() {
         const values = this.#do(VARIABLES), variables = [];
-        for (let i = 0; i < values.length; i += 3) variables.push({ name: values[i], length: values[i + 1], out: values[i + 2] });
+        for (let i = 0; i < values.length; i += 4) {
+            const item = { name: values[i], length: values[i + 1], out: values[i + 2] };
+            if (values[i + 3]) item.global = true;
+            variables.push(item);
+        }
         return variables;
     }
-    variable(name) { return this.#do(VARIABLE, 0n, [name])[0]; }
+    variable(name, global = false) { return this.#do(VARIABLE, global ? 1n : 0n, [name])[0]; }
     reaches(source) {
         const names = this.#do(REACHES, 0n, source === undefined ? [] : [source], true);
         return names[0] === true ? true : names;
     }
-    takeOut(name, value) { return this.#do(TAKE_OUT, 0n, [name, value])[0]; }
-    putBack(name, value) { return this.#do(PUT_BACK, 0n, [name, value])[0]; }
+    takeOut(name, value, global = false) { return this.#do(TAKE_OUT, global ? 1n : 0n, [name, value])[0]; }
+    putBack(name, value, global = false) { return this.#do(PUT_BACK, global ? 1n : 0n, [name, value])[0]; }
     holds(refs) { return this.#do(HOLDS, 0n, Array.from(refs, ref => { handleOf(ref, this); return ref; })); }
 
     dropCell(cell) {
@@ -168,6 +172,7 @@ export class Vm {
 
     goOn(answer) {
         if (!this.#waiting) throw new Error('no script is waiting');
+        if (this.#engine.busy) throw new Error('the VM is still running a script');
         if (this.#waiting === 'answer' ? typeof answer !== 'function' : answer !== undefined) {
             throw new TypeError(this.#waiting === 'answer' ? 'goOn needs an answer function' : 'a pause takes no answer');
         }
@@ -178,6 +183,7 @@ export class Vm {
     }
 
     giveUp() {
+        if (this.#waiting && this.#engine.busy) throw new Error('the VM is still running a script');
         if (this.#waiting) this.#do(GIVE_UP);
         this.#waiting = undefined;
     }
@@ -284,8 +290,10 @@ export class Vm {
     }
     [Symbol.dispose ?? Symbol('dispose')]() { this.free(); }
 
-    #checkWaiting(op) {
-        if (this.#waiting && NAMES[op]) throw new Error(`${NAMES[op]}: the script stands still: goOn or giveUp first`);
+    #checkWaiting(op, started = false) {
+        if (!this.#waiting || this.#again || !NAMES[op]) return;
+        if (!started && this.#waiting === 'answer' && (op === JOBS || op === SETTLE)) return;
+        throw new Error(`${NAMES[op]}: the script stands still: goOn or giveUp first`);
     }
 
     #do(op, id = 0n, values = [], texts = false) {
@@ -298,8 +306,11 @@ export class Vm {
         if (engine.busy && values.length && !again) throw new Error('the VM is busy');
         // A function of the host cannot hide from the script around it that it has to stop.
         if (again && this.#end) throw this.#end.error;
+        const waiting = this.#waiting;
         if (op === JOBS) id = BigInt(Math.min(id, MOST_JOBS));
         const [at, length] = this.#write(values, texts);
+        // Converting an argument could itself have started a waiting script.
+        if (waiting !== this.#waiting) this.#checkWaiting(op, true);
         let status;
         if (again) {
             this.#again = undefined;
@@ -314,6 +325,8 @@ export class Vm {
             this.#end = undefined;
             try {
                 if (status === PARKED) this.#do(GIVE_UP);
+                // A stopped job also ends a waiting call of the same cell, but not one of another cell.
+                if (!again && waiting && (op === JOBS || op === SETTLE)) this.#waiting = this.#do(MAY_WAIT)[1];
                 if (status !== BUSY) for (const value of result) if (value instanceof Ref) this.#do(FREE, handleOf(value, this));
             } finally {
                 if (again) this.#end = end;
@@ -322,7 +335,6 @@ export class Vm {
         }
         if (status === BUSY) throw new Error('the VM is busy');
         if (status === PARKED) {
-            this.#checkWaiting(op); // Converting an argument could itself have started a waiting script.
             this.#waiting = result[0];
             return result.slice(1);
         }

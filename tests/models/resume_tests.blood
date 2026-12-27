@@ -1,0 +1,220 @@
+namespace models
+
+// One awaited write, one saved state. A later line makes the state stale even if the call looks unchanged.
+// A crash loses the process but not an outgoing request. Two outstanding or completed effects suffice to see a double.
+@derive(Eq, Ord, Hash, Copy)
+enum Line { Empty, Plain, Keyed, Job, Answer }
+@derive(Eq, Ord, Hash, Copy)
+enum Phase { Gone, Called, Logged, Flying, Applied, Received, Waiting }
+@derive(Eq, Ord, Hash, Copy)
+enum Action { Top, Resume, Save, Log, Send, Effect, Late, Receive, Store, Crash, Answers, Approve, Rollback }
+@derive(Eq, Copy)
+enum Omit { None, Log, Key, Compare, Unknown, Answer, RunId }
+
+@derive(Eq, Ord, Hash, Copy)
+struct Write {
+    line: Line = .Empty, phase: Phase = .Gone, saved: Option<Line> = .None, stale: bool = false,
+    late: u8 = 0u8, effects: u8 = 0u8, key: u8 = 0u8, remembered: u8 = 0u8, approved: bool = false, violation: bool = false
+}
+
+@derive(Copy)
+struct Protocol {
+    keyed: bool, job: bool = false, omit: Omit = .None,
+    host: bool = false, remembers: bool = true, durable: bool = true, latest: bool = true, careful: bool = true
+}
+
+fn apply_effect(m: Protocol, mut w: Write) {
+    if m.remembers && w.key != 0u8 {
+        if w.remembered == w.key { return }
+        w.remembered = w.key
+    }
+    if w.effects < 2u8 { w.effects += 1u8 }
+}
+
+fn advance(m: Protocol, before: Write, a: Action) -> Option<Write> {
+    let w = before
+    match a {
+        .Top | .Resume | .Answers | .Approve => {
+            if w.phase != .Gone { return .None }
+            if a == .Resume {
+                if w.saved.is_none() { return .None }
+                if w.stale && m.omit != .Compare { return .Some(w) }
+                w.violation = w.stale
+            }
+            if a == .Answers {
+                if w.line == .Empty || w.line == .Answer { return .None }
+                w.line = .Answer
+            } else if a == .Approve {
+                if w.line != .Plain { return .None }
+                // A host must not approve if an earlier request took effect or still could.
+                if m.host && m.careful && (w.effects != 0u8 || w.late != 0u8) { return .None }
+                w.approved = true
+                w.phase = .Called
+            } else if w.line == .Plain && m.omit != .Unknown { return .Some(w) }
+            else if w.line == .Job { w.phase = .Waiting }
+            else if w.line != .Answer || m.omit == .Answer { w.phase = .Called }
+            w.stale = w.saved.is_some()
+        }
+        .Save => {
+            if w.phase != .Called && w.phase != .Flying && w.phase != .Applied && w.phase != .Waiting { return .None }
+            if w.approved { return .None }
+            w.saved = .Some(w.line)
+            w.stale = false
+        }
+        .Log => {
+            if w.phase != .Called { return .None }
+            if m.durable {
+                w.line = if m.keyed { .Keyed } else { .Plain }
+                w.stale = w.saved.is_some()
+            }
+            w.phase = .Logged
+        }
+        .Send => {
+            if w.phase != .Logged && !(w.phase == .Called && m.omit == .Log) { return .None }
+            if m.keyed { w.key = if m.omit == .Key && w.key != 0u8 { 2u8 } else { 1u8 } }
+            w.phase = .Flying
+            w.approved = false
+        }
+        .Effect => {
+            if w.phase != .Flying { return .None }
+            apply_effect(m, mut w)
+            w.phase = .Applied
+        }
+        .Late => {
+            if w.late == 0u8 { return .None }
+            w.late -= 1u8
+            apply_effect(m, mut w)
+        }
+        .Receive => {
+            if w.phase != .Applied && w.phase != .Waiting { return .None }
+            w.phase = .Received
+        }
+        .Store => {
+            if w.phase != .Received { return .None }
+            if m.job && w.line != .Job { w.line = .Job; w.phase = .Waiting }
+            else { w.line = .Answer; w.phase = .Gone }
+            w.stale = w.saved.is_some()
+        }
+        .Crash => {
+            if w.phase == .Gone { return .None }
+            if w.phase == .Flying && w.late < 2u8 { w.late += 1u8 }
+            w.phase = .Gone
+            w.approved = false
+        }
+        .Rollback => {
+            if m.latest || w.phase != .Gone || !w.stale { return .None }
+            w.line = w.saved?
+            w.stale = false
+        }
+    }
+    // Check the transition against the previous record, not the line just written by Log.
+    if a == .Log && (before.line == .Answer || before.line == .Plain && !before.approved) { w.violation = true }
+    if a == .Send && (before.phase != .Logged || before.key != 0u8 && w.key != before.key) { w.violation = true }
+    .Some(w)
+}
+
+impl verify.Model<Write, Action> for Protocol {
+    fn init(_m: Self, mut out: Vec<Write>) { out.push(Write {}) }
+    fn actions(m: Self, w: Write, mut out: Vec<Action>) {
+        let all: Vec<Action> = [.Top, .Resume, .Save, .Log, .Send, .Effect, .Late, .Receive, .Store, .Crash, .Answers, .Approve, .Rollback]
+        for a in all { if advance(m, w, a).is_some() { out.push(a) } }
+    }
+    fn step(m: Self, w: Write, a: Action) -> Option<Write> { advance(m, w, a) }
+    fn check(m: Self, w: Write, mut out: Vec<verify.FailureId>) {
+        if !m.host && w.violation { out.push(verify.FailureId.invariant("record", .Custom("wrong dispatch or stale state"))) }
+        if m.host && w.effects > 1u8 { out.push(verify.FailureId.invariant("service", .Custom("two effects"))) }
+    }
+}
+
+test "resume: engine dispatch with the latest record, even if the service forgets keys" {
+    for (keyed, job) in [(false, false), (true, false), (true, true)] {
+        let m = Protocol { keyed, job, remembers: false }
+        let g = verify.spec<Protocol, Write, Action>(m).try_explore(.{ name: "engine" })
+        g.verdict.assert_proved()
+    }
+}
+
+test "resume: engine rules left out" {
+    for (keyed, omit, what) in [(false, Omit.Log, "send before log"), (true, Omit.Key, "change key"),
+        (false, Omit.Compare, "ignore record"), (false, Omit.Unknown, "retry unknown"), (false, Omit.Answer, "repeat answered")] {
+        let g = verify.spec<Protocol, Write, Action>(Protocol { keyed, omit }).try_explore(.{ name: "engine" })
+        verify.breaks(what, g.verdict, .{}).assert_caught()
+    }
+}
+
+// Two keyed records with otherwise identical text, two equal calls per record. A decision id, unlike a key,
+// does not include the run. Nor does a run from the top compare a checkpoint with a session.
+@derive(Eq, Ord, Hash, Copy)
+enum Use { Send { cell: u8, call: u8 }, Resume { record: u8 }, Answer { source: u8, call: u8 }, Top { record: u8 } }
+@derive(Eq, Ord, Hash, Copy)
+struct Pair { keys: u8 = 0u8, calls: u8 = 0u8, collision: bool = false, received: u8 = 0u8 }
+@derive(Copy)
+struct Sessions { omit: Omit = .None, route_answers: bool = true, route_records: bool = true }
+
+impl verify.Model<Pair, Use> for Sessions {
+    fn init(_m: Self, mut out: Vec<Pair>) { out.push(Pair {}) }
+    fn actions(m: Self, _p: Pair, mut out: Vec<Use>) {
+        // By symmetry only cell zero needs to try taking a record or decision from either cell.
+        for cell in 0u8..2u8 {
+            for call in 0u8..2u8 {
+                out.push(.Send { cell, call })
+                if cell == 0u8 || !m.route_answers { out.push(.Answer { source: cell, call }) }
+            }
+            out.push(.Resume { record: cell })
+            if cell == 0u8 || !m.route_records { out.push(.Top { record: cell }) }
+        }
+    }
+    fn step(m: Self, p: Pair, a: Use) -> Option<Pair> {
+        let q = p
+        match a {
+            .Send { cell, call } => {
+                let run = if m.omit == .RunId { 0u8 } else { cell }
+                let key = 1u8 << (2u8 * run + call)
+                let owner = 1u8 << (2u8 * cell + call)
+                if p.keys & key != 0u8 && p.calls & owner == 0u8 { q.collision = true }
+                q.calls |= owner
+                q.keys |= key
+            }
+            .Resume { record } => {
+                let run = if m.omit == .RunId { 0u8 } else { record }
+                if run == 0u8 || m.omit == .Compare { q.received = record }
+            }
+            .Answer { source, call } => { if call == 0u8 { q.received = source } }
+            .Top { record } => { q.received = record }
+        }
+        .Some(q)
+    }
+    fn check(_m: Self, p: Pair, mut out: Vec<verify.FailureId>) {
+        if p.collision || p.received != 0u8 { out.push(verify.FailureId.invariant("session", .Custom("two cells share a key or a result"))) }
+    }
+}
+
+test "resume: distinct run ids and host routing keep two cells apart" {
+    let g = verify.spec<Sessions, Pair, Use>(Sessions {}).try_explore(.{ name: "sessions" })
+    g.verdict.assert_proved()
+    for (m, what) in [(Sessions { omit: .RunId }, "same run id"), (Sessions { omit: .Compare }, "ignore checkpoint"),
+        (Sessions { route_answers: false }, "foreign decision for equal call"), (Sessions { route_records: false }, "foreign checkpoint from top")] {
+        let bad = verify.spec<Sessions, Pair, Use>(m).try_explore(.{ name: "sessions" })
+        verify.breaks(what, bad.verdict, .{}).assert_caught()
+    }
+}
+
+test "resume: host and service give at most one effect" {
+    for (keyed, job) in [(false, false), (true, false), (true, true)] {
+        let m = Protocol { keyed, job, host: true }
+        let g = verify.spec<Protocol, Write, Action>(m).try_explore(.{ name: "host" })
+        g.verdict.assert_proved()
+    }
+}
+
+test "resume: host and service conditions left out" {
+    for (m, what) in [
+        (Protocol { keyed: true, host: true, remembers: false }, "service forgets"),
+        (Protocol { keyed: false, host: true, durable: false }, "store loses line"),
+        (Protocol { keyed: false, host: true, latest: false }, "old state and old record"),
+        (Protocol { keyed: false, host: true, careful: false }, "approve without checking")
+    ] {
+        let g = verify.spec<Protocol, Write, Action>(m).try_explore(.{ name: "host" })
+        verify.breaks(what, g.verdict, .{}).assert_caught()
+    }
+}

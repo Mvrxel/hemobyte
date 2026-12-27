@@ -71,9 +71,9 @@ The second run starts at the top. Matching refunds return their recorded answers
 
 **Mark what only looks something up with `read: true`.** Every other tool counts as a write. `read` can be a function of the arguments, for a tool that does both: `read: ({ method }) => method === 'GET'`.
 
-**If the new script leaves out or changes a write that was made, it stops before any other write.** `error.code` is `different_write`, and `error.message` tells the model which call was made and which one it tried. You can allow it for these writes with `skip: error.made.map(({ id }) => id)` in the next run. That undoes nothing: the write stays made, and it stays in the record.
+**New writes wait for the script to repeat every made write and every open keyed write.** If it cannot, `error.code` is `different_write`, and `error.message` says which calls are missing. You can allow the script to leave them out with `skip: error.made.map(({ id }) => id)` in the next run. That undoes nothing: the calls stay in the record.
 
-`error.pending` lists the calls that need you, as `{ id, tool, args, reason }`. The reason is `unknown` for a write that was sent but never answered, because time ran out or your tool threw something other than a `ToolError`. It is `approval` for a call of a tool with `approve: true`, which waits for a person. `approve` can be a function of the arguments too. Decide about each call in the next run:
+`error.pending` lists open calls as `{ id, tool, args, reason }`. The reason is `unknown` for a write without a key that was sent but never answered. It is `approval` for a call of a tool with `approve: true`, which waits for a person. `approve` can be a function of the arguments too. Decide about these two kinds of calls in the next run:
 
 ```js
 if (!error.checkpoint) throw error;
@@ -98,6 +98,28 @@ Three rules for your side, with the reasons in [the full description](https://he
 let checkpoint = '';
 const value = await sandbox.run(script, { input, tools, store: text => { checkpoint += text; } });
 ```
+
+## Writes with keys and jobs
+
+If a service remembers keys, let the sandbox give it a key per call. To survive a crash, pass a durable `store` and go on from its latest record.
+
+```js
+const tools = {
+    find: { run: find, read: true },
+    pay: { idempotent: (key, order) => api.pay(order, { idempotencyKey: key }), approve: true },
+    deploy: {
+        start: (key, target) => api.deploy(target, { idempotencyKey: key }),
+        wait: job => api.result(job.id),
+        cancel: job => api.cancel(job.id),
+    },
+};
+```
+
+`idempotent` and `start` are writes. Only `run` can have `read`. If the process dies before the answer or job is recorded, the next run calls the tool with the same key. **The service must return the same answer or job without doing the work twice.** Two calls with the same arguments get different keys.
+
+`start` returns a JSON job. The store gets it before `wait` starts. After that, even in a new process, only `wait` runs. It must change nothing. A `ToolError` from `wait` says the job failed. `Pause` asks to wait again later. Other errors end the run with `host` and leave the job open. Look for `reason: 'running'` in `pending`, with `job` if recorded. You can give `answers` for these calls, not `approve`.
+
+Only `signal` calls the optional `cancel(job)`, once per open job. A later run still asks `wait` what happened.
 
 ## Pause a run and go on later
 
@@ -150,9 +172,9 @@ return await sandbox.resume(state, { checkpoint, tools });
 
 **`resume` throws a `StateError` if it cannot go on, and then nothing of the script has run.** Its `reason` is `stale` if the run has gone on since, `engine` after an update of hemobyte, or `tools`, `limits`, `checkpoint` or `damaged`. The checkpoint stays good, also for a corrected script: `run(script, { input, tools, checkpoint })` repeats no write.
 
-**To move a run away from this process, abort the signal in `suspend`.** No tool starts from then on. The run waits for those that have started and ends as `paused`, unless the script ends without another call. Keep both values out of reach of users: a state is as sensitive as a checkpoint, and the engine trusts what it holds. [All rules](https://hemobyte.dev/docs/checkpoint/#go-on-in-the-middle-of-a-script)
+**To move a run away from this process, abort the signal in `suspend`.** No tool starts from then on. The run waits for `run` and `start`, not `idempotent` or `wait`, and ends as `paused` unless the script ends without another call. Keep both values out of reach of users: a state is as sensitive as a checkpoint, and the engine trusts what it holds. [All rules](https://hemobyte.dev/docs/checkpoint/#go-on-in-the-middle-of-a-script)
 
-**Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. If you only wait until a person agrees, `approve: true` does that without code of yours. Such a run also ends with `paused`, but `error.pending` lists the call, and the next run needs your decision. After a `Pause`, `error.pending` is empty.
+**Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. A `Pause` from `wait` leaves the job in `error.pending` as `running`. If you only wait until a person agrees, use `approve: true`. Such a run also ends with `paused`, but the next run needs your decision.
 
 ## See what a script uses before it runs
 
@@ -218,9 +240,9 @@ await sandbox.run(script, {
 });
 ```
 
-`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run**, and the script can catch the error. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. If the script did not await a call and its tool still runs at the end, `after` comes later, and nobody hears of its errors. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
+`before` runs before each call that a tool gets, and the tool waits for its promise. **If it throws a `ToolError`, the tool does not run.** The script can catch the error on a first call. On a retry with a key the run ends with `host` instead: the first request may have gone through. `after` gets the `value` or the `error` of the tool. The script does not wait for `after`, but the next call and the end of the run do. If the script did not await a call and its tool still runs at the end, `after` comes later, and nobody hears of its errors. Both get copies of the arguments. Neither runs for a call that only repeats its recorded answer, or for a write in a plan.
 
-Any other exception in a hook ends the run with the code `host`. The record stays right: after a failed `before` the call counts as not made, and after a failed `after` as made.
+Any other exception in a hook ends the run with the code `host`. A failed `before` leaves earlier requests open. A failed `after` does not lose the answer.
 
 If the run ends while `before` still waits, for example because time is up, the tool never runs. To wait longer than `timeoutMs` for a person, use `approve` or `plan`.
 
@@ -284,7 +306,7 @@ A cell that does not end well takes its waiting callbacks, promise reactions and
 
 A cell ends when all its tool calls are answered, so a call without `await` leaves a promise that the next cell can use. If time runs out while a cell only waits for calls that it does not need, `run` still resolves to its value unless a call still waits for room or approval.
 
-One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools`, `seed`, `store` and `suspend`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
+One cell runs at a time. `run` rejects while another one does. It takes the options of `sandbox.run` except `input`, `tools` and `seed`, and it rejects in the same way, with suggestions that know the names of earlier cells. `steps` and `maxCalls` count for each cell, `memoryBytes` for the session. Each session has a WebAssembly instance of its own, so call `close()` when you are done.
 
 **A corrected cell can reuse recorded writes.** Check for the record just as you would for a standalone script:
 
@@ -294,6 +316,24 @@ await session.run(corrected, { checkpoint: error.checkpoint });
 ```
 
 ### Save a session
+
+**For the same version**, take bytes between cells. Opening them runs no script. Use the same tool names in the same order. Limits can go down, not up. For 100 cells that each declared one number from the last, the snapshot took 2,092 bytes and 0.26 ms to save, 1.34 ms to open. Text took 22,968 bytes and 0.25 ms to save, 3.81 ms to replay (Node, medians of 25 runs).
+
+```js
+const state = session.snapshot();
+const later = sandbox.session({ tools: { search }, state });
+```
+
+**In a waiting cell**, use the bytes on the `paused` error instead. The original session goes on without that cell. In the new one, resume it, drop it with `later.drop()` or close the session before doing anything else.
+
+```js
+const later = sandbox.session({ tools, state: error.state });
+const value = await later.resume({ checkpoint: error.checkpoint, approve: ids });
+```
+
+Use [the same checkpoint rules as for a paused run](../docs/checkpoint.md#go-on-in-the-middle-of-a-script), including the latest record from `store` if you use one. Keep the bytes and the record where only the host can write.
+
+**For another version**, save text. This is not available after opening bytes or using `store`.
 
 ```js
 const saved = session.save();                                   // a string
@@ -431,9 +471,28 @@ Ask `vm.mayWait` **before** starting work. In a callback of `map`, for example, 
 
 **`pause: () => performance.now() > until`** asks for a pause, for example in a loop. When `vm.waiting` is `'pause'`, move the deadline and call `vm.goOn()` without an answer.
 
-Check `vm.waiting` after `eval`, `call`, `runJobs` and `goOn`. They return `undefined` when the script stands still. `goOn` returns the result of the script or call, or finishes just the interrupted job: call `runJobs` again for the rest. `vm.giveUp()` stops the script like `interrupt`, without running `finally`.
+Check `vm.waiting` after `eval`, `call`, `runJobs` and `goOn`. The operation that stops at a call or a pause returns `undefined`. `goOn` returns the result of the script or call, or finishes just the interrupted job: call `runJobs` again for the rest. `vm.giveUp()` stops the script like `interrupt`, without running `finally`.
 
-While the script stands still you can save it, collect garbage and keep using your `Ref`s, but not run script code. `eval`, `evalCell`, `get`, `set`, `call`, `construct`, `runJobs` and settling a promise throw until `goOn` or `giveUp`. `Vm.load` restores `waiting` and the steps left.
+While the script stands still you can save it and collect garbage. `eval`, `evalCell`, `get`, `set`, `call` and `construct` throw until `goOn` or `giveUp`. `Vm.load` restores `waiting` and the steps left.
+
+**While waiting for an answer, but not during a pause, you can settle deferreds and run jobs.** For example, a synchronous function can wait for a promise in its arguments:
+
+```js
+let pending;
+vm.global.set('twice', vm.hostFunction('twice', promise => {
+    if (!vm.mayWait) throw new TypeError('call twice directly');
+    pending = promise;
+    return vm.wait();
+}));
+vm.eval('twice((async () => { await null; return 21 })())');
+while (pending.outcome().state === 'pending' && vm.runJobs(1)) {}
+const answer = pending.outcome();
+pending.free();
+if (answer.state === 'fulfilled') vm.goOn(() => answer.value * 2);  // 42
+else vm.giveUp();
+```
+
+`runJobs` still returns whether more jobs wait. These jobs share the steps left and cannot pause or wait again. They can change what the waiting script sees. A stop also ends the waiting script if both belong to the same cell or neither belongs to a cell.
 
 **`save()` gives the whole VM as bytes, and `Vm.load` goes on with it**, also in another process with the same version of hemobyte. Name the `Ref`s that you want back. Your functions do not travel, so `functions` returns each of them by its name:
 
@@ -519,27 +578,35 @@ Do one thing at a time between cells: no other cell, save or trim during either 
 ```js
 async function trim(vm, store, keys) {
     const live = vm.reaches();
-    for (const { name, length, out } of vm.variables()) {
+    for (const { name, length, out, global } of vm.variables()) {
         if (out || length < 16384 || live === true || live.includes(name)) continue;
-        const value = vm.variable(name), key = crypto.randomUUID();
+        const value = vm.variable(name, global), key = crypto.randomUUID();
         await store.set(key, value);
-        if (vm.takeOut(name, value)) keys.set(name, key);
+        if (vm.takeOut(name, value, global)) keys.set((global ? 'g:' : 'l:') + name, key);
     }
 }
 async function start(vm, store, keys, source) {
     const live = vm.reaches(source);
     const needed = vm.variables().filter(v => v.out && (live === true || live.includes(v.name)));
-    const values = await Promise.all(needed.map(v => store.get(keys.get(v.name))));
-    needed.forEach(({ name }, i) => vm.putBack(name, values[i]));
+    const values = await Promise.all(needed.map(v => store.get(keys.get((v.global ? 'g:' : 'l:') + v.name))));
+    needed.forEach(({ name, global }, i) => vm.putBack(name, values[i], global));
     return vm.evalCell(source);
 }
 ```
 
-Only lexical strings can leave, not properties of `globalThis`. The forecast can miss dynamically generated code or modules loaded later. Reading or assigning a missing string throws `ReferenceError: 'pages' is not in memory. Name it in the script, so that it is loaded before the script starts.`
+`global: true` marks a writable, configurable own data property of `globalThis`. It keeps its place as an accessor while out. A lexical string can have the same name: store them separately, but restore both if `reaches` lists that name. The forecast can miss dynamically generated code or modules loaded later. Reading or assigning a missing string throws `ReferenceError: 'pages' is not in memory. Name it in the script, so that it is loaded before the script starts.`
 
 ## Names from browsers and Node
 
-`webGlobals: true` adds `queueMicrotask`, `atob`, `btoa`, `performance.now()` and `DOMException` without its old constants such as `ABORT_ERR`, for `Sandbox` and `Vm`. `performance.now()` follows the clock of the script, which stands still in a `Sandbox` between answers of tools. They are off by default, because they are not part of ECMAScript.
+`webGlobals: true` adds `structuredClone`, `queueMicrotask`, `atob`, `btoa`, `performance.now()` and `DOMException` without its old constants such as `ABORT_ERR`, for `Sandbox` and `Vm`. `performance.now()` follows the clock of the script, which stands still in a `Sandbox` between answers of tools. They are off by default, because they are not part of ECMAScript.
+
+`structuredClone` copies cycles and shared references. It does not share buffers or support `transfer`.
+
+`URL` and `URLSearchParams` share a live query, even across `save` and `load`. Host names must be ASCII. Use an `xn--` name for an international domain; the VM does not convert it for you. Paths, queries and fragments can contain Unicode.
+
+`TextEncoder` and `TextDecoder` handle UTF-8 only. With `stream: true`, a decoder keeps an incomplete character across calls, even across `save` and `load`.
+
+`crypto.randomUUID()` draws from the same sequence as `Math.random()`. Replaying a script from its checkpoint gives the same IDs. **These IDs are predictable. Never use them as secrets.** There is no `crypto.getRandomValues`.
 
 ## Languages, time zones and currencies
 
@@ -590,7 +657,7 @@ Your upload contains three modules, 13.0 MB together, or 3.5 MB [without Intl](#
 
 ## What is missing
 
-There is no `fetch`, `setTimeout`, `structuredClone`, `URL` or `Buffer`. Give the script a tool instead, or a function of the host in a `Vm`.
+There is no `fetch`, `setTimeout` or `Buffer`. Give the script a tool instead, or a function of the host in a `Vm`.
 
 ## Compared with quickjs-emscripten
 

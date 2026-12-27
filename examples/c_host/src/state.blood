@@ -7,7 +7,7 @@ namespace hbc
 /// number of each open call in the checkpoint and then the place of its ticket. `task` has the files that it can still import.
 /// `most` has the limits that the engine does not know, in the order of Head.lower.
 @derive(std.Json)
-priv struct Head { record: u64, sum: u64, shown: i64, tools: Vec<str>, calls: Vec<u32>, task: str, most: Vec<u64>, exact_integers: bool }
+struct Head { record: u64, sum: u64, shown: i64, tools: Vec<str>, calls: Vec<u32>, task: str, most: Vec<u64>, exact_integers: bool }
 
 /// Each limit is the lower one of the profile and the run's own.
 priv fn Head.lower(h: Head, move p: Profile) -> Profile {
@@ -19,6 +19,11 @@ priv fn Head.lower(h: Head, move p: Profile) -> Profile {
     l.data_nodes = std.num.min(l.data_nodes, own[2])
     l.data_bytes = std.num.min(l.data_bytes, own[3])
     l.data_depth = std.num.min(l.data_depth, own[4])
+    // A new cell starts with the session's budget, not the new host's.
+    if own.len() == 12 {
+        l.steps = std.num.min(l.steps, own[7])
+        p.source_bytes = std.num.min(p.source_bytes, own[8])
+    }
     p.options.limits = move l
     p.json_bytes = std.num.min(p.json_bytes, own[5])
     p.checkpoint_bytes = std.num.min(p.checkpoint_bytes, own[6])
@@ -53,7 +58,12 @@ struct Refusal { reason: str, text: str }
 }
 
 priv fn Session.state(mut s: Session, c: Config) -> Result<Vec<u8>, SaveStatus> needs { Desk } {
-    if s.record.is_empty() || !s.book.is_empty() || c.plan { return .Err(.Invalid) }
+    if c.plan { return .Err(.Invalid) }
+    if !s.book.is_empty() && !s.book[0].idle.is_empty() {
+        let head = s.head(c, 0, 0)
+        return head.pack(mut s.book[0].idle[0])
+    }
+    if s.record.is_empty() { return .Err(.Invalid) }
     let paused = s.active.is_none()
     let .Some(task) = if paused { s.asleep.take() } else { s.active.take() } else { return .Err(.Ended) }
     let result = s.write_state(c, mut task)
@@ -82,11 +92,24 @@ priv fn Session.write_state(mut s: Session, c: Config, mut task: hb.AgentRun) ->
     let text = s.log_text(c)
     if r.log.lost { return .Err(.TooLarge) }
     let (record, sum) = r.log.sum(text)
+    let head = s.head(c, record, sum)
+    for o in open { head.calls.push(o.entry); head.calls.push(o.ticket.place()) }
+    head.pack(mut task)
+}
+
+priv fn Session.head(s: Session, c: Config, record: u64, sum: u64) -> Head {
     let p = c.policy
     let most: Vec<u64> = [p.max_calls, p.pending_calls, p.data_nodes, p.data_bytes, p.data_depth, c.json_bytes, c.log_bytes]
+    if !s.book.is_empty() {
+        let b = s.book[0]
+        most.push(p.steps); most.push(b.source_bytes); most.push(b.cells.to_u64()); most.push(b.seed); most.push(b.room)
+    }
     let head = Head { record, sum, shown: s.context.epoch_ms, tools: [], calls: [], task: c.files.manifest(), most, exact_integers: c.data.exact_integers }
     for tool in c.tools { head.tools.push(tool.name.clone()) }
-    for o in open { head.calls.push(o.entry); head.calls.push(o.ticket.place()) }
+    move head
+}
+
+priv fn Head.pack(head: Head, mut task: hb.AgentRun) -> Result<Vec<u8>, SaveStatus> {
     let vm = task.save() catch { hb.SaveError.Ended => return .Err(.Ended), hb.SaveError.HostState => return .Err(.Unportable), hb.SaveError.Engine => return .Err(.Unrepeatable) }
     let json = std.json.encode(head)
     let out = std.bytes.Bytes.with_capacity(FRAME + json.len() + vm.len())
@@ -157,35 +180,74 @@ priv const OTHER_ENGINE: str = "another version of hemobyte saved this state. St
     match move try read_head(state) { .Ok(h) => h.lower(profile.clone()), .Err(_) => profile.clone() }
 }
 
+priv fn Session.refuse(mut s: Session, move error: Refusal) {
+    let Refusal { reason, text } = move error
+    s.record.clear()
+    s.finish(if reason == "decisions" { failure("checkpoint", text) } else { Message { kind: .Failed, name: "state", data: "{\"reason\":${std.json.encode(reason)},\"message\":${std.json.encode(text)}}" } })
+}
+
 priv fn Session.resume(c: Config, watch: Watch, head: Result<Head, Refusal>, state: [u8], context: RunContext) -> Session needs { Desk } {
-    let s = Session { context, json_bytes: c.json_bytes, record: one(Record.new(c, context)) }
-    s.wake(c, head, state) catch {
-        Refusal { reason, text } => {
-            s.record.clear()
-            s.finish(if reason == "decisions" { failure("checkpoint", text) } else { Message { kind: .Failed, name: "state", data: "{\"reason\":${std.json.encode(reason)},\"message\":${std.json.encode(text)}}" } })
-            return move s
+    let s = Session { context, json_bytes: c.json_bytes }
+    match head {
+        .Err(e) => s.refuse(e.clone())
+        .Ok(h) => {
+            let task = h.load(c, state) catch { e => { s.refuse(move e); return move s } }
+            s.go(c, watch, h, move task)
         }
     }
-    if s.record[0].unknown() is .Some(message) { s.active = .None; s.finish(move message); return move s }
-    // Whoever reads the store from now on finds that the run has gone on.
-    s.record[0].log.open(context)
-    s.follow(c, watch)
-    s.deliver(c, finish_once)
     move s
 }
 
-priv fn Session.wake(mut s: Session, c: Config, head: Result<Head, Refusal>, state: [u8]) needs { Desk } fails { Refusal } {
-    let h = match head { .Ok(h) => h.clone(), .Err(Refusal { reason, text }) => fail Refusal { reason: reason.clone(), text: text.clone() } }
+/// The first event is Closed between cells, Waiting for a cell that needs hb_resume_cell, or Failed on refusal.
+@export("hb_resume_session") pub fn resume_session(state: [u8], tools: [u8], profile: Profile) -> u64 {
+    let head = try read_head(state)
+    let p = profile.checked() ?? return 0
+    if head is .Ok(h) { p = h.lower(move p) }
+    let c = Config.new(taskmap.Task.single([], CELL, "default"), tools, p) ?? return 0
+    c.session = true
+    let s = Session { json_bytes: c.json_bytes }
+    match move head {
+        .Err(e) => s.refuse(move e)
+        .Ok(h) => match move try h.load(c, state) {
+            .Err(e) => s.refuse(move e)
+            .Ok(task) => {
+                let b = Book { idle: [], data: c.data, source_bytes: p.source_bytes, cells: h.most[9].to_u32(), seed: h.most[10],
+                    room: std.num.min(c.log_bytes, h.most[11]), refusal: .Some(.Unrepeatable), budget: Budget { steps: c.policy.steps, calls: c.policy.max_calls } }
+                if task.state() is .Waiting(_) {
+                    s.asleep = .Some(move task)
+                    b.waiting.push(move h)
+                    s.messages.push_back(Message { kind: .Waiting, data: "" })
+                } else { b.idle.push(move task) }
+                s.book.push(move b)
+            }
+        }
+    }
+    register(.Single(move c), move s)
+}
+
+/// Give the waiting cell its checkpoint and decisions. No cell can start until this or hb_cancel.
+@export("hb_resume_cell") pub fn resume_cell(session: u64, context: RunContext) -> bool {
+    if !valid_epoch(context.epoch_ms) { return false }
+    provide { std.Unsafe } { provide { Callbacks } { lend(session) { mut run, mut watch =>
+        let .Single(c) = run.owner else { return false }
+        if run.session.book.is_empty() || run.session.book[0].waiting.is_empty() { return false }
+        let .Some(own) = bind_attempt(context.attempt) else { return false }
+        Watch.close(std.mem.replace(mut watch, move own))
+        let h = run.session.book[0].waiting.pop() catch { _ => return false }
+        let task = run.session.asleep.take() ?? return false
+        run.session.messages.clear()
+        run.session.context = context
+        run.session.go(c, watch, h, move task)
+        true
+    } ?? false } }
+}
+
+priv fn Head.load(h: Head, c: Config, state: [u8]) -> hb.AgentRun fails { Refusal } {
+    if (h.most.len() == 12) != c.session { fail Refusal { reason: "damaged", text: "this state belongs to a different kind of run" } }
     let given: Vec<str> = []
     for tool in c.tools { given.push(tool.name.clone()) }
     if given != h.tools { fail Refusal { reason: "tools", text: "the run has the tools ${h.tools}, in this order" } }
     if c.plan { fail Refusal { reason: "tools", text: "a plan runs from the top" } }
-    let checkpoint = Desk.text(s.context.checkpoint, s.context.checkpoint_len)
-    if !checkpoint.is_empty() && !checkpoint.ends_with("\n") { checkpoint.push("\n") }
-    let bytes = std.bytes.of_str(checkpoint)
-    let same = bytes.len() >= h.record && std.hash.xxh64(bytes[0..h.record], 0) == h.sum
-    if !same { fail Refusal { reason: "checkpoint", text: "the state was not saved with this checkpoint" } }
-    if bytes.len() > h.record { fail Refusal { reason: "stale", text: "the run has gone on since this state was saved. Start a run from its checkpoint without the state" } }
     let limits = c.limits(true) ?? fail Refusal { reason: "limits", text: "the task needs more than these limits" }
     let from = 8 + std.bytes.load_u32_le(state, 4).to_u64()
     let task = hb.AgentRun.load(state[from..state.len() - 8], limits, c.policy.max_calls.to_u32()) catch {
@@ -193,6 +255,31 @@ priv fn Session.wake(mut s: Session, c: Config, head: Result<Head, Refusal>, sta
         hb.LoadError.Limits => fail Refusal { reason: "limits", text: "the run has used up these limits, or it needs more memory, or Intl, than they allow" }
         hb.LoadError.Damaged => fail Refusal { reason: "damaged", text: "the state is damaged" }
     }
+    if task.is_session() != c.session { fail Refusal { reason: "damaged", text: "the state is damaged" } }
+    move task
+}
+
+priv fn Session.go(mut s: Session, c: Config, watch: Watch, h: Head, move task: hb.AgentRun) needs { Desk } {
+    s.record = one(Record.new(c, s.context))
+    s.wake(c, h, task) catch { e => { s.refuse(move e) } }
+    if !s.record.is_empty() && s.record[0].unknown() is .Some(message) { s.finish(move message) }
+    if !s.messages.is_empty() {
+        if !s.book.is_empty() { s.asleep = .Some(move task); s.end_pause() }
+        return
+    }
+    s.active = .Some(move task)
+    s.record[0].log.open(s.context)
+    s.follow(c, watch)
+    s.deliver(c, finish_once)
+}
+
+priv fn Session.wake(mut s: Session, c: Config, h: Head, task: hb.AgentRun) needs { Desk } fails { Refusal } {
+    let checkpoint = Desk.text(s.context.checkpoint, s.context.checkpoint_len)
+    if !checkpoint.is_empty() && !checkpoint.ends_with("\n") { checkpoint.push("\n") }
+    let bytes = std.bytes.of_str(checkpoint)
+    let same = bytes.len() >= h.record && std.hash.xxh64(bytes[0..h.record], 0) == h.sum
+    if !same { fail Refusal { reason: "checkpoint", text: "the state was not saved with this checkpoint" } }
+    if bytes.len() > h.record { fail Refusal { reason: "stale", text: "the run has gone on since this state was saved. Start a run from its checkpoint without the state" } }
     let open: Vec<Open> = []
     for i in 0..h.calls.len() / 2 {
         let ticket = task.ticket_at(h.calls[2 * i + 1]) ?? fail Refusal { reason: "damaged", text: "the state is damaged" }
@@ -205,5 +292,4 @@ priv fn Session.wake(mut s: Session, c: Config, head: Result<Head, Refusal>, sta
     s.context.seed = s.record[0].log.seed
     s.record[0].now = std.num.max(s.context.epoch_ms, h.shown)
     s.context.epoch_ms = h.shown
-    s.active = .Some(move task)
 }

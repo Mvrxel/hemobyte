@@ -2,7 +2,7 @@
 namespace hbc
 
 /// `call` is a number from the host, or 0 for a call that it gets from hb_next. `entry` is its number in the log.
-struct Pending { ticket: hb.HostTicket, tool: u32, args: str, call: u32 = 0, entry: u32 = 0 }
+struct Pending { ticket: hb.HostTicket, tool: u32, args: str, call: u32 = 0, entry: u32 = 0, read: bool = false }
 /// hb_next counts its calls from 1. The host's own numbers start here.
 const FIRST_OWN_CALL: u64 = 0x8000_0000
 service Outbox { fn swap_record(mut record: Vec<Record>) }
@@ -38,7 +38,7 @@ layer Capture(config: Config, context: RunContext, watch: Watch): hb.Host, Outbo
     }
 }
 
-struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0, entry: u32 = 0, repair: Option<std.Box<Repair>> = .None }
+struct Message { kind: Kind, name: str = "", data: str, ticket: Option<hb.HostTicket> = .None, line: u32 = 0, column: u32 = 0, entry: u32 = 0, read: bool = false, repair: Option<std.Box<Repair>> = .None }
 /// `rules` has what the host says about each tool. `asks` is set if a call can wait for a person, and `plan` if no write goes out.
 /// `vm` is for a VM of hb_vm_new, which has no run and no record.
 struct Config { files: taskmap.Task, tools: Vec<hb.AgentTool>, rules: Vec<u8> = [], asks: bool = false, plan: bool = false, policy: taskmap.RunPolicy
@@ -80,7 +80,7 @@ fn Config.new(move files: taskmap.Task, grants: [u8], profile: Profile) -> Optio
         let fields = n.fields()
         while fields.next(n) is .Some(f) {
             if f.key_eq("name") { continue }
-            let bit = if f.key_eq("read") { READ } else if f.key_eq("approve") { APPROVE } else if f.key_eq("plain") { PLAIN } else if f.key_eq("ask") { ASK } else if f.key_eq("plan") { PLAN } else { return .None }
+            let bit = if f.key_eq("read") { READ } else if f.key_eq("approve") { APPROVE } else if f.key_eq("plain") { PLAIN } else if f.key_eq("ask") { ASK } else if f.key_eq("plan") { PLAN } else if f.key_eq("keyed") { KEYED } else { return .None }
             if f.value.as_bool()? { rule = rule | bit }
         }
         tools.push(n.get("name")?.as_str()?)
@@ -88,7 +88,8 @@ fn Config.new(move files: taskmap.Task, grants: [u8], profile: Profile) -> Optio
     }
     let c = Config.with_tools(move files, move tools, profile)?
     for rule in rules {
-        if rule & (APPROVE | ASK | PLAN) != 0 { c.asks = true }
+        if rule & KEYED != 0 && rule & READ != 0 { return .None }
+        if rule & (APPROVE | ASK | PLAN | KEYED) != 0 { c.asks = true }
         if rule & PLAN != 0 { c.plan = true }
     }
     c.rules = move rules
@@ -178,9 +179,8 @@ fn Session.follow(mut s: Session, c: Config, watch: Watch) needs { Desk } {
             // Whoever repeats a cell knows how it ended.
             .Pause | .Differ if s.record[0].exact => { s.active = .Some(move task); return }
             .Pause => {
-                if !s.book.is_empty() { task.abort() }
                 s.finish(s.record[0].paused(c))
-                if s.book.is_empty() { s.asleep = .Some(move task) } else { s.keep(move task) }
+                s.asleep = .Some(move task)
             }
             .Differ => { task.abort(); s.finish(s.record[0].different()); s.keep(move task) }
             .Release => {
@@ -316,9 +316,16 @@ fn Session.unsend(mut s: Session, c: Config, call: u32) -> bool needs { Desk } {
     true
 }
 
+fn Session.job(mut s: Session, c: Config, call: u32, json: [u8]) -> bool needs { Desk } {
+    let .Some(open) = s.open_call(call) else { return false }
+    if json.len > c.json_bytes { return false }
+    s.record[0].job(c, s.context, open.entry, json)
+}
+
 fn readable(kind: AnswerKind, data: [u8]) -> bool { kind is .Fail || (try std.json.Doc.parse_bytes(data)).is_ok() }
 
 fn Session.cancel(mut s: Session) -> bool {
+    if !s.book.is_empty() && s.asleep.is_some() { s.end_pause(); return true }
     let .Some(task) = s.active.take() else { return false }
     if task.state() is .Done(_) { s.finish(failure("cancelled")); return true }
     task.abort()
@@ -366,7 +373,7 @@ fn Session.idle(s: Session) -> Vec<u32> {
 // Completion drops the calls that were not pulled. The record still takes the answers to the others.
 fn Session.finish(mut s: Session, move message: Message) {
     if !s.record.is_empty() && !s.record[0].follows_calls() { for call in s.idle() { s.record[0].log.mark(.Queued, call) } }
-    if !s.book.is_empty() { s.close_page(message) }
+    if !s.book.is_empty() && !s.record.is_empty() { s.close_page(message) }
     s.messages.clear()
     // A cancelled cell can already have its value, but not have sent or asked about every call.
     let incomplete = !s.book.is_empty() && message.kind is .Done && (!s.record[0].held.is_empty() || s.record[0].waiting != 0)
@@ -417,7 +424,7 @@ priv fn Session.enqueue(mut s: Session, c: Config) {
         let args = std.mem.take(mut s.record[0].queue[i].args)
         let item = s.record[0].queue[i]
         if item.call != 0 { s.own.insert(item.call, Open { ticket: item.ticket, entry: item.entry }); continue }
-        s.messages.push_back(Message { kind: .Call, name: c.tools[item.tool.to_u64()].name.clone(), data: move args, ticket: .Some(item.ticket), entry: item.entry })
+        s.messages.push_back(Message { kind: .Call, name: c.tools[item.tool.to_u64()].name.clone(), data: move args, ticket: .Some(item.ticket), entry: item.entry, read: item.read })
     }
     s.record[0].queue.clear()   // Keeps its room for the next calls.
 }

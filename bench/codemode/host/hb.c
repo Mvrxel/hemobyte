@@ -23,8 +23,8 @@ static void check(bool ok, const char *what) {
 }
 
 // Every call comes here first. A synchronous tool returns its value, and the others go through hb_next.
-static hbc_Answer at_once(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len) {
-    (void)host;
+static hbc_Answer at_once(uint8_t *host, uint32_t tool, const uint8_t *args, size_t len, bool read) {
+    (void)host, (void)read;
     if (!served->tools[tool].sync) return (hbc_Answer){.kind = hbc_AnswerKind_Later};
     bool reject;
     Text reply = host_sync(tool, (Text){(const char *)args + 1, len - 2}, &reject);     // The one argument of the list.
