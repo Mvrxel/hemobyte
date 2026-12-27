@@ -1006,7 +1006,7 @@ priv fn Vm.array_sort(mut vm: Vm, o: Value, len: u64, cmp: Value, copy: bool) ->
     }
     let order: Vec<u64> = []
     if direct && ints { sort_ints(mut values) }
-    else if !direct || !vm.sort_strings(mut values)? { order = vm.sort_order(values, cmp)? }
+    else if !direct || !vm.sort_strings(mut values)? { order = vm.sort_order(.Values(values), cmp)? }
     if direct { vm.poll()? }
     for i in 0..len {
         vm.poll_chunk(i)?
@@ -1023,31 +1023,46 @@ fn Vm.sorts_at_once(vm: Vm, n: u64) -> bool { n <= 100_000 || !vm.limits.interru
 /// The units that such a sort of n elements counts as.
 fn sort_units(n: u64) -> u64 { n * (64 - n.leading_zeros()) }
 
-/// Stable permutation of the snapshot. Indices keep each value paired with its lazy text key, or its original
-/// bits for typed arrays. Neither a conversion nor a comparator can change the snapshot.
-fn Vm.sort_order(mut vm: Vm, values: [Value], cmp: Value) -> Vec<u64> needs { hb.Host } fails { Stop } {
-    let n = values.len()
+/// Keep just one snapshot. Numbers in a typed array can be decoded without allocating, so keep their
+/// original bits (including NaN payloads). BigInts, like ordinary array elements, are already boxed.
+@derive(Copy)
+enum SortInput { Values([Value]), Numbers(ViewKind, [u64]) }
+
+/// Stable permutation of the snapshot. Neither a conversion nor a comparator can change it.
+fn Vm.sort_order(mut vm: Vm, input: SortInput, cmp: Value) -> Vec<u64> needs { hb.Host } fails { Stop } {
+    let n = match input { .Values(v) => v.len(), .Numbers(_, bits) => bits.len() }
     let f = vm.callback(cmp)
     if cmp == UNDEF { vm.charge(n * 8)? }
     let keys: Vec<Value> = if cmp == UNDEF { Vec.filled(n, HOLE) } else { [] }
     let order: Vec<u64> = Vec.with_capacity(n)
-    for i in 0..n { order.push(i) }
+    for i in 0..n {
+        vm.poll_chunk(i)?
+        order.push(i)
+    }
     let comparisons = 0u64
     order.sort_by { a, b =>
         comparisons += 1
         vm.poll_chunk(comparisons)?
-        if cmp != UNDEF { vm.sort_compare(f, values[a], values[b])? } else {
-            for i in [a, b] {
-                if keys[i] == HOLE {
-                    let s = vm.to_string(values[i])?
-                    vm.root(s)
-                    keys[i] = s
+        match input {
+            .Values(values) if cmp == UNDEF => {
+                for i in [a, b] {
+                    if keys[i] == HOLE {
+                        let s = vm.to_string(values[i])?
+                        vm.root(s)
+                        keys[i] = s
+                    }
                 }
+                vm.pay_compare(keys[a], keys[b], false)?
+                let _ = vm.heap.look(keys[a])
+                let _ = vm.heap.look(keys[b])
+                vm.heap.text_order(keys[a], keys[b]).cmp(0)
             }
-            vm.pay_compare(keys[a], keys[b], false)?
-            let _ = vm.heap.look(keys[a])
-            let _ = vm.heap.look(keys[b])
-            vm.heap.text_order(keys[a], keys[b]).cmp(0)
+            .Values(values) => vm.sort_compare(f, values[a], values[b])?
+            .Numbers(kind, bits) => {
+                let x = vm.heap.element_value(kind, bits[a]) catch { _ => fail vm.full() }
+                let y = vm.heap.element_value(kind, bits[b]) catch { _ => fail vm.full() }
+                vm.sort_compare(f, x, y)?
+            }
         }
     }?
     order

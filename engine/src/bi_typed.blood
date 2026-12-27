@@ -481,7 +481,9 @@ priv fn Vm.typed_sort(mut vm: Vm, c: Call, kind: ViewKind, len: u64, copy: bool)
     vm.root(out)
     let src = vm.typed_range(c.this)?
     vm.charge(len * 16)?
-    let sorted: Vec<u64> = Vec.with_capacity(len)
+    let boxed = cmp != UNDEF && kind.typed_big()
+    let sorted: Vec<u64> = if boxed { [] } else { Vec.with_capacity(len) }
+    let bigs: Vec<Value> = if boxed { Vec.with_capacity(len) } else { [] }
     let order: Vec<u64> = []
     if cmp == UNDEF {
         // NaNs go last, as they are: a sort need not canonicalize their payloads.
@@ -508,27 +510,27 @@ priv fn Vm.typed_sort(mut vm: Vm, c: Call, kind: ViewKind, len: u64, copy: bool)
         for i in 0..n { sorted[i] = kind.sort_key(sorted[i], true) }
         sorted.append_copy(nans)
     } else {
-        // Keep raw encodings alongside JS values, for the same reason.
-        vm.charge(len * 8)?
-        let elements: Vec<Value> = Vec.with_capacity(len)
+        // Only BigInts need heap entries. Make them once, not on every comparison.
         for i in 0..len {
             vm.poll_chunk(i)?
             let bits = vm.heap.buffers[src.buffer].read_bits(src.from + i * kind.width(), kind, true)?
-            let value = vm.heap.element_value(kind, bits) catch { _ => fail vm.full() }
-            if value.is_big() { vm.root(value) }
-            elements.push(value)
-            sorted.push(bits)
+            if boxed {
+                let value = vm.heap.element_value(kind, bits) catch { _ => fail vm.full() }
+                vm.root(value)
+                bigs.push(value)
+            } else { sorted.push(bits) }
         }
         // As in array_sort.
         vm.depth += 1u32
         defer { vm.depth -= 1u32 }
-        order = vm.sort_order(elements, cmp)?
+        order = vm.sort_order(if boxed { .Values(bigs) } else { .Numbers(kind, sorted) }, cmp)?
     }
     if vm.heap.view_range(out) is .Some(r) {
         for i in 0..std.num.min(len, r.len) {
             vm.poll_chunk(i)?
             let j = if order.is_empty() { i } else { order[i] }
-            vm.heap.write_bits(kind, r.buffer, r.from + i * kind.width(), true, sorted[j])?
+            let bits = if boxed { vm.heap.big_bits(bigs[j]) } else { sorted[j] }
+            vm.heap.write_bits(kind, r.buffer, r.from + i * kind.width(), true, bits)?
         }
     }
     out

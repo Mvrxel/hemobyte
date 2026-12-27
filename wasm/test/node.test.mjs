@@ -10,6 +10,17 @@ import { fails, same } from './check.mjs';
 
 for (const [name, run] of Object.entries(cases(hemobyte))) test(name, run);
 
+test('URI widening and expansion fit the default memory limit', async () => {
+    const box = new hemobyte.Sandbox();
+    assert.equal(await box.run("return decodeURI('%E2%82%AC'.padStart(8388617,'x')).length"), 8_388_609);
+    assert.equal(await box.run("return escape('中'.repeat(3000000)).length"), 18_000_000);
+});
+
+test('typed comparator sort fits the default memory limit', async () => {
+    const box = new hemobyte.Sandbox();
+    assert.equal(await box.run('return new Uint8Array(1350000).sort((a,b)=>a-b).length'), 1_350_000);
+});
+
 function modules(calls) {
     const read = name => new WebAssembly.Module(readFileSync(new URL(import.meta.resolve(`hemobyte/${name}.wasm`))));
     const late = name => () => { calls.push(name); return read(name) };
