@@ -41,6 +41,9 @@ const BIG_INPUT_DIGITS: u64 = 315653  // ceil(1048576 * log10(2))
 priv const BIG_WIRE_ERROR: str = "BigInt exceeds the host limit of 1048576 bits; send it as a string"
 /// Arithmetic and runtime conversions. A final carry can still make a result one longer.
 pub const BIG_MAX_LIMBS: u64 = 65536
+/// Up to this many operations on words, an operation leaves it to the loop around it to ask the host whether to stop. They take
+/// about 4 us, or 50 us for a division in WebAssembly. Heap.long_step cannot ask and gives longer ones to Vm.big_arithmetic.
+priv const BIG_POLL: u64 = 4096
 
 priv fn big_fit(limbs: u64) fails { BigError } {
     if limbs > BIG_MAX_LIMBS { fail BigError.TooLarge }
@@ -460,9 +463,11 @@ pub fn big_mul(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt 
 }
 
 priv fn product(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> Long fails { BigError } {
-    let words = big_limbs(a) + big_limbs(b)
-    big_fit(words)?
-    if words < 40 && big_buffer(words * 8) <= room { return Long { number: a.mul(b), bytes: big_buffer(big_bytes(a) + big_bytes(b)) } }
+    let (x, y) = (big_bytes(a), big_bytes(b))
+    // The sign takes at most one more word in each.
+    if (x + y) / 8 + 2 > BIG_MAX_LIMBS { big_fit(big_limbs(a) + big_limbs(b))? }
+    // Below 20 words std.bigint multiplies word by word, without scratch.
+    if std.num.min(x, y) < 160 && x / 8 * (y / 8) < BIG_POLL && big_buffer(x + y) <= room { return Long { number: a.mul(b), bytes: big_buffer(x + y) } }
     multiply(a, b, cancelled, room)?
 }
 
@@ -505,10 +510,10 @@ priv fn join_product(move a: Long, b: std.bigint.BigInt, shift: u64, room: u64) 
 /// Continue std.bigint's Karatsuba split above the largest single-call product. Keep the same
 /// operand for squares so the leaves can use the cheaper squaring routine too.
 priv fn multiply(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> Long fails { BigError } {
-    if cancelled() { fail BigError.Interrupted }
     if a.bit_len() < b.bit_len() { return multiply(b, a, cancelled, room)? }
     if b.is_zero() { return Long.empty() }
     let (x, y) = (big_bytes(a), big_bytes(b))
+    if x / 8 * (y / 8) >= BIG_POLL && cancelled() { fail BigError.Interrupted }
     if a.bit_len() <= 98304 || x / 8 * (y / 8) <= 196608 {
         // std.bigint writes directly to x+y. Each non-stack Karatsuba level
         // keeps two half sums (one for squares) and their double-width product.
@@ -668,7 +673,7 @@ priv fn power(base: std.bigint.BigInt, exp: std.bigint.BigInt, room: u64, cancel
             let negative = base.is_neg() && odd
             big_fit((bits + (if negative { 64 } else { 65 })) / 64)?
             let _ = remaining(room, big_buffer((bits / 64 + 1) * 8))?
-            if bits >= 8192 && cancelled() { fail BigError.Interrupted }
+            if bits >= BIG_POLL * 64 && cancelled() { fail BigError.Interrupted }
             return Long.fixed(std.bigint.BigInt.from_i64(if negative { -1i64 } else { 1i64 }).shl(bits))
         }
     }
@@ -748,9 +753,9 @@ pub fn big_xor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt 
 /// One output buffer. Signed bit operations form two's complement a word at a
 /// time, not in separate copies of the inputs. A negative result has a sign word.
 priv fn basic(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: u64) -> Long fails { BigError } {
-    big_fit(std.num.max(big_limbs(x), big_limbs(y)))?
     let (a, b) = (big_bytes(x), big_bytes(y))
     let cap = std.num.max(a, b)
+    if cap / 8 >= BIG_MAX_LIMBS { big_fit(std.num.max(big_limbs(x), big_limbs(y)))? }
     let (p, q) = (x.is_neg(), y.is_neg())
     if op == .And && (!p && a <= 8 || !q && b <= 8) {
         return Long.fixed(std.bigint.BigInt.from_u64(x.to_u64_wrapping() & y.to_u64_wrapping()))
@@ -851,7 +856,7 @@ fn big_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt) -> std.bigint.B
 }
 priv fn checked_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> Long fails { BigError } {
     let bytes = std.num.max(big_bytes(x), big_bytes(y))
-    if bytes >= 1024 && cancelled() { fail BigError.Interrupted }
+    if bytes >= BIG_POLL * 8 && cancelled() { fail BigError.Interrupted }
     match op {
         .Mul => product(x, y, room, cancelled)?
         .Div | .Rem => divide(x, y, op, room, cancelled)?
@@ -862,7 +867,7 @@ priv fn checked_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: 
                 else if (op == .Shl) == y.is_neg() { big_bytes(x).saturating_sub(bits / 64 * 8) + (if x.is_neg() { 8u64 } else { 0u64 }) }
                 else if !x.is_zero() && bits <= BIG_MAX_LIMBS * 64 { (x.bit_len() + bits + 63) / 64 * 8 }
                 else { 0u64 }
-            if keep >= 1024 && bytes < 1024 && cancelled() { fail BigError.Interrupted }
+            if keep >= BIG_POLL * 8 && bytes < BIG_POLL * 8 && cancelled() { fail BigError.Interrupted }
             let _ = remaining(room, big_buffer(keep))?
             let r = big_shift(x, y, op == .Shl)?
             let capacity = if bits != 0 && (op == .Shl) == y.is_neg() { std.num.max(big_bytes(r), big_bytes(x).saturating_sub(bits / 64 * 8)) } else { keep }
