@@ -4,15 +4,15 @@ import { fails, same, sleep } from './check.mjs';
 const EARLY = Date.UTC(2026, 0, 5);
 
 /** Runs with fixed tools. `run` returns how the script ended and rejects only for a mistake of the host. */
-const runs = ({ Sandbox, ScriptError }) => ({ tools, ...limits }) => {
-    const box = new Sandbox(limits);
+const runs = ({ Sandbox, ScriptError }) => settings => {
+    const box = new Sandbox(settings);
     return { box, run: async (script, options) => {
         try {
-            return { status: 'done', value: await box.run(script, { tools, ...options }), pending: [] };
+            return await box.run(script, options);
         } catch (error) {
             if (!(error instanceof ScriptError)) throw error;
             const { checkpoint, pending } = error;
-            return { status: error.code === 'paused' ? 'paused' : 'failed', error, checkpoint, pending };
+            return { status: 'failed', error, checkpoint, pending };
         }
     } };
 };
@@ -22,15 +22,15 @@ function bank(createRuntime, { refund, ...options } = {}) {
     const paid = [], reads = [];
     const pay = ({ id, amount, ...rest }) => (paid.push({ id, amount, ...rest }), { receipt: paid.length });
     const tools = {
-        listTickets: { read: true, run: project => (reads.push(project), [{ id: 17, cents: 500 }, { id: 18, cents: 250 }]) },
-        refund: { run: refund ? (...args) => refund(pay, ...args) : pay },
-        payOut: { approve: true, run: pay },
+        listTickets: { read: project => (reads.push(project), [{ id: 17, cents: 500 }, { id: 18, cents: 250 }]) },
+        refund: { write: refund ? (...args) => refund(pay, ...args) : pay },
+        payOut: { approve: true, write: pay },
     };
     return { paid, reads, runtime: createRuntime({ tools, ...options }) };
 }
 
 export function checkpointCases(hemobyte) {
-    const { Sandbox, ScriptError, ToolError } = hemobyte, createRuntime = runs(hemobyte);
+    const { Sandbox, ScriptError, ToolError, core, modules } = hemobyte, createRuntime = runs(hemobyte);
     return {
     async 'a crash at every line leaves one effect per call, from the top, after a repair or from state'() {
         const script = 'return [await pay(7), await pay(7)]';
@@ -45,7 +45,7 @@ export function checkpointCases(hemobyte) {
                     if (!bank.has(key)) bank.set(key, bank.size + 1);
                     return bank.get(key);
                 };
-                const pay = kind === 'run' ? { run: n => send(attempts.length, n) }
+                const pay = kind === 'run' ? { write: n => send(attempts.length, n) }
                     : kind === 'idempotent' ? { idempotent: send }
                     : { start: (key, n) => ({ id: send(key, n) }), wait: job => {
                         same(record.includes(`"job":{"id":${job.id}}`), true);
@@ -61,7 +61,7 @@ export function checkpointCases(hemobyte) {
                 };
                 let state;
                 if (route === 'resume') {
-                    const first = await box.run(script, { tools: { pay: { ...pay, approve: true } } }).catch(e => e);
+                    const first = await box.run(script, { tools: { pay: { ...pay, approve: true } } });
                     state = first.state;
                     record = first.checkpoint;
                     lines = 1;
@@ -72,7 +72,7 @@ export function checkpointCases(hemobyte) {
                 const open = next.pending(record);
                 if (state && cut === 1) {
                     options.approve = open.map(p => p.id);
-                    same(await next.resume(state, options), [1, 2]);
+                    same((await next.resume(state, options)).value, [1, 2]);
                 } else {
                     if (state) await fails(next.resume(state, options), { reason: 'stale' });
                     if (open[0]?.reason === 'unknown') {
@@ -81,7 +81,7 @@ export function checkpointCases(hemobyte) {
                         if (bank.size) options.answers = { [open[0].id]: { value: bank.size } };
                         else options.approve = [open[0].id];
                     }
-                    same(await next.run((route === 'repair' ? 'const fixed = true; ' : '') + script, options), [1, 2], `${kind} ${route} ${cut}`);
+                    same((await next.run((route === 'repair' ? 'const fixed = true; ' : '') + script, options)).value, [1, 2], `${kind} ${route} ${cut}`);
                 }
                 same(bank.size, 2);
                 if (kind === 'run') same(attempts.length, 2);
@@ -107,14 +107,14 @@ export function checkpointCases(hemobyte) {
         for (let i = 0; i < 2; i++) {
             suspend = new AbortController();
             const options = { tools, suspend: suspend.signal };
-            e = await (i ? box.resume(e.state, { ...options, checkpoint: e.checkpoint }) : box.run(script, options)).catch(e => e);
-            same([e.code, e.pending[0].reason], ['paused', 'running']);
+            e = await (i ? box.resume(e.state, { ...options, checkpoint: e.checkpoint }) : box.run(script, options));
+            same([e.status, e.pending[0].reason], ['paused', 'running']);
         }
         suspend = null;
-        const omitted = await box.run('await find(); throw 1', { tools: { ...tools, find: { run: () => 0, read: true } }, checkpoint: e.checkpoint }).catch(e => e);
+        const omitted = await box.run('await find(); throw 1', { tools: { ...tools, find: { read: () => 0 } }, checkpoint: e.checkpoint }).catch(e => e);
         same(omitted.pending, e.pending);
         await fails(box.run(script, { tools: { pay: () => 42 }, checkpoint: e.checkpoint }), { code: 'tool_answer' });
-        same(await box.run(script, { tools, checkpoint: omitted.checkpoint }), 7);
+        same((await box.run(script, { tools, checkpoint: omitted.checkpoint })).value, 7);
         same(keys, Array(3).fill(keys[0]));
         const { checkpoint, pending: [{ id }] } = e;
         for (const source of ['return pay(8)', 'return 0']) {
@@ -122,14 +122,14 @@ export function checkpointCases(hemobyte) {
         }
         await fails(box.run(script, { tools, checkpoint, approve: [id] }), { name: 'TypeError' });
         const answers = { [id]: { value: 42 } };
-        same(await box.run(script, { tools: { pay: () => 0 }, checkpoint, answers }), 42);
-        same(await box.resume(e.state, { tools, checkpoint, answers }), 42);
+        same((await box.run(script, { tools: { pay: () => 0 }, checkpoint, answers })).value, 42);
+        same((await box.resume(e.state, { tools, checkpoint, answers })).value, 42);
         const skipped = await box.run('await pay(8); throw 1', { tools, checkpoint, skip: [id] }).catch(e => e);
         same([skipped.code, skipped.pending, keys.length], ['script', e.pending, 4]);
         same(keys[3] === keys[0], false);
         const session = box.session({ tools, seed: 3 });
         try {
-            for (let i = 0; i < 2; i++) same(await session.run('await pay(7)', { now: 100 }), 7);
+            for (let i = 0; i < 2; i++) same((await session.run('await pay(7)', { now: 100 })).value, 7);
             same(keys[4] === keys[5], false);
         } finally { session.close(); }
         const unknown = await box.run(script, { tools: { pay() { throw Error('lost'); } } }).catch(e => e);
@@ -187,12 +187,12 @@ export function checkpointCases(hemobyte) {
             same([denied.code, denied.pending], ['host', first.pending]);
         }
         for (const checkpoint of ['', first.checkpoint]) {
-            const paused = await box.run(script, { tools, checkpoint, before() { throw new hemobyte.Pause(); } }).catch(e => e);
+            const paused = await box.run(script, { tools, ...checkpoint && { checkpoint }, before() { throw new hemobyte.Pause(); } });
             same(paused.pending, checkpoint ? first.pending : []);
             if (checkpoint) await fails(box.run(script, { tools, checkpoint: paused.checkpoint }), { code: 'host' });
         }
         same(keys, [keys[0], keys[0]]);
-        for (const pay of [{ run() {}, start() {} }, { start() {} }, { idempotent() {}, read: true }, { run() {}, wait() {} }]) {
+        for (const pay of [{ write() {}, start() {} }, { start() {} }, { idempotent() {}, read() {} }, { write() {}, wait() {} }]) {
             await fails(box.run(script, { tools: { pay } }), { name: 'TypeError' });
         }
     },
@@ -212,19 +212,19 @@ export function checkpointCases(hemobyte) {
         same([plan.writes.length, starts.length], [1, 0]);
         record = plan.checkpoint;
         const e = await box.run(script, { tools, checkpoint: record, approve: [plan.writes[0].id], suspend: suspend.signal,
-            async store(text) { await sleep(1); record += text; } }).catch(e => e);
-        same([e.code, starts.length, waits, cancelled], ['paused', 1, [], []]);
+            async store(text) { await sleep(1); record += text; } });
+        same([e.status, starts.length, waits, cancelled], ['paused', 1, [], []]);
         const [open] = box.pending(record);
         same([open.reason, open.job], ['running', { id: 7 }]);
         const refused = await box.resume(e.state, { tools, checkpoint: record, before() { throw new ToolError('no'); } }).catch(e => e);
         same([refused.code, refused.pending], ['host', [open]]);
-        const later = await box.resume(e.state, { checkpoint: record, tools: { deploy: { ...deploy, wait() { throw new hemobyte.Pause(); } } } }).catch(e => e);
-        same([later.code, later.pending], ['paused', [open]]);
-        same(await box.resume(later.state, { checkpoint: later.checkpoint, tools: { deploy: { ...deploy, wait: job => job.id } } }), 7);
+        const later = await box.resume(e.state, { checkpoint: record, tools: { deploy: { ...deploy, wait() { throw new hemobyte.Pause(); } } } });
+        same([later.status, later.pending], ['paused', [open]]);
+        same((await box.resume(later.state, { checkpoint: later.checkpoint, tools: { deploy: { ...deploy, wait: job => job.id } } })).value, 7);
         const second = new Sandbox(), stop = new AbortController();
         const paused = await second.resume(e.state, { checkpoint: record, suspend: stop.signal, tools: { deploy: { ...deploy,
-            wait(job) { stop.abort(); return deploy.wait(job); } } } }).catch(e => e);
-        same([paused.code, waits, cancelled], ['paused', [{ id: 7 }], []]);
+            wait(job) { stop.abort(); return deploy.wait(job); } } } });
+        same([paused.status, waits, cancelled], ['paused', [{ id: 7 }], []]);
         const failed = await second.resume(paused.state, { checkpoint: paused.checkpoint, tools: { deploy: { ...deploy,
             wait() { throw Error('offline'); } } } }).catch(e => e);
         same([failed.code, failed.cause.message], ['host', 'offline']);
@@ -261,12 +261,12 @@ export function checkpointCases(hemobyte) {
 
     async 'resume can answer a write the script has not reached yet'() {
         const box = new Sandbox(), script = 'return [await pay(1), await pay(2)]';
-        const tools = { pay: { idempotent: () => new Promise(() => {}) }, read: { read: true, run: () => new Promise(() => {}) } };
+        const tools = { pay: { idempotent: () => new Promise(() => {}) }, read: { read: () => new Promise(() => {}) } };
         const first = await box.run('pay(1); pay(2); throw 0', { tools }).catch(e => e);
         const pause = { ...tools, pay: { idempotent() { throw new hemobyte.Pause(); } } };
         const p = await box.run(script, { tools: pause, checkpoint: first.checkpoint }).catch(e => e);
         const answers = Object.fromEntries(p.pending.map(({ id, args }) => [id, { value: args[0] }]));
-        same(await box.resume(p.state, { tools: pause, checkpoint: p.checkpoint, answers }), [1, 2]);
+        same((await box.resume(p.state, { tools: pause, checkpoint: p.checkpoint, answers })).value, [1, 2]);
         const source = 'await pay(1); read(); return await pay(2)';
         const stopped = await box.run(source, { tools: pause, checkpoint: first.checkpoint }).catch(e => e);
         for (const resume of [false, true]) {
@@ -284,17 +284,17 @@ export function checkpointCases(hemobyte) {
             const first = await box.run('pay(7); pay(7); throw 0', { tools: { pay: { idempotent: () => i++ === open ? new Promise(() => {}) : 'made' } } }).catch(e => e);
             const tools = { pay: { idempotent: () => 'open' } }, checkpoint = first.checkpoint;
             const missing = await box.run('return 1', { tools, checkpoint }).catch(e => e);
-            for (const { id } of missing.made) same(await box.run('return Promise.all([pay(7),pay(7)])', { tools, checkpoint, skip: [id] }), open ? ['made', 'open'] : ['open', 'made']);
+            for (const { id } of missing.made) same((await box.run('return Promise.all([pay(7),pay(7)])', { tools, checkpoint, skip: [id] })).value, open ? ['made', 'open'] : ['open', 'made']);
         }
     },
 
     async 'a failed job stays failed across an unrelated run'() {
-        const box = new Sandbox(), starts = [], tools = { read: { read: true, run: () => 1 }, pay: {
+        const box = new Sandbox(), starts = [], tools = { read: { read: () => 1 }, pay: {
             start(key) { starts.push(key); return 2; }, wait() { throw new ToolError('failed'); },
         } };
         let checkpoint;
         for (const source of ['return pay()', 'await read(); throw 1', 'return pay()']) {
-            const e = await box.run(source, { tools, checkpoint }).catch(e => e);
+            const e = await box.run(source, { tools, ...checkpoint && { checkpoint } }).catch(e => e);
             same(e.code, 'script');
             checkpoint = e.checkpoint;
         }
@@ -313,7 +313,7 @@ export function checkpointCases(hemobyte) {
             const stop = new AbortController(), seen = [];
             const pay = { start() { stop.abort(); return sleep(5, 7); }, wait: () => seen.push('wait'), cancel: () => 9 };
             const done = box.run(kind === 'signal' ? 'return pay()' : 'pay(); return 1', { tools: { pay }, [kind]: stop.signal, after: v => seen.push(v) });
-            if (kind === 'signal') await fails(done, { code: 'aborted' }); else same(await done, 1);
+            if (kind === 'signal') await fails(done, { code: 'aborted' }); else same((await done).value, 1);
             await sleep(15);
             same(seen, []);
         }
@@ -332,7 +332,7 @@ export function checkpointCases(hemobyte) {
 
     async 'approved calls at the pending limit go out in the same attempt'() {
         for (const script of ['pay(1); pay(2); pay(3); return 7', 'return await Promise.race([pay(1), pay(2), pay(3)])']) {
-            const paid = [], pay = { approve: true, run: n => { paid.push(n); return sleep(1, n) } };
+            const paid = [], pay = { approve: true, write: n => { paid.push(n); return sleep(1, n) } };
             const { run } = createRuntime({ tools: { pay }, pendingCalls: 1 });
             const first = await run(script);
             const approve = first.pending.map(p => p.id);
@@ -343,7 +343,7 @@ export function checkpointCases(hemobyte) {
     },
 
     async 'approved writes wait for room after the script ends'() {
-        const paid = [], pay = { approve: true, run: async n => paid.push(n) };
+        const paid = [], pay = { approve: true, write: async n => paid.push(n) };
         const { run } = createRuntime({ tools: { pay }, pendingCalls: 1 });
         const script = 'pay(1); pay(2); return 7', first = await run(script);
         const options = { checkpoint: first.checkpoint, approve: first.pending.map(p => p.id) };
@@ -363,42 +363,42 @@ export function checkpointCases(hemobyte) {
     },
 
     async 'an unawaited read frees room for an approved write'() {
-        const paid = [], pay = { approve: true, run: async n => paid.push(n) };
-        const read = { read: true, run: () => sleep(5, 1) };
+        const paid = [], pay = { approve: true, write: async n => paid.push(n) };
+        const read = { read: () => sleep(5, 1) };
         const { run } = createRuntime({ tools: { read, pay }, pendingCalls: 1 });
         const script = 'read(); pay(2); return 7', first = await run(script);
         const options = { checkpoint: first.checkpoint, approve: first.pending.map(p => p.id) };
         const result = await run(script, options);
         same([result.status, result.value, paid], ['done', 7, [2]]);
         paid.length = 0;
-        const slow = { read: true, run: () => new Promise(() => {}) };
+        const slow = { read: () => new Promise(() => {}) };
         const late = await run(script, { ...options, timeoutMs: 30, tools: { read: slow, pay } });
         same([late.error.code, late.pending, paid], ['timeout', [], []]);
         const stop = new AbortController();
         const waiting = run(script, { ...options, suspend: stop.signal });
         stop.abort();
         const paused = await waiting;
-        same([paused.status, !!paused.checkpoint, !!paused.error.state, paid], ['paused', true, false, []]);
+        same([paused.status, !!paused.checkpoint, !!paused.state, paid], ['paused', true, false, []]);
         same([(await run(script, { checkpoint: late.checkpoint })).value, paid], [7, [2]]);
     },
 
     async 'a fixed read cannot take a write before a pause'() {
         const paid = [], read = o => Object.keys(o)[0] === 'b';
-        const pay = { read, run: o => read(o) ? 'read' : `payment ${paid.push(o)}` };
-        const tools = { pay, gate: { approve: true, run: () => 1 } }, { run, box } = createRuntime({ tools });
+        const pay = { readWhen: read, write: o => read(o) ? 'read' : `payment ${paid.push(o)}` };
+        const tools = { pay, gate: { approve: true, write: () => 1 } }, { run, box } = createRuntime({ tools });
         const first = await run('await pay({a:1,b:2}); throw Error("oops")');
         const source = 'const x = await pay({b:2,a:1}); await gate(); return [x, await pay({a:1,b:2})]';
-        const fixed = { checkpoint: first.checkpoint, tools: { ...tools, pay: { ...pay, read: true } } };
+        const fixed = { checkpoint: first.checkpoint, tools: { ...tools, pay: { read: pay.write } } };
         const next = await run(source, fixed);
         same(next.error.code, 'different_write');
         const paused = await run(source, { ...fixed, skip: next.error.made.map(m => m.id) });
-        const value = await box.resume(paused.error.state, { tools, checkpoint: paused.checkpoint, approve: paused.pending.map(p => p.id) });
+        const value = (await box.resume(paused.state, { tools, checkpoint: paused.checkpoint, approve: paused.pending.map(p => p.id) })).value;
         same([value, paid.length], [['read', 'payment 1'], 1]);
     },
 
     async 'a refusal belongs to the write and not an equal read'() {
         const paid = [], read = o => Object.keys(o)[0] === 'b';
-        const pay = { read, run: o => { if (read(o)) return 'read'; if (paid.push(o) === 1) throw Error('lost'); return 'paid' } };
+        const pay = { readWhen: read, write: o => { if (read(o)) return 'read'; if (paid.push(o) === 1) throw Error('lost'); return 'paid' } };
         const { run } = createRuntime({ tools: { pay } });
         const first = await run('await pay({a:1,b:2})');
         const next = await run('return await Promise.all([pay({b:2,a:1}), pay({a:1,b:2})].map(p => p.catch(e => e.message)))',
@@ -408,7 +408,7 @@ export function checkpointCases(hemobyte) {
 
     async 'an approval belongs to the write and not an equal read'() {
         const read = o => Object.keys(o)[0] === 'b';
-        const pay = { read, approve: o => !read(o), run: o => read(o) ? 'read' : 'paid' };
+        const pay = { readWhen: read, approve: o => !read(o), write: o => read(o) ? 'read' : 'paid' };
         const { run } = createRuntime({ tools: { pay } });
         const first = await run('await pay({a:1,b:2})');
         const next = await run('return [await pay({b:2,a:1}), await pay({a:1,b:2})]',
@@ -417,38 +417,38 @@ export function checkpointCases(hemobyte) {
     },
 
     async 'changing a write to a read leaves the made write to repeat'() {
-        const pay = { run: () => 1 }, { run } = createRuntime({ tools: { pay } });
+        const pay = { write: () => 1 }, { run } = createRuntime({ tools: { pay } });
         const first = await run('await pay(); throw Error("oops")');
         for (const approve of [false, () => false]) {
-            const next = await run('return await pay()', { checkpoint: first.checkpoint, tools: { pay: { ...pay, read: true, approve } } });
+            const next = await run('return await pay()', { checkpoint: first.checkpoint, tools: { pay: { read: pay.write, approve } } });
             same(next.error?.code, 'different_write');
         }
     },
 
     async 'a read marked per call cannot take the answer of an equal write'() {
         const paid = [], reads = [], read = o => Object.keys(o)[0] === 'b';
-        const pay = { read, run: o => read(o) ? (reads.push(o), 'read') : `payment ${paid.push(o)}` };
-        const tools = { pay, gate: { approve: true, run: () => 1 } }, { run, box } = createRuntime({ tools });
+        const pay = { readWhen: read, write: o => read(o) ? (reads.push(o), 'read') : `payment ${paid.push(o)}` };
+        const tools = { pay, gate: { approve: true, write: () => 1 } }, { run, box } = createRuntime({ tools });
         const first = await run('await pay({a:1,b:2}); await pay({b:2,a:1}); throw Error("oops")');
         const source = 'const x = await pay({b:2,a:1}); await gate(); return [x, await pay({a:1,b:2})]';
         const missing = await run(source, { checkpoint: first.checkpoint });
         same([missing.error.code, paid.length, reads.length], ['different_write', 1, 2]);
         // With skip the script may wait at the gate before repeating the write.
         const paused = await run(source, { checkpoint: first.checkpoint, skip: missing.error.made.map(m => m.id) });
-        const value = await box.resume(paused.error.state, { tools, checkpoint: paused.checkpoint, approve: paused.pending.map(p => p.id) });
+        const value = (await box.resume(paused.state, { tools, checkpoint: paused.checkpoint, approve: paused.pending.map(p => p.id) })).value;
         same([value, paid.length, reads.length], [['read', 'payment 1'], 1, 3]);
     },
 
     async 'a held read marked per call leaves an equal write to repeat'() {
         const read = o => Object.keys(o)[0] === 'b';
-        const { run } = createRuntime({ tools: { pay: { read, approve: read, run: () => 1 } } });
+        const { run } = createRuntime({ tools: { pay: { readWhen: read, approve: read, write: () => 1 } } });
         const first = await run('await Promise.all([pay({b:2,a:1}), pay({a:1,b:2})])');
         const next = await run('return await pay({b:2,a:1})', { checkpoint: first.checkpoint, approve: first.pending.map(p => p.id) });
         same(next.error?.code, 'different_write');
     },
 
     async 'a read value given to an attempt without calls expires'() {
-        const { run } = createRuntime({ tools: { get: { read: true, approve: true, run: () => 42 } } });
+        const { run } = createRuntime({ tools: { get: { approve: true, read: () => 42 } } });
         const script = 'return await get()', first = await run(script);
         const next = await run('throw Error("no call")', { checkpoint: first.checkpoint, answers: { [first.pending[0].id]: { value: 5 } } });
         const last = await run(script, { checkpoint: next.checkpoint });
@@ -456,10 +456,10 @@ export function checkpointCases(hemobyte) {
     },
 
     async 'the id distinguishes a read from a write on another branch'() {
-        const tools = { pay: { read: true, approve: true, run: () => 1 } }, { run, box } = createRuntime({ tools });
+        const tools = { pay: { approve: true, read: () => 1 } }, { run, box } = createRuntime({ tools });
         const { checkpoint } = await box.plan('return 0', { tools, now: 100 });
         const script = 'return await pay(1)', read = await run(script, { checkpoint });
-        const write = await run(script, { checkpoint, tools: { pay: { approve: true, run: () => 1 } } });
+        const write = await run(script, { checkpoint, tools: { pay: { approve: true, write: () => 1 } } });
         same(read.pending[0].id !== write.pending[0].id, true);
     },
 
@@ -473,7 +473,7 @@ export function checkpointCases(hemobyte) {
             same([first.status, first.error.code, first.error.line, first.pending], ['failed', 'script', 3, []]);
             same([paid.length, reads.length], [2, 1]);
             const second = await runtime.run(script('return tickets.length'), { input: 'web', checkpoint: first.checkpoint });
-            same(second, { status: 'done', value: 2, pending: [] });
+            same(second, { status: 'done', value: 2, unhandled: [] });
             same([paid.length, reads.length, paid[0].at], [2, 1, EARLY]);
             const more = await runtime.run(script('return [await refund({ id: 19, amount: 1 }), Date.now()]'), { input: 'web', checkpoint: first.checkpoint, now: EARLY + 1000 });
             same([more.status, more.value], ['done', [{ receipt: 3 }, EARLY + 1000]]);
@@ -654,7 +654,7 @@ export function checkpointCases(hemobyte) {
         const twice = 'await Promise.all([payOut({ id: 4 }), payOut({ id: 4 })])', both = await runtime.run(twice);
         const later = await resume(twice, { approve: [both.pending[1].id] }, both.checkpoint);
         same([later.status, later.pending, paid.length], ['paused', [both.pending[0]], 3]);
-        same(await resume('return await payOut({ id: 4 })', {}, later.checkpoint), { status: 'done', value: { receipt: 3 }, pending: [] });
+        same(await resume('return await payOut({ id: 4 })', {}, later.checkpoint), { status: 'done', value: { receipt: 3 }, unhandled: [] });
         same(paid.length, 3);
         // An id is good for its call, also if another checkpoint has a call in the same place.
         const [strange] = (await runtime.run('payOut({ id: 9 })')).pending;
@@ -691,7 +691,7 @@ export function checkpointCases(hemobyte) {
 
     async 'an approval covers one attempt'() {
         let refuse = true;
-        const shop = createRuntime({ tools: { pay: { approve: true, run: () => { if (refuse) throw new ToolError('no money'); return 'paid' } } } });
+        const shop = createRuntime({ tools: { pay: { approve: true, write: () => { if (refuse) throw new ToolError('no money'); return 'paid' } } } });
         const first = await shop.run('return await pay(1)');
         const second = await shop.run('return await pay(1)', { checkpoint: first.checkpoint, approve: [first.pending[0].id] });
         same([second.status, second.error.message, second.pending], ['failed', 'Error: no money', []]);
@@ -711,8 +711,8 @@ export function checkpointCases(hemobyte) {
     async 'a read never tells less than the writes before it'() {
         let open = true;
         const reads = [], runtime = createRuntime({ tools: {
-            get: { read: true, run: id => (reads.push(id), open ? 'open' : 'closed') },
-            close: { run: async () => { await sleep(1); open = false; return true } },
+            get: { read: id => (reads.push(id), open ? 'open' : 'closed') },
+            close: { write: async () => { await sleep(1); open = false; return true } },
         } });
         // The first script reads before the close and beside it.
         const first = await runtime.run('await get(1); const it = close(1); await get(1); await it; null.x');
@@ -751,7 +751,7 @@ export function checkpointCases(hemobyte) {
 
     async 'a plan never asks again whether a write is a read'() {
         const paid = [], marks = [];
-        const tools = { pay: { read: n => marks.push(n) > 1, run: n => paid.push(n), preview: () => 'preview' } };
+        const tools = { pay: { readWhen: n => marks.push(n) > 1, write: n => paid.push(n), preview: () => 'preview' } };
         const plan = await new Sandbox().plan('return await pay(7)', { tools });
         same([paid, marks, plan.value, plan.writes.length], [[], [7], 'preview', 1]);
     },
@@ -759,17 +759,17 @@ export function checkpointCases(hemobyte) {
     async 'read and approve each get their own arguments'() {
         const marks = [], hooks = [], box = new Sandbox();
         const tools = { echo: {
-            read: x => (marks.push(x.n++), true), approve: x => (marks.push(x.n++), false), run: x => x.n,
+            readWhen: x => (marks.push(x.n++), true), approve: x => (marks.push(x.n++), false), write: x => x.n,
         } };
         const before = call => hooks.push(call.read);
-        const value = await box.run('return await echo({n:1})', { tools, before, check: true });
+        const value = (await box.run('return await echo({n:1})', { tools, before, check: true })).value;
         same([value, marks, hooks], [1, [1, 1], [true]]);
     },
 
     async 'a tool can say for each call whether it is a read'() {
         const sent = [], http = {
-            run: async ({ method, url }) => (await sleep(1), sent.push(method + url), sent.length),
-            read: ({ method }) => method === 'GET', approve: ({ method }) => method === 'DELETE',
+            write: async ({ method, url }) => (await sleep(1), sent.push(method + url), sent.length),
+            readWhen: ({ method }) => method === 'GET', approve: ({ method }) => method === 'DELETE',
         };
         const { run } = createRuntime({ tools: { http } });
         const script = (get, end) => `const all = [await http({ method: "GET", url: "${get}" }), await http({ method: "POST", url: "/a" })]; ${end}; return all`;
@@ -779,7 +779,7 @@ export function checkpointCases(hemobyte) {
         const waits = await run('await http({ method: "DELETE", url: "/a" })');
         same([waits.status, sent], ['paused', ['GET/a', 'POST/a', 'GET/b']]);
         for (const read of [async () => false, () => undefined, () => { throw new Error('bug') }]) {
-            const { error } = await createRuntime({ tools: { http: { ...http, read } } }).run('await http({ method: "POST", url: "/x" })');
+            const { error } = await createRuntime({ tools: { http: { ...http, readWhen: read } } }).run('await http({ method: "POST", url: "/x" })');
             same([error.code, sent.length], ['host', 3]);
         }
     },
@@ -789,11 +789,11 @@ export function checkpointCases(hemobyte) {
         for (const plan of [false, true]) {
             let asked = 0, sent = 0;
             const tools = { pay: {
-                read(order) { order.amount = 0; return ++asked > 1; },
-                run(order) { sent++; return order.amount; },
+                readWhen(order) { order.amount = 0; return ++asked > 1; },
+                write(order) { sent++; return order.amount; },
                 preview(order) { return -order.amount; },
             } };
-            const value = plan ? (await box.plan(source, { tools })).value : await box.run(source, { tools });
+            const value = plan ? (await box.plan(source, { tools })).value : (await box.run(source, { tools })).value;
             same([asked, sent, value], plan ? [1, 0, -42] : [1, 1, 42]);
         }
     },
@@ -802,10 +802,10 @@ export function checkpointCases(hemobyte) {
         for (const wait of [0, 1]) {
             const sent = [], reads = [], answer = value => wait ? sleep(wait, value) : value;
             const box = new Sandbox(), tools = {
-                orders: { read: true, run: () => (reads.push('orders'), answer([1, 2, 3])) },
-                status: { read: true, run: id => (reads.push(id), answer(sent.length ? 'changed' : 'open')) },
-                refund: { run: order => (sent.push(order), answer({ receipt: sent.length })), preview: ({ id }) => answer({ receipt: `for ${id}` }) },
-                close: { approve: true, run: id => (sent.push(id), answer(true)) },
+                orders: { read: () => (reads.push('orders'), answer([1, 2, 3])) },
+                status: { read: id => (reads.push(id), answer(sent.length ? 'changed' : 'open')) },
+                refund: { write: order => (sent.push(order), answer({ receipt: sent.length })), preview: ({ id }) => answer({ receipt: `for ${id}` }) },
+                close: { approve: true, write: id => (sent.push(id), answer(true)) },
             };
             const script = `const out = [];
                 for (const id of await orders()) if (await status(id) === 'open') out.push(await refund({ id, at: Date.now(), key: Math.random() }), await close(id, Date.now()));
@@ -817,30 +817,30 @@ export function checkpointCases(hemobyte) {
             await sleep(3);
             // A plan can wait as JSON. The script sees the reads that the person saw, also after its first write.
             const { checkpoint, writes } = JSON.parse(JSON.stringify(plan)), ids = writes.map(({ id }) => id);
-            same(await box.run(script, { tools, checkpoint, approve: ids }), [1, 2, 3].flatMap(id => [{ receipt: 2 * id - 1 }, true]));
+            same((await box.run(script, { tools, checkpoint, approve: ids })).value, [1, 2, 3].flatMap(id => [{ receipt: 2 * id - 1 }, true]));
             same([sent, reads.length], [writes.map(({ args }) => args[0]), 4]);
             // Without one approval the run waits for it, after everything before.
             sent.length = 0;
-            const half = await box.run(script, { tools, checkpoint, approve: ids.filter(id => id !== ids[2]) }).catch(error => error);
-            same([half.code, half.pending.map(({ id }) => id), sent.length], ['paused', [ids[2]], 2]);
-            same((await box.run(script, { tools, checkpoint: half.checkpoint, approve: [ids[2]] })).length, 6);
+            const half = await box.run(script, { tools, checkpoint, approve: ids.filter(id => id !== ids[2]) });
+            same([half.status, half.pending.map(({ id }) => id), sent.length], ['paused', [ids[2]], 2]);
+            same(((await box.run(script, { tools, checkpoint: half.checkpoint, approve: [ids[2]] })).value).length, 6);
             same(sent, writes.map(({ args }) => args[0]));
         }
     },
 
     async 'a run from a plan stops before a write that is not in it'() {
         const sent = [], box = new Sandbox(), send = (...call) => (sent.push(call), { id: 41 + sent.length });
-        const tools = { create: { run: name => send('create', name), preview: () => ({ id: 'new' }) }, link: id => send('link', id) };
+        const tools = { create: { write: name => send('create', name), preview: () => ({ id: 'new' }) }, link: id => send('link', id) };
         const script = "const { id } = await create('a'); return await link(id)";
         const plan = await box.plan(script, { tools });
         same(plan.writes.map(({ tool, args }) => [tool, args]), [['create', ['a']], ['link', ['new']]]);
-        const first = await box.run(script, { tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) }).catch(error => error);
-        same([first.code, first.pending.map(({ args }) => args), sent], ['paused', [[42]], [['create', 'a']]]);
-        same(await box.run(script, { tools, checkpoint: first.checkpoint, approve: [first.pending[0].id] }), { id: 43 });
+        const first = await box.run(script, { tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) });
+        same([first.status, first.pending.map(({ args }) => args), sent], ['paused', [[42]], [['create', 'a']]]);
+        same((await box.run(script, { tools, checkpoint: first.checkpoint, approve: [first.pending[0].id] })).value, { id: 43 });
         same(sent, [['create', 'a'], ['link', 42]]);
         // This holds for a corrected script too.
-        const other = await box.run("await create('a'); await create('b')", { tools, checkpoint: first.checkpoint }).catch(error => error);
-        same([other.code, other.pending.map(({ args }) => args).includes('b'), sent.length], ['paused', false, 2]);
+        const other = await box.run("await create('a'); await create('b')", { tools, checkpoint: first.checkpoint });
+        same([other.status, other.pending.map(({ args }) => args).includes('b'), sent.length], ['paused', false, 2]);
         same(other.pending.some(({ args }) => args[0] === 'b'), true);
         await fails(box.plan('return 1', { store() {} }), { name: 'TypeError' });
     },
@@ -854,14 +854,14 @@ export function checkpointCases(hemobyte) {
         // A new plan lists what was approved before as well.
         const again = await box.plan("await create('b'); await create('a')", { tools, checkpoint: plan.checkpoint, approve: [plan.writes[0].id] });
         same(again.writes.map(({ args }) => args), [['b'], ['a']]);
-        same((await box.run("await create('a')", { tools, checkpoint: again.checkpoint }).catch(error => error)).code, 'paused');
+        same((await box.run("await create('a')", { tools, checkpoint: again.checkpoint })).status, 'paused');
         const less = await box.plan("await create('b')", { tools, checkpoint: plan.checkpoint, approve: [plan.writes[0].id] });
-        same((await box.run("await create('a')", { tools, checkpoint: less.checkpoint }).catch(error => error)).code, 'paused');
+        same((await box.run("await create('a')", { tools, checkpoint: less.checkpoint })).status, 'paused');
         // A plan without writes allows none.
         const { checkpoint: before } = await box.run('null.x', { tools }).catch(error => error);
         for (const options of [{}, { checkpoint: before }, { checkpoint: plan.checkpoint }]) {
             const none = await box.plan('return 1', { tools, ...options });
-            same([none.writes, (await box.run("await create('a')", { tools, checkpoint: none.checkpoint }).catch(error => error)).code, sent], [[], 'paused', []]);
+            same([none.writes, (await box.run("await create('a')", { tools, checkpoint: none.checkpoint })).status, sent], [[], 'paused', []]);
         }
         // A plan can follow a run that has made some writes.
         const half = await box.run("await create('a'); null.x", { tools }).catch(error => error);
@@ -875,7 +875,7 @@ export function checkpointCases(hemobyte) {
         for (const wait of [0, 1]) {
             const seen = [], box = new Sandbox(), later = value => wait ? sleep(wait, value) : value;
             const tools = {
-                find: { read: true, run: id => (seen.push(['find', id]), later({ id })) },
+                find: { read: id => (seen.push(['find', id]), later({ id })) },
                 pay: order => { seen.push(['pay', order.cents]); if (order.cents > 9) throw new ToolError('too much'); return later('paid'); },
             };
             const before = call => { seen.push(['before', call.tool, call.read]); if (call.tool === 'pay') { if (call.args[0].cents === 7) throw new ToolError('Ann said no'); call.args[0].cents = 1000; } return later(); };
@@ -883,7 +883,7 @@ export function checkpointCases(hemobyte) {
             const script = `await find(1); const out = [];
                 for (const cents of [5, 7, 10]) try { out.push(await pay({ cents })) } catch (e) { out.push(e.message) }
                 return out`;
-            same(await box.run(script, { tools, before, after }), ['paid', 'Ann said no', 'too much']);
+            same((await box.run(script, { tools, before, after })).value, ['paid', 'Ann said no', 'too much']);
             same(seen, [['before', 'find', true], ['find', 1], ['after', 'find', { id: 1 }], ['before', 'pay', false], ['pay', 5], ['after', 'pay', 'paid'],
                 ['before', 'pay', false], ['before', 'pay', false], ['pay', 10], ['after', 'pay', 'too much']]);
             // Nothing tells the host about writes that only go into a plan, or about calls that a run repeats.
@@ -902,20 +902,20 @@ export function checkpointCases(hemobyte) {
             const early = await box.run('try { await pay(1) } catch {}', { ...options, before: hook }).catch(error => error);
             // No tool got the call, so there is nothing to ask, and the next run makes it.
             same([early.code, early.cause.message, early.pending, sent], ['host', 'bug', [], []]);
-            same([await box.run('return await pay(1)', { tools, checkpoint: early.checkpoint }), sent], ['paid', [1]]);
+            same([(await box.run('return await pay(1)', { tools, checkpoint: early.checkpoint })).value, sent], ['paid', [1]]);
             const late = await box.run('try { await pay(2); await pay(3) } catch {}', { ...options, after: hook }).catch(error => error);
             same([late.code, late.cause.message, late.pending], ['host', 'bug', []]);
             const count = sent.length;
-            same([await box.run('return await pay(2)', { tools, checkpoint: late.checkpoint }), sent.length], ['paid', count]);
+            same([(await box.run('return await pay(2)', { tools, checkpoint: late.checkpoint })).value, sent.length], ['paid', count]);
             // An approval counts until a tool gets the call.
-            const asks = { pay: { approve: true, run: tools.pay } }, script = 'await pay(4); null.x';
+            const asks = { pay: { approve: true, write: tools.pay } }, script = 'await pay(4); null.x';
             const waits = await box.run(script, { tools: asks }).catch(error => error);
             const failed = await box.run(script, { tools: asks, checkpoint: waits.checkpoint, approve: [waits.pending[0].id], before: hook }).catch(error => error);
             same([failed.code, failed.pending, sent.length], ['host', [], count]);
             const made = await box.run(script, { tools: asks, checkpoint: failed.checkpoint }).catch(error => error);
             same([made.code, sent.slice(count)], ['script', [4]]);
-            const more = await box.run('await pay(4); await pay(4)', { tools: asks, checkpoint: made.checkpoint }).catch(error => error);
-            same([more.code, more.pending.length, sent.length], ['paused', 1, count + 1]);
+            const more = await box.run('await pay(4); await pay(4)', { tools: asks, checkpoint: made.checkpoint });
+            same([more.status, more.pending.length, sent.length], ['paused', 1, count + 1]);
         }
         // Nobody has agreed when the time is over, so the tool never runs.
         const box = new Sandbox(), sent = [], gate = Promise.withResolvers(), tools = { pay: id => { sent.push(id) } };
@@ -926,7 +926,7 @@ export function checkpointCases(hemobyte) {
         // A script that forgets to await its last call still makes it.
         for (const options of [{ before: () => sleep(5) }, { store: () => sleep(5) }]) {
             const made = [];
-            same([await box.run('pay(1); return 2', { tools: { pay: id => { made.push(id) } }, ...options }), made], [2, [1]]);
+            same([(await box.run('pay(1); return 2', { tools: { pay: id => { made.push(id) } }, ...options })).value, made], [2, [1]]);
         }
         gate.resolve();
         await sleep(5);
@@ -936,13 +936,13 @@ export function checkpointCases(hemobyte) {
     async 'an error of the host or the instance waits for the store, so that no receipt is lost'() {
         const failing = { intl() { throw new Error('gone'); } }, tl = `new globalThis['In' + 'tl'].NumberFormat('de')`;
         const host = () => { throw new Error('gone'); };
-        const paused = await new Sandbox().run(`await pay(1); ${tl}`, { tools: { pay: { approve: true, run: () => 0 } } }).catch(e => e);
+        const paused = await new Sandbox().run(`await pay(1); ${tl}`, { tools: { pay: { approve: true, write: () => 0 } } });
         for (const [how, source, options, log] of [
             ['run', `await pay(1); ${tl}`, failing], ['cell', `await pay(1); ${tl}`, failing], ['resume', '', failing],
             ['run', 'await pay(1); console.log(1)', {}, host], ['cell', 'await pay(1); console.log(1)', {}, host],
         ]) {
             let record = how === 'resume' ? paused.checkpoint : '', open = true, paid = 0;
-            const tools = { pay: { approve: how === 'resume', run: () => ++paid } }, box = new Sandbox(options);
+            const tools = { pay: { approve: how === 'resume', write: () => ++paid } }, box = new core.Sandbox({ ...modules(), ...options });
             const store = async text => { await sleep(5); if (open) record += text; };
             const error = await (how === 'run' ? box.run(source, { tools, store, log }) : how === 'cell' ? box.session({ tools }).run(source, { store, log })
                 : box.resume(paused.state, { tools, store, checkpoint: record, approve: paused.pending.map(({ id }) => id) })).catch(e => e);
@@ -951,14 +951,20 @@ export function checkpointCases(hemobyte) {
             await sleep(10);
             // The corrected script gets the receipt, and nobody pays again.
             const next = new Sandbox(), checkpoint = record;
-            same(await (how === 'cell' ? next.session({ tools }).run('await pay(1)', { checkpoint }) : next.run('return await pay(1)', { tools, checkpoint })), 1);
+            same((await (how === 'cell' ? next.session({ tools }).run('await pay(1)', { checkpoint }) : next.run('return await pay(1)', { tools, checkpoint }))).value, 1);
             same(paid, 1);
         }
         // Runs share an instance. After one has broken it, no tool of another starts, because nothing could record its answer.
         let sent = 0;
-        const box = new Sandbox(failing);
-        const other = box.run('await pay(1)', { tools: { pay: () => ++sent }, store: () => sleep(5) }).catch(e => e);
+        const box = new core.Sandbox({ ...modules(), ...failing });
+        const gate = Promise.withResolvers(), store = () => gate.promise;
+        const other = box.run('await pay(1)', { tools: { pay: () => ++sent }, store }).catch(e => e);
+        const saving = box.run('await pay(1)', { tools: { pay: { write: () => ++sent, approve: true } }, store });
+        // Break the instance while the approval is going into the store.
+        await sleep(1);
         await box.run(tl).catch(() => {});
+        gate.resolve();
+        await fails(saving, { message: 'the WebAssembly instance of this run failed' });
         same([(await other).message, sent], ['the WebAssembly instance of this run failed', 0]);
     },
 
@@ -976,7 +982,7 @@ export function checkpointCases(hemobyte) {
             const error = await run;
             same([error.code, error.cause.message, paid], ['host', 'bug', 1]);
             // The corrected script gets the answer, and nobody pays again.
-            same([await start(how === 'run' ? 'return await pay(1)' : 'await pay(1)', { checkpoint: record }), paid], [1, 1]);
+            same([(await start(how === 'run' ? 'return await pay(1)' : 'await pay(1)', { checkpoint: record })).value, paid], [1, 1]);
         }
     },
 
@@ -988,7 +994,7 @@ export function checkpointCases(hemobyte) {
             const store = async text => { open++; if (text.includes('"step":"answer"')) { waits.resolve(); await receipt.promise; } else await sleep(1); open--; lines++; };
             const tools = { pay: () => 1, deploy: { start: () => begun.promise, wait: () => new Promise(() => {}), cancel() { cancelled++; } } };
             const run = new Sandbox().run(`deploy(1); await pay(2); ${abort ? 'await new Promise(() => {})' : 'return 42'}`, { tools, store, signal: stop.signal })
-                .catch(error => error.code).then(end => [end, open, lines]);
+                .then(result => result.value, error => error.code).then(end => [end, open, lines]);
             await waits.promise;
             if (abort) { stop.abort(); await sleep(1); }
             receipt.resolve();
@@ -1015,8 +1021,8 @@ export function checkpointCases(hemobyte) {
 
     async 'a run ends when another one breaks their instance'() {
         const failing = { intl() { throw new Error('gone'); } }, tl = `new globalThis['In' + 'tl'].NumberFormat('de')`, gone = 'the WebAssembly instance of this run failed';
-        for (const kind of ['run', 'idempotent', 'start', 'late start', 'wait']) {
-            const box = new Sandbox(failing), begun = Promise.withResolvers(), ends = Promise.withResolvers(), told = [], slow = () => { begun.resolve(); return ends.promise; };
+        for (const kind of ['write', 'idempotent', 'start', 'late start', 'wait']) {
+            const box = new core.Sandbox({ ...modules(), ...failing }), begun = Promise.withResolvers(), ends = Promise.withResolvers(), told = [], slow = () => { begun.resolve(); return ends.promise; };
             const pay = kind === 'wait' ? { start: () => 1, wait: slow } : { [kind.split(' ').pop()]: slow, ...kind.endsWith('start') && { wait: () => 1 } };
             const run = box.run('await pay(1)', { tools: { pay }, after: call => { told.push(call); } }).catch(error => error.message);
             await begun.promise;
@@ -1028,9 +1034,9 @@ export function checkpointCases(hemobyte) {
         }
         // The value of a script that has ended is good. Nobody can go on from a pause without its record.
         for (const [suspend, end] of [[false, 42], [true, gone]]) {
-            const box = new Sandbox(failing), receipt = Promise.withResolvers(), waits = Promise.withResolvers(), stop = new AbortController();
+            const box = new core.Sandbox({ ...modules(), ...failing }), receipt = Promise.withResolvers(), waits = Promise.withResolvers(), stop = new AbortController();
             const run = box.run('await pay(1); more(2); return 42', { tools: { pay: () => 1, more: () => 2 }, suspend: stop.signal,
-                after: ({ tool }) => { if (tool === (suspend ? 'pay' : 'more')) { waits.resolve(); return receipt.promise; } } }).catch(error => error.message);
+                after: ({ tool }) => { if (tool === (suspend ? 'pay' : 'more')) { waits.resolve(); return receipt.promise; } } }).then(r => r.value, error => error.message);
             await waits.promise;
             if (suspend) stop.abort();
             await sleep(1);
@@ -1044,7 +1050,7 @@ export function checkpointCases(hemobyte) {
         for (const wait of [0, 1]) {
             const lines = [], seen = [], pay = id => (seen.push(lines.join('').includes(`"args":[${id}]`)), { receipt: id });
             const store = text => { if (!wait) lines.push(text); else return sleep(wait).then(() => { lines.push(text) }); };
-            const { box, run } = createRuntime({ tools: { pay, ask: { approve: true, run: pay } } });
+            const { box, run } = createRuntime({ tools: { pay, ask: { approve: true, write: pay } } });
             const first = await run('await pay(1); await pay(2); null.x', { store });
             same([first.error.code, first.checkpoint, seen], ['script', undefined, [true, true]]);
             // As after a crash in the middle of the second call.

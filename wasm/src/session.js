@@ -1,6 +1,6 @@
 // A sandbox that stays: one cell of source after another runs in the same VM. The rules are in
 // examples/c_host/src/cells.blood and engine/src/agent_cells.blood.
-import { Run, Sandbox as Base, StateError, grants, toolList } from './sandbox.js';
+import { Run, Sandbox as Base, StateError, checkCheckpoint, grants, toolsFor } from './sandbox.js';
 
 const FAILED = 3, WAITING = 4;                                          // hbc_Kind
 const TOO_LARGE = 3;                                                    // hbc_SaveStatus
@@ -18,8 +18,8 @@ class Cell extends Run {
     #session;
     #launched = false;
 
-    constructor(engine, session, limits, flags, options, resume) {
-        super(engine, limits, flags, options);
+    constructor(engine, session, limits, flags, tools, options, resume) {
+        super(engine, limits, flags, tools, options);
         this.#engine = engine;
         this.#session = session;
         this.resume = resume;
@@ -43,7 +43,7 @@ class Cell extends Run {
     }
     /** Answers that still come belong into the record, but the script must not go on after its error. */
     close(error) {
-        if (error.code !== 'paused') this.decline();
+        if (error) this.decline();
         return super.close(error);
     }
 }
@@ -52,20 +52,22 @@ export class Session {
     #engine;
     #limits;
     #flags;
-    #options;                   // What all cells have in common.
+    #tools;
+    #seed;
     #handle;
     #running = false;
     #waiting;
 
-    constructor([engine, limits, flags], { tools = {}, seed = Math.floor(Math.random() * 2 ** 53), saved, state, ...unknown } = {}) {
+    constructor([engine, limits, flags], tools, { seed = Math.floor(Math.random() * 2 ** 53), saved, state, ...unknown }) {
         for (const name in unknown) throw new TypeError(`unknown option ${name}`);
         if (saved !== undefined && typeof saved !== 'string') throw new TypeError('saved must be the string that save() gave');
         if (state !== undefined && (!(state instanceof Uint8Array) || saved !== undefined)) throw new TypeError('give state as a Uint8Array instead of saved');
         this.#engine = engine;
         this.#limits = limits;
         this.#flags = flags;
-        this.#options = { tools: { ...tools }, seed };
-        const names = JSON.stringify(grants(toolList(tools)));
+        this.#tools = tools;
+        this.#seed = seed;
+        const names = JSON.stringify(grants(tools));
         const profile = engine.profile(limits, flags);
         if (state) {
             const spans = engine.lend(state, names);
@@ -103,15 +105,14 @@ export class Session {
         }
     }
 
-    async run(source, { skip, check, ...options } = {}) {
+    async run(source, options = {}) {
         this.#ready();
         if (typeof source !== 'string') throw new TypeError('a cell needs source text');
-        return this.#cell(source, options, skip, check);
+        return this.#cell(source, options);
     }
 
     async resume(options = {}) {
         this.#ready(true);
-        if (!options.checkpoint) throw new TypeError('a state needs the checkpoint that came with it');
         return this.#cell('', options);
     }
 
@@ -121,10 +122,13 @@ export class Session {
         this.#waiting = false;
     }
 
-    async #cell(source, { log, unhandled, signal, suspend, timeoutMs, now, checkpoint, approve, answers, store, before, after, ...unknown }, skip, check) {
-        for (const name in unknown) throw new TypeError(`unknown option ${name}`);
-        const options = { ...this.#options, log, unhandled, signal, suspend, timeoutMs, now, checkpoint, approve, answers, store, skip, before, after };
-        const cell = new Cell(this.#engine, this.#handle, this.#limits, this.#flags, options, this.#waiting && (context => {
+    async #cell(source, options) {
+        const { checkpoint, check, ...rest } = options;
+        rest.checkpoint = checkCheckpoint(checkpoint, this.#waiting || 'checkpoint' in options);
+        for (const name of ['input', 'tools', 'seed']) if (name in options) throw new TypeError(`unknown option ${name}`);
+        if (this.#waiting && ('check' in options || 'skip' in options)) throw new TypeError('check and skip are for a run from the top');
+        rest.seed = this.#seed;
+        const cell = new Cell(this.#engine, this.#handle, this.#limits, this.#flags, this.#tools, rest, this.#waiting && (context => {
             this.#waiting = !this.#engine.call('hb_resume_cell', this.#handle, context);
             return !this.#waiting;
         }));
@@ -171,5 +175,9 @@ export class Session {
 }
 
 export class Sandbox extends Base {
-    session(options) { return new Session(this.parts(), options); }
+    session(options = {}) {
+        const { tools, ...rest } = options;
+        const list = toolsFor(this, options, tools);
+        return new Session(this.parts(), list, rest);
+    }
 }

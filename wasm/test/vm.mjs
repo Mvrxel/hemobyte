@@ -3,7 +3,7 @@ import { fails, same } from './check.mjs';
 
 const broken = (work, expected, what) => fails((async () => work())(), expected, what);
 
-export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
+export const vmCases = ({ GuestError, Ref, StopError, Vm, core, modules }) => ({
     async 'vm: a failed callback drops work queued before it, also after goOn'() {
         for (const hook of ['log', 'now', 'zoneOffset', 'interrupt', 'pause']) {
             let active = false;
@@ -857,7 +857,7 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
         const vm = new Vm({ intl: false });
         same(vm.eval('typeof Intl + typeof Temporal + "b".localeCompare("a")'), 'undefinedundefined1');
         await broken(() => vm.eval('new Date(0).toLocaleString()'), { name: 'TypeError', message: /this host has no Intl/ });
-        const alone = new Vm({ intl: () => { throw new Error('nothing needs it') } });
+        const alone = new core.Vm({ ...modules(), intl: () => { throw new Error('nothing needs it') } });
         same(alone.eval('"b".localeCompare("a")'), 1);
         // As a sandbox does that freezes everything a script can reach.
         same(alone.eval(`const seen = new Set(), todo = [Intl, Temporal];
@@ -872,14 +872,14 @@ export const vmCases = ({ GuestError, Ref, StopError, Vm }) => ({
     },
 
     async 'vm: a missing module prevents saving and loading but does not stop the VM'() {
-        const options = { extras: () => { throw new Error('no room') } };
+        const options = { ...modules(), extras: () => { throw new Error('no room') } };
         const failure = { name: 'Error', message: 'extras.wasm could not be loaded', cause: { message: 'no room' } };
-        const vm = new Vm(options);
+        const vm = new core.Vm(options);
         vm.eval('globalThis.x = 41');
         await broken(() => vm.save(), failure);
         same(vm.eval('++x'), 42);
         const saved = new Vm().save();
-        await broken(() => Vm.load(saved, options), failure);
+        await broken(() => core.Vm.load(saved, options), failure);
         same(vm.eval('x'), 42);
     },
 

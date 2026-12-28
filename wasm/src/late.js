@@ -1,3 +1,12 @@
+/** Only core accepts loaders. A boolean here must never replace a loader with `true`. */
+export function packaged({ intl = true, ...options } = {}) {
+    if ('module' in options || 'extras' in options || typeof intl !== 'boolean') {
+        throw new TypeError('use hemobyte/core for module, extras or an intl loader; here intl must be true or false');
+    }
+    if (!intl) options.intl = false;
+    return options;
+}
+
 // Each part replaces its stubs in a table of the engine while the script waits on the stack.
 // The table name includes the build, so a part from another build cannot start.
 export function start(module, host, intl, extras) {

@@ -12,6 +12,8 @@ const config :Workerd.Config = (
             (name = "test/state.mjs", esModule = embed "state.mjs"),
             (name = "test/vm.mjs", esModule = embed "vm.mjs"),
             (name = "src/worker.js", esModule = embed "../src/worker.js"),
+            (name = "src/worker-vm.js", esModule = embed "../src/worker-vm.js"),
+            (name = "src/modules.js", esModule = embed "../src/modules.js"),
             (name = "src/core.js", esModule = embed "../src/core.js"),
             (name = "src/vm.js", esModule = embed "../src/vm.js"),
             (name = "src/sandbox.js", esModule = embed "../src/sandbox.js"),

@@ -3,15 +3,13 @@ import { fails, same, sleep } from './check.mjs';
 
 const never = () => new Promise(() => {});
 
-export function pauseCases({ Pause, Sandbox, ToolError }) {
-    const paused = { name: 'ScriptError', code: 'paused', message: 'a tool paused the run' };
+export function pauseCases({ Pause, Paused, Sandbox, ToolError }) {
     const pause = () => { throw new Pause() };
     const run = (script, options) => new Sandbox().run(script, options);
-    /** The error of a run that has to pause. */
     const stop = async (script, options) => {
-        const error = await run(script, options).then(value => ({ value }), error => error);
-        await fails(Promise.reject(error), paused, script);
-        return error;
+        const result = await run(script, options);
+        same(result instanceof Paused, true, script);
+        return result;
     };
 
     return {
@@ -19,10 +17,10 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
         for (const first of ['wait()', 'pay(1)']) {
             const box = new Sandbox({ pendingCalls: 1 }), paid = [], asked = [];
             const wait = () => { asked.push(1); pause() };
-            const tools = { wait: { read: true, run: wait }, pay: { approve: true, run: n => n === 1 ? wait() : paid.push(n) } };
+            const tools = { wait: { read: wait }, pay: { approve: true, write: n => n === 1 ? wait() : paid.push(n) } };
             const script = `${first}; pay(2); return 7`;
-            const { checkpoint, pending } = await box.run(script, { tools }).catch(e => e);
-            const result = await box.run(script, { tools, checkpoint, approve: pending.map(p => p.id) });
+            const { checkpoint, pending } = await box.run(script, { tools });
+            const result = (await box.run(script, { tools, checkpoint, approve: pending.map(p => p.id) })).value;
             same([result, paid, asked.length], [7, [2], first === 'wait()' ? 2 : 1]);
         }
     },
@@ -31,7 +29,7 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
         const box = new Sandbox({ pendingCalls: 1 });
         for (const where of ['run', 'resume', 'plan', 'race', 'cell', 'suspend', 'person']) {
             const paid = [], control = new AbortController();
-            const tools = { pay: { approve: true, run(n) {
+            const tools = { pay: { approve: true, write(n) {
                 if (n === 1 && !paid.length) {
                     if (where === 'suspend') control.abort();
                     pause();
@@ -41,22 +39,22 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
             } } };
             const script = where === 'race' ? 'return await Promise.race([pay(1), pay(2)])'
                 : where === 'cell' ? 'pay(1); pay(2); return 7' : 'pay(1); return await pay(2)';
-            const first = where === 'plan' ? await box.plan(script, { tools }) : await box.run(script, { tools }).catch(e => e);
+            const first = where === 'plan' ? await box.plan(script, { tools }) : await box.run(script, { tools });
             const approve = (first.pending ?? first.writes).map(p => p.id);
             const options = { checkpoint: first.checkpoint, approve: where === 'person' ? approve.slice(0, 1) : approve };
             if (where === 'cell') {
                 const session = box.session({ tools });
-                const stopped = await session.run(script, options).catch(e => e);
-                same([stopped.code, paid], ['paused', [2]]);
-                same([await session.run(script, { checkpoint: stopped.checkpoint }), paid], [7, [2, 1]]);
+                const stopped = await session.run(script, options);
+                same([stopped.status, paid], ['paused', [2]]);
+                same([(await session.run(script, { checkpoint: stopped.checkpoint })).value, paid], [7, [2, 1]]);
             } else if (where === 'person' || where === 'suspend') {
-                const stopped = await box.run(script, { ...options, tools, suspend: control.signal }).catch(e => e);
-                same([stopped.code, stopped.pending.map(p => p.args), paid], ['paused', where === 'person' ? [[2]] : [], []]);
-                tools.pay.run = n => paid.push(n);
-                const value = await box.resume(stopped.state, { tools, checkpoint: stopped.checkpoint, approve: stopped.pending.map(p => p.id) });
+                const stopped = await box.run(script, { ...options, tools, suspend: control.signal });
+                same([stopped.status, stopped.pending.map(p => p.args), paid], ['paused', where === 'person' ? [[2]] : [], []]);
+                tools.pay.write = n => paid.push(n);
+                const value = (await box.resume(stopped.state, { tools, checkpoint: stopped.checkpoint, approve: stopped.pending.map(p => p.id) })).value;
                 same([value, paid], [2, [1, 2]]);
             } else {
-                const value = where === 'resume' ? await box.resume(first.state, { ...options, tools }) : await box.run(script, { ...options, tools });
+                const value = where === 'resume' ? (await box.resume(first.state, { ...options, tools })).value : (await box.run(script, { ...options, tools })).value;
                 same([value, paid], [2, [2]], where);
             }
         }
@@ -65,7 +63,7 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
     async 'a paused call no longer counts against the pending limit'() {
         const box = new Sandbox({ pendingCalls: 2 }), paid = [];
         const tools = { wait: pause, gate: async () => 1, pay: async n => paid.push(n) };
-        const value = await box.run('wait(); await gate(); return await Promise.all([pay(1), pay(2)])', { tools });
+        const value = (await box.run('wait(); await gate(); return await Promise.all([pay(1), pay(2)])', { tools })).value;
         same([value, paid], [[1, 2], [1, 2]]);
     },
 
@@ -79,7 +77,7 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
         for (const later of [false, true]) for (const read of [false, true]) {
             const calls = [], what = `${later} ${read}`, input = [1, 2, 3];
             const find = id => { calls.push(['find', id]); return { id, cents: 100 * id } };
-            const tool = answer => ({ read, run: later ? async (...args) => { calls.push(args); await sleep(1); return answer(...args) } : (...args) => { calls.push(args); return answer(...args) } });
+            const tool = answer => ({ [read ? 'read' : 'write']: later ? async (...args) => { calls.push(args); await sleep(1); return answer(...args) } : (...args) => { calls.push(args); return answer(...args) } });
             const first = await stop(script, { input, tools: { find, approve: tool(pause) } });
             same([first.pending, first.checkpoint.length > 0], [[], true], what);
             // It does not show in a log.
@@ -88,7 +86,7 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
             const lines = [], log = line => lines.push(line);
             const second = await stop(script, { input, checkpoint: first.checkpoint, tools: { find, approve: tool(sum => sum === 1 ? pause() : 'Ann') }, log });
             same(second.pending, []);
-            same(await run(script, { input, checkpoint: second.checkpoint, tools: { find, approve: tool(() => 'Bob') } }), { sum: 1200, by: 'Ann', again: 'Bob' }, what);
+            same((await run(script, { input, checkpoint: second.checkpoint, tools: { find, approve: tool(() => 'Bob') } })).value, { sum: 1200, by: 'Ann', again: 'Bob' }, what);
             same(lines, ['paid']);
             const finds = input.map(id => ['find', id]);
             same(calls, [...finds, [{ sum: 600 }], [{ sum: 600 }], ...finds, [1], [1]], what);
@@ -102,10 +100,10 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
         const { checkpoint, pending } = await stop(script, { tools });
         same([calls, pending], [[1, 2], []]);
         const asked = [];
-        same(await run(script, { checkpoint, tools: { ...tools, ask: async q => (asked.push(q), q === 'a' ? sleep(3, 'A') : 'B') } }), [2, 'A', 'no', 'B']);
+        same((await run(script, { checkpoint, tools: { ...tools, ask: async q => (asked.push(q), q === 'a' ? sleep(3, 'A') : 'B') } })).value, [2, 'A', 'no', 'B']);
         same([calls, asked], [[1, 2], ['a', 'b']]);
 
-        const end = (script, more) => run(script, { tools: { ask: pause, ...more } }).catch(error => error);
+        const end = (script, more) => run(script, { tools: { ask: pause, ...more } }).then(result => result.value, error => error);
         // What ends a run comes before a pause, and the paused call was not made.
         const late = error => async () => { await sleep(2); throw error };
         const bug = await end('await Promise.all([ask(), bug()])', { bug: late(new TypeError('bug')) });
@@ -131,7 +129,7 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
             const [{ id, args, reason }] = new Sandbox().pending(text);
             same([seen, args, reason], [[[2]], [2], 'unknown']);
             const answers = { [id]: { value: 'two' } };
-            same(await run(script, { checkpoint: text, answers, tools: { pay: id => (paid.push(id), id) } }), [1, 'two', 3]);
+            same((await run(script, { checkpoint: text, answers, tools: { pay: id => (paid.push(id), id) } })).value, [1, 'two', 3]);
             same(paid, [1, 3]);
         }
         // A store that failed has no run to go on from.
@@ -143,20 +141,20 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
 
     async 'a run can wait for a person and for a tool'() {
         const script = 'return await Promise.all([send(1), ask(2)])', sent = [];
-        const tools = ask => ({ send: { approve: true, run: id => (sent.push(id), 'sent') }, ask });
+        const tools = ask => ({ send: { approve: true, write: id => (sent.push(id), 'sent') }, ask });
         const first = await stop(script, { tools: tools(pause) });
         same(first.pending.map(({ tool, reason }) => [tool, reason]), [['send', 'approval']]);
         // The tool answers first. Then only the person is missing.
-        const second = await run(script, { checkpoint: first.checkpoint, tools: tools(() => 'yes') }).catch(error => error);
-        same([second.code, /person/.test(second.message), second.pending], ['paused', true, first.pending]);
+        const second = await stop(script, { checkpoint: first.checkpoint, tools: tools(() => 'yes') });
+        same(second.pending, first.pending);
         const approve = second.pending.map(({ id }) => id);
-        same(await run(script, { checkpoint: second.checkpoint, approve, tools: tools(never) }), ['sent', 'yes']);
+        same((await run(script, { checkpoint: second.checkpoint, approve, tools: tools(never) })).value, ['sent', 'yes']);
         same(sent, [1]);
         // An approved call that pauses goes out later without another question.
-        const lone = 'return await send(1)', send = run => ({ send: { approve: true, run } }), asks = await run(lone, { tools: send(pause) }).catch(error => error);
+        const lone = 'return await send(1)', send = write => ({ send: { approve: true, write } }), asks = await stop(lone, { tools: send(pause) });
         const agreed = await stop(lone, { tools: send(pause), checkpoint: asks.checkpoint, approve: asks.pending.map(({ id }) => id) });
         same(agreed.pending, []);
-        same(await run(lone, { checkpoint: agreed.checkpoint, tools: send(() => 'sent') }), 'sent');
+        same((await run(lone, { checkpoint: agreed.checkpoint, tools: send(() => 'sent') })).value, 'sent');
     },
 
     async 'a corrected script can pause between the writes of the earlier one'() {
@@ -165,7 +163,7 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
         const script = 'const a = await pay(1); const [b, c] = await Promise.all([ask(), pay(2)]); return [a, b, c, await pay(3)]';
         const { pending, checkpoint } = await stop(script, { tools, checkpoint: failed.checkpoint });
         same([pending, paid], [[], [1, 2]]);
-        same(await run(script, { checkpoint, tools: { pay, ask: () => 'yes' } }), [1, 'yes', 2, 3]);
+        same((await run(script, { checkpoint, tools: { pay, ask: () => 'yes' } })).value, [1, 'yes', 2, 3]);
         same(paid, [1, 2, 3]);
     },
 
@@ -174,25 +172,25 @@ export function pauseCases({ Pause, Sandbox, ToolError }) {
         let calls = 0;
         const { checkpoint } = await stop(script, { tools: { pay: id => calls++ ? pay(id) : pause() } });
         same(paid, [1, 2]);
-        same(await run(script, { checkpoint, tools: { pay } }), ['1 as number 3', ['1 as number 1', '2 as number 2']]);
+        same((await run(script, { checkpoint, tools: { pay } })).value, ['1 as number 3', ['1 as number 1', '2 as number 2']]);
         // A script that wants only one of them gets the answer of the one that was made.
-        same(await run('const a = await pay(1); return [a, await pay(2), await pay(3)]', { checkpoint, tools: { pay } }), ['1 as number 1', '2 as number 2', '3 as number 4']);
+        same((await run('const a = await pay(1); return [a, await pay(2), await pay(3)]', { checkpoint, tools: { pay } })).value, ['1 as number 1', '2 as number 2', '3 as number 4']);
     },
 
     async 'hooks and plans can pause'() {
-        const script = 'const a = await look(1); return [a, await pay(a)]', told = [], paid = [], tools = { look: { read: true, run: id => id + 1 }, pay: id => (paid.push(id), 'paid') };
+        const script = 'const a = await look(1); return [a, await pay(a)]', told = [], paid = [], tools = { look: { read: id => id + 1 }, pay: id => (paid.push(id), 'paid') };
         const hooks = open => ({ before: async ({ tool, args }) => { told.push(['before', tool, ...args]); if (tool === 'pay' && !open) pause() }, after: ({ tool, value }) => { told.push(['after', tool, value]) } });
         const { checkpoint, pending } = await stop(script, { tools, ...hooks(false) });
         same([paid, pending], [[], []]);
-        same(await run(script, { checkpoint, tools, ...hooks(true) }), [2, 'paid']);
+        same((await run(script, { checkpoint, tools, ...hooks(true) })).value, [2, 'paid']);
         same(paid.splice(0), [2]);
         same(told, [['before', 'look', 1], ['after', 'look', 2], ['before', 'pay', 2], ['before', 'pay', 2], ['after', 'pay', 'paid']]);
 
-        const box = new Sandbox(), first = await box.plan(script, { tools: { ...tools, look: { read: true, run: pause } } }).catch(error => error);
-        await fails(Promise.reject(first), paused);
+        const box = new Sandbox(), first = await box.plan(script, { tools: { ...tools, look: { read: pause } } });
+        same(first instanceof Paused, true);
         const plan = await box.plan(script, { tools, checkpoint: first.checkpoint });
         same([plan.value, plan.writes.map(({ tool, args }) => [tool, args]), paid], [[2, null], [['pay', [2]]], []]);
-        same(await box.run(script, { tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) }), [2, 'paid']);
+        same((await box.run(script, { tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) })).value, [2, 'paid']);
         same(paid, [2]);
     },
 

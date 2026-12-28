@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Sandbox } from 'hemobyte';
+import * as core from 'hemobyte/core';
 import { Run } from '../src/sandbox.js';
 
 const file = fileURLToPath(new URL('../../tests/intl/locales.js', import.meta.url)), lines = [];
@@ -11,14 +12,14 @@ const read = name => new WebAssembly.Module(readFileSync(`${process.argv[3]}/${n
 const script = `const print = (...values) => console.log(values.map(value => Object.is(value, -0) ? '-0' : String(value)).join(' '));\n${readFileSync(file, 'utf8')}`;
 const limits = { steps: 1e12, memoryBytes: 2 ** 28 }, options = { log: line => lines.push(line), timeoutMs: 600_000 };
 if (process.argv[3]) {
-    const intl = read('intl'), sandbox = new Sandbox({ ...limits, module: read('hemobyte'), intl: () => intl, extras: () => read('extras') });
+    const intl = read('intl'), sandbox = new core.Sandbox({ ...limits, module: read('hemobyte'), intl: () => intl, extras: () => read('extras') });
     // Require actual reads both in the shell comparison and in isolated first uses. A previous
     // operation in the same instance could have copied the table through a different guard.
     async function cover(sources, settings) {
         const unread = new Set(process.argv.slice(4));
         for (const source of sources) {
             const [engine, limits, flags] = sandbox.parts();
-            const run = new Run(engine, limits, flags, settings);
+            const run = new Run(engine, limits, flags, [], settings);
             try { await run.complete(source); } finally { run.release(); }
             for (const range of unread) {
                 const [at, size] = range.split(':').map(Number);

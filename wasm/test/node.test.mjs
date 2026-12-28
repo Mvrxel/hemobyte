@@ -4,26 +4,28 @@ import { test } from 'node:test';
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as hemobyte from 'hemobyte';
+import * as bare from 'hemobyte/vm';
 import { Sandbox, Vm } from 'hemobyte/core';
+import { modules as packaged } from '../src/files.js';
 import { cases } from './cases.mjs';
 import { fails, same } from './check.mjs';
 
-for (const [name, run] of Object.entries(cases(hemobyte))) test(name, run);
+for (const [name, run] of Object.entries(cases(hemobyte, bare, packaged))) test(name, run);
 
 test('URI widening and expansion fit the default memory limit', async () => {
     const box = new hemobyte.Sandbox();
-    assert.equal(await box.run("return decodeURI('%E2%82%AC'.padStart(8388617,'x')).length"), 8_388_609);
-    assert.equal(await box.run("return escape('中'.repeat(3000000)).length"), 18_000_000);
+    assert.equal((await box.run("return decodeURI('%E2%82%AC'.padStart(8388617,'x')).length")).value, 8_388_609);
+    assert.equal((await box.run("return escape('中'.repeat(3000000)).length")).value, 18_000_000);
 });
 
 test('typed comparator sort fits the default memory limit', async () => {
     const box = new hemobyte.Sandbox();
-    assert.equal(await box.run('return new Uint8Array(1350000).sort((a,b)=>a-b).length'), 1_350_000);
+    assert.equal((await box.run('return new Uint8Array(1350000).sort((a,b)=>a-b).length')).value, 1_350_000);
 });
 
 test('a stopped argument decode releases the earlier byte argument before retry', () => {
     let stop = false;
-    const vm = new hemobyte.Vm({ memoryBytes: 4_000_000, interrupt: () => stop });
+    const vm = new bare.Vm({ memoryBytes: 4_000_000, interrupt: () => stop });
     try {
         const f = vm.eval('bytes => bytes.byteLength'), data = new Uint8Array(2_100_000);
         stop = true;
@@ -34,7 +36,7 @@ test('a stopped argument decode releases the earlier byte argument before retry'
 });
 
 test('narrow BigInt results fit without scratch for a full-width result', () => {
-    const memoryBytes = 8_000_000, vm = new hemobyte.Vm({ memoryBytes });
+    const memoryBytes = 8_000_000, vm = new bare.Vm({ memoryBytes });
     try {
         const x = (1n << 899999n) + (1n << 63n) + 123n;
         vm.eval('const x = (1n << 899999n) + (1n << 63n) + 123n, y = -x');
@@ -53,7 +55,7 @@ test('narrow BigInt results fit without scratch for a full-width result', () => 
 });
 
 test('BigInt scratch fits the live buffers, not a multiple of the widest operand', () => {
-    const memoryBytes = 4_000_000, vm = new hemobyte.Vm({ memoryBytes });
+    const memoryBytes = 4_000_000, vm = new bare.Vm({ memoryBytes });
     try {
         vm.eval(`let fill; const x = -((1n << 900000n) - 1n), a = (1n << 131072n) - 1n,
             b = a - 12n, c = 1n << 65536n, s = '9'.repeat(39452), opposite = -x,
@@ -87,7 +89,7 @@ test('BigInt scratch fits the live buffers, not a multiple of the widest operand
 });
 
 test('a shrinking BigInt pays for its copy while earlier results are still live', () => {
-    const memoryBytes = 8_000_000, vm = new hemobyte.Vm({ memoryBytes });
+    const memoryBytes = 8_000_000, vm = new bare.Vm({ memoryBytes });
     try {
         vm.eval(`let fill, kept; const a = (1n << 3600000n) - 1n, b = a >> 1584000n, e = a ^ b`);
         const fill = vm.eval('n => { fill = n ? new ArrayBuffer(n) : null }');
@@ -121,7 +123,7 @@ test('a shrinking BigInt pays for its copy while earlier results are still live'
 
 test('BigInt division sizes the blocks by the divisor, not the whole dividend', () => {
     let polls = 0;
-    const vm = new hemobyte.Vm({ interrupt() { polls++; return false; } });
+    const vm = new bare.Vm({ interrupt() { polls++; return false; } });
     try {
         vm.eval('const a = (1n << 1023999n) - 99n, b = (1n << 4095n) - 31n');
         polls = 0;
@@ -140,7 +142,7 @@ test('long BigInt operations stop within a call, before returning a value or wri
         longest = Math.max(longest, now - last);
         last = now;
     }
-    const vm = new hemobyte.Vm({ interrupt() { sample(); return --polls === 0; }, log: () => writes++ });
+    const vm = new bare.Vm({ interrupt() { sample(); return --polls === 0; }, log: () => writes++ });
     try {
         // A divisor just below a power of two can leave only a few non-zero quotient blocks.
         vm.eval(`const a = BigInt('0x' + 'b4d3'.repeat(32760)), b = (1n << 1048416n) - 107n, digits = '9'.repeat(300000)`);
@@ -180,7 +182,7 @@ test('long BigInt operations stop within a call, before returning a value or wri
 
 test('BigInt conversion uses actual width and compares long values in interruptible work', () => {
     let polls = 0;
-    const vm = new hemobyte.Vm({ steps: 1e9, memoryBytes: 128 * 2 ** 20, interrupt: () => --polls === 0 });
+    const vm = new bare.Vm({ steps: 1e9, memoryBytes: 128 * 2 ** 20, interrupt: () => --polls === 0 });
     try {
         assert.equal(vm.eval(`const digits = '1' + '0'.repeat(1250000), x = 10n ** 1250000n;
             x == digits && x === BigInt(digits) && Number(x) === Infinity && x > 1 && 1 < x`), true);
@@ -196,7 +198,7 @@ test('BigInt conversion uses actual width and compares long values in interrupti
 
 test('identity comparisons and invalid Temporal epochs do not scan or copy long BigInts', () => {
     const memoryBytes = 12_000_000;
-    const vm = new hemobyte.Vm({ memoryBytes, steps: 1e9 });
+    const vm = new bare.Vm({ memoryBytes, steps: 1e9 });
     try {
         vm.eval('const x = 1n << 4193999n, equal = x + 0n, small = 1n << 500n');
         const compare = vm.eval(`same => {
@@ -227,7 +229,7 @@ test('identity comparisons and invalid Temporal epochs do not scan or copy long 
 });
 
 test('name analysis skips key formatting; the compiler checks even discarded BigInt tokens', async t => {
-    const vm = new hemobyte.Vm(), box = new hemobyte.Sandbox({ steps: 1e9 });
+    const vm = new bare.Vm(), box = new hemobyte.Sandbox({ steps: 1e9 });
     try {
         const source = `({0x${'a'.repeat(247000)}n: missing})`;
         const start = performance.now();
@@ -246,7 +248,7 @@ test('name analysis skips key formatting; the compiler checks even discarded Big
 
 test('failed wire batches release handles and keep undelivered rejections in order', () => {
     let stop = false;
-    const vm = new hemobyte.Vm({ interrupt: () => stop });
+    const vm = new bare.Vm({ interrupt: () => stop });
     try {
         vm.global.set('take', vm.hostFunction('take', assert.fail));
         const before = vm.collect();
@@ -268,7 +270,7 @@ test('failed wire batches release handles and keep undelivered rejections in ord
 });
 
 test('BigInts can grow inside a VM but not in literals or across the decimal wire', () => {
-    const vm = new hemobyte.Vm();
+    const vm = new bare.Vm();
     const refusal = { name: 'RangeError', message: /1048576 bits; send it as a string/ };
     try {
         const max = (1n << 1048576n) - 1n;
@@ -304,24 +306,24 @@ test('oversized BigInts fail before loading Intl and after NumberFormat coerces 
 test('BigInts on both sides of the wire limit and at the arithmetic limit survive save, resume and replay', async () => {
     const values = '[1n << 1048511n, 1n << 1048575n, 1n << 1048576n, (-2n) ** 4194303n]';
     const check = `numbers.every((n, i) => n === ${values}[i])`;
-    const vm = new hemobyte.Vm();
+    const vm = new bare.Vm();
     try {
         vm.eval(`const numbers = ${values}`);
-        const restored = hemobyte.Vm.load(vm.save()).vm;
+        const restored = bare.Vm.load(vm.save()).vm;
         try { assert.equal(restored.eval(check), true); } finally { restored.free(); }
     } finally { vm.free(); }
     const box = new hemobyte.Sandbox();
     const code = `const numbers = ${values}; await ask(); return ${check}`;
     const pause = await box.run(code, { tools: { ask() { throw new hemobyte.Pause(); } } }).catch(e => e);
-    assert.equal(pause.code, 'paused');
+    assert.equal(pause.status, 'paused');
     assert.ok(pause.state && pause.checkpoint);
     const options = { checkpoint: pause.checkpoint, tools: { ask: () => 42 } };
-    assert.equal(await box.resume(pause.state, options), true);
-    assert.equal(await box.run(code, options), true);
+    assert.equal((await box.resume(pause.state, options)).value, true);
+    assert.equal((await box.run(code, options)).value, true);
 });
 
 test('a split can reclaim unreachable space without repeating operand conversion', () => {
-    const memoryBytes = 4_000_000, vm = new hemobyte.Vm({ memoryBytes });
+    const memoryBytes = 4_000_000, vm = new bare.Vm({ memoryBytes });
     try {
         vm.eval(`let fill, count; const a = (1n << 196607n) - 1n, s = '9'.repeat(64000),
             value = {valueOf() { count++; fill = null; return a - 1n; }}`);
@@ -337,7 +339,7 @@ test('a split can reclaim unreachable space without repeating operand conversion
 });
 
 test('a BigInt operation needs room for scratch even if its result is discarded', () => {
-    const vm = new hemobyte.Vm({ memoryBytes: 1048576, intl: false });
+    const vm = new bare.Vm({ memoryBytes: 1048576, intl: false });
     try {
         vm.eval('const x = (1n << 490000n) - 1n');
         const square = vm.eval('() => !!(x*x)');
@@ -352,7 +354,7 @@ test('a BigInt operation needs room for scratch even if its result is discarded'
 });
 
 test('BigInt split products, quotients and radix blocks agree with Node', () => {
-    const vm = new hemobyte.Vm();
+    const vm = new bare.Vm();
     let seed = 0x51a17;
     function random(words) {
         let x = 0n;
@@ -391,7 +393,7 @@ test('BigInt split products, quotients and radix blocks agree with Node', () => 
         const x = random(1600);
         vm.eval(`const x = 0x${x.toString(16)}n`);
         assert.equal(vm.eval(`({0x${x.toString(16)}n:42})[x]`), 42);
-        const next = hemobyte.Vm.load(vm.save()).vm;
+        const next = bare.Vm.load(vm.save()).vm;
         try { assert.equal(next.eval('x'), x); } finally { next.free(); }
     } finally { vm.free(); }
 });
@@ -435,7 +437,7 @@ test('each extra works on first use without Intl', () => {
         vm.free();
     }
     const limited = new Vm({ ...options, intl: false, steps: 1000 });
-    assert.throws(() => limited.eval('new Uint8Array(500000).map(x => x + 1)'), hemobyte.StopError);
+    assert.throws(() => limited.eval('new Uint8Array(500000).map(x => x + 1)'), bare.StopError);
     assert.equal(limited.eval('Number(42n)'), 42);
     assert.deepEqual(calls, ['extras']);
 });
@@ -486,10 +488,10 @@ test('unchanged text, Latin accents and ordinary collation do not need extras', 
 test('each VM has its own tables and can load the two parts in either order', async () => {
     const calls = [], options = modules(calls);
     const box = new Sandbox(options);
-    assert.equal(await box.run('return await find(42)', { tools: { find: x => x } }), 42);
+    assert.equal((await box.run('return await find(42)', { tools: { find: x => x } })).value, 42);
     await assert.rejects(box.run('return Math.sqrtt(42)'), { name: 'ScriptError' });
     const session = box.session();
-    assert.equal(await session.run('let n = 40; n + 2'), 42);
+    assert.equal((await session.run('let n = 40; n + 2')).value, 42);
     await assert.rejects(session.run('misspelled'), { name: 'ScriptError' });
     assert.deepEqual(calls, []);
     assert.deepEqual(await box.check('return await find(42)', { tools: { find: x => x } }), []);
@@ -512,11 +514,11 @@ test('source checks load before a tool can run and can be retried', async () => 
             if (fail) throw Error('unavailable');
             return options.extras();
         } });
-        const format = async () => assert.equal(await box.run('return (1.5).toLocaleString("de")'), '1,5');
+        const format = async () => assert.equal((await box.run('return (1.5).toLocaleString("de")')).value, '1,5');
         if (first) await format();
         const session = box.session();
         await assert.rejects(session.check('let x'), /extras.wasm/);
-        assert.equal(await session.run('42'), 42);
+        assert.equal((await session.run('42')).value, 42);
         session.close();
         let sent = 0;
         await assert.rejects(box.run('return pay()', { check: true, tools: { pay: () => ++sent } }), /extras.wasm/);
@@ -584,12 +586,12 @@ test('a checkpoint store can start another run on the same sandbox', async () =>
     const box = new Sandbox(modules([]));
     let nested, record = '';
     const script = 'return await pay(41)';
-    const result = await box.run(script, {
+    const result = (await box.run(script, {
         tools: { pay: n => n + 1 },
         store(line) { record += line; nested ??= box.run('return 17'); },
-    });
-    assert.deepEqual([result, await nested], [42, 17]);
-    assert.equal(await box.run(script, { checkpoint: record, tools: { pay: assert.fail } }), 42);
+    })).value;
+    assert.deepEqual([result, (await nested).value], [42, 17]);
+    assert.equal((await box.run(script, { checkpoint: record, tools: { pay: assert.fail } })).value, 42);
 });
 
 test('only a state made from the full image needs both parts', async () => {
@@ -599,7 +601,7 @@ test('only a state made from the full image needs both parts', async () => {
         const ask = () => { throw new hemobyte.Pause() };
         const { state, checkpoint } = await new Sandbox(options).run(code, { tools: { ask } }).catch(error => error);
         assert.deepEqual(calls.splice(0), full ? ['intl', 'extras'] : ['extras']);
-        assert.equal(await new Sandbox(options).resume(state, { checkpoint, tools: { ask: () => 42 } }), 42);
+        assert.equal((await new Sandbox(options).resume(state, { checkpoint, tools: { ask: () => 42 } })).value, 42);
         assert.deepEqual(calls, full ? ['extras', 'intl'] : ['extras']);
     }
 });
@@ -622,7 +624,7 @@ for (const part of ['extras', 'intl']) test(`a nested resume in the ${part} load
         return load();
     } });
     const resume = ({ state, checkpoint }) => box.resume(state, { checkpoint, tools: { ask: () => 40 } });
-    assert.deepEqual([await resume(first), await nested], [41, 42]);
+    assert.deepEqual([(await resume(first)).value, (await nested).value], [41, 42]);
 });
 
 test('session snapshots load their parts before entering the engine', async () => {
@@ -635,7 +637,7 @@ test('session snapshots load their parts before entering the engine', async () =
     } }).session();
     await session.run('let n = 40');
     assert.throws(() => session.snapshot(), /extras.wasm/);
-    assert.equal(await session.run('++n'), 41);
+    assert.equal((await session.run('++n')).value, 41);
     fail = false;
     const plain = session.snapshot();
     await session.run('Intl.getCanonicalLocales()');
@@ -644,15 +646,15 @@ test('session snapshots load their parts before entering the engine', async () =
     assert.deepEqual(calls.splice(0), ['extras', 'intl']);
     const box = new Sandbox({ ...options, intl() { throw Error('unavailable'); } });
     const restored = box.session({ state: plain });
-    assert.equal(await restored.run('++n'), 42);
+    assert.equal((await restored.run('++n')).value, 42);
     restored.close();
     assert.throws(() => box.session({ state: withLocales.slice(0, -1) }), { reason: 'damaged' });
     // A session starts from the small image even when a later cell uses Intl.
     const next = box.session({ state: withLocales });
-    assert.equal(await next.run('++n'), 42);
+    assert.equal((await next.run('++n')).value, 42);
     next.close();
     const again = new Sandbox(options).session({ state: withLocales });
-    assert.equal(await again.run('(1.5).toLocaleString("de")'), '1,5');
+    assert.equal((await again.run('(1.5).toLocaleString("de")')).value, '1,5');
     again.close();
 });
 
@@ -661,15 +663,15 @@ test('save and load an ordinary VM in different processes without Intl', () => {
     vm.eval('globalThis.x = 41');
     const input = vm.save();
     assert.deepEqual(calls, ['extras']);
-    const child = `import { Vm } from 'hemobyte'; import { readFileSync } from 'node:fs';
-        const { vm } = Vm.load(readFileSync(0), { intl: () => { throw Error('unexpected Intl') } });
+    const child = `import { Vm } from 'hemobyte/core'; import { readFileSync } from 'node:fs';
+        const { vm } = Vm.load(readFileSync(0), { ...(${modules})([]), intl: () => { throw Error('unexpected Intl') } });
         console.log(vm.eval('++x'));`;
     const cwd = new URL('..', import.meta.url);
     assert.equal(execFileSync(process.execPath, ['--input-type=module', '-e', child], { cwd, input, encoding: 'utf8' }), '42\n');
 });
 
 test('the append got through but its answer did not', async t => {
-    const { Sandbox, Vm } = hemobyte, dir = mkdtempSync(`${tmpdir()}/append-`);
+    const { Sandbox } = hemobyte, { Vm } = bare, dir = mkdtempSync(`${tmpdir()}/append-`);
     t.after(() => rmSync(dir, { recursive: true }));
     for (const cell of [false, true]) for (const kind of ['run', 'idempotent', 'start']) {
         const file = `${dir}/${cell}-${kind}`, keys = [], waits = [], stop = new AbortController();
@@ -680,29 +682,29 @@ test('the append got through but its answer did not', async t => {
             if (!key) throw Error('lost');
             return kind === 'idempotent' && keys.length === 1 ? lost() : 42;
         };
-        const tools = { pay: kind === 'run' ? { approve: true, run: append } : kind === 'idempotent' ? { idempotent: append }
+        const tools = { pay: kind === 'run' ? { approve: true, write: append } : kind === 'idempotent' ? { idempotent: append }
             : { start: append, wait: job => waits.push(job) === 1 ? lost() : job } };
         let checkpoint = '';
         const store = text => { checkpoint += text; };
         const go = async (state, options) => {
             const box = new Sandbox(), source = cell ? 'await pay()' : 'return await pay()';
-            const args = { checkpoint, store, ...options };
+            const args = { ...checkpoint && { checkpoint }, store, ...options };
             if (!cell) return state ? box.resume(state, { tools, ...args }) : box.run(source, { tools, ...args });
             const session = box.session({ state, tools });
             try { return await (state ? session.resume(args) : session.run(source, args)); }
             finally { session.close(); }
         };
         const first = await go(undefined, { suspend: stop.signal }).catch(e => e);
-        same(first.code, 'paused');
+        same(first.status, 'paused');
         if (kind === 'run') {
             const id = new Sandbox().pending(checkpoint)[0].id;
             await fails(go(first.state, { approve: [id] }), { code: 'host' });
             await fails(go(first.state), { reason: 'stale' });
             await fails(go(), { code: 'unknown_write' });
-            same(await go(undefined, { answers: { [id]: { value: 42 } } }), 42);
+            same((await go(undefined, { answers: { [id]: { value: 42 } } })).value, 42);
             same(keys.length, 1);
         } else {
-            same(await go(first.state), 42);
+            same((await go(first.state)).value, 42);
             const key = JSON.parse(checkpoint.split('\n')[0]).run + ':1';
             same([keys, waits], kind === 'start' ? [[key], [42, 42]] : [[key, key], []]);
         }

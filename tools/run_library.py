@@ -14,10 +14,10 @@ await new Promise(() => {})'''
 
 
 async def main(library, source):
-    box = Sandbox(library, steps=10**12, memory_bytes=1 << 30, stack_slots=1 << 20, native_depth=200, json_bytes=1 << 28, data_bytes=1 << 28)
+    box = Sandbox(library=library, steps=10**12, memory_bytes=1 << 30, stack_slots=1 << 20, native_depth=200, json_bytes=1 << 28, data_bytes=1 << 28)
     try:
         # The same clock and seed give the same counts.
-        await box.run(SCRIPT, {}, Path(source).read_text(), seconds=300, log=sys.stdout.write, epoch_ms=1_700_000_000_000, seed=1)
+        await box.run(SCRIPT, Path(source).read_text(), seconds=300, log=sys.stdout.write, epoch_ms=1_700_000_000_000, seed=1)
     except ScriptError as error:
         if error.code != 'stalled':
             raise

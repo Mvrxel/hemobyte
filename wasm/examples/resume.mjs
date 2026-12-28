@@ -1,34 +1,36 @@
-// A script fails halfway and a corrected one goes on. Then a person sees what a script would do before it does it.
+// One process owns this run. Never append another run to the same file.
+import { appendFileSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Sandbox, ScriptError } from 'hemobyte';
 
-const orders = [{ id: 17, cents: 500 }, { id: 18, cents: 250 }];
-const tools = {
-    listOrders: { read: true, run: async () => orders },
-    async refund({ id, cents }) {
-        console.log(`  the bank refunds ${cents} cents for order ${id}`);
+const file = join(mkdtempSync(join(tmpdir(), 'refund-')), 'record.jsonl');
+const store = text => appendFileSync(file, text, { flush: true });
+const record = () => readFileSync(file, 'utf8');
+console.log('Record:', file);
+
+const refund = {
+    approve: true,
+    write(id, cents) {
+        console.log(`The bank refunds ${cents} cents for order ${id}.`);
         return { receipt: id * 10 };
     },
 };
-const sandbox = new Sandbox();
+const sandbox = new Sandbox({ tools: { refund } });
+const script = 'const payment = await refund(17, 500); return payment.reciept.toString()';
+const result = await sandbox.run(script, { store });
+if (result.status !== 'paused') throw new Error('Expected a decision');
 
-console.log('A script with a mistake in its last line:');
-const refundAll = 'for (const { id, cents } of await listOrders()) await refund({ id, cents });\n';
+const checkpoint = record();
+const [call] = sandbox.pending(checkpoint);
+console.log('Approved:', call.tool, call.args);
 try {
-    await sandbox.run(refundAll + 'return orders.length', { tools });
+    await sandbox.resume(result.state, { store, checkpoint, approve: [call.id] });
 } catch (error) {
-    if (!(error instanceof ScriptError) || error.code !== 'script' || !error.checkpoint) throw error;
-    console.log(`  line ${error.line}: ${error.message}`);
-    console.log('The corrected script, with one more refund:');
-    await sandbox.run(refundAll + 'await refund({ id: 19, cents: 100 })', { tools, checkpoint: error.checkpoint });
-}
-
-console.log('The plan of another script:');
-const plan = await sandbox.plan(refundAll, { tools });
-for (const { tool, args } of plan.writes) console.log(`  ${tool} ${JSON.stringify(args)}`);
-console.log('The same script, but a person has agreed only to the first write:');
-try {
-    await sandbox.run(refundAll, { tools, checkpoint: plan.checkpoint, approve: [plan.writes[0].id] });
-} catch (error) {
-    if (error.code !== 'paused') throw error;
-    console.log(`  waiting for ${error.pending.map(({ tool, args }) => tool + JSON.stringify(args))}`);
+    if (!(error instanceof ScriptError) || error.code !== 'script') throw error;
+    console.log(`Line ${error.line}: ${error.message}`);
+    // The file now has the receipt. The corrected script must use this latest record.
+    const fixed = script.replace('reciept', 'receipt');
+    const done = await sandbox.run(fixed, { store, checkpoint: record() });
+    console.log('Receipt:', done.value);
 }

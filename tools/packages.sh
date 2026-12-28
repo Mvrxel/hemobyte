@@ -21,12 +21,15 @@ if [[ $target != pypi ]]; then
         cd "$tmp"
         node --input-type=module <<'JS'
 import assert from 'node:assert/strict';
-import { Sandbox } from 'hemobyte';
-const box = new Sandbox();
-const result = await box.run('return new Intl.NumberFormat("en-US").format(await price("bolt"))', {
-    tools: { price: item => item === 'bolt' ? 1234.5 : null },
-});
-assert.equal(result, '1,234.5');
+import { Done, Sandbox } from 'hemobyte';
+import { Vm } from 'hemobyte/vm';
+const box = new Sandbox({ tools: { price: { read: item => item === 'bolt' ? 1234.5 : null } } });
+const result = await box.run('return new Intl.NumberFormat("en-US").format(await price("bolt"))');
+assert.ok(result instanceof Done);
+assert.equal(result.value, '1,234.5');
+const vm = new Vm();
+assert.equal(vm.eval('6 * 7'), 42);
+vm.free();
 JS
     )
     cp "$tarball" build/packages/
@@ -42,7 +45,7 @@ if [[ $target != npm ]]; then
     python3 -m venv "$tmp/consumer"
     "$tmp/consumer/bin/pip" install --no-index "$wheel"
     result=$(sed -n '/^```python$/,/^```$/p' docs/python.md | sed '1d;$d' | "$tmp/consumer/bin/python" -I)
-    test "$result" = 42
+    test "$result" = "New regressions: ['cart']"
     HEMOBYTE_LIBRARY="$PWD/build/python/libhemobyte.so" python3 -m unittest discover -s examples/c_host
     cp "$wheel" build/packages/
 fi

@@ -31,8 +31,8 @@ const waiting = 'const text = await wait(); return text.length';
 const engines = {
     async hemobyte() {
         const { Sandbox } = await import('hemobyte');
-        const box = new Sandbox({ memoryBytes: 64 * 2 ** 20 });
-        return (script, more) => box.run(script, { tools: { ...tools, ...more } });
+        const box = new Sandbox({ memoryBytes: 64 * 2 ** 20, tools });
+        return async (script, more) => (await box.run(script, more && { tools: { ...tools, ...more } })).value;
     },
     async quickjs() {
         const { newQuickJSWASMModule } = await import('quickjs-emscripten');
