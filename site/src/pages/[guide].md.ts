@@ -4,7 +4,9 @@ import type { APIContext } from 'astro';
 export function getStaticPaths() {
     return [
         { params: { guide: 'skill' }, props: { name: 'using-hemobyte' } },
+        { params: { guide: 'code-mode' }, props: { name: 'adding-code-mode' } },
         { params: { guide: 'checkpoints' }, props: { name: 'resuming-hemobyte' } },
+        { params: { guide: 'migrate' }, props: { name: 'migrating-hemobyte' } },
     ];
 }
 

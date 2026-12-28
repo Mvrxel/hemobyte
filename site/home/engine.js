@@ -78,7 +78,7 @@ const api = {
         const tools = Object.fromEntries(allowed.map(name => [name, invoices[name]]));
         const after = ({ tool, value }) => calls.push([tool, encoder.encode(JSON.stringify(value)).length]);
         try {
-            const answer = await box.run(source, { tools, after });
+            const { value: answer } = await box.run(source, { tools, after });
             return { calls, answer: JSON.stringify(answer) ?? 'undefined' };
         } catch (error) {
             return { calls, error: error.message, line: error.line };
@@ -88,7 +88,7 @@ const api = {
         const tools = { refund: order => ({ order, receipt: ++payments }) };
         const pay = 'const result = await refund({ id: 17, cents: 500 });\n';
         if (record) {
-            const receipt = await box.run(pay + 'return result.receipt.toString()', { tools, checkpoint: record });
+            const { value: receipt } = await box.run(pay + 'return result.receipt.toString()', { tools, checkpoint: record });
             record = null;
             return {
                 text: `The fixed script ran from line 1. The checkpoint supplied receipt #${receipt}, so the bank saw no second refund.`,

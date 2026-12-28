@@ -4,11 +4,12 @@ import { basename, dirname, join } from 'node:path';
 // One reading order and URL map for Starlight and repository Markdown.
 const sections = {
     'Start here': [
-        ['index', 'Overview', 'docs/README.md'], ['quickstart', 'Quick start'], ['refunds', 'Approve a refund'],
+        ['index', 'Overview', 'docs/README.md'], ['quickstart', 'Quick start'], ['approvals', 'Approve a write'],
+        ['harness', 'Code mode'],
     ],
     'Embed the engine': [
-        ['typescript', 'Node & Workers', 'wasm/README.md'],
-        ['c', 'C & Python', 'examples/c_host/README.md'],
+        ['typescript', 'TypeScript'], ['vm', 'Vm'], ['workers', 'Workers'], ['python', 'Python'],
+        ['c', 'C', 'examples/c_host/README.md'], ['c-reference', 'C reference'],
         ['blood', 'Blood', 'examples/embed/README.md'],
         ['async', 'Async tools', 'examples/async_host/README.md'],
         ['supervised', 'Process isolation', 'examples/supervised/README.md'],
@@ -17,7 +18,7 @@ const sections = {
         ['checkpoint', 'Checkpoints'], ['agents', 'Agent tasks'], ['first-try', 'First-try results'],
     ],
     'Engine & testing': [
-        ['conformance', 'Conformance'], ['benchmark', 'Benchmarks'], ['native-tier', 'Native tier'],
+        ['engine', 'How it works'], ['conformance', 'Conformance'], ['benchmark', 'Benchmarks'], ['native-tier', 'Native tier'],
         ['release', 'Release builds'], ['profiling', 'Profiling'], ['speed', 'Speed experiments'],
         ['differential', 'Differential tests'], ['references', 'Reference engines'], ['oracles', 'Comparing results'],
     ],
@@ -25,7 +26,7 @@ const sections = {
         ['intl-subset', 'Smaller builds'], ['intl-number', 'Number formatting'], ['intl-collator', 'Collation'],
     ],
     'Project': [
-        ['changelog', 'Release notes', 'CHANGELOG.md'], ['contributing', 'Contributing', 'CONTRIBUTING.md'],
+        ['changelog', 'Release notes', 'CHANGELOG.md'], ['migrate', 'Migrate from 0.2.0'], ['contributing', 'Contributing', 'CONTRIBUTING.md'],
     ],
 };
 
@@ -38,8 +39,7 @@ const out = '.astro/guides/docs';
 mkdirSync(out, { recursive: true });
 for (const [file, name] of sources) {
     const [heading, ...lines] = readFileSync('../' + file, 'utf8').split('\n');
-    const title = name === 'typescript' ? 'Node and Cloudflare Workers' : heading.slice(2);
-    writeFileSync(`${out}/${name}.md`, `---\ntitle: ${JSON.stringify(title)}\n---\n${lines.join('\n')}`);
+    writeFileSync(`${out}/${name}.md`, `---\ntitle: ${JSON.stringify(heading.slice(2))}\n---\n${lines.join('\n')}`);
 }
 
 // Rewrite Markdown links only. JS examples can contain the same punctuation.

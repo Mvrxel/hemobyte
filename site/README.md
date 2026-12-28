@@ -20,7 +20,7 @@ Edit the original Markdown files in the repository. [guides.mjs](guides.mjs) map
 
 When publishing CLI binaries, update the release, archive and checksum links in the root README and the [verification example](../docs/quickstart.md#command-line). Check that `/#downloads` lists every archive and that each file matches the release's `SHA256SUMS`.
 
-Astro serves the two [project skills](../.agents/skills/) verbatim at `/skill.md` and `/checkpoints.md`. Edit the corresponding `SKILL.md` and rebuild the site. The same files work with the skills CLI.
+Astro serves the [project skills](../.agents/skills/) verbatim at `/skill.md`, `/code-mode.md`, `/checkpoints.md` and `/migrate.md`. Edit the corresponding `SKILL.md` and rebuild the site. The same files work with the skills CLI.
 
 ## Publish to Cloudflare
 
