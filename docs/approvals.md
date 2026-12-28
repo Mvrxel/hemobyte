@@ -1,8 +1,8 @@
 # Approve a write and go on
 
-A script compares the CI results of a pull request with those of `main` and wants to post a comment. You see the comment before it goes out. After that the script goes on without reading the results again, and even a mistake in its last line does not post the comment twice.
+A script finds the tests that a pull request broke and wants to post them as a comment. You approve the comment, the script goes on, and even a mistake in its last line does not post it twice.
 
-With [Node 22+](quickstart.md#node-and-typescript), run `npm install hemobyte`. Save the three blocks in order as `approve.mjs` in the same directory and run `node approve.mjs`. CI and the comments are stand-ins in memory.
+Run `npm install hemobyte` with Node 22+. Save the three blocks in order as `approve.mjs` and run `node approve.mjs`. CI and the comments are stand-ins in memory.
 
 ## Stop before the write
 
@@ -30,7 +30,7 @@ const [call] = paused.pending;
 console.log(paused.status, call.tool, call.args, { reads, comments: comments.length });
 ```
 
-`run` returns as soon as nothing but the comment is left to wait for. `paused.pending` has the exact arguments. Show them to the person who decides. Check them first: the tool has not looked at them yet.
+`paused.pending` has the exact arguments. Check them, because the tool has not looked at them yet, and show them to the person who decides.
 
 ## Go on where it stopped
 
@@ -45,9 +45,11 @@ try {
 }
 ```
 
-`resume` continues in the middle of the script, also in another process with the same version of hemobyte. The comment goes out once. Then the script stops at its mistake.
+`resume` continues in the middle of the script, also in another process with the same version of hemobyte. The comment goes out once, and then the script stops at its mistake.
 
-An approval is good for this call with these arguments. Any other write pauses the run again. To refuse, pass `answers: { [call.id]: { error: 'Not approved' } }` instead of `approve`. The call then throws in the script. If the script does not catch it, the run ends with a `ScriptError`, and the tool is never called.
+An approval is good for this call with these arguments. Any other write that needs one pauses the run again.
+
+To refuse, pass `answers: { [call.id]: { error: 'Not approved' } }` instead of `approve`. The call then throws in the script. If the script does not catch it, the run ends with a `ScriptError`, and the tool is never called.
 
 ## Fix the script
 
@@ -65,7 +67,7 @@ TypeError { reads: 2, comments: 1 }
 
 **The corrected script starts at the top, but the two reads and the comment return their recorded answers.** Use `run` with a checkpoint for a script that changed, after an update of hemobyte, or when a paused result has no `state`.
 
-If `checkpoint` were missing, `run` would throw a `TypeError` before the script starts. It never takes a lost record for a new run.
+A `checkpoint` that is `undefined` throws a `TypeError` before the script starts, so a lost record never becomes a new run.
 
 ## Before you use it for real
 

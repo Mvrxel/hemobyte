@@ -1,6 +1,8 @@
 # How to interpret the references
 
-QuickJS is the default behavioral oracle, not a substitute for running test262. On the coordinator orb, **both reference engines** printed `3,3,3` for this loop. The test262 case `language/statements/for/scope-body-lex-boundary-continue.js` expects `0,1,2`. Treat disagreement with the spec and disagreement with QuickJS as different results.
+QuickJS is the default behavioral oracle, not a substitute for running test262. **Treat disagreement with the spec and disagreement with QuickJS as different results.**
+
+On the coordinator orb, **both reference engines** printed `3,3,3` for this loop. The test262 case `language/statements/for/scope-body-lex-boundary-continue.js` expects `0,1,2`:
 
 ```js
 let a = [];
@@ -10,14 +12,17 @@ print(a.map(f => f()).join(","));
 
 ## Native checks use different denominators
 
-These are reference-only cross-checks from the Phase 0 environment. On test262 `3bdf15a6e251c469fea90cc613486b84272785a7`, **language/** only, using each engine's own config, unmodified harness and `-a`:
+These reference-only cross-checks come from the Phase 0 environment. They ran on test262 `3bdf15a6e251c469fea90cc613486b84272785a7`, **language/** only, with each engine's own config, unmodified harness and `-a`:
 
 | Reference | Upstream project tests | Native test262 result | Excluded / skipped files |
 | --- | --- | --- | --- |
 | QuickJS `6daaa0f` | 12 commands passed | 8 errors in 23,417 files | 14 / 553 |
 | QuickJS-NG `1be9d97` | 143 passed, 12 excluded | 31 errors in 44,070 mode executions | 14 / 553 |
 
-QuickJS increments `test_count` once after both modes and short-circuits on the first failure. Its eight failures were already in `test262_errors.txt`, so exit status was zero. NG increments inside `run_test_buf` per mode. Its exit status was 1: ten unexpected errors in five files (one arrow default parameter, two labeled continues and two loop binding cases, each in both modes). Do not rank engines by these totals. For like-for-like results use the same hemobyte runner and selection for both.
+**Do not rank engines by these totals.** For like-for-like results, use the same hemobyte runner and selection for both.
+
+- QuickJS increments `test_count` once after both modes and short-circuits on the first failure. Its eight failures were already in `test262_errors.txt`, so exit status was zero.
+- NG increments inside `run_test_buf` per mode. Its exit status was 1: ten unexpected errors in five files (one arrow default parameter, two labeled continues and two loop binding cases, each in both modes).
 
 To repeat from the root after fetching the pinned sources, use empty build directories:
 
@@ -37,7 +42,10 @@ ln -s ../../../.deps/test262 build/ng-native/corpus/test262
 
 ## Source observations, not speed claims
 
-* [QuickJS internals](https://bellard.org/quickjs/quickjs.html#Internals): `js_parse_expr_binary` emits operations by precedence. `js_create_function` resolves names and labels, then computes stack depth before publishing a function. `JS_CallInternal` dispatches it. `JS_GetPropertyInternal` separates own lookup, receiver and prototype. `gc_decref` subtracts internal edges, `gc_scan` restores reachable counts and `gc_free_cycles` collects the rest. Copying the object graph without a cycle policy would leak. NG has its own dispatch and GC, and its CLI flags differ. QuickJS's `tests/microbench.js` seeks minima, not typical latency.
-* [Blood](https://github.com/anomalyco/blood/tree/v0.0.22) `blood guide perf` distinguishes borrowing via indexing from cloning via `get`. [bloody-mrkdwn](https://github.com/Mvrxel/bloody-mrkdwn/tree/c331d9c3b86d02552e31636e983ff8c7ad5bcec2) scans padded blocks into delimiter masks and retains a fallback. Its interleaved benchmark keeps best runs. Neither approach proves a win for JavaScript.
-* [BJs](https://github.com/six-tech/BJs/tree/8e546dbf7aa87f2ea58d8781702bca6233ce798d) separates a service contract from a QuickJS-NG C shim. Only the boundary idea applies here.
-* [quickjs-oxide](https://github.com/pocket-nexus/quickjs-oxide/tree/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a) validates register bytecode, has explicit roots across allocation and checks each measured result. [quickjs-wasi](https://github.com/vercel-labs/quickjs-wasi/tree/79b696716d2f6612f325a1675c6ba172c58ad3ad) separates VM creation from evaluation in its benchmarks. Its job drain and checkpoint restrictions illustrate why serializing VM memory cannot by itself preserve outstanding host operations.
+- [QuickJS internals](https://bellard.org/quickjs/quickjs.html#Internals): `js_parse_expr_binary` emits operations by precedence. `js_create_function` resolves names and labels, then computes stack depth before publishing a function, and `JS_CallInternal` dispatches it. `JS_GetPropertyInternal` separates own lookup, receiver and prototype.
+- QuickJS collects cycles in three steps: `gc_decref` subtracts internal edges, `gc_scan` restores reachable counts and `gc_free_cycles` collects the rest. Copying the object graph without a cycle policy would leak.
+- NG has its own dispatch and GC, and its CLI flags differ. QuickJS's `tests/microbench.js` seeks minima, not typical latency.
+- [Blood](https://github.com/anomalyco/blood/tree/v0.0.22) `blood guide perf` distinguishes borrowing via indexing from cloning via `get`. [bloody-mrkdwn](https://github.com/Mvrxel/bloody-mrkdwn/tree/c331d9c3b86d02552e31636e983ff8c7ad5bcec2) scans padded blocks into delimiter masks, retains a fallback, and its interleaved benchmark keeps best runs. Neither approach proves a win for JavaScript.
+- [BJs](https://github.com/six-tech/BJs/tree/8e546dbf7aa87f2ea58d8781702bca6233ce798d) separates a service contract from a QuickJS-NG C shim. Only the boundary idea applies here.
+- [quickjs-oxide](https://github.com/pocket-nexus/quickjs-oxide/tree/d0bd0da8af07c2dc9c6bb115c8a27ae335add65a) validates register bytecode, has explicit roots across allocation and checks each measured result.
+- [quickjs-wasi](https://github.com/vercel-labs/quickjs-wasi/tree/79b696716d2f6612f325a1675c6ba172c58ad3ad) separates VM creation from evaluation in its benchmarks. Its job drain and checkpoint restrictions illustrate why serializing VM memory cannot by itself preserve outstanding host operations.

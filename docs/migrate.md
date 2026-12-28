@@ -2,6 +2,8 @@
 
 **0.3.0 breaks code written for 0.2.0, and there is no compatibility mode.** `npm update` stays on 0.2.x for `^0.2.0`. After the changes below, run `npm install hemobyte@^0.3.0`. pip installs 0.3.0 for `>=0.2`, so write `hemobyte>=0.2,<0.3` until you have made them.
 
+To let a coding agent do it, give it the [migrating-hemobyte skill](https://hemobyte.dev/migrate.md).
+
 The engine, the C library, the Blood package and the command line program work as before. Only the npm package and the Python package change.
 
 ## Look for these first: they fail without an error
@@ -52,7 +54,7 @@ await db.put(id, result.checkpoint);
 
 - `pending`, `checkpoint` and `state` move from the error to the paused result. `resume` and the cells of a session return the same two results.
 - `plan` returns `status: 'planned'`, or a paused result if a tool that reads throws `Pause`.
-- The `unhandled` option is gone. Read `result.unhandled`.
+- The `unhandled` option is gone. Read the list `result.unhandled` of a `done` result.
 - Python has `Pause` now, and `error.facts` became `error.made`, `error.tried` and `error.hint`.
 
 ## Checkpoints

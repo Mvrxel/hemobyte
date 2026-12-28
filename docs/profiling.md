@@ -7,7 +7,9 @@ blood build --release --symbols shell.main -o build/hemobyte-symbols
 tools/profile.sh build/hemobyte-symbols workload.js
 ```
 
-`tools/profile.sh` runs the program once and prints its hottest functions, source lines and instructions. It undoes inlining: `hot.mix < hot.heavy < hot.execute` means that `mix` was inlined into `heavy`, and `heavy` into `execute`. `-n` sets the number of rows and `-F` the samples per second. It stops if the program fails, and it discards the program's output, so check the answer first.
+`tools/profile.sh` runs the program once and prints its hottest functions, source lines and instructions. It discards the program's output and stops if the program fails, so check the answer first. `-n` sets the number of rows and `-F` the samples per second.
+
+The report undoes inlining: `hot.mix < hot.heavy < hot.execute` means that `mix` was inlined into `heavy`, and `heavy` into `execute`.
 
 ## Other questions need other tools
 
@@ -27,9 +29,9 @@ Callgrind runs the program about 70 times slower, so use a workload of about 0.2
 | `--symbols --lto thin`, compared with `--lto thin` | the same | shown |
 | `BLOOD_KEEP_SYMS=1 blood build --release` | the same bytes | counted as their callers |
 
-The table compares instructions without addresses or padding. A 60-line program's own functions were also the same, but 125 of its 251 shared functions differed, all in Blood's standard library and runtime. When a result looks surprising, profile the `BLOOD_KEEP_SYMS=1` build too. `BLOOD_KEEP_SYMS` is undocumented, so check it again after a Blood upgrade.
+**Never use a `--symbols` build for benchmark results.** When a result looks surprising, profile the `BLOOD_KEEP_SYMS=1` build too. `BLOOD_KEEP_SYMS` is undocumented, so check it again after a Blood upgrade.
 
-Never use a `--symbols` build for benchmark results.
+The table compares instructions without addresses or padding. A 60-line program's own functions were also the same, but 125 of its 251 shared functions differed, all in Blood's standard library and runtime.
 
 ## How far to trust the numbers
 

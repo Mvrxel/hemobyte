@@ -1,12 +1,14 @@
 # Contributing to hemobyte
 
-**We're accepting bug fixes only during the preview.** A fix restores something that's meant to work. A new tool, option, API or platform is a feature, even if the patch is tiny. Please hold off on feature requests and feature PRs for now.
+**We're accepting bug fixes only during the preview.** A fix restores something that's meant to work. A new tool, option, API or platform is a feature, even if the patch is tiny.
+
+Please hold off on feature requests and feature PRs for now.
 
 ## Show us what broke
 
-Search [existing reports](https://github.com/Mvrxel/hemobyte/issues) first. If yours is new, [report a bug](https://github.com/Mvrxel/hemobyte/issues/new?template=bug.yml) with the smallest script and host setup that reproduce it. Tell us what you expected, what happened and which build you ran. A failing example is useful even if you don't have a patch.
+Search [existing reports](https://github.com/Mvrxel/hemobyte/issues) first. If yours is new, [report a bug](https://github.com/Mvrxel/hemobyte/issues/new?template=bug.yml) with the smallest script and host setup that reproduce it. Say what you expected, what happened and which build you ran.
 
-Use invented inputs. Leave out credentials, customer data, checkpoints and saved sessions. A record can include every tool argument and reply.
+A failing example is useful even without a patch. Use invented inputs. Leave out credentials, customer data, checkpoints and saved sessions; a record can include every tool argument and reply.
 
 ## Send one fix
 
@@ -15,4 +17,11 @@ Use invented inputs. Leave out credentials, customer data, checkpoints and saved
 3. Keep the patch focused. Leave unrelated formatting, refactors and dependency updates for another time.
 4. Link the report or include the reproduction in the PR. Explain the cause, what changed for the caller and which checks you ran. Mention anything you couldn't test.
 
-Run `blood test --release` for engine changes. For a host fix, use the [C and Python checks](examples/c_host/README.md) or the [Node and workerd checks](wasm/README.md#build-and-test). For CLI changes, build the shell, run `tools/references.sh` and then `python3 -m unittest discover -s tests/cli`.
+Run the checks for what you changed:
+
+| Change | Checks |
+| --- | --- |
+| Engine | `blood test --release` |
+| C or Python host | The [C and Python checks](examples/c_host/README.md) |
+| Node or workerd host | The [Node and workerd checks](wasm/README.md#build-and-test) |
+| CLI | Build the shell, run `tools/references.sh`, then `python3 -m unittest discover -s tests/cli` |

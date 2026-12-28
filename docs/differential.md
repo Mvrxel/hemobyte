@@ -1,6 +1,6 @@
 # Differential testing
 
-`tools/differential.py` runs the same JavaScript file in `build/qjs`, which decides what is correct, and in other engines, then reports every observable difference. It needs Python 3.13 and nothing outside the standard library.
+`tools/differential.py` runs the same JavaScript file in `build/qjs`, which decides what is correct, and in other engines, then reports every observable difference. It needs Python 3.13 and only the standard library.
 
 ```sh
 python3 tools/differential.py                                   # committed cases, qjs against qjs-ng
@@ -11,17 +11,24 @@ python3 tools/differential.py --engine build/hemobyte a.js dir/ --json build/dif
 python3 tests/differential/test_differential.py                 # checks the runner itself
 ```
 
-`--engine` can be repeated. `--reference` replaces `build/qjs`, `--timeout` defaults to 10 seconds, and `--json -` writes the report to stdout and the summary to stderr. The exit status is 0 only when every comparison matches, 1 for any other outcome, and 2 for a usage or setup error.
+The exit status is 0 only when every comparison matches, 1 for any other outcome, and 2 for a usage or setup error.
+
+- `--engine` can be repeated.
+- `--reference` replaces `build/qjs`.
+- `--timeout` defaults to 10 seconds.
+- `--memory` limits the data each process may allocate, 1 GiB by default, so a runaway engine cannot exhaust the orb.
+- `--json -` writes the report to stdout and the summary to stderr.
 
 ## What an engine must do
 
-The runner calls `engine file.js`, or `engine -m file.mjs` for modules. A `.js` file that starts with `import` or `export` is also a module, which is the rule `build/qjs` applies. The engine needs `print` for strings, a nonzero exit status after an uncaught exception, and the exception on stderr as `Name: message`. It must also write a thrown string to stderr, because the phase check depends on it.
-
-An engine declines a program it cannot run yet by writing `UnsupportedError: reason` to stderr and exiting with status 2. Both are required. The outcome is then `unsupported` with that reason, and it still fails the run.
+- Run `engine file.js`, or `engine -m file.mjs` for modules. A `.js` file that starts with `import` or `export` is also a module, as in `build/qjs`.
+- Provide `print` for strings.
+- After an uncaught exception, exit nonzero and write `Name: message` to stderr. Write a thrown string to stderr too, because the phase check depends on it.
+- To decline a program it cannot run yet, write `UnsupportedError: reason` to stderr **and** exit with status 2. The outcome is then `unsupported` with that reason, which still fails the run.
 
 ## What is compared
 
-Each engine runs in its own empty working directory with the same path to the script, a fixed environment (`TZ=UTC`, `LC_ALL=C.UTF-8`) and no stdin. These differences fail a case:
+Each engine runs in its own empty working directory with the same script path, `TZ=UTC`, `LC_ALL=C.UTF-8` and no stdin. These differences fail a case:
 
 | Difference | Meaning |
 | --- | --- |
@@ -32,9 +39,9 @@ Each engine runs in its own empty working directory with the same path to the sc
 | `error_phase` | `early` (before the first statement), `runtime`, or `rejection` (an unhandled promise). |
 | `files` | The scripts left different files in the working directory. |
 
-A different message on an uncaught error is only a note, and stack traces are ignored. Messages that a script prints are part of stdout and do count.
+A different message on an uncaught error is only a note, and stack traces are ignored. Messages that a script prints are part of stdout and count.
 
-To tell an early error from a silent runtime error, the runner repeats a failed run that printed nothing with a `throw` in front of the program. If the marker appears on stderr, the program parsed and linked. In a module, `early` means before the module's own body, so a dependency that throws without printing is also `early`.
+To tell an early error from a silent runtime error, the runner reruns a failed run that printed nothing with a `throw` in front of the program. If the marker reaches stderr, the program parsed and linked. In a module, `early` means before the module's own body, so a dependency that throws without printing is also `early`.
 
 ## Outcomes
 
@@ -47,23 +54,30 @@ To tell an early error from a silent runtime error, the runner repeats a failed 
 | `timeout`, `output_limit` | The runner stopped the engine at the time limit or after 8 MiB on one stream. |
 | `inconclusive` | The reference crashed, was stopped, or gave two different answers. Nothing was verified. |
 
-The JSON report holds the outcome, differences, notes and full observation of every comparison, the counts per engine, and SHA-256 values of the engines and scripts. Each process may allocate 1 GiB of data (`--memory`), so a runaway engine cannot exhaust the orb.
+The JSON report holds the outcome, differences, notes and full observation of every comparison, the counts per engine, and SHA-256 values of the engines and scripts.
 
 ## Cases
 
-`cases/core` needs only `print`, and `00` to `02` need no builtins at all. `cases/full` covers conversion order, number formatting, objects, regular expressions, generators, promise order, modules and a small interpreter.
+- `cases/core` needs only `print`, and `00` to `02` need no builtins at all.
+- `cases/full` covers conversion order, number formatting, objects, regular expressions, generators, promise order, modules and a small interpreter.
+- `--generate N` writes N programs to `build/differential/`, named by profile, seed and index. The same three values always give the same program, and the file can be passed back as an input. `core` programs use operators, control flow, functions and exceptions; `full` programs add builtins whose results the specification fixes exactly.
 
 Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental` and `build/hemobyte`. Both default pins throw `ReferenceError` before reaching the first observation. With the flag, Bellard differs on `temporal_duration.js`: it drops subsecond fields and a minus sign when balancing, counts a negative fractional month differently and accepts `PT1.0H0M`.
 
-`--generate N` writes N programs to `build/differential/`, named by profile, seed and index. The same three values always give the same program, and the file can be passed back as an input. `core` programs use operators, control flow, functions and exceptions. `full` programs add builtins whose results the specification fixes exactly.
+## Limits
+
+- Error types are read from stderr and must end in `Error`. Other names and thrown values are compared only as notes.
+- Matching `qjs` does not prove conformance, because `qjs` has bugs too. Use test262 for that.
+- Generated programs avoid messages, sort callback counts, deep recursion and inexact math functions such as `Math.sin`.
+- Time and memory use are not compared.
 
 ## Real differences between the references
 
-`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree. Running that directory against `qjs-ng` demonstrates that mismatches exit nonzero. Hemobyte follows `qjs` there with three exceptions:
+`cases` agrees between the pinned `qjs` and `qjs-ng`. `upstream` holds programs on which they disagree; running it against `qjs-ng` shows that mismatches exit nonzero. Hemobyte follows `qjs` there with three exceptions:
 
-- In `async-generator-drain.js`, it follows [AsyncGeneratorDrainQueue](https://tc39.es/ecma262/#sec-asyncgeneratordrainqueue) and [AsyncGeneratorAwaitReturn](https://tc39.es/ecma262/#sec-asyncgeneratorawaitreturn) so callers never wait indefinitely for a queued request after completion.
-- In `array-from-async-close.js`, the [async-from-sync adapter](https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation) already closed the iterator on a rejected yield. Calling `return` again could repeat an external side effect. Hemobyte calls it once and preserves the original rejection.
-- In `array_steps.js`, `nested_frames.js` and `stack_overflow.js`, too deep recursion throws a `RangeError` as in quickjs-ng, V8 and JavaScriptCore. Scripts and host programs test for that class.
+- `async-generator-drain.js`: it follows [AsyncGeneratorDrainQueue](https://tc39.es/ecma262/#sec-asyncgeneratordrainqueue) and [AsyncGeneratorAwaitReturn](https://tc39.es/ecma262/#sec-asyncgeneratorawaitreturn), so callers never wait indefinitely for a queued request after completion.
+- `array-from-async-close.js`: the [async-from-sync adapter](https://tc39.es/ecma262/#sec-asyncfromsynciteratorcontinuation) already closed the iterator on a rejected yield, and calling `return` again could repeat an external side effect. Hemobyte calls it once and keeps the original rejection.
+- `array_steps.js`, `nested_frames.js` and `stack_overflow.js`: too deep recursion throws a `RangeError`, as in quickjs-ng, V8 and JavaScriptCore. Scripts and host programs test for that class.
 
 | Case | qjs | quickjs-ng |
 | --- | --- | --- |
@@ -76,7 +90,7 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `default-arrow-template.js` | Rejects a regexp in a template in an arrow parameter default | Prints `[)]` |
 | `cyclic_labels.js` | Runs | Rejects the program: `InternalError: invalid opcode` |
 | `string_spread.js` | `{..."ab"}` copies the characters | Gives `{}` |
-| `spread_failed_step.js` | A failing iterator step ends the spread | Also calls the iterator's `return` |
+| `spread_failed_step.js` | A failing iterator step ends the spread without calling `return` | Also calls the iterator's `return` |
 | `for-await-errors.js` | Does not close on a failed step; closes on a rejected sync value or binding error | Also closes on a failed step |
 | `array_from_iterator.js` | Reads the iterator once and does not close after `next` throws | Reads it twice and closes it |
 | `bigint_fraction_order.js` | `-0.5 < -1n` is false | True: the sign is ignored when binary exponents differ |
@@ -95,7 +109,6 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `proxy_for_in_parent.js` | Probes the parent when own keys run out, skips a deleted key, then visits inherited `c` | Probes earlier, visits the deleted key and can miss `c` |
 | `proxy_integrity.js` | Checks extensibility before listing keys for `isSealed` and `isFrozen` | Checks it after inspecting the descriptors |
 | `stack_overflow.js` | `InternalError` | `RangeError` |
-| `spread_failed_step.js` | A failing iterator step ends spread without calling `return` | Calls `return` |
 | `print_objects.js` | Prints regular expressions and dates as such, typed arrays with their elements, iterators by class | Uses `ToString` |
 | `print_values.js` | `print(-0)` gives `-0`, `print(1n)` gives `1n`, objects are inspected | Uses `ToString`, and stops at a NUL |
 | `dynamic-error-order.js` | Missing, invalid and unlinked imports reject between two chained promise callbacks | The second callback runs before all three rejection handlers |
@@ -120,11 +133,21 @@ Run `tests/differential/temporal/*.js` separately with `build/qjs --experimental
 | `view_out_of_bounds.js` | A `DataView` outside its buffer reports length and offset 0, and every stored NaN has the same bits | The getters throw `TypeError`, and a NaN keeps its sign and payload |
 | `assign_to_call.js` | Sloppy `f() = 1` calls `f`, then throws `ReferenceError` | `SyntaxError` |
 
-`cases/eval` leaves out two points where both pins agree and hemobyte follows the specification instead. In a sloppy function that repeats a parameter name, `eval("a")` reads the last `a`, like the function's own code. The pins read the first. When a parameter has a default, the pins also give the body its own copy of the parameters, so an assignment made by an eval in one place does not show in the other.
+quickjs-ng runs any plain file that parses as a module in module mode, which makes sloppy scripts strict. The runner detects this, passes `--script` and records it as `script_arguments`.
 
-`cases/scope/parameter-defaults.js` leaves out three such points as well. The pins lose an assignment that a later default makes to an earlier plain parameter, as in `(a, b = (a = 8)) => a`. A computed key that reads a later parameter, as in `({ [b]: a, b }) => a`, and a `catch` pattern's default that reads a later name both get `undefined` there. The specification keeps the assignment and throws `ReferenceError` for both reads, and so does hemobyte.
+`qjs` crashes with SIGSEGV on quickjs-ng's `tests/module-failed-resolution.js`, which imports a cycle containing a missing module, then the cycle's other member. The runner reports `inconclusive` there.
 
-Both pins also leave the specification in these programs, and hemobyte follows it. `cases/scope/arguments-block-function.js` and the `qjs_differs_from_spec.js` files in `scope`, `eval`, `strings` and `classes` keep those differences visible in the default run:
+### Syntax error positions
+
+`upstream/syntax_error_positions.js` compares where hemobyte and qjs place the same syntax error. qjs gives no place for an undefined private name or for `-a ** b`, and hemobyte does. Where the parsers give up at different points or word an error differently, the place can differ too: qjs reports a repeated class name after the class, hemobyte after the name.
+
+For modules, qjs gives no place for an export of an undeclared name, and hemobyte does. qjs reports a repeated export name after it, hemobyte at the name. Neither gives a place for an error found while linking.
+
+## Where hemobyte follows the specification and both pins do not
+
+Both pins accept `export const a = 1 2;`, because they do not check for a semicolon after an exported `var`, `let` or `const`. Hemobyte rejects it, as the specification says.
+
+`cases/scope/arguments-block-function.js` and the `qjs_differs_from_spec.js` files in `scope`, `eval`, `strings` and `classes` keep these differences visible in the default run:
 
 | Program | Both pins | hemobyte |
 | --- | --- | --- |
@@ -152,33 +175,35 @@ Both pins also leave the specification in these programs, and hemobyte follows i
 | `super[key]` when evaluating `key` replaces the prototype | Reads the old prototype | Reads the new one |
 | A failed write or `delete`, or an undeclared assignment, in the heritage or a computed key of a class in sloppy code | Runs as sloppy code | Throws, because all of a class is strict code |
 
-Node agrees with the pins on such assignments. SpiderMonkey, JavaScriptCore and engine262 follow the specification. Both pins exclude the test262 cases for it (`S11.13.1_A6*` and `S11.13.2_A6*`) in `test262.conf`. They also exclude `assign-to-global-undefined.js`, where strict `x = (globalThis.x = 1)` must throw `ReferenceError`. Hemobyte assigns there, as the pins, V8, SpiderMonkey and JavaScriptCore do.
+Node agrees with the pins on assignments whose right side declares or deletes the target; SpiderMonkey, JavaScriptCore and engine262 follow the specification. Both pins exclude the test262 cases for it (`S11.13.1_A6*` and `S11.13.2_A6*`) in `test262.conf`. They also exclude `assign-to-global-undefined.js`, where strict `x = (globalThis.x = 1)` must throw `ReferenceError`; hemobyte assigns there, as the pins, V8, SpiderMonkey and JavaScriptCore do.
 
-Neither pin has `RegExp.$1`, `RegExp.input` or the other accessors that describe the last match, and both skip `legacy-regexp` in test262. Hemobyte follows the [proposal](https://github.com/tc39/proposal-regexp-legacy-features), and `spec/regexp_legacy.js` shows the difference. A RegExp made by a subclass empties the accessors when it matches, so reading them throws `TypeError`, and its `compile` throws too. Both pins and V8 let `compile` through. V8 also has the accessors, but a subclass updates them there, assigning to a read-only one does nothing, and a match counts even if writing `lastIndex` then throws.
+### Cases left out of the default run
 
-A RegExp also belongs to the realm that made it. When one realm's `exec` matches a RegExp of another, hemobyte updates the accessors of neither, and `compile` throws `TypeError` for a RegExp of another realm. The pins' `compile` checks only that it gets a RegExp. Their shells cannot create a realm, so this comes from their source and no differential case shows it.
+These cases leave out points where both pins agree and hemobyte differs:
 
-`cases/number` leaves out three inputs where both pins agree and hemobyte prints what Node prints instead. For some powers of two the pins give more digits than the specification allows: `2 ** -24` is `5.9604644775390625e-8` there and `5.960464477539063e-8` in hemobyte. The other two need more than 20 significant digits, where the specification permits either result and hemobyte rounds exactly. `Number("9007199254740993.0000000000000000000000000000001")` gives `9007199254740992` in the pins and `9007199254740994` in hemobyte, and `parseFloat` of 2 to the 1024 minus 2 to the 970 gives `Number.MAX_VALUE` and `Infinity`. `cases/full/numbers.js` still mismatches on six `Math.cbrt` results, which are one bit off in the pins and correctly rounded in hemobyte.
+- `cases/eval`: in a sloppy function that repeats a parameter name, `eval("a")` reads the last `a`, like the function's own code; the pins read the first. When a parameter has a default, the pins also give the body its own copy of the parameters, so an assignment made by an eval in one place does not show in the other.
+- `cases/scope/parameter-defaults.js`: the pins lose an assignment that a later default makes to an earlier plain parameter, as in `(a, b = (a = 8)) => a`. A computed key that reads a later parameter, as in `({ [b]: a, b }) => a`, and a `catch` pattern's default that reads a later name both get `undefined` in the pins. The specification and hemobyte keep the assignment and throw `ReferenceError` for both reads.
+- `cases/number`: three inputs where hemobyte prints what Node prints. For some powers of two the pins give more digits than the specification allows: `2 ** -24` is `5.9604644775390625e-8` there and `5.960464477539063e-8` in hemobyte. The other two need more than 20 significant digits, where the specification permits either result and hemobyte rounds exactly: `Number("9007199254740993.0000000000000000000000000000001")` gives `9007199254740992` in the pins and `9007199254740994` in hemobyte, and `parseFloat` of 2 to the 1024 minus 2 to the 970 gives `Number.MAX_VALUE` and `Infinity`.
 
-`cases/jobs/async-generator-errors.js` also records a shared quirk. When `await` encounters a native promise whose `constructor` getter throws, both pins and hemobyte reject the ordinary async function's outer promise without running its surrounding `catch` or `finally`. In an async generator they throw at the suspension point, so `catch` and `finally` run.
+`cases/full/numbers.js` still mismatches on six `Math.cbrt` results, which are one bit off in the pins and correctly rounded in hemobyte.
 
-`cases/objects/23_restricted_functions.js` records another. The specification makes `f.caller` and `f.arguments` throw `TypeError` for every function. For a plain sloppy function both pins and hemobyte give `undefined`, so code that only reads them keeps running.
+### Legacy RegExp accessors
 
-`cases/function/bind-native.js` and `cases/function/source.js` print the source of bound functions. Both pins print names such as `function bound f()`, which the [NativeFunction grammar](https://tc39.es/ecma262/#sec-function.prototype.tostring) does not allow. Hemobyte keeps `bound f` as the function's `name` and prints anonymous native source. It still reads and converts a replacement name, as both pins do.
+Neither pin has `RegExp.$1`, `RegExp.input` or the other accessors that describe the last match, and both skip `legacy-regexp` in test262. Hemobyte follows the [proposal](https://github.com/tc39/proposal-regexp-legacy-features), and `spec/regexp_legacy.js` shows the difference.
 
-`upstream/syntax_error_positions.js` covers the places where hemobyte and qjs report the same syntax error. qjs gives no place for an undefined private name or for `-a ** b`, and hemobyte does. Where the parsers give up at different points or word an error differently, the place can differ too: qjs reports a repeated class name after the class, for example, and hemobyte after the name.
+- A RegExp made by a subclass empties the accessors when it matches, so reading them throws `TypeError`, and its `compile` throws too. Both pins and V8 let `compile` through.
+- V8 also has the accessors, but there a subclass updates them, assigning to a read-only one does nothing, and a match counts even if writing `lastIndex` then throws.
+- A RegExp belongs to the realm that made it. When one realm's `exec` matches a RegExp of another, hemobyte updates the accessors of neither, and `compile` throws `TypeError` for a RegExp of another realm. The pins' `compile` checks only that it gets a RegExp; their shells cannot create a realm, so this comes from their source and no differential case shows it.
 
-For modules, qjs gives no place for an export of an undeclared name, and hemobyte does. qjs reports a repeated export name after it, and hemobyte at the name. Neither gives a place for an error found while linking. Both pins also accept `export const a = 1 2;`, because they do not check for a semicolon after an exported `var`, `let` or `const`; hemobyte rejects it, as the specification says.
+### Bound function source
 
-Both pins can disagree with test262. The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding. Report these separately from agreement with `qjs`.
+`cases/function/bind-native.js` and `cases/function/source.js` print the source of bound functions. Both pins print names such as `function bound f()`, which the [NativeFunction grammar](https://tc39.es/ecma262/#sec-function.prototype.tostring) does not allow. Hemobyte keeps `bound f` as the function's `name` and prints anonymous native source, and still reads and converts a replacement name, as both pins do.
 
-quickjs-ng also runs any plain file that parses as a module in module mode, which makes sloppy scripts strict. The runner detects this and passes `--script`; the report records it as `script_arguments`.
+### Quirks hemobyte shares with both pins
 
-`qjs` itself crashes with SIGSEGV on `tests/module-failed-resolution.js` from quickjs-ng: it imports a cycle that contains a missing module, then imports the other member of the cycle. The runner reports `inconclusive` there.
+- `cases/jobs/async-generator-errors.js`: when `await` meets a native promise whose `constructor` getter throws, an ordinary async function's outer promise rejects without running its surrounding `catch` or `finally`. In an async generator the throw happens at the suspension point, so `catch` and `finally` run.
+- `cases/objects/23_restricted_functions.js`: the specification makes `f.caller` and `f.arguments` throw `TypeError` for every function. For a plain sloppy function all three give `undefined`, so code that only reads them keeps running.
 
-## Limits
+### Where both pins disagree with test262
 
-- Error types are read from stderr and must end in `Error`. Other names and thrown values are compared only as notes.
-- Matching `qjs` does not prove conformance, because `qjs` has bugs too. Use test262 for that.
-- Generated programs avoid messages, sort callback counts, deep recursion and inexact math functions such as `Math.sin`.
-- Time and memory use are not compared.
+The object probes print `SPEC` for such cases: `Object.defineProperties` installs an earlier key before a later bad descriptor throws, and assignment to `undefined[key]` converts the key before throwing. In the scope probes, `continue` can leave closures sharing the last iteration's binding. Report these separately from agreement with `qjs`.

@@ -18,17 +18,36 @@ tools/references.sh quickjs-fast quickjs-ng-fast
 | `quickjs-fast`, `quickjs-ng-fast` | the same two revisions | `build/qjs-fast`, `build/qjs-ng-fast` |
 | `test262` | [tc39/test262 `3bdf15a`](https://github.com/tc39/test262/commit/3bdf15a6e251c469fea90cc613486b84272785a7) | `.deps/test262` |
 
-Each engine must print the expected output of a small program before the script records it. `build/references.json` then holds the machine, tool versions, source revisions, binary hashes, build commands and the exact compile and link commands of the C engines. Building one target keeps the other records unless the machine has changed.
-
-The script stops if a checkout has modified tracked files. To recover from an interrupted fetch, delete that directory under `.deps/`. Don't run upstream builds inside `.deps/quickjs`: its objects live there, and Make would reuse objects built with other flags.
+Each engine must print the expected output of a small program before the script records it in `build/references.json`. That file holds the machine, tool versions, source revisions, binary hashes, build commands and the exact compile and link commands of the C engines. Building one target keeps the other records unless the machine has changed.
 
 On the [recorded orb](orb.json), a cold run of the three default targets takes 40 s. A warm run takes 2 s and leaves the binaries and `build/references.json` unchanged.
+
+## When the script stops
+
+- The script stops if a checkout has modified tracked files.
+- To recover from an interrupted fetch, delete that directory under `.deps/`.
+- **Don't run upstream builds inside `.deps/quickjs`.** Its objects live there, and Make would reuse objects built with other flags.
+
+## The ordinary builds use upstream's release settings
+
+- `build/qjs` uses upstream's Makefile with clang-19: `-O2 -fwrapv -g`, no link-time optimization, and Temporal and Intl enabled.
+- `build/qjs-ng` uses upstream's CMake Release build with clang-19: `-O3 -DNDEBUG`, no link-time optimization.
+
+**The CPU targets differ.** Blood compiles for `x86-64-v3` (AVX2) by default, and these C builds for baseline x86-64. State this next to any speed comparison with them; the fast builds have no such gap.
+
+## Conformance numbers aren't directly comparable
+
+Both QuickJS projects keep their expected test262 failures against other test262 revisions (`61dc4de` for bellard, `e4fbf57` for quickjs-ng), so those lists may not match this pin. The script doesn't build either project's `run-test262`.
 
 ## The fast builds are the fastest we measured
 
 They get every option that hemobyte's build can get: the optimization level, full link-time optimization, the `x86-64-v3` CPU target, profile-guided optimization and the link options below. The script builds each engine with counters, runs every tuning workload once with it and builds again with that profile. No held-out workload takes part.
 
-We timed nine configurations of each engine on the 84 tuning workloads. The table gives the geometric mean speedup over upstream's own release settings, from three timings per workload:
+All of them add `-ffp-contract=off` and link with LLD. Otherwise Clang fuses `a * b + c` into one instruction on `x86-64-v3`, which rounds once where JavaScript rounds twice. Both fast builds print the expected answer on every workload.
+
+### Compiler options
+
+We timed nine configurations of each engine on the 84 tuning workloads. The table gives the geometric mean speedup over upstream's own release settings, from three timings per workload. The script uses the bold ones:
 
 | Options | QuickJS | QuickJS-NG |
 |---|---:|---:|
@@ -42,9 +61,17 @@ We timed nine configurations of each engine on the 84 tuning workloads. The tabl
 | `-O2 -march=x86-64-v3 -flto`, PGO | 1.177× | **1.209×** |
 | `-O3 -march=x86-64-v3 -flto`, PGO | **1.212×** | 1.195× |
 
-The script uses the bold ones. For QuickJS-NG the best three are within noise of each other. Without PGO no option helped by more than 3%.
+For QuickJS-NG the best three are within noise of each other. Without PGO no option helped by more than 3%.
 
-**The link options are measured too**, because hemobyte's release build has the same three kinds. An order file places the functions that most tuning workloads run next to each other. Four LLVM options (`loop_options` in the script) keep the state of an interpreter loop in registers. A pad fixes where `JS_CallInternal`, the function with the interpreter loop, starts in a cache line, because its speed depends on that. The speedup here is over the bold build of the same engine, on the same 84 workloads:
+### Link options
+
+Hemobyte's release build has the same three kinds of link option:
+
+- An order file places the functions that most tuning workloads run next to each other.
+- Four LLVM options (`loop_options` in the script) keep the state of an interpreter loop in registers.
+- A pad fixes where `JS_CallInternal`, the function with the interpreter loop, starts in a cache line, because its speed depends on that.
+
+The speedup is over the bold build of the same engine, on the same 84 workloads. The script adds the bold ones:
 
 | Added at the link | QuickJS | QuickJS-NG |
 |---|---:|---:|
@@ -53,19 +80,8 @@ The script uses the bold ones. For QuickJS-NG the best three are within noise of
 | Order file and LLVM options | 0.981× | **1.035×** |
 | Function 16 bytes into a cache line | **1.010×** | not timed |
 
-The script adds the bold ones. We chose the position by timing `int` and `crypto` with the function 0, 16, 32 and 48 bytes into a cache line. For QuickJS-NG no position was faster on both.
+We chose the position by timing `int` and `crypto` with the function 0, 16, 32 and 48 bytes into a cache line. For QuickJS-NG no position was faster on both.
 
-**The two engines record their profiles differently.** The order file needs one profile file per run, so QuickJS-NG gets that. All runs of QuickJS add to one file instead, which loses the targets of indirect calls. With the targets Clang turns those calls into direct ones, and QuickJS is 9% slower (0.914×).
+### Profiles
 
-All of them add `-ffp-contract=off` and link with LLD. Otherwise Clang fuses `a * b + c` into one instruction on `x86-64-v3`, which rounds once where JavaScript rounds twice. Both fast builds print the expected answer on every workload.
-
-## The ordinary builds use upstream's release settings
-
-- `build/qjs` uses upstream's Makefile with clang-19: `-O2 -fwrapv -g`, no link-time optimization, and Temporal and Intl enabled.
-- `build/qjs-ng` uses upstream's CMake Release build with clang-19: `-O3 -DNDEBUG`, no link-time optimization.
-
-**The CPU targets differ.** Blood compiles for `x86-64-v3` (AVX2) by default, and these C builds for baseline x86-64. State this next to any speed comparison with them. The fast builds have no such gap.
-
-## Conformance numbers aren't directly comparable
-
-Both QuickJS projects keep their expected test262 failures against other test262 revisions (`61dc4de` for bellard, `e4fbf57` for quickjs-ng), so those lists may not match this pin. The script doesn't build either project's `run-test262`.
+**The two engines record their profiles differently.** The order file needs one profile file per run, so QuickJS-NG gets that. All runs of QuickJS add to one file instead, which loses the targets of indirect calls; with the targets, Clang turns those calls into direct ones and QuickJS is 9% slower (0.914×).
