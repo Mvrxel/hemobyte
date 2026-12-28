@@ -21,7 +21,7 @@ Without `--workload`, it runs the whole tuning set. Pass workload or group names
 
 [Speed phase](speed.md) freezes the suite: workloads may be added, but none may be edited or removed. Each entry in `workloads.json` has a `set`:
 
-- **`tuning`**, 84 workloads, is what everybody profiles, trains and tunes on. It gives the headline.
+- **`tuning`**, 85 workloads, is what everybody profiles, trains and tunes on. It gives the headline.
 - **`held-out`**, 28 workloads, shows whether the gains are general. It runs only at milestones, with `--set held-out`, or `--set all` for both sets. Naming a held-out workload without `--set` stops the command.
 
 The held-out workloads are a quarter of the suite and come only from the ones added for this phase, in `quickjs`, `everyday`, `code` and `load`. **The groups `micro`, `real`, `app`, `octane`, `memory`, `roots` and `control` have nothing held out**, because earlier rounds were tuned on them. A gain that shows only there has no held-out check. Within each group we drew at random and kept the draw in which the two sets were closest in average ratio and spread at the start of the phase, so a gap that opens later means that the gains did not carry over.
