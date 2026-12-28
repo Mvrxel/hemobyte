@@ -39,7 +39,6 @@ export const scenes = (TH, calm) => {
         return m[m.length - 1][1];
     };
     const ART = {
-        coin: ['..cccc..', '.cwwcco.', 'cwcoocco', 'cwcoccco', 'cccocc.o', 'ccooocco', '.cccco..', '..oooo..'],
         mail: [
             'wwwwwwwwwwww',
             'waawwwwwwaaw',
@@ -276,7 +275,7 @@ export const scenes = (TH, calm) => {
             else this.rect(x + (w >> 1) - 6, y + Math.round(h * 0.55), 2, 2, 'a');
         }
     }
-    // The model's fix resumes: two refunds are never paid twice.
+    // The corrected script reuses both annotation receipts.
     const fix = (p, t, say) => {
         const { W, H } = p,
             F = H - 14,
@@ -287,7 +286,7 @@ export const scenes = (TH, calm) => {
         p.vessel(t, F);
         const done = [t > 2.35, t > 3.95, t > 9.75],
             pulse = (a, i) => Math.max(0.55, 1.3 - at(t, a, a + 0.6) * 0.75);
-        S.forEach((x, i) => p.door(x, F, done[i] ? pulse([2.35, 3.95, 9.75][i]) : 0, i < 2 ? 'coin' : 'mail'));
+        S.forEach((x, i) => p.door(x, F, done[i] ? pulse([2.35, 3.95, 9.75][i]) : 0, i < 2 ? 'page' : 'mail'));
         const hop = (a, x, k) => {
             const f = at(t, a, a + 0.45);
             if (f > 0 && f < 1) p.art(k, x - 5, F - r * 2 - 6 - Math.sin(f * 3.14) * 14 + f * 12);
@@ -311,8 +310,8 @@ export const scenes = (TH, calm) => {
                 [4.95, S[2] - 16],
             ]);
             go(x, { sq: 0.86 + 0.06 * Math.sin(t * 14) });
-            hop(1.9, x, 'coin');
-            hop(3.5, x, 'coin');
+            hop(1.9, x, 'page');
+            hop(3.5, x, 'page');
         }
         p.burst(S[2] - 16, F - r, t - 4.95, F);
         if (t > 4.95 && t < 6) p.art('bang', S[2] - 17, F - 40);
@@ -331,8 +330,8 @@ export const scenes = (TH, calm) => {
             hop(9.3, x, 'mail');
         }
         say(
-            t < 2.35 ? '' : t < 8.05 ? 'paid' : 'reused',
-            t < 3.95 ? '' : t < 8.45 ? 'paid' : 'reused',
+            t < 2.35 ? '' : t < 8.05 ? 'saved' : 'reused',
+            t < 3.95 ? '' : t < 8.45 ? 'saved' : 'reused',
             t < 4.95 ? '' : t < 7 ? 'typo' : t < 9.75 ? 'fixed' : 'sent'
         );
         return t > 4.95 && t < 5.1 ? 2 : 0;
@@ -346,7 +345,7 @@ export const scenes = (TH, calm) => {
             B = [10, 38, 66],
             X = 10,
             Y = 10,
-            ic = ['coin', 'coin', 'mail'],
+            ic = ['page', 'page', 'mail'],
             ok = t > 5;
         p.rect(X, Y, 62, 80, 'o');
         p.rect(X + 3, Y + 5, 56, 72, 'w');
@@ -411,7 +410,7 @@ export const scenes = (TH, calm) => {
                 ? 'Dry run: no writes yet'
                 : t < 5.7
                   ? 'Approve all three writes'
-                  : 'Two refunds issued, one email sent'
+                  : 'Two annotations saved, one report sent'
         );
         return t > 4.95 && t < 5.1 ? 2 : 0;
     };

@@ -33,7 +33,7 @@ const paintCode = (src, lang) => {
 };
 export { paintCode };
 // A textarea with its own text hidden over a coloured copy of it.
-document.querySelectorAll('textarea').forEach((t) => {
+document.querySelectorAll('textarea:not([readonly])').forEach((t) => {
     const box = document.createElement('div'),
         pre = document.createElement('pre');
     box.className = 'ed';

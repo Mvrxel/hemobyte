@@ -1,44 +1,15 @@
 import WORD from './word.json';
 import { paintCode } from './hl.js';
-import { scenes } from './scenes.js';
+import { SCN, TH, calm } from './wordmark.js';
 import { fallback as FALLBACK } from './cells.js';
 import cells from './cells.js?raw';
-import agent from './agent.txt?raw';
+import agent from './ci.txt?raw';
+import { connect } from './connect.js';
 import Worker from './engine.js?worker';
 
-const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const $ = (id) => document.getElementById(id);
-const B8 = (x, y) => {
-    let r = 0;
-    for (let b = 1; b < 8; b *= 2) {
-        const X = ((x / b) | 0) % 2,
-            Y = ((y / b) | 0) % 2;
-        r = r * 4 + 2 * ((X + Y) % 2) + Y;
-    }
-    return (r + 0.5) / 64;
-};
-const TH = new Float32Array(64);
-for (let i = 0; i < 64; i++) TH[i] = B8(i % 8, i >> 3);
-const SCN = scenes(TH, calm);
 const samples = $('samples').dataset;
-const engine = new Promise((ready, fail) => {
-    const worker = new Worker(),
-        pending = new Map();
-    let id = 0;
-    const call = (method, ...args) =>
-        new Promise((resolve, reject) => {
-            pending.set(++id, { resolve, reject });
-            worker.postMessage({ id, method, args });
-        });
-    worker.onerror = fail;
-    worker.onmessage = ({ data: { id, value, error } }) => {
-        const request = pending.get(id);
-        pending.delete(id);
-        if (error) request.reject(new Error(error));
-        else request.resolve(value);
-    };
-    call('init').then(() => ready(call), fail);
-});
+const engine = connect(new Worker());
 
 // 1. Hero: the script in the editor returns one tone per cell; the page only dithers it.
 {
@@ -344,159 +315,10 @@ const engine = new Promise((ready, fail) => {
     );
 }
 
-// 3. Speed: medians from results/speed-round14.json.gz.
-{
-    const RUNS = JSON.parse(samples.runs);
-    let b = 4,
-        sel = 'json-parse',
-        order = [],
-        raf = 0;
-    const ratio = (r) => Math.min(r[2], r[3]) / r[b],
-        c = $('chart'),
-        pick = $('pick'),
-        race = $('race');
-    race.innerHTML = ['QuickJS', 'QuickJS-NG', 'hemobyte']
-        .map((n) => `<div class="lane"><span>${n}</span><canvas></canvas><b></b></div>`)
-        .join('');
-    const draw = () => {
-        order = [...RUNS].sort((p, q) => ratio(p) - ratio(q));
-        const dpr = devicePixelRatio || 1,
-            n = order.length,
-            u = Math.max(2, Math.round(3 * dpr)),
-            W = Math.floor((c.clientWidth * dpr) / u),
-            H = Math.floor((c.clientHeight * dpr) / u);
-        c.width = W;
-        c.height = H;
-        const g = c.getContext('2d'),
-            top = Math.log2(12),
-            low = Math.log2(0.3),
-            Y = (v) => Math.round(((top - Math.log2(v)) / (top - low)) * (H - 2)),
-            one = Y(1);
-        order.forEach((r, i) => {
-            const a = Math.round((i * W) / n),
-                z = Math.max(a + 1, Math.round(((i + 1) * W) / n) - (W > 240 ? 1 : 0)),
-                v = ratio(r),
-                y = Y(Math.min(12, v)),
-                on = r[0] === sel;
-            for (let x = a; x < z; x++)
-                for (let yy = Math.min(y, one); yy < Math.max(y, one); yy++) {
-                    const f = Math.abs(yy - one) / Math.max(1, Math.abs(y - one)),
-                        hot = 0.35 + f * 0.8 > B8(x, yy);
-                    g.fillStyle = on ? '#fff' : v < 1 ? (hot ? '#ab9c9e' : '#372629') : hot ? '#dc203c' : '#5a0d1c';
-                    g.fillRect(x, yy, 1, 1);
-                }
-        });
-        g.fillStyle = '#ab9c9e';
-        g.fillRect(0, one, W, 1);
-        const wins = order.filter((r) => ratio(r) > 1).length,
-            mean = Math.exp(order.reduce((s, r) => s + Math.log(ratio(r)), 0) / n);
-        $('speedTitle').textContent = `Faster on ${wins} of ${n} benchmarks`;
-        $('mean').textContent = `${mean.toFixed(3)}× speedup (geometric mean).`;
-    };
-    const show = (play) => {
-        const r = RUNS.find((r) => r[0] === sel),
-            i = order.indexOf(r),
-            v = ratio(r),
-            t = [r[2], r[3], r[b]],
-            max = Math.max(...t);
-        draw();
-        c.setAttribute('aria-valuenow', i + 1);
-        c.setAttribute('aria-valuetext', `${r[0]}, ${v.toFixed(2)} times`);
-        pick.innerHTML = `<strong>${r[0]}</strong> <span>${v.toFixed(2)}×</span> <span class="muted">${r[1]}</span>`;
-        cancelAnimationFrame(raf);
-        const t0 = performance.now(),
-            lanes = [...race.children],
-            LONG = 2200;
-        const step = (now) => {
-            const e = play && !calm.matches ? ((now - t0) / LONG) * max : Infinity;
-            lanes.forEach((l, k) => {
-                const f = Math.max(0, Math.min(e, t[k]) / max);
-                const cv = l.querySelector('canvas'),
-                    w = Math.max(1, (cv.clientWidth / 4) | 0),
-                    g = cv.getContext('2d');
-                cv.width = w;
-                cv.height = 9;
-                for (let x = 0; x < w; x++)
-                    for (let y = 0; y < 9; y++) {
-                        const on = x / w < f && 0.25 + (0.85 * x) / w / Math.max(f, 0.02) > B8(x, y);
-                        g.fillStyle = on
-                            ? k === 2
-                                ? '#dc203c'
-                                : '#8f8183'
-                            : x / w < f
-                              ? k === 2
-                                  ? '#3c0912'
-                                  : '#372629'
-                              : '#151112';
-                        g.fillRect(x, y, 1, 1);
-                    }
-                l.querySelector('b').textContent =
-                    e >= t[k] ? `${t[k] < 10 ? t[k].toFixed(2) : Math.round(t[k])} ms` : '';
-            });
-            if (e < max) raf = requestAnimationFrame(step);
-        };
-        step(performance.now());
-    };
-    const at = (e) =>
-        order[Math.max(0, Math.min(83, (((e.clientX - c.getBoundingClientRect().left) / c.clientWidth) * 84) | 0))][0];
-    c.onpointermove = (e) => {
-        const n = at(e);
-        if (e.pointerType === 'mouse' && n !== sel) {
-            sel = n;
-            show(false);
-        }
-    };
-    c.onclick = (e) => {
-        sel = at(e);
-        show(true);
-    };
-    c.onkeydown = (e) => {
-        const d = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
-        if (d || e.key === 'Enter') {
-            e.preventDefault();
-            const i = order.findIndex((r) => r[0] === sel);
-            sel = order[Math.max(0, Math.min(83, i + (d || 0)))][0];
-            show(!d);
-        }
-    };
-    document.querySelectorAll('[data-b]').forEach(
-        (x) =>
-            (x.onclick = () => {
-                b = +x.dataset.b;
-                document.querySelectorAll('[data-b]').forEach((o) => o.setAttribute('aria-pressed', o === x));
-                race.children[2].firstElementChild.textContent = b === 5 ? 'hemobyte with machine code' : 'hemobyte';
-                show(true);
-            })
-    );
-    draw();
-    show(false);
-    addEventListener('resize', () => show(false));
-    new IntersectionObserver(
-        (e, o) => {
-            if (e[0].isIntersecting) {
-                o.disconnect();
-                show(true);
-            }
-        },
-        { threshold: 0.5 }
-    ).observe(race);
-}
-
 // 4. An agent's script against tools that live on this page.
 {
-    const LIST = [
-            ['listInvoices', 'Reads invoices'],
-            ['getCustomer', 'Looks up contact details'],
-            ['sendReminder', 'Simulates sending an email'],
-        ],
-        OFF = new Set(),
-        src = $('task'),
-        ans = $('ans');
-    src.value = agent;
-    $('tools').innerHTML = LIST.map(
-        ([n, d]) =>
-            `<label class="tool"><input type="checkbox" checked value="${n}"><b>${n}</b><span>${d}</span></label>`
-    ).join('');
+    const ans = $('ans');
+    $('task').innerHTML = paintCode(agent, 'js');
     const size = (n) => (n < 1000 ? `${n} bytes` : `${(n / 1000).toFixed(1)} kB`);
     let last = null,
         out = 0;
@@ -510,7 +332,7 @@ const engine = new Promise((ready, fail) => {
         prev = 0,
         first = on;
     const paint = () => {
-        const calls = last?.calls ?? Array.from({ length: 13 }, () => ['', 1]),
+        const calls = last?.calls ?? Array.from({ length: 2 }, () => ['', 1]),
             f = Math.min(1, t / PASS);
         SCN.trips($('flowA'), calls, true, f);
         SCN.trips($('flowB'), calls, false, f);
@@ -548,50 +370,18 @@ const engine = new Promise((ready, fail) => {
         }
     };
     requestAnimationFrame(tick);
-    const words = () => {
-        const n = last.calls.length,
-            text = last.error ? (last.line ? `Line ${last.line}: ` : '') + last.error : last.answer;
-        out = new TextEncoder().encode(text).length;
-        $('nCalls').textContent = `${n} tool ${n === 1 ? 'call' : 'calls'}`;
-        let nice = text;
-        if (!last.error)
-            try {
-                const v = JSON.parse(text);
-                nice = Array.isArray(v)
-                    ? v.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join('\n')
-                    : typeof v === 'string'
-                      ? v
-                      : JSON.stringify(v, null, 1);
-            } catch {}
-        const gone = (last.error?.match(/'(\w+)' is not defined/) || [])[1];
-        ans.textContent = OFF.has(gone)
-            ? `Line ${last.line}: ${gone} is disabled.`
-            : nice.split('\n').slice(0, 12).join('\n');
-    };
     const run = async () => {
         const call = await engine;
-        last = await call(
-            'agent',
-            src.value,
-            LIST.map((t) => t[0]).filter((n) => !OFF.has(n))
-        );
-        words();
+        last = await call('agent', agent);
+        if (last.error) {
+            ans.textContent = last.error;
+            return;
+        }
+        out = new TextEncoder().encode(last.answer).length;
+        $('nCalls').textContent = `${last.calls.length} tool calls`;
+        ans.textContent = JSON.parse(last.answer).join('\n');
         if (on) t = 0;
         paint();
-    };
-    document.querySelectorAll('#tools input').forEach(
-        (i) =>
-            (i.onchange = () => {
-                i.checked ? OFF.delete(i.value) : OFF.add(i.value);
-                run();
-            })
-    );
-    $('runAgent').onclick = run;
-    src.onkeydown = (e) => {
-        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-            e.preventDefault();
-            run();
-        }
     };
     engine.then(
         () =>
@@ -606,8 +396,6 @@ const engine = new Promise((ready, fail) => {
             ).observe(document.querySelector('.duel')),
         () => {
             ans.textContent = 'The WebAssembly engine couldn’t load.';
-            $('runAgent').disabled = true;
-            document.querySelectorAll('#tools input').forEach((i) => (i.disabled = true));
         }
     );
     paint();
@@ -632,21 +420,21 @@ const engine = new Promise((ready, fail) => {
     pick(0);
 }
 
-// 6. The pixel scenes illustrate replay. The mock bank runs against the actual engine.
+// 6. The pixel scenes illustrate replay. The comment example runs in the engine.
 SCN.live('fix', 13, 96, SCN.fix);
 SCN.live('plan', 10.5, 100, SCN.plan);
 SCN.live('ids', 9.5, 100, SCN.ids);
 {
-    const [message, count, button] = $('refund').children;
+    const [message, count, button] = $('comments').children;
     engine.then(
         (call) => {
             button.disabled = false;
             button.onclick = async () => {
                 button.disabled = true;
                 try {
-                    const { text, payments, next } = await call('refund');
+                    const { text, count: writes, next } = await call('retry');
                     message.textContent = text;
-                    count.textContent = `Bank calls: ${payments}`;
+                    count.textContent = `Comments: ${writes}`;
                     button.textContent = next;
                     button.disabled = false;
                 } catch {
@@ -658,154 +446,4 @@ SCN.live('ids', 9.5, 100, SCN.ids);
             message.textContent = 'The demo needs WebAssembly and a browser worker.';
         }
     );
-}
-
-// 7. The first-try suite: one cell per script, from a rerun judged by the suite's own rules.
-{
-    const T = JSON.parse(samples.first),
-        host = $('field'),
-        results = $('case').querySelectorAll('td');
-    const labels = {
-        "ReferenceError: 'Intl' is not defined": 'Missing Intl',
-        'ReferenceError: Intl is not defined': 'Missing Intl',
-        'RangeError: Date value is NaN': 'Invalid date',
-        'RangeError: BigInt is too large to allocate': 'BigInt too large',
-    };
-    let sel = 199;
-    const cv = [...host.querySelectorAll('canvas')],
-        px = cv.map((c) => new SCN.Pix(c));
-    let cols = 75,
-        U = 4,
-        S = 4;
-    const { C } = SCN;
-    const draw = () => {
-        const w = cv[0].parentElement.clientWidth;
-        cols = w >= 420 ? 50 : 30;
-        const rows = T.length / cols;
-        [S, U] = [7, 8]
-            .map((s) => [s, Math.max(1, Math.floor((w / (cols * s)) * 2) / 2)])
-            .sort((a, b) => b[0] * b[1] - a[0] * a[1])[0];
-        px.forEach((p, e) => {
-            p.size(cols * S, rows * S);
-            p.b.fill(C.k);
-            cv[e].style.width = cols * S * U + 'px';
-            T.forEach((t, i) => {
-                const x = (i % cols) * S,
-                    y = ((i / cols) | 0) * S,
-                    bad = e in t[1];
-                for (let b = 0; b < 6; b++)
-                    for (let a = 0; a < 6; a++) {
-                        if ((a === 0 || a === 5) && (b === 0 || b === 5)) continue;
-                        const mid = a > 1 && a < 4 && b > 1 && b < 4;
-                        if (bad && mid) continue;
-                        p.set(x + a, y + b, bad ? C.w : mid ? C.e : a + b < 4 ? C.h : a + b > 7 ? C.e : C.r);
-                    }
-                if (i === sel)
-                    for (let q = 0; q < 7; q++) {
-                        for (const [a, b] of [
-                            [q - 1, -1],
-                            [q, 6],
-                            [-1, q],
-                            [6, q - 1],
-                        ])
-                            p.set(x + a, y + b, C.c);
-                    }
-            });
-            p.show();
-        });
-        const [summary, bad, note] = T[sel];
-        const number = `Script ${sel + 1}`;
-        cv[0].setAttribute('aria-valuenow', sel + 1);
-        cv[0].setAttribute('aria-valuetext', `${number}: ${summary}`);
-        $('scriptNumber').textContent = number + '\n';
-        $('request').textContent = summary + '\n';
-        $('difference').textContent = note ? note + '\n' : '';
-        results.forEach((cell, i) => {
-            cell.classList.toggle('hot', i in bad);
-            cell.textContent = ` ${labels[bad[i]] ?? bad[i] ?? 'Passed'}\n`;
-            cell.title = bad[i] ?? '';
-        });
-    };
-    const at = (c, e) => {
-        const r = c.getBoundingClientRect(),
-            x = (((e.clientX - r.left) / r.width) * cols) | 0,
-            y = (((e.clientY - r.top) / r.height) * (T.length / cols)) | 0;
-        return Math.max(0, Math.min(T.length - 1, y * cols + Math.min(cols - 1, x)));
-    };
-    cv.forEach((c) => {
-        const go = (e) => {
-            const n = at(c, e);
-            if (n !== sel) {
-                sel = n;
-                draw();
-            }
-        };
-        c.onclick = go;
-        c.onpointermove = (e) => {
-            if (e.pointerType === 'mouse') go(e);
-        };
-    });
-    cv[0].onkeydown = (e) => {
-        const d = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: cols, ArrowUp: -cols }[e.key];
-        if (d) {
-            e.preventDefault();
-            sel = Math.max(0, Math.min(T.length - 1, sel + d));
-            draw();
-        }
-    };
-    new ResizeObserver(draw).observe(host);
-    draw();
-}
-
-// 8. The closing wordmark fills with blood when you reach it.
-{
-    const c = $('lit'),
-        p = new SCN.Pix(c),
-        { C } = SCN;
-    let t = calm.matches ? 9 : 0,
-        seen = false,
-        last = 0;
-    const draw = () => {
-        const W = WORD.w,
-            H = WORD.h;
-        p.size(W, H);
-        p.b.fill(C.k);
-        const full = SCN.cl(t / 3.2),
-            lev = H * (1 - full * 1.12);
-        WORD.rows.forEach((r, y) => {
-            for (let x = 0; x < W; x++)
-                if (r[x] === '1') {
-                    const top = lev + Math.sin(x * 0.09 + t * 2.2) * 1.6 + Math.sin(x * 0.21 - t * 1.4),
-                        d = y - top;
-                    if (d < 0) p.set(x, y, (x + y) % 2 ? C.g : C.d);
-                    else
-                        p.tone(
-                            x,
-                            y,
-                            d < 1.5 && full < 1
-                                ? 4.6
-                                : 3.25 - (y / H) * 0.9 + 0.45 * Math.sin(x * 0.05 + y * 0.12 - t * 1.3)
-                        );
-                }
-        });
-        p.show();
-    };
-    new IntersectionObserver(
-        (e) => {
-            seen = e[0].isIntersecting;
-        },
-        { threshold: 0.6 }
-    ).observe(c);
-    const tick = (n) => {
-        requestAnimationFrame(tick);
-        if (n - last < 62) return;
-        const d = Math.min(0.12, (n - last) / 1000);
-        last = n;
-        if (seen && !calm.matches) {
-            t += d;
-            draw();
-        }
-    };
-    requestAnimationFrame(tick);
-    draw();
 }

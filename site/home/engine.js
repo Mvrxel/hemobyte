@@ -1,11 +1,14 @@
-import { Engine, Sandbox, ScriptError } from '../../wasm/src/sandbox.js';
+import { Engine, Sandbox, ScriptError, Pause } from '../../wasm/src/sandbox.js';
+import { start, resume as restore } from './harness.mjs';
+import { results } from './tools.js';
 import binary from '../../build/page.wasm.gz?url';
-import sampleTools from './tools.js';
+import { review, resume, tools } from './host.js';
+import ci from './ci.txt?raw';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const invoices = sampleTools();
-let vm, box, hero, plan, record, payments;
+let vm, box, hero, plan, record, comments, module;
+let paused;
 
 function evaluate(handle, source) {
     const bytes = encoder.encode(source);
@@ -27,16 +30,51 @@ function read(handle, which = 1) {
 }
 
 const api = {
-    async init() {
+    async init(compiled) {
+        module = compiled ?? await this.compile();
+        vm = new Engine(module).exports;
+        box = new Sandbox({ module });
+    },
+    async compile() {
         const response = await fetch(binary);
         if (!response.ok) throw new Error(`Engine download failed: ${response.status}`);
         const bytes = new Uint8Array(await response.arrayBuffer());
         // Some static hosts already decode .gz files via Content-Encoding.
-        const module = await WebAssembly.compile(bytes[0] === 0x1f
+        return WebAssembly.compile(bytes[0] === 0x1f
             ? await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
             : bytes);
-        vm = new Engine(module).exports;
-        box = new Sandbox({ module });
+    },
+    async handoff(script, saved) {
+        let reads = 0;
+        const bindings = {
+            results: { read: args => { reads++; return results(args); } },
+            waitForRerun: { read: () => {
+                if (!saved) throw new Pause();
+                return ['parser.nestedImports'];
+            } },
+        };
+        if (saved) {
+            const answer = await restore(box, saved, bindings);
+            return { reads, answer };
+        }
+        const paused = await start(box, script, bindings);
+        return { ...paused, reads, module };
+    },
+    async volume() {
+        const bytes = value => encoder.encode(JSON.stringify(value)).length;
+        let input = 0;
+        const run = args => {
+            const rows = results(args).slice();
+            for (let i = 0, count = 1000 - rows.length; i < count; i++) {
+                rows.push({ id: i + 100, name: `suite.${i}.roundTrip`, status: 'passed' });
+            }
+            input += bytes(rows);
+            return rows;
+        };
+        const { value: answer } = await box.run(ci, {
+            input: { head: 'pr/42', preview: false }, tools: { results: { read: run } },
+        });
+        return { input, output: bytes(answer), answer };
     },
     load(source) {
         const handle = vm.hbw_open(2e7, 64e6);
@@ -73,50 +111,66 @@ const api = {
         vm.hbw_close(fresh);
         return { code, ms, out, value, next, nextMs };
     },
-    async agent(source, allowed) {
+    async review(head, saved, approval) {
         const calls = [];
-        const tools = Object.fromEntries(allowed.map(name => [name, invoices[name]]));
+        const after = ({ tool, args, value }) => calls.push({ tool, arg: args[0], value });
+        const result = saved
+            ? await resume(box, saved, approval, after)
+            : await review(box, ci, head, after);
+        if (result.status === 'done') return { calls, result: result.value };
+        const [call] = result.pending;
+        if (saved || !result.state || call?.reason !== 'approval' || call.tool !== 'preview') {
+            throw new Error('Expected a saved comment preview awaiting approval.');
+        }
+        paused = { state: result.state, checkpoint: result.checkpoint };
+        return { calls, call };
+    },
+    async agent(source) {
+        const calls = [];
         const after = ({ tool, value }) => calls.push([tool, encoder.encode(JSON.stringify(value)).length]);
         try {
-            const { value: answer } = await box.run(source, { tools, after });
+            const { value: answer } = await box.run(source, { tools, input: { head: 'pr/42', preview: false }, after });
             return { calls, answer: JSON.stringify(answer) ?? 'undefined' };
         } catch (error) {
             return { calls, error: error.message, line: error.line };
         }
     },
-    async refund() {
-        const tools = { refund: order => ({ order, receipt: ++payments }) };
-        const pay = 'const result = await refund({ id: 17, cents: 500 });\n';
+    save() {
+        return paused;
+    },
+    async retry() {
+        const tools = { comment: data => ({ ...data, id: comments.push(data) }) };
+        const write = 'const note = await comment({ pr: 42, body: "Rebase needed" })\n';
         if (record) {
-            const { value: receipt } = await box.run(pay + 'return result.receipt.toString()', { tools, checkpoint: record });
+            const { value: id } = await box.run(write + 'return note.id.toString()', { tools, checkpoint: record });
             record = null;
             return {
-                text: `The fixed script ran from line 1. The checkpoint supplied receipt #${receipt}, so the bank saw no second refund.`,
-                payments,
+                text: `The fixed script ran from line 1. The checkpoint returned comment #${id} without creating another one.`,
+                count: comments.length,
                 next: 'Plan again',
             };
         }
         if (!plan) {
-            payments = 0;
-            plan = await box.plan(pay, { tools });
-            const [{ id, cents }] = plan.writes[0].args;
+            comments = [];
+            plan = await box.plan(write, { tools });
+            const [{ pr, body }] = plan.writes[0].args;
             return {
-                text: `Refund $${cents / 100} for order ${id}? The mock bank hasn’t received a call yet.`,
-                payments,
-                next: 'Approve refund',
+                text: `Add “${body}” to the local preview of PR #${pr}?`,
+                count: comments.length,
+                next: 'Approve comment',
             };
         }
         const { checkpoint, writes } = plan;
         plan = null;
         try {
-            await box.run(pay + 'return result.reciept.toString()', { tools, checkpoint, approve: [writes[0].id] });
+            await box.run(write + 'return note.ID.toString()', { tools, checkpoint, approve: [writes[0].id] });
         } catch (error) {
             if (!(error instanceof ScriptError) || error.code !== 'script' || !error.checkpoint) throw error;
             record = error.checkpoint;
             return {
-                text: `Refund issued. Then a typo caused a ${error.kind} on line ${error.line}: “reciept” instead of “receipt”.`,
-                payments,
-                next: 'Fix and resume',
+                text: `Comment saved locally. ${error.kind} on line ${error.line}: note.ID is undefined.`,
+                count: comments.length,
+                next: 'Fix and retry',
             };
         }
     },
