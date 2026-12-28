@@ -119,6 +119,20 @@ test('a shrinking BigInt pays for its copy while earlier results are still live'
     } finally { vm.free(); }
 });
 
+test('BigInt division sizes the blocks by the divisor, not the whole dividend', () => {
+    let polls = 0;
+    const vm = new hemobyte.Vm({ interrupt() { polls++; return false; } });
+    try {
+        vm.eval('const a = (1n << 1023999n) - 99n, b = (1n << 4095n) - 31n');
+        polls = 0;
+        vm.eval('const q = a / -b, r = -a % b');
+        // About a million word pairs per division: a few blocks plus checks
+        // at entry and exit, not thousands of divisions by shifted copies of b.
+        assert.ok(polls < 32, `${polls} polls`);
+        assert.equal(vm.eval('q * b + r === -a && -b < r && r <= 0n'), true);
+    } finally { vm.free(); }
+});
+
 test('long BigInt operations stop within a call, before returning a value or writing a line', () => {
     let polls = 0, writes = 0, last = 0, longest = 0;
     function sample() {

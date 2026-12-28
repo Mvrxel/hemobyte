@@ -627,29 +627,45 @@ priv fn div_block(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64) -> (Lon
     (Long { number: move q, bytes: big_buffer(x - y + 8) }, Long { number: move r, bytes: big_buffer(x + 8) })
 }
 
-/// Consume high quotient words first. The signed remainder always has the dividend's sign. Bound
-/// (divisor words * quotient words) per call, including when the dividend is much longer.
+priv fn opposite(move x: Long, room: u64) -> Long fails { BigError } {
+    let bytes = byte_buffer(big_bytes(x.number))
+    let _ = remaining(room, x.bytes + bytes)?
+    Long { number: x.number.neg(), bytes }
+}
+
+/// Bring down a block of dividend words after each remainder. Each call divides
+/// only this window, with divisor words * quotient words bounded between polls.
 priv fn quotient(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> (Long, Long) fails { BigError } {
-    let words = a.bit_len() / 64 + 1
-    let span = 64 * (196608 / words)
-    let (x, y) = (big_bytes(a), big_bytes(b))
+    let span = 64 * (655360 / (big_bytes(b) / 8))
     if b.bit_len() <= 64 || a.bit_len() < b.bit_len() + span { return div_block(a, b, room)? }
-    let held = byte_buffer(x)
-    let _ = remaining(room, held)?
-    let left = Long { number: a.clone(), bytes: held }
-    let result = Long.empty()
-    let shift = ((a.bit_len() - b.bit_len()) / span) * span
-    loop {
-        if cancelled() { fail BigError.Interrupted }
-        let free = remaining(room, result.bytes)?
-        let divisor = if shift == 0 { byte_buffer(y) } else { big_buffer(y + shift / 8) }
-        let work = remaining(free, left.bytes + divisor)?
-        let (q, r) = div_block(left.number, b.shl(shift), work)?
-        left = move r
-        if !q.number.is_zero() { result = join_product(move q, result.number, shift, remaining(free, left.bytes)?)? }
-        if shift == 0 { return (move result, move left) }
-        shift -= span
+    if a.is_neg() {
+        let free = remaining(room, byte_buffer(big_bytes(a)))?
+        let (q, r) = quotient(a.abs(), b, cancelled, free)?
+        let result = opposite(move q, remaining(room, r.bytes)?)?
+        let rest = opposite(move r, remaining(room, result.bytes)?)?
+        return (move result, move rest)
     }
+    let shift = ((a.bit_len() - b.bit_len()) / span) * span
+    let bytes = big_buffer(span / 8 + 8)
+    let free = remaining(room, bytes)?
+    let _ = remaining(free, bytes + 16)?
+    let mask = std.bigint.BigInt.one().shl(span).sub(std.bigint.BigInt.one())
+    let work = remaining(free, big_buffer(big_bytes(a) - shift / 8))?
+    if cancelled() { fail BigError.Interrupted }
+    let (result, rest) = div_block(a.shr(shift), b, work)?
+    while shift != 0 {
+        if cancelled() { fail BigError.Interrupted }
+        shift -= span
+        let space = remaining(free, result.bytes)?
+        let spare = remaining(space, big_buffer(span / 8))?
+        let _ = remaining(spare, rest.bytes + (if shift == 0 { 0u64 } else { big_buffer(big_bytes(a) - shift / 8) }))?
+        let block = if shift == 0 { a.bit_and(mask) } else { a.shr(shift).bit_and(mask) }
+        let window = join_product(move rest, block, span, spare)?
+        let (q, r) = div_block(window.number, b, remaining(space, window.bytes)?)?
+        rest = move r
+        result = join_product(move result, q.number, span, remaining(free, rest.bytes + q.bytes)?)?
+    }
+    (move result, move rest)
 }
 
 pub fn big_pow(base: std.bigint.BigInt, exp: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
