@@ -14,7 +14,7 @@ For **writes, approvals or a failed run**, read [resuming-hemobyte](https://hemo
 Use the app's existing runtime, package manager and installed version. For a standalone demo, use Node 22+ in an empty directory. The packages include the engine. No checkout or Blood compiler is needed.
 
 - **Node or TypeScript:** `npm install hemobyte`. Use an ES module. Run the example below with `node price.mjs`.
-- **Cloudflare Workers:** use the same npm package and import. Bundle both Wasm modules via the `workerd` export. Set `steps` even with `timeoutMs`: a Worker's clock can stand still during a loop. See [Worker setup](https://hemobyte.dev/docs/typescript/#in-a-worker).
+- **Cloudflare Workers:** use the same npm package and import. Bundle all three Wasm modules via the `workerd` export. Set `steps` even with `timeoutMs`: a Worker's clock can stand still during a loop. See [Worker setup](https://hemobyte.dev/docs/typescript/#in-a-worker).
 - **Python 3.11+ on Linux x86-64 with glibc 2.36+:** `python -m pip install hemobyte` in the project's virtual environment. Run `python price.py`. On other platforms, explain the wheel requirement and offer Node for a standalone demo.
 
 ## Check the integration

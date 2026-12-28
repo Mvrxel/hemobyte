@@ -30,6 +30,8 @@
 
 - **If you load the WebAssembly modules yourself**, supply `extras: () => extrasModule` with `module` and `intl`, even with `intl: false`. `hemobyte/extras.wasm` holds the code for saved states and language features such as classes and BigInt. The default Node and Worker imports take care of this for you.
 - The WebAssembly modules keep Blood's trap codes but omit the source locations to save space. Build with `KEEP_TRAP_LOCATIONS=1` to keep them.
+- **BigInt arithmetic and `BigInt(string)` allow 65,536 words of 64 bits** instead of 16,384. Literals, `Intl` and the values that a bare `Vm` gives to or takes from its host stay at 16,384. A longer literal ends the script with an `InternalError`, the others throw a `RangeError`.
+- The memory of long BigInts is counted by the buffers that they take. A script close to `memoryBytes` can now run out of memory where it went over the limit unnoticed before.
 - Rebuild C hosts: `hbc_RunContext` now ends with `run_id` and `run_id_len`. `pending` can also list `running` calls, which take no decisions.
 - `hbc_RunContext.answer` takes a final `bool read`, and `hbc_Event` ends with the same flag for `Call`. npm and Python use the record's decision instead of asking `read` again, so a planned write cannot become a real call.
 - Call ids now distinguish reads from writes. Get the new ids from `pending` before approving calls.

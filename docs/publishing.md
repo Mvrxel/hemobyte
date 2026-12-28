@@ -16,7 +16,7 @@ If `main` moves during the build, start a new run. If publication fails, inspect
 
 ## Check the npm and Python archives without publishing
 
-Choose **Run workflow → main → preview** and leave the version blank. Download the `packages` artifact from that run and unzip it. The `.tgz` includes both WebAssembly modules. The Python wheel includes its own native library for Linux x86-64 with glibc 2.36+. The build tests clean installs before uploading either archive. Anyone who can read the public repository can download the artifacts for seven days.
+Choose **Run workflow → main → preview** and leave the version blank. Download the `packages` artifact from that run and unzip it. The `.tgz` includes all three WebAssembly modules. The Python wheel includes its own native library for Linux x86-64 with glibc 2.36+. The build tests clean installs before uploading either archive. Anyone who can read the public repository can download the artifacts for seven days.
 
 To do the same locally, follow the [build prerequisites](quickstart.md#build-from-source), install `python3-venv`, then run `bash tools/packages.sh` from the root. The archives go in `build/packages/`. Pass `npm` or `pypi` to build just one. The script never publishes.
 
