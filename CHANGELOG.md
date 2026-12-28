@@ -1,5 +1,33 @@
 # Release notes
 
+## 0.3.0 preview (unreleased)
+
+**This release breaks code written for 0.2.0, and there is no compatibility mode.** npm keeps `^0.2.0` on 0.2.x, but `>=0.2` in pip installs it. The dangerous part is silent in JavaScript: `run` now resolves to a result, and the script's value is in `result.value`. [Migrate](docs/migrate.md)
+
+The engine does what it did in 0.2.0. C, Blood and the command line do not change.
+
+### Changed, and will break your code
+
+- **`run`, `resume` and the cells of a session return `{ status: 'done', value, unhandled }` or `{ status: 'paused', pending, checkpoint, state }`**, in npm and Python. A run that waits for a person or a tool is no longer a `ScriptError`. All other ends are still exceptions. Reading the `value` of a paused result throws.
+- **A `checkpoint` that is passed but missing or empty is an error, and nothing runs.** In 0.2.0 it started a new run. With a `store`, whose errors carry no checkpoint, that could send a finished payment again.
+- **Tools say what they do: `{ read: fn }` or `{ write: fn, approve: true }`**, `Tool(read=fn)` or `Tool(write=fn, approve=True)` in Python. `readWhen` marks single calls of a write as reads. `{ run, read: true }` is refused with a hint.
+- **`Vm`, `Ref`, `GuestError` and `StopError` come from `hemobyte/vm`.** The options `module`, `extras` and a loader for `intl` are only in `hemobyte/core`.
+- `value` has the type `unknown` instead of `any`.
+- `plan` returns `status: 'planned'`, or a paused result. The option `unhandled` became `result.unhandled`.
+- Python refuses a `store` or `log` that returns an awaitable. In 0.2.0 nobody waited for it, so a record could be lost.
+- In Python, `run`, `plan`, `resume`, `check`, `names` and `session` take `tools` only by name, `Tool` takes only named arguments, `library` is a named argument of `Sandbox`, and `error.facts` became `made`, `tried` and `hint`.
+
+### New
+
+- **`new Sandbox({ tools })`** holds the tools for all runs. `tools` in a single run replaces the whole set for that run and changes no other.
+- **`Pause` in Python**, for a tool that has no answer yet, and type hints that type checkers read.
+- [How to add a code mode to a harness](docs/harness.md), with the tools of pi, OpenCode, the AI SDK, MCP and LangChain.
+
+### Fixed
+
+- A run whose `store` fails while it pauses rejects with `host`. Before, it could end as `paused` with a record that has a hole.
+- An unknown limit in Python raises a `TypeError` with its name instead of a bare `StopIteration`.
+
 ## 0.2.0 preview (2026-12-28)
 
 ### New
