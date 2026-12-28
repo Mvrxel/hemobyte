@@ -31,13 +31,9 @@ priv fn Vm.big_error(mut vm: Vm, e: BigError) -> Stop {
     vm.error(.Range, e.message())
 }
 
-/// No collection, guest execution or heap allocations between this preflight and installing the result.
-/// Hence checking peak live scratch against the remaining room reserves it for the whole operation.
+/// The heap does not change during a split. A failed attempt drops every
+/// temporary before the VM can collect and retry with a fresh balance.
 fn Heap.big_room(h: Heap) -> u64 { h.limit.saturating_sub(h.bytes) }
-fn big_check(room: u64, need: u64, cancelled: () -> bool) fails { BigError } {
-    if need > room { fail BigError.NoRoom }
-    if cancelled() { fail BigError.Interrupted }
-}
 
 /// The original limit in 64-bit limbs for source literals and the signed decimal host wire.
 priv const BIG_INPUT_LIMBS: u64 = 16384
@@ -62,10 +58,16 @@ fn big_limbs(x: std.bigint.BigInt) -> u64 {
 /// Storage to charge for x beyond its slot. Depends only on the value.
 pub fn big_bytes(x: std.bigint.BigInt) -> u64 { (x.bit_len() + 63) / 64 * 8 }
 
-/// Space left while a temporary stays live. The heap charges the result when it takes ownership.
+/// Budgets are local to the owner of the buffers. A child sees the balance
+/// after the live siblings, never a shared counter that must be unwound on error.
 priv fn remaining(room: u64, used: u64) -> u64 fails { BigError } {
     if used > room { fail BigError.NoRoom }
     room - used
+}
+
+// Products can retain a carry word and a word from the final addition.
+priv fn holding(room: u64, x: std.bigint.BigInt) -> u64 fails { BigError } {
+    remaining(room, big_buffer(big_bytes(x) + 16))?
 }
 
 // Fixed limb vectors carry one guard word.
@@ -95,8 +97,20 @@ priv fn big_compact(move x: std.bigint.BigInt, capacity: u64, room: u64) -> std.
 pub fn Heap.big_words(h: Heap, v: Value) -> u64 {
     if v.is_long() { (h.bigs[v.id().to_u64()].bit_len() + 63) / 64 } else if v.is_tiny() { 1 } else { 4 }
 }
-fn Vm.big_scratch(mut vm: Vm, bytes: u64) needs { hb.Host } fails { Stop } {
-    if !vm.heap.fits(bytes) { fail vm.full() }
+@cold fn Vm.reclaim_big(mut vm: Vm, mut retry: bool, x: Value, y: Value = UNDEF) fails { Stop } {
+    if !retry { fail vm.full() }
+    retry = false
+    let before = vm.heap.bytes
+    let mark = vm.roots.len()
+    vm.root(x)
+    vm.root(y)
+    vm.collect()
+    vm.roots.truncate(mark)
+    if vm.heap.bytes >= before || vm.heap.evicted { fail vm.full() }
+}
+fn Vm.big_scratch(mut vm: Vm, bytes: u64, operand: Value = UNDEF) needs { hb.Host } fails { Stop } {
+    let retry = true
+    while !vm.heap.fits(bytes) { vm.reclaim_big(mut retry, operand)? }
     if bytes >= 1024 { vm.poll()? }
 }
 /// The steps of arithmetic on two BigInts beyond its instruction, about one for each 100 ns. Only operations whose time
@@ -288,11 +302,14 @@ pub fn big_to_text(x: std.bigint.BigInt, radix: u32) -> Text fails { BigError } 
 fn Vm.big_text(mut vm: Vm, v: Value, radix: u32) -> Text needs { hb.Host } fails { Stop } {
     vm.poll_steps(vm.heap.big_text_steps(v, radix))?
     let enabled = vm.limits.interruptible
-    let room = vm.heap.big_room()
-    if v.is_long() {
-        return checked_text(vm.heap.bigs[v.id().to_u64()], radix, room) { enabled && Host.cancelled() } catch { e => fail vm.big_failure(e) }
+    if !v.is_long() { return big_to_text(vm.heap.big(v), radix) catch { e => fail vm.big_failure(e) } }
+    let retry = true
+    loop {
+        return checked_text(vm.heap.bigs[v.id().to_u64()], radix, vm.heap.big_room()) { enabled && Host.cancelled() } catch {
+            BigError.NoRoom => { vm.reclaim_big(mut retry, v)?; continue }
+            e => fail vm.big_failure(e)
+        }
     }
-    big_to_text(vm.heap.big(v), radix) catch { e => fail vm.big_failure(e) }
 }
 /// Only invalid input can mean “not equal” in a comparison. Resource failures
 /// always stop the operation, regardless of who requested the conversion.
@@ -300,11 +317,15 @@ enum BigInput { Invalid, TooLarge }
 fn Vm.parse_big(mut vm: Vm, v: Value) -> std.bigint.BigInt needs { hb.Host } fails { BigInput, Stop } {
     vm.poll_steps(big_parse_steps(vm.text(v)))?
     let enabled = vm.limits.interruptible
-    let room = vm.heap.big_room()
-    checked_parse(vm.text(v), room, BIG_MAX_LIMBS) { enabled && Host.cancelled() } catch {
-        std.Malformed { .. } => fail BigInput.Invalid
-        BigError.TooLarge => fail BigInput.TooLarge
-        e => fail vm.big_failure(e)
+    let retry = true
+    loop {
+        let room = vm.heap.big_room()
+        return checked_parse(vm.text(v), room, BIG_MAX_LIMBS) { enabled && Host.cancelled() } catch {
+            std.Malformed { .. } => fail BigInput.Invalid
+            BigError.TooLarge => fail BigInput.TooLarge
+            BigError.NoRoom => { vm.reclaim_big(mut retry, v)?; continue }
+            e => fail vm.big_failure(e)
+        }
     }
 }
 fn checked_text(x: std.bigint.BigInt, radix: u32, room: u64, cancelled: () -> bool) -> Text fails { BigError } {
@@ -384,11 +405,9 @@ priv fn format_digits(x: std.bigint.BigInt, radix: u32, powers: [std.bigint.BigI
     }
     let k = powers.len() - 1
     if !pad && x < powers[k] { return format_digits(x, radix, powers[..k], false, mut out, cancelled, room)? }
-    let (high, low) = quotient(x, powers[k], cancelled, room)?
-    // The remainder can keep the entire dividend buffer. The quotient is dead
-    // by the time we print the remainder.
-    let left = remaining(room, big_bytes(x) + 8)?
-    format_digits(high, radix, powers[..k], pad, mut out, cancelled, remaining(left, big_bytes(high) + 16)?)?
+    let (high, low, capacity) = quotient(x, powers[k], cancelled, room)?
+    let left = remaining(room, big_buffer(capacity))?
+    format_digits(high, radix, powers[..k], pad, mut out, cancelled, holding(left, high)?)?
     format_digits(low, radix, powers[..k], true, mut out, cancelled, left)?
 }
 
@@ -457,6 +476,38 @@ priv fn product(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64, cancelled
     multiply(a, b, cancelled, room)?
 }
 
+// The low half retains the dividend's capacity even if very few bits survive.
+// Keep that charge with the halves until their last use, the difference.
+priv struct Halves { high: std.bigint.BigInt, low: std.bigint.BigInt, charge: u64 }
+priv fn halves(a: std.bigint.BigInt, shift: u64, mut free: u64) -> Halves fails { BigError } {
+    let start = free
+    free = remaining(start, big_buffer(big_bytes(a) - shift / 8 + 8))?
+    let high = shift_right(a, shift)
+    let size = big_buffer(big_bytes(high) + shift / 8)
+    let spare = remaining(free, size)?
+    let scaled = high.shl(shift)
+    if a != scaled { let _ = remaining(spare, size)?; free = spare }
+    Halves { high: move high, low: a.sub(scaled), charge: start - free }
+}
+priv fn difference(move parts: Halves, mut free: u64) -> std.bigint.BigInt fails { BigError } {
+    if parts.high != parts.low {
+        free = remaining(free, big_buffer(std.num.max(big_bytes(parts.high), big_bytes(parts.low)) + 8))?
+    }
+    let result = parts.high.sub(parts.low)
+    free += parts.charge
+    result
+}
+
+// Consume a before allocating the sum. The caller is holding b.
+priv fn join_product(move a: std.bigint.BigInt, b: std.bigint.BigInt, shift: u64, room: u64) -> std.bigint.BigInt fails { BigError } {
+    let size = if a.is_zero() { 0u64 } else { big_bytes(a) + shift / 8 }
+    let spare = remaining(room, if shift == 0 { byte_buffer(size) } else { big_buffer(size) })?
+    let _ = holding(spare, a)?
+    let shifted = a.shl(shift)
+    let _ = remaining(spare, big_buffer(std.num.max(size, big_bytes(b)) + 8))?
+    shifted.add(b)
+}
+
 /// Continue std.bigint's Karatsuba split above the largest single-call product. Keep the same
 /// operand for squares so the leaves can use the cheaper squaring routine too.
 priv fn multiply(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> std.bigint.BigInt fails { BigError } {
@@ -484,38 +535,31 @@ priv fn multiply(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bo
         return if square { a.mul(a) } else { a.mul(b) }
     }
     let shift = (a.bit_len() / 128) * 64
-    // low = a - (high << shift) has a's capacity even when it is tiny. A
-    // negative high can grow on rounding. Allow one carry per add/subtract.
-    let half = shift / 8
-    let held = (x - half) + x + 32
-    let _ = remaining(room, held + x + 8)?
-    let high = shift_right(a, shift)
-    let low = a.sub(high.shl(shift))
+    let free = room
+    let p = halves(a, shift, mut free)?
     if b.bit_len() <= shift {
-        let left = multiply(high, b, cancelled, remaining(room, held)?)?
-        // The shifted left product and low remain during the right product.
-        let _ = remaining(room, 2 * (x + y) + half + y + 64)?
-        return left.shl(shift).add(multiply(low, b, cancelled, remaining(room, 2 * x + y + 32)?)?)
+        let left = multiply(p.high, b, cancelled, free)?
+        let right = multiply(p.low, b, cancelled, holding(free, left)?)?
+        return join_product(move left, right, shift, holding(room, right)?)?
     }
-    held += (y - half) + y + 32
-    let _ = remaining(room, held + y + 8)?
-    let top = shift_right(b, shift)
-    let bottom = b.sub(top.shl(shift))
-    let left = multiply(high, top, cancelled, remaining(room, held)?)?
-    let right = multiply(low, bottom, cancelled, remaining(room, held + x + y - 2 * half + 32)?)?
-    // left, right and their sum stay live with the two half differences.
-    let partials = x + y + 2 * half + 64
-    let _ = remaining(room, held + partials + half + 16)?
-    let cross = left.add(right).sub(multiply(high.sub(low), top.sub(bottom), cancelled, remaining(room, partials + 2 * half + 32)?)?)
-    left.shl(shift).add(cross).shl(shift).add(right)
-}
-
-/// QuickJS reserves two spare limbs for the dividend, but reports a zero divisor first.
-priv fn big_fit_dividend(a: std.bigint.BigInt, b: std.bigint.BigInt) -> u64 fails { BigError } {
-    if b.is_zero() { fail BigError.DivideByZero }
-    let limbs = big_limbs(a)
-    big_fit(limbs + 2)?
-    limbs
+    let q = halves(b, shift, mut free)?
+    let left = multiply(p.high, q.high, cancelled, free)?
+    free = holding(free, left)?
+    let right = multiply(p.low, q.low, cancelled, free)?
+    free = holding(free, right)?
+    let first = difference(move p, mut free)?
+    let second = difference(move q, mut free)?
+    let middle = multiply(first, second, cancelled, free)?
+    let one = holding(room, right)?
+    let both = holding(one, left)?
+    let sum_size = big_buffer(std.num.max(big_bytes(left), big_bytes(right)) + 8)
+    let spare = remaining(holding(both, middle)?, sum_size)?
+    let sum = left.add(right)
+    let cap = if sum == middle { 0u64 } else { std.num.max(big_bytes(sum), big_bytes(middle)) + 8 }
+    let _ = remaining(spare, big_buffer(cap))?
+    let cross = sum.sub(middle)
+    let upper = join_product(move left, cross, shift, remaining(one, big_buffer(cap))?)?
+    join_product(move upper, right, shift, one)?
 }
 
 /// Truncates toward zero.
@@ -529,7 +573,9 @@ pub fn big_rem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt 
 }
 
 priv fn divide(a: std.bigint.BigInt, b: std.bigint.BigInt, op: Op, room: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { BigError } {
-    let _ = big_fit_dividend(a, b)?
+    // QuickJS reports zero before checking the two spare dividend words.
+    if b.is_zero() { fail BigError.DivideByZero }
+    big_fit(big_limbs(a) + 2)?
     let (x, y) = (big_bytes(a), big_bytes(b))
     if a.bit_len() < b.bit_len() {
         if op == .Div { return std.bigint.BigInt.zero() }
@@ -545,40 +591,63 @@ priv fn divide(a: std.bigint.BigInt, b: std.bigint.BigInt, op: Op, room: u64, ca
         // Single-word divisor: only the quotient needs x. Single-word quotient:
         // std.bigint can skip the dividend copy unless we ask for a remainder.
         let cap = if (op == .Div) == (y <= 8) { x } else { 8u64 }
-        let _ = remaining(room, if op == .Div && y <= 8 { byte_buffer(x) } else { big_buffer(cap) })?
+        let _ = remaining(room, if cap == x { byte_buffer(x) } else { big_buffer(cap) })?
         if op == .Div { return a.div(b) catch { _ => fail BigError.DivideByZero } }
         let r = a.rem(b) catch { _ => fail BigError.DivideByZero }
         return big_compact(move r, cap, room)?
     }
-    let (q, r) = quotient(a, b, cancelled, room)?
-    if op == .Div { q } else { big_compact(move r, x + 8, room)? }
+    let (q, r, capacity) = quotient(a, b, cancelled, room)?
+    if op == .Div { q } else { big_compact(move r, capacity, room)? }
+}
+
+// The only ambiguous quotient width is a 64-bit difference in bit lengths.
+// std skips normalization if the top dividend word is smaller. For negative
+// inputs abs avoids rounding; its copy dies before the dividend workspace.
+priv fn top_word(x: std.bigint.BigInt) -> u64 {
+    let shift = (big_bytes(x) - 8) * 8
+    if x.is_neg() { x.abs().shr(shift).to_u64_wrapping() } else { x.shr(shift).to_u64_wrapping() }
+}
+
+// div_rem returns the dividend workspace truncated to the remainder. Pass
+// its capacity on to the next owner, not its (possibly much smaller) length.
+priv fn div_block(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64) -> (std.bigint.BigInt, std.bigint.BigInt, u64) fails { BigError } {
+    let (x, y) = (big_bytes(a), big_bytes(b))
+    let cap = if x <= y { byte_buffer(x) - 8 } else { x + 8 }
+    let free = remaining(room, big_buffer(cap))?
+    let spare = remaining(free, big_buffer(x.saturating_sub(y) + 8))?
+    if y > 512 && b.bit_len() % 64 != 0 && spare < big_buffer(y) {
+        if a.bit_len() > b.bit_len() + 64 { fail BigError.NoRoom }
+        if a.bit_len() == b.bit_len() + 64 {
+            let _ = remaining(room, byte_buffer(x) + 16)?
+            if top_word(a) >= top_word(b) { fail BigError.NoRoom }
+        }
+    }
+    let (q, r) = a.div_rem(b) catch { _ => fail BigError.DivideByZero }
+    (move q, move r, cap)
 }
 
 /// Consume high quotient words first. The signed remainder always has the dividend's sign. Bound
 /// (divisor words * quotient words) per call, including when the dividend is much longer.
-priv fn quotient(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> (std.bigint.BigInt, std.bigint.BigInt) fails { BigError } {
+priv fn quotient(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> (std.bigint.BigInt, std.bigint.BigInt, u64) fails { BigError } {
     let words = a.bit_len() / 64 + 1
     let span = 64 * (196608 / words)
     let (x, y) = (big_bytes(a), big_bytes(b))
-    if b.bit_len() <= 64 || a.bit_len() < b.bit_len() + span {
-        // Normalized dividend, quotient, and (only if shifted and not on the stack) divisor.
-        let v = if y > 512 && b.bit_len() % 64 != 0 { y } else { 0u64 }
-        let _ = remaining(room, if x <= y { byte_buffer(x) + 16 } else { big_buffer(x + 8) + big_buffer(x - y + 8) + big_buffer(v) })?
-        return a.div_rem(b) catch { _ => fail BigError.DivideByZero }
-    }
-    // left + result + shifted divisor, then div_rem's dividend and
-    // quotient/normalized divisor (together at most one more dividend).
-    // Cloning a or shifting b by zero rounds its vector to a size class.
-    let _ = remaining(room, byte_buffer(x) + (x - y) + std.num.max(x, byte_buffer(y)) + 2 * x + 128)?
+    if b.bit_len() <= 64 || a.bit_len() < b.bit_len() + span { return div_block(a, b, room)? }
+    let held = byte_buffer(x)
+    let _ = remaining(room, held)?
     let left = a.clone()
     let result = std.bigint.BigInt.zero()
     let shift = ((a.bit_len() - b.bit_len()) / span) * span
     loop {
         if cancelled() { fail BigError.Interrupted }
-        let (q, r) = left.div_rem(b.shl(shift)) catch { _ => fail BigError.DivideByZero }
-        result = result.add(q.shl(shift))
+        let free = holding(room, result)?
+        let divisor = if shift == 0 { byte_buffer(y) } else { big_buffer(y + shift / 8) }
+        let work = remaining(free, held + divisor)?
+        let (q, r, cap) = div_block(left, b.shl(shift), work)?
         left = move r
-        if shift == 0 { return (move result, move left) }
+        held = big_buffer(cap)
+        if !q.is_zero() { result = join_product(move q, result, shift, remaining(free, held)?)? }
+        if shift == 0 { return (move result, move left, cap) }
         shift -= span
     }
 }
@@ -603,7 +672,8 @@ priv fn power(base: std.bigint.BigInt, exp: std.bigint.BigInt, room: u64, cancel
             if bits > BIG_MAX_LIMBS * 64 { fail BigError.PowTooLarge }
             let negative = base.is_neg() && odd
             big_fit((bits + (if negative { 64 } else { 65 })) / 64)?
-            if bits >= 8192 { big_check(room, (bits / 64 + 1) * 8, cancelled)? }
+            let _ = remaining(room, big_buffer((bits / 64 + 1) * 8))?
+            if bits >= 8192 && cancelled() { fail BigError.Interrupted }
             return std.bigint.BigInt.from_i64(if negative { -1i64 } else { 1i64 }).shl(bits)
         }
     }
@@ -614,9 +684,9 @@ priv fn power(base: std.bigint.BigInt, exp: std.bigint.BigInt, room: u64, cancel
     let bit = exp.bit_len() - 1
     while bit > 0 {
         bit -= 1
-        // The previous product remains until assignment. Allow its carry word.
-        r = product(r, r, remaining(room, byte_buffer(big_bytes(r)) + 8)?, cancelled)?
-        if e >> bit & 1 == 1 { r = product(r, base, remaining(room, big_bytes(r) + 16)?, cancelled)? }
+        let free = if bit + 2 == exp.bit_len() { remaining(room, byte_buffer(big_bytes(r)))? } else { holding(room, r)? }
+        r = product(r, r, free, cancelled)?
+        if e >> bit & 1 == 1 { r = product(r, base, holding(room, r)?, cancelled)? }
     }
     r
 }
@@ -812,6 +882,11 @@ priv fn checked_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: 
     }
 }
 
+fn fits_width(x: std.bigint.BigInt, bits: u64, signed: bool) -> bool {
+    if !signed { return !x.is_neg() && x.bit_len() <= bits }
+    x.bit_len() < bits || x.is_neg() && x.bit_len() == bits && x.shr(bits - 1).to_i64_wrapping() == -1
+}
+
 /// BigInt.asIntN (signed) and BigInt.asUintN: x modulo 2^bits. Precondition: bits is at most 2^53 - 1.
 pub fn big_wrap(x: std.bigint.BigInt, bits: u64, signed: bool) -> std.bigint.BigInt fails { BigError } {
     if bits == 0 { return std.bigint.BigInt.zero() }
@@ -820,13 +895,12 @@ pub fn big_wrap(x: std.bigint.BigInt, bits: u64, signed: bool) -> std.bigint.Big
         let top = x.to_u64_wrapping() << spare
         return if signed { std.bigint.BigInt.from_i64(top.to_i64() >> spare.to_i64()) } else { std.bigint.BigInt.from_u64(top >> spare) }
     }
-    let limbs = big_limbs(x)
-    if bits >= limbs * 64 && (signed || !x.is_neg()) { return x.clone() }
+    if fits_width(x, bits, signed) { return x.clone() }
     // QuickJS allocates the full width asked for, even when the value needs less.
     big_fit((bits + 63) / 64)?
     let modulus = std.bigint.BigInt.one().shl(bits)
     let r = x.bit_and(modulus.sub(std.bigint.BigInt.one()))
     if signed && r.bit_len() == bits { r = r.sub(modulus) }
     // The caller reserved the modulus and mask as well as the result.
-    big_compact(move r, limbs * 8, std.u64.MAX)?
+    big_compact(move r, big_bytes(x), std.u64.MAX)?
 }

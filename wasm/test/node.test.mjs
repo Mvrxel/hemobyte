@@ -56,17 +56,25 @@ test('BigInt scratch fits the live buffers, not a multiple of the widest operand
     const memoryBytes = 4_000_000, vm = new hemobyte.Vm({ memoryBytes });
     try {
         vm.eval(`let fill; const x = -((1n << 900000n) - 1n), a = (1n << 131072n) - 1n,
-            b = a - 12n, c = 1n << 65536n, s = '9'.repeat(39452), opposite = -x`);
+            b = a - 12n, c = 1n << 65536n, s = '9'.repeat(39452), opposite = -x,
+            fits = (1n << 119295n) - 1n, dividend = (1n << 196607n) - 1n,
+            divisor = dividend >> 65535n, sparse = 1n << 150842n,
+            high = (1n << 786430n) + 1n, almost = (1n << 786367n) - 1n`);
         const fill = vm.eval('n => { fill = n ? new ArrayBuffer(n) : null }');
         // Compile before filling. Consume the result in the guest so the host
         // wire does not add decimal formatting to the operation under test.
         for (const [free, expressions] of [
             [8_000, ['x < a', 'Number(x) < 0', 'x >> 899999n', 'x % 7n === 0n', 'x + opposite === 0n']],
+            [35_000, ['BigInt.asIntN(119296, fits) === fits', 'BigInt.asUintN(119296, fits) === fits']],
             [90_000, ['a / c', 'a % c', 'a.toString(16)']],
+            [100_000, ['dividend / divisor', 'dividend % divisor']],
+            [105_000, ['high / almost === 1n << 63n', 'high % almost']],
             [120_000, ['x + a', 'x - a', 'x | a', 'x ^ a', '~x', '-x', 'x << 1n',
                 'BigInt.asIntN(65,x)', 'BigInt.asUintN(65,x)', 'a * b', 'BigInt(s)']],
+            [130_000, ['dividend * sparse']],
             [160_000, ['a ** 2n', 'a.toString(10)']],
             [200_000, ['(x & ((1n << 65n) - 1n)) === 1n', 'a.toString(3)']],
+            [215_000, ['sparse ** 3n']],
         ]) for (const expr of expressions) {
             const run = vm.eval(`() => !!(${expr})`);
             fill.call(null, memoryBytes - vm.collect() - free);
@@ -265,6 +273,22 @@ test('BigInts on both sides of the wire limit and at the arithmetic limit surviv
     assert.equal(await box.run(code, options), true);
 });
 
+test('a split can reclaim unreachable space without repeating operand conversion', () => {
+    const memoryBytes = 4_000_000, vm = new hemobyte.Vm({ memoryBytes });
+    try {
+        vm.eval(`let fill, count; const a = (1n << 196607n) - 1n, s = '9'.repeat(64000),
+            value = {valueOf() { count++; fill = null; return a - 1n; }}`);
+        const fill = vm.eval('n => { fill = new ArrayBuffer(n); count = 0 }');
+        for (const expr of ['value * a && count === 1', 'a.toString().length', 'BigInt(s)']) {
+            const run = vm.eval(`() => { fill = null; return !!(${expr}) }`);
+            fill.call(null, memoryBytes - vm.collect() - 60_000);
+            vm.collect();
+            assert.equal(run.call(), true, expr);
+            run.free();
+        }
+    } finally { vm.free(); }
+});
+
 test('a BigInt operation needs room for scratch even if its result is discarded', () => {
     const vm = new hemobyte.Vm({ memoryBytes: 1048576, intl: false });
     try {
@@ -272,9 +296,11 @@ test('a BigInt operation needs room for scratch even if its result is discarded'
         const square = vm.eval('() => !!(x*x)');
         assert.equal(square.call(), true);
         // Enough for the 122,504-byte result, not for the live split products.
-        vm.eval(`const fill = new ArrayBuffer(${1048576 - vm.collect() - 250_000})`);
+        vm.eval(`let fill = new ArrayBuffer(${1048576 - vm.collect() - 250_000})`);
         assert.throws(() => square.call(), /out of memory/);
         assert.equal(vm.eval('x > 0n'), true);
+        vm.eval('fill = null');
+        assert.equal(square.call(), true);
     } finally { vm.free(); }
 });
 

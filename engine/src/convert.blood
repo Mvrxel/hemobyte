@@ -137,8 +137,8 @@ pub fn Vm.loose_eq(mut vm: Vm, a: Value, b: Value) -> bool needs { hb.Host } fai
         if y == TRUE || y == FALSE { y = Value.int(if y == TRUE { 1i32 } else { 0i32 }); continue }
         if x.is_obj() { x = vm.to_primitive(x, 0u8)?; continue }
         if y.is_obj() { y = vm.to_primitive(y, 0u8)?; continue }
-        if x.is_big() && y.is_str() { match vm.text_to_big(y)? { .Some(n) => { y = n; continue }, .None => return false } }
-        if x.is_str() && y.is_big() { match vm.text_to_big(x)? { .Some(n) => { x = n; continue }, .None => return false } }
+        if x.is_big() && y.is_str() { match vm.text_to_big(y, x)? { .Some(n) => { y = n; continue }, .None => return false } }
+        if x.is_str() && y.is_big() { match vm.text_to_big(x, y)? { .Some(n) => { x = n; continue }, .None => return false } }
         if x.is_big() || y.is_big() { return (x.is_num() || y.is_num()) && vm.numeric_order(x, y)? is .Some(.Equal) }
         if x.is_num() && y.is_str() { return x.as_num() == vm.to_number(y)? }
         if x.is_str() && y.is_num() { return vm.to_number(x)? == y.as_num() }
@@ -162,8 +162,8 @@ fn Vm.compare(mut vm: Vm, a: Value, b: Value, or_equal: bool, swapped: bool) -> 
         let order = vm.heap.text_order(x, y)
         return if or_equal { order <= 0i32 } else { order < 0i32 }
     }
-    if x.is_big() && y.is_str() { return vm.ordered(x, vm.text_to_big(y)?, or_equal)? }
-    if x.is_str() && y.is_big() { return if vm.text_to_big(x)? is .Some(n) { vm.ordered(n, .Some(y), or_equal)? } else { false } }
+    if x.is_big() && y.is_str() { return vm.ordered(x, vm.text_to_big(y, x)?, or_equal)? }
+    if x.is_str() && y.is_big() { return if vm.text_to_big(x, y)? is .Some(n) { vm.ordered(n, .Some(y), or_equal)? } else { false } }
     let m = vm.to_numeric(first)?
     let n = vm.to_numeric(second)?
     if swapped { vm.ordered(n, .Some(m), or_equal)? } else { vm.ordered(m, .Some(n), or_equal)? }
@@ -317,6 +317,10 @@ fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { hb.Host } fails { Sto
     let y = vm.to_primitive(b, 0u8)?
     vm.roots.truncate(mark)
     if x.is_str() || y.is_str() {
+        // A long conversion may retry after collection. Its string sibling
+        // can itself be the temporary result of a user conversion.
+        if x.is_big() || y.is_big() { vm.root(if x.is_str() { x } else { y }) }
+        defer { vm.roots.truncate(mark) }
         let s = vm.primitive_text(x)?
         return vm.join(s, vm.primitive_text(y)?)?
     }
@@ -393,7 +397,7 @@ fn Vm.unary(mut vm: Vm, op: Op, v: Value, step: i32) -> Value needs { hb.Host } 
     if !x.is_long() { return if op == .Neg { vm.big_arithmetic(.Sub, ZERO_BIG, x)? } else { vm.big_arithmetic(.Xor, x, Value.of_tiny(-1i64))? } }
     // One magnitude, plus a possible carry for ~. Transfer it instead of cloning it.
     let bytes = vm.heap.big_words(x) * 8
-    vm.big_scratch(if op == .Neg { byte_buffer(bytes) } else { big_buffer(bytes + 8) })?
+    vm.big_scratch(if op == .Neg { byte_buffer(bytes) } else { big_buffer(bytes + 8) }, x)?
     let r = try {
         if op == .Neg { big_neg(vm.heap.bigs[x.id().to_u64()])? } else { big_not(vm.heap.bigs[x.id().to_u64()])? }
     } catch { e => fail vm.error(.Range, e.message()) }
@@ -449,7 +453,13 @@ fn Vm.big_here(mut vm: Vm, i: Ins, base: u64) -> bool {
 fn Vm.big_arithmetic(mut vm: Vm, op: Op, x: Value, y: Value) -> Value needs { hb.Host } fails { Stop } {
     vm.poll_steps(vm.heap.big_steps(op, x, y))?
     let enabled = vm.limits.interruptible
-    vm.heap.checked_result(op, x, y) { enabled && Host.cancelled() } catch { Full {} => fail vm.full(), e => fail vm.big_failure(e) }
+    let retry = true
+    loop {
+        return vm.heap.checked_result(op, x, y) { enabled && Host.cancelled() } catch {
+            Full {} | BigError.NoRoom => { vm.reclaim_big(mut retry, x, y)?; continue }
+            e => fail vm.big_failure(e)
+        }
+    }
 }
 priv fn Vm.compare_number(mut vm: Vm, x: Value, n: f64) -> Option<std.Ordering> fails { Stop } {
     if x.is_long() {
@@ -471,7 +481,10 @@ fn Vm.numeric_order(mut vm: Vm, x: Value, y: Value) -> Option<std.Ordering> fail
     if p < q { .Some(.Less) } else if p > q { .Some(.Greater) } else if p == q { .Some(.Equal) } else { .None }
 }
 /// The BigInt a string spells, to compare it with one. .None when it spells none.
-fn Vm.text_to_big(mut vm: Vm, s: Value) -> Option<Value> needs { hb.Host } fails { Stop } {
+fn Vm.text_to_big(mut vm: Vm, s: Value, other: Value) -> Option<Value> needs { hb.Host } fails { Stop } {
+    let mark = vm.roots.len()
+    vm.root(other)
+    defer { vm.roots.truncate(mark) }
     let x = vm.parse_big(s) catch {
         BigInput.Invalid | BigInput.TooLarge => return .None
         _ => ?
