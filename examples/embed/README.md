@@ -3,7 +3,7 @@
 ## Add the engine to your own package
 
 ```sh
-blood pkg add github:Mvrxel/hemobyte@v0.1.5 --path engine --name hb
+blood pkg add github:Mvrxel/hemobyte@v0.2.0 --path engine --name hb
 ```
 
 **The package has the name of its namespace, `hb`**, and needs no capabilities. Your program provides one layer, `hb.Host`, with everything that a script can reach. Save this as `src/app.blood`, with `entry: "app.main"` and `caps: [.Stdio]` in your `package.blood`, and run `blood run`:

@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.2.0 preview (unreleased)
+## 0.2.0 preview (2026-12-28)
 
 ### New
 
