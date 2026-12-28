@@ -1,6 +1,6 @@
 ---
 name: resuming-hemobyte
-description: Asks a person before a hemobyte script writes, continues a paused run, and repairs a failed script without repeating its writes. Use for hemobyte approvals, checkpoints, paused results, unknown_write or different_write. Not for general job retries.
+description: Asks a person before a hemobyte script writes, continues a paused run, and repairs a failed script without repeating its writes. Use for hemobyte approvals, checkpoints, stores, paused results, unknown_write or different_write. Not for general job retries.
 ---
 
 # Approve, continue and repair hemobyte runs
@@ -9,7 +9,7 @@ description: Asks a person before a hemobyte script writes, continues a paused r
 
 ## Ask first, then go on
 
-A tool with `approve: true` stops the script before the write. This example compares CI results and wants to post a comment. After the approval it goes on where it stopped: the number of reads stays at 2. In an empty directory with Node 22 or later, run `npm install hemobyte@^0.3.0`, save it as `comment.mjs` and run `node comment.mjs`. Its comments go into an array, so it approves the call itself.
+A tool with `approve: true` stops the script before the write. After the approval the script goes on where it stopped, so the number of reads stays at 2. To try it, run `npm install hemobyte@^0.3.0` in an empty directory with Node 22 or later, save this as `comment.mjs` and run `node comment.mjs`. The comments go into an array, so the example approves the call itself.
 
 ```js
 import { Sandbox } from "hemobyte"
@@ -46,28 +46,33 @@ In an app, ask a person before that `resume`:
 
 1. Check the arguments in `pending`. The tool has not looked at them yet.
 2. Show the person the tool and its exact arguments. Never approve for them.
-3. Pass the ids they agreed to in `approve`. Refuse the others with `answers: { [call.id]: { error: 'Not approved' } }`. The refused tool is not called, and the call throws in the script. If the script does not catch that, the run ends with a `ScriptError` with the message `Error: Not approved`. Report it as a refusal; do not repair the script and try again.
+3. Pass the ids they agreed to in `approve`, and refuse the others with `answers: { [call.id]: { error: 'Not approved' } }`. The refused tool is not called, and the call throws in the script. If the script does not catch it, the run ends with a `ScriptError`. Report that as a refusal; do not repair the script and try again.
 4. The next result can be `paused` again. Repeat until it is `done`.
 
-To see all writes of a script at once, call `sandbox.plan(script)`. Reads run, writes only go into `plan.writes`. Then run the script with `checkpoint: plan.checkpoint` and the approved ids.
+To see all writes at once, call `sandbox.plan(script)`. Reads run, and writes only go into `plan.writes`. Then run the script with `checkpoint: plan.checkpoint` and the approved ids.
 
 ## Choose how to continue
 
-- **The same script, waiting:** `sandbox.resume(result.state, { checkpoint, approve })`. It goes on in the middle. It needs the same version of hemobyte and the same tool names in the same order. In Python: `await box.resume(result.state, checkpoint=…, approve=[…])`.
-- **A corrected script, another version, or no `state`:** `sandbox.run(script, { input, checkpoint, approve })`. It starts at line 1. Recorded writes return their answers, and reads made before the same writes do too. Keep the `input` and every write that was made, with the same arguments and in the same number.
+- **The same script, waiting:** `sandbox.resume(result.state, { checkpoint, approve })`. It needs the same version of hemobyte and the same tool names in the same order. In Python: `await box.resume(result.state, checkpoint=…, approve=[…])`.
+- **A corrected script, another version, or no `state`:** `sandbox.run(script, { input, checkpoint, approve })`. It starts at line 1, and recorded writes return their answers. Keep the `input` and make every earlier write again with the same arguments.
 
 After a failure the record is `error.checkpoint`. With a `store`, results and errors carry none: read it from the store.
 
-**Use a record once.** Two runs from the same record and approval both send the write. Take it out of storage in the same step that reads it, let one process continue a run at a time, and save the user and tenant beside it. Keep records where only the host can write, and do not show them to a model.
+## Keep the record
+
+- **Use a record once.** Two runs from the same record and approval both send the write. Take it out of the database in the same step that reads it, and let one process continue a run at a time.
+- Save the user and tenant beside it, and check them before you go on.
+- Keep it where only the host can write, and never show it to a model. An edited record can forge approvals.
+- To survive a crash, pass a `store` that saves each piece before it returns. If the service remembers keys, write the tool as `{ idempotent: (key, ...args) => … }`.
 
 ## Act on what you see
 
-- `script`: the script failed. Correct it and run it with the checkpoint.
+- `script`: correct the script and run it with the checkpoint.
 - `paused` with nothing in `pending`: a tool threw `Pause` because it has no answer yet. Continue once it has one.
-- `unknown_write`, or a pending call with the reason `unknown`: the write went out and its answer was lost. Look it up in the service. If it happened, pass `answers: { [call.id]: { value: receipt } }`. Approving would send it again. If you cannot tell, leave it and ask.
+- `unknown_write`, or the reason `unknown` in `pending`: the write went out and its answer was lost. Look it up in the service. If it happened, pass `answers: { [call.id]: { value: receipt } }`. Approving would send it again. If you cannot tell, leave it and ask.
 - Reason `running`: a tool with a key has no answer yet. Run again from the record. The retry sends the same key.
 - `different_write`: the script changed or dropped a write that was made. Compare `error.made` with `error.tried` and put it back.
 - `StateError`: nothing of the script ran. Use `run` with the latest checkpoint.
 - A `TypeError` about `checkpoint`, `checkpoint_limit`, or no record at all: find out which writes were made, and ask the person before a new run.
 
-To survive a crash, pass a `store` that saves each piece before it returns. If the service remembers keys, write the tool as `{ idempotent: (key, ...args) => … }`. All rules: [replay](https://hemobyte.dev/docs/checkpoint/), [a walk through an approval](https://hemobyte.dev/docs/approvals/).
+[All rules](https://hemobyte.dev/docs/checkpoint/)

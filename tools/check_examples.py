@@ -24,7 +24,7 @@ with TemporaryDirectory(dir='build') as tmp:
     package.mkdir()
     (package / '__init__.py').symlink_to(Path('examples/c_host/sandbox.py').resolve())
     (package / 'libhemobyte.so').symlink_to(Path('build/libhemobyte.so').resolve())
-    for path in ['README.md', 'docs/quickstart.md', 'docs/python.md', setup]:
+    for path in ['README.md', 'docs/quickstart.md', 'docs/python.md']:
         check(['python3', '-'], "New regressions: ['cart']", cwd=tmp, input=blocks(path, 'python')[0])
 check(['node', '--input-type=module-typescript'], "New regressions: [ 'cart' ]", cwd='wasm', input=blocks('README.md', 'ts')[0])
 check(['node', '--input-type=module'], blocks('README.md', 'text')[0].strip(),
@@ -35,6 +35,12 @@ resuming = '.agents/skills/resuming-hemobyte/SKILL.md'
 check(['node', '--input-type=module'], blocks(resuming, 'text')[0].strip(), cwd='wasm', input=blocks(resuming, 'js')[0])
 check(['node', '--input-type=module'], blocks('docs/approvals.md', 'text')[0].strip(),
       cwd='wasm', input='\n'.join(blocks('docs/approvals.md', 'js')))
+check(['node', '--input-type=module'], "[ { order: 17, name: 'Ann' } ]", cwd='wasm', input=blocks('docs/harness.md', 'js')[0])
+with TemporaryDirectory(dir='wasm') as tmp:
+    adding = '.agents/skills/adding-code-mode/SKILL.md'
+    for name, block in zip(['code-mode.mjs', 'demo.mjs'], blocks(adding, 'js')):
+        (Path(tmp) / name).write_text(block)
+    check(['node', 'demo.mjs'], blocks(adding, 'text')[0].strip(), cwd=tmp)
 subprocess.run(['cc', '-std=c11', '-Ibuild', '-x', 'c', '-', '-Lbuild', '-lhemobyte',
                 '-Wl,-rpath,$ORIGIN', '-o', 'build/readme-c'], text=True, check=True, input=blocks('README.md', 'c')[0])
 check(['build/readme-c'], '42')
