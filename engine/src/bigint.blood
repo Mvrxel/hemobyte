@@ -55,7 +55,7 @@ fn big_limbs(x: std.bigint.BigInt) -> u64 {
     bits / 64 + 1
 }
 
-/// Storage to charge for x beyond its slot. Depends only on the value.
+/// Significant words, not the capacity of the buffer that holds them.
 pub fn big_bytes(x: std.bigint.BigInt) -> u64 { (x.bit_len() + 63) / 64 * 8 }
 
 /// Budgets are local to the owner of the buffers. A child sees the balance
@@ -63,11 +63,6 @@ pub fn big_bytes(x: std.bigint.BigInt) -> u64 { (x.bit_len() + 63) / 64 * 8 }
 priv fn remaining(room: u64, used: u64) -> u64 fails { BigError } {
     if used > room { fail BigError.NoRoom }
     room - used
-}
-
-// Products can retain a carry word and a word from the final addition.
-priv fn holding(room: u64, x: std.bigint.BigInt) -> u64 fails { BigError } {
-    remaining(room, big_buffer(big_bytes(x) + 16))?
 }
 
 // Fixed limb vectors carry one guard word.
@@ -84,18 +79,15 @@ fn byte_buffer(bytes: u64) -> u64 {
     if bytes <= cap * 3 / 4 { cap * 3 / 4 + 8 } else { cap + 8 }
 }
 
-/// std.bigint keeps its output buffer when a result shrinks. Only reserve the compact
-/// copy after we know its actual length; the original is still live during the copy.
-priv fn big_compact(move x: std.bigint.BigInt, capacity: u64, room: u64) -> std.bigint.BigInt fails { BigError } {
-    let bytes = big_bytes(x)
-    if capacity <= 32 || bytes * 2 >= capacity { return x }
-    let _ = remaining(room, big_buffer(capacity) + byte_buffer(bytes))?
-    x.clone()
+/// Callers working outside the heap need only the number.
+priv fn take_number(move x: Long) -> std.bigint.BigInt {
+    let Long { number, .. } = move x
+    move number
 }
 
 /// The size of a BigInt in words of 64 bits.
 pub fn Heap.big_words(h: Heap, v: Value) -> u64 {
-    if v.is_long() { (h.bigs[v.id().to_u64()].bit_len() + 63) / 64 } else if v.is_tiny() { 1 } else { 4 }
+    if v.is_long() { (h.bigs[v.id().to_u64()].number.bit_len() + 63) / 64 } else if v.is_tiny() { 1 } else { 4 }
 }
 @cold fn Vm.reclaim_big(mut vm: Vm, mut retry: bool, x: Value, y: Value = UNDEF) fails { Stop } {
     if !retry { fail vm.full() }
@@ -149,7 +141,7 @@ fn big_parse_steps(t: Text) -> u64 {
 /// StringToBigInt, also for a literal without its separators and `n`. Malformed is a SyntaxError in
 /// BigInt("x"), but only makes 1n == "x" false.
 pub fn big_parse(t: Text) -> std.bigint.BigInt fails { std.Malformed, BigError } {
-    checked_parse(t, std.u64.MAX, BIG_MAX_LIMBS) { false }?
+    take_number(checked_parse(t, std.u64.MAX, BIG_MAX_LIMBS) { false }?)
 }
 fn literal_error(e: BigError) -> Diag {
     if e == .Interrupted { return Diag { kind: .Steps, msg: "interrupted", at: 0 } }
@@ -171,15 +163,15 @@ fn check_literal(bytes: [u8], radix: u8) fails { Diag } {
 priv fn radix_bits(n: u64, radix: u32, first: u8) -> u64 {
     (n - 1) * radix.trailing_zeros().to_u64() + 32 - num_digit(first).leading_zeros().to_u64()
 }
-fn literal_big(t: Text, room: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { Diag } {
+fn literal_big(t: Text, room: u64, cancelled: () -> bool) -> Long fails { Diag } {
     checked_parse(t, room, BIG_INPUT_LIMBS, cancelled) catch {
         std.Malformed { .. } => fail out_of_memory()
         e => fail literal_error(e)
     }
 }
-fn checked_parse(t: Text, room: u64, max_limbs: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { std.Malformed, BigError } {
+fn checked_parse(t: Text, room: u64, max_limbs: u64, cancelled: () -> bool) -> Long fails { std.Malformed, BigError } {
     let i = checked_space(t, 0, cancelled)?
-    if i == t.len() { return std.bigint.BigInt.zero() }
+    if i == t.len() { return Long.empty() }
     let radix: u32 = 10
     let sign = num_char(t, i)
     if sign == '+' || sign == '-' { i += 1 }
@@ -207,19 +199,21 @@ fn checked_parse(t: Text, room: u64, max_limbs: u64, cancelled: () -> bool) -> s
     let bits = if n == 0 { 0u64 } else if radix == 10 { n * 33219281 / 10000000 + 1 } else { radix_bits(n, radix, num_char(t, first)) }
     if bits > max_limbs * 64 + (if radix == 10 { 4u64 } else { 0u64 }) { fail BigError.TooLarge }
     if checked_space(t, i, cancelled)? != t.len() { fail std.Malformed { at: i } }
-    if i == first { return std.bigint.BigInt.zero() }
+    if i == first { return Long.empty() }
     let x = parse_magnitude(t, first, i, radix, bits, sign == '-', room, cancelled)?
-    if bits >= max_limbs * 64 && big_limbs(x) > max_limbs { fail BigError.TooLarge }
+    if bits >= max_limbs * 64 && big_limbs(x.number) > max_limbs { fail BigError.TooLarge }
     move x
 }
 
-priv fn parse_magnitude(t: Text, first: u64, i: u64, radix: u32, bits: u64, negative: bool, available: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { std.Malformed, BigError } {
+priv fn parse_magnitude(t: Text, first: u64, i: u64, radix: u32, bits: u64, negative: bool, available: u64, cancelled: () -> bool) -> Long fails { std.Malformed, BigError } {
     let room = available
     if bits >= 1024 && cancelled() { fail BigError.Interrupted }
     let powers = if i - first <= BLOCK { [] } else { radix_powers(radix, bits, cancelled, mut room)? }
     let x = parse_digits(t, first, i, radix, powers, cancelled, room)?
-    if negative { let _ = remaining(room, big_bytes(x) + 24 + byte_buffer(big_bytes(x)))? }
-    if negative { x.neg() } else { x }
+    if !negative { return x }
+    let copy = byte_buffer(big_bytes(x.number))
+    let _ = remaining(room, x.bytes + copy)?
+    Long { number: x.number.neg(), bytes: copy }
 }
 
 /// Host values are signed decimal, not JS strings. Allow the full magnitude of the last word,
@@ -240,8 +234,8 @@ pub fn Vm.read_big(mut vm: Vm, digits: [u8], cancelled: () -> bool) -> Value fai
         std.Malformed { .. } => fail vm.error(.Type, "invalid bigint")
         e => fail vm.big_error(e)
     }
-    if x.bit_len() > BIG_INPUT_LIMBS * 64 { fail vm.error(.Range, BIG_WIRE_ERROR) }
-    vm.new_big(move x)?
+    if x.number.bit_len() > BIG_INPUT_LIMBS * 64 { fail vm.error(.Range, BIG_WIRE_ERROR) }
+    vm.heap.store_big(move x) catch { _ => fail vm.full() }
 }
 
 /// powers[k] = radix^(BLOCK * 2^k). Even in base 36 a leaf is under 332 words.
@@ -261,38 +255,34 @@ priv fn radix_powers(radix: u32, bits: u64, cancelled: () -> bool, mut room: u64
         powers.push(move p)
         if last { return powers }
         let i = powers.len() - 1
-        p = multiply(powers[i], powers[i], cancelled, room)?
+        p = take_number(multiply(powers[i], powers[i], cancelled, room)?)
     }
 }
 
 // A decimal leaf keeps parse_radix's growable vector (19 digits per word).
-// Internal nodes keep the sum, including room for one carry in each addend.
-priv fn parsed_buffer(x: std.bigint.BigInt, n: u64, radix: u32) -> u64 {
-    if n <= BLOCK && radix == 10 { byte_buffer((n / 19 + 2) * 8) }
-    else { big_buffer(big_bytes(x) + 16) }
-}
-
-priv fn parse_digits(t: Text, first: u64, end: u64, radix: u32, powers: [std.bigint.BigInt], cancelled: () -> bool, room: u64) -> std.bigint.BigInt fails { std.Malformed, BigError } {
+// Internal nodes keep the sum, including space for its carry word.
+priv fn parse_digits(t: Text, first: u64, end: u64, radix: u32, powers: [std.bigint.BigInt], cancelled: () -> bool, room: u64) -> Long fails { std.Malformed, BigError } {
     let n = end - first
     if n <= BLOCK {
         // num_bytes and its ASCII copy, then the ASCII and <= n/2 bytes of limbs.
         let _ = remaining(room, 2 * byte_buffer(n))?
-        return std.bigint.BigInt.parse_radix(num_bytes(t, first, end).to_str_ascii()?, radix)?
+        let x = std.bigint.BigInt.parse_radix(num_bytes(t, first, end).to_str_ascii()?, radix)?
+        let bytes = if radix == 10 && n > 19 { byte_buffer((n / 19 + 2) * 8) }
+            else if radix == 8 { big_buffer((n * 3 + 63) / 64 * 8) } else { big_buffer(big_bytes(x)) }
+        return Long { number: move x, bytes }
     }
     if cancelled() { fail BigError.Interrupted }
     let k = 63u64 - ((end - first - 1) / BLOCK).leading_zeros()
     let mid = end - (BLOCK << k)
     let high = parse_digits(t, first, mid, radix, powers, cancelled, room)?
-    let left = remaining(room, parsed_buffer(high, mid - first, radix))?
+    let left = remaining(room, high.bytes)?
     let low = parse_digits(t, mid, end, radix, powers, cancelled, left)?
-    let kept = parsed_buffer(low, end - mid, radix)
-    let work = remaining(left, kept)?
+    let work = remaining(left, low.bytes)?
     let shift = (end - mid) * radix.trailing_zeros().to_u64()
-    let scaled = if radix == 10 { multiply(high, powers[k], cancelled, work)? }
-        else { let _ = remaining(work, big_bytes(high) + shift / 8 + 8)?; high.shl(shift) }
+    let scaled = if radix == 10 { multiply(high.number, powers[k], cancelled, work)? }
+        else { let _ = remaining(work, big_bytes(high.number) + shift / 8 + 8)?; Long.fixed(high.number.shl(shift)) }
     // The high part is dead; low, scaled and their sum are live together.
-    let _ = remaining(room, kept + big_bytes(scaled) + std.num.max(big_bytes(low), big_bytes(scaled)) + 32)?
-    scaled.add(low)
+    join_sum(scaled.number, low.number, remaining(room, low.bytes + scaled.bytes)?)?
 }
 
 /// Precondition: radix is 2..=36.
@@ -305,7 +295,7 @@ fn Vm.big_text(mut vm: Vm, v: Value, radix: u32) -> Text needs { hb.Host } fails
     if !v.is_long() { return big_to_text(vm.heap.big(v), radix) catch { e => fail vm.big_failure(e) } }
     let retry = true
     loop {
-        return checked_text(vm.heap.bigs[v.id().to_u64()], radix, vm.heap.big_room()) { enabled && Host.cancelled() } catch {
+        return checked_text(vm.heap.bigs[v.id().to_u64()].number, radix, vm.heap.big_room()) { enabled && Host.cancelled() } catch {
             BigError.NoRoom => { vm.reclaim_big(mut retry, v)?; continue }
             e => fail vm.big_failure(e)
         }
@@ -314,7 +304,7 @@ fn Vm.big_text(mut vm: Vm, v: Value, radix: u32) -> Text needs { hb.Host } fails
 /// Only invalid input can mean “not equal” in a comparison. Resource failures
 /// always stop the operation, regardless of who requested the conversion.
 enum BigInput { Invalid, TooLarge }
-fn Vm.parse_big(mut vm: Vm, v: Value) -> std.bigint.BigInt needs { hb.Host } fails { BigInput, Stop } {
+fn Vm.parse_big(mut vm: Vm, v: Value) -> Long needs { hb.Host } fails { BigInput, Stop } {
     vm.poll_steps(big_parse_steps(vm.text(v)))?
     let enabled = vm.limits.interruptible
     let retry = true
@@ -348,7 +338,7 @@ pub fn Vm.write_big(mut vm: Vm, v: Value, used: u64, cancelled: () -> bool) -> T
     if !v.is_long() { return .Latin1(std.bytes.of_str(vm.heap.big(v).to_str())) }
     vm.check_big_output(v)?
     let room = vm.heap.big_room().saturating_sub(used)
-    checked_text(vm.heap.bigs[v.id().to_u64()], 10, room, cancelled) catch { e => fail vm.big_error(e) }
+    checked_text(vm.heap.bigs[v.id().to_u64()].number, 10, room, cancelled) catch { e => fail vm.big_error(e) }
 }
 
 // While std formats, the text overlaps a magnitude clone and a vector of
@@ -405,10 +395,10 @@ priv fn format_digits(x: std.bigint.BigInt, radix: u32, powers: [std.bigint.BigI
     }
     let k = powers.len() - 1
     if !pad && x < powers[k] { return format_digits(x, radix, powers[..k], false, mut out, cancelled, room)? }
-    let (high, low, capacity) = quotient(x, powers[k], cancelled, room)?
-    let left = remaining(room, big_buffer(capacity))?
-    format_digits(high, radix, powers[..k], pad, mut out, cancelled, holding(left, high)?)?
-    format_digits(low, radix, powers[..k], true, mut out, cancelled, left)?
+    let (high, low) = quotient(x, powers[k], cancelled, room)?
+    let left = remaining(room, low.bytes)?
+    format_digits(high.number, radix, powers[..k], pad, mut out, cancelled, remaining(left, high.bytes)?)?
+    format_digits(low.number, radix, powers[..k], true, mut out, cancelled, left)?
 }
 
 /// Precondition: x is finite. Drops the fraction.
@@ -452,11 +442,11 @@ pub fn big_cmp_num(a: std.bigint.BigInt, b: f64) -> Option<std.Ordering> {
 }
 
 pub fn big_add(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    basic(.Add, a, b, std.u64.MAX)?
+    take_number(basic(.Add, a, b, std.u64.MAX)?)
 }
 
 pub fn big_sub(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    basic(.Sub, a, b, std.u64.MAX)?
+    take_number(basic(.Sub, a, b, std.u64.MAX)?)
 }
 
 @inline(never)
@@ -466,13 +456,13 @@ pub fn big_neg(x: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
 }
 
 pub fn big_mul(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    product(a, b, std.u64.MAX) { false }?
+    take_number(product(a, b, std.u64.MAX) { false }?)
 }
 
-priv fn product(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { BigError } {
+priv fn product(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> Long fails { BigError } {
     let words = big_limbs(a) + big_limbs(b)
     big_fit(words)?
-    if words < 40 && big_buffer(words * 8) <= room { return a.mul(b) }
+    if words < 40 && big_buffer(words * 8) <= room { return Long { number: a.mul(b), bytes: big_buffer(big_bytes(a) + big_bytes(b)) } }
     multiply(a, b, cancelled, room)?
 }
 
@@ -498,22 +488,26 @@ priv fn difference(move parts: Halves, mut free: u64) -> std.bigint.BigInt fails
     result
 }
 
+priv fn join_sum(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64) -> Long fails { BigError } {
+    let bytes = big_buffer(std.num.max(big_bytes(a), big_bytes(b)) + (if a.is_neg() == b.is_neg() { 8u64 } else { 0u64 }))
+    let _ = remaining(room, bytes)?
+    Long { number: a.add(b), bytes }
+}
 // Consume a before allocating the sum. The caller is holding b.
-priv fn join_product(move a: std.bigint.BigInt, b: std.bigint.BigInt, shift: u64, room: u64) -> std.bigint.BigInt fails { BigError } {
-    let size = if a.is_zero() { 0u64 } else { big_bytes(a) + shift / 8 }
+priv fn join_product(move a: Long, b: std.bigint.BigInt, shift: u64, room: u64) -> Long fails { BigError } {
+    let size = if a.number.is_zero() { 0u64 } else { big_bytes(a.number) + shift / 8 }
     let spare = remaining(room, if shift == 0 { byte_buffer(size) } else { big_buffer(size) })?
-    let _ = holding(spare, a)?
-    let shifted = a.shl(shift)
-    let _ = remaining(spare, big_buffer(std.num.max(size, big_bytes(b)) + 8))?
-    shifted.add(b)
+    let _ = remaining(spare, a.bytes)?
+    let shifted = a.number.shl(shift)
+    join_sum(shifted, b, spare)?
 }
 
 /// Continue std.bigint's Karatsuba split above the largest single-call product. Keep the same
 /// operand for squares so the leaves can use the cheaper squaring routine too.
-priv fn multiply(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> std.bigint.BigInt fails { BigError } {
+priv fn multiply(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> Long fails { BigError } {
     if cancelled() { fail BigError.Interrupted }
     if a.bit_len() < b.bit_len() { return multiply(b, a, cancelled, room)? }
-    if b.is_zero() { return std.bigint.BigInt.zero() }
+    if b.is_zero() { return Long.empty() }
     let (x, y) = (big_bytes(a), big_bytes(b))
     if a.bit_len() <= 98304 || x / 8 * (y / 8) <= 196608 {
         // std.bigint writes directly to x+y. Each non-stack Karatsuba level
@@ -532,72 +526,73 @@ priv fn multiply(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bo
             need += big_buffer(n * 16) + big_buffer(n * (if square { 8u64 } else { 16u64 }))
         }
         let _ = remaining(room, need)?
-        return if square { a.mul(a) } else { a.mul(b) }
+        return Long { number: if square { a.mul(a) } else { a.mul(b) }, bytes: big_buffer(x + y) }
     }
     let shift = (a.bit_len() / 128) * 64
     let free = room
     let p = halves(a, shift, mut free)?
     if b.bit_len() <= shift {
         let left = multiply(p.high, b, cancelled, free)?
-        let right = multiply(p.low, b, cancelled, holding(free, left)?)?
-        return join_product(move left, right, shift, holding(room, right)?)?
+        let right = multiply(p.low, b, cancelled, remaining(free, left.bytes)?)?
+        return join_product(move left, right.number, shift, remaining(room, right.bytes)?)?
     }
     let q = halves(b, shift, mut free)?
     let left = multiply(p.high, q.high, cancelled, free)?
-    free = holding(free, left)?
+    free = remaining(free, left.bytes)?
     let right = multiply(p.low, q.low, cancelled, free)?
-    free = holding(free, right)?
+    free = remaining(free, right.bytes)?
     let first = difference(move p, mut free)?
     let second = difference(move q, mut free)?
     let middle = multiply(first, second, cancelled, free)?
-    let one = holding(room, right)?
-    let both = holding(one, left)?
-    let sum_size = big_buffer(std.num.max(big_bytes(left), big_bytes(right)) + 8)
-    let spare = remaining(holding(both, middle)?, sum_size)?
-    let sum = left.add(right)
-    let cap = if sum == middle { 0u64 } else { std.num.max(big_bytes(sum), big_bytes(middle)) + 8 }
-    let _ = remaining(spare, big_buffer(cap))?
-    let cross = sum.sub(middle)
+    let one = remaining(room, right.bytes)?
+    let spare = remaining(one, left.bytes + middle.bytes)?
+    let sum = join_sum(left.number, right.number, spare)?
+    let cap = if sum.number == middle.number { 0u64 } else { std.num.max(big_bytes(sum.number), big_bytes(middle.number)) + 8 }
+    let _ = remaining(spare, sum.bytes + big_buffer(cap))?
+    let cross = sum.number.sub(middle.number)
     let upper = join_product(move left, cross, shift, remaining(one, big_buffer(cap))?)?
-    join_product(move upper, right, shift, one)?
+    join_product(move upper, right.number, shift, one)?
 }
 
 /// Truncates toward zero.
 pub fn big_div(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    divide(a, b, .Div, std.u64.MAX) { false }?
+    take_number(divide(a, b, .Div, std.u64.MAX) { false }?)
 }
 
 /// Takes the sign of the dividend.
 pub fn big_rem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    divide(a, b, .Rem, std.u64.MAX) { false }?
+    take_number(divide(a, b, .Rem, std.u64.MAX) { false }?)
 }
 
-priv fn divide(a: std.bigint.BigInt, b: std.bigint.BigInt, op: Op, room: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { BigError } {
+priv fn divide(a: std.bigint.BigInt, b: std.bigint.BigInt, op: Op, room: u64, cancelled: () -> bool) -> Long fails { BigError } {
     // QuickJS reports zero before checking the two spare dividend words.
     if b.is_zero() { fail BigError.DivideByZero }
     big_fit(big_limbs(a) + 2)?
     let (x, y) = (big_bytes(a), big_bytes(b))
     if a.bit_len() < b.bit_len() {
-        if op == .Div { return std.bigint.BigInt.zero() }
+        if op == .Div { return Long.empty() }
         let _ = remaining(room, byte_buffer(x))?
-        return a.clone()
+        return Long { number: a.clone(), bytes: byte_buffer(x) }
     }
     // For up to 64 words div (unlike div_rem) normalizes on the stack.
     if op == .Div && x <= 512 && y > 8 {
-        let _ = remaining(room, big_buffer(x - y + 8))?
-        return a.div(b) catch { _ => fail BigError.DivideByZero }
+        let bytes = big_buffer(x - y + 8)
+        let _ = remaining(room, bytes)?
+        return Long { number: a.div(b) catch { _ => fail BigError.DivideByZero }, bytes }
     }
     if y <= 8 || x == y {
         // Single-word divisor: only the quotient needs x. Single-word quotient:
         // std.bigint can skip the dividend copy unless we ask for a remainder.
-        let cap = if (op == .Div) == (y <= 8) { x } else { 8u64 }
-        let _ = remaining(room, if cap == x { byte_buffer(x) } else { big_buffer(cap) })?
-        if op == .Div { return a.div(b) catch { _ => fail BigError.DivideByZero } }
-        let r = a.rem(b) catch { _ => fail BigError.DivideByZero }
-        return big_compact(move r, cap, room)?
+        let full = (op == .Div) == (y <= 8)
+        let bytes = if full { byte_buffer(x) } else { big_buffer(8) }
+        let _ = remaining(room, bytes)?
+        let r = try { if op == .Div { a.div(b)? } else { a.rem(b)? } } catch { _ => fail BigError.DivideByZero }
+        // A remainder smaller than the original is made in a fixed vector.
+        if full && op == .Rem && r != a { return Long { number: move r, bytes: big_buffer(x) } }
+        return Long { number: move r, bytes }
     }
-    let (q, r, capacity) = quotient(a, b, cancelled, room)?
-    if op == .Div { q } else { big_compact(move r, capacity, room)? }
+    let (q, r) = quotient(a, b, cancelled, room)?
+    if op == .Rem { r } else { q }
 }
 
 // The only ambiguous quotient width is a 64-bit difference in bit lengths.
@@ -610,58 +605,58 @@ priv fn top_word(x: std.bigint.BigInt) -> u64 {
 
 // div_rem returns the dividend workspace truncated to the remainder. Pass
 // its capacity on to the next owner, not its (possibly much smaller) length.
-priv fn div_block(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64) -> (std.bigint.BigInt, std.bigint.BigInt, u64) fails { BigError } {
+priv fn div_block(a: std.bigint.BigInt, b: std.bigint.BigInt, room: u64) -> (Long, Long) fails { BigError } {
     let (x, y) = (big_bytes(a), big_bytes(b))
     let cap = if x <= y { byte_buffer(x) - 8 } else { x + 8 }
     let free = remaining(room, big_buffer(cap))?
     let spare = remaining(free, big_buffer(x.saturating_sub(y) + 8))?
-    if y > 512 && b.bit_len() % 64 != 0 && spare < big_buffer(y) {
-        if a.bit_len() > b.bit_len() + 64 { fail BigError.NoRoom }
-        if a.bit_len() == b.bit_len() + 64 {
-            let _ = remaining(room, byte_buffer(x) + 16)?
-            if top_word(a) >= top_word(b) { fail BigError.NoRoom }
-        }
+    let single = a.bit_len() < b.bit_len() + 64
+    if a.bit_len() == b.bit_len() + 64 {
+        let _ = remaining(room, byte_buffer(x) + 16)?
+        single = top_word(a) < top_word(b)
     }
+    if !single && y > 512 && b.bit_len() % 64 != 0 && spare < big_buffer(y) { fail BigError.NoRoom }
     let (q, r) = a.div_rem(b) catch { _ => fail BigError.DivideByZero }
-    (move q, move r, cap)
+    if q.is_zero() { return (Long.empty(), Long { number: move r, bytes: byte_buffer(x) }) }
+    if single { return (Long.fixed(move q), Long { number: move r, bytes: big_buffer(y) }) }
+    (Long { number: move q, bytes: big_buffer(x - y + 8) }, Long { number: move r, bytes: big_buffer(x + 8) })
 }
 
 /// Consume high quotient words first. The signed remainder always has the dividend's sign. Bound
 /// (divisor words * quotient words) per call, including when the dividend is much longer.
-priv fn quotient(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> (std.bigint.BigInt, std.bigint.BigInt, u64) fails { BigError } {
+priv fn quotient(a: std.bigint.BigInt, b: std.bigint.BigInt, cancelled: () -> bool, room: u64) -> (Long, Long) fails { BigError } {
     let words = a.bit_len() / 64 + 1
     let span = 64 * (196608 / words)
     let (x, y) = (big_bytes(a), big_bytes(b))
     if b.bit_len() <= 64 || a.bit_len() < b.bit_len() + span { return div_block(a, b, room)? }
     let held = byte_buffer(x)
     let _ = remaining(room, held)?
-    let left = a.clone()
-    let result = std.bigint.BigInt.zero()
+    let left = Long { number: a.clone(), bytes: held }
+    let result = Long.empty()
     let shift = ((a.bit_len() - b.bit_len()) / span) * span
     loop {
         if cancelled() { fail BigError.Interrupted }
-        let free = holding(room, result)?
+        let free = remaining(room, result.bytes)?
         let divisor = if shift == 0 { byte_buffer(y) } else { big_buffer(y + shift / 8) }
-        let work = remaining(free, held + divisor)?
-        let (q, r, cap) = div_block(left, b.shl(shift), work)?
+        let work = remaining(free, left.bytes + divisor)?
+        let (q, r) = div_block(left.number, b.shl(shift), work)?
         left = move r
-        held = big_buffer(cap)
-        if !q.is_zero() { result = join_product(move q, result, shift, remaining(free, held)?)? }
-        if shift == 0 { return (move result, move left, cap) }
+        if !q.number.is_zero() { result = join_product(move q, result.number, shift, remaining(free, left.bytes)?)? }
+        if shift == 0 { return (move result, move left) }
         shift -= span
     }
 }
 
 pub fn big_pow(base: std.bigint.BigInt, exp: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    power(base, exp, std.u64.MAX) { false }?
+    take_number(power(base, exp, std.u64.MAX) { false }?)
 }
 
-priv fn power(base: std.bigint.BigInt, exp: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { BigError } {
+priv fn power(base: std.bigint.BigInt, exp: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> Long fails { BigError } {
     if exp.is_neg() { fail BigError.NegativeExponent }
-    if exp.is_zero() { return std.bigint.BigInt.one() }
+    if exp.is_zero() { return Long.fixed(std.bigint.BigInt.one()) }
     let odd = exp.to_u64_wrapping() & 1 == 1
     // 0, 1 and -1 accept any exponent.
-    if base.bit_len() <= 1 { return if base.is_neg() && !odd { std.bigint.BigInt.one() } else { base.clone() } }
+    if base.bit_len() <= 1 { return Long.fixed(if base.is_neg() && !odd { std.bigint.BigInt.one() } else { base.clone() }) }
     if exp.bit_len() > 31 { fail BigError.PowTooLarge }
     let e = exp.to_u64_wrapping()
     if big_limbs(base) == 1 {
@@ -674,19 +669,19 @@ priv fn power(base: std.bigint.BigInt, exp: std.bigint.BigInt, room: u64, cancel
             big_fit((bits + (if negative { 64 } else { 65 })) / 64)?
             let _ = remaining(room, big_buffer((bits / 64 + 1) * 8))?
             if bits >= 8192 && cancelled() { fail BigError.Interrupted }
-            return std.bigint.BigInt.from_i64(if negative { -1i64 } else { 1i64 }).shl(bits)
+            return Long.fixed(std.bigint.BigInt.from_i64(if negative { -1i64 } else { 1i64 }).shl(bits))
         }
     }
     big_fit(big_limbs(base))?
     // Most significant bit first, so intermediate products meet the limit exactly when QuickJS's do.
-    let _ = remaining(room, byte_buffer(big_bytes(base)))?
-    let r = base.clone()
+    let bytes = byte_buffer(big_bytes(base))
+    let _ = remaining(room, bytes)?
+    let r = Long { number: base.clone(), bytes }
     let bit = exp.bit_len() - 1
     while bit > 0 {
         bit -= 1
-        let free = if bit + 2 == exp.bit_len() { remaining(room, byte_buffer(big_bytes(r)))? } else { holding(room, r)? }
-        r = product(r, r, free, cancelled)?
-        if e >> bit & 1 == 1 { r = product(r, base, holding(room, r)?, cancelled)? }
+        r = product(r.number, r.number, remaining(room, r.bytes)?, cancelled)?
+        if e >> bit & 1 == 1 { r = product(r.number, base, remaining(room, r.bytes)?, cancelled)? }
     }
     r
 }
@@ -739,32 +734,32 @@ pub fn big_not(x: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
 }
 
 pub fn big_and(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    basic(.And, a, b, std.u64.MAX)?
+    take_number(basic(.And, a, b, std.u64.MAX)?)
 }
 
 pub fn big_or(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    basic(.Or, a, b, std.u64.MAX)?
+    take_number(basic(.Or, a, b, std.u64.MAX)?)
 }
 
 pub fn big_xor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    basic(.Xor, a, b, std.u64.MAX)?
+    take_number(basic(.Xor, a, b, std.u64.MAX)?)
 }
 
 /// One output buffer. Signed bit operations form two's complement a word at a
 /// time, not in separate copies of the inputs. A negative result has a sign word.
-priv fn basic(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: u64) -> std.bigint.BigInt fails { BigError } {
+priv fn basic(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: u64) -> Long fails { BigError } {
     big_fit(std.num.max(big_limbs(x), big_limbs(y)))?
     let (a, b) = (big_bytes(x), big_bytes(y))
     let cap = std.num.max(a, b)
     let (p, q) = (x.is_neg(), y.is_neg())
     if op == .And && (!p && a <= 8 || !q && b <= 8) {
-        return std.bigint.BigInt.from_u64(x.to_u64_wrapping() & y.to_u64_wrapping())
+        return Long.fixed(std.bigint.BigInt.from_u64(x.to_u64_wrapping() & y.to_u64_wrapping()))
     }
     if op == .And && !p && !q { cap = std.num.min(a, b) }
     // Magnitude addition reserves a carry; magnitude subtraction doesn't.
     let extra = match op { .Add => p == q, .Sub | .Xor => p != q, .And => p && q, _ => p || q }
     if extra { cap += 8 }
-    if op is .Sub | .Xor && x == y { return std.bigint.BigInt.zero() }
+    if op is .Sub | .Xor && x == y { return Long.empty() }
     if big_buffer(cap) > room && op == .Add && p != q && x.bit_len() == y.bit_len() {
         // Opposites cancel without a result buffer. With no room to negate
         // one operand, compare magnitudes by their two one-word quotients.
@@ -772,12 +767,12 @@ priv fn basic(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: u64) -> 
         let xy = x.div(y) catch { _ => fail BigError.DivideByZero }
         if !xy.is_zero() {
             let yx = y.div(x) catch { _ => fail BigError.DivideByZero }
-            if !yx.is_zero() { return std.bigint.BigInt.zero() }
+            if !yx.is_zero() { return Long.empty() }
         }
     }
     let _ = remaining(room, big_buffer(cap))?
     let r = match op { .Add => x.add(y), .Sub => x.sub(y), .And => x.bit_and(y), .Or => x.bit_or(y), _ => x.bit_xor(y) }
-    big_compact(move r, cap, room)?
+    Long { number: move r, bytes: big_buffer(cap) }
 }
 
 /// The result of an operation on two BigInts.
@@ -789,7 +784,7 @@ fn Heap.checked_result(mut h: Heap, op: Op, x: Value, y: Value, cancelled: () ->
     if v != HOLE { return v }
     if !x.is_long() && !y.is_long() && Wide.apply(op, h.wide(x), h.wide(y)) is .Some(r) { return h.add_wide(r)? }
     let r = h.long_result(op, x, y, cancelled)?
-    h.add_big(move r)?
+    h.store_big(move r)?
 }
 /// The same if both operands and the result are tiny. HOLE also for some others.
 @inline @overflow(wrap)
@@ -803,11 +798,11 @@ fn tiny_result(op: Op, x: Value, y: Value) -> Value {
         _ => HOLE
     }
 }
-fn Heap.long_result(h: Heap, op: Op, x: Value, y: Value, cancelled: () -> bool) -> std.bigint.BigInt fails { BigError } {
+fn Heap.long_result(h: Heap, op: Op, x: Value, y: Value, cancelled: () -> bool) -> Long fails { BigError } {
     let room = h.big_room()
-    if x.is_long() && y.is_long() { checked_apply(op, h.bigs[x.id().to_u64()], h.bigs[y.id().to_u64()], room, cancelled)? }
-    else if x.is_long() { checked_apply(op, h.bigs[x.id().to_u64()], h.wide(y).to_big(), room, cancelled)? }
-    else if y.is_long() { checked_apply(op, h.wide(x).to_big(), h.bigs[y.id().to_u64()], room, cancelled)? }
+    if x.is_long() && y.is_long() { checked_apply(op, h.bigs[x.id().to_u64()].number, h.bigs[y.id().to_u64()].number, room, cancelled)? }
+    else if x.is_long() { checked_apply(op, h.bigs[x.id().to_u64()].number, h.wide(y).to_big(), room, cancelled)? }
+    else if y.is_long() { checked_apply(op, h.wide(x).to_big(), h.bigs[y.id().to_u64()].number, room, cancelled)? }
     else { checked_apply(op, h.wide(x).to_big(), h.wide(y).to_big(), room, cancelled)? }
 }
 /// big_result for an arithmetic instruction with this imm, or HOLE if an operand is no BigInt, a collection is due,
@@ -837,8 +832,8 @@ fn Heap.let_go(mut h: Heap, x: Value, y: Value, dies: i32) -> Value {
     let old = HOLE
     for (v, bit) in [(x, LEFT_DIES), (y, RIGHT_DIES)] {
         if dies & bit == 0i32 || !v.is_long() { continue }
-        h.bytes -= big_bytes(h.bigs[v.id().to_u64()])
-        h.bigs[v.id().to_u64()] = std.bigint.BigInt.zero()
+        h.bytes -= h.bigs[v.id().to_u64()].bytes
+        h.bigs[v.id().to_u64()] = Long.empty()
         old = v
     }
     old
@@ -848,20 +843,13 @@ fn Heap.long_step(mut h: Heap, op: Op, x: Value, y: Value, dies: i32) -> Value {
     // A request to poll leaves the operation to Vm.big_arithmetic, which has a host.
     if h.big_steps(op, x, y) != 0 { return HOLE }
     let r = h.long_result(op, x, y) { true } catch { _ => return HOLE }
-    // Nothing can fail once an operand is gone.
-    let v = HOLE
-    if Wide.from_big(r) is .Some(w) { v = h.add_wide(w) catch { _ => return HOLE } }
-    else { h.charge(BIG_SLOT + big_bytes(r)) catch { _ => return HOLE } }
-    let old = h.let_go(x, y, dies)
-    if v != HOLE { return v }
-    if old != HOLE { h.bytes -= BIG_SLOT; h.bigs[old.id().to_u64()] = move r; return old }
-    Value.long(h.marks.bigs.put(mut h.bigs, h.marks.color, move r).to_u64())
+    h.store_big(move r, x, y, dies) catch { _ => HOLE }
 }
 
 fn big_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt) -> std.bigint.BigInt fails { BigError } {
-    checked_apply(op, x, y, std.u64.MAX) { false }?
+    take_number(checked_apply(op, x, y, std.u64.MAX) { false }?)
 }
-priv fn checked_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> std.bigint.BigInt fails { BigError } {
+priv fn checked_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: u64, cancelled: () -> bool) -> Long fails { BigError } {
     let bytes = std.num.max(big_bytes(x), big_bytes(y))
     if bytes >= 1024 && cancelled() { fail BigError.Interrupted }
     match op {
@@ -876,7 +864,9 @@ priv fn checked_apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt, room: 
                 else { 0u64 }
             if keep >= 1024 && bytes < 1024 && cancelled() { fail BigError.Interrupted }
             let _ = remaining(room, big_buffer(keep))?
-            big_shift(x, y, op == .Shl)?
+            let r = big_shift(x, y, op == .Shl)?
+            let capacity = if bits != 0 && (op == .Shl) == y.is_neg() { std.num.max(big_bytes(r), big_bytes(x).saturating_sub(bits / 64 * 8)) } else { keep }
+            Long { number: move r, bytes: big_buffer(capacity) }
         }
         _ => basic(op, x, y, room)?
     }
@@ -898,9 +888,13 @@ pub fn big_wrap(x: std.bigint.BigInt, bits: u64, signed: bool) -> std.bigint.Big
     if fits_width(x, bits, signed) { return x.clone() }
     // QuickJS allocates the full width asked for, even when the value needs less.
     big_fit((bits + 63) / 64)?
+    take_number(masked(x, bits, signed))
+}
+fn masked(x: std.bigint.BigInt, bits: u64, signed: bool) -> Long {
     let modulus = std.bigint.BigInt.one().shl(bits)
     let r = x.bit_and(modulus.sub(std.bigint.BigInt.one()))
-    if signed && r.bit_len() == bits { r = r.sub(modulus) }
-    // The caller reserved the modulus and mask as well as the result.
-    big_compact(move r, big_bytes(x), std.u64.MAX)?
+    if signed && r.bit_len() == bits { return Long { number: r.sub(modulus), bytes: big_buffer(big_bytes(modulus)) } }
+    let mask = (bits + 63) / 64 * 8
+    let cap = if x.is_neg() { std.num.max(mask, big_bytes(x)) } else { std.num.min(mask, big_bytes(x)) }
+    Long { number: move r, bytes: big_buffer(cap) }
 }

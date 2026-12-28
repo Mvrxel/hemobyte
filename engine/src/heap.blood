@@ -88,7 +88,7 @@ pub struct Heap {
     objs: Vec<Obj>, shapes: Vec<Shape>, cells: Vec<Value>, texts: Vec<Text>
     arrays: Vec<Vec<Value>>    // Obj.data of a Class.Array; HOLE marks an absent element
     funcs: Vec<Func>, builtins: Vec<Builtin> = [], free_builtins: Vec<u32> = [], pairs: Vec<(Value, Value)>
-    wides: Vec<Wide> = [], bigs: Vec<std.bigint.BigInt>, iters: Vec<Iter>, collections: Vec<Collection>, regexps: Vec<RegexpData>
+    wides: Vec<Wide> = [], bigs: Vec<Long>, iters: Vec<Iter>, collections: Vec<Collection>, regexps: Vec<RegexpData>
     matchers: Vec<Regexp>      // compiled patterns, immutable, shared by RegExp objects and the literals that make them
     registries: Vec<Registry> = [], free_registries: Vec<u32> = []
     generators: Vec<Suspended> = [], free_generators: Vec<u32> = []
@@ -211,7 +211,7 @@ const GRAY_CODE: u64 = 8u64
 const GRAY_REALM: u64 = 9u64
 const GRAY_WIDE: u64 = 10u64
 pub const STR_BYTES: u64 = std.mem.size_of<Text>() + std.mem.size_of<Str>()
-const BIG_SLOT: u64 = std.mem.size_of<std.bigint.BigInt>()
+const BIG_SLOT: u64 = std.mem.size_of<Long>()
 const WIDE_BYTES: u64 = std.mem.size_of<Wide>()
 /// Room for the built-ins. The large arenas would double to this size anyway and copy everything at each step.
 const REALM_ITEMS: u64 = 1024u64
@@ -752,10 +752,43 @@ pub fn Heap.key_value(mut h: Heap, k: Key) -> Value fails { Full } {
     v
 }
 
-/// BigInts are immutable. Equal ones may have different ids: compare with same_big.
+/// std.bigint exposes the significant width but not the capacity. Keep the
+/// allocation with the number, including when an instruction reuses a slot.
+@derive(Eq)
+struct Long { number: std.bigint.BigInt, bytes: u64 }
+fn Long.fixed(move x: std.bigint.BigInt) -> Long {
+    let bytes = big_buffer(big_bytes(x))
+    Long { number: move x, bytes }
+}
+fn Long.empty() -> Long { Long { number: std.bigint.BigInt.zero(), bytes: 0 } }
+
+/// External Blood callers can supply a truncated vector of unknown capacity.
+/// Copy only its significant words; the source belongs to the caller's budget.
 pub fn Heap.add_big(mut h: Heap, move x: std.bigint.BigInt) -> Value fails { Full } {
     if Wide.from_big(x) is .Some(w) { return h.add_wide(w)? }
-    h.charge(BIG_SLOT + big_bytes(x))?
+    let bytes = byte_buffer(big_bytes(x))
+    if !h.fits(bytes) { fail Full {} }
+    h.store_big(Long { number: x.clone(), bytes })?
+}
+fn Heap.store_big(mut h: Heap, move x: Long, left: Value = UNDEF, right: Value = UNDEF, dies: i32 = 0) -> Value fails { Full } {
+    if Wide.from_big(x.number) is .Some(w) {
+        let v = h.add_wide(w)?
+        if dies != 0 { let _ = h.let_go(left, right, dies) }
+        return v
+    }
+    // Only copy if this saves at least a quarter of the original allocation.
+    // Both buffers are live through the copy.
+    let compact = byte_buffer(big_bytes(x.number))
+    if compact <= x.bytes * 3 / 4 {
+        if !h.fits(x.bytes + compact) { fail Full {} }
+        x = Long { number: x.number.clone(), bytes: compact }
+    }
+    h.charge(BIG_SLOT + x.bytes)?
+    // Nothing can fail once an operand is gone.
+    if dies != 0 {
+        let old = h.let_go(left, right, dies)
+        if old != HOLE { h.bytes -= BIG_SLOT; h.bigs[old.id().to_u64()] = move x; return old }
+    }
     Value.long(h.marks.bigs.put(mut h.bigs, h.marks.color, move x).to_u64())
 }
 @inline fn Value.long(id: u64) -> Value { Value { raw: (TAG_BIG << 48u64) | id } }
@@ -777,17 +810,17 @@ pub fn Heap.add_big(mut h: Heap, move x: std.bigint.BigInt) -> Value fails { Ful
 /// Precondition: v is a BigInt, but not is_long.
 @inline fn Heap.wide(h: Heap, v: Value) -> Wide { if v.is_tiny() { Wide.of(v.tiny()) } else { h.wides[v.id().to_u64()] } }
 /// A copy. Precondition: is_big.
-pub fn Heap.big(h: Heap, v: Value) -> std.bigint.BigInt { if v.is_long() { h.bigs[v.id().to_u64()].clone() } else { h.wide(v).to_big() } }
+pub fn Heap.big(h: Heap, v: Value) -> std.bigint.BigInt { if v.is_long() { h.bigs[v.id().to_u64()].number.clone() } else { h.wide(v).to_big() } }
 /// The low 64 bits of a BigInt in two's complement.
-pub fn Heap.big_bits(h: Heap, v: Value) -> u64 { if v.is_long() { h.bigs[v.id().to_u64()].to_u64_wrapping() } else { h.wide(v).a } }
+pub fn Heap.big_bits(h: Heap, v: Value) -> u64 { if v.is_long() { h.bigs[v.id().to_u64()].number.to_u64_wrapping() } else { h.wide(v).a } }
 /// How two BigInts compare.
 fn Heap.big_order(h: Heap, x: Value, y: Value) -> std.Ordering {
     if x == y { return .Equal }
     if both_tiny(x, y) { return x.tiny().cmp(y.tiny()) }
-    if x.is_long() && y.is_long() { return h.bigs[x.id().to_u64()].cmp(h.bigs[y.id().to_u64()]) }
+    if x.is_long() && y.is_long() { return h.bigs[x.id().to_u64()].number.cmp(h.bigs[y.id().to_u64()].number) }
     // A long one is further from zero than any other.
-    if x.is_long() { return if h.bigs[x.id().to_u64()].is_neg() { .Less } else { .Greater } }
-    if y.is_long() { return if h.bigs[y.id().to_u64()].is_neg() { .Greater } else { .Less } }
+    if x.is_long() { return if h.bigs[x.id().to_u64()].number.is_neg() { .Less } else { .Greater } }
+    if y.is_long() { return if h.bigs[y.id().to_u64()].number.is_neg() { .Greater } else { .Less } }
     let order = h.wide(x).order(h.wide(y))
     if order < 0i32 { .Less } else if order > 0i32 { .Greater } else { .Equal }
 }
@@ -802,7 +835,7 @@ fn Heap.big_jump(mut h: Heap, x: Value, y: Value, i: Ins) -> u8 {
 /// Equal BigInts have equal ones.
 fn Heap.big_hash(h: Heap, v: Value) -> u64 {
     if v.is_tiny() { return v.raw }
-    if v.is_long() { return h.bigs[v.id().to_u64()].hash() }
+    if v.is_long() { return h.bigs[v.id().to_u64()].number.hash() }
     let x = h.wides[v.id().to_u64()]
     let sum: u64 = 0
     for limb in [x.a, x.b, x.c, x.d, x.s] { sum = (sum ^ limb).wrapping_mul(0x9e37_79b9_7f4a_7c15u64) }
@@ -1306,7 +1339,7 @@ fn Heap.trace(mut h: Heap, waits: Waits, codes: [Code], realms: [Realm], modules
             h.marks.value(if v.is_sym() { h.description(v) } else { v })
             if waits.heads.len() > 0u64 { h.marks.wake(waits, h.objs.len() + i) }
         } else if kind == GRAY_BIG {
-            bytes += BIG_SLOT + big_bytes(h.bigs[i])
+            bytes += BIG_SLOT + h.bigs[i].bytes
         } else if kind == GRAY_WIDE {
             bytes += WIDE_BYTES
         } else if kind == GRAY_CODE {
@@ -1561,7 +1594,7 @@ fn Heap.sweep(mut h: Heap) {
     for i in 0u64..h.cells.len() { let _ = h.marks.cells.reap(i, color, stress) }
     for i in 0u64..h.pairs.len() { let _ = h.marks.pairs.reap(i, color, stress) }
     for i in 0u64..h.wides.len() { let _ = h.marks.wides.reap(i, color, stress) }
-    for i in 0u64..h.bigs.len() { if h.marks.bigs.reap(i, color, stress) { h.bigs[i] = std.bigint.BigInt.zero() } }
+    for i in 0u64..h.bigs.len() { if h.marks.bigs.reap(i, color, stress) { h.bigs[i] = Long.empty() } }
     for i in 0u64..h.matchers.len() { if h.marks.matchers.reap(i, color, stress) { h.matchers[i] = move Regexp.empty() } }
     // The registry comes first: a freed id would look like any other symbol's.
     let at = h.symbols.registry.len()

@@ -86,6 +86,39 @@ test('BigInt scratch fits the live buffers, not a multiple of the widest operand
     } finally { vm.free(); }
 });
 
+test('a shrinking BigInt pays for its copy while earlier results are still live', () => {
+    const memoryBytes = 8_000_000, vm = new hemobyte.Vm({ memoryBytes });
+    try {
+        vm.eval(`let fill, kept; const a = (1n << 3600000n) - 1n, b = a >> 1584000n, e = a ^ b`);
+        const fill = vm.eval('n => { fill = n ? new ArrayBuffer(n) : null }');
+        // Each XOR first owns 450,000 bytes, then copies 252,000 significant bytes.
+        // At the last copy the other compact results must still be charged.
+        for (const [count, expr] of [[2, '(a ^ e) + (a ^ e) === b + b'],
+            [10, '(kept = Array.from({length:10}, () => a ^ e)).every(x => x === b)']]) {
+            const run = vm.eval(`() => ${expr}`);
+            const peak = 450_000 + count * 252_000;
+            for (const free of [peak - 100_000, peak + 20_000]) {
+                fill.call(null, memoryBytes - vm.collect() - free);
+                vm.collect();
+                if (free < peak) assert.throws(() => run.call(), /out of memory/);
+                else assert.equal(run.call(), true);
+                fill.call(null, 0);
+            }
+            run.free();
+        }
+        const used = vm.collect();
+        assert.equal(vm.eval('kept.length'), 10);
+        vm.eval('kept = null');
+        assert.ok(Math.abs(used - vm.collect() - 2_520_000) < 10_000);
+        // Saving only 10% does not warrant a copy. Collection must count
+        // the original 450,000-byte vectors, not the 405,000-byte values.
+        vm.eval('const mask = a ^ (a >> 360000n); kept = Array.from({length:10}, () => a ^ mask); 0');
+        const full = vm.collect();
+        vm.eval('kept = null');
+        assert.ok(Math.abs(full - vm.collect() - 4_500_000) < 10_000);
+    } finally { vm.free(); }
+});
+
 test('long BigInt operations stop within a call, before returning a value or writing a line', () => {
     let polls = 0, writes = 0, last = 0, longest = 0;
     function sample() {
