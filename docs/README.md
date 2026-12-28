@@ -2,7 +2,7 @@
 
 Run JavaScript inside your own program. Give a script a few functions, set a budget, and decide which writes can go through.
 
-[Run your first script](quickstart.md) · [Approve a refund](refunds.md) · [Check the limits](../wasm/README.md#limits)
+[Run your first script](quickstart.md) · [Approve a write](approvals.md) · [Check the limits](../wasm/README.md#limits)
 
 ## Choose a host
 
@@ -20,7 +20,8 @@ The npm and Python packages include the engine. To run JavaScript in a terminal,
 ## Work with agents
 
 - [Give your coding agent the hemobyte skills](quickstart.md#start-with-an-agent) for setup, approvals and recovery.
-- [Plan and approve a write](refunds.md), then [resume from a checkpoint](checkpoint.md).
+- [Add a code mode to your harness](harness.md) with the tools of pi, OpenCode, the AI SDK, MCP or LangChain.
+- [Approve a write](approvals.md), then [resume from a checkpoint](checkpoint.md).
 - [Run cells in a session](../wasm/README.md#run-one-cell-after-another) or [accept TypeScript syntax](../wasm/README.md#run-typescript).
 - [Connect asynchronous tools](../examples/async_host/README.md), [run agent tasks](agents.md) or [supervise separate processes](../examples/supervised/README.md).
 
@@ -34,4 +35,4 @@ The npm and Python packages include the engine. To run JavaScript in a terminal,
 
 - [Release builds](release.md), [profiling](profiling.md) and the [native tier](native-tier.md).
 - [Smaller locale sets](intl-subset.md), [number formatting](intl-number.md) and [collation coverage](intl-collator.md).
-- [Preview compatibility](../CHANGELOG.md) and [contributing bug fixes](../CONTRIBUTING.md).
+- [Migrate from 0.2.0 to 0.3.0](migrate.md), [preview compatibility](../CHANGELOG.md) and [contributing bug fixes](../CONTRIBUTING.md).

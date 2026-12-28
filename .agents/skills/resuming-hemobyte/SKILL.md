@@ -1,66 +1,73 @@
 ---
 name: resuming-hemobyte
-description: Plans and approves hemobyte tool calls and repairs scripts without repeating completed writes. Use for hemobyte checkpoints, paused runs, missing receipts, unknown_write or different_write, not general job retries.
+description: Asks a person before a hemobyte script writes, continues a paused run, and repairs a failed script without repeating its writes. Use for hemobyte approvals, checkpoints, paused results, unknown_write or different_write. Not for general job retries.
 ---
 
-# Approve and resume hemobyte runs
+# Approve, continue and repair hemobyte runs
 
-**If a write may have happened, recover the latest record before running any code again.** An absent checkpoint starts a fresh run. The checkpoint from the plan predates the write. After a failure, use the failed run's `error.checkpoint` or the host's durable record. If neither exists, check the provider's records before deciding what to do.
+**If a write may have happened, find the latest record before you run any code again.** Leaving out `checkpoint` starts a new run, which makes every write once more.
 
-## Decide in the host
+## Ask first, then go on
 
-1. For a new operation, call `box.plan(script, { tools, input })`. Reads run for real. Writes go into `plan.writes` and return `null` unless the tool has a side-effect-free `preview`. If the script needs a generated ID, preview the shape of the result. A real ID can change the next call.
-2. Show the person the target, tool and exact arguments of each proposed write. Pass only the IDs they approved to `box.run(script, { tools, input, checkpoint: plan.checkpoint, approve: [call.id] })`. A new or changed proposal pauses for a fresh decision. Recheck `box.pending(checkpoint)` after each attempt.
-3. Keep plans, approvals and checkpoints in trusted host storage. They include private data and can authorize calls. Send the model only the source and sanitized diagnostics needed to fix it. Never ask it to supply or edit a checkpoint.
-
-In Python use `await box.plan(script, tools, input)` and `await box.run(script, tools, input, checkpoint=plan.checkpoint, approve=[call['id']])`. Calls in `plan.writes` and `box.pending(checkpoint)` are dictionaries.
-
-## Choose the next action from the evidence
-
-- `script` after a write: fix the source and run from the failed run's checkpoint with the same input and tools. Execution starts at line one. Preserve the completed calls, arguments, order and count. A second identical call is a separate write.
-- `paused`: inspect pending calls. `reason: 'approval'` needs a decision. An empty list can mean a tool paused before doing anything. Resume that call when the tool is ready.
-- `unknown_write` or `reason: 'unknown'`: the provider may have committed a write even though its reply was lost. Look it up by the host's operation ID. If confirmed, supply the actual result via `answers: { [call.id]: { value: receipt } }` with the checkpoint. Approving the call would send it again. Leave unresolved outcomes pending.
-- `reason: 'running'`: a tool with a key (`idempotent`, or `start` and `wait`) has no answer yet. Run again from the record. The retry sends the same key, or only waits for the recorded job. Do not approve it.
-- `different_write`: compare the attempted call with completed writes (`error.made` and `error.tried` in JS, `error.facts` in Python). Restore the original calls. `skip` cannot undo a write.
-- `checkpoint_limit`, a missing record or a failed restore: reconcile with the provider. Do not fall back to a fresh run.
-
-Throw `ToolError` only when the tool definitely had no effect. A later run can retry it. Let an ambiguous failure propagate as a host exception. For crash recovery, persist each `store` chunk in order before acknowledging it. With `store`, reconstruct the record from storage, not the error. If the provider takes idempotency keys, use `{ idempotent: (key, ...args) => ... }` so that a retry sends the same key.
-
-## Test the repair without an external service
-
-With `npm install hemobyte` on Node 22+, save this as `checkpoint.mjs` and run `node checkpoint.mjs`. The approval below applies only to this in-memory mock. Check the host's call count after planning, failure and repair: **0 → 1 → 1**.
+A tool with `approve: true` stops the script before the write. This example compares CI results and wants to post a comment. After the approval it goes on where it stopped: the number of reads stays at 2. In an empty directory with Node 22 or later, run `npm install hemobyte@^0.3.0`, save it as `comment.mjs` and run `node comment.mjs`. Its comments go into an array, so it approves the call itself.
 
 ```js
-import assert from 'node:assert/strict';
-import { Sandbox, ScriptError } from 'hemobyte';
+import { Sandbox } from "hemobyte"
 
-const box = new Sandbox({ steps: 100_000, maxCalls: 1, exactIntegers: true });
-const created = [];
-const tools = { openIssue: title => ({ number: created.push(title) }) };
-const write = 'const issue = await openIssue("Fix the broken link");';
-const plan = await box.plan(write, { tools });
-assert.equal(created.length, 0);
-assert.equal(plan.writes.length, 1);
-const [call] = plan.writes;
-assert.equal(call.tool, 'openIssue');
-assert.deepEqual(call.args, ['Fix the broken link']);
+const ci = { main: { login: "passed", cart: "passed" }, pr: { login: "passed", cart: "failed" } }
+const comments = []
+let reads = 0
+const sandbox = new Sandbox({
+  tools: {
+    getResults: { read: branch => (reads++, ci[branch]) },
+    comment: { write: text => ({ id: comments.push(text) }), approve: true },
+  },
+})
+const script = `
+  const [main, pr] = await Promise.all([getResults("main"), getResults("pr")])
+  const broken = Object.keys(pr).filter(test => pr[test] === "failed" && main[test] === "passed")
+  return await comment("New regressions: " + broken.join(", "))
+`
+const paused = await sandbox.run(script)
+const [call] = paused.pending
+console.log(`${call.tool}(${call.args}) waits. Reads: ${reads}, comments: ${comments.length}`)
 
-let checkpoint;
-try {
-    await box.run(write + 'return issue.nubmer.toString()', {
-        tools, checkpoint: plan.checkpoint, approve: [call.id],
-    });
-} catch (error) {
-    if (!(error instanceof ScriptError) || error.code !== 'script' || !error.checkpoint) throw error;
-    assert.equal(error.kind, 'TypeError');
-    checkpoint = error.checkpoint;
-}
-assert.ok(checkpoint);
-assert.equal(created.length, 1);
-const number = await box.run(write + 'return issue.number.toString()', { tools, checkpoint });
-assert.equal(number, '1');
-assert.deepEqual(created, ['Fix the broken link']);
-console.log('Issue #1. Calls after plan, failure and repair: 0, 1, 1.');
+// A person agrees to exactly this call.
+const { value } = await sandbox.resume(paused.state, { checkpoint: paused.checkpoint, approve: [call.id] })
+console.log(`Comment ${value.id} sent. Reads: ${reads}, comments: ${comments.length}`)
 ```
 
-For a real integration, test that an unapproved call stays pending and that changing a completed write stops before a second dispatch. See the [replay rules](https://hemobyte.dev/docs/checkpoint/) for interleaved reads, failed calls and multiple writes.
+```text
+comment(New regressions: cart) waits. Reads: 2, comments: 0
+Comment 1 sent. Reads: 2, comments: 1
+```
+
+In an app, ask a person before that `resume`:
+
+1. Check the arguments in `pending`. The tool has not looked at them yet.
+2. Show the person the tool and its exact arguments. Never approve for them.
+3. Pass the ids they agreed to in `approve`. Refuse the others with `answers: { [call.id]: { error: 'Not approved' } }`. The refused tool is not called, and the call throws in the script. If the script does not catch that, the run ends with a `ScriptError` with the message `Error: Not approved`. Report it as a refusal; do not repair the script and try again.
+4. The next result can be `paused` again. Repeat until it is `done`.
+
+To see all writes of a script at once, call `sandbox.plan(script)`. Reads run, writes only go into `plan.writes`. Then run the script with `checkpoint: plan.checkpoint` and the approved ids.
+
+## Choose how to continue
+
+- **The same script, waiting:** `sandbox.resume(result.state, { checkpoint, approve })`. It goes on in the middle. It needs the same version of hemobyte and the same tool names in the same order. In Python: `await box.resume(result.state, checkpoint=…, approve=[…])`.
+- **A corrected script, another version, or no `state`:** `sandbox.run(script, { input, checkpoint, approve })`. It starts at line 1. Recorded writes return their answers, and reads made before the same writes do too. Keep the `input` and every write that was made, with the same arguments and in the same number.
+
+After a failure the record is `error.checkpoint`. With a `store`, results and errors carry none: read it from the store.
+
+**Use a record once.** Two runs from the same record and approval both send the write. Take it out of storage in the same step that reads it, let one process continue a run at a time, and save the user and tenant beside it. Keep records where only the host can write, and do not show them to a model.
+
+## Act on what you see
+
+- `script`: the script failed. Correct it and run it with the checkpoint.
+- `paused` with nothing in `pending`: a tool threw `Pause` because it has no answer yet. Continue once it has one.
+- `unknown_write`, or a pending call with the reason `unknown`: the write went out and its answer was lost. Look it up in the service. If it happened, pass `answers: { [call.id]: { value: receipt } }`. Approving would send it again. If you cannot tell, leave it and ask.
+- Reason `running`: a tool with a key has no answer yet. Run again from the record. The retry sends the same key.
+- `different_write`: the script changed or dropped a write that was made. Compare `error.made` with `error.tried` and put it back.
+- `StateError`: nothing of the script ran. Use `run` with the latest checkpoint.
+- A `TypeError` about `checkpoint`, `checkpoint_limit`, or no record at all: find out which writes were made, and ask the person before a new run.
+
+To survive a crash, pass a `store` that saves each piece before it returns. If the service remembers keys, write the tool as `{ idempotent: (key, ...args) => … }`. All rules: [replay](https://hemobyte.dev/docs/checkpoint/), [a walk through an approval](https://hemobyte.dev/docs/approvals/).

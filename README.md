@@ -2,7 +2,7 @@
 
 <h3 align="center">A JavaScript engine for agents</h3>
 
-<p align="center">Run agent scripts inside your app. Choose their tools, set limits and approve writes.<br>Use a checkpoint to retry a failed script without repeating a payment.<br>Written in <a href="https://blood-lang.org">Blood</a>.</p>
+<p align="center">Run agent scripts inside your app. Choose their tools, set limits and approve writes.<br>Fix a failed script and go on without repeating its writes.<br>Written in <a href="https://blood-lang.org">Blood</a>.</p>
 
 <p align="center">
   <a href="https://hemobyte.dev/">Website</a> &nbsp;·&nbsp;
@@ -22,7 +22,7 @@
 Paste this into your coding agent:
 
 ```txt
-Read https://hemobyte.dev/skill.md, set up hemobyte and run the price example.
+Read https://hemobyte.dev/skill.md and try hemobyte: run its CI example in an empty directory and show me the result.
 ```
 
 To [install both skills](docs/quickstart.md#start-with-an-agent) in your project, run `npx skills add Mvrxel/hemobyte`. [using-hemobyte](.agents/skills/using-hemobyte/SKILL.md) covers tools and limits. [resuming-hemobyte](.agents/skills/resuming-hemobyte/SKILL.md) covers approvals and recovery after a write.
@@ -36,26 +36,34 @@ Choose one package. Both include the engine.
 | Node.js 22+ or Cloudflare Workers | `npm install hemobyte` | [Node.js](docs/quickstart.md#node-and-typescript) · [Workers](wasm/README.md#in-a-worker) |
 | Python 3.11+ on Linux x86-64, glibc 2.36+ | `pip install hemobyte` | [Python](docs/quickstart.md#python) |
 
-[Download the CLI](#download-the-cli) to run scripts in your terminal, or [try a refund in your browser](https://hemobyte.dev/#oops).
+[Download the CLI](#download-the-cli) to run scripts in your terminal.
 
 ## Embed the engine
 
-Your app provides `price`. The script calls it once and returns the cost of 12 bolts. In a TypeScript project with [the npm package](https://www.npmjs.com/package/hemobyte) installed:
+A pull request turned CI red. Which tests did it break, and which were broken before? Your app gives the script one tool. The script compares both branches and returns only the new regressions. With [the npm package](https://www.npmjs.com/package/hemobyte) installed, save this as `ci.mts` and run `node ci.mts`:
 
 ```ts
-import { Sandbox } from "hemobyte"
+import { Sandbox } from 'hemobyte';
 
-const prices = new Map([["bolt", 3.5], ["nut", 1.25]])
-const sandbox = new Sandbox({ steps: 100_000, maxCalls: 1 })
+// Stand-in for your CI. Swap it for files, an API or an MCP tool.
+const ci = {
+    main: { login: 'passed', cart: 'passed', export: 'failed' },
+    pr: { login: 'passed', cart: 'failed', export: 'failed' },
+};
+const sandbox = new Sandbox({ tools: { getResults: { read: (branch: 'main' | 'pr') => ci[branch] } } });
 
-const total = await sandbox.run(`
-  return 12 * await price("bolt")
-`, {
-  tools: { price: { read: true, run: (item: string) => prices.get(item) } },
-  timeoutMs: 2000,
-})
-console.log(total)   // 42
+// This is the part that a model writes.
+const script = `
+    const [main, pr] = await Promise.all([getResults('main'), getResults('pr')]);
+    return Object.keys(pr).filter(test => pr[test] === 'failed' && main[test] === 'passed');
+`;
+const { value } = await sandbox.run(script);
+console.log('New regressions:', value); // New regressions: [ 'cart' ]
 ```
+
+The script read six results and returned one name. `export` failed on both branches, so it isn't new. The script can call `getResults` and nothing else: no files, no network.
+
+A tool is `{ read: fn }` if it only looks something up and `{ write: fn }` if it changes something. Add `approve: true` to [ask a person first](#ask-before-a-write). `run` returns `{ status: "done", value }`, or `{ status: "paused" }` when a call waits for that person. Errors are exceptions.
 
 > [!IMPORTANT]
 > VM budgets don't isolate a process. [Run hostile code separately](examples/supervised/README.md). The CLI can read files. Keep checkpoints and saved sessions private and under host control: they contain tool data and can authorize writes.
@@ -63,19 +71,26 @@ console.log(total)   // 42
 <details>
 <summary><b>Python</b></summary>
 
-With the [PyPI wheel](https://pypi.org/project/hemobyte/) installed, save this as `price.py` and run `python price.py`.
+With the [PyPI wheel](https://pypi.org/project/hemobyte/) installed, save this as `ci.py` and run `python ci.py`.
 
 ```python
 import asyncio
 from hemobyte import Sandbox, Tool
 
-prices = {"bolt": 3.5, "nut": 1.25}
-box = Sandbox(steps=100_000, max_calls=1)
+# Stand-in for your CI. Swap it for files, an API or an MCP tool.
+ci = {
+    "main": {"login": "passed", "cart": "passed", "export": "failed"},
+    "pr": {"login": "passed", "cart": "failed", "export": "failed"},
+}
+box = Sandbox({"getResults": Tool(read=ci.get)})
 
-total = asyncio.run(box.run("""
-  return 12 * await price("bolt")
-""", {"price": Tool(prices.get, read=True)}, seconds=2))
-print(total)   # 42
+# This is the part that a model writes.
+script = """
+    const [main, pr] = await Promise.all([getResults('main'), getResults('pr')]);
+    return Object.keys(pr).filter(test => pr[test] === 'failed' && main[test] === 'passed');
+"""
+result = asyncio.run(box.run(script))
+print("New regressions:", result.value)  # New regressions: ['cart']
 ```
 
 [Python guide](examples/c_host/README.md#run-a-script-from-python)
@@ -143,7 +158,7 @@ In the TypeScript and Python hosts, a script is the body of an async function. E
 - **Tool calls return promises.** The host can resolve them in any order. Other scripts keep running while one waits.
 - **Tools exchange JSON.** Copying a value never runs script code. A getter, a `toJSON` method, a cycle or a `BigInt` raises a `TypeError`. [Conversion rules](docs/agents.md#data-crosses-as-json)
 - **Runs are reproducible.** Give the same script the same inputs, clock, seed and tool replies in the same order to repeat a run.
-- **Inspect names before running a script.** `await sandbox.names(script, { tools })` lists the tools and globals the script names directly. This is a hint: `eval` and `globalThis[x]` can reach other names. [Inspect a script](wasm/README.md#see-what-a-script-uses-before-it-runs)
+- **Inspect names before running a script.** `await sandbox.names(script)` lists the tools and globals the script names directly. This is a hint: `eval` and `globalThis[x]` can reach other names. [Inspect a script](wasm/README.md#see-what-a-script-uses-before-it-runs)
 - **Disable code generation from strings.** Set `codeFromStrings: false` to make `eval` and `Function` throw an `EvalError`. [Run only the code you received](wasm/README.md#run-only-the-code-that-you-were-given)
 
 A failed run raises a `ScriptError` with a `line`, a `column` and one of these codes:
@@ -157,11 +172,11 @@ A failed run raises a `ScriptError` with a `line`, a `column` and one of these c
 | `timeout` | The time limit passed |
 | `stalled` | The script waits for a promise that nothing can settle |
 | `host` | One of your functions threw. The exception is the `cause` |
-| `aborted` | Your `signal` ended the run (TypeScript) |
-| `paused` | A call waits for the approval of a person, or a tool has no answer yet |
+| `aborted` | Your `signal` ended the run |
+| `check` | You asked for a check first, and it found an error |
 | `different_write`, `unknown_write`, `checkpoint_limit` | See [Fix and resume](#fix-and-resume) |
 
-A script cannot catch `steps`, `call_limit` or `timeout`.
+A script cannot catch `steps`, `call_limit` or `timeout`. A run that waits for a person or a tool is no error: it returns a [`paused` result](#ask-before-a-write).
 
 `error.kind` gives the error class, such as `TypeError`. For a misspelled name or a missing property, `error.suggestions` can give the model a fix:
 
@@ -194,78 +209,92 @@ The engine checks with the host at least every 1,024 steps. Scripts usually stop
 
 ## Fix and resume
 
-The bank issues a $5 refund. Then the script tries to read `reciept` instead of `receipt` and throws a `TypeError`. How do you fix the typo without issuing a second refund?
+### Ask before a write
 
-**A checkpoint records tool calls, their arguments and their results.** The corrected script starts at line 1. When it calls `refund` with the same arguments, hemobyte returns the recorded receipt without calling the bank again.
-
-After `npm install hemobyte`, save this as `refund.mjs` and run `node refund.mjs`. The mock bank counts calls outside the script.
+The script from above can also comment on the pull request. **It pauses there, and you decide.** Then it goes on where it stopped, without reading the results again. Save this as `comment.mjs` and run `node comment.mjs`. The comments stay in memory.
 
 ```js
-import { Sandbox, ScriptError } from "hemobyte"
+import { Sandbox } from "hemobyte"
 
-const box = new Sandbox()
-let calls = 0
-const tools = { refund: order => ({ order, receipt: ++calls }) }
-const pay = "const result = await refund({ id: 17, cents: 500 });\n"
+const ci = { main: { login: "passed", cart: "passed" }, pr: { login: "passed", cart: "failed" } }
+const comments = []
+let reads = 0
+const sandbox = new Sandbox({
+  tools: {
+    getResults: { read: branch => (reads++, ci[branch]) },
+    comment: { write: text => ({ id: comments.push(text) }), approve: true },
+  },
+})
+const script = `
+  const [main, pr] = await Promise.all([getResults("main"), getResults("pr")])
+  const broken = Object.keys(pr).filter(test => pr[test] === "failed" && main[test] === "passed")
+  return await comment("New regressions: " + broken.join(", "))
+`
+const paused = await sandbox.run(script)
+const [call] = paused.pending
+console.log(`${call.tool}(${call.args}) waits. Reads: ${reads}, comments: ${comments.length}`)
 
-const plan = await box.plan(pay, { tools })
-const [write] = plan.writes
-console.log(`Planned ${write.tool}. Bank calls: ${calls}`)
-
-try {
-  // Approve this one call. The refund succeeds before line 2 fails.
-  await box.run(pay + "return result.reciept.toString()", {
-    tools, checkpoint: plan.checkpoint, approve: [write.id],
-  })
-} catch (error) {
-  if (!(error instanceof ScriptError) || error.code !== "script") throw error
-  if (!error.checkpoint) throw error
-  console.log(`${error.kind} on line ${error.line}. Bank calls: ${calls}`)
-
-  const fixed = pay + "return result.receipt.toString()"
-  const receipt = await box.run(fixed, { tools, checkpoint: error.checkpoint })
-  console.log(`Receipt #${receipt}. Bank calls: ${calls}`)
-}
+// A person agrees to exactly this call.
+const { value } = await sandbox.resume(paused.state, { checkpoint: paused.checkpoint, approve: [call.id] })
+console.log(`Comment ${value.id} sent. Reads: ${reads}, comments: ${comments.length}`)
 ```
 
 ```text
-Planned refund. Bank calls: 0
-TypeError on line 2. Bank calls: 1
-Receipt #1. Bank calls: 1
+comment(New regressions: cart) waits. Reads: 2, comments: 0
+Comment 1 sent. Reads: 2, comments: 1
 ```
 
-Each call counts as a write unless you mark the tool `read: true`. On replay, hemobyte reuses completed writes and can repeat reads if the preceding writes changed. `Math.random()` and `Date.now()` replay their earlier values until the script catches up.
+To refuse a call, pass `answers: { [call.id]: { error: "Not approved" } }`. The script gets the error and can go on. The answer can come days later and in another process: save `checkpoint` and `state` until then.
+
+**Use each checkpoint once.** Two runs from the same checkpoint and approval both send the call, and hemobyte cannot see it. If you keep records in a database, take the record out in the same step that reads it, and let one process continue a run at a time.
+
+### Fix a script without repeating its writes
+
+**A checkpoint records tool calls, their arguments and their results.** Suppose the script fails on its last line, after the comment went out. Give the corrected script the checkpoint of the error. It starts at line 1, and `comment` returns the recorded answer instead of posting twice:
+
+```ts
+try {
+  return await sandbox.run(script, { input })
+} catch (error) {
+  if (!(error instanceof ScriptError) || error.code !== "script") throw error
+  const fixed = await askModel(script, error.message)
+  return await sandbox.run(fixed, { input, checkpoint: error.checkpoint })
+}
+```
+
+Each call counts as a write unless the tool is `{ read: fn }`. On replay, hemobyte reuses completed writes and can repeat reads if the preceding writes changed. `Math.random()` and `Date.now()` replay their earlier values until the script catches up.
 
 | If you see | What to do |
 | --- | --- |
-| `different_write` | Check for a changed or missing refund. By default, the script must repeat each completed write with the same arguments before it can send new ones. |
-| `unknown_write` | Check whether the bank processed the request. Resolve the unanswered call before resuming. |
-| `warning` and no checkpoint | Stop and check the bank's records. Exceeding the default 8 MiB record limit discards the checkpoint. Passing `undefined` starts a new run. |
+| `different_write` | The corrected script changed or left out a write that was made. By default, it must repeat each one with the same arguments before it can send new ones. |
+| `unknown_write` | A write went out and its answer was lost. Find out whether it happened, then answer the pending call. |
+| `warning` and no checkpoint | Stop and check which writes were made. Exceeding the default 8 MiB record limit discards the checkpoint. |
+| `TypeError: checkpoint …` | You passed a missing or empty record. Nothing ran. With a `store`, read the record from there: the error does not carry one. |
 | `checkpoint_limit` | A call needs approval but its record is too large to save. Check earlier writes before starting over. |
 
-For real payments, save the record in a durable `store` and resume from it instead of `error.checkpoint`. **If the provider takes idempotency keys, write the tool as `{ idempotent: (key, order) => ... }`.** Each call gets its own key, and a retry after a crash sends the same one. For long jobs, use `start` and `wait`. [Writes with keys and jobs](wasm/README.md#writes-with-keys-and-jobs)
+To survive a crash, save the record in a durable `store` and go on from it instead of `error.checkpoint`. **If the service takes idempotency keys, write the tool as `{ idempotent: (key, order) => ... }`.** Each call gets its own key, and a retry after a crash sends the same one. For long jobs, use `start` and `wait`. [Writes with keys and jobs](wasm/README.md#writes-with-keys-and-jobs)
 
-[Walk through the example](docs/refunds.md) · [Replay rules](docs/checkpoint.md)
+[Walk through an approval](docs/approvals.md) · [Replay rules](docs/checkpoint.md)
 
 ### See what a script would do first
 
 `plan` runs real reads and lists proposed writes without sending them. In your app, show the list to the person approving the calls:
 
 ```ts
-const plan = await sandbox.plan(script, { tools })
-// plan.writes: [{ id: "2-5d1c07ab", tool: "refund", args: [{ id: 17, cents: 500 }], reason: "approval" }]
-if (await askPerson(plan.writes)) {
-  await sandbox.run(script, { tools, checkpoint: plan.checkpoint, approve: plan.writes.map(write => write.id) })
+const plan = await sandbox.plan(script)
+// plan.writes: [{ id: "3-5d1c07ab", tool: "comment", args: ["New regressions: cart"], reason: "approval" }]
+if (plan.status === "planned" && await askPerson(plan.writes)) {
+  await sandbox.run(script, { checkpoint: plan.checkpoint, approve: plan.writes.map(write => write.id) })
 }
 ```
 
-An unapproved write pauses the run. Outside a plan, use `approve: true` to require approval for a particular tool. The `before` and `after` hooks let you inspect each call, and `before` can refuse it.
+A write that is not in the plan pauses the run. The `before` and `after` hooks let you inspect each call, and `before` can refuse it.
 
 ### Pause a run and resume it later
 
-In TypeScript, a tool can throw `Pause` if it hasn't acted yet and needs to wait. The run ends with `paused` and a checkpoint. Resume from that checkpoint when the answer is ready, even in another process. hemobyte retries the paused call and reuses completed writes. [Example](wasm/README.md#pause-a-run-and-go-on-later)
+A tool can throw `Pause` if it hasn't acted yet and needs to wait. The run returns a `paused` result with a checkpoint. Resume from that checkpoint when the answer is ready, even in another process. hemobyte retries the paused call and reuses completed writes. [Example](wasm/README.md#pause-a-run-and-go-on-later)
 
-**The script can also go on in the middle.** `error.state` holds its variables and its place in the code, usually in a few kilobytes, and `sandbox.resume(state, { checkpoint, tools })` continues there on any machine with the same version of hemobyte. The checkpoint still decides what went out, so no completed write is sent twice. [Example](wasm/README.md#go-on-in-the-middle-of-the-script)
+**The script can also go on in the middle.** `result.state` holds its variables and its place in the code, usually in a few kilobytes, and `sandbox.resume(state, { checkpoint })` continues there on any machine with the same version of hemobyte. The checkpoint still decides what went out, so no completed write is sent twice. [Example](wasm/README.md#go-on-in-the-middle-of-the-script)
 
 Python and C follow the same rules and read the same checkpoints and states. [All rules](docs/checkpoint.md) · [TypeScript](wasm/README.md#fix-a-script-and-continue) · [C](examples/c_host/README.md#continue-a-run-from-its-record)
 
@@ -274,9 +303,9 @@ Python and C follow the same rules and read the same checkpoints and states. [Al
 A session keeps its VM, so that each piece of code sees what the earlier ones declared, as in a notebook:
 
 ```ts
-const session = sandbox.session({ tools })
+const session = sandbox.session()
 await session.run("const users = await search({ team: 'east' })")
-await session.run("users.length") // 12
+const { value } = await session.run("users.length") // 12
 ```
 
 Cells support top-level `await` and can redeclare names. Each cell returns its last expression. **An error leaves the session open.** Retry the corrected cell with `error.checkpoint` as you would a script. Step and call limits apply per cell. The memory limit applies to the whole session.
@@ -286,13 +315,13 @@ Cells support top-level `await` and can redeclare names. Each cell returns its l
 ## Run TypeScript
 
 ```ts
-const sandbox = new Sandbox({ typescript: true })
-await sandbox.run("const users: User[] = await search({ team: 'east' }); return users.length", { tools })
+const sandbox = new Sandbox({ tools, typescript: true })
+await sandbox.run("const users: User[] = await search({ team: 'east' }); return users.length")
 ```
 
 **The parser skips type annotations without checking them.** Errors point to the original line and column. For `enum`, namespaces with runtime values and parameter properties, the parser reports an error and suggests an alternative. TypeScript support is off by default. [TypeScript](wasm/README.md#run-typescript) · [Python and C](examples/c_host/README.md#run-typescript)
 
-The APIs for checkpoints, plans, sessions and TypeScript are experimental. [Compatibility and upgrade notes](CHANGELOG.md).
+The APIs for checkpoints, plans, sessions and TypeScript are experimental. **Coming from 0.2.0? 0.3.0 changes what `run` returns.** [Migrate](docs/migrate.md) · [Release notes](CHANGELOG.md)
 
 ## How the engine works
 

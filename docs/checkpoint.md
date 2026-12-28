@@ -4,11 +4,13 @@ A script fails on line 12 after refunding two orders. Running it again from scra
 
 Check for a checkpoint before retrying. The default in-memory record can run out of space at 8 MiB. With a `store`, the host owns the record instead. If you lose it, check the provider's records before you issue another write. For payments, the host should pass a stable idempotency key for each logical refund to the provider, even across process restarts.
 
+**Pass a `checkpoint` only when you have one.** In npm and Python, a `checkpoint` that is there but missing or empty is an error, and nothing runs. Leave the option out to start a new run.
+
 There is nothing to switch on. The [npm package](../wasm/README.md#fix-a-script-and-continue), the [C library](../examples/c_host/README.md#continue-a-run-from-its-record) and [sandbox.py](../examples/c_host/sandbox.py) follow the same rules and read each other's checkpoints. [record.blood](../examples/c_host/src/record.blood) implements the rules and [log.blood](../examples/c_host/src/log.blood) the text.
 
 ## Reads, writes and approvals
 
-**Every call is a write unless the host says `read`.** A write changes something outside of the sandbox, so it must not happen twice. A call with `approve` goes out only after a person has agreed to exactly this call. The approval lasts until a tool gets the call. The host says it for a whole tool, or for each call: a tool for HTTP can treat `GET` as a read and ask a person about `DELETE`.
+**Every call is a write unless the host says it is a read:** `{ read: fn }` in npm, `Tool(read=fn)` in Python, `"read":true` in C. A write changes something outside of the sandbox, so it must not happen twice. A call with `approve` goes out only after a person has agreed to exactly this call. The approval lasts until a tool gets the call. The host says it for a whole tool, or for each call: a tool for HTTP can treat `GET` as a read and ask a person about `DELETE`.
 
 | A call in the record | In the next run |
 |---|---|
@@ -51,15 +53,15 @@ After `skip` the script may take another path and send a write that it did not n
 
 | What went out without an answer | When the script makes the same call again or resumes |
 |---|---|
-| `run`, a read | Call `run` again. |
-| `run`, a write | Stop with `unknown_write` until the host gives `answers` or `approve`. |
+| A read | Call it again. |
+| A plain write | Stop with `unknown_write` until the host gives `answers` or `approve`. |
 | `idempotent` | Call `idempotent` again with the same key. |
 | `start`, no job recorded | Call `start` again with the same key. |
 | `start`, job recorded | Call only `wait(job)`. |
 
 **The service must remember the key.** It must return the same answer or job for that key without repeating the effect, even if the first request is still in flight. The key is `<run>:<call>`: a fresh UUID per record (also per session cell) and the call's number in that record. Two equal calls have different keys. A retry keeps its key and needs no new approval. Changing the tool today cannot give yesterday's write a key.
 
-`store` gets the job as JSON before `wait` starts. `wait` can run many times and must change nothing. A `ToolError` from `wait` is final: the job failed. In npm, `Pause` asks to wait again later. Other errors and a refusal by `before` on a retry end the run with `host` and leave the call open.
+`store` gets the job as JSON before `wait` starts. `wait` can run many times and must change nothing. A `ToolError` from `wait` is final: the job failed. `Pause` asks to wait again later. Other errors and a refusal by `before` on a retry end the run with `host` and leave the call open.
 
 `pending` lists open keyed calls as `running`, with `job` if known. `skip` lets the script omit one without closing it. The host can give `answers` but not `approve` for it, even if the tool no longer takes a key.
 
@@ -79,7 +81,7 @@ Two rules differ in these runs, so that the script makes the writes of the plan 
 
 Only a bare `Vm` can also stand still in a synchronous call of the host or in a loop: `save` and `load` keep `waiting` and the steps left.
 
-**A run that pauses also gives a `state`: the script's variables, promises and place in the code, as bytes.** A process on another machine goes on from there and computes nothing again. The checkpoint comes along, because it has the calls with their arguments and answers:
+**A `paused` result also has a `state`: the script's variables, promises and place in the code, as bytes.** A process on another machine goes on from there and computes nothing again. The checkpoint comes along, because it has the calls with their arguments and answers:
 
 | | Checkpoint | State with its checkpoint |
 |---|---|---|
@@ -89,12 +91,12 @@ Only a bare `Vm` can also stand still in a synchronous call of the host or in a 
 | Version of hemobyte | later ones too, if the script does the same there | exactly the one that saved it |
 | Costs the work of the script | again | no |
 
-`resume(state, { checkpoint, tools })` in the npm package, `Sandbox.resume` in Python and `hb_resume` in C take both. `approve` and `answers` work as in a run from a checkpoint. **If a state is refused, nothing of the script has run, and the checkpoint is still good for a run from the top.**
+`resume(state, { checkpoint })` in the npm package, `Sandbox.resume` in Python and `hb_resume` in C take both. `approve` and `answers` work as in a run from a checkpoint. **If a state is refused, nothing of the script has run, and the checkpoint is still good for a run from the top.**
 
 **A state is only good with exactly the checkpoint of its moment.** Going on adds a line to the record before anything goes out. So whoever comes later with the same state and the longer record gets `stale`, and the run from the top repeats no write. This protects you as far as the record does:
 
 - With a `store`, keep one record per run, and let only one process append to it at a time. Read it again right before you go on. Then a crash at any moment leaves either a state that is good, or one that is `stale` and a record that knows every call that went out.
-- Without a `store`, two processes that go on from the same two values know nothing of each other, and both send the next write. Take the state out of your database in the same step that reads it.
+- Without a `store`, two processes that go on from the same checkpoint know nothing of each other, and both send the next write, with a state or without. Take the record out of your database in the same step that reads it.
 - Between the answer of a service and the line in the store, a crash leaves a write without a key `unknown`. A keyed call follows the [open call rules](#open-calls).
 
 | What was open | When the run goes on |
@@ -122,9 +124,11 @@ There is no state while a script runs, for a call whose tool gives a plain value
 
 **Throw a `ToolError`, or answer with `hb_fail` or a rejection, only if nothing happened or a job has definitely failed.** A failed write can go out again, except for a job with a final answer. If a request timed out and the payment may have gone through, let another exception out, or do not answer in C. The call then stays open.
 
-**Throw a `Pause` in the npm package if a call has done nothing and has no answer yet.** If the script needs the answer, the run ends as `paused`, and the call counts as not made. The next run sends it, without a question to the host. A script that did not await the call can still finish. In C, call `hb_unsend` for each such call, and end the run if the script waits for it.
+**Throw a `Pause` in npm or Python if a call has done nothing and has no answer yet.** If the script needs the answer, the run ends as `paused`, and the call counts as not made. The next run sends it, without a question to the host. A script that did not await the call can still finish. In C, call `hb_unsend` for each such call, and end the run if the script waits for it.
 
 **A run that pauses for a person can leave an approved call for the next one**, if the script did not await that call and its `before` or `store` was not done yet. The approval stays.
+
+**Save who a run belongs to beside its checkpoint.** hemobyte compares the names, the order and the marks of tools. It cannot see that a tool now acts for another user or tenant.
 
 **Keep the checkpoint where only the host can write.** Whoever edits it can forge answers and approvals. It holds every argument and answer of the run, so protect it like that data, and do not show it to the model.
 

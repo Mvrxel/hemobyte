@@ -6,25 +6,43 @@
 npm install hemobyte
 ```
 
-All three WebAssembly modules come with the package. Save this as `price.mjs` and run `node price.mjs`. The script can look up one price. The host keeps the rest of the catalog.
+All three WebAssembly modules come with the package. Which tests did a pull request break? Save this as `ci.mjs` and run `node ci.mjs`:
 
 ```js
-import { Sandbox, ScriptError, ToolError } from 'hemobyte';
+import { Sandbox } from 'hemobyte';
 
-const prices = new Map([['bolt', 3.5], ['nut', 1.25]]);
-const sandbox = new Sandbox({ steps: 100_000, maxCalls: 1 });
-const total = await sandbox.run('return 12 * await price("bolt")', {
-    tools: { price: { read: true, run: item => prices.get(item) } },
-    timeoutMs: 2000,
-});
-console.log(total); // 42
+// Stand-in for your CI. Swap it for files, an API or an MCP tool.
+const ci = {
+    main: { login: 'passed', cart: 'passed', export: 'failed' },
+    pr: { login: 'passed', cart: 'failed', export: 'failed' },
+};
+const sandbox = new Sandbox({ tools: { getResults: { read: branch => ci[branch] } } });
+
+// This is the part that a model writes.
+const script = `
+    const [main, pr] = await Promise.all([getResults('main'), getResults('pr')]);
+    return Object.keys(pr).filter(test => pr[test] === 'failed' && main[test] === 'passed');
+`;
+const { value } = await sandbox.run(script);
+console.log('New regressions:', value); // New regressions: [ 'cart' ]
 ```
 
-Complete programs: [Node](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/node.mjs), [fix, continue and plan](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/resume.mjs), and a [Worker](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/worker/index.js). The same import works in both.
+The script read six results and returned one name. `export` failed on both branches, so it isn't new. The script can call `getResults` and nothing else: no files, no network.
+
+Complete programs: [Node](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/node.mjs), [approve a refund and fix a script with a file as the store](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/resume.mjs), and a [Worker](https://github.com/Mvrxel/hemobyte/blob/main/wasm/examples/worker/index.js). The same import works in both.
 
 ## How a run works
 
 **The script is the body of an async function.** It uses `return` and `await`, and sees `input` and each tool as variables. Every run starts with fresh globals. Runs of one `Sandbox` can wait at the same time and share only the memory of the WebAssembly instance.
+
+**Read `result.status` first.** `run`, `resume` and their session counterparts resolve to a `Done` or a `Paused`. Both classes are exported from `hemobyte`.
+
+- `'done'`: `result.value` holds the answer. `result.unhandled` lists rejections the script ignored.
+- `'paused'`: the run can go on later. Keep `result.checkpoint` and, if present, `result.state`. With a `store`, read the record there instead. Reading `result.value` throws.
+
+Failures reject. Use `result.value`, not the result itself, in arithmetic or a template string. Both results throw on implicit conversion. In TypeScript the value is `unknown`. Check its shape before you use it.
+
+**The tools you pass to a method replace the whole set.** This works for `run`, `resume`, `plan`, `check`, `names` and `session`. Omit `tools` for the defaults, or pass `tools: {}` for none. `tools: undefined` is a `TypeError`. A session takes its tools when you open it, not per cell. The sandbox reads each set once. Editing the original object does not change the methods, names or rules of a run in progress.
 
 **Values are copied as JSON** in both directions, as `JSON.stringify` and `JSON.parse` do it. `undefined` as an answer or as the whole result becomes `null`. A script that returns or passes on another value without a JSON form, such as a `BigInt`, fails. So does one with a getter or its own `toJSON`, because a copy never runs code of the script. A `BigInt` from a tool ends the run too, but there the error is yours.
 
@@ -34,57 +52,71 @@ Complete programs: [Node](https://github.com/Mvrxel/hemobyte/blob/main/wasm/exam
 |---|---|
 | The script throws, or its source has an error | rejects with a `ScriptError` with `code` `script`. It has [what a model needs to repair the script](#let-the-model-repair-its-script) |
 | A tool throws a `ToolError` | goes on. The script's call rejects with an `Error` that has the same message |
+| A call waits for approval, or the script waits on a tool that throws `Pause` | resolves to `Paused` once the record is ready |
 | A tool, a hook, `log` or `store` throws anything else | rejects with a `ScriptError` with `code` `host` and the exception as `cause`. The script cannot catch it |
 | The script reaches a limit | rejects with a `ScriptError` with `code` `steps`, `memory`, `call_limit` or `timeout` |
 | The script waits for a promise that nothing will settle | rejects with a `ScriptError` with `code` `stalled` |
 | `signal` is aborted | rejects with a `ScriptError` with `code` `aborted` and the signal's reason as `cause` |
-| A call waits for a person, or a tool throws a `Pause` | rejects with a `ScriptError` with `code` `paused` |
 
 A run that ends early does not stop its tools. Pass them the same `signal` if they should stop. After a failure, `run` still waits for writes that are on their way, at most until `timeoutMs`, so that you learn what became of them.
 
 ## Fix a script and continue
 
-**Resume only when you have the record.** A script can fail after it has already refunded orders. The corrected script needs the `checkpoint` to recognize those refunds:
+**Resume only when you have the record.** A script can fail after it has already posted a comment. The corrected script needs the `checkpoint` to recognize that comment:
 
 ```js
-const sandbox = new Sandbox();
-const tools = {
-    listOrders: { read: true, run: ({ team }) => db.orders(team) },
-    refund: ({ id, cents }) => bank.refund(id, cents),
-};
+import { Sandbox, ScriptError } from 'hemobyte';
+
+const sandbox = new Sandbox({ tools: {
+    getRegressions: { read: () => ['cart'] },
+    comment: text => console.log('Posted:', text),
+} });
+const script = `
+    const tests = await getRegressions();
+    for (const test of tests) await comment(test + ' broke');
+    return tests.lenght.toString();
+`;
 try {
-    await sandbox.run(`
-        const orders = await listOrders({ team: input.team });
-        for (const { id, cents } of orders) await refund({ id, cents });
-        return orders.lenght.toString();
-    `, { input, tools });
+    await sandbox.run(script);
 } catch (error) {
     if (!(error instanceof ScriptError) || error.code !== 'script' || !error.checkpoint) throw error;
-    const corrected = await askModel(error.message);
-    await sandbox.run(corrected, { input, tools, checkpoint: error.checkpoint });
+    const corrected = script.replace('lenght', 'length');
+    const result = await sandbox.run(corrected, { checkpoint: error.checkpoint });
+    console.log(result.value); // 1, with just one comment
 }
 ```
 
-The second run starts at the top. Matching refunds return their recorded answers. Reads can run again if the writes before them change. `Date.now()` and `Math.random()` repeat too, so the arguments come out the same.
+The second run starts at the top. Matching writes return their recorded answers. Reads can run again if the writes before them change. `Date.now()` and `Math.random()` repeat too, so the arguments come out the same.
 
-**An absent checkpoint starts a new run.** Above the default 8 MiB record limit you get `error.warning` instead. Stop and check the provider's records before retrying. For payments, use a durable `store` and give the provider a stable idempotency key per logical refund, chosen by the host.
+**Omit `checkpoint` only for a new run.** Passing `undefined`, `null`, `''` or a non-string rejects before the script starts. A missing record could repeat writes. Above the default 8 MiB record limit you get `error.warning` instead of a checkpoint. A run that cannot pause with a complete record rejects with `checkpoint_limit`. Stop and check the provider's records before retrying. For writes that must not happen twice, such as payments, use a durable `store` and give the provider a stable idempotency key per logical write, chosen by the host.
 
-**Mark what only looks something up with `read: true`.** Every other tool counts as a write. `read` can be a function of the arguments, for a tool that does both: `read: ({ method }) => method === 'GET'`.
+**Use `{ read: fn }` only for a lookup.** A function on its own is a write, just like `{ write: fn }`. For a tool that does both, use `{ write: request, readWhen: ({ method }) => method === 'GET' }`. A true answer makes that call a read. A method gets its tool object as `this`. Choose one kind per object: `read`, `write`, `idempotent` or `start` with `wait`. Each takes optional `approve` and `preview`.
 
 **New writes wait for the script to repeat every made write and every open keyed write.** If it cannot, `error.code` is `different_write`, and `error.message` says which calls are missing. You can allow the script to leave them out with `skip: error.made.map(({ id }) => id)` in the next run. That undoes nothing: the calls stay in the record.
 
-`error.pending` lists open calls as `{ id, tool, args, reason }`. The reason is `unknown` for a write without a key that was sent but never answered. It is `approval` for a call of a tool with `approve: true`, which waits for a person. `approve` can be a function of the arguments too. Decide about these two kinds of calls in the next run:
+## Ask for approval
+
+`result.pending` lists open calls as `{ id, tool, args, reason }`. A tool with `approve: true` waits for a person. You can also pass a function of the arguments that returns a boolean. Take the decision ID from the call you reviewed:
 
 ```js
-if (!error.checkpoint) throw error;
-await sandbox.run(script, {
-    input, tools, checkpoint: error.checkpoint,
-    approve: ['3-09b840c0'],                                   // send this call
-    answers: { '4-1f0c9a2e': { error: 'Not approved' } },      // or answer it yourself, with an error or a value
-});
+import { Sandbox } from 'hemobyte';
+
+const comment = { write: text => `Posted: ${text}`, approve: true };
+const sandbox = new Sandbox({ tools: { comment } });
+const script = 'return await comment("cart broke")';
+const result = await sandbox.run(script);
+if (result.status === 'paused') {
+    const [call] = result.pending;
+    console.log(call.tool, call.args); // comment [ 'cart broke' ]
+    // A person approved this call.
+    const next = await sandbox.run(script, { checkpoint: result.checkpoint, approve: [call.id] });
+    console.log(next.value); // Posted: cart broke
+}
 ```
 
-An approval is good for one call with exactly these arguments. `sandbox.pending(checkpoint)` gives the same list for a checkpoint that you have stored.
+**Take the record out of the database in the same step that reads it; one process per run.** Two workers using the same record could both post the comment. An approval is good for one call with exactly these arguments. To decline, use `answers: { [call.id]: { error: 'Not approved' } }` instead of `approve`.
+
+A failure can also have `error.pending`. The reason `unknown` means a write without a key went out but never answered. Check with the service before deciding. If it succeeded, pass `answers: { [call.id]: { value: receipt } }`. Only approve a retry if you know it did not happen. `sandbox.pending(checkpoint)` gives the list for a stored record.
 
 Three rules for your side, with the reasons in [the full description](https://hemobyte.dev/docs/checkpoint/):
 
@@ -92,11 +124,12 @@ Three rules for your side, with the reasons in [the full description](https://he
 - Never show the checkpoint to the model or let a user edit it. It is a string with all arguments and answers, and an edited one can forge approvals. `console.log(error)` leaves it out.
 - If your process or the WebAssembly instance dies during a run, the record is lost, and a run from scratch repeats the writes. Pass a `store` to survive that.
 
-**`store` gets the record in pieces while the script runs**, and it has each call before the tool starts. It may return a promise, and a run waits for it before it ends, also with an error. With a `store`, hemobyte keeps nothing itself, and the error has no `checkpoint`. This is also how you keep the record of a run that ended well:
+**`store` gets the record in pieces while the script runs.** Append each piece in order. Resolve only once the data is safe. The store gets the call before the tool starts. The run waits for the store even on a pause or failure. With `store`, neither a pause nor an error has `checkpoint` or `pending`. Use your latest record instead. This also keeps the record of a run that ended well. Here is the idea in memory:
 
 ```js
 let checkpoint = '';
-const value = await sandbox.run(script, { input, tools, store: text => { checkpoint += text; } });
+const result = await sandbox.run(script, { input, tools, store: text => { checkpoint += text; } });
+const open = sandbox.pending(checkpoint);
 ```
 
 ## Writes with keys and jobs
@@ -105,7 +138,7 @@ If a service remembers keys, let the sandbox give it a key per call. To survive 
 
 ```js
 const tools = {
-    find: { run: find, read: true },
+    find: { read: find },
     pay: { idempotent: (key, order) => api.pay(order, { idempotencyKey: key }), approve: true },
     deploy: {
         start: (key, target) => api.deploy(target, { idempotencyKey: key }),
@@ -115,7 +148,7 @@ const tools = {
 };
 ```
 
-`idempotent` and `start` are writes. Only `run` can have `read`. If the process dies before the answer or job is recorded, the next run calls the tool with the same key. **The service must return the same answer or job without doing the work twice.** Two calls with the same arguments get different keys.
+`idempotent` and `start` are writes. Only `write` can have `readWhen`. If the process dies before the answer or job is recorded, the next run calls the tool with the same key. **The service must return the same answer or job without doing the work twice.** Two calls with the same arguments get different keys.
 
 `start` returns a JSON job. The store gets it before `wait` starts. After that, even in a new process, only `wait` runs. It must change nothing. A `ToolError` from `wait` says the job failed. `Pause` asks to wait again later. Other errors end the run with `host` and leave the job open. Look for `reason: 'running'` in `pending`, with `job` if recorded. You can give `answers` for these calls, not `approve`.
 
@@ -126,55 +159,50 @@ Only `signal` calls the optional `cancel(job)`, once per open job. A later run s
 A report can take hours and a delivery days. **A tool that has no answer yet throws a `Pause`, and the run ends until there is one:**
 
 ```js
-import { Pause, Sandbox, ScriptError } from 'hemobyte';
+import { Pause, Sandbox } from 'hemobyte';
 
-const tools = {
-    search,
-    report: async ({ month }) => {
-        const job = await jobs.findOrStart(month);
-        if (!job.done) throw new Pause();
-        return job.result;
-    },
-};
-try {
-    return await sandbox.run(script, { input, tools });
-} catch (error) {
-    if (!(error instanceof ScriptError) || error.code !== 'paused' || !error.checkpoint) throw error;
-    await db.put(runId, error.checkpoint);
+const reports = new Map();
+function report(month) {
+    if (!reports.has(month)) throw new Pause();
+    return reports.get(month);
 }
-
-// Later, also in another process or Worker:
-const checkpoint = await db.get(runId);
-if (!checkpoint) throw new Error('Missing run record');
-return await sandbox.run(script, { input, tools, checkpoint });
+const sandbox = new Sandbox({ tools: { report: { read: report } } });
+const script = 'return (await report("June")).total';
+const first = await sandbox.run(script);
+if (first.status === 'paused') {
+    reports.set('June', { total: 42 });
+    const next = await sandbox.run(script, { checkpoint: first.checkpoint });
+    console.log(next.value); // 42
+}
 ```
 
 **The next run makes the paused calls again, with the same arguments. All others return their recorded answers.** The first run waits for its other calls before it ends, so none is lost or made twice. A run can pause any number of times. A script that returns without awaiting the paused call does not pause.
 
 ### Go on in the middle of the script
 
-**`run` with a checkpoint starts the script at the top and computes everything again. `resume` goes on where the script waits.** It needs the `state` of the error as well, a `Uint8Array` with the script's variables, promises and place in the code:
+**`run` with a checkpoint starts the script at the top. `resume` goes on where the script waits.** It needs `result.state`, a `Uint8Array` with the script's variables, promises and place in the code. A pause can have a checkpoint without a state, for example if the script has already returned. Then use `run`:
 
 ```js
-try {
-    return await sandbox.run(script, { input, tools });
-} catch (error) {
-    if (!(error instanceof ScriptError) || error.code !== 'paused' || !error.state) throw error;
-    await db.put(runId, { checkpoint: error.checkpoint, state: error.state });
+const result = await sandbox.run(script, { input, tools });
+if (result.status === 'paused') {
+    await db.put(runId, { checkpoint: result.checkpoint, state: result.state });
 }
 
 // Later, on any machine with the same version of hemobyte:
-const { checkpoint, state } = await db.get(runId);
-return await sandbox.resume(state, { checkpoint, tools });
+const { checkpoint, state } = await db.take(runId);
+const next = state ? await sandbox.resume(state, { checkpoint, tools })
+                   : await sandbox.run(script, { checkpoint, input, tools });
 ```
 
 `approve`, `answers`, `store`, `signal` and the hooks work as in `run`, and a run that pauses again gives the next `state`. The tools need the same names in the same order, and an open call goes out only if its tool is still a read or still a write and needs no new approval. No limit gets higher than it was, and steps and calls that the script used stay used. A small state takes a few kilobytes.
 
 **`resume` throws a `StateError` if it cannot go on, and then nothing of the script has run.** Its `reason` is `stale` if the run has gone on since, `engine` after an update of hemobyte, or `tools`, `limits`, `checkpoint` or `damaged`. The checkpoint stays good, also for a corrected script: `run(script, { input, tools, checkpoint })` repeats no write.
 
-**To move a run away from this process, abort the signal in `suspend`.** No tool starts from then on. The run waits for `run` and `start`, not `idempotent` or `wait`, and ends as `paused` unless the script ends without another call. Keep both values out of reach of users: a state is as sensitive as a checkpoint, and the engine trusts what it holds. [All rules](https://hemobyte.dev/docs/checkpoint/#go-on-in-the-middle-of-a-script)
+**To move a run away from this process, abort the signal in `suspend`.** No tool starts from then on. The run waits for plain calls, `read`, `write` and `start`, not `idempotent` or `wait`. If a plain tool never answers, the run can still reject with `timeout`. If the script needs no further calls it can finish. Otherwise, a successful pause gives `Paused`.
 
-**Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. A `Pause` from `wait` leaves the job in `error.pending` as `running`. If you only wait until a person agrees, use `approve: true`. Such a run also ends with `paused`, but the next run needs your decision.
+Keep both values out of reach of users. A state is as sensitive as a checkpoint, and the engine trusts what it holds. Neither is enumerable on a pause. Save both explicitly. [All rules](https://hemobyte.dev/docs/checkpoint/#go-on-in-the-middle-of-a-script)
+
+**Throw a `Pause` only if nothing happened that must not happen twice**, as with a `ToolError`. `before` can throw one too. A `Pause` from `wait` leaves the job in `result.pending` as `running`. If you only wait until a person agrees, use `approve: true`. The next run needs your decision.
 
 ## See what a script uses before it runs
 
@@ -212,18 +240,19 @@ An error means the check expects a throw if execution gets there and sees no way
 
 ```js
 const plan = await sandbox.plan(script, { input, tools });
-// plan.writes: [{ id: '2-6c9cecec', tool: 'refund', args: [{ id: 17, cents: 500 }], reason: 'approval' }]
-if (await askPerson(plan.writes)) {
+if (plan.status === 'planned' && await askPerson(plan.writes)) {
     await sandbox.run(script, { input, tools, checkpoint: plan.checkpoint, approve: plan.writes.map(({ id }) => id) });
 }
 ```
 
-**The second run makes exactly the approved writes.** Reads return the answers from the plan, because the person decided on the basis of those. If the script wants a write that is not in the plan, it is not sent, and the run ends with the code `paused`. `error.pending` then has the new write, and you go on from `error.checkpoint` in the same way. `plan` is plain data, so you can store it as JSON until the person answers.
+**The second run sends only approved writes.** Reads return the answers from the plan. A new write pauses the run. Look in `result.pending` and go on from `result.checkpoint` as before.
+
+A finished plan has `status: 'planned'`, `writes`, `value`, `unhandled` and `checkpoint`. Its value uses made-up answers. Unlike a pause, a plan includes the checkpoint in its JSON. Store it privately. If a read throws `Pause` or the host suspends the plan, you can get `Paused` instead. Call `plan` again with that checkpoint.
 
 In a plan, a write answers `null`. A script that uses the answer needs something better, so give the tool a `preview`, which must not change anything:
 
 ```js
-const tools = { createIssue: { run: createIssue, preview: ({ title }) => ({ id: 'new', title }) } };
+const tools = { createIssue: { write: createIssue, preview: ({ title }) => ({ id: 'new', title }) } };
 ```
 
 A later write that contains the made-up `id` gets the real one when the plan is applied. That is another write than the one in the plan, so the run asks again.
@@ -248,14 +277,16 @@ If the run ends while `before` still waits, for example because time is up, the 
 
 ## Notice failures that the script ignored
 
-A script that forgets an `await` can end well even though a tool failed. `unhandled` gets a `ScriptError` for each unhandled rejection known when the script ended well, oldest first and at most 100:
+A script that forgets an `await` can end well even though a tool failed. `result.unhandled` holds a `ScriptError` for each unhandled rejection known at the end, oldest first and at most 100:
 
 ```js
-const warnings = [];
-const value = await sandbox.run(script, { tools, unhandled(error) { warnings.push(error); } });
+const result = await sandbox.run('Promise.reject(new Error("missed")); return 42');
+if (result.status === 'done') {
+    for (const error of result.unhandled) console.warn(error.message);
+}
 ```
 
-A run drops outstanding calls once it has its value. A cell waits for them. `unhandled` runs synchronously and its return value is ignored. If it throws, reporting stops and the run fails with code `host` and the thrown value as `cause`. For asynchronous work, collect the errors and process them after `run`.
+A run drops outstanding calls once it has its value. A cell waits for them. There is no `unhandled` callback.
 
 ## Let the model repair its script
 
@@ -291,12 +322,12 @@ A session keeps its sandbox, so that each piece of code sees what the earlier on
 ```js
 const session = sandbox.session({ tools: { search } });
 await session.run('const users = await search({ team: "east" })', { timeoutMs: 2000 });
-await session.run('users.length');                              // 12
+console.log((await session.run('users.length')).value);         // 12
 await session.run('const users = []; "declared again"');
 session.close();
 ```
 
-**A cell's value is its last expression**, or what it returns. A promise is awaited. The value is copied as JSON, and `undefined` stays `undefined`. For a function, a symbol or an object with a `BigInt` in it you get an `Opaque` with its `type` and the `text` that `console.log` would show.
+**A cell returns `Done` or `Paused`.** Its value is its last expression, or what it returns. A promise is awaited. The value is copied as JSON, and `undefined` stays `undefined`. For a function, a symbol or an object with a `BigInt` in it you get an `Opaque` with its `type` and the `text` that `console.log` would show.
 
 **A later cell may declare any name again**, with `const`, `let`, `var`, `class` or `function`. It may also assign to a `const` of an earlier cell. Functions of earlier cells see the new value.
 
@@ -311,7 +342,7 @@ One cell runs at a time. `run` rejects while another one does. It takes the opti
 **A corrected cell can reuse recorded writes.** Check for the record just as you would for a standalone script:
 
 ```js
-if (!(error instanceof ScriptError) || !['script', 'paused'].includes(error.code) || !error.checkpoint) throw error;
+if (!(error instanceof ScriptError) || error.code !== 'script' || !error.checkpoint) throw error;
 await session.run(corrected, { checkpoint: error.checkpoint });
 ```
 
@@ -324,11 +355,14 @@ const state = session.snapshot();
 const later = sandbox.session({ tools: { search }, state });
 ```
 
-**In a waiting cell**, use the bytes on the `paused` error instead. The original session goes on without that cell. In the new one, resume it, drop it with `later.drop()` or close the session before doing anything else.
+**In a waiting cell**, use the bytes on the `Paused` result instead. The original session goes on without that cell. In the new one, resume it, drop it with `later.drop()` or close the session before doing anything else.
 
 ```js
-const later = sandbox.session({ tools, state: error.state });
-const value = await later.resume({ checkpoint: error.checkpoint, approve: ids });
+if (result.status === 'paused' && result.state) {
+    const later = sandbox.session({ tools, state: result.state });
+    const next = await later.resume({ checkpoint: result.checkpoint, approve: ids });
+    later.close();
+}
 ```
 
 Use [the same checkpoint rules as for a paused run](../docs/checkpoint.md#go-on-in-the-middle-of-a-script), including the latest record from `store` if you use one. Keep the bytes and the record where only the host can write.
@@ -424,8 +458,9 @@ Decorators on parameters and JSX do not work either. Text that a script passes t
 `Sandbox` makes choices for you: one async function for each run, tools that answer with promises, limits, records. **`Vm` is the layer below, for a program that has its own.** It is one JavaScript context that you evaluate code in, call functions of, and give functions to:
 
 ```js
-import { Vm } from 'hemobyte';
+import { Vm } from 'hemobyte/vm';
 
+const files = new Map([['a.txt', '…']]), deadline = performance.now() + 5000;
 const vm = new Vm({ memoryBytes: 64 * 2 ** 20, interrupt: () => performance.now() > deadline });
 vm.global.set('readFile', vm.hostFunction('readFile', path => files.get(path)));   // runs while the script waits
 const summary = vm.eval('(path, most) => ({ path, start: readFile(path).slice(0, most) })', 'summary.js');
@@ -534,7 +569,7 @@ A template must have no paused script, queued jobs, unhandled rejections, pendin
 
 A `Vm` has a WebAssembly instance of its own, 1.2 MB of memory. It has no time limit, tools, checkpoints or repair hints.
 
-**To load the modules yourself**, import `hemobyte/core`. It has the same classes and reads no files. Give `Vm`, `Vm.load` and `Sandbox` the modules of the same build. Both loaders must return a compiled module synchronously, while the script waits. In a single-file executable of Bun, for example:
+**To load the modules yourself**, import `hemobyte/core`. It exports both APIs and reads no files. Give `Vm`, `Vm.load` and `Sandbox` the modules of the same build. Both loaders must return a compiled module synchronously, while the script waits. The packaged entries take only a boolean for `intl` and reject `module` and `extras`. In a single-file executable of Bun, for example:
 
 ```js
 import { readFileSync } from 'node:fs';
@@ -556,7 +591,7 @@ The host loads `extras.wasm` before `names`, `check`, a run with `check: true`, 
 
 `extras.wasm` works without `intl.wasm`. Restoring a state made with the full Intl image needs all three modules. A build that is not split needs neither loader.
 
-If loading fails while a run pauses, the error still has its checkpoint, subject to the usual limit and `store` rules, but no `state`. If loading fails before `resume`, no tool runs. A failed load before `Vm.save` leaves the VM usable.
+If loading fails while saving state, a pause can still have its checkpoint, but no `state`. If loading fails before `resume`, no tool runs. A failed load before `Vm.save` leaves the VM usable.
 
 ## Several cells in one Vm
 

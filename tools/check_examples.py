@@ -25,16 +25,16 @@ with TemporaryDirectory(dir='build') as tmp:
     (package / '__init__.py').symlink_to(Path('examples/c_host/sandbox.py').resolve())
     (package / 'libhemobyte.so').symlink_to(Path('build/libhemobyte.so').resolve())
     for path in ['README.md', 'docs/quickstart.md', 'docs/python.md', setup]:
-        check(['python3', '-'], '42', cwd=tmp, input=blocks(path, 'python')[0])
-check(['node', '--input-type=module-typescript'], '42', cwd='wasm', input=blocks('README.md', 'ts')[0])
+        check(['python3', '-'], "New regressions: ['cart']", cwd=tmp, input=blocks(path, 'python')[0])
+check(['node', '--input-type=module-typescript'], "New regressions: [ 'cart' ]", cwd='wasm', input=blocks('README.md', 'ts')[0])
 check(['node', '--input-type=module'], blocks('README.md', 'text')[0].strip(),
       cwd='wasm', input=blocks('README.md', 'js')[0])
 for path in ['docs/quickstart.md', 'wasm/README.md', setup]:
-    check(['node', '--input-type=module'], '42', cwd='wasm', input=blocks(path, 'js')[0])
-subprocess.run(['node', '--input-type=module'], cwd='wasm', text=True, check=True,
-               input=blocks('.agents/skills/resuming-hemobyte/SKILL.md', 'js')[0])
-check(['node', '--input-type=module'], '[ { id: 17, cents: 500 } ] 0\nTypeError 1\n1 1',
-      cwd='wasm', input='\n'.join(blocks('docs/refunds.md', 'js')))
+    check(['node', '--input-type=module'], "New regressions: [ 'cart' ]", cwd='wasm', input=blocks(path, 'js')[0])
+resuming = '.agents/skills/resuming-hemobyte/SKILL.md'
+check(['node', '--input-type=module'], blocks(resuming, 'text')[0].strip(), cwd='wasm', input=blocks(resuming, 'js')[0])
+check(['node', '--input-type=module'], blocks('docs/approvals.md', 'text')[0].strip(),
+      cwd='wasm', input='\n'.join(blocks('docs/approvals.md', 'js')))
 subprocess.run(['cc', '-std=c11', '-Ibuild', '-x', 'c', '-', '-Lbuild', '-lhemobyte',
                 '-Wl,-rpath,$ORIGIN', '-o', 'build/readme-c'], text=True, check=True, input=blocks('README.md', 'c')[0])
 check(['build/readme-c'], '42')

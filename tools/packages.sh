@@ -44,7 +44,7 @@ if [[ $target != npm ]]; then
     "$tmp/tools/bin/twine" check --strict "$wheel"
     python3 -m venv "$tmp/consumer"
     "$tmp/consumer/bin/pip" install --no-index "$wheel"
-    result=$(sed -n '/^```python$/,/^```$/p' docs/python.md | sed '1d;$d' | "$tmp/consumer/bin/python" -I)
+    result=$(sed -n '/^```python$/,/^```$/{p;/^```$/q}' docs/python.md | sed '1d;$d' | "$tmp/consumer/bin/python" -I)
     test "$result" = "New regressions: ['cart']"
     HEMOBYTE_LIBRARY="$PWD/build/python/libhemobyte.so" python3 -m unittest discover -s examples/c_host
     cp "$wheel" build/packages/

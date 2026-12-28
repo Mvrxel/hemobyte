@@ -49,33 +49,42 @@ len = hb_unhandled(run, text, sizeof text); /* [{"message":"Error: HTTP 404","li
 
 ## Run a script from Python
 
-Run `pip install hemobyte` with Python 3.11+ on Linux x86-64 with glibc 2.36+. The [wheel](https://pypi.org/project/hemobyte/) includes the shared library. For a complete example, see the [quick start](../../docs/quickstart.md#python). Inside an async function, you can supply synchronous or async tools:
+Run `pip install hemobyte` with Python 3.11+ on Linux x86-64 with glibc 2.36+. The [wheel](https://pypi.org/project/hemobyte/) includes the shared library. Supply synchronous or async tools by name:
 
 ```python
-from hemobyte import Sandbox, ScriptError, Tool, ToolError
+import asyncio
+from hemobyte import Sandbox, ScriptError, Tool
 
-box = Sandbox(steps=10_000_000, max_calls=100, pending_calls=20)
+prices = {'bolt': 3.5}
+box = Sandbox({'price': Tool(read=prices.get)}, steps=100_000, max_calls=1)
+script = 'return 12 * await price(input.item)'
 try:
-    rows = await box.run(script, {'search': Tool(search, read=True)}, {'query': 'bolt'}, seconds=2, log=print)
+    result = asyncio.run(box.run(script, {'item': 'bolt'}, seconds=2, log=print))
+    if result.status == 'done':
+        print(result.value)  # 42
 except ScriptError as e:
-    feedback = f'{e.message} on line {e.line}. Did you mean: {e.suggestions}'
+    print(e.message, e.line, e.suggestions)
 ```
 
 When testing a local build, [load the matching library](../../docs/quickstart.md#python-and-c) with the repository's [`sandbox.py`](sandbox.py) instead.
 
-`e.kind` and `e.suggestions` hold what `hb_failure` returns. The script reads the third argument as `input`. A tool that raises `ToolError('HTTP 404')` rejects the call with an `Error` that the script can catch. Any other exception ends the run with a `ScriptError` whose `code` is `host` and whose `__cause__` is that exception, so internal details stay out of the script. `seconds` covers running and waiting. `log` gets each line of console output. Scripts see the current time unless you pass `epoch_ms`, and other random numbers in each run unless you pass `seed`.
+In an async function use `await box.run(script, data)`. The script sees `data` as `input`. Pass `tools=` to replace the whole set for one call. `tools={}` grants nothing. `seconds` covers running and waiting. `log` gets each line of console output. Set `epoch_ms` and `seed` to choose the clock and random sequence.
 
-`unhandled` gets a `ScriptError` for each unhandled rejection known when the script ended well, oldest first and at most 100. A run drops outstanding calls once it has its value. A cell waits for them. `unhandled` runs synchronously and its return value is ignored. An exception stops reporting and ends the run with code `host` and that exception as `__cause__`. For asynchronous work, collect the errors and process them after `run`.
+`Done` has `value` and `unhandled`, a list of up to 100 `ScriptError` objects for unhandled rejections, oldest first. A run drops outstanding calls once it has its value. A cell waits for them. `Paused` has `status == 'paused'` and no value yet. Test `result.status`, not `if result`.
 
-If `e.code == 'script'` and `e.checkpoint` is present, pass it to `run` with the corrected script to [reuse recorded writes](#continue-a-run-from-its-record). Without a record, stop and check which writes took effect. Say `Tool(find, read=True)` for a tool that changes nothing, and `Tool(pay, approve=True)` for one that needs a person. `box.plan` does a dry run, and `before` and `after` see each call of a tool.
+`Tool(write=pay, approve=True)` waits for a person. See the [approval loop](../../docs/python.md#ask-before-a-write). **Take the record out of the database in the same step that reads it; one process per run.** `box.plan` runs reads and previews writes. The `before` and `after` hooks see each call that goes to a tool.
+
+Raise `ToolError('HTTP 404')` to reject a call with an `Error` the script can catch. Raise `Pause` in a tool or `before` only if nothing happened yet. The next run sends the call again. Other exceptions stop the run with code `host` and the original exception in `__cause__`.
+
+`e.kind` and `e.suggestions` hold what `hb_failure` returns. If `e.code == 'script'` and `e.checkpoint` is present, pass `checkpoint=e.checkpoint` to `run` with the corrected script to [reuse recorded writes](#continue-a-run-from-its-record). With `store`, use its latest text instead. Without a record, check which writes took effect. Passing `None` or `''` as a checkpoint raises `ValueError`.
 
 For a service that remembers keys, use `Tool(idempotent=pay)` or `Tool(start=deploy, wait=result, cancel=cancel)`. `pay` and `deploy` get the key before the script's arguments. The same key must give the same answer or JSON job without repeating the effect. `result(job)` can run many times without changing anything. A `ToolError` from it is final. Other errors leave the job open.
 
-`run` and `resume` take `asyncio.Event` objects, also in a session. Set `suspend` to pause a waiting run after `start`, without waiting for `result` or `pay`. Set `signal` to end it as `aborted` and call the optional `cancel(job)` for each open job.
+`run` and `resume` take `asyncio.Event` objects, also in a session. Set `suspend` to pause a waiting run after `start`, without waiting for `result` or `pay`. Set `signal` to end it as `aborted` and call the optional `cancel(job)` for each open job. Cancelling the asyncio task raises `CancelledError` and loses the record unless you use `store`. Use `signal` or `seconds` instead.
 
 Each run gets a new VM in this process. The library releases Python's lock while a script runs, so threads run scripts in parallel. To keep a crash of the engine away from your process, use the [stream host](../stream_host/README.md), which starts a worker for each run. Test with `python3 -m unittest discover -s examples/c_host`.
 
-`box.names(script, ['search', 'remove'])` gives [the names that a script uses](#see-what-a-script-uses-before-it-runs) before it runs, as in `{'tools': ['search'], 'globals': ['Math']}`.
+`box.names(script, tools=['search', 'remove'])` gives [the names that a script uses](#see-what-a-script-uses-before-it-runs) before it runs, as in `{'tools': ['search'], 'globals': ['Math']}`.
 
 ## See what a script uses before it runs
 
@@ -91,18 +100,26 @@ Show them to a person, or tell a model that `fetch` does not exist here. `undefi
 
 `hb_check(source, len, tools, tools_len, &profile)` and `hb_check_cell(session, source, len)` return a separate handle to release. `Done` carries a JSON array of [problems](../../wasm/README.md#check-a-script-before-the-first-call), including syntax errors. A limit can give `Failed`. A tool marked `"plain":true` gets no warning about `await`. A check changes no session state. While the session runs, `hb_check_cell` returns zero.
 
-In Python, `box.check(script, tools)` and `session.check(source)` give the list without running the script. Pass `check=True` to `run` to raise `ScriptError` with code `check` and `error.problems` before starting if there is an error. Warnings alone do not stop a run.
+In Python, `box.check(script)` and `session.check(source)` give the list without running the script. Pass `check=True` to `run` to raise `ScriptError` with code `check` and `error.problems` before starting if there is an error. Warnings alone do not stop a run.
 
 A session keeps its VM for one cell of code after another. `hb_open_session` below has the rules:
 
 ```python
-with box.session({'search': search}) as session:
-    await session.run("const rows = await search({ team: 'east' })", seconds=2)
-    await session.run('rows.length')     # 12
-    text = session.save()                # box.session({'search': search}, saved=text) goes on from here
+import asyncio
+from hemobyte import Sandbox
+
+async def main():
+    box = Sandbox()
+    with box.session() as session:
+        await session.run('const rows = [1, 2, 3]')
+        text = session.save()
+    with box.session(saved=text) as later:
+        print((await later.run('rows.length')).value)  # 3
+
+asyncio.run(main())
 ```
 
-For the same version, `box.session(tools, state=session.snapshot())` goes on without replaying any cell. If a cell pauses, open `box.session(tools, state=error.state)` and call `await later.resume(checkpoint=error.checkpoint, approve=ids)` on that session, or `later.drop()` to give up the cell. With `store`, use its latest checkpoint instead.
+For the same version, `box.session(state=session.snapshot())` goes on without replaying any cell. If a cell pauses with state, open `box.session(state=result.state)` and call `await later.resume(checkpoint=result.checkpoint, approve=ids)` on that session, or `later.drop()` to give up the cell. With `store`, use its latest checkpoint instead.
 
 ## Run one cell after another
 
@@ -362,7 +379,7 @@ hbc_Profile p = hb_default_profile();
 p.code_from_strings = false;
 ```
 
-`eval`, `Function`, the constructors of async and generator functions and `ShadowRealm.prototype.evaluate` then throw an `EvalError`, however the script gets hold of them. The source that you pass is all that runs. The flag is true by default, and a prepared program keeps it for every run. `Sandbox('build/libhemobyte.so', code_from_strings=False)` sets it in Python. Hosts that embed the engine in Blood set `code_from_strings` in `hb.Limits`.
+`eval`, `Function`, the constructors of async and generator functions and `ShadowRealm.prototype.evaluate` then throw an `EvalError`, however the script gets hold of them. The source that you pass is all that runs. The flag is true by default, and a prepared program keeps it for every run. `Sandbox(code_from_strings=False)` sets it in Python. Hosts that embed the engine in Blood set `code_from_strings` in `hb.Limits`.
 
 ## Run TypeScript
 
@@ -371,7 +388,7 @@ hbc_Profile p = hb_default_profile();
 p.typescript = true;
 ```
 
-The parser then skips types in every source that you pass, also in those for `hb_names`, and runs the rest. It does not check them. Errors keep the line and column of the source as you passed it. The flag is false by default, and a prepared program keeps it for every run. `Sandbox('build/libhemobyte.so', typescript=True)` sets it in Python. Hosts that embed the engine in Blood set `typescript` in `hb.Limits`. The [npm package](../../wasm/README.md#run-typescript) lists what is refused, such as `enum`.
+The parser then skips types in every source that you pass, also in those for `hb_names`, and runs the rest. It does not check them. Errors keep the line and column of the source as you passed it. The flag is false by default, and a prepared program keeps it for every run. `Sandbox(typescript=True)` sets it in Python. Hosts that embed the engine in Blood set `typescript` in `hb.Limits`. The [npm package](../../wasm/README.md#run-typescript) lists what is refused, such as `enum`.
 
 ### Go on in the middle of the script
 
@@ -383,7 +400,7 @@ context.checkpoint = record;                                         // hb_check
 run = hb_resume(state, saving.len, tools, tools_len, &profile, &context);
 ```
 
-The library, or the npm package, has to be of the same version, and the tools need the same names in the same order. Call `hb_save_state` before you take the checkpoint, because it can add lines to the record or to your store. `decisions` works as above, without `skip`. No limit gets higher than it was: `hb_resume_profile` says what `hb_resume` makes of your profile, if you check `json_bytes` or `pending_calls` yourself. If nothing can go on from the bytes, the first event is `Failed` with the name `state` and `{"reason":word,"message":text}`. Then nothing of the script has run, and the checkpoint is still good for a run from the top. [The rules](../../docs/checkpoint.md#go-on-in-the-middle-of-a-script) list the reasons and say what your store has to do. In Python, `e.state` has the bytes after `paused`, and `box.resume(e.state, tools, checkpoint=e.checkpoint)` goes on.
+The library, or the npm package, has to be of the same version, and the tools need the same names in the same order. Call `hb_save_state` before you take the checkpoint, because it can add lines to the record or to your store. `decisions` works as above, without `skip`. No limit gets higher than it was: `hb_resume_profile` says what `hb_resume` makes of your profile, if you check `json_bytes` or `pending_calls` yourself. If nothing can go on from the bytes, the first event is `Failed` with the name `state` and `{"reason":word,"message":text}`. Then nothing of the script has run, and the checkpoint is still good for a run from the top. [The rules](../../docs/checkpoint.md#go-on-in-the-middle-of-a-script) list the reasons and say what your store has to do. In Python, if `result.state` has the bytes after a pause, use `await box.resume(result.state, checkpoint=result.checkpoint)`.
 
 ## Evaluate and call without a run
 

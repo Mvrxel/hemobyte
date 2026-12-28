@@ -1,13 +1,13 @@
 # Run your first script
 
-Choose [Node](#node-and-typescript) or [Python](#python) to give a script a `price` tool. It calls the tool once and returns **42** for 12 bolts at 3.50 each. To run JavaScript directly in your terminal, [download the CLI](#command-line).
+Choose [Node](#node-and-typescript) or [Python](#python) to give a script one tool. It compares the CI results of a pull request with those of `main` and returns only the tests that the pull request broke. To run JavaScript directly in your terminal, [download the CLI](#command-line).
 
 ## Start with an agent
 
-Paste this into your coding agent for a one-off run:
+Paste this into your coding agent. It needs an empty directory and Node 22+:
 
 ```text
-Read https://hemobyte.dev/skill.md, set up hemobyte and run the price example.
+Read https://hemobyte.dev/skill.md and try hemobyte: run its CI example in an empty directory and show me the result.
 ```
 
 To keep the instructions in your project, run the [skills CLI](https://github.com/vercel-labs/skills) with Node 22.20+ from the project root:
@@ -16,7 +16,7 @@ To keep the instructions in your project, run the [skills CLI](https://github.co
 npx skills add Mvrxel/hemobyte
 ```
 
-Choose your agent and project scope. [using-hemobyte](https://hemobyte.dev/skill.md) covers installation, tool access and budgets. [resuming-hemobyte](https://hemobyte.dev/checkpoints.md) covers approvals and recovery. To try the second skill, ask your agent to run the mock issue example and check how many times it creates an issue. The count should stay at one after the repair.
+Choose your agent and project scope. [using-hemobyte](https://hemobyte.dev/skill.md) covers installation, tool access and budgets. [resuming-hemobyte](https://hemobyte.dev/checkpoints.md) covers approvals and recovery. To try the second skill, ask your agent to run its example. The script asks before it posts a comment, then goes on without reading the results again.
 
 ## Node and TypeScript
 
@@ -26,20 +26,28 @@ Install the [npm package](https://www.npmjs.com/package/hemobyte) in your projec
 npm install hemobyte
 ```
 
-Save this as `price.mjs` and run `node price.mjs`:
+Save this as `ci.mjs` and run `node ci.mjs`:
 
 ```js
 import { Sandbox } from 'hemobyte';
 
-const sandbox = new Sandbox({ steps: 100_000, maxCalls: 1 });
-const total = await sandbox.run('return 12 * await price("bolt")', {
-    tools: { price: { read: true, run: item => item === 'bolt' ? 3.5 : null } },
-    timeoutMs: 2000,
-});
-console.log(total); // 42
+// Stand-in for your CI. Swap it for files, an API or an MCP tool.
+const ci = {
+    main: { login: 'passed', cart: 'passed', export: 'failed' },
+    pr: { login: 'passed', cart: 'failed', export: 'failed' },
+};
+const sandbox = new Sandbox({ tools: { getResults: { read: branch => ci[branch] } } });
+
+// This is the part that a model writes.
+const script = `
+    const [main, pr] = await Promise.all([getResults('main'), getResults('pr')]);
+    return Object.keys(pr).filter(test => pr[test] === 'failed' && main[test] === 'passed');
+`;
+const { value } = await sandbox.run(script);
+console.log('New regressions:', value); // New regressions: [ 'cart' ]
 ```
 
-The host runs `price`. The script sees a promise and awaits its answer. Try calling `price` twice in the same script: the second call stops the run with `call_limit`. A new `run` gets a fresh budget.
+The script read six results and returned one name. `export` failed on both branches, so it isn't new. The script can call `getResults` and nothing else: no files, no network. To see a limit, pass `maxCalls: 1` beside `tools`: the second call then ends the run with `call_limit`.
 
 The same import works from TypeScript and [Cloudflare Workers](../wasm/README.md#in-a-worker). To run a script that itself contains types, [enable type stripping](../wasm/README.md#run-typescript). It doesn't check the types.
 
@@ -51,16 +59,26 @@ The [PyPI wheel](https://pypi.org/project/hemobyte/) supports **Python 3.11+ on 
 pip install hemobyte
 ```
 
-Save this as `price.py` and run `python price.py`:
+Save this as `ci.py` and run `python ci.py`:
 
 ```python
 import asyncio
 from hemobyte import Sandbox, Tool
 
-box = Sandbox(steps=100_000, max_calls=1)
-prices = {'bolt': 3.5}
-tools = {'price': Tool(prices.get, read=True)}
-print(asyncio.run(box.run('return 12 * await price("bolt")', tools, seconds=2)))  # 42
+# Stand-in for your CI. Swap it for files, an API or an MCP tool.
+ci = {
+    "main": {"login": "passed", "cart": "passed", "export": "failed"},
+    "pr": {"login": "passed", "cart": "failed", "export": "failed"},
+}
+box = Sandbox({"getResults": Tool(read=ci.get)})
+
+# This is the part that a model writes.
+script = """
+    const [main, pr] = await Promise.all([getResults('main'), getResults('pr')]);
+    return Object.keys(pr).filter(test => pr[test] === 'failed' && main[test] === 'passed');
+"""
+result = asyncio.run(box.run(script))
+print("New regressions:", result.value)  # New regressions: ['cart']
 ```
 
 Inside an async function, use `await box.run(...)` directly. See the [Python API](../examples/c_host/README.md#run-a-script-from-python) for async tools and error handling.
@@ -69,7 +87,7 @@ Inside an async function, use `await box.run(...)` directly. See the [Python API
 
 The embedded engine has no built-in network or file access. Your tools can still access both. Validate arguments and permissions in the host, keep saved sessions private, and use [process isolation](../examples/supervised/README.md) for hostile code. VM budgets don't isolate a process or stop a tool that is already running.
 
-Next, [approve a refund and repair a broken script](refunds.md).
+Next, [approve a write and fix a script after it](approvals.md), or [add a code mode to your harness](harness.md).
 
 ## Command line
 
@@ -110,7 +128,7 @@ Run the following commands from the repository root. You only need to build the 
 
 ### Use the package in another project
 
-For a local npm build, run `npm --prefix wasm run build` with Node 22+, then `npm pack ./wasm`. In your other project, run `npm install` with the path to the resulting `.tgz` file. Keep both `.wasm` files from the same build.
+For a local npm build, run `npm --prefix wasm run build` with Node 22+, then `npm pack ./wasm`. In your other project, run `npm install` with the path to the resulting `.tgz` file. Keep all three `.wasm` files from the same build.
 
 ### Python and C
 
@@ -118,7 +136,7 @@ For a local npm build, run `npm --prefix wasm run build` with Node 22+, then `np
 blood build --release hemobyte-c --emit cdylib --emit-header build/hemobyte.h -o build/libhemobyte.so
 ```
 
-To test this build from the repository root, import `Sandbox, Tool` from `examples.c_host.sandbox` and pass `'build/libhemobyte.so'` as the first `Sandbox` argument. You can also [handle each call directly from C](../examples/c_host/README.md). Use the header, shared library and Python wrapper from the same revision.
+To test this build from the repository root, import `Sandbox, Tool` from `examples.c_host.sandbox` and pass `library='build/libhemobyte.so'` to `Sandbox`. You can also [handle each call directly from C](../examples/c_host/README.md). Use the header, shared library and Python wrapper from the same revision.
 
 ### Build the CLI
 

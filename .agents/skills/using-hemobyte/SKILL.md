@@ -1,62 +1,78 @@
 ---
 name: using-hemobyte
-description: Sets up hemobyte and runs agent-written JavaScript with bounded tools in Node, Cloudflare Workers or Python. Use for hemobyte installation, guest scripts, tool bindings and run limits, not ordinary JavaScript debugging.
+description: Tries, installs and embeds hemobyte, a JavaScript engine that runs scripts written by a model with only the tools the host gives them, in Node, Cloudflare Workers or Python. Use when asked to try hemobyte, add a code mode to an agent, or give a script tools and limits. Not for ordinary JavaScript debugging.
 ---
 
-# Run JavaScript with hemobyte
+# Run a model's script with hemobyte
 
-The host is your application. The guest is the body of an async JavaScript function. Give it JSON `input` and named tools. Inside the guest, `await` each tool and `return` the result. Put imports, credentials and authorization in the host. Pass data through `input` instead of splicing it into source.
+Your program is the **host**. It gives a script named tools and limits. The **script** is the body of an async JavaScript function. It calls a tool like any function, `await getResults('main')`, does its filtering and counting inside, and returns one small value. So the model reads the answer and not every tool result.
 
-For **writes, approvals or a failed run**, read [resuming-hemobyte](https://hemobyte.dev/checkpoints.md) before calling a tool that could change anything. A fresh run can repeat an earlier write.
+## Try it
 
-## Pick one host
+When asked to try hemobyte, do this in an empty directory with Node 22 or later. You need no account, checkout or compiler.
 
-Use the app's existing runtime, package manager and installed version. For a standalone demo, use Node 22+ in an empty directory. The packages include the engine. No checkout or Blood compiler is needed.
-
-- **Node or TypeScript:** `npm install hemobyte`. Use an ES module. Run the example below with `node price.mjs`.
-- **Cloudflare Workers:** use the same npm package and import. Bundle all three Wasm modules via the `workerd` export. Set `steps` even with `timeoutMs`: a Worker's clock can stand still during a loop. See [Worker setup](https://hemobyte.dev/docs/typescript/#in-a-worker).
-- **Python 3.11+ on Linux x86-64 with glibc 2.36+:** `python -m pip install hemobyte` in the project's virtual environment. Run `python price.py`. On other platforms, explain the wheel requirement and offer Node for a standalone demo.
-
-## Check the integration
-
-Run only the example for the selected host. The same guest asks the host for one price and returns **42**. In an existing app, adapt this boundary to the requested task rather than adding a second demo.
+1. Run `npm install hemobyte@^0.3.0`. This skill describes 0.3.0. Earlier versions have another API.
+2. Save the example as `ci.mjs` and run `node ci.mjs`.
+3. Show the person the script, the output, and in one sentence what happened: the script read the results of both branches through its only tool and returned just the test that the pull request broke.
 
 ```js
-import { Sandbox, ToolError } from 'hemobyte';
+import { Sandbox } from 'hemobyte';
 
-const box = new Sandbox({ steps: 100_000, maxCalls: 1 });
-const price = { read: true, run(item) {
-    if (item !== 'bolt') throw new ToolError('Unknown item');
-    return 3.5;
-} };
-const total = await box.run('return input.qty * await price(input.item)', {
-    tools: { price }, input: { item: 'bolt', qty: 12 }, timeoutMs: 2000,
-});
-console.log(total);
+// Stand-in for your CI. Swap it for files, an API or an MCP tool.
+const ci = {
+    main: { login: 'passed', cart: 'passed', export: 'failed' },
+    pr: { login: 'passed', cart: 'failed', export: 'failed' },
+};
+const sandbox = new Sandbox({ tools: { getResults: { read: branch => ci[branch] } } });
+
+// This is the part that a model writes.
+const script = `
+    const [main, pr] = await Promise.all([getResults('main'), getResults('pr')]);
+    return Object.keys(pr).filter(test => pr[test] === 'failed' && main[test] === 'passed');
+`;
+const { value } = await sandbox.run(script);
+console.log('New regressions:', value); // New regressions: [ 'cart' ]
 ```
+
+If the person has real results, such as two JSON reports, let `getResults` read those files and keep the script. Then offer the next step: a script that asks before it posts the regressions as a comment, in [resuming-hemobyte](https://hemobyte.dev/checkpoints.md).
+
+For Python you need 3.11 or later and Linux x86-64 with glibc 2.36 or later. On any other system, use Node. Run `python3 -m venv .venv` and `.venv/bin/pip install 'hemobyte>=0.3.0'`, save the example as `ci.py` and run `.venv/bin/python ci.py`.
 
 ```python
 import asyncio
-from hemobyte import Sandbox, Tool, ToolError
+from hemobyte import Sandbox, Tool
 
-def price(item):
-    if item != 'bolt':
-        raise ToolError('Unknown item')
-    return 3.5
+# Stand-in for your CI. Swap it for files, an API or an MCP tool.
+ci = {
+    "main": {"login": "passed", "cart": "passed", "export": "failed"},
+    "pr": {"login": "passed", "cart": "failed", "export": "failed"},
+}
+box = Sandbox({"getResults": Tool(read=ci.get)})
 
-box = Sandbox(steps=100_000, max_calls=1)
-total = asyncio.run(box.run('return input.qty * await price(input.item)',
-                            {'price': Tool(price, read=True)},
-                            {'item': 'bolt', 'qty': 12}, seconds=2))
-print(total)
+# This is the part that a model writes.
+script = """
+    const [main, pr] = await Promise.all([getResults('main'), getResults('pr')]);
+    return Object.keys(pr).filter(test => pr[test] === 'failed' && main[test] === 'passed');
+"""
+result = asyncio.run(box.run(script))
+print("New regressions:", result.value)  # New regressions: ['cart']
 ```
 
-For a negative check, prepend `await price(input.item);` to the guest. Expect `ScriptError.code` to be `call_limit` and only one host call. In a running Python event loop, use `await box.run(...)` directly.
+## Put it into an app
 
-## Adapt the guest and host
+Use the app's runtime, package manager and existing tool functions. [Turn existing tools into a set](https://hemobyte.dev/docs/harness/) shows AI SDK and MCP tools.
 
-- If asked for just the guest, return the function body. It has no `process`, `require`, `fetch`, timers or file APIs unless the host provides them. Filter and aggregate inside the guest so the model gets one small JSON value. Send large IDs as decimal strings before parsing them as numbers.
-- Expose only the tools the task needs. Check the caller's permissions and validate arguments in each host function. Plain functions count as writes. Mark a tool `read` only if repeating it cannot change anything. A plan runs real reads.
-- Bound steps, memory, call count and elapsed time. Set timeouts on external tools separately: ending a run doesn't stop an in-flight request. [Isolate hostile code](https://hemobyte.dev/docs/supervised/) in a separate process.
-- To port an app that already drives an engine itself, with calls into the guest, host functions that answer at once or its own job loop, use `Vm` from the npm package instead of `Sandbox`. Read [Build your own sandbox with Vm](https://hemobyte.dev/docs/typescript/#build-your-own-sandbox-with-vm) first.
-- `run` starts with fresh globals. For notebook cells use a [session](https://hemobyte.dev/docs/typescript/#run-one-cell-after-another). For guest TypeScript, [enable type stripping](https://hemobyte.dev/docs/typescript/#run-typescript) explicitly. It doesn't type-check.
+- **Say what each tool does.** `{ read: fn }` changes nothing, so hemobyte may call it again. `{ write: fn, approve: true }` changes something and waits for a person. A plain function is a write that goes out at once. In Python: `Tool(read=fn)`, `Tool(write=fn, approve=True)`. Decide this yourself, not from a tool's description.
+- **Check the result.** `run` returns `{ status: 'done', value }` or `{ status: 'paused', pending, checkpoint, state }`. It throws a `ScriptError` if the script fails. Read `status` before `value` if a tool can pause, for example with `approve`, and validate `value`: it comes from the script. If you see code that uses the return value of `run` as the answer, it was written for 0.2.0. [Migrate it](https://hemobyte.dev/docs/migrate/).
+- **Give each user their own tools.** Keep one `Sandbox` and pass `tools` to `run`. They replace the whole set for that run only. Leave `tools` out to use the ones from the constructor.
+- **Check arguments and permissions inside each tool.** Throw a `ToolError` to tell the script what is wrong. From a write, throw it only if nothing happened.
+- **Set limits:** `steps`, `memoryBytes` and `maxCalls` on `Sandbox`, `timeoutMs` on `run`. Python has `steps`, `memory_bytes`, `max_calls` and `seconds`, with lower defaults. In a Worker always set `steps`, because the clock stands still while a script runs.
+- **Pass data as `input`.** Do not paste it into the source.
+- **Repair a failed script with the model.** Send it `error.message`, `error.line` and `error.suggestions`. If a write may have gone out, read [resuming-hemobyte](https://hemobyte.dev/checkpoints.md) before you run anything again.
+- Limits do not isolate a process. Run hostile code in [a process of its own](https://hemobyte.dev/docs/supervised/).
+
+## Write the script
+
+A script has the tools, `input` and the JavaScript language, with `Intl` and `Temporal`. It has no `fetch`, `process`, `require`, imports, timers or files. Start independent calls together with `Promise.all`. Return JSON. Each run starts with fresh variables; to keep them from one piece of code to the next, use a [session](https://hemobyte.dev/docs/typescript/#run-one-cell-after-another). For scripts with types, set `typescript: true`.
+
+`Vm` in `hemobyte/vm` is a lower layer for programs that drive an engine themselves. It has no tools, approvals or checkpoints. [Read this first](https://hemobyte.dev/docs/typescript/#build-your-own-sandbox-with-vm).
