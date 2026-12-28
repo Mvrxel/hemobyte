@@ -35,6 +35,7 @@ tools/references.sh quickjs quickjs-ng
 cp -R tests/cli "$tmp/tests/"
 cp wasm/package.json "$tmp/wasm/"
 ln -s "$PWD"/build/{qjs,qjs-ng} "$tmp/build/"
+ln -s "$PWD/tools" "$tmp/tools"
 for platform in linux-x64-v2 linux-arm64 linux-x64-v3; do
     exe=hemobyte
     glibc=2.36
