@@ -1,4 +1,7 @@
-export async function connect(worker, module) {
+// Demos can enter the viewport together. Share the compilation, never a running sandbox.
+let compiled;
+
+export async function connect(worker) {
     const pending = new Map();
     let id = 0;
     const call = (method, ...args) =>
@@ -16,6 +19,10 @@ export async function connect(worker, module) {
         if (error) request.reject(new Error(error));
         else request.resolve(value);
     };
-    await call('init', module);
+    compiled ??= call('compile').catch(error => {
+        compiled = undefined;
+        throw error;
+    });
+    await call('init', await compiled);
     return call;
 }

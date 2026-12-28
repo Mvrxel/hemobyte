@@ -12,7 +12,9 @@ npm --prefix site run build
 npm --prefix site run preview
 ```
 
-Open the local URL Wrangler prints. Check that **Copy** copies exactly the visible setup instruction. The automatic PR #42 demo should find two new failures, stop worker A and resume in B with one failure remaining. Expect two build reads in A and none in B. Scroll down to check the independent 1,000-test comparison, inspect a benchmark script and switch host examples.
+Open the local URL Wrangler prints. Check that **Copy** copies exactly the visible setup instruction. When the agent fixes line 5, expect two script runs, four tool requests and one PR comment. Select **Compare a fresh run**: the same two runs should make eight requests and post two comments. **Back to checkpoint demo** should restore the four requests and one comment.
+
+The automatic PR #42 demo should find two new failures, stop worker A and resume in B with one failure remaining. Expect two build reads in A and none in B. Scroll down to check the independent 1,000-test comparison, inspect a benchmark script and switch host examples.
 
 At `/review/`, save and stop A, then approve the local preview in B. Expect two reads in A and one write in B. **Run again** resets the trace. **After fix** returns `[]` without approval. At `/lab/#comments`, select **Show plan**, **Approve comment** and **Fix and retry**. Comments should go from 0 to 1 and stay at 1. Search the docs for `checkpoint` and open a result.
 

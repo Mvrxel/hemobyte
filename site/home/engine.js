@@ -7,7 +7,7 @@ import ci from './ci.txt?raw';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-let vm, box, hero, plan, record, comments, module;
+let vm, box, hero, plan, record, comments;
 let paused;
 
 function evaluate(handle, source) {
@@ -30,8 +30,7 @@ function read(handle, which = 1) {
 }
 
 const api = {
-    async init(compiled) {
-        module = compiled ?? await this.compile();
+    init(module) {
         vm = new Engine(module).exports;
         box = new Sandbox({ module });
     },
@@ -58,7 +57,7 @@ const api = {
             return { reads, answer };
         }
         const paused = await start(box, script, bindings);
-        return { ...paused, reads, module };
+        return { ...paused, reads };
     },
     async volume() {
         const bytes = value => encoder.encode(JSON.stringify(value)).length;
@@ -137,6 +136,33 @@ const api = {
     },
     save() {
         return paused;
+    },
+    async repair(script) {
+        const fixed = script.replace('note.ID', 'note.id');
+        const totals = {};
+        // Each comparison starts with an empty local PR, including the run without a checkpoint.
+        for (const mode of ['saved', 'fresh']) {
+            const notes = [];
+            const tools = {
+                getPR: { read: pr => ({ head: `pr/${pr}` }) },
+                getBuild: { read: head => ({ id: head }) },
+                getReport: { read: ref => results({ ref }).filter(t => t.status === 'failed').map(t => t.name).join('\n') },
+                comment: { write: (pr, body) => ({ id: notes.push({ pr, body }) }) },
+            };
+            let calls = 0, checkpoint;
+            const after = () => { calls++; };
+            try {
+                await box.run(script, { tools, after });
+            } catch (error) {
+                if (!(error instanceof ScriptError) || error.kind !== 'TypeError' || error.line !== 5 || !error.checkpoint) throw error;
+                checkpoint = error.checkpoint;
+            }
+            if (!checkpoint) throw new Error('Expected a typo on line 5.');
+            totals.broken = { calls, comments: notes.length };
+            await box.run(fixed, mode === 'saved' ? { tools, after, checkpoint } : { tools, after });
+            totals[mode] = { calls, comments: notes.length };
+        }
+        return totals;
     },
     async retry() {
         const tools = { comment: data => ({ ...data, id: comments.push(data) }) };

@@ -3,6 +3,7 @@ import Worker from './engine.js?worker';
 import { paintCode } from './hl.js';
 import HARNESS from './harness.mjs?raw';
 import source from './agent.txt?raw';
+import repair from './repair.txt?raw';
 import { thresholds } from './dither.js';
 const $ = (s) => document.querySelector(s);
 const fmt = (n) => n.toLocaleString('en-US');
@@ -87,12 +88,15 @@ document.addEventListener('visibilitychange', refresh);
 function handoff() {
     $('#source').innerHTML = paintCode(source, 'js');
     $('#harness').innerHTML = paintCode(HARNESS, 'js');
+    $('#repair pre').innerHTML = repair.trim().split('\n').map((line, i) => {
+        const html = paintCode(line, 'js').replace('note.ID', 'note.<mark>ID</mark>');
+        return `<span data-line="${i + 1}">${html}</span>`;
+    }).join('\n');
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     let playing = false,
         onscreen = false,
         finished = false,
-        timer,
-        module;
+        timer;
     function status(selector, label) {
         const el = $(selector);
         el.textContent = label;
@@ -116,10 +120,8 @@ function handoff() {
             status('#right', 'Waiting');
             worker = new Worker({ name: 'A' });
 
-            const a = await connect(worker, module);
-            const run = await a('handoff', source, null);
-            module = run.module;
-            const { reads, state, checkpoint } = run;
+            const a = await connect(worker);
+            const { reads, state, checkpoint } = await a('handoff', source, null);
             set('#reads', `A: ${reads} · B: 0`);
             await wait(2300);
             worker.terminate();
@@ -133,7 +135,7 @@ function handoff() {
             await wait(3200);
             $('#proof').dataset.stage = 'resuming';
             worker = new Worker({ name: 'B' });
-            const b = await connect(worker, module);
+            const b = await connect(worker);
             const result = await b('handoff', null, { state, checkpoint });
             worker.terminate();
             step = 3;
@@ -160,14 +162,10 @@ function handoff() {
     async function example(section) {
         const worker = new Worker({ name: section.id });
         try {
-            const call = await connect(worker, module);
+            const call = await connect(worker);
             if (section.id === 'repair') {
-                await call('retry'); // Plan a local comment, then run the broken and corrected scripts.
-                const broken = await call('retry');
-                const fixed = await call('retry');
-                section.dataset.before = broken.count;
-                section.dataset.after = fixed.count;
-                section.dispatchEvent(new Event('measured'));
+                const totals = await call('repair', repair);
+                section.dispatchEvent(new CustomEvent('measured', { detail: totals }));
                 return;
             }
             const { input, output, answer } = await call('volume');
@@ -175,7 +173,10 @@ function handoff() {
             set('#outputSize', fmt(output) + ' B');
             set('#answer', JSON.stringify(answer));
         } catch (error) {
-            set(section.id === 'repair' ? '#diagnostic' : '#answer', error.message);
+            if (section.id === 'repair') {
+                set('#diagnostic', 'Demo stopped');
+                set('#comparison', error.message);
+            } else set('#answer', error.message);
         } finally {
             worker.terminate();
         }

@@ -109,18 +109,37 @@ animate('#network', (ctx, time) => {
     ctx.globalAlpha = 1;
 });
 
-$('#repair').addEventListener('measured', ({ target }) => {
-    let previous;
-    const el = $('#repair mark');
+$('#repair').addEventListener('measured', ({ target, detail: totals }) => {
+    const mark = $('#repair mark');
+    const compare = $('#compare');
+    const captions = {
+        broken: 'Line 4 posted the comment. Line 5 looked for ID instead of id. The checkpoint holds all four results.',
+        saved: 'The fixed script starts at line 1. Hemobyte reuses the four matching results from its checkpoint.',
+        fresh: 'Without a checkpoint, the script sends all four requests again and posts a second comment.',
+    };
+    let elapsed = 0, offset = 0;
+    function display(phase) {
+        if (target.dataset.phase === phase) return;
+        target.dataset.phase = phase;
+        const { calls, comments } = totals[phase];
+        mark.textContent = phase === 'broken' ? 'ID' : 'id';
+        $('#runs').textContent = phase === 'broken' ? '1' : '2';
+        $('#requests').textContent = calls;
+        $('#writes').textContent = comments;
+        $('#diagnostic').textContent = phase === 'broken' ? 'TypeError on line 5' : phase === 'fresh' ? 'Without checkpoint' : `${calls} results reused`;
+        $('#comparison').textContent = captions[phase];
+        compare.textContent = phase === 'fresh' ? 'Back to checkpoint demo' : 'Compare a fresh run';
+        if (!calm.matches) mark.animate([{ backgroundColor: '#ba344e' }, { backgroundColor: '#59152a' }], 340);
+    }
+    compare.disabled = false;
+    compare.onclick = () => {
+        offset = elapsed - 3;
+        display(target.dataset.phase === 'fresh' ? 'saved' : 'fresh');
+    };
     animate('#repair', (_, t) => {
-        const fixed = t % 7 >= 3;
-        if (previous === fixed) return;
-        previous = fixed;
-        el.textContent = fixed ? 'id' : 'ID';
-        $('#runs').textContent = fixed ? '2' : '1';
-        $('#writes').textContent = fixed ? target.dataset.after : target.dataset.before;
-        $('#diagnostic').textContent = fixed ? 'Receipt reused' : 'TypeError';
-        if (!calm.matches) el.animate([{ opacity: 0 }, { opacity: 1 }], 340);
+        elapsed = t;
+        if (target.dataset.phase === 'fresh') return;
+        display(calm.matches || (t - offset) % 7 >= 3 ? 'saved' : 'broken');
     });
 });
 
